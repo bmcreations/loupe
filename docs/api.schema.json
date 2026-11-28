@@ -460,7 +460,14 @@
           "type": "boolean"
         },
         "feedbackRelay": {
-          "type": "boolean"
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "humanHoldMs": {
           "type": "integer"
@@ -582,6 +589,25 @@
       "required": [
         "name",
         "bounds"
+      ],
+      "type": "object"
+    },
+    "config.FeedbackRelayState": {
+      "properties": {
+        "on": {
+          "type": "boolean"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "source": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "on",
+        "source",
+        "reason"
       ],
       "type": "object"
     },
@@ -1286,6 +1312,9 @@
         "id": {
           "type": "string"
         },
+        "notSent": {
+          "type": "string"
+        },
         "problem": {
           "type": "string"
         },
@@ -1358,10 +1387,29 @@
             "$ref": "#/$defs/httpapi.Feedback"
           },
           "type": "array"
+        },
+        "sending": {
+          "$ref": "#/$defs/httpapi.FeedbackSending"
         }
       },
       "required": [
-        "feedback"
+        "feedback",
+        "sending"
+      ],
+      "type": "object"
+    },
+    "httpapi.FeedbackSending": {
+      "properties": {
+        "relay": {
+          "$ref": "#/$defs/config.FeedbackRelayState"
+        },
+        "to": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "to",
+        "relay"
       ],
       "type": "object"
     },
@@ -5304,6 +5352,9 @@
         },
         "pinned": {
           "type": "boolean"
+        },
+        "reason": {
+          "type": "string"
         },
         "source": {
           "type": "string"

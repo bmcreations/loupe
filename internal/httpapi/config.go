@@ -30,6 +30,8 @@ type ConfigStore struct {
 	cur config.Config
 	// startup is the configuration in force at boot, flags included.
 	startup config.Config
+	// feedbackEnv is what the environment said about feedback at boot.
+	feedbackEnv config.FeedbackEnv
 }
 
 // NewConfigStore builds a store over path, starting from cur. pinned names the
@@ -43,6 +45,24 @@ func NewConfigStore(path string, cur config.Config, pinned map[string]bool, star
 		apply = func(config.Config) {}
 	}
 	return &ConfigStore{path: path, pinned: pinned, apply: apply, cur: cur, startup: startup}
+}
+
+// WithFeedbackEnv sets what the server's environment says about feedback,
+// which decides feedbackRelay while the person has not set it.
+func (s *ConfigStore) WithFeedbackEnv(env config.FeedbackEnv) *ConfigStore {
+	s.feedbackEnv = env
+	return s
+}
+
+// FeedbackRelay is whether reports go to the maintainer's relay now, and why.
+func (s *ConfigStore) FeedbackRelay() config.FeedbackRelayState {
+	s.mu.Lock()
+	setting := s.cur.FeedbackRelay
+	if s.pinned["feedbackRelay"] {
+		setting = s.startup.FeedbackRelay
+	}
+	s.mu.Unlock()
+	return config.ResolveFeedbackRelay(setting, s.feedbackEnv)
 }
 
 // Path is where the configuration is persisted.
@@ -67,6 +87,9 @@ type configField struct {
 	Doc       string       `json:"doc"`
 	Source    string       `json:"source"`
 	Pinned    bool         `json:"pinned"`
+	// Reason says why Value is what it is, where more than the file
+	// decides it: feedbackRelay's "off: installed by handset".
+	Reason string `json:"reason,omitempty"`
 }
 
 type ConfigResponse struct {
@@ -136,7 +159,7 @@ func (s *ConfigStore) fields() []configField {
 		if s.pinned[f.Name] {
 			effective = inForce[f.Name]
 		}
-		out = append(out, configField{
+		field := configField{
 			Name:      f.Name,
 			Value:     effective,
 			FileValue: values[f.Name],
@@ -144,7 +167,18 @@ func (s *ConfigStore) fields() []configField {
 			Doc:       f.Doc,
 			Source:    source,
 			Pinned:    s.pinned[f.Name],
-		})
+		}
+		if f.Name == "feedbackRelay" {
+			// Value stays a bool, the one in force: Handset reads it so.
+			// Unset, the environment decides, and Source says which part.
+			st := s.FeedbackRelay()
+			field.Value = st.On
+			field.Reason = st.Reason
+			if st.Source != config.FeedbackFromSetting {
+				field.Source = st.Source
+			}
+		}
+		out = append(out, field)
 	}
 	return out
 }
