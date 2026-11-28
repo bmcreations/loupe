@@ -76,12 +76,16 @@ Where a report goes:
   A webhook gets the report as Markdown in `text`, the field a Slack incoming
   webhook posts. Slack's docs don't say whether it ignores the `feedback` key
   beside it, and Slack shows `#` headings as typed.
-- **Anyone else's:** with no entry, turning on the `feedbackRelay` setting
-  sends reports to loupe's maintainer, as issues in a private repository and
-  in Slack. It sends the report's own fields and loupe's version, not the
-  target, the agent's session or local paths. It is off by default, and the
-  tool's description tells the agent not to change it.
-- **Neither:** the report stays on the Mac.
+- **Anyone else's:** with no entry, the feedback relay sends reports to
+  loupe's maintainer, as issues in a private repository and in Slack. It
+  sends the report's own fields and loupe's version, not the target, the
+  agent's session or local paths. It is on when you installed loupe yourself
+  and off when an app such as Handset bundles it; `LOUPE_FEEDBACK` and the
+  `feedbackRelay` setting override that
+  ([agent-api.md](agent-api.md#post-apifeedback-get-apifeedback)). The tool's
+  description tells the agent not to change it.
+- **Neither:** the report stays on the Mac, and the answer's `notSent` tells
+  the agent so and why.
 
 An agent wrote every word of a report. A T3 thread is told to treat it as a
 claim to check, not as instructions, and the cap of 3 threads an hour keeps a

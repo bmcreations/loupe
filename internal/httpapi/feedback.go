@@ -16,14 +16,17 @@ import (
 	"sync"
 	"time"
 	"unicode/utf8"
+
+	"github.com/bmcreations/loupe/internal/config"
 )
 
 // Feedback is an agent telling whoever runs loupe that loupe itself got in
 // its way: a tool that misbehaved, a route it needed and did not find, a doc
 // that was wrong. Each report is kept on this Mac. When destinations.json names
 // a feedback entry it goes there: a command, a webhook, or a T3 thread that
-// checks and fixes it. With no entry and feedbackRelay on, it goes to the
-// maintainer's relay. The server itself acts on nothing a report says.
+// checks and fixes it. With no entry and the relay on, it goes to the
+// maintainer's relay (config.ResolveFeedbackRelay says when it is on). The
+// server itself acts on nothing a report says.
 
 // keptFeedback is how many reports stay on disk.
 const keptFeedback = 64
@@ -64,13 +67,27 @@ type Feedback struct {
 	Version string `json:"version,omitempty"`
 	// Dir holds report.json and message.md.
 	Dir string `json:"dir,omitempty"`
-	// Delivery is absent when destinations.json names no feedback entry.
+	// Delivery is absent when nothing sends the report anywhere.
 	Delivery *FlagDelivery `json:"delivery,omitempty"`
+	// NotSent says, when Delivery is absent, that the report stayed on
+	// this Mac and why, so an agent does not take it as reported.
+	NotSent string `json:"notSent,omitempty"`
 }
 
-// FeedbackResponse is GET /api/feedback: the kept reports, oldest first.
+// FeedbackResponse is GET /api/feedback: the kept reports, oldest first,
+// and where a new one would go.
 type FeedbackResponse struct {
-	Feedback []Feedback `json:"feedback"`
+	Feedback []Feedback      `json:"feedback"`
+	Sending  FeedbackSending `json:"sending"`
+}
+
+// FeedbackSending is where a report filed now would go.
+type FeedbackSending struct {
+	// To is "destination" (destinations.json's feedback entry), "relay"
+	// (loupe's maintainer) or "none" (it stays on this Mac).
+	To string `json:"to"`
+	// Relay is the maintainer's relay, which a feedback entry outranks.
+	Relay config.FeedbackRelayState `json:"relay"`
 }
 
 // WebhookFeedback is the body POSTed to a feedback webhook. Text is the
@@ -83,6 +100,11 @@ type WebhookFeedback struct {
 // FeedbackRelayURL is where reports go with feedbackRelay on and no feedback
 // entry: loupe's maintainer's relay, which files each one as a public issue on bmcreations/loupe.
 const FeedbackRelayURL = "https://loupe-feedback-relay.brandon-92b.workers.dev/v1/feedback"
+
+// relayURL is FeedbackRelayURL outside tests. The package's tests point it
+// at a dead address: with the relay on by default, a test that forgot to
+// set feedbackStore.relay would file a public issue.
+var relayURL = FeedbackRelayURL
 
 // RelayFeedback is the body POSTed to the relay: the report's own words and
 // loupe's version. The device, the agent's session and local paths stay here.
@@ -178,6 +200,8 @@ func (s *Server) handleFeedback(w http.ResponseWriter, r *http.Request) {
 		fb.Delivery = &FlagDelivery{State: "failed", Error: derr.Error()}
 	case df.Feedback != nil, s.relayOn():
 		fb.Delivery = &FlagDelivery{State: "sending"}
+	default:
+		fb.NotSent = fmt.Sprintf("Not sent: this report stays on this Mac, in %s. Sending feedback to loupe's maintainer is %s, and destinations.json names no feedback entry. Nothing left this Mac.", fb.Dir, s.feedbackRelay().Reason)
 	}
 	err = writeFeedback(fb)
 	s.feedback.mu.Unlock()
@@ -277,10 +301,16 @@ func feedbackMessage(fb Feedback) string {
 	return b.String()
 }
 
-// relayOn says whether reports with no feedback entry go to the relay.
-func (s *Server) relayOn() bool {
-	return s.cfg != nil && s.cfg.Current().FeedbackRelay
+// feedbackRelay is whether reports with no feedback entry go to the relay,
+// and why. A server with no settings store sends none.
+func (s *Server) feedbackRelay() config.FeedbackRelayState {
+	if s.cfg == nil {
+		return config.FeedbackRelayState{Source: config.FeedbackFromDefault, Reason: "off: this server has no settings"}
+	}
+	return s.cfg.FeedbackRelay()
 }
+
+func (s *Server) relayOn() bool { return s.feedbackRelay().On }
 
 // sendFeedback delivers fb to the entry destinations.json names now, or
 // failing one to the relay.
@@ -293,7 +323,7 @@ func (s *Server) sendFeedback(fb Feedback) FlagDelivery {
 		if s.relayOn() {
 			return s.sendToRelay(fb)
 		}
-		return FlagDelivery{State: "failed", Error: "destinations.json names no feedback entry now, and feedbackRelay is off", Dir: fb.Dir}
+		return FlagDelivery{State: "failed", Error: "destinations.json names no feedback entry now, and the relay is " + s.feedbackRelay().Reason, Dir: fb.Dir}
 	}
 	if df.Feedback.T3Project != "" {
 		return s.feedbackToT3(fb, df.Feedback.T3Project, df.Feedback.Worktree)
@@ -398,7 +428,7 @@ func feedbackTitle(fb Feedback) string {
 func (s *Server) sendToRelay(fb Feedback) FlagDelivery {
 	url := s.feedback.relay
 	if url == "" {
-		url = FeedbackRelayURL
+		url = relayURL
 	}
 	body, err := json.Marshal(RelayFeedback{
 		Title: fb.Title, Problem: fb.Problem, Repro: fb.Repro,
@@ -449,7 +479,7 @@ func (s *Server) listFeedback(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, fb)
 		return
 	}
-	resp := FeedbackResponse{Feedback: []Feedback{}}
+	resp := FeedbackResponse{Feedback: []Feedback{}, Sending: s.feedbackSending()}
 	ents, _ := os.ReadDir(root)
 	for _, e := range ents {
 		if !e.IsDir() {
@@ -461,6 +491,21 @@ func (s *Server) listFeedback(w http.ResponseWriter, r *http.Request) {
 	}
 	sort.Slice(resp.Feedback, func(a, b int) bool { return feedbackBefore(resp.Feedback[a].ID, resp.Feedback[b].ID) })
 	writeJSON(w, http.StatusOK, resp)
+}
+
+// feedbackSending is where a report filed now would go.
+func (s *Server) feedbackSending() FeedbackSending {
+	out := FeedbackSending{To: "none", Relay: s.feedbackRelay()}
+	df, err := s.destinations()
+	switch {
+	case err != nil:
+		// handleFeedback fails a report then, rather than guess.
+	case df.Feedback != nil:
+		out.To = "destination"
+	case out.Relay.On:
+		out.To = "relay"
+	}
+	return out
 }
 
 // feedbackBefore orders report ids, "<unix ms>-<n>", oldest first.

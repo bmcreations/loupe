@@ -184,8 +184,19 @@ func TestFeedbackKeepsTheNewestReports(t *testing.T) {
 
 // withSettings gives s a settings store holding cfg.
 func withSettings(s *Server, dir string, cfg config.Config) {
-	s.cfg = NewConfigStore(filepath.Join(dir, "config.json"), cfg, nil, cfg, func(config.Config) {})
+	withSettingsEnv(s, dir, cfg, config.FeedbackEnv{})
 }
+
+// withSettingsEnv is withSettings with env as the server's environment.
+func withSettingsEnv(s *Server, dir string, cfg config.Config, env config.FeedbackEnv) {
+	s.cfg = NewConfigStore(filepath.Join(dir, "config.json"), cfg, nil, cfg, func(config.Config) {}).WithFeedbackEnv(env)
+}
+
+func boolPtr(b bool) *bool { return &b }
+
+// With the relay on by default, a test that forgets feedbackStore.relay
+// must not reach the real one, which files public issues.
+func init() { relayURL = "http://127.0.0.1:1/no-relay-in-tests" }
 
 // feedbackT3 is a feedback server whose destinations.json sends reports to
 // a T3 project, with the T3 CLI a script that records its arguments.
@@ -267,11 +278,16 @@ func TestFeedbackStaysLocalWithTheRelayOff(t *testing.T) {
 	defer relay.Close()
 	s, dir := feedbackServer(t, nil)
 	s.feedback.relay = relay.URL
-	withSettings(s, dir, config.Default())
+	cfg := config.Default()
+	cfg.FeedbackRelay = boolPtr(false)
+	withSettings(s, dir, cfg)
 	fb := postFeedback(t, s, feedbackBody)
 	s.feedback.sending.Wait()
 	if fb.Delivery != nil || hit {
 		t.Fatalf("delivery = %+v, relay hit = %v", fb.Delivery, hit)
+	}
+	if !strings.Contains(fb.NotSent, "off: the feedbackRelay setting is off") || !strings.Contains(fb.NotSent, "Nothing left this Mac") {
+		t.Fatalf("notSent = %q", fb.NotSent)
 	}
 }
 
@@ -285,7 +301,7 @@ func TestFeedbackRelaySendsTheWordsAndNotTheDevice(t *testing.T) {
 	s, dir := feedbackServer(t, nil)
 	s.feedback.relay = relay.URL
 	cfg := config.Default()
-	cfg.FeedbackRelay = true
+	cfg.FeedbackRelay = boolPtr(true)
 	withSettings(s, dir, cfg)
 	fb := postFeedback(t, s, feedbackBody)
 	if fb.Delivery == nil || fb.Delivery.State != "sending" {
@@ -322,7 +338,7 @@ func TestFeedbackRelayErrorIsRecorded(t *testing.T) {
 	s, dir := feedbackServer(t, nil)
 	s.feedback.relay = relay.URL
 	cfg := config.Default()
-	cfg.FeedbackRelay = true
+	cfg.FeedbackRelay = boolPtr(true)
 	withSettings(s, dir, cfg)
 	fb := postFeedback(t, s, feedbackBody)
 	s.feedback.sending.Wait()

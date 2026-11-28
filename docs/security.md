@@ -72,7 +72,11 @@ supervisor issues its certificate with `tailscale cert`. See
 
 Nothing, unless you set it up: a flag or report goes to a command, webhook
 or T3 thread only when `destinations.json` names one. The one route out to
-loupe's maintainer is `feedbackRelay`, off by default. With it on, an agent's
+loupe's maintainer is the feedback relay. It is on when you installed loupe
+yourself and off when an app bundles it (`LOUPE_INSTALL_SOURCE`), and
+`LOUPE_FEEDBACK=0` or the `feedbackRelay` setting turns it off
+([agent-api.md](agent-api.md#post-apifeedback-get-apifeedback)). A
+`feedbackRelay: false` saved by an earlier loupe keeps it off. With it on, an agent's
 `submit_feedback` report goes to `loupe-feedback-relay.brandon-92b.workers.dev`
 as its title, problem, repro, proposed fix, tool and loupe's version. The target,
 screenshots, the agent's session and local paths stay on the Mac, but the

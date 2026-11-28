@@ -152,7 +152,9 @@ func TestValidateAllowsZeroMaxSize(t *testing.T) {
 // Every field has to be reachable by name, or the API cannot report which
 // setting a caller got wrong and the app cannot render a form.
 func TestFieldsCoverEveryConfigField(t *testing.T) {
-	b, err := json.Marshal(Default())
+	all := Default()
+	all.FeedbackRelay = off() // omitted while unset
+	b, err := json.Marshal(all)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -207,13 +209,6 @@ func TestApplyClassesAreWhatTheServerCanActuallyDo(t *testing.T) {
 
 // The Mac's pasteboard can hold passwords, so nothing shares it until a
 // person turns it on.
-// Reports leave the Mac for the maintainer's relay only when the person says.
-func TestFeedbackRelayIsOffByDefault(t *testing.T) {
-	if Default().FeedbackRelay {
-		t.Fatal("feedbackRelay is on by default")
-	}
-}
-
 func TestSharedClipboardIsOffByDefault(t *testing.T) {
 	if Default().SharedClipboard {
 		t.Fatal("sharedClipboard is on by default")

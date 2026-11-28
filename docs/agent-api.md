@@ -1132,14 +1132,33 @@ from `sending` to `sent` or `failed`:
 1. The `feedback` entry in `destinations.json`
    ([flags.md](flags.md#sending-to-a-program-or-a-webhook)): a command, a
    webhook, or a T3 Code thread (`delivery.thread`).
-2. With no entry and the `feedbackRelay` setting on, loupe's maintainer's
-   relay, which files it as a public issue on `bmcreations/loupe`
-   (`delivery.output` is the issue's URL).
+2. With no entry and the relay on, loupe's maintainer's relay, which files
+   it as a public issue on `bmcreations/loupe` (`delivery.output` is the
+   issue's URL).
    It gets `{title, problem, repro, proposedFix, tool, version}` only.
-3. Neither: `delivery` is absent and the report stays on this Mac.
+3. Neither: `delivery` is absent, nothing leaves this Mac, and `notSent`
+   says so with the reason and the report's folder, for the agent to pass on.
+
+Whether the relay is on is decided, first to last, by:
+
+1. The `feedbackRelay` setting, when the person set it: in `config.json`, by
+   `PUT /api/config`, or with `-feedback-relay`. `PUT {"feedbackRelay": null}`
+   unsets it. A `false` saved by an earlier loupe counts as set.
+2. `LOUPE_FEEDBACK=1` or `0` in the server's environment. Any other value is
+   off.
+3. `LOUPE_INSTALL_SOURCE` in the server's environment: an app that bundles
+   loupe, such as Handset, sets it to its name, and the relay is off.
+4. On: you installed loupe yourself.
+
+`GET /api/config` gives the relay's state in force as the `feedbackRelay`
+field's `value`, a bool, with `fileValue` null while unset. Its `source` is
+`flag`, `file`, `env`, `installSource` or `default`, and `reason` is one line
+such as `off: installed by handset`.
 
 `GET /api/feedback` lists the kept reports, oldest first; `?id=` reads one.
-The server itself acts on nothing a report says.
+Its `sending` says where a report filed now would go: `to` is `destination`,
+`relay` or `none`, and `relay` is `{on, source, reason}`. The server itself
+acts on nothing a report says.
 
 ### `DELETE /api/flags?id=<n>`, `DELETE /api/flags?target=<id>`
 
