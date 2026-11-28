@@ -77,7 +77,8 @@ Where a report goes:
   webhook posts. Slack's docs don't say whether it ignores the `feedback` key
   beside it, and Slack shows `#` headings as typed.
 - **Anyone else's:** with no entry, the feedback relay sends reports to
-  loupe's maintainer, as issues in a private repository and in Slack. It
+  loupe's maintainer, as a public issue on `bmcreations/loupe` that anyone
+  can read, and in Slack. It
   sends the report's own fields and loupe's version, not the target, the
   agent's session or local paths. It is on when you installed loupe yourself
   and off when an app such as Handset bundles it; `LOUPE_FEEDBACK` and the
