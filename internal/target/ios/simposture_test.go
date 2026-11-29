@@ -40,12 +40,13 @@ done
 }
 
 func TestDuoOffersThreePosturesAndFolds(t *testing.T) {
+	stubSimUI(t)
 	s := NewSimulator(SimInfo{UDID: "u", Name: "loupe-duo", State: "Booted"}, fakeFoldingSimcap(t, "2"))
 	defer s.input().close()
 	ctx := t.Context()
 
 	got, err := s.Settings(ctx)
-	if err != nil || len(got) != 2 || got[0].ID != "posture" || got[0].Value != "opened" ||
+	if err != nil || len(got) != 2+len(simDisplayFields) || got[0].ID != "posture" || got[0].Value != "opened" ||
 		!slices.Equal(got[0].Options, []string{"closed", "halfOpened", "opened"}) || !got[0].Supported {
 		t.Fatalf("Settings = %+v, %v", got, err)
 	}
@@ -153,11 +154,19 @@ func TestHingeReadback(t *testing.T) {
 	}
 }
 
-func TestOnePanelSimulatorHasNoSettings(t *testing.T) {
+func TestOnePanelSimulatorHasNoPosture(t *testing.T) {
+	f := stubSimUI(t)
 	s := NewSimulator(SimInfo{UDID: "u", Name: "loupe-probe", State: "Booted"}, fakeFoldingSimcap(t, "1"))
 	defer s.input().close()
-	if s.HasSettings(t.Context()) {
-		t.Fatal("an iPhone 17 claimed device settings")
+	got, err := s.Settings(t.Context())
+	if err != nil || len(got) != len(simDisplayFields) || got[0].ID == "posture" {
+		t.Fatalf("Settings = %+v, %v; want the display settings only", got, err)
+	}
+	if _, _, err := s.ApplySettings(t.Context(), map[string]any{"darkMode": true, "posture": "closed"}); !errors.Is(err, target.ErrInvalidSetting) {
+		t.Fatalf("darkMode with a fold on one panel = %v, want ErrInvalidSetting", err)
+	}
+	if _, _, _, writes := f.state(); writes != nil {
+		t.Fatalf("a refused fold wrote %q", writes)
 	}
 	if _, _, err := s.ApplySettings(t.Context(), map[string]any{"posture": "closed"}); !errors.Is(err, target.ErrInvalidSetting) {
 		t.Fatalf("fold on one panel = %v, want ErrInvalidSetting", err)
@@ -172,7 +181,7 @@ func TestDuoRefusesABadPostureBeforeSendingAnything(t *testing.T) {
 			t.Errorf("posture %v = %v, want ErrInvalidSetting", v, err)
 		}
 	}
-	if _, _, err := s.ApplySettings(t.Context(), map[string]any{"darkMode": true}); !errors.Is(err, target.ErrInvalidSetting) {
+	if _, _, err := s.ApplySettings(t.Context(), map[string]any{"darkMode": "yes"}); !errors.Is(err, target.ErrInvalidSetting) {
 		t.Errorf("darkMode = %v, want ErrInvalidSetting", err)
 	}
 }

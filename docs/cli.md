@@ -32,12 +32,14 @@ claim before input, and requests. Routes, parameters and errors are in
 | `screenshot` | `screenshot` | target |
 | `point` | `point` | target x y |
 | `tap` | `tap` | target [x y] |
+| `long-press` | `long_press` | target [x y] |
 | `swipe` | `swipe` | target x y x2 y2 |
 | `scroll` | `scroll` | target direction |
 | `type` | `type_text` | target text |
 | `key` | `key` | target keycode |
 | `button` | `button` | target button |
 | `launch` | `launch` | target package |
+| `terminate` | `terminate` | target package |
 | `app-pid` | `app_pid` | target package |
 | `open` | `open_url` | target url |
 | `sequence` | `sequence` | target steps |
@@ -66,6 +68,13 @@ for text that starts with a dash.
 also finds a Flutter or React Native label on Android, which sits in `desc`;
 Tap by selector in [agent-api.md](agent-api.md) has the rule. Giving `x`
 without `y` is still an error.
+
+A flag whose field is a node match, `--expect` on `tap` and `--find` on
+`scroll`, takes it as JSON, inline, `-` for stdin or `@path`:
+
+```sh
+loupe tap avd:Pixel_10 540 1200 --expect '{"text":"Cancel"}'
+```
 
 `sequence` takes its steps as one JSON array of `/api/input` bodies, inline,
 `-` for stdin, or `@path` for a file:

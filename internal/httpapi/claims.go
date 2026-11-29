@@ -87,6 +87,10 @@ type ClaimInfo struct {
 	// IdleMs is how long since the holder's last call; the claim lapses at
 	// claimLease.
 	IdleMs int64 `json:"idleMs"`
+	// LeaseExpiresAt is the earliest the claim lapses if the holder makes no
+	// further call: claimLease after its last call, or after now while a hold
+	// such as a boot keeps it, since the hold's end renews it.
+	LeaseExpiresAt time.Time `json:"leaseExpiresAt"`
 	// RecentHumanInputMs is set only on a claim's 200: how long ago a person
 	// last used the device through a viewer. It is missing when nobody has
 	// the device open, or nobody has touched it since it was opened, because
@@ -213,6 +217,11 @@ type claimBook struct {
 	// records as its via. Two servers running at once cannot share one, and
 	// a restart with the same flags keeps it.
 	self string
+	// ended, when set, is called with mu held for each claim that lapses,
+	// whose target is dropped, or that another server's write ended. A release
+	// through this server does not call it. It must not block or call back
+	// into the book.
+	ended func(id string)
 }
 
 func newClaimBook(record func(map[string]any)) *claimBook {
@@ -338,6 +347,9 @@ func (b *claimBook) fold(f *claimFile, d claimData) {
 		inFile[sc.Target] = true
 		c := b.claims[sc.Target]
 		if c == nil || c.key() != key || !c.since.Equal(sc.Since) {
+			if c != nil && b.ended != nil {
+				b.ended(sc.Target)
+			}
 			c = &claim{session: sc.Session, since: sc.Since}
 			b.claims[sc.Target] = c
 		}
@@ -349,6 +361,9 @@ func (b *claimBook) fold(f *claimFile, d claimData) {
 	for id := range b.claims {
 		if b.fileFor(id) == f && !inFile[id] {
 			delete(b.claims, id)
+			if b.ended != nil {
+				b.ended(id)
+			}
 		}
 	}
 	for k := range b.lapsed {
@@ -460,6 +475,9 @@ func (b *claimBook) expire() bool {
 		delete(b.claims, id)
 		b.noteLapse(id, c.key())
 		b.trace(map[string]any{"action": "claimExpired", "target": id, "agent": c.agent, "session": c.session, "idleMs": now.Sub(c.seen).Milliseconds()})
+		if b.ended != nil {
+			b.ended(id)
+		}
 		dropped = true
 	}
 	return dropped
@@ -596,14 +614,14 @@ func (b *claimBook) noteLapse(id, key string) {
 
 func (b *claimBook) info(id string, c *claim) *ClaimInfo {
 	now := b.now()
-	idle := now.Sub(c.seen)
+	idle, expires := now.Sub(c.seen), c.seen.Add(claimLease)
 	if c.holds > 0 || now.Before(c.holdUntil) {
 		// The holder is waiting on loupe, not idle.
-		idle = 0
+		idle, expires = 0, now.Add(claimLease)
 	}
 	return &ClaimInfo{
 		Target: id, Agent: c.agent, Session: c.session, Link: c.link,
-		Since: c.since, IdleMs: idle.Milliseconds(),
+		Since: c.since, IdleMs: idle.Milliseconds(), LeaseExpiresAt: expires,
 	}
 }
 
@@ -706,6 +724,9 @@ func (b *claimBook) drop(id, reason string) {
 		}
 		delete(b.claims, id)
 		b.trace(map[string]any{"action": "release", "target": id, "agent": c.agent, "session": c.session, "reason": reason})
+		if b.ended != nil {
+			b.ended(id)
+		}
 		return true
 	})
 }
@@ -839,10 +860,17 @@ func (b *claimBook) refusal(id, agent, session string) *ErrorResponse {
 	if who == "" {
 		who = "another agent"
 	}
+	holder := b.info(id, c)
+	if hint := otherSessionHint(holder, agent, session); hint != "" {
+		return &ErrorResponse{
+			Error: fmt.Sprintf("%s is claimed by %s%s", id, who, hint),
+			Code:  ErrCodeClaimed, Claim: holder,
+		}
+	}
 	return &ErrorResponse{
 		Error: fmt.Sprintf("%s is claimed by %s; pick another device or wait for the claim to end", id, who),
 		Code:  ErrCodeClaimed,
-		Claim: b.info(id, c),
+		Claim: holder,
 	}
 }
 
@@ -1086,7 +1114,7 @@ func (s *Server) handleClaims(w http.ResponseWriter, r *http.Request) {
 	}
 	if holder != nil {
 		writeJSON(w, http.StatusConflict, ErrorResponse{
-			Error: fmt.Sprintf("%s is already claimed by %s", id, cmpOr(holder.Agent, "another agent")),
+			Error: fmt.Sprintf("%s is already claimed by %s%s", id, cmpOr(holder.Agent, "another agent"), otherSessionHint(holder, agent, session)),
 			Code:  ErrCodeClaimed, Claim: holder,
 		})
 		return
@@ -1096,6 +1124,8 @@ func (s *Server) handleClaims(w http.ResponseWriter, r *http.Request) {
 	// a paused VM hangs. Best effort; the pause pass never starts on a claimed
 	// emulator, so a failed resume is not a claim failure.
 	s.mgr.WakeEmulator(r.Context(), id)
+	// A claim that lapsed before this one left its settings to put back.
+	s.settleSettings(id)
 	if sess, ok := s.mgr.Session(id); ok {
 		if since, ok := sess.SinceHumanInput(); ok {
 			ms := since.Milliseconds()
@@ -1120,12 +1150,13 @@ func (s *Server) releaseClaim(w http.ResponseWriter, r *http.Request, id string)
 	}
 	if holder != nil {
 		writeJSON(w, http.StatusConflict, ErrorResponse{
-			Error: fmt.Sprintf("%s is claimed by someone else; ?force=1 releases it anyway", id),
+			Error: fmt.Sprintf("%s is claimed by someone else%s; ?force=1 releases it anyway", id, otherSessionHint(holder, agent, session)),
 			Code:  ErrCodeClaimed, Claim: holder,
 		})
 		return
 	}
 	if released {
+		s.settleSettings(id)
 		if sess, ok := s.mgr.Session(id); ok {
 			sess.AgentGone(gone)
 		}
@@ -1180,6 +1211,17 @@ func cmpOr(v, fallback string) string {
 		return fallback
 	}
 	return v
+}
+
+// otherSessionHint ends a claimedBy refusal whose holder has the caller's
+// agent name under a different session, which is most often the caller
+// itself: a session ID that changed, or loupe mcp and the agent's own HTTP
+// calls sending different ones.
+func otherSessionHint(holder *ClaimInfo, agent, session string) string {
+	if holder == nil || agent == "" || holder.Agent != agent || holder.Session == session {
+		return ""
+	}
+	return fmt.Sprintf(" under session %q, not this call's %q; if that claim is yours, send that session as X-Loupe-Session (loupe mcp: -session or LOUPE_SESSION)", holder.Session, session)
 }
 
 // forwardToOwner sends a claims or hands-off request for a peer target to the

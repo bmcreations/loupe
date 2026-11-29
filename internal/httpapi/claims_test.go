@@ -111,6 +111,32 @@ func TestTheSessionNotTheNameHoldsTheClaim(t *testing.T) {
 	}
 }
 
+// A refusal by a claim under the caller's own agent name names both
+// sessions, since the holder is most often the caller with a session that
+// changed. Another agent's claim says nothing of sessions.
+func TestARefusalBySameNamedAgentNamesTheSessions(t *testing.T) {
+	s, _ := claimServer(t)
+	claimReq(s, http.MethodPost, "target=dev1", "", map[string]string{HeaderAgent: "claude", HeaderSession: "local_a"})
+	same := map[string]string{HeaderAgent: "claude", HeaderSession: "local_b"}
+	for name, rec := range map[string]*httptest.ResponseRecorder{
+		"tap":     postInputAs(s, "dev1", tap, same),
+		"claim":   claimReq(s, http.MethodPost, "target=dev1", "", same),
+		"release": claimReq(s, http.MethodDelete, "target=dev1", "", same),
+	} {
+		e := decodeErr(t, rec)
+		if rec.Code != http.StatusConflict || e.Code != ErrCodeClaimed {
+			t.Fatalf("%s = %d %+v, want 409 claimedBy", name, rec.Code, e)
+		}
+		if !strings.Contains(e.Error, `"local_a"`) || !strings.Contains(e.Error, `"local_b"`) || !strings.Contains(e.Error, "X-Loupe-Session") {
+			t.Errorf("%s refusal = %q, want both sessions and X-Loupe-Session", name, e.Error)
+		}
+	}
+	other := decodeErr(t, postInputAs(s, "dev1", tap, map[string]string{HeaderAgent: "codex", HeaderSession: "local_b"}))
+	if strings.Contains(other.Error, "session") {
+		t.Errorf("another agent's refusal = %q, want no session hint", other.Error)
+	}
+}
+
 func TestAClaimLapsesAfterTheLeaseAndCallsRenewIt(t *testing.T) {
 	s, now := claimServer(t)
 	a := map[string]string{HeaderAgent: "a"}
@@ -460,6 +486,36 @@ func TestAHoldKeepsTheClaimOnEveryServer(t *testing.T) {
 	*now = now.Add(time.Second)
 	if _, holder, _ := b.take("avd:x", "claude", "s2", ""); holder != nil {
 		t.Fatalf("claim outlived its lease after the hold: %+v", holder)
+	}
+}
+
+// leaseExpiresAt counts from the holder's last call, claiming again renews
+// it without moving since, and a hold keeps it a whole lease from now until
+// the hold's end renews it.
+func TestLeaseExpiresAtFollowsTheHoldersLastCall(t *testing.T) {
+	a, _, now, _ := twoServers(t)
+	start := *now
+	if got, _, _ := a.take("avd:x", "claude", "s1", ""); !got.LeaseExpiresAt.Equal(start.Add(claimLease)) {
+		t.Fatalf("new claim expires %v, want %v", got.LeaseExpiresAt, start.Add(claimLease))
+	}
+	*now = now.Add(4 * time.Minute)
+	if got := a.list(); len(got) != 1 || !got[0].LeaseExpiresAt.Equal(start.Add(claimLease)) {
+		t.Fatalf("listing 4 minutes in: %+v, want it still expiring %v", got, start.Add(claimLease))
+	}
+	got, _, _ := a.take("avd:x", "claude", "s1", "")
+	if !got.LeaseExpiresAt.Equal(now.Add(claimLease)) || !got.Since.Equal(start) {
+		t.Fatalf("claiming again: expires %v since %v, want %v and %v", got.LeaseExpiresAt, got.Since, now.Add(claimLease), start)
+	}
+	unhold, _ := a.hold("avd:x", "claude", "s1")
+	*now = now.Add(claimLease + time.Minute)
+	if got := a.list(); len(got) != 1 || !got[0].LeaseExpiresAt.Equal(now.Add(claimLease)) {
+		t.Fatalf("during a hold: %+v, want it expiring a lease from now, %v", got, now.Add(claimLease))
+	}
+	unhold()
+	ended := *now
+	*now = now.Add(time.Minute)
+	if got := a.list(); len(got) != 1 || !got[0].LeaseExpiresAt.Equal(ended.Add(claimLease)) {
+		t.Fatalf("after the hold: %+v, want it expiring %v", got, ended.Add(claimLease))
 	}
 }
 

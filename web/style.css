@@ -1290,6 +1290,24 @@ html.inspecting #cornerMore { display: none; }
   outline-offset: -2px;
 }
 .settingSegment:disabled { opacity: .5; cursor: default; }
+/* An enum setting with too many options for segments (a simulator's text
+   size) as a dropdown, in the segments' border and type. */
+.settingSelect {
+  flex: none;
+  margin: 0;
+  padding: 4px 8px;
+  border: 1px solid var(--separator);
+  border-radius: 8px;
+  background: var(--background-primary);
+  color: inherit;
+  font: inherit;
+  font-size: var(--text-caption1); line-height: var(--leading-caption1); letter-spacing: var(--tracking-caption1);
+}
+.settingSelect:focus-visible {
+  outline: 2px solid var(--tint);
+  outline-offset: 1px;
+}
+.settingSelect:disabled { opacity: .5; cursor: default; }
 /* The New device form's Platform control: the full width, with room to tap. */
 .settingSegments--wide { width: 100%; }
 .settingSegments--wide .settingSegment { flex: 1; padding: 10px 12px; font-size: var(--text-callout); line-height: var(--leading-callout); letter-spacing: var(--tracking-callout); }

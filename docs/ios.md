@@ -46,6 +46,8 @@ and simcap has only been run against iPhones.
 | --- | --- |
 | Video | Honours `maxSize`: the longer side is scaled down, so a simulator uses about the same bandwidth as an Android device capped at 1080. |
 | Input | Taps, swipes, Home, Lock, app switcher (two Home presses) and typing, from the viewer and `/api/input`. Works with no viewer session open. |
+| Long press | `/api/input {"action":"longPress","x","y","ms"}` holds one finger still for `ms` and lifts it. 1000 ms opened a Home Screen icon's menu 3 times out of 3. The lift is sent even if the request is cancelled. |
+| Terminate | `/api/input {"action":"terminate","package"}` is `simctl terminate`. An installed app that is not running is a success; a bundle the simulator lacks is 404 `notInstalled`. |
 | Coordinates | `/api/input`, `/api/ui` and `/api/screenshot` use framebuffer pixels. Touches in the stream are scaled up for you. |
 | Two fingers | The stream turns a second finger into a two-point gesture, which zoomed a photo in Photos. `/api/input {"action":"pinch","x","y","scale"}` runs the same gesture, spreading over 30% to 60% of the screen's short side for a scale of 2. No rotation. |
 | Scroll | A wheel or trackpad scroll from a viewer drags one finger and lifts it when the deltas stop. A unit drags 14% of the screen's height. The finger lands only past about 20 points, so a nudge never taps. A trackpad's momentum carries it, so a flick ends without a second fling. At the edge it lifts and grips again where the scroll began. 3 units moved Settings' list 37% of the screen. |
@@ -153,6 +155,15 @@ Dropping an image on a text field in the viewer pastes it there. A photo or
 video dropped anywhere else goes to the device's library (Photos). Both are
 iOS-simulator behaviors. The routes and error codes are `POST /api/drop` and
 `POST /api/media` in `docs/agent-api.md`.
+
+### Text size, appearance and the status bar
+
+`/api/settings` on a booted simulator has `contentSize` (the twelve text
+sizes, AX1 to AX5 included), `darkMode`, and `pinnedStatusBar`, which pins
+the clock to 9:41 with full bars and battery for screenshots you will compare.
+The viewer's settings panel shows them, text size as a dropdown. They go
+through `simctl ui` and `simctl status_bar`, so a running app sees each change
+live (`docs/agent-api.md`, Device settings).
 
 ### An iPhone Duo
 

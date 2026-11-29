@@ -92,6 +92,24 @@ func (e *Emulator) Swipe(ctx context.Context, x1, y1, x2, y2 int, ms int) error 
 	return in.Swipe(ctx, x1, y1, x2, y2, ms)
 }
 
+func (e *Emulator) LongPress(ctx context.Context, x, y, ms int) error {
+	in, done, err := e.running()
+	if err != nil {
+		return err
+	}
+	defer done()
+	return in.LongPress(ctx, x, y, ms)
+}
+
+func (e *Emulator) Terminate(ctx context.Context, pkg string) error {
+	in, done, err := e.running()
+	if err != nil {
+		return err
+	}
+	defer done()
+	return in.Terminate(ctx, pkg)
+}
+
 func (e *Emulator) TypeText(ctx context.Context, s string) error {
 	in, done, err := e.running()
 	if err != nil {

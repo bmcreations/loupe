@@ -126,6 +126,19 @@ func TestParseCLIArgs(t *testing.T) {
 	if b, _ := json.Marshal(in); err != nil || string(b) != `{"steps":[{"action":"tap","x":0,"y":0}],"target":"avd:P"}` {
 		t.Errorf("sequence = %s, %v; want the steps decoded as JSON", b, err)
 	}
+	tap, _ := findCLICommand("tap")
+	in, err = parseCLIArgs(tap, tools["tap"], []string{"avd:P", "540", "1200", "--expect", `{"text":"Sign in"}`}, &cliGlobals{})
+	if b, _ := json.Marshal(in); err != nil || string(b) != `{"expect":{"text":"Sign in"},"target":"avd:P","x":540,"y":1200}` {
+		t.Errorf("tap --expect = %s, %v; want the match decoded as JSON", b, err)
+	}
+	scroll, _ := findCLICommand("scroll")
+	in, err = parseCLIArgs(scroll, tools["scroll"], []string{"avd:P", "down", "-find", `{"id":"save"}`}, &cliGlobals{})
+	if b, _ := json.Marshal(in); err != nil || string(b) != `{"direction":"down","find":{"id":"save"},"target":"avd:P"}` {
+		t.Errorf("scroll -find = %s, %v; want the match decoded as JSON", b, err)
+	}
+	if _, err := parseCLIArgs(tap, tools["tap"], []string{"avd:P", "1", "2", "--expect", "Sign in"}, &cliGlobals{}); err == nil {
+		t.Error("tap --expect with a bare word: no error")
+	}
 	launch, _ := findCLICommand("launch")
 	in, err = parseCLIArgs(launch, tools["launch"], []string{"sim:X", "com.example.app", "-args", "-flag", "-args", "two words", "-env", `{"APP_MODE":"bench"}`, "-relaunch"}, &cliGlobals{})
 	if b, _ := json.Marshal(in); err != nil || string(b) != `{"args":["-flag","two words"],"env":{"APP_MODE":"bench"},"package":"com.example.app","relaunch":true,"target":"sim:X"}` {

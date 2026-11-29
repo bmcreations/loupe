@@ -54,7 +54,7 @@ Common refusals on routes that change a device:
 | `GET`, `POST`, `DELETE /api/revyl`, `/api/revyl/account`, `GET /api/revyl/targets`, `GET /api/revyl/billing`, `POST /api/revyl/cli` | Revyl cloud devices on the user's account |
 | `GET /api/logcat` | Device log |
 | `GET /api/crashes` | Crash reports |
-| `GET`, `PUT /api/settings` | Device settings: dark mode, text size, reduce motion, posture, hinge angle, app language, location |
+| `GET`, `PUT /api/settings` | Device settings: dark mode, text size, reduce motion, posture, hinge angle, app language, location, a simulator's pinned status bar |
 | `GET`, `PUT`, `DELETE /api/presets`, `POST /api/presets/apply` | Named groups of device settings |
 | `GET`, `POST /api/clipboard` | Device clipboard |
 | `GET`, `POST /api/clipboard/shared` | Shared clipboard |
@@ -122,14 +122,16 @@ Body: `{"action": "...", ...}`. Field shapes are in `docs/api.schema.json`.
 
 | Action | Fields | Notes |
 |---|---|---|
-| `tap` | `x`, `y` or `match` | See Tap by selector. |
+| `tap` | `x`, `y` or `match`; `expect?` with `x`, `y` | See Tap by selector and Tap a point with expect. |
 | `swipe` | `x`, `y`, `x2`, `y2`, `ms` | |
+| `longPress` | `x`, `y` or `match`, `ms?` | See Long press. |
 | `scroll` | `direction`, `until?`, `find?`, `x?`, `y?`, `max?`, `ms?` | See Scroll. |
 | `text` | `text` | |
 | `key` | `keycode` | |
 | `button` | `button` | `back`, `home`, `lock` or `recents`. |
 | `pinch`, `rotate`, `reclaim`, `hardwareKeyboard` | see schema | |
 | `launch` | `package`, `activity?`, `with?`, `relaunch?`, `args?`, `env?` | See Launch. |
+| `terminate` | `package` | See Terminate. |
 | `openURL` | `url` | See Open a URL. |
 | `move` | `x`, `y` | Touches nothing. |
 | `wait` | `ms` or `match` | Touches nothing. |
@@ -221,6 +223,40 @@ Right after a push, a tap takes about 0.7s on a simulator and 1s on an
 emulator instead of being lost. On a screen that is not moving, the wait adds
 about 0.2s on a simulator and 0.25s on an emulator.
 
+#### Tap a point with expect
+
+`{"action":"tap","x":540,"y":1210,"expect":{"text":"Cancel"}}` taps the point
+only if the tap would reach a node `expect` names. A point read from an earlier
+dump or screenshot goes stale when the screen moves on, and a plain tap then
+lands on whatever is there now. With `expect` that tap is refused instead.
+
+The node a tap reaches is the deepest node holding the point that has an
+`id`, `text` or `desc` (the deepest of any kind when none has one); of
+overlapping siblings, the last in tree order, which is drawn on top. `expect`
+passes when that node or one of the nodes containing it matches, so a point on
+a cell's value label still passes an `expect` naming the cell. The root never
+counts: it holds every point, and on iOS it is the app, named after itself, so
+a stale point inside Settings would otherwise pass `{"text":"Settings"}`. A
+node holds the point when the point is inside its bounds, right and bottom
+edges excluded. Nodes with no area and nodes a simulator marks `occluded`
+never hold it.
+
+`expect` takes the `match` fields above (`id`, `text`, `desc`, `contains`,
+with the `text` to `desc` fallback applied to the nodes on that path) and
+`waitMs`, but no `index`, since it names the node under the point rather than
+picking one of several.
+
+| Status | `code` | Meaning |
+|---|---|---|
+| 409 | `expectMismatch` | The tap would reach no node `expect` names. `at` is the node it would reach (no children); when that is only the screen's root, the error says so. It is absent when nothing holds the point. Nothing was touched. |
+| 400 | | `expect` with `match`, on an action other than `tap`, with no `id`, `text` or `desc`, or with `index`. |
+| 501 | | The target has no view hierarchy to check it in. |
+
+The check runs before arbitration, as a match lookup does, and costs a full
+dump, or one every 50ms while `waitMs` lasts. When the target took input in the
+last 1s it first waits for the tree to hold still, on the terms a match that
+acts waits. The screen can still change between the check and the tap.
+
 #### Scroll
 
 `{"action":"scroll","direction":"up","until":"edge"}` scrolls a list to its
@@ -262,6 +298,43 @@ as no movement.
 answers with it, for 10 seconds unless the match sets `waitMs`. It is not
 arbitrated and not logged, so a held target does not refuse it. In a sequence
 it holds the next step until a screen has loaded.
+
+#### Long press
+
+`{"action":"longPress","x":540,"y":1200,"ms":1000}` puts one finger down,
+holds it still for `ms` (1000 when left out, at most 10000) and lifts it, in
+one request. It takes a `match` in place of `x` and `y`, as `tap` does. The
+request's timeout grows by the hold, so a long hold is not cut off.
+
+On a simulator the finger goes down and up through simcap, and the lift is
+sent even when the request is cancelled mid-hold, so no finger is left down.
+On Android it is `input swipe x y x y ms`.
+
+| Status | Meaning |
+|---|---|
+| 400 | `ms` is below 0 or above 10000. Checked before arbitration. |
+| 501 | The target has no way to hold a finger down. Checked before arbitration. |
+
+The event log draws it as a long press, the same kind a viewer's held finger
+makes. A screenshot or `/api/ui` from a second request during the hold sees
+the screen with the finger still down.
+
+#### Terminate
+
+`{"action":"terminate","package":"com.android.settings"}` stops an app. On a
+simulator `package` is the bundle ID and it runs `simctl terminate`; on
+Android it is `am force-stop`. An app that is installed and not running is a
+success, so a terminate before a clean launch never has to check first.
+
+| Status | `code` | Meaning |
+|---|---|---|
+| 400 | | The name fails launch's pattern check. Checked before arbitration. |
+| 404 | `notInstalled` | The app is not on the device. |
+| 501 | | The target cannot stop an app, such as a physical iPhone. Checked before arbitration. |
+| 502 | | Any other failure. |
+
+It is held like `launch`, since it takes the app off the screen, and like
+`launch` it is traced but not drawn on the event log.
 
 #### Launch
 
@@ -394,7 +467,9 @@ at the top level, where a single input would put them, and `steps` with each
 step's `status` and `body` up to and including it.
 
 A step that depends on an earlier step's screen should look for its node with
-a `wait`, or with `waitMs` on its own `match`.
+a `wait`, or with `waitMs` on its own `match`. A coordinate `tap` can carry
+`expect` instead, so the sequence stops at 409 `expectMismatch` rather than
+tapping the wrong screen.
 
 ### `POST /api/drop?target=<id>&x=<px>&y=<px>`
 
@@ -1020,6 +1095,35 @@ land; its own value never goes to the device.
   sent as the emulator's GPS fix. Android can't read the fix back, so
   `value` is the last one loupe set, or `null` before the first.
 
+#### Simulator text size, appearance and status bar
+
+A booted simulator has three rows. A shut-down one has no settings and is 501.
+
+| `id` | Type | Values |
+|---|---|---|
+| `contentSize` | `enum` | `extra-small`, `small`, `medium`, `large` (the default), `extra-large`, `extra-extra-large`, `extra-extra-extra-large`, then `accessibility-medium` through `accessibility-extra-extra-extra-large` (AX1 to AX5) |
+| `darkMode` | `bool` | `true` for the dark appearance |
+| `pinnedStatusBar` | `bool` | `true` pins the status bar to 9:41, full Wi-Fi and cellular bars and a charged battery; `false` clears it |
+
+- `contentSize` and `darkMode` are `simctl ui <udid> content_size` and
+  `appearance`. A running app gets the change live, the way it would from
+  Settings, so an app that follows Dynamic Type relays out without a relaunch.
+- `pinnedStatusBar` is `simctl status_bar <udid> override` and `clear`. It
+  reads `true` while any override is set, including one made outside loupe.
+  Pin it before screenshots you mean to compare, so the clock and battery
+  don't differ between them.
+- All three last only as long as the claim of the agent that set them. When
+  the claim ends (a release, a lapse, or another agent claiming after one),
+  each row the agent changed goes back to what it was before its first
+  change. A release and a new claim answer only once that's done, so the
+  next holder never starts at the last one's AX5. loupe notices a lapse on
+  the next call that names a target or lists claims, and the rows go back
+  then. A row someone has changed
+  since the agent last set it, in the viewer or the Simulator's own
+  Settings, is left as it is, and so is a change made without the claim.
+  The record is held in memory: a server restart while the claim is held
+  forgets it, and the rows stay as they are.
+
 #### Posture and hinge angle
 
 A foldable emulator (one whose `cmd device_state print-states` lists two or
@@ -1295,8 +1399,8 @@ finger down, a key, text, a scroll, or the viewer's own `/api/input`) holds it
 while a finger is down and for `humanHoldMs` (5000 by default, in the config
 file) after the last input.
 
-While held, an agent's `tap`, `swipe`, `pinch`, `text`, `key`, `button`,
-`rotate`, `reclaim`, `launch` or `openURL` answers 409 `code: "humanHeld"` with
+While held, an agent's `tap`, `swipe`, `longPress`, `pinch`, `text`, `key`,
+`button`, `rotate`, `reclaim`, `launch`, `terminate` or `openURL` answers 409 `code: "humanHeld"` with
 `retryAfterMs` and a `Retry-After` header, and nothing reaches the device.
 There is no override. Reads, `hardwareKeyboard` and `move` are never refused,
 and with no session open there is no hold.
@@ -1336,6 +1440,15 @@ agent sessions off one device. It is a lease:
 | `POST /api/claims?target=` | Claims the target for the caller (`X-Loupe-Agent`, `X-Loupe-Session`). A body `{"agent","session","link"}` may say the same. `link` is an https URL of at most 512 bytes. |
 | `DELETE /api/claims?target=` | Releases it. Someone else's needs `?force=1`, which is what the picker's Release sends. Works on a target that is no longer listed; `DELETE /api/devices` releases the device's claim itself. |
 | `GET /api/claims` | Lists claims. |
+
+A claim as any of these show it, and as `/api/targets` and a `claimedBy` 409
+show it, carries `idleMs` and `leaseExpiresAt`: the earliest the lease lapses
+if the holder makes no further call. While a boot holds the claim, `idleMs`
+reads 0 and `leaseExpiresAt` stays 10 minutes from now. An agent about to
+spend a while outside loupe, in `simctl`, raw `adb` or host-side work, can
+renew before `leaseExpiresAt` by posting its claim again. That keeps `since`,
+replaces `link` when the body has one, and answers with the new
+`leaseExpiresAt`.
 
 A claim also keeps an emulator awake. The idle pause and idle shutdown skip a
 claimed AVD (a claim restarts its idle clock, so the pause comes one

@@ -827,6 +827,10 @@
         "idleMs": {
           "type": "integer"
         },
+        "leaseExpiresAt": {
+          "format": "date-time",
+          "type": "string"
+        },
         "link": {
           "type": "string"
         },
@@ -854,7 +858,8 @@
       "required": [
         "target",
         "since",
-        "idleMs"
+        "idleMs",
+        "leaseExpiresAt"
       ],
       "type": "object"
     },
@@ -1187,6 +1192,16 @@
     },
     "httpapi.ErrorResponse": {
       "properties": {
+        "at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/target.Node"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "candidates": {
           "items": {
             "anyOf": [
@@ -1880,6 +1895,16 @@
               },
               "type": "object"
             },
+            "expect": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/target.Match"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "find": {
               "anyOf": [
                 {
@@ -2009,6 +2034,16 @@
               },
               "type": "object"
             },
+            "expect": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/target.Match"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "find": {
               "anyOf": [
                 {
@@ -2136,6 +2171,16 @@
                 "type": "string"
               },
               "type": "object"
+            },
+            "expect": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/target.Match"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             },
             "find": {
               "anyOf": [
@@ -2268,6 +2313,16 @@
               },
               "type": "object"
             },
+            "expect": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/target.Match"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "find": {
               "anyOf": [
                 {
@@ -2369,6 +2424,283 @@
           "additionalProperties": true,
           "properties": {
             "action": {
+              "const": "longPress"
+            },
+            "activity": {
+              "type": "string"
+            },
+            "args": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "button": {
+              "enum": [
+                "back",
+                "home",
+                "lock",
+                "recents"
+              ],
+              "type": "string"
+            },
+            "direction": {
+              "type": "string"
+            },
+            "env": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
+            },
+            "expect": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/target.Match"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "find": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/target.Match"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "keycode": {
+              "type": "integer"
+            },
+            "match": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/target.Match"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "max": {
+              "type": "integer"
+            },
+            "ms": {
+              "type": "integer"
+            },
+            "on": {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "package": {
+              "type": "string"
+            },
+            "relaunch": {
+              "type": "boolean"
+            },
+            "scale": {
+              "exclusiveMinimum": 0,
+              "type": "number"
+            },
+            "text": {
+              "type": "string"
+            },
+            "to": {
+              "anyOf": [
+                {
+                  "maximum": 3,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "until": {
+              "type": "string"
+            },
+            "url": {
+              "type": "string"
+            },
+            "with": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "x": {
+              "type": "integer"
+            },
+            "x2": {
+              "type": "integer"
+            },
+            "y": {
+              "type": "integer"
+            },
+            "y2": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "action",
+            "x",
+            "y"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": true,
+          "properties": {
+            "action": {
+              "const": "longPress"
+            },
+            "activity": {
+              "type": "string"
+            },
+            "args": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "button": {
+              "enum": [
+                "back",
+                "home",
+                "lock",
+                "recents"
+              ],
+              "type": "string"
+            },
+            "direction": {
+              "type": "string"
+            },
+            "env": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
+            },
+            "expect": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/target.Match"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "find": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/target.Match"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "keycode": {
+              "type": "integer"
+            },
+            "match": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/target.Match"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "max": {
+              "type": "integer"
+            },
+            "ms": {
+              "type": "integer"
+            },
+            "on": {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "package": {
+              "type": "string"
+            },
+            "relaunch": {
+              "type": "boolean"
+            },
+            "scale": {
+              "exclusiveMinimum": 0,
+              "type": "number"
+            },
+            "text": {
+              "type": "string"
+            },
+            "to": {
+              "anyOf": [
+                {
+                  "maximum": 3,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "until": {
+              "type": "string"
+            },
+            "url": {
+              "type": "string"
+            },
+            "with": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "x": {
+              "type": "integer"
+            },
+            "x2": {
+              "type": "integer"
+            },
+            "y": {
+              "type": "integer"
+            },
+            "y2": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "action",
+            "match"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": true,
+          "properties": {
+            "action": {
               "const": "text"
             },
             "activity": {
@@ -2397,6 +2729,16 @@
                 "type": "string"
               },
               "type": "object"
+            },
+            "expect": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/target.Match"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             },
             "find": {
               "anyOf": [
@@ -2526,6 +2868,16 @@
               },
               "type": "object"
             },
+            "expect": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/target.Match"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "find": {
               "anyOf": [
                 {
@@ -2653,6 +3005,16 @@
                 "type": "string"
               },
               "type": "object"
+            },
+            "expect": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/target.Match"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             },
             "find": {
               "anyOf": [
@@ -2782,6 +3144,16 @@
               },
               "type": "object"
             },
+            "expect": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/target.Match"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "find": {
               "anyOf": [
                 {
@@ -2909,6 +3281,16 @@
               },
               "type": "object"
             },
+            "expect": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/target.Match"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "find": {
               "anyOf": [
                 {
@@ -3035,6 +3417,16 @@
                 "type": "string"
               },
               "type": "object"
+            },
+            "expect": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/target.Match"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             },
             "find": {
               "anyOf": [
@@ -3164,6 +3556,154 @@
               },
               "type": "object"
             },
+            "expect": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/target.Match"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "find": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/target.Match"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "keycode": {
+              "type": "integer"
+            },
+            "match": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/target.Match"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "max": {
+              "type": "integer"
+            },
+            "ms": {
+              "type": "integer"
+            },
+            "on": {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "package": {
+              "type": "string"
+            },
+            "relaunch": {
+              "type": "boolean"
+            },
+            "scale": {
+              "exclusiveMinimum": 0,
+              "type": "number"
+            },
+            "text": {
+              "type": "string"
+            },
+            "to": {
+              "anyOf": [
+                {
+                  "maximum": 3,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "until": {
+              "type": "string"
+            },
+            "url": {
+              "type": "string"
+            },
+            "with": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "x": {
+              "type": "integer"
+            },
+            "x2": {
+              "type": "integer"
+            },
+            "y": {
+              "type": "integer"
+            },
+            "y2": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "action",
+            "package"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": true,
+          "properties": {
+            "action": {
+              "const": "terminate"
+            },
+            "activity": {
+              "type": "string"
+            },
+            "args": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "button": {
+              "enum": [
+                "back",
+                "home",
+                "lock",
+                "recents"
+              ],
+              "type": "string"
+            },
+            "direction": {
+              "type": "string"
+            },
+            "env": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
+            },
+            "expect": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/target.Match"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "find": {
               "anyOf": [
                 {
@@ -3292,6 +3832,16 @@
               },
               "type": "object"
             },
+            "expect": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/target.Match"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "find": {
               "anyOf": [
                 {
@@ -3419,6 +3969,16 @@
                 "type": "string"
               },
               "type": "object"
+            },
+            "expect": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/target.Match"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             },
             "find": {
               "anyOf": [
@@ -3549,6 +4109,16 @@
               },
               "type": "object"
             },
+            "expect": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/target.Match"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "find": {
               "anyOf": [
                 {
@@ -3677,6 +4247,16 @@
               },
               "type": "object"
             },
+            "expect": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/target.Match"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "find": {
               "anyOf": [
                 {
@@ -3804,6 +4384,16 @@
                 "type": "string"
               },
               "type": "object"
+            },
+            "expect": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/target.Match"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             },
             "find": {
               "anyOf": [

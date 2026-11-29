@@ -202,6 +202,17 @@ func (p *PeerTarget) Swipe(ctx context.Context, x1, y1, x2, y2 int, ms int) erro
 	return p.input(ctx, map[string]any{"action": "swipe", "x": x1, "y": y1, "x2": x2, "y2": y2, "ms": ms})
 }
 
+// LongPress implements LongPresser. The owner holds the finger, so a dropped
+// link still ends with the owner lifting it.
+func (p *PeerTarget) LongPress(ctx context.Context, x, y, ms int) error {
+	return p.input(ctx, map[string]any{"action": "longPress", "x": x, "y": y, "ms": ms})
+}
+
+// Terminate implements Terminator.
+func (p *PeerTarget) Terminate(ctx context.Context, app string) error {
+	return p.input(ctx, map[string]any{"action": "terminate", "package": app})
+}
+
 func (p *PeerTarget) TypeText(ctx context.Context, s string) error {
 	return p.input(ctx, map[string]any{"action": "text", "text": s})
 }

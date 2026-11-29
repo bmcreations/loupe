@@ -175,6 +175,48 @@ func TestPinchSpreadsAreFractionsOfTheShortSide(t *testing.T) {
 	}
 }
 
+func TestLongPressHoldsStillThenLifts(t *testing.T) {
+	bin, logPath := fakeSimcap(t)
+	in := &simInput{bin: bin, udid: "u"}
+	defer in.close()
+	s := &Simulator{}
+	s.inputOnce.Do(func() { s.in = in })
+	s.booted.Store(true)
+
+	began := time.Now()
+	if err := s.LongPress(context.Background(), 603, 1311, 200); err != nil {
+		t.Fatal(err)
+	}
+	if held := time.Since(began); held < 200*time.Millisecond {
+		t.Errorf("held %v, want at least 200ms", held)
+	}
+	got := strings.Join(commands(t, logPath), " ")
+	if want := "touch_down_603_1311 touch_up_603_1311"; got != want {
+		t.Errorf("sent %q, want %q", got, want)
+	}
+}
+
+// TestLongPressLiftsWhenTheRequestEnds pins that a hold cut short by its
+// request still lifts the finger, so the simulator is not left touched.
+func TestLongPressLiftsWhenTheRequestEnds(t *testing.T) {
+	bin, logPath := fakeSimcap(t)
+	in := &simInput{bin: bin, udid: "u"}
+	defer in.close()
+	s := &Simulator{}
+	s.inputOnce.Do(func() { s.in = in })
+	s.booted.Store(true)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	if err := s.LongPress(ctx, 10, 20, 5000); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("err = %v, want the request's deadline", err)
+	}
+	got := strings.Join(commands(t, logPath), " ")
+	if want := "touch_down_10_20 touch_up_10_20"; got != want {
+		t.Errorf("sent %q, want %q", got, want)
+	}
+}
+
 func TestAndroidKeycodesMapOntoIOS(t *testing.T) {
 	for code, want := range map[int32]iosKey{
 		3:   {button: "home"},
