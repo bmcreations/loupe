@@ -107,6 +107,11 @@ var simDisplayFields = []simDisplayField{
 	},
 }
 
+// ClaimScopedSettings implements target.ClaimScopedSettings: the display
+// settings, which a simulator keeps until something changes them back, so an
+// agent's AX5 or dark mode would otherwise outlast its claim.
+func (s *Simulator) ClaimScopedSettings() []string { return simDisplayIDs(simDisplayFields) }
+
 func simDisplayFieldByID(id string) (simDisplayField, bool) {
 	for _, f := range simDisplayFields {
 		if f.id == id {

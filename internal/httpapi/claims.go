@@ -213,6 +213,11 @@ type claimBook struct {
 	// records as its via. Two servers running at once cannot share one, and
 	// a restart with the same flags keeps it.
 	self string
+	// ended, when set, is called with mu held for each claim that lapses,
+	// whose target is dropped, or that another server's write ended. A release
+	// through this server does not call it. It must not block or call back
+	// into the book.
+	ended func(id string)
 }
 
 func newClaimBook(record func(map[string]any)) *claimBook {
@@ -338,6 +343,9 @@ func (b *claimBook) fold(f *claimFile, d claimData) {
 		inFile[sc.Target] = true
 		c := b.claims[sc.Target]
 		if c == nil || c.key() != key || !c.since.Equal(sc.Since) {
+			if c != nil && b.ended != nil {
+				b.ended(sc.Target)
+			}
 			c = &claim{session: sc.Session, since: sc.Since}
 			b.claims[sc.Target] = c
 		}
@@ -349,6 +357,9 @@ func (b *claimBook) fold(f *claimFile, d claimData) {
 	for id := range b.claims {
 		if b.fileFor(id) == f && !inFile[id] {
 			delete(b.claims, id)
+			if b.ended != nil {
+				b.ended(id)
+			}
 		}
 	}
 	for k := range b.lapsed {
@@ -460,6 +471,9 @@ func (b *claimBook) expire() bool {
 		delete(b.claims, id)
 		b.noteLapse(id, c.key())
 		b.trace(map[string]any{"action": "claimExpired", "target": id, "agent": c.agent, "session": c.session, "idleMs": now.Sub(c.seen).Milliseconds()})
+		if b.ended != nil {
+			b.ended(id)
+		}
 		dropped = true
 	}
 	return dropped
@@ -706,6 +720,9 @@ func (b *claimBook) drop(id, reason string) {
 		}
 		delete(b.claims, id)
 		b.trace(map[string]any{"action": "release", "target": id, "agent": c.agent, "session": c.session, "reason": reason})
+		if b.ended != nil {
+			b.ended(id)
+		}
 		return true
 	})
 }
@@ -1096,6 +1113,8 @@ func (s *Server) handleClaims(w http.ResponseWriter, r *http.Request) {
 	// a paused VM hangs. Best effort; the pause pass never starts on a claimed
 	// emulator, so a failed resume is not a claim failure.
 	s.mgr.WakeEmulator(r.Context(), id)
+	// A claim that lapsed before this one left its settings to put back.
+	s.settleSettings(id)
 	if sess, ok := s.mgr.Session(id); ok {
 		if since, ok := sess.SinceHumanInput(); ok {
 			ms := since.Milliseconds()
@@ -1126,6 +1145,7 @@ func (s *Server) releaseClaim(w http.ResponseWriter, r *http.Request, id string)
 		return
 	}
 	if released {
+		s.settleSettings(id)
 		if sess, ok := s.mgr.Session(id); ok {
 			sess.AgentGone(gone)
 		}

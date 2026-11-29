@@ -96,6 +96,13 @@ type DeviceSettings interface {
 	ApplySettings(ctx context.Context, changes map[string]any) (failed, notRestored []string, err error)
 }
 
+// ClaimScopedSettings is a DeviceSettings target whose listed settings last
+// only as long as the claim of the agent that changed them: when that claim
+// ends, each one goes back to what it was before the claim first changed it.
+type ClaimScopedSettings interface {
+	ClaimScopedSettings() []string
+}
+
 func ptr(f float64) *float64 { return &f }
 
 // RejectPostureWithHinge refuses a PUT that sets posture and hingeAngle at
