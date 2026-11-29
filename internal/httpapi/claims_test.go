@@ -489,6 +489,36 @@ func TestAHoldKeepsTheClaimOnEveryServer(t *testing.T) {
 	}
 }
 
+// leaseExpiresAt counts from the holder's last call, claiming again renews
+// it without moving since, and a hold keeps it a whole lease from now until
+// the hold's end renews it.
+func TestLeaseExpiresAtFollowsTheHoldersLastCall(t *testing.T) {
+	a, _, now, _ := twoServers(t)
+	start := *now
+	if got, _, _ := a.take("avd:x", "claude", "s1", ""); !got.LeaseExpiresAt.Equal(start.Add(claimLease)) {
+		t.Fatalf("new claim expires %v, want %v", got.LeaseExpiresAt, start.Add(claimLease))
+	}
+	*now = now.Add(4 * time.Minute)
+	if got := a.list(); len(got) != 1 || !got[0].LeaseExpiresAt.Equal(start.Add(claimLease)) {
+		t.Fatalf("listing 4 minutes in: %+v, want it still expiring %v", got, start.Add(claimLease))
+	}
+	got, _, _ := a.take("avd:x", "claude", "s1", "")
+	if !got.LeaseExpiresAt.Equal(now.Add(claimLease)) || !got.Since.Equal(start) {
+		t.Fatalf("claiming again: expires %v since %v, want %v and %v", got.LeaseExpiresAt, got.Since, now.Add(claimLease), start)
+	}
+	unhold, _ := a.hold("avd:x", "claude", "s1")
+	*now = now.Add(claimLease + time.Minute)
+	if got := a.list(); len(got) != 1 || !got[0].LeaseExpiresAt.Equal(now.Add(claimLease)) {
+		t.Fatalf("during a hold: %+v, want it expiring a lease from now, %v", got, now.Add(claimLease))
+	}
+	unhold()
+	ended := *now
+	*now = now.Add(time.Minute)
+	if got := a.list(); len(got) != 1 || !got[0].LeaseExpiresAt.Equal(ended.Add(claimLease)) {
+		t.Fatalf("after the hold: %+v, want it expiring %v", got, ended.Add(claimLease))
+	}
+}
+
 // A server that dies mid-boot holds the device on the others no longer than
 // a boot could have run.
 func TestAHoldFromADeadServerEnds(t *testing.T) {

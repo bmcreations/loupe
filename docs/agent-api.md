@@ -1305,6 +1305,15 @@ agent sessions off one device. It is a lease:
 | `DELETE /api/claims?target=` | Releases it. Someone else's needs `?force=1`, which is what the picker's Release sends. Works on a target that is no longer listed; `DELETE /api/devices` releases the device's claim itself. |
 | `GET /api/claims` | Lists claims. |
 
+A claim as any of these show it, and as `/api/targets` and a `claimedBy` 409
+show it, carries `idleMs` and `leaseExpiresAt`: the earliest the lease lapses
+if the holder makes no further call. While a boot holds the claim, `idleMs`
+reads 0 and `leaseExpiresAt` stays 10 minutes from now. An agent about to
+spend a while outside loupe, in `simctl`, raw `adb` or host-side work, can
+renew before `leaseExpiresAt` by posting its claim again. That keeps `since`,
+replaces `link` when the body has one, and answers with the new
+`leaseExpiresAt`.
+
 A claim also keeps an emulator awake. The idle pause and idle shutdown skip a
 claimed AVD (a claim restarts its idle clock, so the pause comes one
 `emulatorPauseSec` after the claim lapses), and taking a claim resumes an
