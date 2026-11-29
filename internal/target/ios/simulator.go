@@ -136,6 +136,9 @@ type Simulator struct {
 	// sent (simposture.go).
 	hinge     target.HingeCoalescer
 	hingeSent simHinge
+	// displayMu serializes display-setting writes, so one call's rollback
+	// never restores over another's change (simsettings.go).
+	displayMu sync.Mutex
 	// panelsRead is set once Describe has started the capabilities.plist
 	// read, so a single-panel device type is read once, not every listing.
 	panelsRead atomic.Bool

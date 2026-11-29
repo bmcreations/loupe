@@ -31,6 +31,9 @@ const (
 	// SettingEnum is a setting whose Value is one of Options: posture, on a
 	// foldable emulator or an iPhone Duo.
 	SettingEnum SettingType = "enum"
+	// SettingBool is a setting whose Value is true or false: darkMode, on an
+	// emulator or a simulator.
+	SettingBool SettingType = "bool"
 )
 
 // Setting is one device-wide accessibility or display toggle, reported the

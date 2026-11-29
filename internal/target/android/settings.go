@@ -16,7 +16,7 @@ import (
 )
 
 const (
-	SettingBool target.SettingType = "bool"
+	SettingBool = target.SettingBool
 	// SettingPoint is a setting whose Value is a Point, or null when it
 	// isn't known: location, on an emulator.
 	SettingPoint target.SettingType = "point"
