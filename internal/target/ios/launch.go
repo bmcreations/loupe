@@ -45,6 +45,37 @@ func (s *Simulator) Launch(ctx context.Context, bundle, activity string) (*targe
 	return &target.LaunchResult{}, nil
 }
 
+// Terminate implements target.Terminator with `simctl terminate`. simctl
+// exits 3, "found nothing to terminate", both for an app that is not running
+// and for one that is not installed, so the app's container tells the two
+// apart: the first is success and the second is ErrAppNotInstalled.
+func (s *Simulator) Terminate(ctx context.Context, bundle string) error {
+	if err := s.CheckLaunch(bundle, ""); err != nil {
+		return err
+	}
+	if err := s.requireBooted(); err != nil {
+		return err
+	}
+	out, err := exec.CommandContext(ctx, "xcrun", "simctl", "terminate", s.UDID(), bundle).CombinedOutput()
+	if err == nil {
+		return nil
+	}
+	if !nothingToTerminate(err) || ctx.Err() != nil {
+		return fmt.Errorf("simctl terminate %s: %w: %s", bundle, err, strings.TrimSpace(string(out)))
+	}
+	if appContainerMissing(exec.CommandContext(ctx, "xcrun", "simctl", "get_app_container", s.UDID(), bundle).Run()) && ctx.Err() == nil {
+		return fmt.Errorf("%w: %s", target.ErrAppNotInstalled, bundle)
+	}
+	return nil
+}
+
+// nothingToTerminate reports whether `simctl terminate` failed with exit
+// status 3 (ESRCH), its answer when no process of the app is running.
+func nothingToTerminate(err error) bool {
+	var exit *exec.ExitError
+	return errors.As(err, &exit) && exit.ExitCode() == 3
+}
+
 // launchFailed words a failed `simctl launch` of bundle.
 func (s *Simulator) launchFailed(ctx context.Context, bundle string, out []byte, err error) error {
 	// simctl's error for a missing app is FBSOpenApplicationService code

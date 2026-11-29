@@ -123,12 +123,14 @@ Body: `{"action": "...", ...}`. Field shapes are in `docs/api.schema.json`.
 |---|---|---|
 | `tap` | `x`, `y` or `match` | See Tap by selector. |
 | `swipe` | `x`, `y`, `x2`, `y2`, `ms` | |
+| `longPress` | `x`, `y` or `match`, `ms?` | See Long press. |
 | `scroll` | `direction`, `until?`, `find?`, `x?`, `y?`, `max?`, `ms?` | See Scroll. |
 | `text` | `text` | |
 | `key` | `keycode` | |
 | `button` | `button` | `back`, `home`, `lock` or `recents`. |
 | `pinch`, `rotate`, `reclaim`, `hardwareKeyboard` | see schema | |
 | `launch` | `package`, `activity?`, `with?` | See Launch. |
+| `terminate` | `package` | See Terminate. |
 | `openURL` | `url` | See Open a URL. |
 | `move` | `x`, `y` | Touches nothing. |
 | `wait` | `ms` or `match` | Touches nothing. |
@@ -261,6 +263,43 @@ as no movement.
 answers with it, for 10 seconds unless the match sets `waitMs`. It is not
 arbitrated and not logged, so a held target does not refuse it. In a sequence
 it holds the next step until a screen has loaded.
+
+#### Long press
+
+`{"action":"longPress","x":540,"y":1200,"ms":1000}` puts one finger down,
+holds it still for `ms` (1000 when left out, at most 10000) and lifts it, in
+one request. It takes a `match` in place of `x` and `y`, as `tap` does. The
+request's timeout grows by the hold, so a long hold is not cut off.
+
+On a simulator the finger goes down and up through simcap, and the lift is
+sent even when the request is cancelled mid-hold, so no finger is left down.
+On Android it is `input swipe x y x y ms`.
+
+| Status | Meaning |
+|---|---|
+| 400 | `ms` is below 0 or above 10000. Checked before arbitration. |
+| 501 | The target has no way to hold a finger down. Checked before arbitration. |
+
+The event log draws it as a long press, the same kind a viewer's held finger
+makes. A screenshot or `/api/ui` from a second request during the hold sees
+the screen with the finger still down.
+
+#### Terminate
+
+`{"action":"terminate","package":"com.android.settings"}` stops an app. On a
+simulator `package` is the bundle ID and it runs `simctl terminate`; on
+Android it is `am force-stop`. An app that is installed and not running is a
+success, so a terminate before a clean launch never has to check first.
+
+| Status | `code` | Meaning |
+|---|---|---|
+| 400 | | The name fails launch's pattern check. Checked before arbitration. |
+| 404 | `notInstalled` | The app is not on the device. |
+| 501 | | The target cannot stop an app, such as a physical iPhone. Checked before arbitration. |
+| 502 | | Any other failure. |
+
+It is held like `launch`, since it takes the app off the screen, and like
+`launch` it is traced but not drawn on the event log.
 
 #### Launch
 
@@ -1234,8 +1273,8 @@ finger down, a key, text, a scroll, or the viewer's own `/api/input`) holds it
 while a finger is down and for `humanHoldMs` (5000 by default, in the config
 file) after the last input.
 
-While held, an agent's `tap`, `swipe`, `pinch`, `text`, `key`, `button`,
-`rotate`, `reclaim`, `launch` or `openURL` answers 409 `code: "humanHeld"` with
+While held, an agent's `tap`, `swipe`, `longPress`, `pinch`, `text`, `key`,
+`button`, `rotate`, `reclaim`, `launch`, `terminate` or `openURL` answers 409 `code: "humanHeld"` with
 `retryAfterMs` and a `Retry-After` header, and nothing reaches the device.
 There is no override. Reads, `hardwareKeyboard` and `move` are never refused,
 and with no session open there is no hold.

@@ -71,6 +71,15 @@ func (t *Device) Swipe(ctx context.Context, x1, y1, x2, y2, ms int) error {
 		strconv.Itoa(x2), strconv.Itoa(y2), strconv.Itoa(ms))
 }
 
+// LongPress implements target.LongPresser as a swipe that starts and ends on
+// one point. `input swipe` holds the finger down for its duration and stays
+// inside the touch slop, which is what a long-press detector waits for.
+func (t *Device) LongPress(ctx context.Context, x, y, ms int) error {
+	return t.touchInput(ctx, "swipe",
+		strconv.Itoa(x), strconv.Itoa(y),
+		strconv.Itoa(x), strconv.Itoa(y), strconv.Itoa(ms))
+}
+
 // TypeText goes through an open stream's control socket when there is one,
 // and through `adb shell input text` when there is not. Both type through
 // the virtual keyboard's key-character map, so they accept the same
