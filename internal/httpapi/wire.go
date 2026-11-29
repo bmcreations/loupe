@@ -137,6 +137,11 @@ const ErrCodeNotInstalled = "notInstalled"
 // named.
 const ErrCodeNoLaunchActivity = "noLaunchActivity"
 
+// ErrCodeAppNotRunning is GET /api/app?app=<name> for an app with no
+// process on the target: a 409, since launching it is what changes the
+// answer.
+const ErrCodeAppNotRunning = "appNotRunning"
+
 // ErrCodeNoSuchActivity is the launch action's 404 when the named activity
 // is not one the package declares.
 const ErrCodeNoSuchActivity = "noSuchActivity"

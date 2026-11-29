@@ -70,7 +70,7 @@ func (s *Simulator) LaunchWith(ctx context.Context, bundle, activity string, ext
 	if file != "" {
 		s.noteShimmed(bundle, pid)
 	}
-	res := &target.LaunchWithResult{Relaunched: running}
+	res := &target.LaunchWithResult{LaunchResult: target.LaunchResult{PID: pid}, Relaunched: running}
 	for _, e := range exts {
 		res.With = append(res.With, target.LaunchedExtension{Name: e.Name, PID: pid})
 	}

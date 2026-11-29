@@ -43,6 +43,7 @@ var cliCommands = []cliCommand{
 	{"key", "key", []string{"target", "keycode"}},
 	{"button", "button", []string{"target", "button"}},
 	{"launch", "launch", []string{"target", "package"}},
+	{"app-pid", "app_pid", []string{"target", "app"}},
 	{"open", "open_url", []string{"target", "url"}},
 	{"sequence", "sequence", []string{"target", "steps"}},
 	{"logcat", "logcat", []string{"target"}},

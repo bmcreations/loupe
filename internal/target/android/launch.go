@@ -88,7 +88,28 @@ func launchAndroid(ctx context.Context, sh shellFunc, pkg, activity string) (*ta
 		}
 	}
 	out, err := sh(ctx, "am", "start", "-W", "-n", shellQuote(component))
-	return parseAmStart(component, out, err)
+	res, err := parseAmStart(component, out, err)
+	if err != nil {
+		return nil, err
+	}
+	// The launch stands whatever pidof says; a pid it cannot give is 0.
+	res.PID = parsePidof(sh(ctx, "pidof", shellQuote(pkg)))
+	return res, nil
+}
+
+// parsePidof is the first pid `pidof` printed, or 0 when it printed none.
+// A package's main process is named exactly the package, so its other
+// processes (pkg:remote) do not match.
+func parsePidof(out string, _ error) int {
+	f := strings.Fields(out)
+	if len(f) == 0 {
+		return 0
+	}
+	pid, err := strconv.Atoi(f[0])
+	if err != nil {
+		return 0
+	}
+	return pid
 }
 
 // parseResolveActivity reads the component from `resolve-activity --brief`,

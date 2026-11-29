@@ -33,7 +33,7 @@ func (f *launchTarget) Launch(ctx context.Context, pkg, activity string) (*targe
 	if f.launchErr != nil {
 		return nil, f.launchErr
 	}
-	return &target.LaunchResult{Activity: pkg + "/.MainActivity"}, nil
+	return &target.LaunchResult{Activity: pkg + "/.MainActivity", PID: 4242}, nil
 }
 
 func (f *launchTarget) CheckLaunch(pkg, activity string) error {
@@ -82,6 +82,13 @@ func TestLaunchActionOpensThePackage(t *testing.T) {
 	}
 	if len(f.launched) != 1 || f.launched[0] != "com.example.app" || f.gotActivity != ".Settings" {
 		t.Errorf("launched %v activity %q", f.launched, f.gotActivity)
+	}
+	var resp InputResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if resp.PID != 4242 {
+		t.Errorf("pid = %d, want the launched process's 4242", resp.PID)
 	}
 }
 

@@ -392,6 +392,9 @@ type InputResponse struct {
 	// did.
 	Relaunched bool                       `json:"relaunched,omitempty"`
 	With       []target.LaunchedExtension `json:"with,omitempty"`
+	// PID is a launch's app process ID on the target, absent where the
+	// target could not tell it.
+	PID int `json:"pid,omitempty"`
 }
 
 // validateInputRequest checks that body -- the raw request bytes, decoded
@@ -622,6 +625,8 @@ func (s *Server) handleInput(w http.ResponseWriter, r *http.Request) {
 	var extra map[string]any
 	// launched is a launch with extensions' result.
 	var launched *target.LaunchWithResult
+	// launchPID is a launch's app process ID, 0 where the target cannot tell.
+	var launchPID int
 	switch req.Action {
 	case "tap", "swipe", "text", "key", "button":
 		// All five need an Actuator: tap/swipe/text/key run one of its
@@ -778,6 +783,7 @@ func (s *Server) handleInput(w http.ResponseWriter, r *http.Request) {
 			var res *target.LaunchResult
 			if launched != nil {
 				res = &launched.LaunchResult
+				launchPID = res.PID
 			}
 			extra = launchWithTrace(launchTrace(req.Package, req.Activity, res, began), req.With, launched)
 			if lerr != nil {
@@ -794,6 +800,9 @@ func (s *Server) handleInput(w http.ResponseWriter, r *http.Request) {
 		var res *target.LaunchResult
 		res, err = ln.Launch(ctx, req.Package, req.Activity)
 		extra = launchTrace(req.Package, req.Activity, res, began)
+		if res != nil {
+			launchPID = res.PID
+		}
 		if errors.Is(err, target.ErrBadLaunchName) {
 			s.traceInputWith(r, t.ID(), req.Action, c, err, extra)
 			writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: err.Error()})
@@ -889,7 +898,7 @@ func (s *Server) handleInput(w http.ResponseWriter, r *http.Request) {
 		s.inputs.touch(t.ID(), time.Now())
 	}
 	s.agentActed(t.ID(), req.Action, c)
-	resp := InputResponse{OK: true, Matched: matched}
+	resp := InputResponse{OK: true, Matched: matched, PID: launchPID}
 	if launched != nil {
 		resp.Relaunched, resp.With = launched.Relaunched, launched.With
 	}
@@ -1466,6 +1475,7 @@ type InstallResponse struct {
 type LaunchResponse struct {
 	OK           bool   `json:"ok"`
 	Activity     string `json:"activity,omitempty"`
+	PID          int    `json:"pid,omitempty"`
 	Error        string `json:"error,omitempty"`
 	Code         string `json:"code,omitempty"`
 	RetryAfterMs int64  `json:"retryAfterMs,omitempty"`
@@ -1889,7 +1899,7 @@ func (s *Server) launchInstalled(r *http.Request, t target.Target, pkg, pkgErr s
 	}
 	s.inputs.touch(t.ID(), time.Now())
 	s.agentActed(t.ID(), "launch", c)
-	out.OK, out.Activity = true, res.Activity
+	out.OK, out.Activity, out.PID = true, res.Activity, res.PID
 	return out
 }
 
@@ -2293,6 +2303,9 @@ func launchTrace(pkg, activity string, res *target.LaunchResult, began time.Time
 	}
 	if res != nil && res.Activity != "" {
 		rec["started"] = res.Activity
+	}
+	if res != nil && res.PID != 0 {
+		rec["pid"] = res.PID
 	}
 	if res != nil && res.TimedOut {
 		rec["timedOut"] = true

@@ -27,6 +27,7 @@ const (
 const (
 	resolveCmd = "cmd package resolve-activity --brief -c android.intent.category.LAUNCHER 'com.android.settings'"
 	amCmd      = "am start -W -n 'com.android.settings/.Settings'"
+	pidofCmd   = "pidof 'com.android.settings'"
 )
 
 func TestLaunchAndroid(t *testing.T) {
@@ -37,15 +38,18 @@ func TestLaunchAndroid(t *testing.T) {
 		wantErr  error
 		wantMsg  string
 		wantAct  string
+		wantPID  int
 		wantCmds []string
 	}{
 		{
 			name:     "launcher activity",
-			answers:  map[string]string{resolveCmd: resolveSettings, amCmd: amStartCold},
+			answers:  map[string]string{resolveCmd: resolveSettings, amCmd: amStartCold, pidofCmd: "4127\n"},
 			wantAct:  "com.android.settings/.homepage.SettingsHomepageActivity",
-			wantCmds: []string{resolveCmd, amCmd},
+			wantPID:  4127,
+			wantCmds: []string{resolveCmd, amCmd, pidofCmd},
 		},
 		{
+			// The launch stands when pidof prints nothing; its pid is 0.
 			name:    "already in front is success",
 			answers: map[string]string{resolveCmd: resolveSettings, amCmd: amStartFront},
 			wantAct: "com.android.settings/.homepage.SettingsHomepageActivity",
@@ -71,7 +75,7 @@ func TestLaunchAndroid(t *testing.T) {
 			activity: ".Settings",
 			answers:  map[string]string{amCmd: amStartCold},
 			wantAct:  "com.android.settings/.homepage.SettingsHomepageActivity",
-			wantCmds: []string{amCmd},
+			wantCmds: []string{amCmd, pidofCmd},
 		},
 		{
 			// Older devices exit 0 after the Error line, so it decides.
@@ -99,6 +103,9 @@ func TestLaunchAndroid(t *testing.T) {
 				}
 				if res.Activity != tc.wantAct {
 					t.Errorf("Activity = %q, want %q", res.Activity, tc.wantAct)
+				}
+				if res.PID != tc.wantPID {
+					t.Errorf("PID = %d, want %d", res.PID, tc.wantPID)
 				}
 			}
 			if tc.wantCmds != nil && strings.Join(f.calls, "\n") != strings.Join(tc.wantCmds, "\n") {
@@ -210,5 +217,22 @@ func TestAAPT2BinaryPicksTheNewestBuildTools(t *testing.T) {
 func TestAPKPackageWithoutAAPT2(t *testing.T) {
 	if _, err := APKPackage(context.Background(), "", "x.apk"); err == nil {
 		t.Error("no aapt2 read a package")
+	}
+}
+
+func TestParsePidof(t *testing.T) {
+	for _, tc := range []struct {
+		out  string
+		err  error
+		want int
+	}{
+		{"4127\n", nil, 4127},
+		{"4127 4130\n", nil, 4127},
+		{"", errors.New("exit status 1"), 0},
+		{"pidof: not found\n", nil, 0},
+	} {
+		if got := parsePidof(tc.out, tc.err); got != tc.want {
+			t.Errorf("parsePidof(%q) = %d, want %d", tc.out, got, tc.want)
+		}
 	}
 }

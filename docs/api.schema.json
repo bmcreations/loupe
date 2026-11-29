@@ -75,6 +75,9 @@
     "GET /api/app": {
       "$ref": "#/$defs/target.App"
     },
+    "GET /api/app ?app=": {
+      "$ref": "#/$defs/httpapi.AppPIDResponse"
+    },
     "GET /api/auth": {
       "$ref": "#/$defs/httpapi.AuthResponse"
     },
@@ -705,6 +708,21 @@
         "canInstall",
         "installing",
         "adbInstalled"
+      ],
+      "type": "object"
+    },
+    "httpapi.AppPIDResponse": {
+      "properties": {
+        "app": {
+          "type": "string"
+        },
+        "pid": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "app",
+        "pid"
       ],
       "type": "object"
     },
@@ -3662,6 +3680,9 @@
         "ok": {
           "type": "boolean"
         },
+        "pid": {
+          "type": "integer"
+        },
         "region": {
           "anyOf": [
             {
@@ -3783,6 +3804,9 @@
         },
         "ok": {
           "type": "boolean"
+        },
+        "pid": {
+          "type": "integer"
         },
         "retryAfterMs": {
           "type": "integer"
