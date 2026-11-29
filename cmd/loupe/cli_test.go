@@ -139,6 +139,11 @@ func TestParseCLIArgs(t *testing.T) {
 	if _, err := parseCLIArgs(tap, tools["tap"], []string{"avd:P", "1", "2", "--expect", "Sign in"}, &cliGlobals{}); err == nil {
 		t.Error("tap --expect with a bare word: no error")
 	}
+	launch, _ := findCLICommand("launch")
+	in, err = parseCLIArgs(launch, tools["launch"], []string{"sim:X", "com.example.app", "-args", "-flag", "-args", "two words", "-env", `{"APP_MODE":"bench"}`, "-relaunch"}, &cliGlobals{})
+	if b, _ := json.Marshal(in); err != nil || string(b) != `{"args":["-flag","two words"],"env":{"APP_MODE":"bench"},"package":"com.example.app","relaunch":true,"target":"sim:X"}` {
+		t.Errorf("launch = %s, %v; want args repeated, env decoded as JSON", b, err)
+	}
 	for _, bad := range [][]string{{"avd:P"}, {"avd:P", "[{"}, {"avd:P", "@/nonexistent/steps.json"}} {
 		var g cliGlobals
 		if _, err := parseCLIArgs(seq, tools["sequence"], bad, &g); err == nil {

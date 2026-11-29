@@ -130,7 +130,7 @@ Body: `{"action": "...", ...}`. Field shapes are in `docs/api.schema.json`.
 | `key` | `keycode` | |
 | `button` | `button` | `back`, `home`, `lock` or `recents`. |
 | `pinch`, `rotate`, `reclaim`, `hardwareKeyboard` | see schema | |
-| `launch` | `package`, `activity?`, `with?` | See Launch. |
+| `launch` | `package`, `activity?`, `with?`, `relaunch?`, `args?`, `env?` | See Launch. |
 | `terminate` | `package` | See Terminate. |
 | `openURL` | `url` | See Open a URL. |
 | `move` | `x`, `y` | Touches nothing. |
@@ -388,6 +388,36 @@ in [extensions.md](extensions.md).
 
 The other launch statuses above apply as well. The trace record adds `with`,
 and `relaunched` when it is true.
+
+`relaunch`, `args` and `env` start a new process rather than bringing a
+running one to the front:
+
+```
+POST /api/input?target=sim:<udid>
+{"action":"launch","package":"com.example.app","args":["-flag","1"],"env":{"APP_MODE":"bench"}}
+
+{"ok":true,"pid":4242,"relaunched":true}
+```
+
+- `relaunch: true` stops the app first if it is running. On a simulator that
+  is `simctl launch --terminate-running-process`, on Android `am start -S`.
+- `args` are the app's process arguments, each its own argv entry, at most 64
+  of 1 KiB each. Simulator only.
+- `env` is set in the app's environment by the rules an extension's env
+  follows (Launch-time injection in [extensions.md](extensions.md)): keys in
+  capitals, no `LOUPE_CAMERA_FILE`, and `DYLD_INSERT_LIBRARIES` joins the
+  camera shim's. Simulator only.
+
+Either of `args` and `env` implies `relaunch`, since a running process never
+sees them. `"relaunched": true` says a running process was stopped.
+
+| Status | Meaning |
+|---|---|
+| 400 | `args` or `env` on Android, an arg or env key that fails its check, or any of the three with `with`. Checked before arbitration. |
+| 501 | The target cannot launch with them, such as a physical iPhone. |
+
+The trace record adds `args` (the count), `envKeys`, `relaunch` and
+`relaunched`, never an arg or an env value.
 
 #### Open a URL
 

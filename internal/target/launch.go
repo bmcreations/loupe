@@ -3,6 +3,8 @@ package target
 import (
 	"context"
 	"errors"
+	"fmt"
+	"strings"
 )
 
 // Launcher is implemented by targets that can open an installed app.
@@ -39,4 +41,63 @@ var (
 	// ErrBadLaunchName is a package, bundle ID or activity that failed its
 	// pattern check, so nothing was sent to the target.
 	ErrBadLaunchName = errors.New("bad launch name")
+	// ErrBadLaunchOptions is launch arguments, environment or relaunch that
+	// failed a check or that the target cannot take, so nothing was sent to
+	// the target.
+	ErrBadLaunchOptions = errors.New("bad launch options")
 )
+
+// LaunchOptions is what a launch asks for beyond the app's name.
+type LaunchOptions struct {
+	// Args are the app's process arguments, each its own argv entry.
+	Args []string
+	// Env is set in the app's environment, by the rules an extension's env
+	// follows (docs/extensions.md, "Launch-time injection").
+	Env map[string]string
+	// Relaunch stops a running app first, so the launch starts a new
+	// process rather than bringing the running one to the front.
+	Relaunch bool
+}
+
+// Empty reports whether o asks for nothing beyond a plain launch.
+func (o LaunchOptions) Empty() bool {
+	return len(o.Args) == 0 && len(o.Env) == 0 && !o.Relaunch
+}
+
+const (
+	maxLaunchArgs   = 64
+	maxLaunchArgLen = 1024
+)
+
+// Check validates o with no I/O. Errors wrap ErrBadLaunchOptions.
+func (o LaunchOptions) Check() error {
+	if len(o.Args) > maxLaunchArgs {
+		return fmt.Errorf("%w: %d args, at most %d", ErrBadLaunchOptions, len(o.Args), maxLaunchArgs)
+	}
+	for i, a := range o.Args {
+		if len(a) > maxLaunchArgLen {
+			return fmt.Errorf("%w: arg %d is %d bytes, at most %d", ErrBadLaunchOptions, i, len(a), maxLaunchArgLen)
+		}
+		if strings.ContainsRune(a, 0) {
+			return fmt.Errorf("%w: arg %d holds a NUL", ErrBadLaunchOptions, i)
+		}
+	}
+	if err := checkLaunchEnv(o.Env); err != nil {
+		// The rules are an extension's, but the env is the request's own.
+		return fmt.Errorf("%w: %s", ErrBadLaunchOptions, strings.TrimPrefix(err.Error(), ErrBadLaunchSpec.Error()+": "))
+	}
+	return nil
+}
+
+// OptionLauncher is implemented by launchers that can start an app with
+// LaunchOptions.
+type OptionLauncher interface {
+	// CheckLaunchOptions is LaunchWithOptions' check of o alone, with no
+	// I/O, so options the target cannot take are a 400 before
+	// arbitration. It wraps ErrBadLaunchOptions.
+	CheckLaunchOptions(o LaunchOptions) error
+
+	// LaunchWithOptions opens app as Launch does, with o. relaunched says
+	// a running process was stopped first.
+	LaunchWithOptions(ctx context.Context, app, activity string, o LaunchOptions) (res *LaunchResult, relaunched bool, err error)
+}

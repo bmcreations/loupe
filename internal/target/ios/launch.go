@@ -91,6 +91,64 @@ func (s *Simulator) launchFailed(ctx context.Context, bundle string, out []byte,
 	return fmt.Errorf("simctl launch %s: %w: %s", bundle, err, strings.TrimSpace(string(out)))
 }
 
+// CheckLaunchOptions implements target.OptionLauncher: a simulator takes
+// args, env and relaunch.
+func (s *Simulator) CheckLaunchOptions(o target.LaunchOptions) error { return o.Check() }
+
+// LaunchWithOptions implements target.OptionLauncher. Any option starts a
+// new process, terminating a running one first: simctl only brings a
+// running app to the front, and that process never sees the arguments or
+// the environment. The camera shim rides along when an image is staged, as
+// it does for a launch with extensions.
+func (s *Simulator) LaunchWithOptions(ctx context.Context, bundle, activity string, o target.LaunchOptions) (*target.LaunchResult, bool, error) {
+	if err := s.CheckLaunch(bundle, activity); err != nil {
+		return nil, false, err
+	}
+	if err := o.Check(); err != nil {
+		return nil, false, err
+	}
+	if o.Empty() {
+		res, err := s.Launch(ctx, bundle, activity)
+		return res, false, err
+	}
+	file := s.stagedCamera()
+	shim := ""
+	if file != "" {
+		var err error
+		if shim, err = loupecamDylib(ctx); err != nil {
+			return nil, false, err
+		}
+	}
+	// The request's env goes through simLaunchEnv as if it were an
+	// extension's, so DYLD_INSERT_LIBRARIES joins the shim's. Check
+	// refused LOUPE_CAMERA_FILE, the one key it could collide on.
+	var exts []target.LaunchExtension
+	if len(o.Env) > 0 {
+		exts = []target.LaunchExtension{{Name: "launch", Env: o.Env}}
+	}
+	env, err := simLaunchEnv(shim, file, exts)
+	if err != nil {
+		return nil, false, err
+	}
+	list, err := simAppList(ctx, s)
+	if err != nil {
+		return nil, false, err
+	}
+	running := pidForApp(list, bundle) > 0
+	args := append([]string{"launch", "--terminate-running-process", s.UDID(), bundle}, o.Args...)
+	out, err := simctlLaunch(ctx, env, args...)
+	if err != nil {
+		return nil, false, s.launchFailed(ctx, bundle, out, err)
+	}
+	pid := simctlLaunchPid(string(out))
+	if file != "" {
+		s.noteShimmed(bundle, pid)
+	}
+	return &target.LaunchResult{PID: pid}, running, nil
+}
+
+var _ target.OptionLauncher = (*Simulator)(nil)
+
 // CheckLaunch implements Launcher.
 func (s *Simulator) CheckLaunch(bundle, activity string) error {
 	if activity != "" {
