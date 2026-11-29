@@ -424,8 +424,8 @@ func setField(in map[string]any, name, typ, val string) error {
 		list, _ := in[name].([]any)
 		in[name] = append(list, val)
 	case "object":
-		// A node match (--expect, --find) is an object, which a shell word
-		// carries only as JSON.
+		// An object field reaches the tool only as JSON, which a shell word
+		// carries inline, as - for stdin or as @path.
 		v, err := readJSONArg(name, val)
 		if err != nil {
 			return err
