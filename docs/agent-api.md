@@ -122,7 +122,7 @@ Body: `{"action": "...", ...}`. Field shapes are in `docs/api.schema.json`.
 
 | Action | Fields | Notes |
 |---|---|---|
-| `tap` | `x`, `y` or `match` | See Tap by selector. |
+| `tap` | `x`, `y` or `match`; `expect?` with `x`, `y` | See Tap by selector and Tap a point with expect. |
 | `swipe` | `x`, `y`, `x2`, `y2`, `ms` | |
 | `scroll` | `direction`, `until?`, `find?`, `x?`, `y?`, `max?`, `ms?` | See Scroll. |
 | `text` | `text` | |
@@ -220,6 +220,40 @@ the node is already in the tree at its final place, so nothing else catches it.
 Right after a push, a tap takes about 0.7s on a simulator and 1s on an
 emulator instead of being lost. On a screen that is not moving, the wait adds
 about 0.2s on a simulator and 0.25s on an emulator.
+
+#### Tap a point with expect
+
+`{"action":"tap","x":540,"y":1210,"expect":{"text":"Cancel"}}` taps the point
+only if the tap would reach a node `expect` names. A point read from an earlier
+dump or screenshot goes stale when the screen moves on, and a plain tap then
+lands on whatever is there now. With `expect` that tap is refused instead.
+
+The node a tap reaches is the deepest node holding the point that has an
+`id`, `text` or `desc` (the deepest of any kind when none has one); of
+overlapping siblings, the last in tree order, which is drawn on top. `expect`
+passes when that node or one of the nodes containing it matches, so a point on
+a cell's value label still passes an `expect` naming the cell. The root never
+counts: it holds every point, and on iOS it is the app, named after itself, so
+a stale point inside Settings would otherwise pass `{"text":"Settings"}`. A
+node holds the point when the point is inside its bounds, right and bottom
+edges excluded. Nodes with no area and nodes a simulator marks `occluded`
+never hold it.
+
+`expect` takes the `match` fields above (`id`, `text`, `desc`, `contains`,
+with the `text` to `desc` fallback applied to the nodes on that path) and
+`waitMs`, but no `index`, since it names the node under the point rather than
+picking one of several.
+
+| Status | `code` | Meaning |
+|---|---|---|
+| 409 | `expectMismatch` | The tap would reach no node `expect` names. `at` is the node it would reach (no children); when that is only the screen's root, the error says so. It is absent when nothing holds the point. Nothing was touched. |
+| 400 | | `expect` with `match`, on an action other than `tap`, with no `id`, `text` or `desc`, or with `index`. |
+| 501 | | The target has no view hierarchy to check it in. |
+
+The check runs before arbitration, as a match lookup does, and costs a full
+dump, or one every 50ms while `waitMs` lasts. When the target took input in the
+last 1s it first waits for the tree to hold still, on the terms a match that
+acts waits. The screen can still change between the check and the tap.
 
 #### Scroll
 
@@ -364,7 +398,9 @@ at the top level, where a single input would put them, and `steps` with each
 step's `status` and `body` up to and including it.
 
 A step that depends on an earlier step's screen should look for its node with
-a `wait`, or with `waitMs` on its own `match`.
+a `wait`, or with `waitMs` on its own `match`. A coordinate `tap` can carry
+`expect` instead, so the sequence stops at 409 `expectMismatch` rather than
+tapping the wrong screen.
 
 ### `POST /api/drop?target=<id>&x=<px>&y=<px>`
 

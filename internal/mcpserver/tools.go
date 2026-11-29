@@ -95,6 +95,9 @@ type tapIn struct {
 	Contains bool   `json:"contains,omitempty" jsonschema:"match text and desc as case-insensitive substrings"`
 	Index    *int   `json:"index,omitempty" jsonschema:"which of several matches, in tree order from 0; without it more than one match is an error listing them"`
 	WaitMs   int    `json:"waitMs,omitempty" jsonschema:"keep looking for the node this long, up to 20000"`
+	// Expect is a nested match rather than more flat fields, since text, id
+	// and desc already name the node to tap.
+	Expect *target.Match `json:"expect,omitempty" jsonschema:"with x and y only: tap the point only if the tap would land on a node with this id, text or desc, or inside one (the screen's root never counts), and otherwise touch nothing and answer 409 expectMismatch naming the node it would land on; waitMs keeps looking up to 20000. Use it when tapping a point you read from an earlier screen"`
 }
 
 func (in tapIn) request() httpapi.InputRequest {
@@ -103,7 +106,7 @@ func (in tapIn) request() httpapi.InputRequest {
 			ID: in.ID, Text: in.Text, Desc: in.Desc, Contains: in.Contains, Index: in.Index, WaitMs: in.WaitMs,
 		}}
 	}
-	req := httpapi.InputRequest{Action: "tap"}
+	req := httpapi.InputRequest{Action: "tap", Expect: in.Expect}
 	if in.X != nil {
 		req.X = *in.X
 	}
@@ -130,6 +133,7 @@ type stepIn struct {
 	Activity string        `json:"activity,omitempty"`
 	URL      string        `json:"url,omitempty" jsonschema:"openURL: the URL"`
 	Match    *target.Match `json:"match,omitempty" jsonschema:"tap or wait: the node by id, text or desc instead of x and y; a wait with a match waits for the node to appear, 10s unless waitMs says otherwise"`
+	Expect   *target.Match `json:"expect,omitempty" jsonschema:"tap at x and y: send it only if the tap would land on a node with this id, text or desc, or inside one; otherwise the step fails with 409 expectMismatch and the rest do not run"`
 	// The scroll fields; see scrollIn.
 	Direction string        `json:"direction,omitempty" jsonschema:"scroll: up, down, left or right, toward the content to reveal"`
 	Until     string        `json:"until,omitempty" jsonschema:"scroll: edge to keep going to the top, bottom or end"`
@@ -301,7 +305,7 @@ func addTools(s *mcp.Server, c *Client) {
 		func(in pointIn) (string, httpapi.InputRequest) {
 			return in.Target, httpapi.InputRequest{Action: "move", X: in.X, Y: in.Y}
 		})
-	addInput(s, c, "tap", "Tap a point in device pixels, or a node named by text, id or desc: the server finds it in the view hierarchy, taps its center and answers with the node it hit. A name that matches several nodes is an error listing them; pass index to pick one."+driving,
+	addInput(s, c, "tap", "Tap a point in device pixels, or a node named by text, id or desc: the server finds it in the view hierarchy, taps its center and answers with the node it hit. A name that matches several nodes is an error listing them; pass index to pick one. A point read from an earlier screen can be stale: add expect to tap it only if the node you meant is still there."+driving,
 		func(in tapIn) (string, httpapi.InputRequest) {
 			return in.Target, in.request()
 		})
