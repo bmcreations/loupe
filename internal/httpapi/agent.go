@@ -364,6 +364,11 @@ type InputRequest struct {
 	// point. handleInput dumps the view hierarchy, taps the one node it
 	// names at its center, and answers with that node. See InputMatchFields.
 	Match *target.Match `json:"match,omitempty"`
+	// Expect guards a tap given as a point: the tap is sent only when a
+	// node it names holds x and y, and is refused with ErrCodeExpectMismatch
+	// otherwise. Its waitMs keeps looking that long for such a node; it takes
+	// no index. See checkExpect.
+	Expect *target.Match `json:"expect,omitempty"`
 	// Direction is a scroll's heading, toward the content it reveals: up,
 	// down, left or right. See handleScroll.
 	Direction string `json:"direction,omitempty"`
@@ -432,6 +437,14 @@ func validateInputRequest(body []byte, action string) error {
 			}
 		}
 		required = alt
+	}
+	if present("expect") {
+		if action != "tap" {
+			return fmt.Errorf("action %q takes no expect", action)
+		}
+		if present("match") {
+			return errors.New("a tap takes a match or an expect, not both: a match already taps the node it names")
+		}
 	}
 	for _, field := range required {
 		v, present := raw[field]
@@ -547,6 +560,9 @@ func (s *Server) handleInput(w http.ResponseWriter, r *http.Request) {
 		}
 		matched = n.Leaf()
 		req.X, req.Y = n.Center[0], n.Center[1]
+	}
+	if req.Expect != nil && !s.checkExpect(w, r, t, *req.Expect, req.X, req.Y) {
+		return
 	}
 
 	// A wait touches nothing, so like the match it may have looked up it is
@@ -1008,6 +1024,125 @@ func (s *Server) resolveMatch(w http.ResponseWriter, r *http.Request, t target.T
 			return nil, false
 		case <-time.After(matchPollEvery):
 		}
+	}
+}
+
+// checkExpect reports whether a tap at (x, y) on t's screen reaches a node m
+// names (see target.Match.Reaches), looking again until m.WaitMs runs out
+// while it does not. When t took input
+// within settleAfter it first waits, up to settleMax, for the tree to hold
+// still for settleQuiet, so a screen still animating away from the last
+// input is not the one judged. It writes the error response itself: 400 for
+// a bad expect, 409 ErrCodeExpectMismatch naming the node at the point, or
+// what /api/ui would answer for the dump. The screen can still change
+// between this look and the tap.
+func (s *Server) checkExpect(w http.ResponseWriter, r *http.Request, t target.Target, m target.Match, x, y int) bool {
+	if m.Empty() {
+		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: "expect needs an id, text or desc"})
+		return false
+	}
+	if m.Index != nil {
+		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: "expect takes no index: any node it names may hold the point"})
+		return false
+	}
+	if m.WaitMs < 0 || m.WaitMs > target.MaxMatchWaitMs {
+		writeJSON(w, http.StatusBadRequest, ErrorResponse{
+			Error: fmt.Sprintf("expect waitMs %d out of range [0,%d]", m.WaitMs, target.MaxMatchWaitMs),
+		})
+		return false
+	}
+	insp, ok := t.(target.Inspector)
+	if !ok {
+		writeJSON(w, http.StatusNotImplemented, ErrorResponse{
+			Error: fmt.Sprintf("target %q has no view hierarchy to check an expect in", t.ID()),
+		})
+		return false
+	}
+	wait := time.Duration(m.WaitMs) * time.Millisecond
+	ctx, cancel := context.WithTimeout(r.Context(), agentTimeout+wait+settleMax)
+	defer cancel()
+	ctx = s.peerReadCtx(ctx, r, t)
+	deadline := time.Now().Add(wait)
+	settling := s.inputs.recent(t.ID(), time.Now())
+	var settleBy, changed time.Time
+	var prevSig string
+	for {
+		ui, err := insp.Inspect(ctx)
+		if err != nil {
+			s.traceAgent(r, t.ID(), "expect", err)
+			if writeOwnerError(w, err) {
+				return false
+			}
+			status := http.StatusBadGateway
+			if errors.Is(err, target.ErrUIAutomationBusy) {
+				status = http.StatusConflict
+			}
+			writeJSON(w, status, ErrorResponse{Error: err.Error()})
+			return false
+		}
+		now := time.Now()
+		if settling {
+			sig := treeSignature(ui)
+			switch {
+			case settleBy.IsZero():
+				settleBy, changed = now.Add(settleMax), now
+				deadline = deadline.Add(settleMax)
+			case sig != prevSig:
+				changed = now
+			}
+			prevSig = sig
+			if now.Sub(changed) >= settleQuiet || now.After(settleBy) {
+				settling = false
+			}
+		}
+		if !settling {
+			ok, at := m.Reaches(ui.Root, x, y)
+			if ok {
+				s.traceAgent(r, t.ID(), "expect", nil)
+				return true
+			}
+			if !now.Add(matchPollEvery).Before(deadline) {
+				err := fmt.Errorf("a tap at %d,%d reaches no node matching %s", x, y, m)
+				s.traceAgent(r, t.ID(), "expect", err)
+				resp := ErrorResponse{Error: err.Error(), Code: ErrCodeExpectMismatch}
+				switch {
+				case at == nil:
+				case at == ui.Root:
+					// Root holds every point, so naming it would read as a match.
+					resp.At = at.Leaf()
+					resp.Error += "; only the screen's root is there"
+				default:
+					resp.At = at.Leaf()
+					resp.Error += fmt.Sprintf("; %s is there", describeNode(at))
+				}
+				writeJSON(w, http.StatusConflict, resp)
+				return false
+			}
+		}
+		select {
+		case <-ctx.Done():
+			s.traceAgent(r, t.ID(), "expect", ctx.Err())
+			writeJSON(w, http.StatusGatewayTimeout, ErrorResponse{Error: "expect: " + ctx.Err().Error()})
+			return false
+		case <-time.After(matchPollEvery):
+		}
+	}
+}
+
+// describeNode names n for an error message by the first of its id, text
+// and desc that is more than whitespace, or by its class when it has none.
+func describeNode(n *target.Node) string {
+	switch {
+	case strings.TrimSpace(n.ID) != "":
+		return fmt.Sprintf("id %q", n.ID)
+	case strings.TrimSpace(n.Text) != "":
+		return fmt.Sprintf("text %q", n.Text)
+	case strings.TrimSpace(n.Desc) != "":
+		return fmt.Sprintf("desc %q", n.Desc)
+	case n.Class != "":
+		return fmt.Sprintf("a %s with no id, text or desc", n.Class)
+	default:
+		return "a node with no id, text or desc"
 	}
 }
 

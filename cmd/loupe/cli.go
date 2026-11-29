@@ -423,6 +423,14 @@ func setField(in map[string]any, name, typ, val string) error {
 	case "array":
 		list, _ := in[name].([]any)
 		in[name] = append(list, val)
+	case "object":
+		// A node match (--expect, --find) is an object, which a shell word
+		// carries only as JSON.
+		v, err := readJSONArg(name, val)
+		if err != nil {
+			return err
+		}
+		in[name] = v
 	default:
 		in[name] = val
 	}

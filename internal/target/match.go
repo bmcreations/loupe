@@ -167,6 +167,85 @@ func (m Match) label(have, want string) bool {
 	return have == want
 }
 
+// Holds reports whether (x, y) is inside n's bounds, its right and bottom
+// edges excluded.
+func (n *Node) Holds(x, y int) bool {
+	b := n.Bounds
+	return x >= b[0] && x < b[2] && y >= b[1] && y < b[3]
+}
+
+// NodeAt is the node a tap at (x, y) would reach under root, as near as the
+// tree can say: the deepest that holds the point and has an id, text or
+// desc that is more than whitespace (an iOS app's root has text " "), or
+// the deepest of any kind when none has one. Of siblings that
+// overlap it takes the last in tree order, which is drawn on top. Nodes with
+// no area and nodes simcap marked occluded are passed over. It is nil when
+// nothing under root holds the point.
+func NodeAt(root *Node, x, y int) *Node {
+	p := PathAt(root, x, y)
+	if len(p) == 0 {
+		return nil
+	}
+	return p[len(p)-1]
+}
+
+// PathAt is the node NodeAt picks and the nodes that contain it, root
+// first. It is nil when nothing under root holds the point.
+func PathAt(root *Node, x, y int) []*Node {
+	var stack, anyPath, namedPath []*Node
+	var walk func(n *Node)
+	walk = func(n *Node) {
+		b := n.Bounds
+		if b[2] <= b[0] || b[3] <= b[1] || n.Occluded || !n.Holds(x, y) {
+			return
+		}
+		stack = append(stack, n)
+		anyPath = append(anyPath[:0], stack...)
+		if strings.TrimSpace(n.ID+n.Text+n.Desc) != "" {
+			namedPath = append(namedPath[:0], stack...)
+		}
+		for _, c := range n.Children {
+			walk(c)
+		}
+		stack = stack[:len(stack)-1]
+	}
+	if root != nil {
+		walk(root)
+	}
+	if namedPath != nil {
+		return namedPath
+	}
+	return anyPath
+}
+
+// Reaches reports whether a tap at (x, y) under root reaches a node m names:
+// the node NodeAt picks or one that contains it. Root itself never counts,
+// since it holds every point and an iOS app's root carries the app's name.
+// Text falls back to content-desc as FindNodes does, on the nodes on that
+// path. It also returns the node NodeAt picks, nil when nothing holds the
+// point.
+func (m Match) Reaches(root *Node, x, y int) (bool, *Node) {
+	path := PathAt(root, x, y)
+	if len(path) == 0 {
+		return false, nil
+	}
+	at := path[len(path)-1]
+	below := path[1:]
+	if m.matchesAny(below, false) || (m.Text != "" && m.matchesAny(below, true)) {
+		return true, at
+	}
+	return false, at
+}
+
+func (m Match) matchesAny(ns []*Node, textInDesc bool) bool {
+	for _, n := range ns {
+		if m.matches(n, textInDesc) {
+			return true
+		}
+	}
+	return false
+}
+
 // Leaf is n without its children, for a response that names one node.
 func (n *Node) Leaf() *Node {
 	c := *n

@@ -35,6 +35,9 @@ type ErrorResponse struct {
 	// their children, or an ErrCodeNoMatch 404's when an index ran past
 	// them.
 	Candidates []*target.Node `json:"candidates,omitempty"`
+	// At is the node found at the tap's point behind an ErrCodeExpectMismatch
+	// 409, without its children. It is absent when no node holds the point.
+	At *target.Node `json:"at,omitempty"`
 }
 
 // ErrCodeHubHeld is POST /api/input's 409 when Device Hub holds an iOS
@@ -56,6 +59,11 @@ const ErrCodeNoMatch = "noMatch"
 // ErrCodeAmbiguous is POST /api/input's 409 when a tap's match names more
 // than one node and no index. Candidates lists them; nothing was touched.
 const ErrCodeAmbiguous = "ambiguous"
+
+// ErrCodeExpectMismatch is POST /api/input's 409 when a tap's expect names
+// no node that holds its x and y: the screen is not the one the caller
+// planned the tap on. At names what is there instead; nothing was touched.
+const ErrCodeExpectMismatch = "expectMismatch"
 
 // ErrCodePhoneUnreachable is POST /api/input's 503 when a physical iPhone did
 // not accept the input: CoreDevice refused it before anything was sent, the
