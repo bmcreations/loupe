@@ -38,7 +38,7 @@ claim before input, and requests. Routes, parameters and errors are in
 | `key` | `key` | target keycode |
 | `button` | `button` | target button |
 | `launch` | `launch` | target package |
-| `app-pid` | `app_pid` | target app |
+| `app-pid` | `app_pid` | target package |
 | `open` | `open_url` | target url |
 | `sequence` | `sequence` | target steps |
 | `logcat`, `crashes` | `logcat`, `crashes` | target |

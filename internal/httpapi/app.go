@@ -9,15 +9,15 @@ import (
 	"github.com/bmcreations/loupe/internal/target"
 )
 
-// AppPIDResponse is GET /api/app?app=<name>'s 200: the app asked about and
+// AppPIDResponse is GET /api/app?package=<name>'s 200: the app asked about and
 // its process ID on the target.
 type AppPIDResponse struct {
-	App string `json:"app"`
-	PID int    `json:"pid"`
+	Package string `json:"package"`
+	PID     int    `json:"pid"`
 }
 
 // handleApp reports the foreground activity: what is on screen right now,
-// without touching the video path. With ?app=<name> it reports that running
+// without touching the video path. With ?package=<name> it reports that running
 // app's process ID instead, and needs no claim: it reads.
 func (s *Server) handleApp(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
@@ -30,7 +30,7 @@ func (s *Server) handleApp(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if name := r.URL.Query().Get("app"); name != "" {
+	if name := r.URL.Query().Get("package"); name != "" {
 		s.appPID(w, r, t, name)
 		return
 	}
@@ -56,7 +56,7 @@ func (s *Server) handleApp(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, app)
 }
 
-// appPID answers ?app=<name>: 400 for a name that failed its pattern check,
+// appPID answers ?package=<name>: 400 for a name that failed its pattern check,
 // 409 appNotRunning for an app with no process, 501 for a target that
 // cannot look one up.
 func (s *Server) appPID(w http.ResponseWriter, r *http.Request, t target.Target, name string) {
@@ -79,6 +79,6 @@ func (s *Server) appPID(w http.ResponseWriter, r *http.Request, t target.Target,
 	case err != nil:
 		writeJSON(w, http.StatusBadGateway, ErrorResponse{Error: err.Error()})
 	default:
-		writeJSON(w, http.StatusOK, AppPIDResponse{App: name, PID: pid})
+		writeJSON(w, http.StatusOK, AppPIDResponse{Package: name, PID: pid})
 	}
 }

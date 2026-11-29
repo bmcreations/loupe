@@ -137,7 +137,7 @@ const ErrCodeNotInstalled = "notInstalled"
 // named.
 const ErrCodeNoLaunchActivity = "noLaunchActivity"
 
-// ErrCodeAppNotRunning is GET /api/app?app=<name> for an app with no
+// ErrCodeAppNotRunning is GET /api/app?package=<name> for an app with no
 // process on the target: a 409, since launching it is what changes the
 // answer.
 const ErrCodeAppNotRunning = "appNotRunning"

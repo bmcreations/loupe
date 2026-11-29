@@ -218,7 +218,7 @@ type crashIn struct {
 
 type appPIDIn struct {
 	Targeted
-	App string `json:"app" jsonschema:"the Android package or iOS bundle ID"`
+	Package string `json:"package" jsonschema:"the Android package or iOS bundle ID"`
 }
 
 type applyPresetIn struct {
@@ -334,7 +334,7 @@ func addTools(s *mcp.Server, c *Client) {
 		Name:        "app_pid",
 		Description: "A running app's process ID on this target, in front or not, read from the target itself (a simulator's own launchctl, pidof on Android), so it never names the same app's process on another simulator. Use it before attaching a debugger. An app with no process answers appNotRunning. Needs no claim.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in appPIDIn) (*mcp.CallToolResult, any, error) {
-		return jsonResult(c.getJSON(ctx, "/api/app", url.Values{"target": {in.Target}, "app": {in.App}}))
+		return jsonResult(c.getJSON(ctx, "/api/app", url.Values{"target": {in.Target}, "package": {in.Package}}))
 	})
 	addInput(s, c, "open_url", "Open a URL on the device."+driving,
 		func(in urlIn) (string, httpapi.InputRequest) {

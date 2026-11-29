@@ -393,12 +393,12 @@ The foreground app on an Android target: package, resumed activity, and best
 effort `versionName`, `versionCode`, `pid` and `apkPath`. A simulator answers
 501 here.
 
-`?app=<name>` asks for one app's process ID instead, in front or not:
+`?package=<name>` asks for one app's process ID instead, in front or not:
 
 ```
-GET /api/app?target=sim:<udid>&app=com.apple.Preferences
+GET /api/app?target=sim:<udid>&package=com.apple.Preferences
 
-{"app":"com.apple.Preferences","pid":4242}
+{"package":"com.apple.Preferences","pid":4242}
 ```
 
 The ID comes from the target itself: the simulator's own `launchctl` list,
@@ -408,7 +408,7 @@ It is a read and needs no claim.
 
 | Status | `code` | Meaning |
 |---|---|---|
-| 400 | | `app` fails the package or bundle ID pattern check. Nothing is sent to the target. |
+| 400 | | `package` fails the package or bundle ID pattern check. Nothing is sent to the target. |
 | 409 | `appNotRunning` | The app has no process, including when it isn't installed. Launching it changes the answer. |
 | 501 | | The target cannot look one up: a physical iPhone, Revyl, synthetic, or a target on another Mac. |
 | 502 | | The lookup itself failed. |

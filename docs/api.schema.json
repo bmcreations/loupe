@@ -75,7 +75,7 @@
     "GET /api/app": {
       "$ref": "#/$defs/target.App"
     },
-    "GET /api/app ?app=": {
+    "GET /api/app ?package=": {
       "$ref": "#/$defs/httpapi.AppPIDResponse"
     },
     "GET /api/auth": {
@@ -713,7 +713,7 @@
     },
     "httpapi.AppPIDResponse": {
       "properties": {
-        "app": {
+        "package": {
           "type": "string"
         },
         "pid": {
@@ -721,7 +721,7 @@
         }
       },
       "required": [
-        "app",
+        "package",
         "pid"
       ],
       "type": "object"
