@@ -260,32 +260,37 @@ func (c *Client) holds(target string) bool {
 	return held
 }
 
-// sessionHolds reports whether this session already holds target's claim,
-// taken outside this process. A failed read answers false, so the claim
-// counts as this process's and goes back on exit, as without a shared session.
-func (c *Client) sessionHolds(ctx context.Context, target string) bool {
+// sessionHolds reports whether this session holds target's claim, and ok is
+// false when the claims list could not be read.
+func (c *Client) sessionHolds(ctx context.Context, target string) (held, ok bool) {
 	b, err := c.getJSON(ctx, "/api/claims", nil)
 	if err != nil {
-		return false
+		return false, false
 	}
 	var claims []httpapi.ClaimInfo
 	if json.Unmarshal(b, &claims) != nil {
-		return false
+		return false, false
 	}
 	for _, ci := range claims {
 		if ci.Target == target && ci.Session == c.session {
-			return true
+			return true, true
 		}
 	}
-	return false
+	return false, true
 }
 
 // claim takes the target for this process before anything drives it. A claim
 // already held is renewed by every call the server sees from this session, so
 // it is posted once per target, and again only after the server says it has
 // lapsed. A claim another agent holds, or a hands-off target, comes back as
-// the server's 409 and nothing is sent to the device. With a shared session,
-// a claim the agent already held is renewed and kept as the agent's.
+// the server's 409 and nothing is sent to the device.
+//
+// With a shared session the agent can claim and release over HTTP too, so
+// every driving call reads the claims list first. A claim the agent already
+// held is renewed and kept as the agent's. One that is gone, released by the
+// agent or by a person at a viewer, is taken again as this process's. A list
+// that cannot be read keeps what was remembered; with nothing remembered the
+// claim counts as this process's and goes back on exit.
 func (c *Client) claim(ctx context.Context, target string) error {
 	c.mu.Lock()
 	_, held := c.claims[target]
@@ -294,10 +299,16 @@ func (c *Client) claim(ctx context.Context, target string) error {
 	if closing {
 		return errClosing
 	}
-	if held {
+	agents := false
+	if c.shared {
+		holds, ok := c.sessionHolds(ctx, target)
+		if held && (holds || !ok) {
+			return nil
+		}
+		agents = holds
+	} else if held {
 		return nil
 	}
-	agents := c.shared && c.sessionHolds(ctx, target)
 	if _, err := c.postJSON(ctx, "/api/claims", url.Values{"target": {target}}, nil); err != nil {
 		return err
 	}

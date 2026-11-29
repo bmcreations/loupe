@@ -120,11 +120,13 @@ host instead.
   when it is set, else a UUID per process. With a UUID, a claim the agent
   took over HTTP refuses its own tools with `claimedBy`, and the refusal says
   the holder has the same agent name under another session.
-- With `-session`, a claim the agent already holds under that session is
-  renewed rather than taken again, and stays with the agent when `loupe mcp`
-  exits. Claims the tools took are released as below. A claim the agent
-  releases over HTTP is not seen here, so the tools keep driving that target
-  unclaimed until a refusal sends them to claim it again.
+- With `-session`, every driving call reads `GET /api/claims` first. A claim
+  the agent already holds under that session is renewed rather than taken
+  again, and stays with the agent when `loupe mcp` exits. Claims the tools
+  took are released as below. A claim that is gone by the next driving call,
+  released by the agent over HTTP or by a person at a viewer, is taken again
+  before that call drives, and is released on exit. A release that lands
+  between the read and the input still lets that one input through unclaimed.
 - The first driving call on a target claims it, `uninstall` included. `install` claims only with `launch`. Reads claim nothing. If
   another agent holds the claim, the call fails with `claimedBy`, and the next
   call tries again. A claim that lapsed after 10 idle minutes fails the next
