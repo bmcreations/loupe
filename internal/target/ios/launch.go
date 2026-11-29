@@ -42,7 +42,8 @@ func (s *Simulator) Launch(ctx context.Context, bundle, activity string) (*targe
 	if err != nil {
 		return nil, s.launchFailed(ctx, bundle, out, err)
 	}
-	return &target.LaunchResult{}, nil
+	// Both launches above are `simctl launch`, which prints "bundle: pid".
+	return &target.LaunchResult{PID: simctlLaunchPid(string(out))}, nil
 }
 
 // Terminate implements target.Terminator with `simctl terminate`. simctl

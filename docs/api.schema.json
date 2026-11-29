@@ -75,6 +75,9 @@
     "GET /api/app": {
       "$ref": "#/$defs/target.App"
     },
+    "GET /api/app ?package=": {
+      "$ref": "#/$defs/httpapi.AppPIDResponse"
+    },
     "GET /api/auth": {
       "$ref": "#/$defs/httpapi.AuthResponse"
     },
@@ -708,6 +711,21 @@
       ],
       "type": "object"
     },
+    "httpapi.AppPIDResponse": {
+      "properties": {
+        "package": {
+          "type": "string"
+        },
+        "pid": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "package",
+        "pid"
+      ],
+      "type": "object"
+    },
     "httpapi.AuthResponse": {
       "properties": {
         "canPair": {
@@ -809,6 +827,10 @@
         "idleMs": {
           "type": "integer"
         },
+        "leaseExpiresAt": {
+          "format": "date-time",
+          "type": "string"
+        },
         "link": {
           "type": "string"
         },
@@ -836,7 +858,8 @@
       "required": [
         "target",
         "since",
-        "idleMs"
+        "idleMs",
+        "leaseExpiresAt"
       ],
       "type": "object"
     },
@@ -1169,6 +1192,16 @@
     },
     "httpapi.ErrorResponse": {
       "properties": {
+        "at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/target.Node"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "candidates": {
           "items": {
             "anyOf": [
@@ -1850,6 +1883,16 @@
             "direction": {
               "type": "string"
             },
+            "expect": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/target.Match"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "find": {
               "anyOf": [
                 {
@@ -1964,6 +2007,16 @@
             "direction": {
               "type": "string"
             },
+            "expect": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/target.Match"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "find": {
               "anyOf": [
                 {
@@ -2076,6 +2129,16 @@
             },
             "direction": {
               "type": "string"
+            },
+            "expect": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/target.Match"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             },
             "find": {
               "anyOf": [
@@ -2193,6 +2256,16 @@
             "direction": {
               "type": "string"
             },
+            "expect": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/target.Match"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "find": {
               "anyOf": [
                 {
@@ -2308,6 +2381,16 @@
             "direction": {
               "type": "string"
             },
+            "expect": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/target.Match"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "find": {
               "anyOf": [
                 {
@@ -2422,6 +2505,16 @@
             "direction": {
               "type": "string"
             },
+            "expect": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/target.Match"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "find": {
               "anyOf": [
                 {
@@ -2534,6 +2627,16 @@
             },
             "direction": {
               "type": "string"
+            },
+            "expect": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/target.Match"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             },
             "find": {
               "anyOf": [
@@ -2648,6 +2751,16 @@
             "direction": {
               "type": "string"
             },
+            "expect": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/target.Match"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "find": {
               "anyOf": [
                 {
@@ -2760,6 +2873,16 @@
             },
             "direction": {
               "type": "string"
+            },
+            "expect": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/target.Match"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             },
             "find": {
               "anyOf": [
@@ -2874,6 +2997,16 @@
             "direction": {
               "type": "string"
             },
+            "expect": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/target.Match"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "find": {
               "anyOf": [
                 {
@@ -2986,6 +3119,16 @@
             "direction": {
               "type": "string"
             },
+            "expect": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/target.Match"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "find": {
               "anyOf": [
                 {
@@ -3097,6 +3240,16 @@
             },
             "direction": {
               "type": "string"
+            },
+            "expect": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/target.Match"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             },
             "find": {
               "anyOf": [
@@ -3211,6 +3364,16 @@
             "direction": {
               "type": "string"
             },
+            "expect": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/target.Match"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "find": {
               "anyOf": [
                 {
@@ -3323,6 +3486,16 @@
             },
             "direction": {
               "type": "string"
+            },
+            "expect": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/target.Match"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             },
             "find": {
               "anyOf": [
@@ -3437,6 +3610,16 @@
             "direction": {
               "type": "string"
             },
+            "expect": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/target.Match"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "find": {
               "anyOf": [
                 {
@@ -3549,6 +3732,16 @@
             },
             "direction": {
               "type": "string"
+            },
+            "expect": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/target.Match"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             },
             "find": {
               "anyOf": [
@@ -3664,6 +3857,16 @@
             "direction": {
               "type": "string"
             },
+            "expect": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/target.Match"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "find": {
               "anyOf": [
                 {
@@ -3776,6 +3979,16 @@
             },
             "direction": {
               "type": "string"
+            },
+            "expect": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/target.Match"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             },
             "find": {
               "anyOf": [
@@ -3890,6 +4103,16 @@
             "direction": {
               "type": "string"
             },
+            "expect": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/target.Match"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "find": {
               "anyOf": [
                 {
@@ -4001,6 +4224,9 @@
         },
         "ok": {
           "type": "boolean"
+        },
+        "pid": {
+          "type": "integer"
         },
         "region": {
           "anyOf": [
@@ -4123,6 +4349,9 @@
         },
         "ok": {
           "type": "boolean"
+        },
+        "pid": {
+          "type": "integer"
         },
         "retryAfterMs": {
           "type": "integer"

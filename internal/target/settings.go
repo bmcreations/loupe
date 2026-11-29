@@ -31,6 +31,9 @@ const (
 	// SettingEnum is a setting whose Value is one of Options: posture, on a
 	// foldable emulator or an iPhone Duo.
 	SettingEnum SettingType = "enum"
+	// SettingBool is a setting whose Value is true or false: darkMode, on an
+	// emulator or a simulator.
+	SettingBool SettingType = "bool"
 )
 
 // Setting is one device-wide accessibility or display toggle, reported the
@@ -91,6 +94,13 @@ type DeviceSettings interface {
 	// folded into it, because a setting in notRestored did change and a
 	// setting in failed did not.
 	ApplySettings(ctx context.Context, changes map[string]any) (failed, notRestored []string, err error)
+}
+
+// ClaimScopedSettings is a DeviceSettings target whose listed settings last
+// only as long as the claim of the agent that changed them: when that claim
+// ends, each one goes back to what it was before the claim first changed it.
+type ClaimScopedSettings interface {
+	ClaimScopedSettings() []string
 }
 
 func ptr(f float64) *float64 { return &f }

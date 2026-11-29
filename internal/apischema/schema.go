@@ -83,6 +83,8 @@ var endpoints = []endpoint{
 	{"DELETE /api/servers 404", dirResponse, httpapi.ErrorResponse{}},
 	{"GET /api/ui", dirResponse, httpapi.UIResponse{}},
 	{"GET /api/app", dirResponse, target.App{}},
+	// ?package=<name> answers a named app's process ID instead.
+	{"GET /api/app ?package=", dirResponse, httpapi.AppPIDResponse{}},
 	{"GET /api/settings", dirResponse, httpapi.SettingsResponse{}},
 	{"PUT /api/settings request", dirRequest, httpapi.SettingsPutRequest{}},
 	{"PUT /api/settings 200", dirResponse, httpapi.SettingsResponse{}},

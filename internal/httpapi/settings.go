@@ -173,6 +173,8 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request, id string, 
 func (s *Server) applySettings(w http.ResponseWriter, r *http.Request, id string, ds target.DeviceSettings, changes map[string]any, rec map[string]any, ok func([]target.Setting) any) {
 	ctx, cancel := context.WithTimeout(r.Context(), agentTimeout)
 	defer cancel()
+	note, done := s.claimSettings(ctx, r, id, ds, changes)
+	defer done()
 
 	var (
 		failed, notRestored []string
@@ -189,6 +191,9 @@ func (s *Server) applySettings(w http.ResponseWriter, r *http.Request, id string
 		}
 	} else {
 		failed, notRestored, applyErr = ds.ApplySettings(ctx, changes)
+	}
+	if applyErr == nil {
+		note()
 	}
 
 	rec["kind"], rec["target"], rec["ua"], rec["changes"] = "agent", id, r.UserAgent(), changes

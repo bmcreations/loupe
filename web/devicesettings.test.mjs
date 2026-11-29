@@ -1,7 +1,7 @@
 // Tests for devicesettings.js's pure functions. Run: node web/devicesettings.test.mjs
 import assert from 'node:assert/strict';
 
-const { labelFor, optionLabel, shownInPanel, clampRange, rangeStep, parseSettingsError, applyResponse } = await import('./devicesettings.js');
+const { labelFor, optionLabel, usesMenu, shownInPanel, clampRange, rangeStep, parseSettingsError, applyResponse } = await import('./devicesettings.js');
 
 let failures = 0;
 // test() has to accommodate the mount()-level tests added for client Task 9's
@@ -41,6 +41,25 @@ test('labelFor knows every field settingFields declares', () => {
   assert.equal(labelFor('talkBack'), 'TalkBack');
   assert.equal(labelFor('posture'), 'Posture');
   assert.equal(labelFor('hingeAngle'), 'Hinge angle');
+  assert.equal(labelFor('contentSize'), 'Text size');
+  assert.equal(labelFor('pinnedStatusBar'), 'Pinned status bar');
+});
+
+test('optionLabel names a simulator text size the way iOS does', () => {
+  assert.equal(optionLabel('contentSize', 'large'), 'Large (default)');
+  assert.equal(optionLabel('contentSize', 'extra-extra-extra-large'), 'xxxLarge');
+  assert.equal(optionLabel('contentSize', 'accessibility-medium'), 'AX1');
+  assert.equal(optionLabel('contentSize', 'accessibility-extra-extra-extra-large'), 'AX5');
+});
+
+test('usesMenu draws an enum as a dropdown only past four options', () => {
+  const sizes = ['extra-small', 'small', 'medium', 'large', 'extra-large'];
+  assert.equal(usesMenu({ id: 'contentSize', type: 'enum', options: sizes }), true);
+  assert.equal(usesMenu({ id: 'posture', type: 'enum', options: ['closed', 'halfOpened', 'opened'] }), false);
+  assert.equal(usesMenu({ id: 'x', type: 'enum', options: sizes.slice(0, 4) }), false);
+  assert.equal(usesMenu({ id: 'darkMode', type: 'bool' }), false);
+  assert.equal(usesMenu({ id: 'x', type: 'enum' }), false);
+  assert.equal(usesMenu(null), false);
 });
 
 test('rangeStep takes the server\'s step and falls back to 0.05 without one', () => {

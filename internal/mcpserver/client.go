@@ -42,7 +42,13 @@ type Client struct {
 	// noPush keeps Run from pushing flags, for tests that count requests.
 	noPush bool
 
-	mu     sync.Mutex
+	// shared is set by SetSharedSession: the session is the agent's own, so it
+	// may already hold a claim this process did not take.
+	shared bool
+
+	mu sync.Mutex
+	// claims has every target this process holds a claim on, and whether it
+	// took that claim, which is what ReleaseAll gives back.
 	claims map[string]bool
 	// closing is set by ReleaseAll, after which no claim is taken.
 	closing bool
@@ -93,6 +99,14 @@ func PlainHTTPAnswered(base *url.URL, err error) bool {
 // the next command, a new process, still holds it. With none the server keys
 // claims by agent name alone.
 func (c *Client) SetSession(s string) { c.session = s }
+
+// SetSharedSession sends s, a session the agent also uses outside this
+// process, such as its own X-Loupe-Session over HTTP. The tools then act
+// under a claim the agent already holds, and ReleaseAll leaves such a claim
+// for the agent to release.
+func (c *Client) SetSharedSession(s string) {
+	c.session, c.shared = s, s != ""
+}
 
 func isLoopback(host string) bool {
 	if host == "localhost" {
@@ -242,7 +256,27 @@ func (c *Client) is(to httpapi.FlagRecipient) bool {
 func (c *Client) holds(target string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.claims[target]
+	_, held := c.claims[target]
+	return held
+}
+
+// sessionHolds reports whether this session holds target's claim, and ok is
+// false when the claims list could not be read.
+func (c *Client) sessionHolds(ctx context.Context, target string) (held, ok bool) {
+	b, err := c.getJSON(ctx, "/api/claims", nil)
+	if err != nil {
+		return false, false
+	}
+	var claims []httpapi.ClaimInfo
+	if json.Unmarshal(b, &claims) != nil {
+		return false, false
+	}
+	for _, ci := range claims {
+		if ci.Target == target && ci.Session == c.session {
+			return true, true
+		}
+	}
+	return false, true
 }
 
 // claim takes the target for this process before anything drives it. A claim
@@ -250,14 +284,29 @@ func (c *Client) holds(target string) bool {
 // it is posted once per target, and again only after the server says it has
 // lapsed. A claim another agent holds, or a hands-off target, comes back as
 // the server's 409 and nothing is sent to the device.
+//
+// With a shared session the agent can claim and release over HTTP too, so
+// every driving call reads the claims list first. A claim the agent already
+// held is renewed and kept as the agent's. One that is gone, released by the
+// agent or by a person at a viewer, is taken again as this process's. A list
+// that cannot be read keeps what was remembered; with nothing remembered the
+// claim counts as this process's and goes back on exit.
 func (c *Client) claim(ctx context.Context, target string) error {
 	c.mu.Lock()
-	held, closing := c.claims[target], c.closing
+	_, held := c.claims[target]
+	closing := c.closing
 	c.mu.Unlock()
 	if closing {
 		return errClosing
 	}
-	if held {
+	agents := false
+	if c.shared {
+		holds, ok := c.sessionHolds(ctx, target)
+		if held && (holds || !ok) {
+			return nil
+		}
+		agents = holds
+	} else if held {
 		return nil
 	}
 	if _, err := c.postJSON(ctx, "/api/claims", url.Values{"target": {target}}, nil); err != nil {
@@ -266,9 +315,12 @@ func (c *Client) claim(ctx context.Context, target string) error {
 	c.mu.Lock()
 	closing = c.closing
 	if !closing {
-		c.claims[target] = true
+		c.claims[target] = !agents
 	}
 	c.mu.Unlock()
+	if closing && agents {
+		return errClosing
+	}
 	if closing {
 		// ReleaseAll ran while the claim was in flight and could not see it.
 		rctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -283,14 +335,15 @@ func (c *Client) claim(ctx context.Context, target string) error {
 var errClosing = errors.New("loupe mcp is exiting and has given back its claims")
 
 // drive runs fn under this process's claim on target. A claim that lapsed
-// after ten idle minutes reads as claimedBy or a 409 on the first call after,
-// so a refusal drops the remembered claim and the next call claims again.
+// after ten idle minutes answers claimLapsed, or claimedBy once another agent
+// took the target, and the server repeats claimLapsed until the holder claims
+// again. Either refusal drops the remembered claim, so the next call claims.
 func (c *Client) drive(ctx context.Context, target string, fn func() (json.RawMessage, error)) (json.RawMessage, error) {
 	if err := c.claim(ctx, target); err != nil {
 		return nil, err
 	}
 	b, err := fn()
-	if e, ok := err.(*APIError); ok && e.Status == http.StatusConflict && e.Body.Code == "claimedBy" {
+	if e, ok := err.(*APIError); ok && e.Status == http.StatusConflict && (e.Body.Code == "claimedBy" || e.Body.Code == httpapi.ErrCodeClaimLapsed) {
 		c.forget(target)
 	}
 	return b, err
@@ -310,16 +363,19 @@ func (c *Client) release(ctx context.Context, target string) error {
 	return err
 }
 
-// ReleaseAll gives back every claim this process holds, so a device is free
+// ReleaseAll gives back every claim this process took, so a device is free
 // for the next agent as soon as this one exits rather than ten minutes later.
-// No claim is taken after it, so a driving call still in flight cannot leave
-// one behind.
+// A claim the agent held before this process drove the target stays with the
+// agent. No claim is taken after it, so a driving call still in flight cannot
+// leave one behind.
 func (c *Client) ReleaseAll(ctx context.Context) {
 	c.mu.Lock()
 	c.closing = true
 	var ts []string
-	for t := range c.claims {
-		ts = append(ts, t)
+	for t, took := range c.claims {
+		if took {
+			ts = append(ts, t)
+		}
 	}
 	c.mu.Unlock()
 	for _, t := range ts {

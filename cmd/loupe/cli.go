@@ -45,6 +45,7 @@ var cliCommands = []cliCommand{
 	{"button", "button", []string{"target", "button"}},
 	{"launch", "launch", []string{"target", "package"}},
 	{"terminate", "terminate", []string{"target", "package"}},
+	{"app-pid", "app_pid", []string{"target", "package"}},
 	{"open", "open_url", []string{"target", "url"}},
 	{"sequence", "sequence", []string{"target", "steps"}},
 	{"logcat", "logcat", []string{"target"}},
@@ -425,6 +426,14 @@ func setField(in map[string]any, name, typ, val string) error {
 	case "array":
 		list, _ := in[name].([]any)
 		in[name] = append(list, val)
+	case "object":
+		// An object field reaches the tool only as JSON, which a shell word
+		// carries inline, as - for stdin or as @path.
+		v, err := readJSONArg(name, val)
+		if err != nil {
+			return err
+		}
+		in[name] = v
 	default:
 		in[name] = val
 	}

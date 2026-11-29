@@ -10,6 +10,17 @@ type AppInfo interface {
 	ForegroundApp(ctx context.Context) (*App, error)
 }
 
+// AppPIDFinder is implemented by targets that can name a running app's
+// process ID, looked up on the target itself rather than on the host, so
+// two simulators running the same app are never confused.
+type AppPIDFinder interface {
+	// AppPID is app's process ID: an Android package's main process, or
+	// an iOS simulator bundle's. It wraps ErrBadLaunchName for a name that
+	// failed its pattern check, with nothing sent to the target, and
+	// ErrAppNotRunning when the app has no process.
+	AppPID(ctx context.Context, app string) (int, error)
+}
+
 // App describes the foreground activity. Label and an icon are left out of
 // v1 -- the spec records the icon as a follow-up and the client shows a
 // letter tile instead. VersionName, VersionCode, PID and APKPath are filled

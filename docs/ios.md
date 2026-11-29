@@ -156,6 +156,15 @@ video dropped anywhere else goes to the device's library (Photos). Both are
 iOS-simulator behaviors. The routes and error codes are `POST /api/drop` and
 `POST /api/media` in `docs/agent-api.md`.
 
+### Text size, appearance and the status bar
+
+`/api/settings` on a booted simulator has `contentSize` (the twelve text
+sizes, AX1 to AX5 included), `darkMode`, and `pinnedStatusBar`, which pins
+the clock to 9:41 with full bars and battery for screenshots you will compare.
+The viewer's settings panel shows them, text size as a dropdown. They go
+through `simctl ui` and `simctl status_bar`, so a running app sees each change
+live (`docs/agent-api.md`, Device settings).
+
 ### An iPhone Duo
 
 A Duo streams whichever panel is lit, so a folded Duo does not stream black.

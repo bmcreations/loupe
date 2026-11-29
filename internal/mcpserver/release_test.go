@@ -4,12 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/bmcreations/loupe/internal/httpapi"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -145,5 +147,86 @@ func TestAClaimInFlightDuringReleaseAllIsGivenBack(t *testing.T) {
 	if len(got) != 2 || !strings.HasPrefix(got[0], "POST /api/claims?target=emulator-5554") ||
 		!strings.HasPrefix(got[1], "DELETE /api/claims?target=emulator-5554") {
 		t.Errorf("requests = %v, want the claim then its release", got)
+	}
+}
+
+// agentHolds makes fake list a claim on target under session, as the agent's
+// own HTTP calls left it.
+func agentHolds(fake *fakeLoupe, target, session string, more func(w http.ResponseWriter, r *http.Request)) {
+	fake.handle = func(w http.ResponseWriter, r *http.Request) bool {
+		if more != nil {
+			more(w, r)
+		}
+		if r.Method == http.MethodGet && r.URL.Path == "/api/claims" {
+			w.Header().Set("Content-Type", "application/json")
+			io.WriteString(w, `[{"target":"`+target+`","agent":"claude","session":"`+session+`","since":"2026-11-28T00:00:00Z","idleMs":0}]`)
+			return true
+		}
+		return false
+	}
+}
+
+// With the agent's session, the claim it took over HTTP before the first
+// tool call stays with it when loupe mcp exits; the one the tools took goes
+// back.
+func TestASharedSessionLeavesTheAgentsOwnClaimOnExit(t *testing.T) {
+	fake := &fakeLoupe{}
+	agentHolds(fake, "emulator-5554", "sess-1", nil)
+	ts := httptest.NewServer(fake)
+	t.Cleanup(ts.Close)
+	c, err := NewClient(ts.URL, "tok", "claude")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.SetSharedSession("sess-1")
+	ctx := context.Background()
+	for _, tg := range []string{"emulator-5554", "emulator-5556"} {
+		if _, err := c.drive(ctx, tg, func() (json.RawMessage, error) { return nil, nil }); err != nil {
+			t.Fatalf("drive %s: %v", tg, err)
+		}
+		if !c.holds(tg) {
+			t.Errorf("holds(%s) = false after driving it", tg)
+		}
+	}
+	c.ReleaseAll(ctx)
+	if seen(fake, "DELETE /api/claims?target=emulator-5554") {
+		t.Errorf("released the agent's own claim; requests: %v", fake.requests())
+	}
+	if !seen(fake, "DELETE /api/claims?target=emulator-5556") {
+		t.Errorf("kept the claim the tools took; requests: %v", fake.requests())
+	}
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	for i, h := range fake.heads {
+		if got := h.Get(httpapi.HeaderSession); got != "sess-1" {
+			t.Errorf("request %s sent session %q, want sess-1", fake.seen[i], got)
+		}
+	}
+}
+
+// ReleaseAll during the renewal of the agent's own claim leaves that claim
+// alone, where a claim the tools took would go back.
+func TestAnAgentsClaimRenewedDuringReleaseAllIsKept(t *testing.T) {
+	fake := &fakeLoupe{}
+	var c *Client
+	agentHolds(fake, "emulator-5554", "sess-1", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/api/claims" {
+			c.ReleaseAll(context.Background())
+		}
+	})
+	ts := httptest.NewServer(fake)
+	t.Cleanup(ts.Close)
+	var err error
+	c, err = NewClient(ts.URL, "tok", "claude")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.SetSharedSession("sess-1")
+	_, err = c.drive(context.Background(), "emulator-5554", func() (json.RawMessage, error) { return nil, nil })
+	if !errors.Is(err, errClosing) {
+		t.Errorf("drive = %v, want errClosing", err)
+	}
+	if seen(fake, "DELETE /api/claims") {
+		t.Errorf("released the agent's own claim; requests: %v", fake.requests())
 	}
 }

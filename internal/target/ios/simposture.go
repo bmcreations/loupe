@@ -64,9 +64,16 @@ func simLitPosture(want string) string {
 // A fold and an unfold each took about a second on loupe-duo.
 const simPostureSettle = 4 * time.Second
 
-// HasSettings reports whether the simulator is booted and has two panels.
-// The panel count comes from the device type and is read once.
+// HasSettings reports whether the simulator is booted. Every booted
+// simulator has the display settings (simsettings.go); posture and
+// hingeAngle also need two panels (hasTwoPanels).
 func (s *Simulator) HasSettings(ctx context.Context) bool {
+	return s.requireBooted() == nil
+}
+
+// hasTwoPanels reports whether the simulator is booted and has two panels.
+// The panel count comes from the device type and is read once.
+func (s *Simulator) hasTwoPanels(ctx context.Context) bool {
 	if s.requireBooted() != nil {
 		return false
 	}
@@ -193,11 +200,25 @@ func hingeReadback(posture string, deg int, at time.Time, sent bool, now time.Ti
 	return 0, false
 }
 
-// Settings implements DeviceSettings.
+// Settings implements DeviceSettings: posture and hingeAngle on a simulator
+// with two panels, then the display settings every booted simulator has.
 func (s *Simulator) Settings(ctx context.Context) ([]target.Setting, error) {
 	if !s.HasSettings(ctx) {
 		return nil, nil
 	}
+	var out []target.Setting
+	if s.hasTwoPanels(ctx) {
+		posture, err := s.postureSettings(ctx)
+		if err != nil {
+			return nil, err
+		}
+		out = posture
+	}
+	return append(out, s.displaySettings(ctx)...), nil
+}
+
+// postureSettings reads posture and, when it is known, hingeAngle.
+func (s *Simulator) postureSettings(ctx context.Context) ([]target.Setting, error) {
 	p, err := s.readPosture(ctx)
 	if err != nil {
 		return nil, err
@@ -225,10 +246,12 @@ func (s *Simulator) Settings(ctx context.Context) ([]target.Setting, error) {
 	return out, nil
 }
 
-// ApplySettings implements DeviceSettings. A posture change returns once the
-// lit panel has followed the hinge, so a GET straight after reads the new
-// posture. A hingeAngle change returns once simcap has sent it, without that
-// wait, because a slider sends one per tick.
+// ApplySettings implements DeviceSettings. Display settings run first, in
+// simDisplayFields order, and posture or hingeAngle last: a hinge move has
+// no clean undo, so nothing runs after it that could need one. A posture
+// change returns once the lit panel has followed the hinge, so a GET
+// straight after reads the new posture. A hingeAngle change returns once
+// simcap has sent it, without that wait, because a slider sends one per tick.
 func (s *Simulator) ApplySettings(ctx context.Context, changes map[string]any) (failed, notRestored []string, err error) {
 	if len(changes) == 0 {
 		return nil, nil, fmt.Errorf("%w: no changes given", target.ErrInvalidSetting)
@@ -238,6 +261,7 @@ func (s *Simulator) ApplySettings(ctx context.Context, changes map[string]any) (
 	}
 	var want string
 	hinge := -1
+	display := map[string]any{}
 	for id, v := range changes {
 		switch id {
 		case "posture":
@@ -253,28 +277,61 @@ func (s *Simulator) ApplySettings(ctx context.Context, changes map[string]any) (
 			}
 			hinge = deg
 		default:
-			return nil, nil, fmt.Errorf("%w: unknown setting %q", target.ErrInvalidSetting, id)
+			f, ok := simDisplayFieldByID(id)
+			if !ok {
+				return nil, nil, fmt.Errorf("%w: unknown setting %q", target.ErrInvalidSetting, id)
+			}
+			if err := f.validate(v); err != nil {
+				return nil, nil, fmt.Errorf("%w: %s: %s", target.ErrInvalidSetting, id, err)
+			}
+			display[id] = v
 		}
 	}
 	if !s.HasSettings(ctx) {
+		return nil, nil, fmt.Errorf("%w: %s is not booted", target.ErrInvalidSetting, s.Label())
+	}
+	moveHinge := want != "" || hinge >= 0
+	if moveHinge && !s.hasTwoPanels(ctx) {
 		return nil, nil, fmt.Errorf("%w: %s has one panel", target.ErrInvalidSetting, s.Label())
 	}
-	if hinge >= 0 {
-		if _, err := s.hinge.Set(ctx, hinge, s.sendHinge); err != nil {
-			return []string{target.HingeAngleID}, nil, err
+	hingeID := target.HingeAngleID
+	if want != "" {
+		hingeID = "posture"
+	}
+	var done []simDisplayChange
+	if len(display) > 0 {
+		var failed, notRestored []string
+		failed, notRestored, done, err = s.applyDisplaySettings(ctx, display)
+		if err != nil {
+			if moveHinge {
+				failed = append(failed, hingeID)
+			}
+			return failed, notRestored, err
 		}
+	}
+	if !moveHinge {
 		return nil, nil, nil
+	}
+	if err := s.applyHinge(ctx, want, hinge); err != nil {
+		return []string{hingeID}, s.rollbackDisplay(ctx, done), err
+	}
+	return nil, nil, nil
+}
+
+// applyHinge sends hinge, or want's angle when hinge is negative.
+func (s *Simulator) applyHinge(ctx context.Context, want string, hinge int) error {
+	if hinge >= 0 {
+		_, err := s.hinge.Set(ctx, hinge, s.sendHinge)
+		return err
 	}
 	// The posture goes through the same coalescer as hingeAngle, settle wait
 	// and all, so a slider angle queued behind it waits for it, and one
 	// queued before it is replaced by it. A posture replaced by a newer
 	// angle answers as a replaced angle does: with that angle's write.
-	if _, err := s.hinge.Set(ctx, simHingeDegrees[want], func(ctx context.Context, deg int) error {
+	_, err := s.hinge.Set(ctx, simHingeDegrees[want], func(ctx context.Context, deg int) error {
 		return s.setPosture(ctx, want, deg)
-	}); err != nil {
-		return []string{"posture"}, nil, err
-	}
-	return nil, nil, nil
+	})
+	return err
 }
 
 // WriteHingeAngle implements HingeWriter.
@@ -283,7 +340,7 @@ func (s *Simulator) WriteHingeAngle(ctx context.Context, v any) (int, error) {
 	if err != nil {
 		return 0, fmt.Errorf("%w: %s", target.ErrInvalidSetting, err)
 	}
-	if !s.HasSettings(ctx) {
+	if !s.hasTwoPanels(ctx) {
 		return 0, fmt.Errorf("%w: %s has one panel", target.ErrInvalidSetting, s.Label())
 	}
 	return s.hinge.Set(ctx, deg, s.sendHinge)
