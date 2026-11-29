@@ -66,6 +66,55 @@ func checkAndroidLaunch(pkg, activity string) error {
 	return nil
 }
 
+// CheckLaunchOptions implements target.OptionLauncher: Android takes
+// relaunch alone. An Android app's process gets no arguments or
+// environment from its launcher; what an intent carries is extras, which
+// loupe does not send.
+func (t *Device) CheckLaunchOptions(o target.LaunchOptions) error {
+	return checkAndroidLaunchOptions(o)
+}
+
+func checkAndroidLaunchOptions(o target.LaunchOptions) error {
+	if len(o.Args) > 0 || len(o.Env) > 0 {
+		return fmt.Errorf("%w: an Android launch takes relaunch alone; args and env are for an iOS simulator", target.ErrBadLaunchOptions)
+	}
+	return o.Check()
+}
+
+// LaunchWithOptions implements target.OptionLauncher. relaunch is `am
+// start -S`, which force-stops the package before it starts the activity.
+func (t *Device) LaunchWithOptions(ctx context.Context, pkg, activity string, o target.LaunchOptions) (*target.LaunchResult, bool, error) {
+	if !t.info.Ready() {
+		return nil, false, fmt.Errorf("%w: device %s is in state %q", target.ErrDeviceUnreachable, t.info.Serial, t.info.State)
+	}
+	return launchAndroidOptions(ctx, func(ctx context.Context, args ...string) (string, error) {
+		return t.adb.Shell(ctx, t.info.Serial, args...)
+	}, pkg, activity, o)
+}
+
+var _ target.OptionLauncher = (*Device)(nil)
+
+// launchAndroidOptions is LaunchWithOptions over a shellFunc. relaunched
+// is whether pidof found the package running before `am start -S`.
+func launchAndroidOptions(ctx context.Context, sh shellFunc, pkg, activity string, o target.LaunchOptions) (*target.LaunchResult, bool, error) {
+	if err := checkAndroidLaunchOptions(o); err != nil {
+		return nil, false, err
+	}
+	if !o.Relaunch {
+		res, err := launchAndroid(ctx, sh, pkg, activity)
+		return res, false, err
+	}
+	if err := checkAndroidLaunch(pkg, activity); err != nil {
+		return nil, false, err
+	}
+	running := parsePidof(sh(ctx, "pidof", shellQuote(pkg))) > 0
+	res, err := startAndroid(ctx, sh, pkg, activity, true)
+	if err != nil {
+		return nil, false, err
+	}
+	return res, running, nil
+}
+
 // launchAndroid is Launch over a shellFunc, so it can be tested without a
 // device. pkg and activity reach the device's shell only after their
 // pattern check and through shellQuote.
@@ -73,6 +122,12 @@ func launchAndroid(ctx context.Context, sh shellFunc, pkg, activity string) (*ta
 	if err := checkAndroidLaunch(pkg, activity); err != nil {
 		return nil, err
 	}
+	return startAndroid(ctx, sh, pkg, activity, false)
+}
+
+// startAndroid resolves and starts the activity for a checked pkg and
+// activity, force-stopping the package first when stop is set.
+func startAndroid(ctx context.Context, sh shellFunc, pkg, activity string, stop bool) (*target.LaunchResult, error) {
 	var component string
 	if activity != "" {
 		component = pkg + "/" + activity
@@ -87,7 +142,11 @@ func launchAndroid(ctx context.Context, sh shellFunc, pkg, activity string) (*ta
 			return nil, noActivityReason(ctx, sh, pkg)
 		}
 	}
-	out, err := sh(ctx, "am", "start", "-W", "-n", shellQuote(component))
+	am := []string{"am", "start", "-W"}
+	if stop {
+		am = append(am, "-S")
+	}
+	out, err := sh(ctx, append(am, "-n", shellQuote(component))...)
 	res, err := parseAmStart(component, out, err)
 	if err != nil {
 		return nil, err

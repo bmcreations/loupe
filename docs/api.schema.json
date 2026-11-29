@@ -1856,6 +1856,12 @@
             "activity": {
               "type": "string"
             },
+            "args": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
             "button": {
               "enum": [
                 "back",
@@ -1867,6 +1873,12 @@
             },
             "direction": {
               "type": "string"
+            },
+            "env": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
             },
             "find": {
               "anyOf": [
@@ -1909,6 +1921,9 @@
             },
             "package": {
               "type": "string"
+            },
+            "relaunch": {
+              "type": "boolean"
             },
             "scale": {
               "exclusiveMinimum": 0,
@@ -1970,6 +1985,12 @@
             "activity": {
               "type": "string"
             },
+            "args": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
             "button": {
               "enum": [
                 "back",
@@ -1981,6 +2002,12 @@
             },
             "direction": {
               "type": "string"
+            },
+            "env": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
             },
             "find": {
               "anyOf": [
@@ -2023,6 +2050,9 @@
             },
             "package": {
               "type": "string"
+            },
+            "relaunch": {
+              "type": "boolean"
             },
             "scale": {
               "exclusiveMinimum": 0,
@@ -2083,6 +2113,12 @@
             "activity": {
               "type": "string"
             },
+            "args": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
             "button": {
               "enum": [
                 "back",
@@ -2094,6 +2130,12 @@
             },
             "direction": {
               "type": "string"
+            },
+            "env": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
             },
             "find": {
               "anyOf": [
@@ -2136,6 +2178,9 @@
             },
             "package": {
               "type": "string"
+            },
+            "relaunch": {
+              "type": "boolean"
             },
             "scale": {
               "exclusiveMinimum": 0,
@@ -2199,6 +2244,12 @@
             "activity": {
               "type": "string"
             },
+            "args": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
             "button": {
               "enum": [
                 "back",
@@ -2210,6 +2261,12 @@
             },
             "direction": {
               "type": "string"
+            },
+            "env": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
             },
             "find": {
               "anyOf": [
@@ -2252,6 +2309,9 @@
             },
             "package": {
               "type": "string"
+            },
+            "relaunch": {
+              "type": "boolean"
             },
             "scale": {
               "exclusiveMinimum": 0,
@@ -2314,6 +2374,12 @@
             "activity": {
               "type": "string"
             },
+            "args": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
             "button": {
               "enum": [
                 "back",
@@ -2325,6 +2391,12 @@
             },
             "direction": {
               "type": "string"
+            },
+            "env": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
             },
             "find": {
               "anyOf": [
@@ -2367,6 +2439,9 @@
             },
             "package": {
               "type": "string"
+            },
+            "relaunch": {
+              "type": "boolean"
             },
             "scale": {
               "exclusiveMinimum": 0,
@@ -2427,6 +2502,12 @@
             "activity": {
               "type": "string"
             },
+            "args": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
             "button": {
               "enum": [
                 "back",
@@ -2438,6 +2519,12 @@
             },
             "direction": {
               "type": "string"
+            },
+            "env": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
             },
             "find": {
               "anyOf": [
@@ -2480,6 +2567,9 @@
             },
             "package": {
               "type": "string"
+            },
+            "relaunch": {
+              "type": "boolean"
             },
             "scale": {
               "exclusiveMinimum": 0,
@@ -2540,6 +2630,12 @@
             "activity": {
               "type": "string"
             },
+            "args": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
             "button": {
               "enum": [
                 "back",
@@ -2551,6 +2647,12 @@
             },
             "direction": {
               "type": "string"
+            },
+            "env": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
             },
             "find": {
               "anyOf": [
@@ -2593,6 +2695,9 @@
             },
             "package": {
               "type": "string"
+            },
+            "relaunch": {
+              "type": "boolean"
             },
             "scale": {
               "exclusiveMinimum": 0,
@@ -2653,6 +2758,12 @@
             "activity": {
               "type": "string"
             },
+            "args": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
             "button": {
               "enum": [
                 "back",
@@ -2664,6 +2775,12 @@
             },
             "direction": {
               "type": "string"
+            },
+            "env": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
             },
             "find": {
               "anyOf": [
@@ -2706,6 +2823,9 @@
             },
             "package": {
               "type": "string"
+            },
+            "relaunch": {
+              "type": "boolean"
             },
             "scale": {
               "exclusiveMinimum": 0,
@@ -2765,6 +2885,12 @@
             "activity": {
               "type": "string"
             },
+            "args": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
             "button": {
               "enum": [
                 "back",
@@ -2776,6 +2902,12 @@
             },
             "direction": {
               "type": "string"
+            },
+            "env": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
             },
             "find": {
               "anyOf": [
@@ -2818,6 +2950,9 @@
             },
             "package": {
               "type": "string"
+            },
+            "relaunch": {
+              "type": "boolean"
             },
             "scale": {
               "exclusiveMinimum": 0,
@@ -2877,6 +3012,12 @@
             "activity": {
               "type": "string"
             },
+            "args": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
             "button": {
               "enum": [
                 "back",
@@ -2888,6 +3029,12 @@
             },
             "direction": {
               "type": "string"
+            },
+            "env": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
             },
             "find": {
               "anyOf": [
@@ -2930,6 +3077,9 @@
             },
             "package": {
               "type": "string"
+            },
+            "relaunch": {
+              "type": "boolean"
             },
             "scale": {
               "exclusiveMinimum": 0,
@@ -2990,6 +3140,12 @@
             "activity": {
               "type": "string"
             },
+            "args": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
             "button": {
               "enum": [
                 "back",
@@ -3001,6 +3157,12 @@
             },
             "direction": {
               "type": "string"
+            },
+            "env": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
             },
             "find": {
               "anyOf": [
@@ -3043,6 +3205,9 @@
             },
             "package": {
               "type": "string"
+            },
+            "relaunch": {
+              "type": "boolean"
             },
             "scale": {
               "exclusiveMinimum": 0,
@@ -3103,6 +3268,12 @@
             "activity": {
               "type": "string"
             },
+            "args": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
             "button": {
               "enum": [
                 "back",
@@ -3114,6 +3285,12 @@
             },
             "direction": {
               "type": "string"
+            },
+            "env": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
             },
             "find": {
               "anyOf": [
@@ -3156,6 +3333,9 @@
             },
             "package": {
               "type": "string"
+            },
+            "relaunch": {
+              "type": "boolean"
             },
             "scale": {
               "exclusiveMinimum": 0,
@@ -3216,6 +3396,12 @@
             "activity": {
               "type": "string"
             },
+            "args": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
             "button": {
               "enum": [
                 "back",
@@ -3227,6 +3413,12 @@
             },
             "direction": {
               "type": "string"
+            },
+            "env": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
             },
             "find": {
               "anyOf": [
@@ -3269,6 +3461,9 @@
             },
             "package": {
               "type": "string"
+            },
+            "relaunch": {
+              "type": "boolean"
             },
             "scale": {
               "exclusiveMinimum": 0,
@@ -3330,6 +3525,12 @@
             "activity": {
               "type": "string"
             },
+            "args": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
             "button": {
               "enum": [
                 "back",
@@ -3341,6 +3542,12 @@
             },
             "direction": {
               "type": "string"
+            },
+            "env": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
             },
             "find": {
               "anyOf": [
@@ -3383,6 +3590,9 @@
             },
             "package": {
               "type": "string"
+            },
+            "relaunch": {
+              "type": "boolean"
             },
             "scale": {
               "exclusiveMinimum": 0,
@@ -3443,6 +3653,12 @@
             "activity": {
               "type": "string"
             },
+            "args": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
             "button": {
               "enum": [
                 "back",
@@ -3454,6 +3670,12 @@
             },
             "direction": {
               "type": "string"
+            },
+            "env": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
             },
             "find": {
               "anyOf": [
@@ -3496,6 +3718,9 @@
             },
             "package": {
               "type": "string"
+            },
+            "relaunch": {
+              "type": "boolean"
             },
             "scale": {
               "exclusiveMinimum": 0,
@@ -3556,6 +3781,12 @@
             "activity": {
               "type": "string"
             },
+            "args": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
             "button": {
               "enum": [
                 "back",
@@ -3567,6 +3798,12 @@
             },
             "direction": {
               "type": "string"
+            },
+            "env": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
             },
             "find": {
               "anyOf": [
@@ -3609,6 +3846,9 @@
             },
             "package": {
               "type": "string"
+            },
+            "relaunch": {
+              "type": "boolean"
             },
             "scale": {
               "exclusiveMinimum": 0,

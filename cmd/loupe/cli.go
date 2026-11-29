@@ -424,6 +424,14 @@ func setField(in map[string]any, name, typ, val string) error {
 	case "array":
 		list, _ := in[name].([]any)
 		in[name] = append(list, val)
+	case "object":
+		// An object field reaches the tool only as JSON, which a shell word
+		// carries inline, as - for stdin or as @path.
+		v, err := readJSONArg(name, val)
+		if err != nil {
+			return err
+		}
+		in[name] = v
 	default:
 		in[name] = val
 	}

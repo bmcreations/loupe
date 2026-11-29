@@ -357,6 +357,15 @@ type InputRequest struct {
 	// to launch with, and launches nothing unless every answer passes. See
 	// docs/extensions.md, "Launch-time injection".
 	With []string `json:"with,omitempty"`
+	// Args are the launch action's process arguments for the app, each
+	// its own argv entry. iOS simulator only.
+	Args []string `json:"args,omitempty"`
+	// Env is the launch action's environment for the app, checked by the
+	// rules an extension's env follows. iOS simulator only.
+	Env map[string]string `json:"env,omitempty"`
+	// Relaunch makes the launch action stop a running app first, so it
+	// starts a new process. Args or env imply it.
+	Relaunch bool `json:"relaunch,omitempty"`
 	// URL is the openURL action's link, handed to whatever the device has
 	// registered for it. Only its scheme and host are traced.
 	URL string `json:"url,omitempty"`
@@ -508,6 +517,26 @@ func (s *Server) handleInput(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: err.Error()})
 			return
 		}
+		if opts := launchOptions(req); !opts.Empty() {
+			// A simulator's launch with extensions already starts a new
+			// process with their env; mixing the request's in is not
+			// built.
+			if req.With != nil {
+				writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: "args, env and relaunch do not combine with with"})
+				return
+			}
+			ol, ok := t.(target.OptionLauncher)
+			if !ok {
+				writeJSON(w, http.StatusNotImplemented, ErrorResponse{
+					Error: fmt.Sprintf("target %q takes no args, env or relaunch on a launch", t.ID()),
+				})
+				return
+			}
+			if err := ol.CheckLaunchOptions(opts); err != nil {
+				writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: err.Error()})
+				return
+			}
+		}
 		if req.With != nil {
 			if len(req.With) == 0 {
 				writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: "with names no extension"})
@@ -627,6 +656,8 @@ func (s *Server) handleInput(w http.ResponseWriter, r *http.Request) {
 	var launched *target.LaunchWithResult
 	// launchPID is a launch's app process ID, 0 where the target cannot tell.
 	var launchPID int
+	// relaunched is a launch with options that stopped a running process.
+	var relaunched bool
 	switch req.Action {
 	case "tap", "swipe", "text", "key", "button":
 		// All five need an Actuator: tap/swipe/text/key run one of its
@@ -798,12 +829,19 @@ func (s *Server) handleInput(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 		var res *target.LaunchResult
-		res, err = ln.Launch(ctx, req.Package, req.Activity)
+		opts := launchOptions(req)
+		if opts.Empty() {
+			res, err = ln.Launch(ctx, req.Package, req.Activity)
+		} else {
+			// Checked above that t takes them.
+			res, relaunched, err = t.(target.OptionLauncher).LaunchWithOptions(ctx, req.Package, req.Activity, opts)
+		}
 		extra = launchTrace(req.Package, req.Activity, res, began)
+		launchOptionsTrace(extra, opts, relaunched)
 		if res != nil {
 			launchPID = res.PID
 		}
-		if errors.Is(err, target.ErrBadLaunchName) {
+		if errors.Is(err, target.ErrBadLaunchName) || errors.Is(err, target.ErrBadLaunchOptions) {
 			s.traceInputWith(r, t.ID(), req.Action, c, err, extra)
 			writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: err.Error()})
 			return
@@ -898,7 +936,7 @@ func (s *Server) handleInput(w http.ResponseWriter, r *http.Request) {
 		s.inputs.touch(t.ID(), time.Now())
 	}
 	s.agentActed(t.ID(), req.Action, c)
-	resp := InputResponse{OK: true, Matched: matched, PID: launchPID}
+	resp := InputResponse{OK: true, Matched: matched, PID: launchPID, Relaunched: relaunched}
 	if launched != nil {
 		resp.Relaunched, resp.With = launched.Relaunched, launched.With
 	}
@@ -2311,6 +2349,33 @@ func launchTrace(pkg, activity string, res *target.LaunchResult, began time.Time
 		rec["timedOut"] = true
 	}
 	return rec
+}
+
+// launchOptions is the launch options req carries.
+func launchOptions(req InputRequest) target.LaunchOptions {
+	return target.LaunchOptions{Args: req.Args, Env: req.Env, Relaunch: req.Relaunch}
+}
+
+// launchOptionsTrace adds o to a launch's trace record: how many args and
+// which env keys, never their values, which can carry a token.
+func launchOptionsTrace(rec map[string]any, o target.LaunchOptions, relaunched bool) {
+	if len(o.Args) > 0 {
+		rec["args"] = len(o.Args)
+	}
+	if len(o.Env) > 0 {
+		keys := make([]string, 0, len(o.Env))
+		for k := range o.Env {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		rec["envKeys"] = keys
+	}
+	if o.Relaunch {
+		rec["relaunch"] = true
+	}
+	if relaunched {
+		rec["relaunched"] = true
+	}
 }
 
 // openURLTrace is launchTrace for openURL. It records the scheme, the host

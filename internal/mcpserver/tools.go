@@ -180,8 +180,11 @@ type buttonIn struct {
 
 type launchIn struct {
 	Targeted
-	Package  string `json:"package" jsonschema:"Android package name, or an iOS simulator's bundle ID"`
-	Activity string `json:"activity,omitempty" jsonschema:"Android only: an activity, qualified or starting with '.'; empty opens the launcher activity"`
+	Package  string            `json:"package" jsonschema:"Android package name, or an iOS simulator's bundle ID"`
+	Activity string            `json:"activity,omitempty" jsonschema:"Android only: an activity, qualified or starting with '.'; empty opens the launcher activity"`
+	Args     []string          `json:"args,omitempty" jsonschema:"iOS simulator only: the app's process arguments, each its own argv entry; implies relaunch"`
+	Env      map[string]string `json:"env,omitempty" jsonschema:"iOS simulator only: environment for the app, keys in capitals; implies relaunch"`
+	Relaunch bool              `json:"relaunch,omitempty" jsonschema:"stop the app first if it is running, so the launch starts a new process"`
 }
 
 type urlIn struct {
@@ -325,9 +328,9 @@ func addTools(s *mcp.Server, c *Client) {
 		func(in buttonIn) (string, httpapi.InputRequest) {
 			return in.Target, httpapi.InputRequest{Action: "button", Button: in.Button}
 		})
-	addInput(s, c, "launch", "Open an installed app. The answer carries pid, the app's process ID on the target, when the target can tell it."+driving,
+	addInput(s, c, "launch", "Open an installed app. A running app comes to the front unless relaunch, args or env asks for a new process; relaunched in the answer says one was stopped. The answer carries pid, the app's process ID on the target, when the target can tell it."+driving,
 		func(in launchIn) (string, httpapi.InputRequest) {
-			return in.Target, httpapi.InputRequest{Action: "launch", Package: in.Package, Activity: in.Activity}
+			return in.Target, httpapi.InputRequest{Action: "launch", Package: in.Package, Activity: in.Activity, Args: in.Args, Env: in.Env, Relaunch: in.Relaunch}
 		})
 
 	mcp.AddTool(s, &mcp.Tool{

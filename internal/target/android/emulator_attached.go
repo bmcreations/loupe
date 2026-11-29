@@ -264,6 +264,20 @@ func (e *Emulator) CheckLaunch(pkg, activity string) error {
 	return checkAndroidLaunch(pkg, activity)
 }
 
+func (e *Emulator) LaunchWithOptions(ctx context.Context, pkg, activity string, o target.LaunchOptions) (*target.LaunchResult, bool, error) {
+	in, done, err := e.running()
+	if err != nil {
+		return nil, false, err
+	}
+	defer done()
+	return in.LaunchWithOptions(ctx, pkg, activity, o)
+}
+
+// CheckLaunchOptions, like CheckLaunch, needs no running emulator.
+func (e *Emulator) CheckLaunchOptions(o target.LaunchOptions) error {
+	return checkAndroidLaunchOptions(o)
+}
+
 func (e *Emulator) LaunchFacts(ctx context.Context) (target.LaunchFacts, error) {
 	in, done, err := e.running()
 	if err != nil {

@@ -126,6 +126,11 @@ func TestParseCLIArgs(t *testing.T) {
 	if b, _ := json.Marshal(in); err != nil || string(b) != `{"steps":[{"action":"tap","x":0,"y":0}],"target":"avd:P"}` {
 		t.Errorf("sequence = %s, %v; want the steps decoded as JSON", b, err)
 	}
+	launch, _ := findCLICommand("launch")
+	in, err = parseCLIArgs(launch, tools["launch"], []string{"sim:X", "com.example.app", "-args", "-flag", "-args", "two words", "-env", `{"APP_MODE":"bench"}`, "-relaunch"}, &cliGlobals{})
+	if b, _ := json.Marshal(in); err != nil || string(b) != `{"args":["-flag","two words"],"env":{"APP_MODE":"bench"},"package":"com.example.app","relaunch":true,"target":"sim:X"}` {
+		t.Errorf("launch = %s, %v; want args repeated, env decoded as JSON", b, err)
+	}
 	for _, bad := range [][]string{{"avd:P"}, {"avd:P", "[{"}, {"avd:P", "@/nonexistent/steps.json"}} {
 		var g cliGlobals
 		if _, err := parseCLIArgs(seq, tools["sequence"], bad, &g); err == nil {
