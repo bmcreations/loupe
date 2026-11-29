@@ -111,6 +111,32 @@ func TestTheSessionNotTheNameHoldsTheClaim(t *testing.T) {
 	}
 }
 
+// A refusal by a claim under the caller's own agent name names both
+// sessions, since the holder is most often the caller with a session that
+// changed. Another agent's claim says nothing of sessions.
+func TestARefusalBySameNamedAgentNamesTheSessions(t *testing.T) {
+	s, _ := claimServer(t)
+	claimReq(s, http.MethodPost, "target=dev1", "", map[string]string{HeaderAgent: "claude", HeaderSession: "local_a"})
+	same := map[string]string{HeaderAgent: "claude", HeaderSession: "local_b"}
+	for name, rec := range map[string]*httptest.ResponseRecorder{
+		"tap":     postInputAs(s, "dev1", tap, same),
+		"claim":   claimReq(s, http.MethodPost, "target=dev1", "", same),
+		"release": claimReq(s, http.MethodDelete, "target=dev1", "", same),
+	} {
+		e := decodeErr(t, rec)
+		if rec.Code != http.StatusConflict || e.Code != ErrCodeClaimed {
+			t.Fatalf("%s = %d %+v, want 409 claimedBy", name, rec.Code, e)
+		}
+		if !strings.Contains(e.Error, `"local_a"`) || !strings.Contains(e.Error, `"local_b"`) || !strings.Contains(e.Error, "X-Loupe-Session") {
+			t.Errorf("%s refusal = %q, want both sessions and X-Loupe-Session", name, e.Error)
+		}
+	}
+	other := decodeErr(t, postInputAs(s, "dev1", tap, map[string]string{HeaderAgent: "codex", HeaderSession: "local_b"}))
+	if strings.Contains(other.Error, "session") {
+		t.Errorf("another agent's refusal = %q, want no session hint", other.Error)
+	}
+}
+
 func TestAClaimLapsesAfterTheLeaseAndCallsRenewIt(t *testing.T) {
 	s, now := claimServer(t)
 	a := map[string]string{HeaderAgent: "a"}

@@ -29,6 +29,7 @@ func runMCP(args []string) int {
 		token = fs.String("token", "", "shared token (default: LOUPE_TOKEN, then the server's token file)")
 		agent = fs.String("agent", "claude", "name sent as X-Loupe-Agent, shown on the viewer's banner and in claims")
 		tgt   = fs.String("target", os.Getenv("LOUPE_TARGET"), "the target a device tool drives when its call names none (default: LOUPE_TARGET, else the one running device)")
+		sess  = fs.String("session", mcpSession(), "X-Loupe-Session on every call, so the tools act under the claim the agent holds over HTTP with the same session (default: LOUPE_SESSION, then CLAUDE_CODE_SESSION_ID, else a new one per process)")
 	)
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -45,6 +46,9 @@ func runMCP(args []string) int {
 		logger.Print(err)
 		return 1
 	}
+	if *sess != "" {
+		c.SetSharedSession(*sess)
+	}
 	c.SetDefaultTarget(*tgt)
 
 	// SIGHUP too: an agent in a terminal that closes, or a tmux pane that is
@@ -57,6 +61,16 @@ func runMCP(args []string) int {
 		return 1
 	}
 	return 0
+}
+
+// mcpSession is -session's default: LOUPE_SESSION, then the session ID that
+// Claude Code sets in its MCP servers' environment, which is the ID such an
+// agent sends as its own X-Loupe-Session.
+func mcpSession() string {
+	if s := os.Getenv("LOUPE_SESSION"); s != "" {
+		return s
+	}
+	return os.Getenv("CLAUDE_CODE_SESSION_ID")
 }
 
 // mcpToken reads the token the way the server does, except that it never

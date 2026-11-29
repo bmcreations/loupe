@@ -101,6 +101,7 @@ other people's agents run, prefer a webhook to a thread.
 | `-token` | `LOUPE_TOKEN`, then the server's token file | `loupe mcp` never writes one. |
 | `-agent` | `claude` | Name shown in the trace and on the banner. |
 | `-target` | `LOUPE_TARGET` | The target a device tool drives when its call leaves `target` out. Unset, a call without one drives the only device that is up; with several up it fails and lists them. `targets`, `flags`, `flag`, `boot`, `boot_status`, `submit_feedback`, `list_extensions` and `call_extension` never get a default. |
+| `-session` | `LOUPE_SESSION`, then `CLAUDE_CODE_SESSION_ID`, else a new UUID | The `X-Loupe-Session` every request carries. Set it to the session the agent sends in its own HTTP calls, and the tools act under the claim those calls hold; see [Claims and refusals](#claims-and-refusals). Claude Code sets `CLAUDE_CODE_SESSION_ID` in its MCP servers' environment. |
 
 `ui`, and the screen that `sequence` and `scroll` end with, come as one line
 per node: class, text, `desc=`, `value=`, `id=`, the `@x,y` center and flags.
@@ -115,11 +116,22 @@ host instead.
 
 ## Claims and refusals
 
-- Every request carries `X-Loupe-Agent` and `X-Loupe-Session`, a UUID per
-  process.
+- Every request carries `X-Loupe-Agent` and `X-Loupe-Session`: `-session`
+  when it is set, else a UUID per process. With a UUID, a claim the agent
+  took over HTTP refuses its own tools with `claimedBy`, and the refusal says
+  the holder has the same agent name under another session.
+- With `-session`, every driving call reads `GET /api/claims` first. A claim
+  the agent already holds under that session is renewed rather than taken
+  again, and stays with the agent when `loupe mcp` exits. Claims the tools
+  took are released as below. A claim that is gone by the next driving call,
+  released by the agent over HTTP or by a person at a viewer, is taken again
+  before that call drives, and is released on exit. A release that lands
+  between the read and the input still lets that one input through unclaimed.
 - The first driving call on a target claims it, `uninstall` included. `install` claims only with `launch`. Reads claim nothing. If
   another agent holds the claim, the call fails with `claimedBy`, and the next
-  call tries again. If another loupe server on the Mac keeps the claims lock
+  call tries again. A claim that lapsed after 10 idle minutes fails the next
+  driving call with `claimLapsed`, and the call after claims the target again,
+  so look at the screen before you drive on. If another loupe server on the Mac keeps the claims lock
   for 5 seconds, it fails with 503 `claimLockBusy` and drives nothing; the
   next call tries again too.
 - On exit each claim is released, with 3 seconds for each release: when the client hangs up, and on SIGINT,
@@ -151,7 +163,8 @@ alone can't say that, because every Claude Code
 session's agent name is `claude`.
 
 - A flag with `to` is pushed only to that session, marked `to_you`. Every
-  other flag goes to every connected `loupe mcp`.
+  other flag goes to every connected `loupe mcp`. With `-session`, that is the
+  session the agent's claims show.
 - Flags already on the server when `loupe mcp` starts are not sent.
 - Without channels the same flags are available through the `flags` tool
   (`wait_seconds` to wait) and `flag`, which returns the record and both
