@@ -1,8 +1,9 @@
 // Device settings (design spec "Tools sheet" section 3, client Task 9).
 // GET/PUT /api/settings, over the field table internal/target/settings.go's
 // Setting describes: darkMode, fontScale, reduceMotion, layoutBounds,
-// talkBack, and posture and hingeAngle on a foldable emulator or an iPhone
-// Duo. Built against that struct, not the plan's prose -- the real
+// talkBack, posture and hingeAngle on a foldable emulator or an iPhone Duo,
+// and contentSize, darkMode and pinnedStatusBar on a booted simulator.
+// Built against that struct, not the plan's prose -- the real
 // Setting has Min/Max instead of a nested range object, Supported/Reason
 // instead of a single "why", and Applies is always "immediately" (there is
 // no "nextSession" here the way /api/config has).
@@ -26,6 +27,8 @@ const LABELS = {
   talkBack: 'TalkBack',
   posture: 'Posture',
   hingeAngle: 'Hinge angle',
+  contentSize: 'Text size',
+  pinnedStatusBar: 'Pinned status bar',
 };
 
 // shownInPanel(setting) -> whether this panel draws a row for it. location
@@ -45,10 +48,36 @@ export function labelFor(id) {
 // optionLabel(id, value) -> the text on one segment of an enum setting.
 const OPTION_LABELS = {
   posture: { closed: 'Closed', halfOpened: 'Half open', opened: 'Open' },
+  // A simulator's text sizes, in the names iOS's own Larger Text screen and
+  // Xcode's Environment Overrides use.
+  contentSize: {
+    'extra-small': 'xSmall',
+    small: 'Small',
+    medium: 'Medium',
+    large: 'Large (default)',
+    'extra-large': 'xLarge',
+    'extra-extra-large': 'xxLarge',
+    'extra-extra-extra-large': 'xxxLarge',
+    'accessibility-medium': 'AX1',
+    'accessibility-large': 'AX2',
+    'accessibility-extra-large': 'AX3',
+    'accessibility-extra-extra-large': 'AX4',
+    'accessibility-extra-extra-extra-large': 'AX5',
+  },
 };
 
 export function optionLabel(id, value) {
   return (OPTION_LABELS[id] && OPTION_LABELS[id][value]) || value;
+}
+
+// usesMenu(setting) -> whether an enum setting draws as a dropdown rather
+// than a segmented control. Past four options the segments no longer fit the
+// panel's width: a simulator's text size has twelve.
+const MAX_SEGMENTS = 4;
+
+export function usesMenu(setting) {
+  return !!setting && setting.type === 'enum' &&
+    Array.isArray(setting.options) && setting.options.length > MAX_SEGMENTS;
 }
 
 // clampRange(value, min, max) -> value bounded to [min, max]. Guards a
@@ -235,6 +264,8 @@ export function mount(container, deps = {}) {
 
     if (setting.type === 'range') {
       row.appendChild(renderRangeControl(setting));
+    } else if (usesMenu(setting)) {
+      row.appendChild(renderMenuControl(setting));
     } else if (setting.type === 'enum') {
       row.appendChild(renderEnumControl(setting));
     } else {
@@ -308,6 +339,34 @@ export function mount(container, deps = {}) {
     }
     mark(setting.value);
     return group;
+  }
+
+  // A dropdown for an enum with more options than segments fit (usesMenu).
+  // 'change' fires once per pick, so it is one PUT per action like the
+  // segments, and the menu is disabled until that PUT resolves.
+  function renderMenuControl(setting) {
+    const select = document.createElement('select');
+    select.className = 'settingSelect';
+    select.setAttribute('aria-label', labelFor(setting.id));
+    for (const value of setting.options) {
+      const option = document.createElement('option');
+      option.value = value;
+      option.textContent = optionLabel(setting.id, value);
+      select.appendChild(option);
+    }
+    select.value = setting.value;
+    select.disabled = !setting.supported || pending.has(pendingKey(setting.id));
+    select.addEventListener('change', () => {
+      const value = select.value;
+      if (value === setting.value) return;
+      const previous = setting.value;
+      select.disabled = true;
+      write(setting.id, value, () => {
+        select.value = previous;
+        select.disabled = !setting.supported;
+      });
+    });
+    return select;
   }
 
   function renderRangeControl(setting) {

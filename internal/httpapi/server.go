@@ -41,6 +41,9 @@ type Server struct {
 	lifeViewers lifeViewers
 	// claims holds agents' claims and the hands-off set (claims.go).
 	claims *claimBook
+	// restores holds what claim-scoped settings were before a claim changed
+	// them, so the claim's end can put them back (settingsrestore.go).
+	restores settingsLedger
 	// bgBoots holds the ids of AVDs with a wait=0 boot running.
 	bgBoots sync.Map
 	// exts is the registry /api/ext/ passes through to (extension.go).
@@ -179,6 +182,7 @@ func (s *Server) EnableWebTransport(wt *webtransport.Server) { s.wtServer = wt }
 func NewServer(mgr *Manager, web fs.FS, tracer *trace.Writer) *Server {
 	s := &Server{mgr: mgr, web: web, trace: tracer}
 	s.claims = newClaimBook(tracer.Record)
+	s.claims.ended = s.settleSettingsLater
 	s.presets = &presetStore{}
 	s.exts = newExtensionRegistry()
 	s.flags = newFlagStore()

@@ -53,7 +53,7 @@ Common refusals on routes that change a device:
 | `GET`, `POST`, `DELETE /api/revyl`, `/api/revyl/account`, `GET /api/revyl/targets`, `GET /api/revyl/billing`, `POST /api/revyl/cli` | Revyl cloud devices on the user's account |
 | `GET /api/logcat` | Device log |
 | `GET /api/crashes` | Crash reports |
-| `GET`, `PUT /api/settings` | Device settings: dark mode, text size, reduce motion, posture, hinge angle, app language, location |
+| `GET`, `PUT /api/settings` | Device settings: dark mode, text size, reduce motion, posture, hinge angle, app language, location, a simulator's pinned status bar |
 | `GET`, `PUT`, `DELETE /api/presets`, `POST /api/presets/apply` | Named groups of device settings |
 | `GET`, `POST /api/clipboard` | Device clipboard |
 | `GET`, `POST /api/clipboard/shared` | Shared clipboard |
@@ -958,6 +958,35 @@ land; its own value never goes to the device.
 - `location` (emulators only) is a `point`, `{"lat": 37.42, "lng": -122.08}`,
   sent as the emulator's GPS fix. Android can't read the fix back, so
   `value` is the last one loupe set, or `null` before the first.
+
+#### Simulator text size, appearance and status bar
+
+A booted simulator has three rows. A shut-down one has no settings and is 501.
+
+| `id` | Type | Values |
+|---|---|---|
+| `contentSize` | `enum` | `extra-small`, `small`, `medium`, `large` (the default), `extra-large`, `extra-extra-large`, `extra-extra-extra-large`, then `accessibility-medium` through `accessibility-extra-extra-extra-large` (AX1 to AX5) |
+| `darkMode` | `bool` | `true` for the dark appearance |
+| `pinnedStatusBar` | `bool` | `true` pins the status bar to 9:41, full Wi-Fi and cellular bars and a charged battery; `false` clears it |
+
+- `contentSize` and `darkMode` are `simctl ui <udid> content_size` and
+  `appearance`. A running app gets the change live, the way it would from
+  Settings, so an app that follows Dynamic Type relays out without a relaunch.
+- `pinnedStatusBar` is `simctl status_bar <udid> override` and `clear`. It
+  reads `true` while any override is set, including one made outside loupe.
+  Pin it before screenshots you mean to compare, so the clock and battery
+  don't differ between them.
+- All three last only as long as the claim of the agent that set them. When
+  the claim ends (a release, a lapse, or another agent claiming after one),
+  each row the agent changed goes back to what it was before its first
+  change. A release and a new claim answer only once that's done, so the
+  next holder never starts at the last one's AX5. loupe notices a lapse on
+  the next call that names a target or lists claims, and the rows go back
+  then. A row someone has changed
+  since the agent last set it, in the viewer or the Simulator's own
+  Settings, is left as it is, and so is a change made without the claim.
+  The record is held in memory: a server restart while the claim is held
+  forgets it, and the rows stay as they are.
 
 #### Posture and hinge angle
 
