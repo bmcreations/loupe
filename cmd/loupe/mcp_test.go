@@ -25,7 +25,25 @@ func TestMCPHelperProcess(t *testing.T) {
 	if u == "" {
 		t.Skip("run by TestMCPReleasesItsClaimOnHangup")
 	}
-	os.Exit(runMCP([]string{"-url", u, "-token", "tok", "-agent", "hup"}))
+	// -session= keeps the per-process session when the tests run under an
+	// agent that sets one in the environment.
+	os.Exit(runMCP([]string{"-url", u, "-token", "tok", "-agent", "hup", "-session="}))
+}
+
+func TestMCPSessionTakesLoupeSessionThenClaudeCodes(t *testing.T) {
+	t.Setenv("LOUPE_SESSION", "")
+	t.Setenv("CLAUDE_CODE_SESSION_ID", "")
+	if got := mcpSession(); got != "" {
+		t.Errorf("neither set = %q, want empty for a new one per process", got)
+	}
+	t.Setenv("CLAUDE_CODE_SESSION_ID", "cc")
+	if got := mcpSession(); got != "cc" {
+		t.Errorf("CLAUDE_CODE_SESSION_ID alone = %q, want cc", got)
+	}
+	t.Setenv("LOUPE_SESSION", "ls")
+	if got := mcpSession(); got != "ls" {
+		t.Errorf("both set = %q, want LOUPE_SESSION's ls", got)
+	}
 }
 
 // An agent in a tmux pane that is respawned with -k, or in a terminal that

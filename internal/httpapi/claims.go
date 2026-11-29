@@ -839,10 +839,17 @@ func (b *claimBook) refusal(id, agent, session string) *ErrorResponse {
 	if who == "" {
 		who = "another agent"
 	}
+	holder := b.info(id, c)
+	if hint := otherSessionHint(holder, agent, session); hint != "" {
+		return &ErrorResponse{
+			Error: fmt.Sprintf("%s is claimed by %s%s", id, who, hint),
+			Code:  ErrCodeClaimed, Claim: holder,
+		}
+	}
 	return &ErrorResponse{
 		Error: fmt.Sprintf("%s is claimed by %s; pick another device or wait for the claim to end", id, who),
 		Code:  ErrCodeClaimed,
-		Claim: b.info(id, c),
+		Claim: holder,
 	}
 }
 
@@ -1086,7 +1093,7 @@ func (s *Server) handleClaims(w http.ResponseWriter, r *http.Request) {
 	}
 	if holder != nil {
 		writeJSON(w, http.StatusConflict, ErrorResponse{
-			Error: fmt.Sprintf("%s is already claimed by %s", id, cmpOr(holder.Agent, "another agent")),
+			Error: fmt.Sprintf("%s is already claimed by %s%s", id, cmpOr(holder.Agent, "another agent"), otherSessionHint(holder, agent, session)),
 			Code:  ErrCodeClaimed, Claim: holder,
 		})
 		return
@@ -1120,7 +1127,7 @@ func (s *Server) releaseClaim(w http.ResponseWriter, r *http.Request, id string)
 	}
 	if holder != nil {
 		writeJSON(w, http.StatusConflict, ErrorResponse{
-			Error: fmt.Sprintf("%s is claimed by someone else; ?force=1 releases it anyway", id),
+			Error: fmt.Sprintf("%s is claimed by someone else%s; ?force=1 releases it anyway", id, otherSessionHint(holder, agent, session)),
 			Code:  ErrCodeClaimed, Claim: holder,
 		})
 		return
@@ -1180,6 +1187,17 @@ func cmpOr(v, fallback string) string {
 		return fallback
 	}
 	return v
+}
+
+// otherSessionHint ends a claimedBy refusal whose holder has the caller's
+// agent name under a different session, which is most often the caller
+// itself: a session ID that changed, or loupe mcp and the agent's own HTTP
+// calls sending different ones.
+func otherSessionHint(holder *ClaimInfo, agent, session string) string {
+	if holder == nil || agent == "" || holder.Agent != agent || holder.Session == session {
+		return ""
+	}
+	return fmt.Sprintf(" under session %q, not this call's %q; if that claim is yours, send that session as X-Loupe-Session (loupe mcp: -session or LOUPE_SESSION)", holder.Session, session)
 }
 
 // forwardToOwner sends a claims or hands-off request for a peer target to the
