@@ -980,7 +980,9 @@ A booted simulator has three rows. A shut-down one has no settings and is 501.
   the claim ends (a release, a lapse, or another agent claiming after one),
   each row the agent changed goes back to what it was before its first
   change. A release and a new claim answer only once that's done, so the
-  next holder never starts at the last one's AX5. A row someone has changed
+  next holder never starts at the last one's AX5. loupe notices a lapse on
+  the next call that names a target or lists claims, and the rows go back
+  then. A row someone has changed
   since the agent last set it, in the viewer or the Simulator's own
   Settings, is left as it is, and so is a change made without the claim.
   The record is held in memory: a server restart while the claim is held
