@@ -127,7 +127,9 @@ host instead.
   unclaimed until a refusal sends them to claim it again.
 - The first driving call on a target claims it, `uninstall` included. `install` claims only with `launch`. Reads claim nothing. If
   another agent holds the claim, the call fails with `claimedBy`, and the next
-  call tries again. If another loupe server on the Mac keeps the claims lock
+  call tries again. A claim that lapsed after 10 idle minutes fails the next
+  driving call with `claimLapsed`, and the call after claims the target again,
+  so look at the screen before you drive on. If another loupe server on the Mac keeps the claims lock
   for 5 seconds, it fails with 503 `claimLockBusy` and drives nothing; the
   next call tries again too.
 - On exit each claim is released, with 3 seconds for each release: when the client hangs up, and on SIGINT,

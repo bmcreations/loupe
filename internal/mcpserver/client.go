@@ -324,14 +324,15 @@ func (c *Client) claim(ctx context.Context, target string) error {
 var errClosing = errors.New("loupe mcp is exiting and has given back its claims")
 
 // drive runs fn under this process's claim on target. A claim that lapsed
-// after ten idle minutes reads as claimedBy or a 409 on the first call after,
-// so a refusal drops the remembered claim and the next call claims again.
+// after ten idle minutes answers claimLapsed, or claimedBy once another agent
+// took the target, and the server repeats claimLapsed until the holder claims
+// again. Either refusal drops the remembered claim, so the next call claims.
 func (c *Client) drive(ctx context.Context, target string, fn func() (json.RawMessage, error)) (json.RawMessage, error) {
 	if err := c.claim(ctx, target); err != nil {
 		return nil, err
 	}
 	b, err := fn()
-	if e, ok := err.(*APIError); ok && e.Status == http.StatusConflict && e.Body.Code == "claimedBy" {
+	if e, ok := err.(*APIError); ok && e.Status == http.StatusConflict && (e.Body.Code == "claimedBy" || e.Body.Code == httpapi.ErrCodeClaimLapsed) {
 		c.forget(target)
 	}
 	return b, err
