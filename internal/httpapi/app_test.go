@@ -116,3 +116,105 @@ func TestHandleAppRejectsOtherMethods(t *testing.T) {
 		t.Fatalf("status = %d, want 405; body: %s", w.Code, w.Body.String())
 	}
 }
+
+// pidTarget answers ?package=<name> from a fixed table, failing the way the real
+// targets do for a bad name or an app with no process.
+type pidTarget struct {
+	stubTarget
+	pids map[string]int
+	err  error
+	asks []string
+}
+
+func (p *pidTarget) ID() string    { return "pid-target" }
+func (p *pidTarget) Label() string { return "pid-target" }
+
+func (p *pidTarget) AppPID(_ context.Context, app string) (int, error) {
+	p.asks = append(p.asks, app)
+	if p.err != nil {
+		return 0, p.err
+	}
+	if app == "not a name" {
+		return 0, target.ErrBadLaunchName
+	}
+	pid, ok := p.pids[app]
+	if !ok {
+		return 0, target.ErrAppNotRunning
+	}
+	return pid, nil
+}
+
+func getAppPID(t *testing.T, s *Server, query string) *httptest.ResponseRecorder {
+	t.Helper()
+	w := httptest.NewRecorder()
+	s.handleApp(w, httptest.NewRequest(http.MethodGet, "/api/app?"+query, nil))
+	return w
+}
+
+// No claim is held here: reading a pid is a read, like the foreground app.
+func TestHandleAppReturnsANamedAppsPID(t *testing.T) {
+	tgt := &pidTarget{pids: map[string]int{"com.apple.Preferences": 4242}}
+	s := appServer(t, tgt)
+
+	w := getAppPID(t, s, "target=pid-target&package=com.apple.Preferences")
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200; body: %s", w.Code, w.Body.String())
+	}
+	var got AppPIDResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if got != (AppPIDResponse{Package: "com.apple.Preferences", PID: 4242}) {
+		t.Errorf("got %+v", got)
+	}
+}
+
+func TestHandleAppNamedAppNotRunningIs409(t *testing.T) {
+	s := appServer(t, &pidTarget{})
+
+	w := getAppPID(t, s, "target=pid-target&package=com.example.gone")
+
+	if w.Code != http.StatusConflict {
+		t.Fatalf("status = %d, want 409; body: %s", w.Code, w.Body.String())
+	}
+	var got ErrorResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if got.Code != ErrCodeAppNotRunning {
+		t.Errorf("code = %q, want %q", got.Code, ErrCodeAppNotRunning)
+	}
+}
+
+func TestHandleAppNamedAppBadNameIs400(t *testing.T) {
+	s := appServer(t, &pidTarget{})
+
+	w := getAppPID(t, s, "target=pid-target&package=not+a+name")
+
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400; body: %s", w.Code, w.Body.String())
+	}
+}
+
+func TestHandleAppNamedAppLookupFailureIs502(t *testing.T) {
+	s := appServer(t, &pidTarget{err: errors.New("launchctl list: exit status 1")})
+
+	w := getAppPID(t, s, "target=pid-target&package=com.apple.Preferences")
+
+	if w.Code != http.StatusBadGateway {
+		t.Fatalf("status = %d, want 502; body: %s", w.Code, w.Body.String())
+	}
+}
+
+// A target that reports a foreground app but cannot look up a pid answers
+// 501 for ?package= rather than falling back to the foreground app.
+func TestHandleAppNamedAppWithoutTheInterfaceIs501(t *testing.T) {
+	s := appServer(t, &appTarget{app: &target.App{Package: "com.android.settings", PID: 1}})
+
+	w := getAppPID(t, s, "target=app-target&package=com.android.settings")
+
+	if w.Code != http.StatusNotImplemented {
+		t.Fatalf("status = %d, want 501; body: %s", w.Code, w.Body.String())
+	}
+}

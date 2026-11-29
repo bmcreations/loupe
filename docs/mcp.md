@@ -25,7 +25,7 @@ Any other MCP client takes the same command, `~/.local/bin/loupe mcp`, with
 ## Tools
 
 `targets`, `ui`, `screenshot` (returns an image, not JSON), `point`, `tap`,
-`swipe`, `scroll`, `type_text`, `key`, `button`, `launch`, `open_url`, `sequence`,
+`swipe`, `scroll`, `type_text`, `key`, `button`, `launch`, `app_pid`, `open_url`, `sequence`,
 `logcat`, `crashes`, `crash`, `install`, `uninstall`, `camera`, `drop`, `boot`, `boot_status`,
 `release`, `flags`, `flag`, `submit_feedback`, `list_extensions` and `call_extension`. `logcat` takes `tag` and
 `text` as `/api/logcat` does

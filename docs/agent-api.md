@@ -40,6 +40,7 @@ Common refusals on routes that change a device:
 | `GET /api/ui` | View hierarchy |
 | `GET /api/screenshot` | One PNG |
 | `POST /api/input` | Tap, swipe, text, keys, buttons, launch, open URL, wait |
+| `GET /api/app` | The foreground app, or a named app's process ID |
 | `POST /api/sequence` | Several input steps in one request |
 | `POST /api/drop` | Paste an image into a simulator text field |
 | `POST /api/install` | Install an APK, a split set or an App Bundle (`.aab`), or an iOS app |
@@ -278,9 +279,13 @@ the launcher activity is used. On a simulator `package` is the bundle ID and
 | 422 | `noCameraShim` | A camera image is staged and the app could not load the camera shim (see Camera). |
 | 502 | | Any other failure. A shim that could not be built or signed has an error starting "camera shim:". |
 
-The trace record has `package`, `tookMs`, `activity` when named, and `started`,
-the component the device reports. For a trampoline that is not the one asked
-for.
+A 200 carries `pid`, the app's process ID on the target, when the target can
+tell it: from `simctl launch` on a simulator, from `pidof` straight after the
+start on Android. It is left out rather than guessed when that lookup fails.
+
+The trace record has `package`, `tookMs`, `activity` when named, `pid` when
+known, and `started`, the component the device reports. For a trampoline that
+is not the one asked for.
 
 `with` names extensions whose part the launch carries, each registered with
 `"launch": true`:
@@ -381,6 +386,32 @@ It is input: claims, hands-off and the human hold apply as to a tap, and
 a `tap` event there. The image is never traced.
 
 ## Apps and files
+
+### `GET /api/app?target=<id>`
+
+The foreground app on an Android target: package, resumed activity, and best
+effort `versionName`, `versionCode`, `pid` and `apkPath`. A simulator answers
+501 here.
+
+`?package=<name>` asks for one app's process ID instead, in front or not:
+
+```
+GET /api/app?target=sim:<udid>&package=com.apple.Preferences
+
+{"package":"com.apple.Preferences","pid":4242}
+```
+
+The ID comes from the target itself: the simulator's own `launchctl` list,
+or `pidof` on the Android device. So two simulators running the same app
+never answer with each other's process, which a host `ps` cannot promise.
+It is a read and needs no claim.
+
+| Status | `code` | Meaning |
+|---|---|---|
+| 400 | | `package` fails the package or bundle ID pattern check. Nothing is sent to the target. |
+| 409 | `appNotRunning` | The app has no process, including when it isn't installed. Launching it changes the answer. |
+| 501 | | The target cannot look one up: a physical iPhone, Revyl, synthetic, or a target on another Mac. |
+| 502 | | The lookup itself failed. |
 
 ### `POST /api/install?target=<id>`
 

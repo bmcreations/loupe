@@ -28,6 +28,9 @@ type LaunchResult struct {
 	// TimedOut is am's "Status: timeout": the activity was started and
 	// had not drawn when am stopped waiting.
 	TimedOut bool
+	// PID is the launched app's process ID on the target, or 0 where the
+	// target cannot tell.
+	PID int
 }
 
 var (

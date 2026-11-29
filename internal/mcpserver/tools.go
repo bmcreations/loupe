@@ -45,6 +45,7 @@ var toolRoutes = []toolRoute{
 	{"key", http.MethodPost, "/api/input"},
 	{"button", http.MethodPost, "/api/input"},
 	{"launch", http.MethodPost, "/api/input"},
+	{"app_pid", http.MethodGet, "/api/app"},
 	{"open_url", http.MethodPost, "/api/input"},
 	{"sequence", http.MethodPost, "/api/sequence"},
 	{"logcat", http.MethodGet, "/api/logcat"},
@@ -215,6 +216,11 @@ type crashIn struct {
 	ID string `json:"id" jsonschema:"a report id from the crashes tool"`
 }
 
+type appPIDIn struct {
+	Targeted
+	Package string `json:"package" jsonschema:"the Android package or iOS bundle ID"`
+}
+
 type applyPresetIn struct {
 	Targeted
 	Name string `json:"name" jsonschema:"the preset's name, as a person saved it in Handset or with PUT /api/presets"`
@@ -319,10 +325,17 @@ func addTools(s *mcp.Server, c *Client) {
 		func(in buttonIn) (string, httpapi.InputRequest) {
 			return in.Target, httpapi.InputRequest{Action: "button", Button: in.Button}
 		})
-	addInput(s, c, "launch", "Open an installed app."+driving,
+	addInput(s, c, "launch", "Open an installed app. The answer carries pid, the app's process ID on the target, when the target can tell it."+driving,
 		func(in launchIn) (string, httpapi.InputRequest) {
 			return in.Target, httpapi.InputRequest{Action: "launch", Package: in.Package, Activity: in.Activity}
 		})
+
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "app_pid",
+		Description: "A running app's process ID on this target, in front or not, read from the target itself (a simulator's own launchctl, pidof on Android), so it never names the same app's process on another simulator. Use it before attaching a debugger. An app with no process answers appNotRunning. Needs no claim.",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in appPIDIn) (*mcp.CallToolResult, any, error) {
+		return jsonResult(c.getJSON(ctx, "/api/app", url.Values{"target": {in.Target}, "package": {in.Package}}))
+	})
 	addInput(s, c, "open_url", "Open a URL on the device."+driving,
 		func(in urlIn) (string, httpapi.InputRequest) {
 			return in.Target, httpapi.InputRequest{Action: "openURL", URL: in.URL}
