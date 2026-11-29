@@ -33,6 +33,23 @@ type Pincher interface {
 	Pinch(ctx context.Context, x, y int, scale float64, ms int) error
 }
 
+// LongPresser is implemented by targets that can hold one finger still on a
+// point. A zero-length swipe is not the same gesture: it sends a move every
+// frame, which some long-press recognizers take as the finger wandering.
+type LongPresser interface {
+	// LongPress puts a finger down at x, y in device pixels, holds it for ms
+	// milliseconds and lifts it. The finger is lifted even when ctx ends
+	// first, so a cancelled request cannot leave a touch down.
+	LongPress(ctx context.Context, x, y, ms int) error
+}
+
+// Terminator is implemented by targets that can stop a running app.
+type Terminator interface {
+	// Terminate stops the app named by its bundle id or package. An app that
+	// is not running is not an error.
+	Terminate(ctx context.Context, app string) error
+}
+
 // HardwareKeyboarder is implemented by targets that can connect a hardware
 // keyboard in place of their on-screen one. With it on, a focused field
 // raises no keyboard, so a viewer can type on its own phone's keyboard

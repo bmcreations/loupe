@@ -39,12 +39,14 @@ var toolRoutes = []toolRoute{
 	{"screenshot", http.MethodGet, "/api/screenshot"},
 	{"point", http.MethodPost, "/api/input"},
 	{"tap", http.MethodPost, "/api/input"},
+	{"long_press", http.MethodPost, "/api/input"},
 	{"swipe", http.MethodPost, "/api/input"},
 	{"scroll", http.MethodPost, "/api/input"},
 	{"type_text", http.MethodPost, "/api/input"},
 	{"key", http.MethodPost, "/api/input"},
 	{"button", http.MethodPost, "/api/input"},
 	{"launch", http.MethodPost, "/api/input"},
+	{"terminate", http.MethodPost, "/api/input"},
 	{"app_pid", http.MethodGet, "/api/app"},
 	{"open_url", http.MethodPost, "/api/input"},
 	{"sequence", http.MethodPost, "/api/sequence"},
@@ -116,23 +118,36 @@ func (in tapIn) request() httpapi.InputRequest {
 	return req
 }
 
+// longPressIn takes what tapIn takes, plus how long to hold.
+type longPressIn struct {
+	tapIn
+	Ms int `json:"ms,omitempty" jsonschema:"how long the finger stays down, up to 10000; default 1000"`
+}
+
+func (in longPressIn) request() httpapi.InputRequest {
+	req := in.tapIn.request()
+	req.Action = "longPress"
+	req.Ms = in.Ms
+	return req
+}
+
 // stepIn is one step of a sequence: a POST /api/input body. Its numbers are
 // pointers so a 0 is sent rather than dropped, which the server would read
 // as a missing field.
 type stepIn struct {
-	Action   string        `json:"action" jsonschema:"tap, swipe, scroll, text, key, button, launch, openURL, move or wait"`
+	Action   string        `json:"action" jsonschema:"tap, longPress, swipe, scroll, text, key, button, launch, terminate, openURL, move or wait"`
 	X        *int          `json:"x,omitempty" jsonschema:"device pixels: tap, swipe start, move"`
 	Y        *int          `json:"y,omitempty" jsonschema:"device pixels"`
 	X2       *int          `json:"x2,omitempty" jsonschema:"swipe end, device pixels"`
 	Y2       *int          `json:"y2,omitempty" jsonschema:"swipe end, device pixels"`
-	Ms       *int          `json:"ms,omitempty" jsonschema:"swipe duration, or how long a wait without a match pauses (up to 20000)"`
+	Ms       *int          `json:"ms,omitempty" jsonschema:"swipe duration, how long a longPress holds (up to 10000), or how long a wait without a match pauses (up to 20000)"`
 	Text     string        `json:"text,omitempty" jsonschema:"text to type"`
 	Keycode  *int          `json:"keycode,omitempty" jsonschema:"an Android KeyEvent keycode"`
 	Button   string        `json:"button,omitempty"`
-	Package  string        `json:"package,omitempty" jsonschema:"launch: Android package or iOS bundle ID"`
+	Package  string        `json:"package,omitempty" jsonschema:"launch or terminate: Android package or iOS bundle ID"`
 	Activity string        `json:"activity,omitempty"`
 	URL      string        `json:"url,omitempty" jsonschema:"openURL: the URL"`
-	Match    *target.Match `json:"match,omitempty" jsonschema:"tap or wait: the node by id, text or desc instead of x and y; a wait with a match waits for the node to appear, 10s unless waitMs says otherwise"`
+	Match    *target.Match `json:"match,omitempty" jsonschema:"tap, longPress or wait: the node by id, text or desc instead of x and y; a wait with a match waits for the node to appear, 10s unless waitMs says otherwise"`
 	Expect   *target.Match `json:"expect,omitempty" jsonschema:"tap at x and y: send it only if the tap would land on a node with this id, text or desc, or inside one; otherwise the step fails with 409 expectMismatch and the rest do not run"`
 	// The scroll fields; see scrollIn.
 	Direction string        `json:"direction,omitempty" jsonschema:"scroll: up, down, left or right, toward the content to reveal"`
@@ -186,6 +201,11 @@ type launchIn struct {
 	Targeted
 	Package  string `json:"package" jsonschema:"Android package name, or an iOS simulator's bundle ID"`
 	Activity string `json:"activity,omitempty" jsonschema:"Android only: an activity, qualified or starting with '.'; empty opens the launcher activity"`
+}
+
+type terminateIn struct {
+	Targeted
+	Package string `json:"package" jsonschema:"Android package name, or an iOS simulator's bundle ID"`
 }
 
 type urlIn struct {
@@ -309,6 +329,10 @@ func addTools(s *mcp.Server, c *Client) {
 		func(in tapIn) (string, httpapi.InputRequest) {
 			return in.Target, in.request()
 		})
+	addInput(s, c, "long_press", "Hold one finger still on a point in device pixels, or on a node named by text, id or desc, for ms (default 1000), then lift it: a context menu, a drag handle, the Large Content Viewer. A zero-length swipe is not the same gesture."+driving,
+		func(in longPressIn) (string, httpapi.InputRequest) {
+			return in.Target, in.request()
+		})
 	addInput(s, c, "swipe", "Drag from one point to another, in device pixels."+driving,
 		func(in swipeIn) (string, httpapi.InputRequest) {
 			return in.Target, httpapi.InputRequest{Action: "swipe", X: in.X, Y: in.Y, X2: in.X2, Y2: in.Y2, Ms: in.Ms}
@@ -332,6 +356,10 @@ func addTools(s *mcp.Server, c *Client) {
 	addInput(s, c, "launch", "Open an installed app. The answer carries pid, the app's process ID on the target, when the target can tell it."+driving,
 		func(in launchIn) (string, httpapi.InputRequest) {
 			return in.Target, httpapi.InputRequest{Action: "launch", Package: in.Package, Activity: in.Activity}
+		})
+	addInput(s, c, "terminate", "Stop a running app, so the next launch starts it cold. An app that is not running is not an error; one that is not installed is a 404."+driving,
+		func(in terminateIn) (string, httpapi.InputRequest) {
+			return in.Target, httpapi.InputRequest{Action: "terminate", Package: in.Package}
 		})
 
 	mcp.AddTool(s, &mcp.Tool{
@@ -494,7 +522,7 @@ func addTools(s *mcp.Server, c *Client) {
 
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "sequence",
-		Description: "Run several inputs in one call, so a known flow (fill a form, tap through a dialog) costs one round trip instead of one per step. Each step is an input tool's body with its action named: tap (x,y or match), swipe, scroll (with find, to bring a node below the fold on screen), text, key, button, launch, openURL, move, and wait (ms, or match to wait for a node). Steps run in order and the cursor moves to each touch first; the first step that fails stops the rest, and the answer names it and holds every step's result. The answer ends with the interactive tree of the screen the sequence stopped on, as ui reports it, so plan the next call from it instead of reading the screen again; noScreen leaves it out. Every call is a round trip through you, so put every step you can predict into one sequence, through to the screen you need, and end it with a wait or scroll find for what that screen should show: they fail unless the node appears, so they are also the check. Asked to check that something works, prove it once on the shortest path, answer, and stop." + driving,
+		Description: "Run several inputs in one call, so a known flow (fill a form, tap through a dialog) costs one round trip instead of one per step. Each step is an input tool's body with its action named: tap (x,y or match), longPress (x,y or match, ms), swipe, scroll (with find, to bring a node below the fold on screen), text, key, button, launch, terminate, openURL, move, and wait (ms, or match to wait for a node). Steps run in order and the cursor moves to each touch first; the first step that fails stops the rest, and the answer names it and holds every step's result. The answer ends with the interactive tree of the screen the sequence stopped on, as ui reports it, so plan the next call from it instead of reading the screen again; noScreen leaves it out. Every call is a round trip through you, so put every step you can predict into one sequence, through to the screen you need, and end it with a wait or scroll find for what that screen should show: they fail unless the node appears, so they are also the check. Asked to check that something works, prove it once on the shortest path, answer, and stop." + driving,
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in sequenceIn) (*mcp.CallToolResult, any, error) {
 		res, _, err := jsonResult(c.drive(ctx, in.Target, func() (json.RawMessage, error) {
 			return c.postJSON(ctx, "/api/sequence", url.Values{"target": {in.Target}}, struct {

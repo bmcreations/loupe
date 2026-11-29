@@ -532,6 +532,36 @@ func (s *Simulator) Swipe(ctx context.Context, x1, y1, x2, y2, ms int) error {
 	return err
 }
 
+// liftBudget bounds the touch-up a long press sends after its request ended,
+// on a context of its own so the finger still lifts.
+const liftBudget = 2 * time.Second
+
+// LongPress implements target.LongPresser: a touch down, no moves, and a
+// touch up ms later. The lift goes out even when ctx ends during the hold.
+func (s *Simulator) LongPress(ctx context.Context, x, y, ms int) error {
+	if err := s.requireBooted(); err != nil {
+		return err
+	}
+	in := s.input()
+	if _, err := in.do(ctx, 0, "touch down %d %d", x, y); err != nil {
+		return err
+	}
+	timer := time.NewTimer(time.Duration(ms) * time.Millisecond)
+	defer timer.Stop()
+	var waitErr error
+	select {
+	case <-timer.C:
+	case <-ctx.Done():
+		waitErr = ctx.Err()
+	}
+	liftCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), liftBudget)
+	defer cancel()
+	if _, err := in.do(liftCtx, 0, "touch up %d %d", x, y); err != nil {
+		return err
+	}
+	return waitErr
+}
+
 // pinchSpan is the wider of a pinch's two finger spreads, as a fraction of
 // the screen's short side. The narrower is that divided by the scale, so
 // scale 2 runs 30% to 60% and scale 0.5 the reverse; 60% keeps both fingers

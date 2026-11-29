@@ -54,6 +54,33 @@ func (t *Device) CheckLaunch(pkg, activity string) error {
 	return checkAndroidLaunch(pkg, activity)
 }
 
+// Terminate implements target.Terminator.
+func (t *Device) Terminate(ctx context.Context, pkg string) error {
+	if !t.info.Ready() {
+		return fmt.Errorf("%w: device %s is in state %q", target.ErrDeviceUnreachable, t.info.Serial, t.info.State)
+	}
+	return terminateAndroid(ctx, func(ctx context.Context, args ...string) (string, error) {
+		return t.adb.Shell(ctx, t.info.Serial, args...)
+	}, pkg)
+}
+
+// terminateAndroid is Terminate over a shellFunc. `am force-stop` exits 0
+// and prints nothing for a package that is not installed, so `pm path`
+// asks first, the way noActivityReason does.
+func terminateAndroid(ctx context.Context, sh shellFunc, pkg string) error {
+	if err := checkAndroidLaunch(pkg, ""); err != nil {
+		return err
+	}
+	out, err := sh(ctx, "pm", "path", shellQuote(pkg))
+	if err == nil && !strings.Contains(out, "package:") {
+		return fmt.Errorf("%w: %s", target.ErrAppNotInstalled, pkg)
+	}
+	if out, err := sh(ctx, "am", "force-stop", shellQuote(pkg)); err != nil {
+		return fmt.Errorf("am force-stop %s: %w: %s", pkg, err, strings.TrimSpace(out))
+	}
+	return nil
+}
+
 // checkAndroidLaunch is the pattern check that keeps pkg and activity safe
 // to hand to the device's shell.
 func checkAndroidLaunch(pkg, activity string) error {

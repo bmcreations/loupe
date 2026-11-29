@@ -114,6 +114,8 @@ type fakeRotatorTarget struct {
 	rotationCalls  int
 	keycodePressed int
 	pinches        []pinchCall
+	longPresses    []longPressCall
+	terminated     []string
 	keyboards      []bool
 	keyboardErr    error
 }
@@ -131,6 +133,18 @@ type pinchCall struct {
 
 func (f *fakeRotatorTarget) Pinch(ctx context.Context, x, y int, scale float64, ms int) error {
 	f.pinches = append(f.pinches, pinchCall{x, y, scale, ms})
+	return nil
+}
+
+type longPressCall struct{ x, y, ms int }
+
+func (f *fakeRotatorTarget) LongPress(ctx context.Context, x, y, ms int) error {
+	f.longPresses = append(f.longPresses, longPressCall{x, y, ms})
+	return nil
+}
+
+func (f *fakeRotatorTarget) Terminate(ctx context.Context, app string) error {
+	f.terminated = append(f.terminated, app)
 	return nil
 }
 
@@ -1938,6 +1952,8 @@ func TestEveryInputActionDispatches(t *testing.T) {
 		"tap":              `{"action":"tap","x":1,"y":2}`,
 		"swipe":            `{"action":"swipe","x":1,"y":2,"x2":3,"y2":4}`,
 		"pinch":            `{"action":"pinch","x":1,"y":2,"scale":2}`,
+		"longPress":        `{"action":"longPress","x":1,"y":2}`,
+		"terminate":        `{"action":"terminate","package":"com.example.app"}`,
 		"text":             `{"action":"text","text":"hi"}`,
 		"key":              `{"action":"key","keycode":66}`,
 		"button":           `{"action":"button","button":"back"}`,
@@ -2011,6 +2027,69 @@ func TestPinchOnATargetWithOneFingerIs501(t *testing.T) {
 	s := &Server{mgr: m}
 	if rec := postInput(s, "dev1", `{"action":"pinch","x":1,"y":2,"scale":2}`); rec.Code != http.StatusNotImplemented {
 		t.Fatalf("status = %d, want 501: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestLongPressHoldsForTheDefaultOrTheAskedDuration(t *testing.T) {
+	m := NewManager(target.Options{})
+	ft := &fakeRotatorTarget{id: "dev1"}
+	m.Register(ft)
+	s := &Server{mgr: m}
+
+	for _, body := range []string{
+		`{"action":"longPress","x":600,"y":1300}`,
+		`{"action":"longPress","x":600,"y":1300,"ms":2500}`,
+	} {
+		if rec := postInput(s, "dev1", body); rec.Code != http.StatusOK {
+			t.Fatalf("%s: status = %d: %s", body, rec.Code, rec.Body.String())
+		}
+	}
+	want := []longPressCall{{600, 1300, defaultLongPressMs}, {600, 1300, 2500}}
+	if !reflect.DeepEqual(ft.longPresses, want) {
+		t.Errorf("longPresses = %+v, want %+v", ft.longPresses, want)
+	}
+
+	for _, body := range []string{
+		`{"action":"longPress","x":1,"y":2,"ms":-1}`,
+		fmt.Sprintf(`{"action":"longPress","x":1,"y":2,"ms":%d}`, MaxLongPressMs+1),
+	} {
+		if rec := postInput(s, "dev1", body); rec.Code != http.StatusBadRequest {
+			t.Errorf("%s: status = %d, want 400: %s", body, rec.Code, rec.Body.String())
+		}
+	}
+	if len(ft.longPresses) != 2 {
+		t.Errorf("a rejected longPress reached the target: %+v", ft.longPresses)
+	}
+}
+
+func TestLongPressAndTerminateOnATargetWithoutThemAre501(t *testing.T) {
+	m := NewManager(target.Options{})
+	m.Register(&fakeInspectorTarget{id: "dev1"}) // an Actuator with neither
+	s := &Server{mgr: m}
+	for _, body := range []string{
+		`{"action":"longPress","x":1,"y":2}`,
+		`{"action":"terminate","package":"com.example.app"}`,
+	} {
+		if rec := postInput(s, "dev1", body); rec.Code != http.StatusNotImplemented {
+			t.Errorf("%s: status = %d, want 501: %s", body, rec.Code, rec.Body.String())
+		}
+	}
+}
+
+func TestTerminateNeedsAnApp(t *testing.T) {
+	m := NewManager(target.Options{})
+	ft := &fakeRotatorTarget{id: "dev1"}
+	m.Register(ft)
+	s := &Server{mgr: m}
+
+	if rec := postInput(s, "dev1", `{"action":"terminate"}`); rec.Code != http.StatusBadRequest {
+		t.Errorf("no package: status = %d, want 400: %s", rec.Code, rec.Body.String())
+	}
+	if rec := postInput(s, "dev1", `{"action":"terminate","package":"com.example.app"}`); rec.Code != http.StatusOK {
+		t.Fatalf("status = %d: %s", rec.Code, rec.Body.String())
+	}
+	if want := []string{"com.example.app"}; !reflect.DeepEqual(ft.terminated, want) {
+		t.Errorf("terminated = %v, want %v", ft.terminated, want)
 	}
 }
 

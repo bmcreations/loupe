@@ -32,12 +32,14 @@ claim before input, and requests. Routes, parameters and errors are in
 | `screenshot` | `screenshot` | target |
 | `point` | `point` | target x y |
 | `tap` | `tap` | target [x y] |
+| `long-press` | `long_press` | target [x y] |
 | `swipe` | `swipe` | target x y x2 y2 |
 | `scroll` | `scroll` | target direction |
 | `type` | `type_text` | target text |
 | `key` | `key` | target keycode |
 | `button` | `button` | target button |
 | `launch` | `launch` | target package |
+| `terminate` | `terminate` | target package |
 | `app-pid` | `app_pid` | target package |
 | `open` | `open_url` | target url |
 | `sequence` | `sequence` | target steps |
