@@ -809,6 +809,10 @@
         "idleMs": {
           "type": "integer"
         },
+        "leaseExpiresAt": {
+          "format": "date-time",
+          "type": "string"
+        },
         "link": {
           "type": "string"
         },
@@ -836,7 +840,8 @@
       "required": [
         "target",
         "since",
-        "idleMs"
+        "idleMs",
+        "leaseExpiresAt"
       ],
       "type": "object"
     },

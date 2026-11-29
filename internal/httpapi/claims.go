@@ -87,6 +87,10 @@ type ClaimInfo struct {
 	// IdleMs is how long since the holder's last call; the claim lapses at
 	// claimLease.
 	IdleMs int64 `json:"idleMs"`
+	// LeaseExpiresAt is the earliest the claim lapses if the holder makes no
+	// further call: claimLease after its last call, or after now while a hold
+	// such as a boot keeps it, since the hold's end renews it.
+	LeaseExpiresAt time.Time `json:"leaseExpiresAt"`
 	// RecentHumanInputMs is set only on a claim's 200: how long ago a person
 	// last used the device through a viewer. It is missing when nobody has
 	// the device open, or nobody has touched it since it was opened, because
@@ -596,14 +600,14 @@ func (b *claimBook) noteLapse(id, key string) {
 
 func (b *claimBook) info(id string, c *claim) *ClaimInfo {
 	now := b.now()
-	idle := now.Sub(c.seen)
+	idle, expires := now.Sub(c.seen), c.seen.Add(claimLease)
 	if c.holds > 0 || now.Before(c.holdUntil) {
 		// The holder is waiting on loupe, not idle.
-		idle = 0
+		idle, expires = 0, now.Add(claimLease)
 	}
 	return &ClaimInfo{
 		Target: id, Agent: c.agent, Session: c.session, Link: c.link,
-		Since: c.since, IdleMs: idle.Milliseconds(),
+		Since: c.since, IdleMs: idle.Milliseconds(), LeaseExpiresAt: expires,
 	}
 }
 
