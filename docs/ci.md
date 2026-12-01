@@ -86,8 +86,10 @@ output, is from the boot request to the first UI tree with a named node:
 
 Both iOS legs booted the simulator the runner image already had. The first
 run built simcap on `macos-26` from simcap#19's branch before it merged, the
-second from `e9ac7337`. No run had simcap cached, and each iOS leg spent 54 to
-78 s building it.
+second from `e9ac7337`. Neither run had simcap cached, and each iOS leg spent
+54 to 78 s building it. A rerun of 46733050266 (attempt 2) restored simcap
+from the cache on both iOS legs and skipped the build. Its boots were no
+faster: 113 s / 123 s on `macos-26` and 114 s / 124 s on `xcode-27`.
 
 Probe runs on the `ci/emulator-probe` branch, one run each, behind the
 action's defaults:
