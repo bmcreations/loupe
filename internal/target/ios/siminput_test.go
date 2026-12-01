@@ -205,6 +205,10 @@ func TestLongPressLiftsWhenTheRequestEnds(t *testing.T) {
 	s := &Simulator{}
 	s.inputOnce.Do(func() { s.in = in })
 	s.booted.Store(true)
+	// Start simcap outside the deadline: a first start can take the whole 100 ms.
+	if _, err := in.do(context.Background(), 0, "size"); err != nil {
+		t.Fatal(err)
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
@@ -212,7 +216,7 @@ func TestLongPressLiftsWhenTheRequestEnds(t *testing.T) {
 		t.Fatalf("err = %v, want the request's deadline", err)
 	}
 	got := strings.Join(commands(t, logPath), " ")
-	if want := "touch_down_10_20 touch_up_10_20"; got != want {
+	if want := "size touch_down_10_20 touch_up_10_20"; got != want {
 		t.Errorf("sent %q, want %q", got, want)
 	}
 }
