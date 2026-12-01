@@ -9,6 +9,29 @@ tools run as shell commands in [cli.md](cli.md).
 
 ## Setup
 
+Claude Code takes `loupe mcp` from the loupe plugin or from a
+`claude mcp add` entry. Use one of them, not both. Only the plugin can
+receive flags in a session Claude Code runs headless, such as a T3 Code
+thread ([Flags over channels](#flags-over-channels)).
+
+### Plugin
+
+```sh
+claude plugin marketplace add bmcreations/loupe
+claude plugin install loupe@loupe
+```
+
+The plugin runs `plugins/loupe/scripts/loupe-mcp`, which starts `loupe mcp`
+from the first binary it finds: `$LOUPE_BIN`, the copy inside Handset,
+`loupe` on `PATH`, `~/.local/bin/loupe`, then Homebrew's. Its tools are named
+`mcp__plugin_loupe_loupe__*`.
+
+Remove any `claude mcp add` entry for `loupe` first
+(`claude mcp remove loupe -s user`). Otherwise both servers run and every
+tool is listed twice.
+
+### `claude mcp add`
+
 Copy the binary, then register the copy:
 
 ```sh
@@ -171,9 +194,51 @@ session's agent name is `claude`.
   (`wait_seconds` to wait) and `flag`, which returns the record and both
   screenshots.
 
-Channels need the server in a project `.mcp.json` and the session started with
-the development flag:
+How a session turns channels on depends on how Claude Code runs.
+
+### Interactive session
+
+Start it with the development flag. Claude Code first shows a warning dialog
+listing the development channels:
 
 ```sh
 claude --dangerously-load-development-channels server:loupe
 ```
+
+That works with a `claude mcp add` entry at any scope; a user-scope `loupe`
+needs no project `.mcp.json`.
+
+### Headless session
+
+Claude Code ignores the development flag under `-p` and in sessions the Agent
+SDK drives, which is how T3 Code starts Claude. There it takes channels only
+from a plugin on an approved list. The default list holds only plugins from
+Anthropic's `claude-plugins-official` marketplace, so loupe needs a managed
+settings file that lists it. On macOS the file is
+`/Library/Application Support/ClaudeCode/managed-settings.json`, owned by
+root:
+
+```json
+{
+  "channelsEnabled": true,
+  "allowedChannelPlugins": [{ "marketplace": "loupe", "plugin": "loupe" }]
+}
+```
+
+- The list replaces the default one, so an official channel plugin such as
+  Telegram stops loading unless it is listed too.
+- Claude Code's docs describe these keys for Team and Enterprise admins.
+  Claude Code 2.1.333 also honours them on a personal claude.ai plan.
+- While any managed settings file exists, Claude Code puts its built-in
+  Security default plugin in front of every session's plugins.
+
+Then start the session with `--channels plugin:loupe@loupe`. In T3 Code that
+goes in Settings, Providers, Claude, Launch arguments.
+
+A headless session registers channels when a turn starts. A flag sent before
+a thread's first turn is dropped; one sent after it arrives as a message and
+starts a turn of its own. The tag reads `source="plugin:loupe:loupe"`.
+
+Without the plugin and the managed settings file, a T3 thread gets flags
+only when they are sent to it
+([Sending to T3 Code](flags.md#sending-to-t3-code)).

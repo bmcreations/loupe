@@ -134,6 +134,9 @@ cp loupe ~/.local/bin/loupe          # a copy, so make build can replace ./loupe
 claude mcp add loupe -- ~/.local/bin/loupe mcp
 ```
 
+Or install the loupe plugin instead ([mcp.md](mcp.md#plugin)), which a T3
+Code thread needs to receive flags.
+
 The agent then has tools to list targets, read the UI tree, take
 screenshots, tap, swipe, type, launch apps, read logs and crashes, and
 install APKs. It claims a device before it drives one, and a person's input

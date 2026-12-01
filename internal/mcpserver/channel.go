@@ -12,8 +12,11 @@ import (
 
 // Claude Code's channels push a message into a running session without the
 // model calling a tool (code.claude.com/docs/en/channels-reference.md). The
-// server declares the capability and sends a notification; the session has
-// to be started with --dangerously-load-development-channels server:<name>.
+// server declares the capability and sends a notification. Claude Code
+// registers the channel only in an interactive session started with
+// --dangerously-load-development-channels server:<name>; under -p and the
+// Agent SDK it ignores that flag, and it drops notifications for a channel it
+// did not register without an error. docs/mcp.md has the headless route.
 // The go-sdk has no call for a notification it does not know, so
 // channelTransport keeps the connection the SDK serves on and writes to it.
 const (
