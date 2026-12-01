@@ -18,7 +18,8 @@ the focused pane.
   says the flag was deleted.
 - The card says whether any agent is listening. Its "Send to" menu, on every
   flag and interrupt, starts on the session holding the target and lists the
-  listening sessions, "Every agent", and the T3 Code threads below.
+  listening sessions, "Every agent", which sends no `to`, and the T3 Code
+  threads below.
 
 Flags are the person's signal, like the clipboard: neither claims nor the
 human hold gate them, and reading one claims nothing.
@@ -32,17 +33,26 @@ human hold gate them, and reading one claims nothing.
   in red, the interactive UI tree, the region in device pixels, and
   `claimedBy`, the agent holding the target then through this server. A holder
   whose claim was taken through another loupe server on the Mac is left out, so
-  the flag goes to this server's listeners ([agent-api.md](agent-api.md#claims)).
+  a flag with no `to` is picked for as if nobody held the target
+  ([agent-api.md](agent-api.md#claims)).
   A failed capture is recorded
   on the flag (`screenshotError`, `uiError`) rather than failing it.
 - `to` picks the destination:
 
   | `to` | Goes to |
   | --- | --- |
-  | omitted | every session |
+  | omitted | one session loupe picks, as `for` |
   | `{agent, session}` | that session alone, as `/listeners` names it |
   | `{t3Thread}` or `{t3Project}` | T3 Code |
   | `{command}` or `{webhook}` | an entry in `destinations.json` |
+
+- With no `to`, loupe picks one session and records it as `for`: the
+  target's holder through this server, else the only session listening, else
+  the session whose last agent API call was about the target in the last 15
+  minutes, not counting the poster. `loupe mcp` pushes the flag to that
+  session alone. When none fits, `for` is absent and the flag is only listed.
+  An interrupt with no `to` gets no `for` and still goes to every session.
+  `GET /api/flags` says `picksFor: true` on a server that does this.
 
 `POST /api/flags/end?id=` ends a watch. It adds the person's input since the
 flag (`events`, device pixels) and a second snapshot.
@@ -65,7 +75,7 @@ stops has not read is not deleted: the call answers 409 `code: "unreadInterrupt"
 flag's `id` and deletes nothing, including a target's other flags. Read it
 first.
 
-`GET /api/flags/listeners?target=` is who would hear a flag raised now:
+`GET /api/flags/listeners?target=` is who is listening for flags now:
 
 - Each session long-polling `/api/flags` (`waitMs`), now or in the last 5s,
   with `holds` set on the one holding the target.

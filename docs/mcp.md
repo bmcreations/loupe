@@ -178,17 +178,23 @@ message. The model sees a tag like:
 
 ```
 <channel source="loupe" target=... flag_id=... state=open|watching|interrupt|ended
- kind=interrupt claimed_by=... held_by_you=true to_you=true>
+ kind=interrupt claimed_by=... held_by_you=true to_you=true for_you=true>
 ```
 
-and is told to act when `to_you` or `held_by_you` is set, or nobody holds the
+and is told to act when `to_you`, `for_you` or `held_by_you` is set, or nobody holds the
 target through that server ([agent-api.md](agent-api.md#claims)). `claimed_by`
 alone can't say that, because every Claude Code
 session's agent name is `claude`.
 
-- A flag with `to` is pushed only to that session, marked `to_you`. Every
-  other flag goes to every connected `loupe mcp`. With `-session`, that is the
-  session the agent's claims show.
+- A flag with `to` is pushed only to that session, marked `to_you`. With
+  `-session`, that is the session the agent's claims show.
+- A flag with no `to` is pushed only to the session the server picked for it
+  (`for`), marked `for_you`: the target's holder, else the only `loupe mcp`
+  listening, else the session that last called the agent API about the
+  target. If none fits it is only listed, so idle sessions don't each start a
+  turn on it ([flags.md](flags.md#routes)).
+- An interrupt with no `to` still goes to every connected `loupe mcp`, since
+  any of them may be driving.
 - Flags already on the server when `loupe mcp` starts are not sent.
 - Without channels the same flags are available through the `flags` tool
   (`wait_seconds` to wait) and `flag`, which returns the record and both

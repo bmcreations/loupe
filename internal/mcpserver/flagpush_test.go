@@ -288,3 +288,77 @@ func TestAnInterruptSentToT3StillReachesTheHolder(t *testing.T) {
 		t.Errorf("message = %q", msg)
 	}
 }
+
+// readPushes reads n channel messages from conn.
+func readPushes(t *testing.T, ctx context.Context, conn mcp.Connection, n int) []pushed {
+	t.Helper()
+	var got []pushed
+	for len(got) < n {
+		msg, err := conn.Read(ctx)
+		if err != nil {
+			t.Fatalf("read after %d: %v", len(got), err)
+		}
+		var p pushed
+		if err := json.Unmarshal(msg.(*jsonrpc.Request).Params, &p); err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, p)
+	}
+	return got
+}
+
+func startPush(t *testing.T, c *Client) (context.Context, mcp.Connection) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	t.Cleanup(cancel)
+	st, peer := mcp.NewInMemoryTransports()
+	ct := &channelTransport{Transport: st}
+	if _, err := ct.Connect(ctx); err != nil {
+		t.Fatal(err)
+	}
+	pconn, err := peer.Connect(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	go pushFlags(ctx, c, ct)
+	return ctx, pconn
+}
+
+func TestPushFlagsSendsAFlagWithNoToOnlyToTheSessionPicked(t *testing.T) {
+	other := &httpapi.FlagRecipient{Agent: "claude", Session: "other"}
+	me := &httpapi.FlagRecipient{Agent: "claude", Session: "me"}
+	c := flagServer(t, map[string]httpapi.FlagsResponse{
+		"": {Rev: 0, Flags: []httpapi.Flag{}, PicksFor: true},
+		"0": {Rev: 3, PicksFor: true, Flags: []httpapi.Flag{
+			{ID: 1, Target: "dev1", Rev: 1, For: other, Watching: true},
+			{ID: 2, Target: "dev1", Rev: 2, For: me},
+			{ID: 3, Target: "dev1", Rev: 3},
+		}},
+		"3": {Rev: 5, PicksFor: true, Flags: []httpapi.Flag{
+			{ID: 1, Target: "dev1", Rev: 4, For: other, End: &httpapi.FlagSnapshot{}},
+			{ID: 4, Target: "dev1", Rev: 5, Kind: httpapi.FlagInterrupt, Watching: true},
+		}},
+	})
+	c.session = "me"
+	ctx, conn := startPush(t, c)
+
+	got := readPushes(t, ctx, conn, 2)
+	if m := got[0].Meta; m["flag_id"] != "2" || m["for_you"] != "true" {
+		t.Errorf("first push = %v, want flag 2 marked for_you; 1 was picked for another session, 3 for none", m)
+	}
+	if m := got[1].Meta; m["flag_id"] != "4" || m["state"] != "interrupt" || m["for_you"] != "" {
+		t.Errorf("second push = %v, want interrupt 4, which goes to every session; flag 1's end was another's", m)
+	}
+}
+
+func TestPushFlagsSendsAFlagWithNoToToEverySessionFromAnOlderServer(t *testing.T) {
+	c := flagServer(t, map[string]httpapi.FlagsResponse{
+		"":  {Rev: 0, Flags: []httpapi.Flag{}},
+		"0": {Rev: 1, Flags: []httpapi.Flag{{ID: 1, Target: "dev1", Rev: 1}}},
+	})
+	c.session = "me"
+	ctx, conn := startPush(t, c)
+	if m := readPushes(t, ctx, conn, 1)[0].Meta; m["flag_id"] != "1" || m["for_you"] != "" {
+		t.Errorf("push = %v, want flag 1 without for_you", m)
+	}
+}

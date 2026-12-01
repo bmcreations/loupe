@@ -80,6 +80,11 @@ func pushFlags(ctx context.Context, c *Client, ct *channelTransport) {
 				}
 				continue
 			}
+			if f.To == nil && f.Kind != httpapi.FlagInterrupt && resp.PicksFor && (f.For == nil || !c.is(*f.For)) {
+				// Sent to nobody in particular, and the server picked
+				// another session, or none.
+				continue
+			}
 			switch {
 			case !seen:
 				ct.notify(ctx, flagMessage(f, false), flagMeta(f, c.holds(f.Target)))
@@ -173,6 +178,11 @@ func flagMeta(f httpapi.Flag, mine bool) map[string]string {
 		// Only the session it was sent to is pushed one, but for an
 		// interrupt's release, which pushFlags marks after.
 		m["to_you"] = "true"
+	}
+	if f.To == nil && f.For != nil {
+		// pushFlags sends such a flag only to the session the server
+		// picked, so a pushed one is for this session.
+		m["for_you"] = "true"
 	}
 	return m
 }

@@ -78,7 +78,8 @@ type FlagRequest struct {
 	Kind string `json:"kind,omitempty"`
 	// To sends the flag to one session, as GET /api/flags/listeners names
 	// it: loupe mcp pushes it to that session only, and an interrupt stops
-	// that session rather than the claim's holder. Absent sends it to all.
+	// that session rather than the claim's holder. Absent, the server picks
+	// one session for the flag (Flag.For), and an interrupt goes to all.
 	To *FlagRecipient `json:"to,omitempty"`
 }
 
@@ -161,8 +162,14 @@ type Flag struct {
 	Region *FlagRect `json:"region,omitempty"`
 	// ClaimedBy is the agent holding the target when it was flagged.
 	ClaimedBy string `json:"claimedBy,omitempty"`
-	// To is who the person sent it to; absent means every session.
+	// To is who the person sent it to. Absent, the server picks For.
 	To *FlagRecipient `json:"to,omitempty"`
+	// For is the session the server picked for a flag with no To that is
+	// not an interrupt: the claim's holder here, else the only session
+	// listening, else the session whose last agent API call was about the
+	// target. loupe mcp pushes the flag to that session alone. Absent on
+	// such a flag, none fit, and the flag is only listed.
+	For *FlagRecipient `json:"for,omitempty"`
 	// Delivery is how sending it to a T3 thread went, once it has gone.
 	Delivery *FlagDelivery `json:"delivery,omitempty"`
 	// Watching is true while the person is still reproducing.
@@ -182,6 +189,9 @@ type FlagsResponse struct {
 	// for the next change.
 	Rev   uint64 `json:"rev"`
 	Flags []Flag `json:"flags"`
+	// PicksFor is true from a server that sets Flag.For. From an older one,
+	// loupe mcp pushes a flag with no To to every session, as it did then.
+	PicksFor bool `json:"picksFor,omitempty"`
 }
 
 type storedFlag struct {
@@ -375,6 +385,35 @@ func (st *flagStore) listening() []FlagListener {
 	return out
 }
 
+// pick is the one session a flag on targetID with no To goes to: holder,
+// else the only session listening, else the session whose last agent API
+// call was about targetID within activeWindow, nil when none fits. poster is
+// the caller key that posted the flag. Posting counts as a call about the
+// target, so the last rule leaves it out.
+func (st *flagStore) pick(targetID string, holder *FlagRecipient, poster string) *FlagRecipient {
+	if holder != nil {
+		return holder
+	}
+	if ls := st.listening(); len(ls) == 1 {
+		return &FlagRecipient{Agent: ls[0].Agent, Session: ls[0].Session}
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	var last *activeSession
+	for key, a := range st.active {
+		if key == poster || a.target != targetID || time.Since(a.seen) > activeWindow {
+			continue
+		}
+		if last == nil || a.seen.After(last.seen) {
+			last = a
+		}
+	}
+	if last == nil {
+		return nil
+	}
+	return &FlagRecipient{Agent: last.agent, Session: last.session}
+}
+
 // bumpLocked gives f a new revision and wakes every waiter. Called with mu held.
 func (st *flagStore) bumpLocked(f *storedFlag) {
 	st.rev++
@@ -449,7 +488,7 @@ func (st *flagStore) removeLocked(drop func(*storedFlag) bool) (gone []*storedFl
 func (st *flagStore) list(after uint64, targetID string) FlagsResponse {
 	st.mu.Lock()
 	defer st.mu.Unlock()
-	resp := FlagsResponse{Rev: st.rev, Flags: []Flag{}}
+	resp := FlagsResponse{Rev: st.rev, Flags: []Flag{}, PicksFor: true}
 	for _, f := range st.flags {
 		if f.Rev <= after || (targetID != "" && f.Target != targetID) {
 			continue
@@ -594,6 +633,7 @@ func (s *Server) handleFlags(w http.ResponseWriter, r *http.Request) {
 	f.Watching = req.Watch || interrupt
 
 	gate := ""
+	var holder *FlagRecipient
 	if s.claims != nil {
 		// Only a holder who claimed through this server listens here. One
 		// who claimed through another server never sees this flag, so it
@@ -601,7 +641,14 @@ func (s *Server) handleFlags(w http.ResponseWriter, r *http.Request) {
 		if agent, session, ok := s.claims.holderHere(t.ID()); ok {
 			f.ClaimedBy = agent
 			gate = callerKey(agent, session)
+			holder = &FlagRecipient{Agent: agent, Session: session}
 		}
+	}
+	if f.To == nil && !interrupt {
+		// Sent to nobody in particular. Pushed to every session, it would
+		// start a turn in each, and with no holder each would act on it.
+		poster := callerKey(agentName(r.Header.Get(HeaderAgent)), agentName(r.Header.Get(HeaderSession)))
+		f.For = s.flags.pick(t.ID(), holder, poster)
 	}
 	if f.To != nil && !f.To.IsExternal() {
 		// Sent to one session: that one is stopped, whoever holds the claim.

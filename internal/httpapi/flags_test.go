@@ -634,3 +634,76 @@ func TestFlagListenersOfferSessionsThatDriveWithoutWaiting(t *testing.T) {
 		t.Errorf("active b = %+v, want listed, not holding", b)
 	}
 }
+
+func TestAFlagSentToNobodyGoesToOneSession(t *testing.T) {
+	claude := func(sess string) *FlagRecipient { return &FlagRecipient{Agent: "claude", Session: sess} }
+	cases := []struct {
+		name   string
+		setup  func(s *Server)
+		body   string
+		poster map[string]string
+		want   *FlagRecipient
+	}{
+		{"the holder, over listeners", func(s *Server) {
+			s.claims = newClaimBook(nil)
+			s.claims.take("dev1", "claude", "h", "")
+			s.flags.listen("claude", "a")
+			s.flags.listen("claude", "b")
+		}, `{}`, nil, claude("h")},
+		{"the only listener", func(s *Server) {
+			s.flags.listen("claude", "a")
+			s.flags.saw("claude", "b", "dev1")
+		}, `{}`, nil, claude("a")},
+		{"of several listeners, the last to call about the target", func(s *Server) {
+			s.flags.listen("claude", "a")
+			s.flags.listen("claude", "b")
+			s.flags.saw("claude", "a", "dev2")
+			s.flags.saw("claude", "b", "dev1")
+		}, `{}`, nil, claude("b")},
+		{"nobody, when none fits", func(s *Server) {
+			s.flags.listen("claude", "a")
+			s.flags.listen("claude", "b")
+		}, `{}`, nil, nil},
+		{"not the poster", func(s *Server) {
+			s.flags.listen("claude", "a")
+			s.flags.listen("claude", "b")
+			s.flags.saw("claude", "c", "dev1")
+		}, `{}`, map[string]string{HeaderAgent: "claude", HeaderSession: "d"}, claude("c")},
+		{"not a caller that sent no agent or session", func(s *Server) {
+			s.flags.listen("claude", "a")
+			s.flags.listen("claude", "b")
+			s.flags.saw("claude", "b", "dev1")
+			s.flags.saw("", "", "dev1") // the viewer or the Mac app
+		}, `{}`, nil, claude("b")},
+		{"nobody for an interrupt", func(s *Server) {
+			s.claims = newClaimBook(nil)
+			s.claims.take("dev1", "claude", "h", "")
+		}, `{"kind":"interrupt"}`, nil, nil},
+		{"nobody when sent to a session", func(s *Server) {
+			s.flags.listen("claude", "a")
+		}, `{"to":{"agent":"claude","session":"b"}}`, nil, nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _ := newFlagServer(t)
+			tc.setup(s)
+			w := serveOn(s, http.MethodPost, "/api/flags?target=dev1", tc.body, tc.poster)
+			if w.Code != http.StatusOK {
+				t.Fatalf("status = %d: %s", w.Code, w.Body)
+			}
+			f := decodeFlag(t, w.Body.Bytes())
+			if (f.For == nil) != (tc.want == nil) || (f.For != nil && *f.For != *tc.want) {
+				t.Errorf("for = %+v, want %+v", f.For, tc.want)
+			}
+		})
+	}
+}
+
+func TestFlagListSaysTheServerPicksFor(t *testing.T) {
+	s, _ := newFlagServer(t)
+	var got FlagsResponse
+	json.Unmarshal(serveOn(s, http.MethodGet, "/api/flags", "", nil).Body.Bytes(), &got)
+	if !got.PicksFor {
+		t.Errorf("picksFor = false; loupe mcp would push every flag to every session")
+	}
+}

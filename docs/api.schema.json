@@ -1480,6 +1480,16 @@
         "eventsTruncated": {
           "type": "boolean"
         },
+        "for": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/httpapi.FlagRecipient"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "height": {
           "type": "integer"
         },
@@ -1820,6 +1830,9 @@
             "$ref": "#/$defs/httpapi.Flag"
           },
           "type": "array"
+        },
+        "picksFor": {
+          "type": "boolean"
         },
         "rev": {
           "type": "integer"
