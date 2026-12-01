@@ -126,21 +126,16 @@ jobs:
     name: ios (${{ matrix.leg }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
-    # The macos-26 leg builds simcap from simcap#19, which is not merged yet,
-    # so its result is reported but does not fail the run.
-    continue-on-error: ${{ matrix.optional }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - leg: xcode-27
             runner: xcode-27
-            simcap-ref: ""
-            optional: false
+          # GitHub's standard image. simcap builds there without the features
+          # that need Xcode 27's CoreDevice, which acceptance.sh doesn't use.
           - leg: macos-26 xcode 26
             runner: macos-26
-            simcap-ref: 6a201301fc4198a563c747a54447bc92e0a9fcfe
-            optional: true
     steps:
       - uses: actions/checkout@v4
 
@@ -148,8 +143,6 @@ jobs:
         uses: ./action/setup
         with:
           version: source
-          # Empty keeps the action's default.
-          simcap-ref: ${{ matrix.simcap-ref }}
 
       - name: build the iOS test app
         run: bash action/setup/testapp/ios/build.sh "$RUNNER_TEMP/app/LoupeCI.zip"

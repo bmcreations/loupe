@@ -8,8 +8,8 @@ the same job can install an app and drive it through loupe's API, its CLI or
 | --- | --- | --- |
 | `ubuntu-latest` (x86_64, KVM) | Android emulator, AVD `loupe-ci` | `avd:loupe-ci` |
 | `ubuntu-24.04-arm`, or any Linux runner without KVM | Redroid container | `127.0.0.1:15555` |
+| `macos-26` (Xcode 26) | iOS simulator, without the features listed under iOS below | `sim:<udid>` |
 | `xcode-27` (macOS with Xcode 27) | iOS simulator | `sim:<udid>` |
-| `macos-26` (Xcode 26), with a `simcap-ref` that builds there | iOS simulator | `sim:<udid>` |
 
 The action returns once the device's accessibility tree has a named node, so
 the first step after it can act without waiting for a boot.
@@ -36,7 +36,7 @@ jobs:
 
 Pin `@main` or a commit SHA. The `v1` tag predates this action.
 
-The same job on `runs-on: xcode-27` brings up an iPhone simulator instead;
+The same job on `runs-on: macos-26` brings up an iPhone simulator instead;
 `loupe install` takes a zipped `.app` there.
 
 ## Outputs
@@ -69,7 +69,7 @@ so use the token in the job that ran this action.
 | `ios-device-type` | | By name (`iPhone 17`) or identifier. Empty picks the newest numbered iPhone the runtime supports |
 | `ios-runtime` | | By name (`iOS 27.2`), version or identifier. Empty picks the newest iOS runtime with a numbered iPhone |
 | `xcode` | `auto` | `auto` keeps the selected Xcode if it is 27 or newer, selects the newest Xcode 27 if one is installed, and otherwise keeps the selected one. `keep`, `newest`, a version (`27.2`) or an app path |
-| `simcap-ref` | a pinned commit | bmcreations/simcap commit for the simulator helper. The default needs Xcode 27. Empty means the default |
+| `simcap-ref` | a pinned commit | bmcreations/simcap commit for the simulator helper. The default builds on Xcode 26 and 27; commits before `e9ac7337` need Xcode 27. Empty means the default |
 | `port` | `18456` | Port on 127.0.0.1 |
 
 ## What runs where
@@ -88,13 +88,15 @@ lifecycle routes (boot, shutdown, reset) answer 422, and the image has no
 Play Services.
 
 **iOS simulator.** simcap, loupe's simulator helper, is built from
-`simcap-ref` and cached per commit and Xcode build. The default commit needs
-Xcode 27, which GitHub-hosted runners only have on the `xcode-27` label for
-now. On a standard `macos-26` runner (Xcode 26), set `simcap-ref` to a commit
-that builds there: [simcap#19](https://github.com/bmcreations/simcap/pull/19),
-not merged yet, is one. Built against Xcode 26, simcap has no pasteboard,
-hinge, two-finger touch (pinch) or Duo panel. When simcap fails to build on
-an Xcode older than 27, the action says which `simcap-ref` or runner to use.
+`simcap-ref` and cached per commit and Xcode build. It builds on GitHub's
+standard `macos-26` image with Xcode 26, but Xcode 26's CoreDevice lacks what
+some of loupe's simulator features need. There, two-finger touch (pinch),
+orientation and the hinge answer an error, the simulator pasteboard
+(clipboard) is unavailable, and the iPhone Duo's lit panel is not tracked.
+Install, launch, the UI tree, taps and screenshots work there; this repo's
+CI checks them on `macos-26`. Xcode 27 has all of it; GitHub-hosted runners have it only on the
+`xcode-27` label in the bmcreations organization for now. If simcap fails to
+build, the action says which `simcap-ref` or runner to use.
 
 The action boots a simulator of the chosen type that already exists on the
 runner, or creates one, with `-simulator-slim`.

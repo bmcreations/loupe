@@ -55,10 +55,10 @@ inputs:
   simcap-ref:
     description: >
       bmcreations/simcap commit to build the simulator helper from. The
-      default needs Xcode 27; on Xcode 26, pass a commit that builds there.
-      Empty means the default.
+      default builds on Xcode 26 and 27; commits before e9ac7337 need Xcode
+      27. Empty means the default.
     # Keep in step with SIMCAP_REF_DEFAULT in setup.sh.
-    default: 38e65193dfdbf0ea9310bdafd782462d38187d22
+    default: e9ac7337d048f85607d40b511c61329782e7f046
   port:
     description: Port loupe listens on, on 127.0.0.1.
     default: "18456"

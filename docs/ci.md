@@ -11,22 +11,22 @@ limits, and the measurements behind the defaults.
 | --- | --- | --- |
 | `ubuntu-latest` (x86_64) | Android emulator | `/dev/kvm`, which the action opens to the runner user with a udev rule |
 | `ubuntu-24.04-arm`, or x86_64 without KVM | Redroid | Privileged Docker and the `binder_linux` module |
+| `macos-26` | iOS simulator | Xcode 26, which the image has; some simulator features missing (below) |
 | `xcode-27` | iOS simulator | Xcode 27 |
-| `macos-26` | iOS simulator | A `simcap-ref` that builds on Xcode 26 |
 
 ## Limits
 
-**The default simcap needs Xcode 27.** simcap, loupe's simulator helper,
-links at the action's default `simcap-ref` against CoreDevice symbols that
-Xcode 26 doesn't have, so it fails to build on GitHub's standard macOS
-images (`macos-latest` and `macos-26` carried Xcode 26.0 to 26.6 in probe
-runs 46712511566 and 46713244153). `xcode-27` is a larger-runner label in the
-bmcreations organization; a repository elsewhere needs its own runner with
-Xcode 27, or a `simcap-ref` that builds on Xcode 26.
-[simcap#19](https://github.com/bmcreations/simcap/pull/19), not merged yet,
-builds there without the pasteboard, hinge, two-finger touch and Duo panel.
-When the build fails on an Xcode older than 27, the action's error names both
-ways out.
+**On Xcode 26, some simulator features are missing.** GitHub's standard
+macOS images carry Xcode 26 only (`macos-latest` and `macos-26` had Xcode
+26.0 to 26.6 in probe runs 46712511566 and 46713244153). simcap, loupe's
+simulator helper, builds there since
+[simcap#19](https://github.com/bmcreations/simcap/pull/19), but it leaves out
+what needs Xcode 27's CoreDevice: two-finger touch (pinch), orientation and
+the hinge answer an error, the simulator pasteboard is unavailable, and the
+iPhone Duo's lit panel is not tracked. `xcode-27`, a larger-runner label in
+the bmcreations organization, has all of it. A repository elsewhere needs its
+own runner with Xcode 27 for those features. A `simcap-ref` older than
+`e9ac7337` needs Xcode 27 to build at all, and the action's error says so.
 
 **Redroid is a container, not an emulator.** loupe sees it as a plain adb
 device at `127.0.0.1:15555`, so the device lifecycle routes (boot, shutdown,
@@ -65,7 +65,7 @@ loupe runs with:
   loupe's maintainer.
 - On the emulator, `-gpu swiftshader_indirect`, and `QT_QPA_PLATFORM=offscreen`
   set on loupe's process only, so the emulator it starts needs no display.
-- On iOS, `-simulator-slim`, since the `xcode-27` runner has 7 GB, and
+- On iOS, `-simulator-slim`, since the `xcode-27` runner has 7 GB of memory, and
   `-no-ios-devices`. A simulator of the chosen type that the runner image
   already has is used before a new one is created.
 

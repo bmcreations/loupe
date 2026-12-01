@@ -36,7 +36,7 @@ now() { date +%s; }
 
 # The simcap-ref input's default in action.yml. A caller that passes an empty
 # value (a matrix entry left out) gets this rather than nothing.
-SIMCAP_REF_DEFAULT=38e65193dfdbf0ea9310bdafd782462d38187d22
+SIMCAP_REF_DEFAULT=e9ac7337d048f85607d40b511c61329782e7f046
 
 DIR=${RUNNER_TEMP:?}/loupe
 BIN=$DIR/bin/loupe
@@ -60,7 +60,7 @@ resolve() {
     android/macOS)
       die "Android needs a Linux runner. GitHub's macOS runners have no nested virtualization, so no emulator runs at a usable speed there. Run this step in a job on ubuntu-latest (emulator with KVM) or ubuntu-24.04-arm (Redroid)." ;;
     ios/Linux)
-      die "iOS simulators need a macOS runner: xcode-27, or macos-26 with a simcap-ref that builds on Xcode 26." ;;
+      die "iOS simulators need a macOS runner: macos-26 (Xcode 26) or xcode-27." ;;
     *) die "platform must be auto, android or ios, not '$platform'." ;;
   esac
   note "platform $platform"
@@ -467,7 +467,7 @@ build_simcap() {
   make -C "$src" simcap >"$DIR/simcap-build.log" 2>&1 || {
     tail -n 40 "$DIR/simcap-build.log"
     if [ "${ver%%.*}" -lt 27 ] 2>/dev/null; then
-      die "simcap did not build at $RESOLVED_SIMCAP_REF with Xcode $ver. This simcap-ref needs Xcode 27: use a simcap-ref with Xcode 26 support (simcap#19) or an Xcode 27 runner (xcode-27)."
+      die "simcap did not build at $RESOLVED_SIMCAP_REF with Xcode $ver. simcap commits before e9ac7337 (simcap#19) need Xcode 27: use the default simcap-ref or a later commit, or an Xcode 27 runner (xcode-27)."
     fi
     die "simcap did not build at $RESOLVED_SIMCAP_REF with Xcode $ver; the build log's tail is above."
   }
