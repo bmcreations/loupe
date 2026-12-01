@@ -46,9 +46,8 @@ inputs:
     default: ""
   xcode:
     description: >
-      `auto` keeps the selected Xcode when it is 27 or newer, selects the
-      newest installed Xcode 27 when one is there, and otherwise keeps the
-      selected one. `keep` never switches. `newest` selects the newest
+      `auto` selects the newest installed Xcode 27 when one is there, and
+      otherwise keeps the selected one. `keep` never switches. `newest` selects the newest
       installed Xcode. A version (27.2) selects /Applications/Xcode_<version>.app;
       a path selects that app.
     default: auto

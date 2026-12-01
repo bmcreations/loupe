@@ -128,16 +128,15 @@ select_xcode() { # $1 path to an Xcode app
 }
 
 resolve_ios() {
-  local want=${IN_XCODE:-auto} ver major newest
+  local want=${IN_XCODE:-auto} ver newest
   ver=$(xcode_version)
-  major=${ver%%.*}
   case "$want" in
     keep) ;;
     auto)
-      # Older than 27 and a 27 installed: take it. Otherwise keep what is
-      # selected, and the simcap build decides whether it is new enough.
+      # The newest installed Xcode 27, even when an older 27 is selected.
+      # Without one, keep what is selected; simcap builds on Xcode 26 too.
       newest=$(newest_xcode 27)
-      if [ "${major:-0}" -lt 27 ] && [ -n "$newest" ]; then
+      if [ -n "$newest" ] && [ "$newest" != "$ver" ]; then
         select_xcode "/Applications/Xcode_$newest.app"
       fi ;;
     newest)

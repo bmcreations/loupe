@@ -68,7 +68,7 @@ so use the token in the job that ran this action.
 | `redroid-image` | `redroid/redroid:13.0.0-latest` | Docker image for Redroid |
 | `ios-device-type` | | By name (`iPhone 17`) or identifier. Empty picks the newest numbered iPhone the runtime supports |
 | `ios-runtime` | | By name (`iOS 27.2`), version or identifier. Empty picks the newest iOS runtime with a numbered iPhone |
-| `xcode` | `auto` | `auto` keeps the selected Xcode if it is 27 or newer, selects the newest Xcode 27 if one is installed, and otherwise keeps the selected one. `keep`, `newest`, a version (`27.2`) or an app path |
+| `xcode` | `auto` | `auto` selects the newest installed Xcode 27, and otherwise keeps the selected one. `keep`, `newest`, a version (`27.2`) or an app path |
 | `simcap-ref` | a pinned commit | bmcreations/simcap commit for the simulator helper. The default builds on Xcode 26 and 27; commits before `e9ac7337` need Xcode 27. Empty means the default |
 | `port` | `18456` | Port on 127.0.0.1 |
 
