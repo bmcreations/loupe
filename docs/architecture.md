@@ -51,6 +51,7 @@ connection.
 | `web/` | Browser client: vanilla ES modules, no build step. `app.js` is the only importer of client modules |
 | `testdata/client/` | JSON fixtures the `web/*.test.mjs` suites load |
 | `action/` | GitHub Action: install a PR's APK through `/api/install` and comment a viewer link |
+| `.claude-plugin/`, `plugins/loupe/` | Claude Code marketplace and the plugin that runs `loupe mcp` ([mcp.md](mcp.md#plugin)) |
 
 Client modules by job: `transport.js` (WebTransport and WebSocket behind one
 interface), `jitter.js`, `pane.js` and `panes.js` (one target's stream; up to

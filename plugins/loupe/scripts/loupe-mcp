@@ -1,0 +1,18 @@
+#!/bin/sh
+# Starts `loupe mcp` for the Claude Code plugin. It takes the first binary it
+# finds: $LOUPE_BIN, the copy inside Handset, loupe on PATH, then the install
+# locations a GUI-launched Claude Code may leave off PATH.
+for bin in \
+  "$LOUPE_BIN" \
+  /Applications/Handset.app/Contents/Helpers/loupe \
+  "$HOME/Applications/Handset.app/Contents/Helpers/loupe" \
+  "$(command -v loupe 2>/dev/null)" \
+  "$HOME/.local/bin/loupe" \
+  /opt/homebrew/bin/loupe \
+  /usr/local/bin/loupe; do
+  if [ -n "$bin" ] && [ -x "$bin" ]; then
+    exec "$bin" mcp "$@"
+  fi
+done
+echo "loupe plugin: no loupe binary found. Install loupe or Handset, or set LOUPE_BIN to the binary's path." >&2
+exit 127

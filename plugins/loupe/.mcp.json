@@ -1,0 +1,7 @@
+{
+  "mcpServers": {
+    "loupe": {
+      "command": "${CLAUDE_PLUGIN_ROOT}/scripts/loupe-mcp"
+    }
+  }
+}

@@ -79,6 +79,15 @@ Every command is also an MCP tool. Point Claude Code or any MCP client at
 claude mcp add loupe -- loupe mcp
 ```
 
+Claude Code can install it as a plugin instead, the only form a headless
+session such as a T3 Code thread can receive flags through
+([mcp.md](docs/mcp.md#setup)):
+
+```sh
+claude plugin marketplace add bmcreations/loupe
+claude plugin install loupe@loupe
+```
+
 `tap` takes a node instead of a point: `loupe tap <target> --text "Sign in"`
 finds it in the accessibility tree and taps its center, and `--id` and
 `--desc` match the other fields. Two matches are refused with the candidates

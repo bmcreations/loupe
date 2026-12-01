@@ -1,0 +1,15 @@
+{
+  "name": "loupe",
+  "owner": {
+    "name": "bmcreations",
+    "url": "https://github.com/bmcreations"
+  },
+  "description": "loupe for Claude Code: drive Android and iOS devices and receive flags as channel messages.",
+  "plugins": [
+    {
+      "name": "loupe",
+      "source": "./plugins/loupe",
+      "description": "Read and drive Android and iOS devices through a running loupe server, and get the flags a person raises on them as channel messages."
+    }
+  ]
+}

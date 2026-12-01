@@ -1,0 +1,11 @@
+{
+  "name": "loupe",
+  "description": "Read and drive Android and iOS devices through a running loupe server, and get the flags a person raises on them as channel messages.",
+  "author": {
+    "name": "bmcreations",
+    "url": "https://github.com/bmcreations"
+  },
+  "homepage": "https://github.com/bmcreations/loupe/blob/main/docs/mcp.md",
+  "repository": "https://github.com/bmcreations/loupe",
+  "license": "Apache-2.0"
+}
