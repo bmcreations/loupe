@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { fractionAt, regionOf, requestBody, flagShortcut, mount, MAX_NOTE } from './flag.js';
+import { fractionAt, regionOf, requestBody, flagShortcut, mount, sendOptions, chooseKey, sessionLabel, MAX_NOTE, AUTO, TO_KEY } from './flag.js';
 import { fakeDocument, FakeElement, jsonResponse, tick } from './fakedom.js';
 
 test('fractionAt maps a point against the picture rect and holds it to the picture', () => {
@@ -23,6 +23,53 @@ test('requestBody trims the note and leaves out what was not given', () => {
   assert.equal(Array.from(requestBody({ note: 'x'.repeat(MAX_NOTE + 5) }).note).length, MAX_NOTE);
 });
 
+test('requestBody carries to when given', () => {
+  assert.deepEqual(requestBody({ to: { agent: 'claude', session: 's1' } }), { to: { agent: 'claude', session: 's1' } });
+  assert.deepEqual(requestBody({ to: null }), {});
+});
+
+test('sendOptions lists Auto, sessions with an id, the holder, T3 projects, commands and webhooks', () => {
+  const opts = sendOptions(
+    {
+      pick: { agent: 'claude', session: 'aaaaaaaa-1111' },
+      holder: { agent: 'claude', session: 'aaaaaaaa-1111' },
+      listeners: [
+        { agent: 'claude', session: 'aaaaaaaa-1111', holds: true },
+        { agent: 'codex', session: 'bbbbbbbb-2222' },
+        { agent: 'old' },
+      ],
+    },
+    {
+      t3: { projects: [{ path: '/dev/loupe', name: 'loupe' }, { name: 'no path' }] },
+      commands: [{ name: 'claude', label: 'Claude Code (new run)' }],
+      webhooks: [{ name: 'triage' }],
+    },
+  );
+  assert.deepEqual(opts.map((o) => [o.key, o.label]), [
+    [AUTO, 'Auto (claude aaaaaaaa)'],
+    ['s:aaaaaaaa-1111', 'claude aaaaaaaa (holds it)'],
+    ['s:bbbbbbbb-2222', 'codex bbbbbbbb'],
+    ['p:/dev/loupe', 'New thread in loupe'],
+    ['c:claude', 'Claude Code (new run)'],
+    ['w:triage', 'triage'],
+  ]);
+  assert.equal(opts[0].to, null, 'Auto sends no to');
+  assert.deepEqual(opts[2].to, { agent: 'codex', session: 'bbbbbbbb-2222' });
+  assert.deepEqual(opts[3].to, { t3Project: '/dev/loupe' });
+  assert.equal(opts[3].sent, 'a new thread in loupe');
+  assert.deepEqual(opts[5].to, { webhook: 'triage' });
+  assert.deepEqual(sendOptions(null, null), []);
+  assert.equal(sessionLabel({ agent: '', session: 'cccccccc-3' }), 'agent cccccccc');
+});
+
+test('chooseKey keeps a choice, else Auto, else the last choice, else nothing', () => {
+  const o = (...keys) => keys.map((key) => ({ key }));
+  assert.equal(chooseKey(o(AUTO, 's:a'), 's:a', 'p:x'), 's:a');
+  assert.equal(chooseKey(o(AUTO, 's:a', 'p:x'), '', 'p:x'), AUTO);
+  assert.equal(chooseKey(o('s:a', 'p:x'), '', 'p:x'), 'p:x');
+  assert.equal(chooseKey(o('s:a'), 's:gone', 'p:x'), '');
+});
+
 test('flagShortcut is Alt+Meta+F or Alt+Ctrl+F by key position', () => {
   assert.equal(flagShortcut({ altKey: true, metaKey: true, code: 'KeyF' }), true);
   assert.equal(flagShortcut({ altKey: true, ctrlKey: true, code: 'KeyF' }), true);
@@ -34,7 +81,24 @@ test('flagShortcut is Alt+Meta+F or Alt+Ctrl+F by key position', () => {
 
 // A 300x500 layer with the picture letterboxed inside it: 200 wide, 400 tall,
 // 50 in from the left and 20 down.
-function setup({ post = async () => jsonResponse(201, { id: 7, watching: true }), headers = { 'X-Loupe-Viewer': '3' } } = {}) {
+// HOLD as setup's listeners never answers.
+const HOLD = Symbol('hold');
+const PICKED = { pick: { agent: 'claude', session: 'aaaaaaaa-1111' }, listeners: [{ agent: 'claude', session: 'aaaaaaaa-1111' }], active: [] };
+
+function fakeStorage(init = {}) {
+  const m = new Map(Object.entries(init));
+  return { getItem: (k) => (m.has(k) ? m.get(k) : null), setItem: (k, v) => m.set(k, String(v)), map: m };
+}
+
+// setup's fetch sends POSTs to post and GETs (the Send-to menu's) to
+// listeners and destinations, and records only the POSTs in calls.
+function setup({
+  post = async () => jsonResponse(201, { id: 7, watching: true }),
+  headers = { 'X-Loupe-Viewer': '3' },
+  listeners = PICKED,
+  destinations = {},
+  storage = fakeStorage(),
+} = {}) {
   const layer = new FakeElement('div');
   layer._rect = { left: 0, top: 0, width: 300, height: 500 };
   const host = new FakeElement('div');
@@ -42,22 +106,34 @@ function setup({ post = async () => jsonResponse(201, { id: 7, watching: true })
   toast.hidden = true;
   const picture = { left: 50, top: 20, width: 200, height: 400 };
   const calls = [];
+  const gets = [];
   const states = [];
   const flag = mount(layer, {
     doc: fakeDocument,
     host,
     targetId: () => 'emulator-5554',
     pictureRect: () => picture,
-    fetch: async (url, init) => { calls.push({ url, init, body: init.body ? JSON.parse(init.body) : null }); return post(url, init); },
+    fetch: async (url, init) => {
+      if (init.method !== 'POST') {
+        gets.push({ url, init });
+        if (url.startsWith('/api/flags/listeners')) return listeners === HOLD ? new Promise(() => {}) : jsonResponse(200, listeners);
+        return jsonResponse(200, destinations);
+      }
+      calls.push({ url, init, body: init.body ? JSON.parse(init.body) : null });
+      return post(url, init);
+    },
     headers: () => headers,
     toast,
     report() {},
     onToggle: (on) => states.push(on),
+    storage,
   });
   const q = (sel) => host.querySelector(sel) || layer.querySelector(sel);
   const press = (type, x, y, id = 1) => layer.dispatch(type, { clientX: x, clientY: y, pointerId: id, button: 0 });
   const drag = (x0, y0, x1, y1, id = 1) => { press('pointerdown', x0, y0, id); press('pointermove', x1, y1, id); press('pointerup', x1, y1, id); };
-  return { flag, layer, host, toast, calls, states, q, press, drag };
+  const pick = (key) => { const sel = q('.flagTo'); sel.value = key; sel.dispatch('change'); };
+  const menu = () => q('.flagTo').children.map((o) => o.value);
+  return { flag, layer, host, toast, calls, gets, states, q, press, drag, pick, menu, storage };
 }
 
 test('a drag draws a box in picture fractions, through the letterboxing', () => {
@@ -230,4 +306,89 @@ test('a drag does nothing while flag mode is off', () => {
   const s = setup();
   s.drag(100, 100, 200, 300);
   assert.equal(s.q('.flagBox').hidden, true);
+});
+
+test('the menu starts on Auto: the flag goes without to and the toast names who got it', async () => {
+  const s = setup({ post: async () => jsonResponse(201, { id: 7, watching: false, for: { agent: 'claude', session: 'aaaaaaaa-1111' } }) });
+  s.flag.run();
+  await tick();
+  assert.equal(s.gets[0].url, '/api/flags/listeners?target=emulator-5554');
+  assert.equal(s.gets[0].init.headers['X-Loupe-Viewer'], '3');
+  assert.equal(s.q('.flagTo').value, AUTO);
+  s.q('.flagSend').dispatch('click');
+  await tick();
+  assert.equal(s.calls[0].body.to, undefined);
+  assert.equal(s.toast.textContent, 'Flag sent to claude aaaaaaaa');
+  assert.equal(s.storage.map.has(TO_KEY), false, 'Auto is not remembered');
+});
+
+test('with no pick the person must choose, and the choice is sent and remembered', async () => {
+  const listeners = { listeners: [{ agent: 'claude', session: 'aaaaaaaa-1111' }, { agent: 'codex', session: 'bbbbbbbb-2222' }], active: [] };
+  const s = setup({ listeners, post: async () => jsonResponse(201, { id: 7, watching: false, to: { agent: 'codex', session: 'bbbbbbbb-2222' } }) });
+  s.flag.run();
+  await tick();
+  assert.deepEqual(s.menu(), ['', 's:aaaaaaaa-1111', 's:bbbbbbbb-2222']);
+  assert.equal(s.q('.flagTo').value, '');
+  s.q('.flagSend').dispatch('click');
+  await tick();
+  assert.equal(s.calls.length, 0, 'nothing is sent without a choice');
+  assert.match(s.q('.flagError').textContent, /Pick who gets it/);
+  assert.equal(s.flag.on(), true);
+
+  s.pick('s:bbbbbbbb-2222');
+  assert.equal(s.q('.flagError').hidden, true, 'choosing clears the error');
+  s.q('.flagSend').dispatch('click');
+  await tick();
+  assert.deepEqual(s.calls[0].body.to, { agent: 'codex', session: 'bbbbbbbb-2222' });
+  assert.equal(s.toast.textContent, 'Flag sent to codex bbbbbbbb');
+  assert.equal(s.storage.map.get(TO_KEY), 's:bbbbbbbb-2222');
+
+  // Next time, with still no pick, the last choice is already selected.
+  s.flag.run();
+  await tick();
+  assert.equal(s.q('.flagTo').value, 's:bbbbbbbb-2222');
+});
+
+test('a new thread in a T3 project is sent as t3Project', async () => {
+  const s = setup({
+    listeners: { listeners: [], active: [] },
+    destinations: { t3: { projects: [{ path: '/dev/loupe', name: 'loupe' }] } },
+    post: async () => jsonResponse(201, { id: 7, watching: false, to: { t3Project: '/dev/loupe' } }),
+  });
+  s.flag.run();
+  await tick();
+  s.pick('p:/dev/loupe');
+  s.q('.flagSend').dispatch('click');
+  await tick();
+  assert.deepEqual(s.calls[0].body.to, { t3Project: '/dev/loupe' });
+  assert.equal(s.toast.textContent, 'Flag sent to a new thread in loupe');
+});
+
+test('with nobody listening and no destination, Send says so and posts nothing', async () => {
+  const s = setup({ listeners: { listeners: [], active: [] } });
+  s.flag.run();
+  await tick();
+  s.q('.flagSend').dispatch('click');
+  await tick();
+  assert.equal(s.calls.length, 0);
+  assert.match(s.q('.flagError').textContent, /No agent is listening/);
+});
+
+// The menu loads after the card opens. A Send before it answers goes without
+// to, and the server's toRequired answer fills the menu instead.
+test('a toRequired 409 keeps the card and fills the menu from its listeners', async () => {
+  const s = setup({
+    listeners: HOLD,
+    post: async () => jsonResponse(409, { code: 'toRequired', error: 'No one to send this flag to', listeners: [{ agent: 'claude', session: 'aaaaaaaa-1111' }] }),
+  });
+  s.flag.run();
+  await tick();
+  assert.deepEqual(s.menu(), [''], 'the listeners have not answered');
+  s.q('.flagSend').dispatch('click');
+  await tick();
+  assert.equal(s.calls[0].body.to, undefined, 'sent without to: the server picks');
+  assert.equal(s.flag.on(), true);
+  assert.match(s.q('.flagError').textContent, /Pick who gets it/);
+  assert.deepEqual(s.menu(), ['', 's:aaaaaaaa-1111']);
+  assert.equal(s.q('.flagSend').disabled, false);
 });

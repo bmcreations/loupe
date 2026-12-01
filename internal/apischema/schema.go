@@ -137,11 +137,15 @@ var endpoints = []endpoint{
 	{"GET /api/flags one", dirResponse, httpapi.Flag{}},
 	{"POST /api/flags request", dirRequest, httpapi.FlagRequest{}},
 	{"POST /api/flags 200", dirResponse, httpapi.Flag{}},
+	// 409 code toRequired: no to, and no session to pick; nothing stored.
+	{"POST /api/flags 409", dirResponse, httpapi.ErrorResponse{}},
 	{"DELETE /api/flags", dirResponse, httpapi.DeleteFlagsResponse{}},
 	// 409 code unreadInterrupt: an interrupt its agent has not read; nothing deleted.
 	{"DELETE /api/flags 409", dirResponse, httpapi.ErrorResponse{}},
 	{"POST /api/flags/end request", dirRequest, httpapi.FlagEndRequest{}},
 	{"POST /api/flags/end 200", dirResponse, httpapi.Flag{}},
+	// 409 code toRequired: an interrupt's note or region for nobody; still open.
+	{"POST /api/flags/end 409", dirResponse, httpapi.ErrorResponse{}},
 	{"GET /api/flags/listeners", dirResponse, httpapi.FlagListenersResponse{}},
 	{"GET /api/flags/destinations", dirResponse, httpapi.FlagDestinationsResponse{}},
 	{"POST /api/feedback request", dirRequest, httpapi.FeedbackRequest{}},

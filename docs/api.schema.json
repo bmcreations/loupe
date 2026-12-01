@@ -321,11 +321,17 @@
     "POST /api/flags 200": {
       "$ref": "#/$defs/httpapi.Flag"
     },
+    "POST /api/flags 409": {
+      "$ref": "#/$defs/httpapi.ErrorResponse"
+    },
     "POST /api/flags request": {
       "$ref": "#/$defs/httpapi.FlagRequest"
     },
     "POST /api/flags/end 200": {
       "$ref": "#/$defs/httpapi.Flag"
+    },
+    "POST /api/flags/end 409": {
+      "$ref": "#/$defs/httpapi.ErrorResponse"
     },
     "POST /api/flags/end request": {
       "$ref": "#/$defs/httpapi.FlagEndRequest"
@@ -1192,6 +1198,12 @@
     },
     "httpapi.ErrorResponse": {
       "properties": {
+        "active": {
+          "items": {
+            "$ref": "#/$defs/httpapi.FlagListener"
+          },
+          "type": "array"
+        },
         "at": {
           "anyOf": [
             {
@@ -1236,6 +1248,12 @@
         },
         "id": {
           "type": "string"
+        },
+        "listeners": {
+          "items": {
+            "$ref": "#/$defs/httpapi.FlagListener"
+          },
+          "type": "array"
         },
         "retryAfterMs": {
           "type": "integer"
@@ -1480,6 +1498,16 @@
         "eventsTruncated": {
           "type": "boolean"
         },
+        "for": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/httpapi.FlagRecipient"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "height": {
           "type": "integer"
         },
@@ -1696,6 +1724,16 @@
             "$ref": "#/$defs/httpapi.FlagListener"
           },
           "type": "array"
+        },
+        "pick": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/httpapi.FlagRecipient"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
@@ -1820,6 +1858,9 @@
             "$ref": "#/$defs/httpapi.Flag"
           },
           "type": "array"
+        },
+        "picksFor": {
+          "type": "boolean"
         },
         "rev": {
           "type": "integer"

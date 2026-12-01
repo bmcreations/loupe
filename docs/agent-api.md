@@ -1510,8 +1510,8 @@ yet is lost, and its device is free to any agent.
 
 A flag names a holder (`claimedBy`, and `held_by_you` in `loupe mcp`) only on
 the server the holder last claimed through, where its flag listener runs. A
-flag raised on another server names nobody and goes to that server's
-listeners, as it did before claims were shared ([flags.md](flags.md)).
+flag raised on another server names nobody, and that server picks who gets it
+as if nobody held the target ([flags.md](flags.md)).
 
 ### Hands off
 

@@ -18,7 +18,13 @@ the focused pane.
   says the flag was deleted.
 - The card says whether any agent is listening. Its "Send to" menu, on every
   flag and interrupt, starts on the session holding the target and lists the
-  listening sessions, "Every agent", and the T3 Code threads below.
+  listening sessions, "Every agent", which sends no `to` and so reaches the
+  one session loupe picks (below), and the T3 Code threads below.
+- The web card's "Send to" menu starts on "Auto", naming the session loupe
+  would pick, when there is one, and otherwise asks the person to pick. It
+  lists the listening sessions and the holder, "New thread in" each T3
+  project, and the commands and webhooks in `destinations.json`, and
+  remembers the last one picked. The toast names who got the flag.
 
 Flags are the person's signal, like the clipboard: neither claims nor the
 human hold gate them, and reading one claims nothing.
@@ -32,17 +38,32 @@ human hold gate them, and reading one claims nothing.
   in red, the interactive UI tree, the region in device pixels, and
   `claimedBy`, the agent holding the target then through this server. A holder
   whose claim was taken through another loupe server on the Mac is left out, so
-  the flag goes to this server's listeners ([agent-api.md](agent-api.md#claims)).
+  a flag with no `to` is picked for as if nobody held the target
+  ([agent-api.md](agent-api.md#claims)).
   A failed capture is recorded
   on the flag (`screenshotError`, `uiError`) rather than failing it.
 - `to` picks the destination:
 
   | `to` | Goes to |
   | --- | --- |
-  | omitted | every session |
+  | omitted | one session loupe picks, as `for` |
   | `{agent, session}` | that session alone, as `/listeners` names it |
   | `{t3Thread}` or `{t3Project}` | T3 Code |
   | `{command}` or `{webhook}` | an entry in `destinations.json` |
+
+- With no `to`, loupe picks one session and records it as `for`: the
+  target's holder through this server, else the only session listening, else
+  the session whose last agent API call was about the target in the last 15
+  minutes, not counting the poster. Only a session that sends
+  `X-Loupe-Session` counts. `loupe mcp` pushes the flag to that session alone.
+- When none fits, the flag is refused with 409 `code: "toRequired"` and
+  nothing is kept. The error carries `listeners` and `active` as `/listeners`
+  names them; send it again with a `to`. A `t3Project` starts a new thread.
+- An interrupt is picked for the same way, also when its `to` is T3, a
+  command or a webhook, and `loupe mcp` pushes its start to `for` alone. It is
+  never refused: when none fits it has no `for`, no session is pushed its
+  start, and it still stops input on the target ([Interrupts](#interrupts)).
+- `GET /api/flags` says `picksFor: true` on a server that does this.
 
 `POST /api/flags/end?id=` ends a watch. It adds the person's input since the
 flag (`events`, device pixels) and a second snapshot.
@@ -50,6 +71,11 @@ flag (`events`, device pixels) and a second snapshot.
 - A watch left open ends itself after 10 minutes.
 - An interrupt's end may carry `{note, region}` and `to`, the session picked
   while the person wrote.
+- An interrupt with no `for` picks again at its end, unless it or its end
+  names a session, so a session that began driving since gets it. When none
+  fits and the end carries a note or region, the end is refused with the same
+  409 and the interrupt stays open. An end with neither, as Cancel sends,
+  always ends it.
 - `eventsTruncated` is set when the session's 256-event ring dropped some, or
   the session restarted.
 
@@ -65,12 +91,14 @@ stops has not read is not deleted: the call answers 409 `code: "unreadInterrupt"
 flag's `id` and deletes nothing, including a target's other flags. Read it
 first.
 
-`GET /api/flags/listeners?target=` is who would hear a flag raised now:
+`GET /api/flags/listeners?target=` is who is listening for flags now:
 
 - Each session long-polling `/api/flags` (`waitMs`), now or in the last 5s,
   with `holds` set on the one holding the target.
 - `claimedBy`, and `holder`: that session as a `to`, listening or not. Both
   name only a holder that claimed through this server.
+- `pick`: the session a flag with no `to` from this caller would go to now,
+  as a `to`. Absent when none fits, so such a flag would be refused.
 - `active`: sessions that called the agent API in the last 15 minutes without
   waiting on flags, with `target` and `idleMs`. A flag can be sent to one, but
   it sees it only when it checks (an interrupt still stops its next input).
@@ -107,8 +135,9 @@ thread can run any provider and may never have touched loupe.
 - `t3Projects` paths must match T3's projects exactly. A `t3Project` that is
   not in the setting is refused.
 - `loupe mcp` pushes no plain flag sent to T3.
-- An interrupt sent to T3 still stops whoever drove the device, as an interrupt
-  with no `to` would, and the driver re-checks the screen.
+- An interrupt sent to T3 still stops input on the target, as one with no `to`
+  does, and `loupe mcp` tells the session in `for`. The driver re-checks the
+  screen.
 
 ## Sending to a program or a webhook
 
@@ -201,10 +230,12 @@ one on a ⇧⌘-drag, or from "Stop agent & flag" on the driving banner.
 - When nobody held the target, every agent is refused until one reads it. A
   holder that claimed through another loupe server counts as nobody here, as
   for `claimedBy`.
+- `loupe mcp` pushes the interrupt only to the session in `for`
+  ([Routes](#routes)). Who is refused does not depend on who was told.
 - An interrupt with `to` stops that session instead, whoever holds the target. A
-  `to` on its end moves the stop onto that session, and `loupe mcp` tells every
-  other session it pushed the interrupt to that it may go on
-  (`state=released`).
+  `to` on its end moves the stop onto that session, and `loupe mcp` tells the
+  session it pushed the interrupt to, when that is another session, that it
+  may go on (`state=released`).
 - Reading mid-interrupt lifts nothing, so the agent decides from the device as
   the person left it whether its plan still applies.
 - A newer interrupt on the target replaces the older one.
