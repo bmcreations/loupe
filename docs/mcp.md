@@ -171,9 +171,39 @@ session's agent name is `claude`.
   (`wait_seconds` to wait) and `flag`, which returns the record and both
   screenshots.
 
-Channels need the server in a project `.mcp.json` and the session started with
-the development flag:
+Channels need the session started with the development flag. The server can
+be registered at any scope; a user-scope `loupe` works without a project
+`.mcp.json`. Claude Code first shows a warning dialog listing the development
+channels:
 
 ```sh
 claude --dangerously-load-development-channels server:loupe
 ```
+
+Claude Code reads that flag only in an interactive session. It ignores it
+under `-p` and in sessions the Agent SDK drives, which is how T3 Code starts
+Claude, so a T3 Code thread never gets channel messages. To reach a T3 thread,
+send the flag to it ([Sending to T3 Code](flags.md#sending-to-t3-code)).
+
+A headless session takes channels only from a plugin on an approved list, so
+`loupe mcp` would have to ship as a plugin. Delivery worked in a test driver
+with Claude Code 2.1.333 that:
+
+- loaded the plugin with `--plugin-dir` and passed
+  `--channels plugin:loupe@inline`,
+- listed `{"marketplace": "inline", "plugin": "loupe"}` under
+  `allowedChannelPlugins` in a root-owned managed settings file,
+- and sent the Agent SDK's `channel_enable` control request for
+  `plugin:loupe:loupe`. T3 Code does not send it.
+
+`channel_enable` is not needed after the first turn, because a headless
+session registers channels when a turn starts. A driver run with
+`--channels plugin:fakechat@claude-plugins-official`, a plugin on the default
+list, dropped a message sent before the first turn. A message sent after it
+arrived and started a turn of its own.
+
+On that route the tag reads `source="plugin:loupe:loupe"` and the tools are
+named `mcp__plugin_loupe_loupe__*`. Remove a `claude mcp add` entry for
+`loupe` first. Claude Code drops a plugin's server when a configured server
+runs the same command, so the channel never registers. If the commands
+differ, both servers run.
