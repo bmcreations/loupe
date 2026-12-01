@@ -79,7 +79,8 @@ type FlagRequest struct {
 	// To sends the flag to one session, as GET /api/flags/listeners names
 	// it: loupe mcp pushes it to that session only, and an interrupt stops
 	// that session rather than the claim's holder. Absent, the server picks
-	// one session for the flag (Flag.For), and an interrupt goes to all.
+	// one session for the flag (Flag.For), and a flag that is not an
+	// interrupt is refused with ErrCodeToRequired when none fits.
 	To *FlagRecipient `json:"to,omitempty"`
 }
 
@@ -103,8 +104,10 @@ type FlagRecipient struct {
 // FlagEndRequest is POST /api/flags/end's optional body. An interrupt is
 // posted the moment the person stops the agent, so what they then write
 // arrives with the end, and so may who it is for: To then names the one
-// session that must read it before driving again. On any other flag all
-// three are ignored.
+// session that must read it before driving again. Without To, an interrupt
+// nobody was picked for at its start is picked for again, and an end that
+// carries a note or region is refused with ErrCodeToRequired when none fits.
+// On any other flag all three are ignored.
 type FlagEndRequest struct {
 	Note   string         `json:"note,omitempty"`
 	Region []float64      `json:"region,omitempty"`
@@ -164,11 +167,13 @@ type Flag struct {
 	ClaimedBy string `json:"claimedBy,omitempty"`
 	// To is who the person sent it to. Absent, the server picks For.
 	To *FlagRecipient `json:"to,omitempty"`
-	// For is the session the server picked for a flag with no To that is
-	// not an interrupt: the claim's holder here, else the only session
-	// listening, else the session whose last agent API call was about the
-	// target. loupe mcp pushes the flag to that session alone. Absent on
-	// such a flag, none fit, and the flag is only listed.
+	// For is the session the server picked for a flag with no To, and for
+	// an interrupt sent to T3, a command or a webhook: the claim's holder
+	// here, else the only session listening, else the session whose last
+	// agent API call was about the target, counting only callers that name
+	// a session. loupe mcp pushes the flag, or the interrupt's stop, to that
+	// session alone. A flag that is not an interrupt is refused when none
+	// fits; an interrupt is not, and with no For is pushed to nobody.
 	For *FlagRecipient `json:"for,omitempty"`
 	// Delivery is how sending it to a T3 thread went, once it has gone.
 	Delivery *FlagDelivery `json:"delivery,omitempty"`
@@ -189,8 +194,9 @@ type FlagsResponse struct {
 	// for the next change.
 	Rev   uint64 `json:"rev"`
 	Flags []Flag `json:"flags"`
-	// PicksFor is true from a server that sets Flag.For. From an older one,
-	// loupe mcp pushes a flag with no To to every session, as it did then.
+	// PicksFor is true from a server that sets Flag.For, on interrupts too.
+	// From an older one, loupe mcp pushes a flag with no To, and every
+	// interrupt, to every session, as it did then.
 	PicksFor bool `json:"picksFor,omitempty"`
 }
 
@@ -203,6 +209,9 @@ type storedFlag struct {
 	timer    *time.Timer
 	// viewer is the viewer an interrupt pinned the hold for, 0 if none.
 	viewer uint64
+	// poster is the caller key that posted it, left out when an
+	// interrupt's end picks again.
+	poster string
 }
 
 // interruptGate is an interrupt its agent has yet to read. gate is the
@@ -239,6 +248,10 @@ type FlagListenersResponse struct {
 	// Holder is the session holding ?target=, listening or not, to send a
 	// flag to with to.
 	Holder *FlagRecipient `json:"holder,omitempty"`
+	// Pick is the session a flag on ?target= with no to would go to if
+	// raised now by this caller, as Flag.For. Absent when none fits: such a
+	// flag is refused with ErrCodeToRequired, so a client asks the person.
+	Pick *FlagRecipient `json:"pick,omitempty"`
 }
 
 type flagListener struct {
@@ -387,21 +400,31 @@ func (st *flagStore) listening() []FlagListener {
 
 // pick is the one session a flag on targetID with no To goes to: holder,
 // else the only session listening, else the session whose last agent API
-// call was about targetID within activeWindow, nil when none fits. poster is
-// the caller key that posted the flag. Posting counts as a call about the
-// target, so the last rule leaves it out.
+// call was about targetID within activeWindow, nil when none fits. Only a
+// caller that names a session counts: loupe mcp always does, and a flag
+// for one that does not reaches no loupe mcp. poster is the caller key that
+// posted the flag. Posting counts as a call about the target, so the last
+// rule leaves it out. It takes st.mu, so call it without.
 func (st *flagStore) pick(targetID string, holder *FlagRecipient, poster string) *FlagRecipient {
-	if holder != nil {
+	if holder != nil && holder.Session != "" {
 		return holder
 	}
-	if ls := st.listening(); len(ls) == 1 {
-		return &FlagRecipient{Agent: ls[0].Agent, Session: ls[0].Session}
+	var only *FlagRecipient
+	n := 0
+	for _, l := range st.listening() {
+		if l.Session != "" {
+			n++
+			only = &FlagRecipient{Agent: l.Agent, Session: l.Session}
+		}
+	}
+	if n == 1 {
+		return only
 	}
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	var last *activeSession
 	for key, a := range st.active {
-		if key == poster || a.target != targetID || time.Since(a.seen) > activeWindow {
+		if key == poster || a.session == "" || a.target != targetID || time.Since(a.seen) > activeWindow {
 			continue
 		}
 		if last == nil || a.seen.After(last.seen) {
@@ -644,11 +667,18 @@ func (s *Server) handleFlags(w http.ResponseWriter, r *http.Request) {
 			holder = &FlagRecipient{Agent: agent, Session: session}
 		}
 	}
-	if f.To == nil && !interrupt {
-		// Sent to nobody in particular. Pushed to every session, it would
-		// start a turn in each, and with no holder each would act on it.
-		poster := callerKey(agentName(r.Header.Get(HeaderAgent)), agentName(r.Header.Get(HeaderSession)))
-		f.For = s.flags.pick(t.ID(), holder, poster)
+	f.poster = callerKey(agentName(r.Header.Get(HeaderAgent)), agentName(r.Header.Get(HeaderSession)))
+	if f.To == nil || interrupt && f.To.IsExternal() {
+		// Sent to nobody in particular, or an interrupt whose note goes
+		// elsewhere. Pushed to every session, it would start a turn in
+		// each, and with no holder each would act on it.
+		f.For = s.flags.pick(t.ID(), holder, f.poster)
+	}
+	if f.To == nil && f.For == nil && !interrupt {
+		// Nobody to give it to. An interrupt is never refused: stopping
+		// whoever drives must not wait on the person picking.
+		s.writeToRequired(w)
+		return
 	}
 	if f.To != nil && !f.To.IsExternal() {
 		// Sent to one session: that one is stopped, whoever holds the claim.
@@ -766,19 +796,49 @@ func (s *Server) listFlags(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleFlagListeners(w http.ResponseWriter, r *http.Request) {
 	resp := FlagListenersResponse{Listeners: s.flags.listening()}
 	resp.Active = s.flags.activeOnly(resp.Listeners)
-	if id := r.URL.Query().Get("target"); id != "" && s.claims != nil {
-		if agent, session, ok := s.claims.holderHere(id); ok {
-			resp.ClaimedBy = agent
-			resp.Holder = &FlagRecipient{Agent: agent, Session: session}
-			key := callerKey(agent, session)
-			for _, ls := range [][]FlagListener{resp.Listeners, resp.Active} {
-				for i := range ls {
-					ls[i].Holds = callerKey(ls[i].Agent, ls[i].Session) == key
-				}
+	id := r.URL.Query().Get("target")
+	if id == "" {
+		writeJSON(w, http.StatusOK, resp)
+		return
+	}
+	resp.Holder = s.flagHolder(id)
+	if resp.Holder != nil {
+		resp.ClaimedBy = resp.Holder.Agent
+		key := callerKey(resp.Holder.Agent, resp.Holder.Session)
+		for _, ls := range [][]FlagListener{resp.Listeners, resp.Active} {
+			for i := range ls {
+				ls[i].Holds = callerKey(ls[i].Agent, ls[i].Session) == key
 			}
 		}
 	}
+	resp.Pick = s.flags.pick(id, resp.Holder, callerKey(agentName(r.Header.Get(HeaderAgent)), agentName(r.Header.Get(HeaderSession))))
 	writeJSON(w, http.StatusOK, resp)
+}
+
+// flagHolder is the session holding targetID through this server, or nil.
+// One that claimed through another loupe server never sees this server's
+// flags, so it counts as nobody.
+func (s *Server) flagHolder(targetID string) *FlagRecipient {
+	if s.claims == nil {
+		return nil
+	}
+	agent, session, ok := s.claims.holderHere(targetID)
+	if !ok {
+		return nil
+	}
+	return &FlagRecipient{Agent: agent, Session: session}
+}
+
+// writeToRequired refuses a flag that names nobody and that loupe found no
+// session for, listing who it could be sent to instead.
+func (s *Server) writeToRequired(w http.ResponseWriter) {
+	ls := s.flags.listening()
+	writeJSON(w, http.StatusConflict, ErrorResponse{
+		Error:     "No one to send this flag to: no session holds the target or drove it in the last 15 minutes, and not exactly one is listening for flags. Send it again with to, naming a session from listeners or a destination from GET /api/flags/destinations; a t3Project starts a new thread.",
+		Code:      ErrCodeToRequired,
+		Listeners: ls,
+		Active:    s.flags.activeOnly(ls),
+	})
 }
 
 // flagView is flag id in full, UI trees included, or nil.
@@ -820,8 +880,36 @@ func (s *Server) handleFlagEnd(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: errFlagTo})
 		return
 	}
+	var picked *FlagRecipient
+	if to == nil || to.IsExternal() {
+		// An interrupt nobody was picked for at its start: someone may have
+		// begun driving while the person wrote. pick takes the lock, so the
+		// flag is read first and set below.
+		s.flags.mu.Lock()
+		f := s.flags.get(id)
+		again := f != nil && f.Kind == FlagInterrupt && f.Watching && f.For == nil &&
+			(to != nil || f.To == nil || f.To.IsExternal())
+		var targetID, poster string
+		nobody := to == nil && again && f.To == nil
+		if again {
+			targetID, poster = f.Target, f.poster
+		}
+		s.flags.mu.Unlock()
+		if again {
+			picked = s.flags.pick(targetID, s.flagHolder(targetID), poster)
+			if picked == nil && nobody && (req.Note != "" || req.Region != nil) {
+				// What the person wrote would reach nobody. An end with
+				// neither, as a cancel sends, still ends, so the hold lifts.
+				s.writeToRequired(w)
+				return
+			}
+		}
+	}
 	s.flags.mu.Lock()
 	if f := s.flags.get(id); f != nil && f.Kind == FlagInterrupt && f.Watching {
+		if f.For == nil && picked != nil {
+			f.For = picked
+		}
 		if to != nil {
 			// Picked once the agents were already stopped: from here on
 			// only this session must read it, and the others go on.

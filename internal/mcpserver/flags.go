@@ -26,6 +26,9 @@ func pushFlags(ctx context.Context, c *Client, ct *channelTransport) {
 	var rev uint64
 	started := false
 	watching := map[uint64]bool{}
+	// pushed holds the open interrupts whose start was sent here, so only
+	// those sessions hear they are released.
+	pushed := map[uint64]bool{}
 	for ctx.Err() == nil {
 		q := url.Values{}
 		if started {
@@ -63,33 +66,44 @@ func pushFlags(ctx context.Context, c *Client, ct *channelTransport) {
 		for _, f := range resp.Flags {
 			was, seen := watching[f.ID]
 			watching[f.ID] = f.Watching
-			if f.To.IsExternal() && f.Kind != httpapi.FlagInterrupt {
+			interrupt := f.Kind == httpapi.FlagInterrupt
+			ended := seen && was && !f.Watching
+			if f.To.IsExternal() && !interrupt {
 				// Sent to a T3 thread, program or webhook, which the server
 				// delivers itself.
 				continue
 			}
-			if f.To != nil && !f.To.IsExternal() && !c.is(*f.To) {
-				// Sent to another session. An interrupt may have been
-				// pushed here while the person was still picking: say it
-				// no longer stops this session.
-				if seen && was && !f.Watching && f.Kind == httpapi.FlagInterrupt {
+			mine := true
+			switch {
+			case f.To != nil && !f.To.IsExternal():
+				mine = c.is(*f.To)
+			case resp.PicksFor:
+				// Sent to nobody in particular, or an interrupt whose note
+				// goes elsewhere: the server picked one session, or none.
+				// An older server picks nobody, and every session hears it.
+				mine = f.For != nil && c.is(*f.For)
+			}
+			switch {
+			case !mine:
+				// An interrupt pushed here before the person picked another
+				// session for it: say it no longer stops this one.
+				if ended && pushed[f.ID] {
 					m := flagMeta(f, c.holds(f.Target))
 					delete(m, "to_you")
+					delete(m, "for_you")
 					m["state"] = "released"
 					ct.notify(ctx, flagReleased(f), m)
 				}
-				continue
-			}
-			if f.To == nil && f.Kind != httpapi.FlagInterrupt && resp.PicksFor && (f.For == nil || !c.is(*f.For)) {
-				// Sent to nobody in particular, and the server picked
-				// another session, or none.
-				continue
-			}
-			switch {
 			case !seen:
-				ct.notify(ctx, flagMessage(f, false), flagMeta(f, c.holds(f.Target)))
-			case was && !f.Watching:
+				ct.notify(ctx, flagMessage(f, interrupt && !f.Watching), flagMeta(f, c.holds(f.Target)))
+				if interrupt && f.Watching {
+					pushed[f.ID] = true
+				}
+			case ended:
 				ct.notify(ctx, flagMessage(f, true), flagMeta(f, c.holds(f.Target)))
+			}
+			if ended {
+				delete(pushed, f.ID)
 			}
 		}
 		if resp.Rev > rev {
@@ -179,7 +193,7 @@ func flagMeta(f httpapi.Flag, mine bool) map[string]string {
 		// interrupt's release, which pushFlags marks after.
 		m["to_you"] = "true"
 	}
-	if f.To == nil && f.For != nil {
+	if f.For != nil && (f.To == nil || f.To.IsExternal()) {
 		// pushFlags sends such a flag only to the session the server
 		// picked, so a pushed one is for this session.
 		m["for_you"] = "true"

@@ -571,6 +571,19 @@ html.multi .pane .controlBanner { top: calc(var(--pane-header-h) + 8px); }
   font-size: var(--text-callout); line-height: var(--leading-callout); letter-spacing: var(--tracking-callout);
 }
 .flagWatchRow { display: flex; align-items: center; gap: 8px; cursor: pointer; }
+.flagToRow { display: flex; align-items: center; gap: 8px; }
+.flagTo {
+  flex: 1;
+  min-width: 0;
+  padding: 4px 6px;
+  background: transparent;
+  border: 1px solid var(--separator);
+  border-radius: 8px;
+  color: inherit;
+  /* As the note: 16px keeps iOS from zooming the page on focus. */
+  font: inherit;
+  font-size: var(--text-callout); line-height: var(--leading-callout); letter-spacing: var(--tracking-callout);
+}
 .flagError { margin: 0; color: var(--status-danger); font-size: var(--text-caption1); line-height: var(--leading-caption1); letter-spacing: var(--tracking-caption1); }
 .flagActions { display: flex; align-items: center; gap: 12px; }
 .flagSpacer { flex: 1; }

@@ -11,10 +11,12 @@
 // canvas's own on-screen rect (deps.pictureRect), which already includes any
 // zoom transform, and the box is drawn as percentages of that same rect.
 //
-// A panel at the foot of the pane holds the note, the watch checkbox and the
-// buttons. With watch, a successful send leaves flag mode (touches go to the
-// device again) and a pill at the top of the pane stays until Stop posts
-// /api/flags/end.
+// A panel at the foot of the pane holds the note, the watch checkbox, the
+// Send-to menu and the buttons. The menu starts on the session the server
+// would pick (GET /api/flags/listeners' pick); when it has none, the person
+// must choose, since the server refuses a flag nobody would get. With watch,
+// a successful send leaves flag mode (touches go to the device again) and a
+// pill at the top of the pane stays until Stop posts /api/flags/end.
 //
 // Split the way record.js is: pure functions, then mount() for the DOM half.
 //
@@ -48,16 +50,76 @@ export function regionOf(a, b) {
   return [left, top, right, bottom];
 }
 
-// requestBody({note, region, watch}) -> the POST /api/flags body. The note is
-// trimmed and cut to the server's limit, and an empty note, no region and no
-// watch are left out, as the server treats absent as "not given".
-export function requestBody({ note = '', region = null, watch = false } = {}) {
+// requestBody({note, region, watch, to}) -> the POST /api/flags body. The
+// note is trimmed and cut to the server's limit, and an empty note, no
+// region, no watch and no to are left out, as the server treats absent as
+// "not given".
+export function requestBody({ note = '', region = null, watch = false, to = null } = {}) {
   const body = {};
   const n = String(note).trim();
   if (n) body.note = Array.from(n).slice(0, MAX_NOTE).join('');
   if (region) body.region = region.slice();
   if (watch) body.watch = true;
+  if (to) body.to = { ...to };
   return body;
+}
+
+// AUTO is the menu's key for "no to: the server picks".
+export const AUTO = 'auto';
+// TO_KEY is where the last explicit choice is remembered.
+export const TO_KEY = 'loupe.flagTo';
+
+// sessionLabel(r) -> an {agent, session} as the menu and the toast name it.
+export function sessionLabel(r) {
+  if (!r) return '';
+  if (!r.session) return r.agent || '';
+  return `${r.agent || 'agent'} ${String(r.session).slice(0, 8)}`;
+}
+
+// sendOptions(listeners, destinations) -> [{key, label, to, sent}], the
+// Send-to menu from GET /api/flags/listeners and /api/flags/destinations:
+// Auto when the server has a pick, the listening sessions and the holder,
+// a new thread in each T3 project, then commands and webhooks. sent is how
+// the toast names the choice. Only sessions with an id are listed: loupe
+// mcp always sends one, and a flag for any other reaches nobody.
+export function sendOptions(listeners, destinations) {
+  const out = [];
+  const seen = new Set();
+  const add = (key, label, to, sent) => {
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push({ key, label, to, sent: sent || label });
+  };
+  const l = listeners || {};
+  if (l.pick && l.pick.session) add(AUTO, `Auto (${sessionLabel(l.pick)})`, null, sessionLabel(l.pick));
+  const holderKey = l.holder && l.holder.session ? `s:${l.holder.session}` : '';
+  const session = (r) => {
+    if (!r || !r.session) return;
+    const key = `s:${r.session}`;
+    const name = sessionLabel(r);
+    add(key, key === holderKey ? `${name} (holds it)` : name, { agent: r.agent || '', session: r.session }, name);
+  };
+  for (const r of l.listeners || []) session(r);
+  session(l.holder);
+  const d = destinations || {};
+  for (const p of (d.t3 && d.t3.projects) || []) {
+    if (!p || !p.path) continue;
+    const name = p.name || p.path;
+    add(`p:${p.path}`, `New thread in ${name}`, { t3Project: p.path }, `a new thread in ${name}`);
+  }
+  for (const c of d.commands || []) if (c && c.name) add(`c:${c.name}`, c.label || c.name, { command: c.name });
+  for (const w of d.webhooks || []) if (w && w.name) add(`w:${w.name}`, w.label || w.name, { webhook: w.name });
+  return out;
+}
+
+// chooseKey(options, current, remembered) -> the menu's selection: what the
+// person already picked, else Auto, else their last choice, else nothing.
+export function chooseKey(options, current, remembered) {
+  const has = (k) => k && options.some((o) => o.key === k);
+  if (has(current)) return current;
+  if (has(AUTO)) return AUTO;
+  if (has(remembered)) return remembered;
+  return '';
 }
 
 // flagShortcut(e) -> true for Alt+Meta+F (Mac) and Alt+Ctrl+F elsewhere.
@@ -70,10 +132,15 @@ export function flagShortcut(e) {
 
 // errorText(res) -> the server's own `error` string, or a status line.
 async function errorText(res) {
-  try {
-    const j = await res.json();
-    if (j && typeof j.error === 'string' && j.error) return j.error;
-  } catch { /* not JSON */ }
+  return errorOf(await bodyOf(res), res);
+}
+
+async function bodyOf(res) {
+  try { return await res.json(); } catch { return null; /* not JSON */ }
+}
+
+function errorOf(j, res) {
+  if (j && typeof j.error === 'string' && j.error) return j.error;
   return `${res.status || 'failed'}`;
 }
 
@@ -95,9 +162,19 @@ async function errorText(res) {
 //   onToggle(on) -- optional.
 //   toast -- the shared #toast element.
 //   report(obj) -- client telemetry.
+//   storage -- optional; localStorage, where the last Send-to choice is kept.
 export function mount(layer, deps) {
   const doc = deps.doc;
   const report = deps.report || (() => {});
+  const storage = () => {
+    try { return deps.storage !== undefined ? deps.storage : globalThis.localStorage; } catch { return null; }
+  };
+  const remembered = () => {
+    try { const st = storage(); return (st && st.getItem(TO_KEY)) || ''; } catch { return ''; }
+  };
+  const remember = (key) => {
+    try { const st = storage(); if (st) st.setItem(TO_KEY, key); } catch { /* private window */ }
+  };
   const mk = (tag, cls, text) => {
     const e = doc.createElement(tag);
     if (cls) e.className = cls;
@@ -129,6 +206,10 @@ export function mount(layer, deps) {
   const watchBox = mk('input');
   watchBox.type = 'checkbox';
   watchRow.append(watchBox, mk('span', null, 'Watch while I reproduce it'));
+  const toRow = mk('label', 'flagToRow');
+  const toSelect = mk('select', 'flagTo');
+  toSelect.setAttribute('aria-label', 'Send to');
+  toRow.append(mk('span', null, 'Send to'), toSelect);
   const errLine = mk('p', 'flagError');
   errLine.setAttribute('role', 'alert');
   errLine.hidden = true;
@@ -142,7 +223,7 @@ export function mount(layer, deps) {
   const spacer = mk('span', 'flagSpacer');
   const actions = mk('div', 'flagActions');
   actions.append(clearBtn, spacer, cancelBtn, sendBtn);
-  panel.append(title, note, watchRow, errLine, actions);
+  panel.append(title, note, watchRow, toRow, errLine, actions);
 
   // Pill while a watch runs.
   const pill = mk('div', 'flagPill');
@@ -160,7 +241,55 @@ export function mount(layer, deps) {
   let drag = null;        // {id, x, y, start}
   let sending = false;
   let watchId = null;     // the open flag's id while a watch runs
+  let watchSent = '';     // who the watched flag went to, for Stop's toast
   let gen = 0;            // bumps on exit, so a send that lands late is dropped
+  let listeners = null;   // GET /api/flags/listeners, null until it answers
+  let destinations = null;
+  let options = [];       // sendOptions of the two
+  let toKey = '';         // the menu's selection
+
+  // fillMenu rebuilds the Send-to menu, keeping the person's choice.
+  function fillMenu() {
+    options = sendOptions(listeners, destinations);
+    toKey = chooseKey(options, toKey, remembered());
+    let empty = 'Loading…';
+    if (listeners) empty = options.length ? 'Pick who gets it' : 'Nobody is listening';
+    const kids = [];
+    if (!toKey) {
+      const o = mk('option', null, empty);
+      o.value = '';
+      kids.push(o);
+    }
+    for (const opt of options) {
+      const o = mk('option', null, opt.label);
+      o.value = opt.key;
+      kids.push(o);
+    }
+    toSelect.replaceChildren(...kids);
+    toSelect.value = toKey;
+  }
+
+  // loadMenu asks who could get the flag. Neither answer gates Send: until
+  // the listeners answer, a flag goes without to and the server picks.
+  function loadMenu() {
+    const mine = gen;
+    const id = encodeURIComponent(deps.targetId() || '');
+    const get = async (url) => {
+      const res = await deps.fetch(url, { headers: deps.headers ? deps.headers() : {} });
+      if (!res.ok) throw new Error(`${res.status}`);
+      return res.json();
+    };
+    get(`/api/flags/listeners?target=${id}`).then((j) => {
+      if (mine !== gen || !j) return;
+      listeners = j;
+      fillMenu();
+    }).catch(() => {});
+    get('/api/flags/destinations').then((j) => {
+      if (mine !== gen || !j) return;
+      destinations = j;
+      fillMenu();
+    }).catch(() => {});
+  }
 
   function shown() { return preview || region; }
 
@@ -205,10 +334,15 @@ export function mount(layer, deps) {
     sending = false;
     note.value = '';
     watchBox.checked = false;
+    listeners = null;
+    destinations = null;
+    toKey = '';
+    fillMenu();
     setError('');
     layer.hidden = false;
     panel.hidden = false;
     paint();
+    loadMenu();
     if (!deps.focusNote || deps.focusNote()) note.focus();
     if (deps.onToggle) deps.onToggle(true);
     report({ event: 'flag-open' });
@@ -229,8 +363,13 @@ export function mount(layer, deps) {
 
   async function send() {
     if (!isOn || sending) return;
+    const opt = options.find((o) => o.key === toKey) || null;
+    if (listeners && !opt) {
+      setError(options.length ? 'Pick who gets it.' : 'No agent is listening and no destination is set up, so nobody would get this flag.');
+      return;
+    }
     const watch = watchBox.checked;
-    const body = requestBody({ note: note.value, region, watch });
+    const body = requestBody({ note: note.value, region, watch, to: opt && opt.to });
     const mine = gen;
     sending = true;
     setError('');
@@ -242,17 +381,35 @@ export function mount(layer, deps) {
         body: JSON.stringify(body),
       });
       if (mine !== gen) return;
-      if (!res.ok) throw new Error(await errorText(res));
+      if (!res.ok) {
+        const j = await bodyOf(res);
+        if (mine !== gen) return;
+        if (res.status === 409 && j && j.code === 'toRequired') {
+          // Nobody fits now: the person picks from who is there.
+          listeners = { listeners: j.listeners || [] };
+          toKey = '';
+          fillMenu();
+          sending = false;
+          setError(options.length ? 'Nobody to send this to yet. Pick who gets it.' : 'No agent is listening and no destination is set up, so nobody would get this flag.');
+          paint();
+          return;
+        }
+        throw new Error(errorOf(j, res));
+      }
       const flag = await res.json();
       if (mine !== gen) return;
-      report({ event: 'flag-sent', watch, region: !!region, note: !!body.note });
+      report({ event: 'flag-sent', watch, region: !!region, note: !!body.note, to: opt ? (opt.to ? opt.key.slice(0, 1) : AUTO) : '' });
+      if (opt && opt.to) remember(opt.key);
+      let sent = opt && opt.to ? opt.sent : '';
+      if (!sent && flag && flag.for) sent = sessionLabel(flag.for);
       const watching = watch && flag && flag.watching !== false && flag.id != null;
       exit();
       if (watching) {
         watchId = flag.id;
+        watchSent = sent;
         pill.hidden = false;
       } else {
-        showToast(deps.toast, 'Flag sent');
+        showToast(deps.toast, sent ? `Flag sent to ${sent}` : 'Flag sent');
       }
     } catch (err) {
       if (mine !== gen) return;
@@ -281,7 +438,7 @@ export function mount(layer, deps) {
       if (!res.ok) throw new Error(await errorText(res));
       watchId = null;
       pill.hidden = true;
-      showToast(deps.toast, 'Flag sent');
+      showToast(deps.toast, watchSent ? `Flag sent to ${watchSent}` : 'Flag sent');
       report({ event: 'flag-end' });
     } catch (err) {
       showToast(deps.toast, `Could not stop: ${err && err.message ? err.message : err}`);
@@ -332,6 +489,10 @@ export function mount(layer, deps) {
   sendBtn.addEventListener('click', send);
   stopBtn.addEventListener('click', stop);
   watchBox.addEventListener('change', paint);
+  toSelect.addEventListener('change', () => {
+    toKey = toSelect.value || '';
+    setError('');
+  });
   note.addEventListener('keydown', (ev) => {
     if (ev.key === 'Enter' && !ev.shiftKey && !ev.isComposing) {
       if (ev.preventDefault) ev.preventDefault();

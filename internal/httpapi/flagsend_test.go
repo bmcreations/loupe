@@ -161,6 +161,33 @@ func TestAnInterruptSentToT3StillStopsTheHolder(t *testing.T) {
 	}
 }
 
+// An interrupt whose note goes to T3 still stops one session, and only that
+// one is told: the session picked at its start, or at its end when nobody fit
+// at the start.
+func TestAnInterruptSentToT3PicksTheSessionItStops(t *testing.T) {
+	const thread = `{"t3Thread":"469bab44-1f43-4536-b0f6-3349d0c7092f"}`
+	s, _ := t3Server(t)
+	s.flags = newFlagStore()
+	s.flags.saw("claude", "b", "dev1")
+	w := serveOn(s, http.MethodPost, "/api/flags?target=dev1", `{"kind":"interrupt","to":`+thread+`}`, nil)
+	if f := decodeFlag(t, w.Body.Bytes()); f.For == nil || f.For.Session != "b" {
+		t.Errorf("sent to T3 at the start: for = %+v, want b", f.For)
+	}
+	serveOn(s, http.MethodPost, "/api/flags/end?id=1", "", nil)
+	delivered(t, s, 1)
+
+	s.flags = newFlagStore()
+	if f := decodeFlag(t, serveOn(s, http.MethodPost, "/api/flags?target=dev1", `{"kind":"interrupt"}`, nil).Body.Bytes()); f.For != nil {
+		t.Fatalf("for = %+v, want nobody yet", f.For)
+	}
+	s.flags.saw("claude", "c", "dev1")
+	w = serveOn(s, http.MethodPost, "/api/flags/end?id=1", `{"to":`+thread+`}`, nil)
+	if f := decodeFlag(t, w.Body.Bytes()); f.For == nil || f.For.Session != "c" || f.To == nil || f.To.T3Thread == "" {
+		t.Errorf("sent to T3 at the end: for = %+v, to = %+v; want c and the thread", f.For, f.To)
+	}
+	delivered(t, s, 1)
+}
+
 func TestPruneKeepsTheNewestFlagDirs(t *testing.T) {
 	root := t.TempDir()
 	for _, n := range []string{"300-3", "100-1", "200-2"} {

@@ -35,6 +35,10 @@ type ErrorResponse struct {
 	// their children, or an ErrCodeNoMatch 404's when an index ran past
 	// them.
 	Candidates []*target.Node `json:"candidates,omitempty"`
+	// Listeners and Active are the sessions an ErrCodeToRequired 409's flag
+	// could be sent to, as GET /api/flags/listeners lists them.
+	Listeners []FlagListener `json:"listeners,omitempty"`
+	Active    []FlagListener `json:"active,omitempty"`
 	// At is the node found at the tap's point behind an ErrCodeExpectMismatch
 	// 409, without its children. It is absent when no node holds the point.
 	At *target.Node `json:"at,omitempty"`
@@ -111,6 +115,14 @@ const ErrCodeInterrupted = "interrupted"
 // ended, as the agent it stops, lifts the interrupt and the delete then goes
 // through.
 const ErrCodeUnreadInterrupt = "unreadInterrupt"
+
+// ErrCodeToRequired is POST /api/flags's 409 for a flag that names no `to`
+// and that loupe found no session for: none holds the target, none called
+// about it in the last 15 minutes, and not exactly one listens. Nothing was
+// stored. Listeners and Active are who it could be sent to; send it again
+// with `to`. POST /api/flags/end answers it too, for an interrupt's end that
+// carries a note or region and still has nobody, and leaves the flag open.
+const ErrCodeToRequired = "toRequired"
 
 // ErrCodeClaimed is the 409 an agent gets for input on a target another agent
 // has claimed, and for claiming or releasing one. `claim` names the holder.

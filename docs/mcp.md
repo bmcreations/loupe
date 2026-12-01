@@ -191,10 +191,14 @@ session's agent name is `claude`.
 - A flag with no `to` is pushed only to the session the server picked for it
   (`for`), marked `for_you`: the target's holder, else the only `loupe mcp`
   listening, else the session that last called the agent API about the
-  target. If none fits it is only listed, so idle sessions don't each start a
-  turn on it ([flags.md](flags.md#routes)).
-- An interrupt with no `to` still goes to every connected `loupe mcp`, since
-  any of them may be driving.
+  target. If none fits, the server refuses the flag and the person picks who
+  gets it, so idle sessions don't each start a turn on it
+  ([flags.md](flags.md#routes)).
+- An interrupt is pushed the same way, to `for` alone, also when its note goes
+  to T3, a command or a webhook. When none fits, no session is pushed its
+  start, though it still stops input on the target. One picked only at the
+  interrupt's end gets the `state=ended` message. A session pushed the start
+  hears `state=released` when the person sends it to another session.
 - Flags already on the server when `loupe mcp` starts are not sent.
 - Without channels the same flags are available through the `flags` tool
   (`wait_seconds` to wait) and `flag`, which returns the record and both

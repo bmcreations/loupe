@@ -50,7 +50,11 @@ func newFlagServer(t *testing.T) (*Server, *flagTarget) {
 	}
 	m := NewManager(target.Options{})
 	m.Register(f)
-	return &Server{mgr: m, token: "secret", flags: newFlagStore()}, f
+	s := &Server{mgr: m, token: "secret", flags: newFlagStore()}
+	// A session that drove dev1, so a flag with no to has someone to go to
+	// instead of the toRequired 409. Tests of the pick start from a fresh store.
+	s.flags.saw("claude", "test", "dev1")
+	return s, f
 }
 
 func decodeFlag(t *testing.T, body []byte) Flag {
@@ -236,6 +240,7 @@ func TestDeleteFlagsByTargetLeavesOtherTargets(t *testing.T) {
 	s, _ := newFlagServer(t)
 	other := &flagTarget{screenshotTarget: screenshotTarget{id: "dev2", png: whitePNG(t, 100, 200)}, ui: &target.UI{Width: 100, Height: 200, Root: &target.Node{}}}
 	s.mgr.Register(other)
+	s.flags.saw("claude", "test2", "dev2")
 	serveOn(s, http.MethodPost, "/api/flags?target=dev1", `{}`, nil)
 	serveOn(s, http.MethodPost, "/api/flags?target=dev2", `{}`, nil)
 	serveOn(s, http.MethodPost, "/api/flags?target=dev1", `{}`, nil)
@@ -426,8 +431,11 @@ func TestDeletingAFlagWhileItEndsAnswers404(t *testing.T) {
 	m := NewManager(target.Options{})
 	m.Register(p)
 	s := &Server{mgr: m, token: "secret", flags: newFlagStore()}
+	s.flags.saw("claude", "test", "dev1")
 
-	serveOn(s, http.MethodPost, "/api/flags?target=dev1", `{"watch":true}`, nil)
+	if w := serveOn(s, http.MethodPost, "/api/flags?target=dev1", `{"watch":true}`, nil); w.Code != http.StatusOK {
+		t.Fatalf("post = %d: %s", w.Code, w.Body)
+	}
 	p.armed.Store(true)
 	code := make(chan int, 1)
 	go func() {
@@ -660,10 +668,15 @@ func TestAFlagSentToNobodyGoesToOneSession(t *testing.T) {
 			s.flags.saw("claude", "a", "dev2")
 			s.flags.saw("claude", "b", "dev1")
 		}, `{}`, nil, claude("b")},
-		{"nobody, when none fits", func(s *Server) {
+		{"past a holder with no session", func(s *Server) {
+			s.claims = newClaimBook(nil)
+			s.claims.take("dev1", "claude", "", "")
 			s.flags.listen("claude", "a")
-			s.flags.listen("claude", "b")
-		}, `{}`, nil, nil},
+		}, `{}`, nil, claude("a")},
+		{"not a listener with no session, as the only one", func(s *Server) {
+			s.flags.listen("claude", "")
+			s.flags.saw("claude", "b", "dev1")
+		}, `{}`, nil, claude("b")},
 		{"not the poster", func(s *Server) {
 			s.flags.listen("claude", "a")
 			s.flags.listen("claude", "b")
@@ -675,9 +688,15 @@ func TestAFlagSentToNobodyGoesToOneSession(t *testing.T) {
 			s.flags.saw("claude", "b", "dev1")
 			s.flags.saw("", "", "dev1") // the viewer or the Mac app
 		}, `{}`, nil, claude("b")},
-		{"nobody for an interrupt", func(s *Server) {
+		{"the holder, for an interrupt", func(s *Server) {
 			s.claims = newClaimBook(nil)
 			s.claims.take("dev1", "claude", "h", "")
+			s.flags.listen("claude", "a")
+			s.flags.listen("claude", "b")
+		}, `{"kind":"interrupt"}`, nil, claude("h")},
+		{"nobody for an interrupt, which still goes", func(s *Server) {
+			s.flags.listen("claude", "a")
+			s.flags.listen("claude", "b")
 		}, `{"kind":"interrupt"}`, nil, nil},
 		{"nobody when sent to a session", func(s *Server) {
 			s.flags.listen("claude", "a")
@@ -686,6 +705,7 @@ func TestAFlagSentToNobodyGoesToOneSession(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			s, _ := newFlagServer(t)
+			s.flags = newFlagStore()
 			tc.setup(s)
 			w := serveOn(s, http.MethodPost, "/api/flags?target=dev1", tc.body, tc.poster)
 			if w.Code != http.StatusOK {
@@ -705,5 +725,89 @@ func TestFlagListSaysTheServerPicksFor(t *testing.T) {
 	json.Unmarshal(serveOn(s, http.MethodGet, "/api/flags", "", nil).Body.Bytes(), &got)
 	if !got.PicksFor {
 		t.Errorf("picksFor = false; loupe mcp would push every flag to every session")
+	}
+}
+
+func TestAFlagWithNobodyToGoToIsRefused(t *testing.T) {
+	s, _ := newFlagServer(t)
+	s.flags = newFlagStore()
+	s.flags.listen("claude", "a")
+	s.flags.listen("claude", "b")
+	w := serveOn(s, http.MethodPost, "/api/flags?target=dev1", `{"note":"badge clipped"}`, nil)
+	if w.Code != http.StatusConflict {
+		t.Fatalf("status = %d: %s", w.Code, w.Body)
+	}
+	var e ErrorResponse
+	json.Unmarshal(w.Body.Bytes(), &e)
+	if e.Code != ErrCodeToRequired || len(e.Listeners) != 2 {
+		t.Errorf("error = %+v, want toRequired listing a and b", e)
+	}
+	if ids := flagIDs(t, s); len(ids) != 0 {
+		t.Errorf("flags = %v, want the refused one not kept", ids)
+	}
+	w = serveOn(s, http.MethodPost, "/api/flags?target=dev1", `{"note":"badge clipped","to":{"agent":"claude","session":"b"}}`, nil)
+	if w.Code != http.StatusOK {
+		t.Errorf("sent again to b: status = %d: %s", w.Code, w.Body)
+	}
+}
+
+func TestFlagListenersNameWhoAFlagWouldGoTo(t *testing.T) {
+	s, _ := newFlagServer(t)
+	s.flags = newFlagStore()
+	get := func(hdr map[string]string) *FlagRecipient {
+		var got FlagListenersResponse
+		json.Unmarshal(serveOn(s, http.MethodGet, "/api/flags/listeners?target=dev1", "", hdr).Body.Bytes(), &got)
+		return got.Pick
+	}
+	if p := get(nil); p != nil {
+		t.Errorf("pick = %+v with nobody about, want none", p)
+	}
+	s.flags.saw("claude", "b", "dev1")
+	if p := get(nil); p == nil || p.Session != "b" {
+		t.Errorf("pick = %+v, want b, which drove dev1", p)
+	}
+	if p := get(map[string]string{HeaderAgent: "claude", HeaderSession: "b"}); p != nil {
+		t.Errorf("pick asked by b = %+v, want none: b's own flag does not go back to b", p)
+	}
+}
+
+func TestAnInterruptsEndPicksWhoeverDroveSinceItBegan(t *testing.T) {
+	s, _ := newFlagServer(t)
+	s.flags = newFlagStore()
+	req := httptest.NewRequest(http.MethodPost, "/api/input?target=dev1", nil)
+	w := serveOn(s, http.MethodPost, "/api/flags?target=dev1", `{"kind":"interrupt"}`, nil)
+	if f := decodeFlag(t, w.Body.Bytes()); w.Code != http.StatusOK || f.For != nil {
+		t.Fatalf("status = %d, for = %+v; want 200 and nobody", w.Code, f.For)
+	}
+	if r := s.mayAct(req, "dev1", "tap", inputCaller{agent: "claude", session: "a"}); r == nil || r.Code != ErrCodeInterrupted {
+		t.Fatalf("tap = %+v; want interrupted though nobody was picked", r)
+	}
+	w = serveOn(s, http.MethodPost, "/api/flags/end?id=1", `{"note":"look"}`, nil)
+	if w.Code != http.StatusConflict {
+		t.Fatalf("end with a note for nobody: status = %d: %s", w.Code, w.Body)
+	}
+	if f := s.flagView(1); f == nil || !f.Watching {
+		t.Fatalf("flag = %+v, want still open after the refused end", f)
+	}
+	s.flags.saw("claude", "b", "dev1")
+	w = serveOn(s, http.MethodPost, "/api/flags/end?id=1", `{"note":"look"}`, nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("end: status = %d: %s", w.Code, w.Body)
+	}
+	if f := decodeFlag(t, w.Body.Bytes()); f.For == nil || f.For.Session != "b" || f.Note != "look" {
+		t.Errorf("ended flag for = %+v, note %q; want b and the note", f.For, f.Note)
+	}
+}
+
+func TestCancellingAnInterruptNobodyWasPickedForEndsIt(t *testing.T) {
+	s, _ := newFlagServer(t)
+	s.flags = newFlagStore()
+	serveOn(s, http.MethodPost, "/api/flags?target=dev1", `{"kind":"interrupt"}`, nil)
+	w := serveOn(s, http.MethodPost, "/api/flags/end?id=1", "", nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("cancel: status = %d: %s", w.Code, w.Body)
+	}
+	if f := decodeFlag(t, w.Body.Bytes()); f.Watching || f.For != nil {
+		t.Errorf("flag = %+v, want ended for nobody", f)
 	}
 }
