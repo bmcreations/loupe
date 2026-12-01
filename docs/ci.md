@@ -71,7 +71,26 @@ loupe runs with:
 
 ## Measured
 
-Probe runs on the `ci/emulator-probe` branch, one run each:
+The action in this repo's `setup action` workflow, two runs on PR #171. Boot
+is from the boot request until the device is up; ready, the `boot-seconds`
+output, is from the boot request to the first UI tree with a named node:
+
+| Leg | Device | Run 46731796368 boot / ready | Run 46733050266 boot / ready |
+| --- | --- | --- | --- |
+| `ubuntu-latest`, emulator | `google_apis` API 34 | 41 s / 42 s | 44 s / 59 s |
+| `ubuntu-latest`, emulator, loupe v0.5.0 | `google_apis` API 34 | 39 s / 40 s | 43 s / 44 s |
+| `ubuntu-latest`, Redroid | Redroid 13, x86_64 | 41 s / 46 s | 35 s / 41 s |
+| `ubuntu-24.04-arm`, Redroid | Redroid 13, arm64 | 23 s / 24 s | 24 s / 26 s |
+| `xcode-27`, Xcode 27.1 | iPhone 17, iOS 27.2 | 103 s / 113 s | 101 s / 120 s |
+| `macos-26`, Xcode 26.6 | iPhone 17, iOS 26.5 | 108 s / 117 s | 90 s / 99 s |
+
+Both iOS legs booted the simulator the runner image already had. The first
+run built simcap on `macos-26` from simcap#19's branch before it merged, the
+second from `e9ac7337`. No run had simcap cached, and each iOS leg spent 54 to
+78 s building it.
+
+Probe runs on the `ci/emulator-probe` branch, one run each, behind the
+action's defaults:
 
 | Device | Run | Boot | Then |
 | --- | --- | --- | --- |
