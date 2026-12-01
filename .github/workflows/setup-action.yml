@@ -1,0 +1,189 @@
+name: setup action
+
+# Runs action/setup on every runner it supports, then drives the device from
+# a later step with action/setup/acceptance.sh. The release leg checks that a
+# published loupe takes every flag the action passes.
+on:
+  pull_request:
+    paths:
+      - action/setup/**
+      - .github/workflows/setup-action.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: setup-action-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  testapp:
+    name: build the Android test app
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash action/setup/testapp/android/build.sh "$RUNNER_TEMP/loupe-ci.apk"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: loupe-ci-apk
+          path: ${{ runner.temp }}/loupe-ci.apk
+
+  android:
+    name: android (${{ matrix.leg }})
+    needs: testapp
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - leg: emulator
+            runner: ubuntu-latest
+            mode: auto
+            version: source
+            expect: avd:*
+          - leg: redroid x64
+            runner: ubuntu-latest
+            mode: redroid
+            version: source
+            expect: 127.0.0.1:15555
+          - leg: redroid arm64
+            runner: ubuntu-24.04-arm
+            mode: auto
+            version: source
+            expect: 127.0.0.1:15555
+          - leg: release v0.5.0
+            runner: ubuntu-latest
+            mode: auto
+            version: v0.5.0
+            expect: avd:*
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: loupe-ci-apk
+          path: ${{ runner.temp }}/app
+
+      - id: loupe
+        uses: ./action/setup
+        with:
+          version: ${{ matrix.version }}
+          android-mode: ${{ matrix.mode }}
+
+      - name: target is the expected kind
+        env:
+          TARGET: ${{ steps.loupe.outputs.target }}
+          EXPECT: ${{ matrix.expect }}
+        run: |
+          # shellcheck disable=SC2254 # EXPECT is a glob on purpose
+          case "$TARGET" in
+            $EXPECT) echo "target $TARGET" ;;
+            *) echo "::error::target is $TARGET, expected $EXPECT"; exit 1 ;;
+          esac
+
+      - name: acceptance
+        env:
+          LOUPE_URL: ${{ steps.loupe.outputs.server }}
+          LOUPE_TOKEN: ${{ steps.loupe.outputs.token }}
+          LOUPE_TARGET: ${{ steps.loupe.outputs.target }}
+          APP: ${{ runner.temp }}/app/loupe-ci.apk
+          APP_ID: dev.bmcreations.loupe.ci
+        run: bash action/setup/acceptance.sh
+
+      # The setup outputs feed the preview action's inputs of the same name.
+      - name: preview action on the same server
+        if: matrix.leg == 'emulator'
+        uses: ./action
+        with:
+          server: ${{ steps.loupe.outputs.server }}
+          token: ${{ steps.loupe.outputs.token }}
+          target: ${{ steps.loupe.outputs.target }}
+          apk: ${{ runner.temp }}/app/loupe-ci.apk
+          package: dev.bmcreations.loupe.ci
+          comment: "false"
+
+      - name: collect device logs
+        if: failure()
+        run: |
+          mkdir -p "$RUNNER_TEMP/loupe/device"
+          cp ~/.cache/loupe/*.log "$RUNNER_TEMP/loupe/device/" 2>/dev/null || true
+          if docker inspect loupe-redroid >/dev/null 2>&1; then
+            docker logs loupe-redroid >"$RUNNER_TEMP/loupe/device/redroid.log" 2>&1 || true
+          fi
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: loupe-android-${{ strategy.job-index }}
+          path: |
+            ${{ runner.temp }}/loupe
+            !${{ runner.temp }}/loupe/bin
+            !${{ runner.temp }}/loupe/release
+          if-no-files-found: ignore
+
+  ios:
+    name: ios (${{ matrix.leg }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    # The macos-26 leg builds simcap from simcap#19, which is not merged yet,
+    # so its result is reported but does not fail the run.
+    continue-on-error: ${{ matrix.optional }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - leg: xcode-27
+            runner: xcode-27
+            simcap-ref: ""
+            optional: false
+          - leg: macos-26 xcode 26
+            runner: macos-26
+            simcap-ref: 6a201301fc4198a563c747a54447bc92e0a9fcfe
+            optional: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - id: loupe
+        uses: ./action/setup
+        with:
+          version: source
+          # Empty keeps the action's default.
+          simcap-ref: ${{ matrix.simcap-ref }}
+
+      - name: build the iOS test app
+        run: bash action/setup/testapp/ios/build.sh "$RUNNER_TEMP/app/LoupeCI.zip"
+
+      - name: target is a simulator
+        env:
+          TARGET: ${{ steps.loupe.outputs.target }}
+        run: |
+          case "$TARGET" in
+            sim:*) echo "target $TARGET" ;;
+            *) echo "::error::target is $TARGET, expected sim:<udid>"; exit 1 ;;
+          esac
+
+      - name: acceptance
+        env:
+          LOUPE_URL: ${{ steps.loupe.outputs.server }}
+          LOUPE_TOKEN: ${{ steps.loupe.outputs.token }}
+          LOUPE_TARGET: ${{ steps.loupe.outputs.target }}
+          APP: ${{ runner.temp }}/app/LoupeCI.zip
+          APP_ID: dev.bmcreations.loupe.ci
+        run: bash action/setup/acceptance.sh
+
+      - name: collect device logs
+        if: failure()
+        run: |
+          mkdir -p "$RUNNER_TEMP/loupe/device"
+          cp ~/Library/Caches/loupe/*.log "$RUNNER_TEMP/loupe/device/" 2>/dev/null || true
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: loupe-ios-${{ strategy.job-index }}
+          path: |
+            ${{ runner.temp }}/loupe
+            !${{ runner.temp }}/loupe/bin
+            !${{ runner.temp }}/loupe/release
+            !${{ runner.temp }}/loupe/simcap-src
+          if-no-files-found: ignore

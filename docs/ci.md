@@ -1,0 +1,85 @@
+# loupe in CI
+
+[action/setup](../action/setup/README.md) starts loupe and one device on a
+GitHub-hosted runner, for a test or an agent in later steps of the same job.
+Its README has the usage. This page covers what runs on which runner, the
+limits, and the measurements behind the defaults.
+
+## What runs where
+
+| Runner | Device | Needs |
+| --- | --- | --- |
+| `ubuntu-latest` (x86_64) | Android emulator | `/dev/kvm`, which the action opens to the runner user with a udev rule |
+| `ubuntu-24.04-arm`, or x86_64 without KVM | Redroid | Privileged Docker and the `binder_linux` module |
+| `xcode-27` | iOS simulator | Xcode 27 |
+| `macos-26` | iOS simulator | A `simcap-ref` that builds on Xcode 26 |
+
+## Limits
+
+**The default simcap needs Xcode 27.** simcap, loupe's simulator helper,
+links at the action's default `simcap-ref` against CoreDevice symbols that
+Xcode 26 doesn't have, so it fails to build on GitHub's standard macOS
+images (`macos-latest` and `macos-26` carried Xcode 26.0 to 26.6 in probe
+runs 46712511566 and 46713244153). `xcode-27` is a larger-runner label in the
+bmcreations organization; a repository elsewhere needs its own runner with
+Xcode 27, or a `simcap-ref` that builds on Xcode 26.
+[simcap#19](https://github.com/bmcreations/simcap/pull/19), not merged yet,
+builds there without the pasteboard, hinge, two-finger touch and Duo panel.
+When the build fails on an Xcode older than 27, the action's error names both
+ways out.
+
+**Redroid is a container, not an emulator.** loupe sees it as a plain adb
+device at `127.0.0.1:15555`, so the device lifecycle routes (boot, shutdown,
+reset) answer 422 and there are no snapshots. The image has no Play
+Services. It runs only on Linux, with privileged Docker and `binder_linux`;
+both Ubuntu images loaded the module in the probes.
+
+**There is no software emulator.** Without KVM the action runs Redroid,
+because an unaccelerated emulator was too slow to be worth offering. In
+probe run 46708230288, on x86_64 with KVM withheld, an `aosp_atd` API 33
+image took 226 s to boot, and a `google_apis` API 34 image took 568 s and
+its UI tree still could not be read 3 minutes later. On Apple silicon macOS
+runners the emulator exits at once (run 46703236646), so Android on macOS
+fails with a message pointing at a Linux runner.
+
+**One device per job.** Each job gets one target. A matrix gets one per leg.
+
+## How the server outlives its step
+
+The action starts loupe under `nohup` with its pid and log in
+`$RUNNER_TEMP/loupe`, waits for `/healthz`, boots the device through
+`POST /api/devices/boot`, and returns once `/api/ui` has a node with text, a
+description or an id. The first read after a boot can be a 502, so it polls.
+The runner stops loupe and the device at the end of the job.
+
+loupe runs with:
+
+- `-addr 127.0.0.1:<port>`. loupe refuses plain HTTP on any other address
+  unless told otherwise, and nothing outside the runner needs to reach it.
+- The token in `LOUPE_TOKEN`, generated per job and masked, never on a
+  command line.
+- `-emulator-pause 0 -emulator-shutdown 0`. The defaults pause a headless
+  emulator after 5 idle minutes and shut it down after 30, and a job's steps
+  don't keep a viewer open.
+- `LOUPE_FEEDBACK=0`, so an agent's feedback reports from CI don't go to
+  loupe's maintainer.
+- On the emulator, `-gpu swiftshader_indirect`, and `QT_QPA_PLATFORM=offscreen`
+  set on loupe's process only, so the emulator it starts needs no display.
+- On iOS, `-simulator-slim`, since the `xcode-27` runner has 7 GB, and
+  `-no-ios-devices`. A simulator of the chosen type that the runner image
+  already has is used before a new one is created.
+
+## Measured
+
+Probe runs on the `ci/emulator-probe` branch, one run each:
+
+| Device | Run | Boot | Then |
+| --- | --- | --- | --- |
+| Emulator, `google_apis` API 34, KVM, booted by loupe | 46708230288 | 24 s | first `/api/ui` read answered 200 in 7 s |
+| Redroid 13, x86_64 | 46708230288 | 27 s | first `/api/ui` read answered 200 in under 1 s |
+| Redroid 13, arm64 | 46699296462 | 24 s | first `/api/ui` read answered 200 in 1 s |
+| iPhone 17, iOS 27.2, slim, pre-created simulator, booted by loupe | 46720239122 | 40 s | UI tree readable 9 s later |
+
+The iOS row came after other boots in the same job, so its caches were warm.
+In that run a fresh simulator booted without `-simulator-slim` took 363 s,
+and its UI tree was readable 42 s after that.

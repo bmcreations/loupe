@@ -1,0 +1,124 @@
+name: Set up loupe and a device
+description: >
+  Installs loupe, starts it on 127.0.0.1 and brings up one device: an Android
+  emulator or Redroid container on Linux, an iOS simulator on macOS. Later
+  steps drive the device through the outputs.
+branding:
+  icon: smartphone
+  color: blue
+
+inputs:
+  version:
+    description: >
+      loupe release tag (v0.5.0), `latest`, or `source` to build the loupe
+      checkout this action comes from with Go.
+    default: latest
+  platform:
+    description: "`auto` (Linux gives android, macOS gives ios), `android` or `ios`."
+    default: auto
+  android-mode:
+    description: >
+      `auto` boots an emulator where /dev/kvm works (x86_64 Linux) and runs
+      Redroid otherwise. `emulator` or `redroid` forces one. There is no
+      software emulator: without KVM it is Redroid or nothing.
+    default: auto
+  api-level:
+    description: Emulator system image API level.
+    default: "34"
+  system-image:
+    description: >
+      Emulator image tag (google_apis, default, aosp_atd, ...) for x86_64 at
+      api-level, or a whole sdkmanager package (system-images;android-33;aosp_atd;x86_64),
+      which overrides api-level.
+    default: google_apis
+  redroid-image:
+    description: Docker image for android-mode redroid.
+    default: redroid/redroid:13.0.0-latest
+  ios-device-type:
+    description: >
+      Simulator device type, by name (iPhone 17) or identifier. Empty picks
+      the newest numbered iPhone the runtime supports.
+    default: ""
+  ios-runtime:
+    description: >
+      Simulator runtime, by name (iOS 27.2), version (27.2) or identifier.
+      Empty picks the newest iOS runtime that supports a numbered iPhone.
+    default: ""
+  xcode:
+    description: >
+      `auto` keeps the selected Xcode when it is 27 or newer, selects the
+      newest installed Xcode 27 when one is there, and otherwise keeps the
+      selected one. `keep` never switches. `newest` selects the newest
+      installed Xcode. A version (27.2) selects /Applications/Xcode_<version>.app;
+      a path selects that app.
+    default: auto
+  simcap-ref:
+    description: >
+      bmcreations/simcap commit to build the simulator helper from. The
+      default needs Xcode 27; on Xcode 26, pass a commit that builds there.
+      Empty means the default.
+    # Keep in step with SIMCAP_REF_DEFAULT in setup.sh.
+    default: 38e65193dfdbf0ea9310bdafd782462d38187d22
+  port:
+    description: Port loupe listens on, on 127.0.0.1.
+    default: "18456"
+
+outputs:
+  server:
+    description: loupe's address, http://127.0.0.1:<port>. Same name as the preview action's input.
+    value: ${{ steps.up.outputs.server }}
+  token:
+    description: The access token, masked in logs. Same name as the preview action's input.
+    value: ${{ steps.up.outputs.token }}
+  target:
+    description: The device's id in loupe (avd:loupe-ci, 127.0.0.1:15555, sim:<udid>). Same name as the preview action's input.
+    value: ${{ steps.up.outputs.target }}
+  platform:
+    description: android or ios.
+    value: ${{ steps.resolve.outputs.platform }}
+  boot-seconds:
+    description: Seconds from asking for the device to its first readable UI tree.
+    value: ${{ steps.up.outputs.boot-seconds }}
+  log:
+    description: Path of loupe's log. Its directory, $RUNNER_TEMP/loupe, holds everything this action wrote.
+    value: ${{ steps.up.outputs.log }}
+
+runs:
+  using: composite
+  steps:
+    - id: resolve
+      shell: bash
+      env:
+        IN_PLATFORM: ${{ inputs.platform }}
+        IN_ANDROID_MODE: ${{ inputs.android-mode }}
+        IN_XCODE: ${{ inputs.xcode }}
+        IN_SIMCAP_REF: ${{ inputs.simcap-ref }}
+      run: bash "$GITHUB_ACTION_PATH/setup.sh" resolve
+
+    - if: inputs.version == 'source'
+      uses: actions/setup-go@v5
+      with:
+        go-version-file: ${{ github.action_path }}/../../go.mod
+        cache: false
+
+    - if: steps.resolve.outputs.platform == 'ios'
+      uses: actions/cache@v4
+      with:
+        path: ${{ runner.temp }}/loupe-simcap
+        key: loupe-simcap-${{ runner.os }}-${{ runner.arch }}-${{ steps.resolve.outputs.simcap-ref }}-${{ steps.resolve.outputs.xcode-build }}
+
+    - id: up
+      shell: bash
+      env:
+        RESOLVED_PLATFORM: ${{ steps.resolve.outputs.platform }}
+        RESOLVED_ANDROID_MODE: ${{ steps.resolve.outputs.android-mode }}
+        IN_VERSION: ${{ inputs.version }}
+        IN_API_LEVEL: ${{ inputs.api-level }}
+        IN_SYSTEM_IMAGE: ${{ inputs.system-image }}
+        IN_REDROID_IMAGE: ${{ inputs.redroid-image }}
+        IN_IOS_DEVICE_TYPE: ${{ inputs.ios-device-type }}
+        IN_IOS_RUNTIME: ${{ inputs.ios-runtime }}
+        RESOLVED_SIMCAP_REF: ${{ steps.resolve.outputs.simcap-ref }}
+        IN_SIMCAP_DIR: ${{ runner.temp }}/loupe-simcap
+        IN_PORT: ${{ inputs.port }}
+      run: bash "$GITHUB_ACTION_PATH/setup.sh" up
