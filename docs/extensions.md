@@ -48,6 +48,7 @@ POST /api/extensions
 | `label` | Optional. A name to show people. Defaults to `name`. |
 | `page` | Optional. A path under `url` that the web client opens as the extension's page, such as `/`. It must start with `/`, be at most 200 characters, and contain no `..`, `?`, `#`, backslash or control character, percent-encoded or not. |
 | `launch` | Optional. `true` lets a launch name the extension in `with`. See [Launch-time injection](#launch-time-injection). |
+| `proxySecret` | Optional. 32 to 128 characters of `A-Z`, `a-z`, `0-9`, `_` or `-`. Loupe sends it as `X-Loupe-Proxy-Secret` on every request it passes through to the extension. See [Telling proxied requests apart](#telling-proxied-requests-apart). |
 
 The response is the registered entry:
 
@@ -71,6 +72,12 @@ registers, without a page.
 
 **Only loopback URLs are accepted.** Anyone with the token can register, so
 loupe will not proxy to any other host.
+
+**Make the proxy secret up yourself,** at random, once per process, and
+keep it in memory. Loupe never answers with it: not in the registration's
+response, not in `GET /api/extensions`. Each registration replaces the last
+one's secret, so send the same one on every renewal; a renewal without one
+stops loupe sending it.
 
 **A registration lasts 90 seconds.** Register again on a timer well inside
 that window: appmap registers every 30 seconds. Registering the same name
@@ -149,7 +156,9 @@ must know what the extension returns.
 
 On the way through, loupe removes its own credentials: the `Authorization`
 header, the `Cookie` header and the `token` query parameter. The extension
-never sees loupe's token from a client.
+never sees loupe's token from a client. Loupe also removes any
+`X-Loupe-Proxy-Secret` the client sent, and sets the extension's own
+`proxySecret` in its place when it registered one.
 
 The request's `Host` is the extension's own address from `url`, not
 loupe's. Loupe also drops `Forwarded` and `X-Forwarded-*`, so the extension
@@ -274,10 +283,10 @@ simulator-only`, and a peer's target answers 501.
 
 ## Security model
 
-Requests that come through the proxy carry no credentials, so **an
-extension cannot tell who sent them.** Loupe checked the token before
-passing the request on. Anything else on the machine can also reach the
-extension's port directly, with no token at all.
+Requests that come through the proxy carry none of the client's
+credentials, so **an extension cannot tell who sent them.** Loupe checked
+the token before passing the request on. Anything else on the machine can
+also reach the extension's port directly, with no token at all.
 
 That leads to three rules:
 
@@ -287,6 +296,15 @@ That leads to three rules:
 - For anything that touches a device, call loupe with the caller's
   `X-Loupe-Agent` and `X-Loupe-Session` headers, as above, so loupe's claim
   check still applies.
+
+### Telling proxied requests apart
+
+An extension that registered a `proxySecret` gets it back in
+`X-Loupe-Proxy-Secret` on every request loupe passes through, and a client
+can't forge it, since loupe drops the client's copy. Refusing a request
+without it, compared in constant time, shuts out anything that reaches the
+port directly. It still names no caller: every proxied request carries the
+same secret.
 
 **An extension's page runs as the person viewing it.** The page is served
 on loupe's origin, so the browser attaches the viewer's loupe cookie to

@@ -1318,6 +1318,9 @@
         "page": {
           "type": "string"
         },
+        "proxySecret": {
+          "type": "string"
+        },
         "url": {
           "type": "string"
         }
