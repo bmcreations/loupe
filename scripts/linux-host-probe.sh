@@ -129,7 +129,8 @@ android_setup() {
 }
 
 build() {
-  (cd "$SRC" && go build -o "$LOUPE" ./cmd/loupe && go build -o "$OUT/bin/wsprobe" ./cmd/wsprobe) >"$OUT/build.txt" 2>&1 ||
+  (cd "$SRC" && go build -o "$LOUPE" ./cmd/loupe && go build -o "$OUT/bin/wsprobe" ./cmd/wsprobe &&
+    go build -o "$OUT/bin/wtprobe" ./cmd/wtprobe) >"$OUT/build.txt" 2>&1 ||
     { res build FAIL "$(tail -c 300 "$OUT/build.txt")"; exit 1; }
   res "loupe source" INFO "$(git -C "$SRC" log --oneline -1)"
 }
@@ -149,7 +150,7 @@ start_loupe() { # NAME=value... go into loupe's environment only
   ) &
   LPID=$!
   local t=$(now)
-  until curl -fsS -o /dev/null --max-time 2 "$URL/healthz" 2>/dev/null; do
+  until curl -kfsS -o /dev/null --max-time 2 "$URL/healthz" 2>/dev/null; do
     kill -0 "$LPID" 2>/dev/null || { res "loupe run $RUN starts" FAIL "exited: $(tail -c 300 "$log")"; return 1; }
     [ $(($(now) - t)) -ge 60 ] && { res "loupe run $RUN starts" FAIL "no /healthz in 60 s"; return 1; }
     sleep 1
@@ -168,9 +169,9 @@ emu_pids() { pgrep -f "qemu-system.*$AVD|emulator.*-avd $AVD|emulator.*@$AVD" | 
 boot_status() { api GET "/api/devices/boot?target=$T" "$OUT/bootstatus.json" --max-time 20 >/dev/null; jq -c . "$OUT/bootstatus.json" 2>/dev/null || cat "$OUT/bootstatus.json"; }
 serial() { jq -r '.serial // empty' "$OUT/bootstatus.json" 2>/dev/null; }
 
-boot() { # NAME
-  local code t=$(now) p
-  code=$(api POST "/api/devices/boot?target=$T&wait=420" "$OUT/boot-$1.json" --max-time 450)
+boot() { # NAME [WAIT_S] [STATE_ON_FAILURE]
+  local code t=$(now) p w=${2:-420}
+  code=$(api POST "/api/devices/boot?target=$T&wait=$w" "$OUT/boot-$1.json" --max-time $((w + 30)))
   if [ "$code" = 200 ]; then
     res "boot ($1)" OK "$(($(now) - t)) s"
     p=$(pgrep -f "qemu-system.*$AVD" | head -1)
@@ -178,7 +179,7 @@ boot() { # NAME
     res "emulator command line ($1)" INFO "$(ps -o args= -p "${p:-0}" 2>&1 | grep -o -E -- '-gpu [^ ]+|-no-window|-no-audio' | tr '\n' ' '); env: $(tr '\0' '\n' <"/proc/${p:-0}/environ" 2>/dev/null | grep -E '^(QT_QPA_PLATFORM|DISPLAY|WAYLAND_DISPLAY)=' | tr '\n' ' ')"
     return 0
   fi
-  res "boot ($1)" FAIL "HTTP $code in $(($(now) - t)) s: $(head -c 300 "$OUT/boot-$1.json"); emulator log: $(tail -n 5 ~/.cache/loupe/emulator-$AVD.log 2>/dev/null)"
+  res "boot ($1)" "${3:-FAIL}" "HTTP $code in $(($(now) - t)) s: $(head -c 300 "$OUT/boot-$1.json"); emulator log: $(tail -n 5 ~/.cache/loupe/emulator-$AVD.log 2>/dev/null)"
   cp ~/.cache/loupe/emulator-$AVD.log "$OUT/emulator-$1.log" 2>/dev/null
   return 1
 }
@@ -459,10 +460,378 @@ check_systemd_unit() {
   kill_emu
 }
 
+# ---- vet2: what probe 3 left -------------------------------------------------
+# The supervisor's PATH under the unit: its own prefix, then the unit's.
+USER=${USER:-$(id -un)}
+SUP_PATH=/opt/homebrew/bin:/usr/local/bin:/usr/local/go/bin:$HOME/Android/Sdk/platform-tools:/usr/local/bin:/usr/local/go/bin:/usr/bin:/bin:/usr/sbin:/sbin
+HIDDEN=$OUT/hidden.txt
+: >"$HIDDEN"
+hide() { # TOOL...: moves every copy on the supervisor's PATH aside
+  local t d
+  for t in "$@"; do
+    for d in ${SUP_PATH//:/ }; do
+      [ -e "$d/$t" ] || continue
+      sudo mv "$d/$t" "$d/$t.probe-off" && echo "$d/$t" >>"$HIDDEN"
+    done
+  done
+}
+unhide() { # TOOL...
+  local t f
+  for t in "$@"; do
+    grep "/$t\$" "$HIDDEN" | while read -r f; do sudo mv "$f.probe-off" "$f"; done
+    sed -i "\|/$t\$|d" "$HIDDEN"
+  done
+}
+sup_tools() {
+  env PATH="$SUP_PATH" bash -c 'for t in plutil jq python3 shasum sha256sum tailscale; do printf "%s=%s " "$t" "$(command -v "$t" || echo -)"; done'
+}
+LOGMARK=0
+mark_log() { LOGMARK=$(wc -l <"$SRC/loupe-run.log" 2>/dev/null || echo 0); }
+new_log() { tail -n +"$((LOGMARK + 1))" "$SRC/loupe-run.log" 2>/dev/null; }
+wait_log() { # REGEX SECONDS
+  local t=$(now)
+  until new_log | grep -q -E "$1"; do [ $(($(now) - t)) -ge "$2" ] && return 1; sleep 1; done
+}
+tls_up() { curl -kfsS -o /dev/null --max-time 3 "https://127.0.0.1:$PORT/healthz" 2>/dev/null; }
+wait_tls() { # SECONDS
+  local t=$(now)
+  until tls_up; do [ $(($(now) - t)) -ge "$1" ] && return 1; sleep 1; done
+}
+served_cn() { timeout 10 openssl s_client -connect "127.0.0.1:$PORT" </dev/null 2>/dev/null | openssl x509 -noout -subject 2>/dev/null; }
+wait_bus() { local i; for i in $(seq 1 40); do [ -S "$XDG_RUNTIME_DIR/bus" ] && return 0; sleep 0.5; done; return 1; }
+
+# self_dns_name and sha_of, taken from the supervisor and run with a PATH that
+# holds one tool each, so the log can't hide which branch ran.
+check_supervisor_branches() {
+  local fn out tool d json='{"Self":{"DNSName":"probe-fake.tailnet-0000.ts.net."}}' f=$SRC/go.mod want hash branch
+  fn=$(sed -n '/^self_dns_name() {/,/^}/p' "$SRC/loupe-supervisor.sh")
+  for tool in jq python3; do
+    d=$OUT/only-$tool
+    mkdir -p "$d"
+    ln -sfn "$(command -v "$tool")" "$d/$tool"
+    out=$(printf '%s' "$json" | env PATH="$d" /bin/bash -c "$fn"$'\nself_dns_name' 2>&1)
+    res "supervisor self_dns_name with only $tool on PATH" "$([ "$out" = probe-fake.tailnet-0000.ts.net. ] && echo OK || echo FAIL)" "got '$out'"
+  done
+  fn=$(sed -n '/^if command -v shasum/,/^fi$/p' "$SRC/loupe-supervisor.sh")
+  want=$(sha256sum "$f" | cut -d' ' -f1)
+  for tool in shasum sha256sum; do
+    d=$OUT/only-$tool
+    mkdir -p "$d"
+    ln -sfn "$(command -v "$tool")" "$d/$tool"
+    ln -sfn "$(command -v awk)" "$d/awk"
+    out=$(env PATH="$d" /bin/bash -c "$fn"$'\nsha_of "$1"; declare -f sha_of' _ "$f" 2>&1)
+    hash=$(head -n 1 <<<"$out")
+    branch=$(grep -o -E 'shasum -a 256|sha256sum' <<<"$out" | head -n 1)
+    res "supervisor sha_of with only $tool on PATH" "$([ "$hash" = "$want" ] && [ "${branch%% *}" = "$tool" ] && echo OK || echo FAIL)" "branch '$branch', hash ${hash:0:16}, want ${want:0:16}"
+  done
+}
+
+# Real tailscaled, logged out: shows tailscaled's permission gate on cert, and
+# whether set --operator lifts it. Issuing a cert needs a tailnet.
+check_tailscale_operator() {
+  local ts=$OUT/ts meta tgz d rcb rca rco name=probe.tailnet-0000.ts.net
+  mkdir -p "$ts/cwd"
+  meta=$(curl -fsSL --max-time 30 'https://pkgs.tailscale.com/stable/?mode=json' 2>&1)
+  tgz=$(jq -r '.Tarballs.amd64 // empty' <<<"$meta" 2>/dev/null)
+  [ -n "$tgz" ] || { res "tailscale tarball" FAIL "no amd64 tarball in: ${meta:0:200}"; return 1; }
+  curl -fsSL --max-time 180 -o "$ts/$tgz" "https://pkgs.tailscale.com/stable/$tgz" 2>>"$OUT/curl.err"
+  curl -fsSL --max-time 30 -o "$ts/$tgz.sha256" "https://pkgs.tailscale.com/stable/$tgz.sha256" 2>>"$OUT/curl.err"
+  if [ "$(sha256sum "$ts/$tgz" | cut -d' ' -f1)" != "$(tr -d '[:space:]' <"$ts/$tgz.sha256" 2>/dev/null | cut -c1-64)" ]; then
+    res "tailscale tarball sha256" FAIL "$(head -c 100 "$ts/$tgz.sha256" 2>&1)"
+    return 1
+  fi
+  tar -xzf "$ts/$tgz" -C "$ts"
+  d=$(ls -d "$ts"/tailscale_*_amd64 | head -n 1)
+  res "tailscale" INFO "$tgz, sha256 checked; $("$d/tailscale" version 2>&1 | head -n 1)"
+  sudo mkdir -p /run/tailscale /var/lib/tailscale-probe
+  sudo "$d/tailscaled" --tun=userspace-networking --statedir=/var/lib/tailscale-probe \
+    --socket=/run/tailscale/tailscaled.sock </dev/null >"$OUT/tailscaled.log" 2>&1 &
+  local i
+  for i in $(seq 1 40); do [ -S /run/tailscale/tailscaled.sock ] && break; sleep 0.5; done
+  (cd "$ts/cwd" && timeout 30 "$d/tailscale" cert "$name") >"$OUT/ts-cert-before.txt" 2>&1
+  rcb=$?
+  timeout 30 sudo "$d/tailscale" set --operator="$USER" >"$OUT/ts-set-operator.txt" 2>&1
+  rco=$?
+  (cd "$ts/cwd" && timeout 30 "$d/tailscale" cert "$name") >"$OUT/ts-cert-after.txt" 2>&1
+  rca=$?
+  res "tailscale cert as $USER, before set --operator" INFO "exit $rcb: $(head -c 300 "$OUT/ts-cert-before.txt")"
+  res "sudo tailscale set --operator=$USER" INFO "exit $rco: $(head -c 200 "$OUT/ts-set-operator.txt")"
+  res "tailscale cert as $USER, after set --operator" INFO "exit $rca: $(head -c 300 "$OUT/ts-cert-after.txt")"
+  res "set --operator lifts the access refusal" \
+    "$(grep -q -i 'access denied' "$OUT/ts-cert-before.txt" && ! grep -q -i 'access denied' "$OUT/ts-cert-after.txt" && echo OK || echo FAIL)" \
+    "before: $(head -c 120 "$OUT/ts-cert-before.txt"); after: $(head -c 120 "$OUT/ts-cert-after.txt")"
+  timeout 15 "$d/tailscale" status --json >"$OUT/ts-status.json" 2>&1
+  res "tailscale status --json while logged out" INFO "BackendState $(jq -r '.BackendState // empty' "$OUT/ts-status.json" 2>/dev/null); Self.DNSName '$(jq -r '.Self.DNSName // empty' "$OUT/ts-status.json" 2>/dev/null)'"
+  sudo pkill -f "$d/tailscaled" 2>/dev/null
+}
+
+FAKE_NAME=probe-fake.tailnet-0000.ts.net
+FAKE_TS_LOG=$OUT/fake-tailscale.log
+install_fake_tailscale() {
+  cat >"$OUT/fake-tailscale" <<EOF
+#!/bin/bash
+echo "\$(date +%s) uid=\$(id -u) cwd=\$PWD args=\$*" >>"$FAKE_TS_LOG"
+case "\$1" in
+  status) echo '{"Self":{"DNSName":"$FAKE_NAME."}}' ;;
+  cert) /usr/bin/openssl req -x509 -newkey rsa:2048 -nodes -days 90 -subj "/CN=\$2" -keyout "\$2.key" -out "\$2.crt" >/dev/null 2>&1 ;;
+  *) exit 1 ;;
+esac
+EOF
+  sudo install -m 0755 "$OUT/fake-tailscale" /usr/local/bin/tailscale
+  : >"$FAKE_TS_LOG"
+}
+
+# The unit with a fake tailscale on PATH: name lookup, issue, swap, reissue.
+check_supervisor_unit() {
+  local rc old new line want n0 crt=$SRC/$FAKE_NAME.crt key=$SRC/$FAKE_NAME.key
+  rm -f "$SRC"/*.ts.net.crt "$SRC"/*.ts.net.key
+  install_fake_tailscale
+  # sha_of is chosen once at supervisor start, so shasum goes before the unit does.
+  hide shasum
+  res "supervisor PATH, shasum hidden" INFO "$(sup_tools)"
+  mark_log
+  (cd "$SRC" && timeout 300 make agent-install) >"$OUT/agent-install-sup.txt" 2>&1
+  rc=$?
+  wait_tls 90
+  res "unit, no cert: name from tailscale status via jq, cert issued" \
+    "$(new_log | grep -q "issuing certificate for $FAKE_NAME\$" && grep -q "args=cert $FAKE_NAME\$" "$FAKE_TS_LOG" && tls_up && echo OK || echo FAIL)" \
+    "install exit $rc; log: $(new_log | grep -E 'issuing|ERROR|starting' | head -n 3); fake: $(tail -n 2 "$FAKE_TS_LOG" 2>&1); served: $(served_cn)"
+  line=$(new_log | grep -o -E 'starting [0-9a-f]{12}' | tail -n 1)
+  want=$(sha256sum "$SRC/loupe" | cut -c1-12)
+  res "unit's stable_sha with shasum hidden" "$([ "${line#starting }" = "$want" ] && echo OK || echo FAIL)" "log '$line'; sha256sum $want"
+
+  mark_log
+  old=$(sha256sum "$SRC/loupe" | cut -d' ' -f1)
+  (cd "$SRC" && timeout 300 go build -ldflags='-s -w' -o loupe.probe-new ./cmd/loupe && mv -f loupe.probe-new loupe) >"$OUT/rebuild.txt" 2>&1
+  new=$(sha256sum "$SRC/loupe" | cut -d' ' -f1)
+  if [ "$old" = "$new" ]; then
+    res "rebuilt binary differs" FAIL "same sha256 $new"
+  else
+    wait_log "binary changed ${old:0:12} -> ${new:0:12}" 60
+    wait_log "starting ${new:0:12}" 60
+    wait_tls 60
+    res "swap onto a new build with shasum hidden" \
+      "$(new_log | grep -q "binary changed ${old:0:12} -> ${new:0:12}" && new_log | grep -q "starting ${new:0:12}" && tls_up && echo OK || echo FAIL)" \
+      "$(new_log | grep -E 'binary changed|starting' | head -n 2)"
+  fi
+
+  # ensure_cert runs before each start, so an old cert goes at the next restart.
+  mark_log
+  touch -d '29 days ago' "$crt" "$key"
+  n0=$(wc -l <"$FAKE_TS_LOG")
+  timeout 90 systemctl --user restart loupe
+  wait_tls 90
+  res "cert 29 days old: kept at a restart" "$(! new_log | grep -q 'issuing certificate' && [ "$(wc -l <"$FAKE_TS_LOG")" = "$n0" ] && echo OK || echo FAIL)" \
+    "$(new_log | grep -E 'issuing|starting' | head -n 2)"
+  mark_log
+  touch -d '32 days ago' "$crt" "$key"
+  timeout 90 systemctl --user restart loupe
+  wait_tls 90
+  res "cert 32 days old: reissued at the next restart" \
+    "$(new_log | grep -q "issuing certificate for $FAKE_NAME\$" && [ "$(wc -l <"$FAKE_TS_LOG")" -gt "$n0" ] && [ -z "$(find "$crt" -mtime +30)" ] && tls_up && echo OK || echo FAIL)" \
+    "log: $(new_log | grep -E 'issuing|starting' | head -n 2); cert mtime $(stat -c %y "$crt" | cut -c1-19)"
+
+  timeout 90 systemctl --user stop loupe
+  rm -f "$crt" "$key"
+  hide jq
+  res "supervisor PATH, jq and shasum hidden" INFO "$(sup_tools)"
+  mark_log
+  timeout 90 systemctl --user start loupe
+  wait_tls 90
+  res "unit, no cert, no jq: name via python3, cert issued" \
+    "$(new_log | grep -q "issuing certificate for $FAKE_NAME\$" && tls_up && echo OK || echo FAIL)" \
+    "log: $(new_log | grep -E 'issuing|ERROR|starting' | head -n 3); served: $(served_cn)"
+  unhide jq
+  (cd "$SRC" && timeout 120 make agent-uninstall) >>"$OUT/agent-install-sup.txt" 2>&1
+  unhide shasum
+  res "tools restored" INFO "$(sup_tools); still hidden: $(tr '\n' ' ' <"$HIDDEN")"
+  sudo rm -f /usr/local/bin/tailscale
+  rm -f "$crt" "$key"
+}
+
+# make agent-install with linger off, inside a held login session; then the
+# session ends, and linger comes back on.
+check_linger_off() {
+  local name=probe.tailnet-0000.ts.net hp sid t rc
+  openssl req -x509 -newkey rsa:2048 -nodes -days 30 -subj "/CN=$name" \
+    -keyout "$SRC/$name.key" -out "$SRC/$name.crt" >/dev/null 2>&1
+  sudo su -l "$USER" -c 'exec sleep 900' </dev/null >/dev/null 2>&1 &
+  hp=$!
+  sleep 3
+  loginctl list-sessions --no-legend >"$OUT/sessions.txt" 2>&1
+  sid=$(awk -v u="$USER" '$3 == u { print $1; exit }' "$OUT/sessions.txt")
+  if [ -z "$sid" ]; then
+    echo "-- su made none; systemd-run PAMName=login" >>"$OUT/sessions.txt"
+    sudo systemd-run --quiet --unit=probe-hold --uid="$(id -u)" -p PAMName=login /bin/sleep 900 >>"$OUT/sessions.txt" 2>&1
+    sleep 3
+    loginctl list-sessions --no-legend >>"$OUT/sessions.txt" 2>&1
+    sid=$(loginctl list-sessions --no-legend 2>/dev/null | awk -v u="$USER" '$3 == u { print $1; exit }')
+  fi
+  res "login session held for $USER" INFO "'${sid:-none}': $(tr '\n' ' ' <"$OUT/sessions.txt" | head -c 300)"
+  if [ -z "$sid" ]; then
+    res "linger off" INFO "no session could be held, so skipped"
+    kill "$hp" 2>/dev/null
+    return 0
+  fi
+  sudo loginctl disable-linger "$USER"
+  sleep 15
+  res "linger off, session held" INFO "Linger=$(loginctl show-user "$USER" -p Linger --value 2>&1); user manager: $(systemctl --user is-system-running 2>&1)"
+  mark_log
+  (cd "$SRC" && timeout 300 make agent-install) >"$OUT/agent-install-linger.txt" 2>&1
+  rc=$?
+  wait_tls 90
+  res "agent-install with linger off prints the warning" "$(grep -q 'warning: linger is off' "$OUT/agent-install-linger.txt" && echo OK || echo FAIL)" \
+    "exit $rc: $(tail -n 2 "$OUT/agent-install-linger.txt")"
+  res "unit serves with linger off while logged in" "$(tls_up && echo OK || echo FAIL)" "$(new_log | grep -E 'starting|ERROR' | head -n 2)"
+  t=$(now)
+  sudo loginctl terminate-session "$sid" >/dev/null 2>&1
+  sudo systemctl stop probe-hold >/dev/null 2>&1
+  kill "$hp" 2>/dev/null
+  until [ -z "$(pgrep -f 'loupe-supervisor.sh')" ] && ! tls_up; do
+    [ $(($(now) - t)) -ge 90 ] && break
+    sleep 1
+  done
+  res "session ended with linger off: loupe stops" "$([ -z "$(pgrep -f 'loupe-supervisor.sh')" ] && ! tls_up && echo OK || echo FAIL)" \
+    "$(($(now) - t)) s; pgrep: '$(pgrep -af 'loupe-supervisor.sh|/[.]run/loupe-' | tr '\n' ' ')'; user@$(id -u): $(systemctl is-active "user@$(id -u).service" 2>&1)"
+  t=$(now)
+  sudo loginctl enable-linger "$USER"
+  wait_tls 120
+  res "enable-linger starts the enabled unit" "$(tls_up && echo OK || echo FAIL)" "$(($(now) - t)) s; user@$(id -u): $(systemctl is-active "user@$(id -u).service" 2>&1)"
+  wait_bus
+  (cd "$SRC" && timeout 120 make agent-uninstall) >>"$OUT/agent-install-linger.txt" 2>&1
+  rm -f "$SRC/$name.crt" "$SRC/$name.key"
+}
+
+# WebTransport and raw QUIC to a TLS loupe on :18456. The host's own eth0
+# address still routes over lo, so the probe runs in a netns over a veth pair.
+netns_up() {
+  sudo ip netns add probe &&
+    sudo ip link add veth-h type veth peer name veth-p &&
+    sudo ip link set veth-p netns probe &&
+    sudo ip addr add 10.77.0.1/24 dev veth-h &&
+    sudo ip link set veth-h up &&
+    sudo ip netns exec probe ip addr add 10.77.0.2/24 dev veth-p &&
+    sudo ip netns exec probe ip link set veth-p up &&
+    sudo ip netns exec probe ip link set lo up
+}
+check_wt_quic() {
+  local cert=$OUT/wt.crt key=$OUT/wt.key host=10.77.0.1 label="netns over veth" mode rc s u n a=()
+  local ns=(sudo ip netns exec probe)
+  if ! netns_up >"$OUT/netns.txt" 2>&1; then
+    host=$(ip -4 route get 1.1.1.1 | grep -o -E 'src [0-9.]+' | cut -d' ' -f2)
+    ns=()
+    label="same host"
+  fi
+  res "WT/QUIC path" INFO "$label to $host; from the client: $("${ns[@]}" ip route get "$host" 2>&1 | head -n 1); veth-h mtu $(cat /sys/class/net/veth-h/mtu 2>/dev/null); $(tail -c 150 "$OUT/netns.txt")"
+  res "UDP buffer sysctls" INFO "rmem_max $(sysctl -n net.core.rmem_max) wmem_max $(sysctl -n net.core.wmem_max)"
+  openssl req -x509 -newkey rsa:2048 -nodes -days 7 -subj "/CN=$host" -addext "subjectAltName=IP:$host" \
+    -keyout "$key" -out "$cert" >/dev/null 2>&1
+  stop_loupe
+  URL=https://127.0.0.1:$PORT
+  printf 'header = "Authorization: Bearer %s"\ninsecure\n' "$TOKEN" >"$CURL_CFG"
+  LFLAGS=(-no-simulators -no-ios-devices -addr ":$PORT" -tls-cert "$cert" -tls-key "$key"
+    -emulator-pause 900 -emulator-shutdown 1800 -trace "$OUT/trace-wt.jsonl")
+  start_loupe "${ENVS[@]}" || return 1
+  boot wt || return 1
+  u="https://$host:$PORT/wt?target=$T&token=$TOKEN"
+  for mode in wt quic wt-tap; do
+    case $mode in
+      wt) a=(-acks) ;;
+      quic) a=(-acks -quic) ;;
+      wt-tap) a=(-tap 540,1200 -tapafter 2s) ;;
+    esac
+    timeout 90 "${ns[@]}" "$OUT/bin/wtprobe" -for 20s -summary "$OUT/wtprobe-$mode.json" "${a[@]}" "$u" >"$OUT/wtprobe-$mode.txt" 2>&1
+    rc=$?
+    n=$(jq -r '.frames // 0' "$OUT/wtprobe-$mode.json" 2>/dev/null || echo 0)
+    s=$(jq -c '{frames, fpsP50, stalls200, maxGapMs, kbps, acksSent, ackErrs}' "$OUT/wtprobe-$mode.json" 2>/dev/null)
+    res "stream over $mode ($label, 20 s)" "$([ "${n:-0}" -gt 0 ] && echo OK || echo FAIL)" "exit $rc: ${s:-no summary}; $(grep -v '^SUMMARY' "$OUT/wtprobe-$mode.txt" | tail -c 200)"
+  done
+  res "input records in the trace after wt-tap" INFO "$(grep -c -i -E '"(tap|touch|input)' "$OUT/trace-wt.jsonl" 2>/dev/null)"
+  res "quic-go buffer warning in loupe's log" INFO "$(grep -i -E 'buffer size|receive buffer|send buffer' "$OUT/loupe-$RUN.log" | head -n 2 | tr '\n' ' ')"
+}
+
+# A display present: loupe should leave the GPU mode and Qt platform alone.
+# Xvfb is software GL, so boot and frames are INFO, not a vet of a GPU desktop.
+check_gpu_host_xvfb() {
+  local sp xp booted frames args env i
+  api POST "/api/devices/shutdown?target=$T" "$OUT/shutdown-wt.json" --max-time 60 >/dev/null
+  stop_loupe
+  kill_emu
+  command -v Xvfb >/dev/null || { timeout 120 sudo apt-get update -qq && timeout 300 sudo apt-get install -y -qq xvfb; } >"$OUT/xvfb-install.txt" 2>&1
+  Xvfb :99 -screen 0 1920x1080x24 -nolisten tcp </dev/null >"$OUT/xvfb.log" 2>&1 &
+  xp=$!
+  for i in $(seq 1 20); do [ -S /tmp/.X11-unix/X99 ] && break; sleep 0.5; done
+  res "Xvfb :99" INFO "$(command -v Xvfb); $(ls -l /tmp/.X11-unix/X99 2>&1)"
+  # A failed boot may not leave the emulator running, so sample it as it starts.
+  (
+    for i in $(seq 1 200); do
+      p=$(pgrep -f "qemu-system.*$AVD|emulator.*-avd $AVD|emulator.*@$AVD" | head -n 1)
+      if [ -n "$p" ]; then
+        sleep 2
+        ps -ww -o args= -p "$p" >"$OUT/xvfb-emu-args.txt"
+        tr '\0' '\n' <"/proc/$p/environ" >"$OUT/xvfb-emu-env.txt"
+        break
+      fi
+      sleep 1
+    done
+  ) </dev/null >/dev/null 2>&1 &
+  sp=$!
+  URL=http://127.0.0.1:$PORT
+  LFLAGS=(-no-simulators -no-ios-devices -addr "127.0.0.1:$PORT" -emulator-pause 900 -emulator-shutdown 1800 -trace "$OUT/trace-xvfb.jsonl")
+  start_loupe "${ENVS[@]}" DISPLAY=:99 || { kill "$xp" "$sp" 2>/dev/null; return 1; }
+  boot xvfb 240 INFO
+  booted=$?
+  kill "$sp" 2>/dev/null
+  args=$(grep -o -E -- '-gpu [^ ]+|-no-window' "$OUT/xvfb-emu-args.txt" 2>/dev/null | tr '\n' ' ')
+  env=$(grep -E '^(QT_QPA_PLATFORM|DISPLAY|WAYLAND_DISPLAY)=' "$OUT/xvfb-emu-env.txt" 2>/dev/null | tr '\n' ' ')
+  res "DISPLAY set: emulator gets -gpu host and no offscreen Qt" \
+    "$(grep -q -- '-gpu host' <<<"$args" && ! grep -q 'QT_QPA_PLATFORM=offscreen' <<<"$env" && grep -q 'DISPLAY=:99' <<<"$env" && echo OK || echo FAIL)" \
+    "args: ${args:-none sampled}; env: ${env:-none sampled}"
+  if [ "$booted" = 0 ]; then
+    timeout 60 "$OUT/bin/wsprobe" -for 20s -token "$TOKEN" -out "$OUT/wsprobe-xvfb.jsonl" "ws://127.0.0.1:$PORT/ws?target=$T" >"$OUT/wsprobe-xvfb.txt" 2>&1
+    frames=$(jq -s '[.[] | select(.summary) | .frames] | add // 0' "$OUT/wsprobe-xvfb.jsonl" 2>/dev/null || echo 0)
+    res "stream with -gpu host on Xvfb (wsprobe 20 s)" INFO "$frames frames; $(tail -c 200 "$OUT/wsprobe-xvfb.txt")"
+  else
+    cp ~/.cache/loupe/emulator-$AVD.log "$OUT/emulator-xvfb.log" 2>/dev/null
+    res "emulator log, -gpu host on Xvfb" INFO "$(grep -i -E 'error|fail|gl|egl' ~/.cache/loupe/emulator-$AVD.log 2>/dev/null | tail -n 4 | tr '\n' ' ')"
+  fi
+  api POST "/api/devices/shutdown?target=$T" "$OUT/shutdown-xvfb.json" --max-time 60 >/dev/null
+  stop_loupe
+  kill_emu
+  kill "$xp" 2>/dev/null
+}
+
+run_vet2() {
+  # The probe keeps its own jq; check_supervisor_unit hides the system one.
+  mkdir -p "$OUT/jqbin" ~/Android
+  cp "$(command -v jq)" "$OUT/jqbin/jq"
+  export PATH=$OUT/jqbin:$PATH
+  ln -sfn "$SDK" ~/Android/Sdk
+  check_supervisor_branches
+  check_tailscale_operator
+  check_supervisor_unit
+  check_linger_off
+  "$ADB" kill-server >/dev/null 2>&1
+  android_setup
+  ENVS=("PATH=$SDK/platform-tools:$PATH")
+  check_wt_quic
+  check_gpu_host_xvfb
+}
+
 # ---- run -------------------------------------------------------------------
 facts
 systemd_user
 build
+if [ "${PROBE_SET:-all}" = vet2 ]; then
+  run_vet2
+  stop_loupe
+  cp ~/.cache/loupe/*.log "$OUT/" 2>/dev/null
+  cp "$SRC/loupe-run.log" "$OUT/" 2>/dev/null
+  journalctl --no-pager -o short-iso --user-unit=loupe.service >"$OUT/journal-unit-user.txt" 2>&1
+  cat "$SUM" >>"${GITHUB_STEP_SUMMARY:-/dev/null}"
+  echo "done $(el)"
+  exit 0
+fi
 android_setup
 
 ENVS=("PATH=$SDK/platform-tools:$PATH")
