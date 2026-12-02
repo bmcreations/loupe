@@ -249,6 +249,15 @@ hold, with these differences:
 - **Sleep.** loupe asks logind not to sleep while anyone is watching
   ([Sleep](architecture.md#sleep)). polkit can refuse that; loupe then warns
   once and carries on.
+- **UDP buffers.** For WebTransport and raw QUIC, quic-go asks for 7 MiB
+  socket buffers, and Linux caps them at `net.core.rmem_max` and
+  `net.core.wmem_max`. Below that, loupe logs "failed to sufficiently
+  increase receive buffer size" at each start and streams anyway: a GitHub
+  ubuntu-latest runner, at 1 MiB, logged it and still streamed over both.
+  quic-go's [UDP buffer sizes](https://github.com/quic-go/quic-go/wiki/UDP-Buffer-Sizes)
+  page lifts the cap with
+  `sudo sysctl -w net.core.rmem_max=7500000 net.core.wmem_max=7500000`;
+  put the same two settings in a file under `/etc/sysctl.d/` to keep them.
 
 ## Next
 
