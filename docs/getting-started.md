@@ -252,8 +252,8 @@ hold, with these differences:
   `yes` to active and inactive sessions and `auth_admin_keep` to anything
   else. The unit runs in no session, so polkit refused it there unless the
   same user was logged in on the console, and loupe warned once and asked
-  again each minute. This rule, with your user name for `you`, let the unit
-  take the lock, and polkit read it without a restart:
+  again a minute later. This rule, with your user name for `you`, let the
+  unit take the lock, and polkit read it without a restart:
 
   ```js
   // /etc/polkit-1/rules.d/49-loupe.rules
