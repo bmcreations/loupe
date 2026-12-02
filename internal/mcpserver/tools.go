@@ -66,6 +66,18 @@ var toolRoutes = []toolRoute{
 	{"submit_feedback", http.MethodPost, "/api/feedback"},
 	{"list_extensions", http.MethodGet, "/api/extensions"},
 	{"call_extension", http.MethodPost, "/api/ext/"},
+	{"record_start", http.MethodPost, "/api/record"},
+	{"record_stop", http.MethodPost, "/api/record/"},
+	{"record_save", http.MethodGet, "/api/record/"},
+	{"recordings", http.MethodGet, "/api/record"},
+	{"record_frames", http.MethodGet, "/api/record/"},
+	{"record_delete", http.MethodDelete, "/api/record/"},
+	{"shutdown", http.MethodPost, "/api/devices/shutdown"},
+	{"clipboard", http.MethodPost, "/api/clipboard"},
+	{"settings", http.MethodPut, "/api/settings"},
+	{"presets", http.MethodGet, "/api/presets"},
+	{"add_media", http.MethodPost, "/api/media"},
+	{"camera_sources", http.MethodGet, "/api/camera/sources"},
 }
 
 // Targeted is the one field every device tool takes.
@@ -592,6 +604,8 @@ func addTools(s *mcp.Server, c *Client) {
 	})
 
 	addExtensionTools(s, c)
+	addRecordTools(s, c)
+	addDeviceTools(s, c)
 }
 
 type feedbackIn struct {

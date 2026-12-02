@@ -21,6 +21,14 @@ var noDefaultTarget = map[string]bool{
 	"boot_status":     true,
 	"list_extensions": true,
 	"call_extension":  true,
+	// A recording is named by id once started, and presets belong to the
+	// server, not a device.
+	"record_stop":   true,
+	"record_save":   true,
+	"recordings":    true,
+	"record_frames": true,
+	"record_delete": true,
+	"presets":       true,
 }
 
 // SetDefaultTarget makes every device tool called without a target drive id,
