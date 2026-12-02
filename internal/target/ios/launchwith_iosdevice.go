@@ -107,25 +107,25 @@ func (d *Device) LaunchFacts(ctx context.Context) (target.LaunchFacts, error) {
 }
 
 // AppLaunchFacts implements target.AppLaunchFacter: LaunchFacts and the
-// team that signed bundle. Finding the team the first time can launch the
-// app, which stops it if it is running.
+// team that signed bundle, when loupe knows it from an install or an
+// earlier launch. It never touches the phone: a launch whose answers have
+// a Mach-O to sign finds the team itself.
 func (d *Device) AppLaunchFacts(ctx context.Context, bundle string) (target.LaunchFacts, error) {
 	f, _ := d.LaunchFacts(ctx)
 	if err := d.CheckLaunch(bundle, ""); err != nil {
 		return f, err
 	}
-	team, err := d.appTeam(ctx, bundle)
-	if err != nil {
-		return f, err
-	}
-	f.Team = team
+	c := d.cam(bundle)
+	d.camMu.Lock()
+	f.Team = c.team
+	d.camMu.Unlock()
 	return f, nil
 }
 
 // LaunchWithBudget implements target.LaunchWithBudgeter. A first launch
-// over Wi-Fi finds the container (up to 30s), copies the shims and the
-// files, launches, and reads each marker back, a few seconds a copy; a
-// marker without the pid costs all of it again.
+// over Wi-Fi finds the container and the team (up to 30s each), copies the
+// shims and the files, launches, and reads each marker back, a few seconds
+// a copy; a marker without the pid costs all of it again.
 func (d *Device) LaunchWithBudget() time.Duration { return 4 * time.Minute }
 
 // noteInstall records an install of bundle through loupe: team signed it,
@@ -137,12 +137,14 @@ func (d *Device) noteInstall(bundle, team string) {
 	d.camMu.Unlock()
 }
 
-// forgetHome drops what loupe knows of bundle's container, so the next
-// launch finds it again.
-func (d *Device) forgetHome(bundle string) {
+// forgetApp drops what loupe knows of bundle's container and team, so the
+// next launch finds them again. An install outside loupe can move the
+// container or change the team, and dyld skips a library that is gone or
+// signed by another team without a word.
+func (d *Device) forgetApp(bundle string) {
 	c := d.cam(bundle)
 	d.camMu.Lock()
-	c.home, c.libs, c.url = "", "", ""
+	c.team, c.home, c.libs, c.url = "", "", "", ""
 	d.camMu.Unlock()
 }
 
@@ -200,11 +202,6 @@ func (d *Device) appTeam(ctx context.Context, bundle string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if running, err := d.appRunning(ctx, bundle); err == nil && running {
-		d.camMu.Lock()
-		c.ranAt = time.Now()
-		d.camMu.Unlock()
-	}
 	home, err := d.appHome(ctx, bundle)
 	if err != nil {
 		return "", err
@@ -222,12 +219,19 @@ func (d *Device) appTeam(ctx context.Context, bundle string) (string, error) {
 	return team, nil
 }
 
-// loadedShimRE is DYLD_PRINT_LIBRARIES' line for a shim copy it loaded.
-var loadedShimRE = regexp.MustCompile(`dyld\[\d+\]: .*/Library/loupecam-([A-Z0-9]+)\.dylib`)
+// loadedShimRE is DYLD_PRINT_LIBRARIES' line for a shim copy it loaded, as
+// a phone on iOS 27 printed it:
+//
+//	dyld[76568]: <BB07FEB0-6050-3F0D-89FE-95BEA8B3F056> /private/var/mobile/Containers/Data/Application/29A1132C-C6AC-4AFF-8A51-42528712AA9D/Library/loupecam-2X56L589EV.dylib
+//
+// Anchored, so a line that only names a copy, such as dyld's refusal of
+// one, names no team.
+var loadedShimRE = regexp.MustCompile(`^dyld\[\d+\]: (?:<[0-9A-Fa-f-]+> )?/\S*/Library/loupecam-([A-Z0-9]+)\.dylib\s*$`)
 
 // probeTeam launches bundle with every team's shim copy inserted and
 // DYLD_PRINT_LIBRARIES set, and reads the team off the copy dyld loaded.
-// The shim does nothing without LOUPE_CAMERA_FILE.
+// The shim does nothing without LOUPE_CAMERA_FILE. An app that ignores the
+// environment prints no dyld line at all, and is not development-signed.
 func (d *Device) probeTeam(ctx context.Context, bundle, home string, shims phoneShims) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
@@ -237,15 +241,19 @@ func (d *Device) probeTeam(ctx context.Context, bundle, home string, shims phone
 	}
 	var team string
 	var said bytes.Buffer
+	var dyld, waited bool
 	err := devicectlConsole(ctx, env, func(l string) bool {
 		if m := loadedShimRE.FindStringSubmatch(l); m != nil {
 			team = m[1]
 			return false
 		}
-		if said.Len() < 4096 && !strings.HasPrefix(l, "dyld[") {
+		if strings.HasPrefix(l, "dyld[") {
+			dyld = true
+		} else if said.Len() < 4096 {
 			said.WriteString(l + "\n")
 		}
 		if strings.Contains(l, "Waiting for the application to terminate") {
+			waited = true
 			go func() { time.Sleep(consoleGrace); cancel() }()
 		}
 		return true
@@ -253,11 +261,14 @@ func (d *Device) probeTeam(ctx context.Context, bundle, home string, shims phone
 	if team != "" {
 		return team, nil
 	}
-	if err != nil {
-		return "", fmt.Errorf("devicectl launch %s: %w", bundle, err)
-	}
 	if devicectlNotInstalled(said.Bytes()) {
 		return "", fmt.Errorf("%w: %s", target.ErrAppNotInstalled, bundle)
+	}
+	if waited && !dyld {
+		return "", fmt.Errorf("%s: %w", bundle, ErrNotDevSigned)
+	}
+	if err != nil {
+		return "", fmt.Errorf("devicectl launch %s: %w", bundle, err)
 	}
 	return "", fmt.Errorf("%s: %w (tried %s)", bundle, ErrNoTeam, strings.Join(shims.sortedTeams(), ", "))
 }
@@ -350,13 +361,6 @@ func (d *Device) LaunchWith(ctx context.Context, bundle, activity string, exts [
 		return nil, err
 	}
 	running, _ := d.appRunning(ctx, bundle)
-	c := d.cam(bundle)
-	d.camMu.Lock()
-	if time.Since(c.ranAt) < 5*time.Minute {
-		running = true
-	}
-	c.ranAt = time.Time{}
-	d.camMu.Unlock()
 	l := phoneLaunch{exts: exts}
 	if file := d.stagedCamera(); file != "" {
 		shims, err := phoneShimsFor(ctx)
@@ -404,15 +408,14 @@ func (r phoneLaunched) missed(camera bool) bool {
 	return false
 }
 
-// appLaunchRetry is appLaunch, run again after finding the container again
-// when a marker comes back without the pid: a reinstall moves the
-// container, and dyld skips a path that is gone without a word.
+// appLaunchRetry is appLaunch, run again after finding the container and
+// the team again when a marker comes back without the pid: see forgetApp.
 func (d *Device) appLaunchRetry(ctx context.Context, bundle string, l phoneLaunch) (phoneLaunched, error) {
 	r, err := d.appLaunch(ctx, bundle, l)
 	if err != nil || !r.missed(l.camera != "") {
 		return r, err
 	}
-	d.forgetHome(bundle)
+	d.forgetApp(bundle)
 	return d.appLaunch(ctx, bundle, l)
 }
 
@@ -563,19 +566,17 @@ func homePath(v, home string) string {
 
 // launchFileSrc is the file to copy for src: src itself, or for a Mach-O a
 // copy signed by a local identity of the team that signed bundle, since
-// dyld loads nothing else into it. The extension's own file is never
-// touched; the signed copy is cached by its content and team.
+// dyld loads nothing else into it. Finding the team the first time
+// launches the app. The extension's own file is never touched; the signed
+// copy is cached by its content, team and identity.
 func (d *Device) launchFileSrc(ctx context.Context, bundle, src string) (string, error) {
 	macho, err := isMachO(src)
 	if err != nil || !macho {
 		return src, err
 	}
-	c := d.cam(bundle)
-	d.camMu.Lock()
-	team := c.team
-	d.camMu.Unlock()
-	if team == "" {
-		return "", fmt.Errorf("%s: %w", bundle, ErrNoTeam)
+	team, err := d.appTeam(ctx, bundle)
+	if err != nil {
+		return "", err
 	}
 	shims, err := phoneShimsFor(ctx)
 	if err != nil {

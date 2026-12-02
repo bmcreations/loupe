@@ -133,9 +133,12 @@ func (f *fakePhone) console(_ context.Context, env []string, line func(string) b
 		}
 	case slices.Contains(env, "DEVICECTL_CHILD_DYLD_PRINT_LIBRARIES=1"):
 		f.probes = append(f.probes, env)
-		lines = append(lines, "dyld[91]: /usr/lib/libc++.1.dylib")
+		if f.notDev {
+			break
+		}
+		lines = append(lines, "dyld[91]: <D6C63165-0664-3F00-856B-6E9978A85C27> /usr/lib/libc++.1.dylib")
 		if f.team != "" {
-			lines = append(lines, "dyld[91]: "+fakeHome+"/Library/loupecam-"+f.team+".dylib")
+			lines = append(lines, "dyld[91]: <BB07FEB0-6050-3F0D-89FE-95BEA8B3F056> "+fakeHome+"/Library/loupecam-"+f.team+".dylib")
 		}
 	default:
 		f.t.Errorf("unexpected console launch env %v", env)
@@ -212,9 +215,10 @@ func TestPhoneTeamFromInstall(t *testing.T) {
 	}
 }
 
-// Without an install record, a probe launch inserts every team's shim copy
-// and dyld names the one it loaded. A running app it stopped makes the next
-// launch a relaunch.
+// Without an install record the facts name no team and touch nothing. The
+// launch finds it with a probe that inserts every team's shim copy, and dyld
+// names the one it loaded; the launch says relaunched, since the app was
+// running before the probe stopped it.
 func TestPhoneTeamFromProbe(t *testing.T) {
 	d, f := newFakePhone(t)
 	f.team, f.running = team, true
@@ -223,8 +227,18 @@ func TestPhoneTeamFromProbe(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if facts.Team != team {
-		t.Fatalf("team = %q", facts.Team)
+	if facts.Team != "" || f.homes != 0 || len(f.probes) != 0 {
+		t.Fatalf("facts %+v after %d homes, %d probes", facts, f.homes, len(f.probes))
+	}
+
+	ext, _ := stubExt(t)
+	f.onLaunch = writePid(ext.Marker)
+	res, err := d.LaunchWith(ctx, bundle, "", []target.LaunchExtension{ext})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.Relaunched {
+		t.Error("the app was running, and the launch did not say relaunched")
 	}
 	if len(f.probes) != 1 {
 		t.Fatalf("%d probes", len(f.probes))
@@ -238,34 +252,83 @@ func TestPhoneTeamFromProbe(t *testing.T) {
 			t.Errorf("shim for %s not copied", tm)
 		}
 	}
-	if _, err := d.AppLaunchFacts(ctx, bundle); err != nil || len(f.probes) != 1 || f.homes != 1 {
-		t.Errorf("second ask: %v, %d probes, %d homes", err, len(f.probes), f.homes)
+	if !slices.Equal(f.signed, []string{"F91AF585"}) {
+		t.Errorf("signed with %v", f.signed)
 	}
+	if facts, err := d.AppLaunchFacts(ctx, bundle); err != nil || facts.Team != team {
+		t.Errorf("facts after the launch: %+v, %v", facts, err)
+	}
+	if _, err := d.LaunchWith(ctx, bundle, "", []target.LaunchExtension{ext}); err != nil || len(f.probes) != 1 || f.homes != 1 {
+		t.Errorf("second launch: %v, %d probes, %d homes", err, len(f.probes), f.homes)
+	}
+}
 
-	ext, _ := stubExt(t)
-	f.onLaunch = writePid(ext.Marker)
-	res, err := d.LaunchWith(ctx, bundle, "", []target.LaunchExtension{ext})
-	if err != nil {
+// A launch whose answers have no Mach-O never needs the team.
+func TestPhoneLaunchWithoutMachONoProbe(t *testing.T) {
+	d, f := newFakePhone(t)
+	conf := filepath.Join(t.TempDir(), "conf.json")
+	os.WriteFile(conf, []byte(`{}`), 0o644)
+	ext := target.LaunchExtension{Name: "plain", Env: map[string]string{"A": "@home/Documents/conf.json"},
+		Files: []target.LaunchFile{{Src: conf, Dst: "Documents/conf.json"}}}
+	if _, err := d.LaunchWith(context.Background(), bundle, "", []target.LaunchExtension{ext}); err != nil {
 		t.Fatal(err)
 	}
-	if !res.Relaunched {
-		t.Error("the probe stopped the running app, and the launch did not say relaunched")
+	if len(f.probes) != 0 || len(f.launches) != 1 {
+		t.Errorf("%d probes, %d launches", len(f.probes), len(f.launches))
 	}
 }
 
 func TestPhoneTeamNone(t *testing.T) {
-	d, _ := newFakePhone(t)
-	_, err := d.AppLaunchFacts(context.Background(), bundle)
+	d, f := newFakePhone(t)
+	ext, _ := stubExt(t)
+	_, err := d.LaunchWith(context.Background(), bundle, "", []target.LaunchExtension{ext})
 	if !errors.Is(err, ErrNoTeam) || !strings.Contains(err.Error(), "tried "+team+", ZZZ9999999") {
 		t.Fatalf("err = %v", err)
+	}
+	if len(f.launches) != 0 {
+		t.Errorf("%d launches", len(f.launches))
 	}
 }
 
 func TestPhoneNotDevSigned(t *testing.T) {
 	d, f := newFakePhone(t)
 	f.notDev = true
-	if _, err := d.AppLaunchFacts(context.Background(), bundle); !errors.Is(err, ErrNotDevSigned) {
+	ext, _ := stubExt(t)
+	if _, err := d.LaunchWith(context.Background(), bundle, "", []target.LaunchExtension{ext}); !errors.Is(err, ErrNotDevSigned) {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+// A probe of an app that ignores the environment hears no dyld line: the
+// app is not development-signed, which is not a missing identity.
+func TestPhoneProbeNotDevSigned(t *testing.T) {
+	d, f := newFakePhone(t)
+	f.notDev = true
+	_, err := d.probeTeam(context.Background(), bundle, fakeHome, f.shims)
+	if !errors.Is(err, ErrNotDevSigned) || errors.Is(err, ErrNoTeam) {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestLoadedShimRE(t *testing.T) {
+	for line, want := range map[string]string{
+		// Printed by a phone on iOS 27 for the shim it loaded.
+		"dyld[76568]: <BB07FEB0-6050-3F0D-89FE-95BEA8B3F056> /private/var/mobile/Containers/Data/Application/29A1132C-C6AC-4AFF-8A51-42528712AA9D/Library/loupecam-2X56L589EV.dylib": "2X56L589EV",
+		"dyld[91]: " + fakeHome + "/Library/loupecam-ZZZ9999999.dylib": "ZZZ9999999",
+		// The rest are written for the test: lines that name a copy dyld
+		// did not load.
+		"dyld[91]: terminating because inserted dylib '" + fakeHome + "/Library/loupecam-ZZZ9999999.dylib' could not be loaded: code signature invalid": "",
+		"dyld[91]: could not use '" + fakeHome + "/Library/loupecam-ZZZ9999999.dylib' because it is not signed by the app's team":                       "",
+		"dyld[91]: <BB07FEB0-6050-3F0D-89FE-95BEA8B3F056> " + fakeHome + "/Library/loupecam-ZZZ9999999.dylib.bak":                                       "",
+		"2026-12-02 dyld[91]: " + fakeHome + "/Library/loupecam-ZZZ9999999.dylib":                                                                       "",
+	} {
+		got := ""
+		if m := loadedShimRE.FindStringSubmatch(line); m != nil {
+			got = m[1]
+		}
+		if got != want {
+			t.Errorf("%q: team %q, want %q", line, got, want)
+		}
 	}
 }
 
@@ -337,6 +400,7 @@ func TestPhoneLaunchWithLoaded(t *testing.T) {
 func TestPhoneLaunchWithNotLoaded(t *testing.T) {
 	d, f := newFakePhone(t)
 	d.noteInstall(bundle, team)
+	f.team = team
 	ext, _ := stubExt(t)
 	f.onLaunch = func(f *fakePhone, _ int) { f.files[ext.Marker] = []byte("1") } // another process's
 	res, err := d.LaunchWith(context.Background(), bundle, "", []target.LaunchExtension{ext})
@@ -354,6 +418,7 @@ func TestPhoneLaunchWithNotLoaded(t *testing.T) {
 func TestPhoneLaunchWithRetryLoads(t *testing.T) {
 	d, f := newFakePhone(t)
 	d.noteInstall(bundle, team)
+	f.team = team
 	ext, _ := stubExt(t)
 	f.onLaunch = func(f *fakePhone, n int) {
 		if n == 2 {
@@ -369,6 +434,31 @@ func TestPhoneLaunchWithRetryLoads(t *testing.T) {
 	}
 	if len(f.launches) != 2 {
 		t.Errorf("%d launches", len(f.launches))
+	}
+}
+
+// The app was reinstalled outside loupe, signed by another team, after
+// loupe installed it. dyld skips the loader signed for the old team, and
+// the retry finds the new team and signs for it.
+func TestPhoneLaunchWithRetryFindsTheTeam(t *testing.T) {
+	d, f := newFakePhone(t)
+	d.noteInstall(bundle, "ZZZ9999999")
+	f.team = team
+	ext, _ := stubExt(t)
+	f.onLaunch = func(f *fakePhone, n int) {
+		if bytes.HasSuffix(f.files["Library/stub/loader.dylib"], []byte("signed by F91AF585")) {
+			writePid(ext.Marker)(f, n)
+		}
+	}
+	res, err := d.LaunchWith(context.Background(), bundle, "", []target.LaunchExtension{ext})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w := res.With[0]; w.Loaded == nil || !*w.Loaded {
+		t.Errorf("with = %+v", w)
+	}
+	if len(f.launches) != 2 || len(f.probes) != 1 || !slices.Equal(f.signed, []string{"A8FE56FC", "F91AF585"}) {
+		t.Errorf("%d launches, %d probes, signed %v", len(f.launches), len(f.probes), f.signed)
 	}
 }
 

@@ -223,13 +223,14 @@ container, and loupe re-signs each Mach-O file among them with this Mac's
 Apple Development identity for `team` before it copies it. Other files are
 copied as they are.
 
-`team` is the team that signed the app. Loupe knows it when it installed the
-app. Otherwise it finds it once per app with a probe launch: it inserts a copy
-of its camera shim signed for each of this Mac's teams, sets
-`DYLD_PRINT_LIBRARIES`, and reads which copy dyld loaded. The probe stops the
-app if it is running. With no identity for the app's team, the launch answers
-400 with that error. An app without `get-task-allow` ignores the launch's
-environment, so it answers 400 `<package> is not development-signed`.
+`team` is the team that signed the app, sent when loupe knows it: it installed
+the app, or an earlier launch found the team. Asking an extension never
+touches the phone. When an answer has a Mach-O file and loupe doesn't know the
+team, the launch finds it with a probe launch: it inserts a copy of its camera
+shim signed for each of this Mac's teams, sets `DYLD_PRINT_LIBRARIES`, and
+reads which copy dyld loaded. With no identity for the app's team, the launch
+answers 400 with that error. An app without `get-task-allow` ignores the
+launch's environment, so it answers 400 `<package> is not development-signed`.
 
 `@home` in an env value stands for the app's data container, as the whole
 value or followed by `/`. Each `DYLD_INSERT_LIBRARIES` part must be
@@ -242,8 +243,8 @@ value or followed by `/`. Each `DYLD_INSERT_LIBRARIES` part must be
 Loupe empties it before the launch, and the extension's code writes the
 process's pid into it. After the launch loupe reads it back, once more a
 second later if it is empty. If it still doesn't hold the launched pid,
-loupe finds the container again, since a reinstall moves it, and repeats the
-whole launch once. `"loaded"` is whether the last launch's marker held its
+loupe finds the container and the team again, since a reinstall can move the
+container or change the team, and repeats the whole launch once. `"loaded"` is whether the last launch's marker held its
 pid. `false` doesn't fail the launch:
 
 ```json

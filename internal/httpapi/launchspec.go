@@ -37,9 +37,6 @@ const (
 	// extensions: the launch, the wait for the process, the pushes and
 	// the attach. The extensions' answers have their own.
 	launchWithTimeout = launchTimeout + time.Minute
-	// launchFactsTimeout bounds a target's facts for one app. A physical
-	// iPhone may launch the app twice to find its container and its team.
-	launchFactsTimeout = 90 * time.Second
 )
 
 // launchSpecClient calls extensions. It follows no redirect: the extension
@@ -127,15 +124,13 @@ func (s *Server) launchExtensions(t target.Target, names []string) ([]*registere
 func launchSpecs(ctx context.Context, t target.LaunchInjector, id, pkg string, exts []*registeredExtension) ([]target.LaunchExtension, *launchWithError) {
 	var facts target.LaunchFacts
 	var err error
+	fctx, cancel := context.WithTimeout(ctx, agentTimeout)
 	if af, ok := t.(target.AppLaunchFacter); ok {
-		fctx, cancel := context.WithTimeout(ctx, launchFactsTimeout)
 		facts, err = af.AppLaunchFacts(fctx, pkg)
-		cancel()
 	} else {
-		fctx, cancel := context.WithTimeout(ctx, agentTimeout)
 		facts, err = t.LaunchFacts(fctx)
-		cancel()
 	}
+	cancel()
 	if err != nil {
 		return nil, launchTargetError(pkg, err)
 	}

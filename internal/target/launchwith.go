@@ -48,7 +48,7 @@ const (
 
 // LaunchFacts describes a target to an extension. UDID and IOSVersion are
 // set for an iOS simulator and a physical iPhone, Team for a physical
-// iPhone, and ABI and SDK for Android.
+// iPhone when loupe knows it, and ABI and SDK for Android.
 type LaunchFacts struct {
 	Platform   string
 	UDID       string

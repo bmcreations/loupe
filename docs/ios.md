@@ -237,7 +237,8 @@ with 9001, "Remote control requires iOS 27.0".
 - **Launch extensions** load into a development-signed app as they do on a
   simulator, with their files copied into the app's container and libraries
   signed for the app's team. Loupe takes the team from its own install of
-  the app, or a probe launch the first time. See Launch-time injection in
+  the app, or a probe launch the first time a launch has a library to sign.
+See Launch-time injection in
   `docs/extensions.md`.
 - **App files** are `PUT` and `GET /api/app-file`: one file in an app's data
   container, through devicectl. 1 MiB took about 0.6s each way over Wi-Fi

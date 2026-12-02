@@ -66,9 +66,6 @@ type phoneCam struct {
 	// url is the app bundle's file URL on the phone, which its running
 	// process's executable is under. It moves with home on a reinstall.
 	url string
-	// ranAt is when a probe launch stopped the app while it was running,
-	// so the launch that follows reports a relaunch.
-	ranAt time.Time
 }
 
 // phoneShims is the shim built for iphoneos and signed by each local Apple
