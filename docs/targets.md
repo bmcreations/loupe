@@ -638,12 +638,22 @@ answers 501, as synthetic does.
 
 | `source` | Where it comes from |
 | --- | --- |
-| `skin` | The emulator's own SDK skin, exact art and exact geometry; also Xcode's chrome for a simulator |
-| `derived` | A generic bezel around what the device reports about itself |
+| `skin` | The SDK skin, exact art and exact geometry: an emulator's from its AVD, a physical Android device's by model name. Xcode's chrome for a simulator, and for a physical iPhone the chrome of the simulator for its model |
+| `derived` | A generic bezel around what an Android device reports about itself |
 
 - **Skins** are read from the installed SDK and never vendored, since the
-  Android SDK terms restrict redistribution. On a machine without that skin, or
-  when a skin read fails, the frame falls back to `derived`.
+  Android SDK terms restrict redistribution. An emulator's comes from its AVD's
+  `skin.path`. A physical device's is `<sdk>/skins/<model>/layout`, the model
+  lower-cased with spaces as `_` (`Pixel 8 Pro` is `pixel_8_pro`), with the SDK
+  found from `ANDROID_HOME`, `ANDROID_SDK_ROOT`, `~/Library/Android/sdk` or
+  `~/Android/Sdk`. The SDK has skins for Google's devices only, and none at
+  the top of a fold's skin directory. On a machine without that skin, for any
+  other model, or when a skin read fails, the frame falls back to `derived`.
+- A **physical Pixel's skin** is drawn at the skin's display size, and the
+  client scales the stream into it, so a Pixel rendering below its panel's
+  resolution still fits. A `wm size` whose shape differs from the skin's
+  display by more than 1% gets a derived frame instead. The skin carries no
+  cutout, so the punch hole a derived frame draws is not shown.
 - **Derived** frames use `wm size`, `wm density` and the display cutout. A
   device does not report its corner radius, so only a skin carries a real one;
   a derived frame uses a chosen bezel width and radius.
@@ -656,6 +666,11 @@ answers 501, as synthetic does.
   orientation.
 - **Simulators** use Xcode's DeviceKit chrome, read in place. A Duo answers
   with the lit panel's frame, so it changes when the fold changes.
+- A **physical iPhone** uses the chrome of the simulator device type whose
+  `modelIdentifier` is the phone's devicectl `productType`, rendered once and
+  shared with simulators of that type. An iPad or a model Xcode has no device
+  type for has no frame. The frame is always upright with no
+  `contentRotation`, and the client hides it when the stream is not portrait.
 - A **turned simulator** keeps its picture's size: the content is drawn turned
   inside it, and the frame's geometry and art stay upright. `contentRotation`
   is the number of clockwise quarter turns the client applies to the picture

@@ -112,10 +112,9 @@ type Simulator struct {
 	mu   sync.Mutex
 	info SimInfo
 
-	// frames is the rasterised bezel per panel, each rendered on first
-	// request; framePanels is the screen IDs that have a bezel, read once.
+	// framePanels is the screen IDs that have a bezel, read once. The
+	// rasterised bezels themselves are shared per device type (frameArt).
 	frameMu     sync.Mutex
-	frames      map[int]*simFrameCache
 	framePanels []int // nil until read
 
 	// bootMu serializes boots, so two viewers opening a shut-down simulator at

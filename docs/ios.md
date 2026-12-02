@@ -227,6 +227,11 @@ with 9001, "Remote control requires iOS 27.0".
   (`docs/agent-api.md`).
 - **Wi-Fi video** is a stream of our own, so it is the part most likely to
   break with an Xcode update. A locked phone looks like a still screen.
+- **Frame** (`/api/frame`) on an iPhone is the chrome of the simulator
+  device type whose `modelIdentifier` is the phone's `productType`
+  (`iPhone17,1` is iPhone 16 Pro, a 1308x2724 frame around a 1206x2622
+  screen). An iPad, or a model with no device type in this Xcode, has no
+  frame. It does not turn with the phone (`docs/targets.md`).
 - Plugging a phone in can raise macOS's "what is this audio device" prompt
   once. "Other device" answers it.
 - **Camera** is `/api/camera`: a staged image becomes a development-signed
