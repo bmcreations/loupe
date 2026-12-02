@@ -169,10 +169,13 @@ boot_status() { api GET "/api/devices/boot?target=$T" "$OUT/bootstatus.json" --m
 serial() { jq -r '.serial // empty' "$OUT/bootstatus.json" 2>/dev/null; }
 
 boot() { # NAME
-  local code t=$(now)
-  code=$(api POST "/api/devices/boot?target=$T&wait=200" "$OUT/boot-$1.json" --max-time 230)
+  local code t=$(now) p
+  code=$(api POST "/api/devices/boot?target=$T&wait=420" "$OUT/boot-$1.json" --max-time 450)
   if [ "$code" = 200 ]; then
     res "boot ($1)" OK "$(($(now) - t)) s"
+    p=$(pgrep -f "qemu-system.*$AVD" | head -1)
+    ps -ww -o pid=,args= -p "$(emu_pids | tr ' ' ',' | sed 's/,$//')" >"$OUT/emulator-args-$1.txt" 2>&1
+    res "emulator command line ($1)" INFO "$(ps -o args= -p "${p:-0}" 2>&1 | grep -o -E -- '-gpu [^ ]+|-no-window|-no-audio' | tr '\n' ' '); env: $(tr '\0' '\n' <"/proc/${p:-0}/environ" 2>/dev/null | grep -E '^(QT_QPA_PLATFORM|DISPLAY|WAYLAND_DISPLAY)=' | tr '\n' ' ')"
     return 0
   fi
   res "boot ($1)" FAIL "HTTP $code in $(($(now) - t)) s: $(head -c 300 "$OUT/boot-$1.json"); emulator log: $(tail -n 5 ~/.cache/loupe/emulator-$AVD.log 2>/dev/null)"
@@ -353,42 +356,136 @@ check_default_lookup() {
   stop_loupe
 }
 
+# Kills the emulator and waits for it to go, so the next boot starts clean.
+kill_emu() {
+  local i
+  pkill -f "qemu-system.*$AVD" 2>/dev/null
+  for i in $(seq 1 30); do [ -z "$(emu_pids)" ] && return 0; sleep 1; done
+  pkill -9 -f "qemu-system.*$AVD|emulator.*$AVD" 2>/dev/null
+  sleep 2
+  [ -z "$(emu_pids)" ] || res "emulator killed" FAIL "still running: $(emu_pids)"
+}
+
+# The supervisor's port_holders, taken from the script, run while lsof is off
+# PATH: once against loupe's own port, once against a port root holds.
+check_port_holders_ss() {
+  local fn out rp=18499
+  fn=$(sed -n '/^port_holders() {/,/^}/p' "$SRC/loupe-supervisor.sh")
+  out=$(PORT=$PORT bash -c "$fn"$'\nport_holders' 2>&1 | tr '\n' ' ')
+  res "supervisor port_holders via ss, own process" "$([ "${out% }" = "$LPID" ] && echo OK || echo FAIL)" "got '$out', loupe pid $LPID; ss: $(ss -Hlntup "sport = :$PORT" 2>&1 | head -2)"
+  sudo python3 -c "import socket,time; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('127.0.0.1', $rp)); s.listen(1); time.sleep(20)" &
+  sleep 2
+  out=$(PORT=$rp bash -c "$fn"$'\nport_holders' 2>&1 | tr '\n' ' ')
+  res "supervisor port_holders via ss, root's socket" "$([ "${out% }" = "?" ] && echo OK || echo FAIL)" "got '$out'"
+  sudo pkill -f "s.bind\(\('127.0.0.1', $rp\)\)" 2>/dev/null
+}
+
+# loupe warns once per process when logind refuses the inhibitor.
+check_inhibit_warnings() {
+  local f n list= bad=0
+  for f in "$OUT"/loupe-*.log; do
+    n=$(grep -c 'warning: keep awake' "$f")
+    list="$list $(basename "$f"):$n"
+    [ "$n" -gt 1 ] && bad=1
+  done
+  res "keep-awake warnings per loupe process" "$([ $bad = 0 ] && echo OK || echo FAIL)" "$list; first: $(grep -h -m1 'warning: keep awake' "$OUT"/loupe-*.log | head -1)"
+}
+
+# The unit, installed the way the docs say, serving TLS on :18456 from a
+# self-signed cert named like the tailnet cert the supervisor looks for.
+check_systemd_unit() {
+  local name=probe.tailnet-0000.ts.net rc t ucfg=$OUT/curl-unit.cfg
+  stop_loupe
+  kill_emu
+  openssl req -x509 -newkey rsa:2048 -nodes -days 30 -subj "/CN=$name" \
+    -keyout "$SRC/$name.key" -out "$SRC/$name.crt" >"$OUT/cert.txt" 2>&1
+  t=$(now)
+  (cd "$SRC" && make agent-install) >"$OUT/agent-install.txt" 2>&1
+  rc=$?
+  res "make agent-install" "$([ $rc = 0 ] && echo OK || echo FAIL)" "exit $rc in $(($(now) - t)) s: $(tail -c 300 "$OUT/agent-install.txt")"
+  res "linger warning printed by agent-install (linger is on)" INFO "$(grep -c -i linger "$OUT/agent-install.txt") lines"
+  t=$(now)
+  until curl -kfsS -o /dev/null --max-time 2 "https://127.0.0.1:$PORT/healthz" 2>/dev/null; do
+    [ $(($(now) - t)) -ge 90 ] && break
+    sleep 1
+  done
+  res "unit serves /healthz over TLS on :$PORT" "$(curl -kfsS -o /dev/null --max-time 5 "https://127.0.0.1:$PORT/healthz" && echo OK || echo FAIL)" \
+    "$(($(now) - t)) s; run log: $(tail -n 4 "$SRC/loupe-run.log" 2>&1)"
+  (cd "$SRC" && make agent-status) >"$OUT/agent-status.txt" 2>&1
+  res "make agent-status" INFO "$(cat "$OUT/agent-status.txt")"
+  res "loupe-run.log mode" INFO "$(stat -c '%a %U' "$SRC/loupe-run.log" 2>&1)"
+  systemd-analyze --user verify ~/.config/systemd/user/loupe.service >"$OUT/unit-verify.txt" 2>&1
+  res "systemd-analyze --user verify" INFO "exit $?: $(head -c 300 "$OUT/unit-verify.txt")"
+
+  # Drive it as an agent would: the token is the one loupe keeps in its cache.
+  printf 'header = "Authorization: Bearer %s"\ninsecure\n' "$(cat ~/.cache/loupe/token 2>/dev/null)" >"$ucfg"
+  URL=https://127.0.0.1:$PORT CURL_CFG=$ucfg api GET /api/targets "$OUT/targets-unit.json" --max-time 20 >/dev/null
+  res "unit lists the AVD and the test pattern" \
+    "$(jq -e --arg t "$T" '[.. | objects | .id? // empty] | (index($t) != null) and (index("synthetic") != null)' "$OUT/targets-unit.json" >/dev/null 2>&1 && echo OK || echo FAIL)" \
+    "$(jq -c '[.. | objects | .id? // empty]' "$OUT/targets-unit.json" 2>/dev/null | head -c 200)"
+  URL=https://127.0.0.1:$PORT CURL_CFG=$ucfg boot unit || return 1
+
+  local before
+  before=$(emu_pids)
+  t=$(now)
+  systemctl --user restart loupe
+  until curl -kfsS -o /dev/null --max-time 2 "https://127.0.0.1:$PORT/healthz" 2>/dev/null; do
+    [ $(($(now) - t)) -ge 90 ] && break
+    sleep 1
+  done
+  res "emulator survives systemctl --user restart loupe" "$([ -n "$(emu_pids)" ] && echo OK || echo FAIL)" \
+    "back in $(($(now) - t)) s; before: $before after: $(emu_pids)"
+  URL=https://127.0.0.1:$PORT CURL_CFG=$ucfg boot_status >"$OUT/bootstatus-unit.txt"
+  res "unit's loupe finds the running emulator after the restart" \
+    "$([ "$(jq -r '.pid // 0' "$OUT/bootstatus.json" 2>/dev/null)" -gt 0 ] && echo OK || echo FAIL)" "$(cat "$OUT/bootstatus-unit.txt")"
+
+  t=$(now)
+  (cd "$SRC" && make agent-uninstall) >"$OUT/agent-uninstall.txt" 2>&1
+  rc=$?
+  res "make agent-uninstall" "$([ $rc = 0 ] && echo OK || echo FAIL)" "exit $rc in $(($(now) - t)) s: $(tail -c 200 "$OUT/agent-uninstall.txt")"
+  sleep 2
+  res "server and supervisor gone after uninstall" \
+    "$([ -z "$(pgrep -f "$SRC/.run/loupe-|loupe-supervisor.sh")" ] && echo OK || echo FAIL)" \
+    "pgrep: '$(pgrep -af "$SRC/.run/loupe-|loupe-supervisor.sh" | tr '\n' ' ')'; unit: $(systemctl --user show -p LoadState --value loupe 2>&1)"
+  res "emulator survives make agent-uninstall" "$([ -n "$(emu_pids)" ] && echo OK || echo FAIL)" "$(emu_pids)"
+
+  # What systemd said about the unit's mode and the processes it left.
+  journalctl --no-pager -o short-iso --user-unit=loupe.service >"$OUT/journal-unit-user.txt" 2>&1
+  sudo journalctl --no-pager -o short-iso USER_UNIT=loupe.service + _SYSTEMD_USER_UNIT=loupe.service >"$OUT/journal-unit-root.txt" 2>&1
+  res "journal: KillMode and left-over processes" INFO \
+    "$(cat "$OUT"/journal-unit-*.txt | grep -i -E 'killmode|left-over|remains running|remain running' | sed -E 's/^[^ ]+ [^ ]+ //' | sort -u | head -4)"
+  kill_emu
+}
+
 # ---- run -------------------------------------------------------------------
 facts
 systemd_user
 build
 android_setup
 
-# Run 1: loupe as a Linux user would start it, no display workarounds.
-LFLAGS=(-no-simulators -no-ios-devices -addr "127.0.0.1:$PORT" -emulator-pause "$PAUSE_S"
-  -emulator-shutdown "$SHUT_S" -trace "$OUT/trace-1.jsonl")
-start_loupe "PATH=$SDK/platform-tools:$PATH"
-WORKAROUND=()
-if ! boot plain; then
-  api POST "/api/devices/shutdown?target=$T" "$OUT/shutdown-plain.json" --max-time 60 >/dev/null
+ENVS=("PATH=$SDK/platform-tools:$PATH")
+LBASE=(-no-simulators -no-ios-devices -addr "127.0.0.1:$PORT" -emulator-pause "$PAUSE_S" -emulator-shutdown "$SHUT_S")
+
+# A: loupe as a Linux user would start it. With no DISPLAY, loupe's own
+# defaults pick the GPU mode and the Qt platform.
+LFLAGS=("${LBASE[@]}" -trace "$OUT/trace-1.jsonl")
+start_loupe "${ENVS[@]}"
+if ! boot defaults; then
+  api POST "/api/devices/shutdown?target=$T" "$OUT/shutdown-defaults.json" --max-time 60 >/dev/null
   stop_loupe
-  pkill -f "qemu-system.*$AVD" 2>/dev/null
-  sleep 2
-  # Run 2: the setup action's display workarounds, one at a time.
-  LFLAGS[${#LFLAGS[@]} - 1]=$OUT/trace-2.jsonl
-  WORKAROUND=("QT_QPA_PLATFORM=offscreen")
-  start_loupe "PATH=$SDK/platform-tools:$PATH" "${WORKAROUND[@]}"
-  if ! boot offscreen; then
-    api POST "/api/devices/shutdown?target=$T" "$OUT/shutdown-offscreen.json" --max-time 60 >/dev/null
-    stop_loupe
-    pkill -f "qemu-system.*$AVD" 2>/dev/null
-    sleep 2
-    LFLAGS=(-no-simulators -no-ios-devices -addr "127.0.0.1:$PORT" -emulator-pause "$PAUSE_S"
-      -emulator-shutdown "$SHUT_S" -gpu swiftshader_indirect -trace "$OUT/trace-3.jsonl")
-    start_loupe "PATH=$SDK/platform-tools:$PATH" "${WORKAROUND[@]}"
-    boot offscreen-swiftshader || { res "giving up" FAIL "no boot"; exit 0; }
-  fi
+  kill_emu
+  # B: the same settings, given explicitly.
+  ENVS+=("QT_QPA_PLATFORM=offscreen")
+  LBASE+=(-gpu swiftshader_indirect)
+  LFLAGS=("${LBASE[@]}" -trace "$OUT/trace-2.jsonl")
+  start_loupe "${ENVS[@]}"
+  boot explicit || { res "giving up" FAIL "no boot"; cp ~/.cache/loupe/*.log "$OUT/" 2>/dev/null; cat "$SUM" >>"${GITHUB_STEP_SUMMARY:-/dev/null}"; exit 0; }
 fi
 
 check_claims_ui_input
 check_stream
-LFLAGS[${#LFLAGS[@]} - 1]=$OUT/trace-$((RUN + 1)).jsonl
-check_ps_after_restart "PATH=$SDK/platform-tools:$PATH" "${WORKAROUND[@]}"
+LFLAGS=("${LBASE[@]}" -trace "$OUT/trace-$((RUN + 1)).jsonl")
+check_ps_after_restart "${ENVS[@]}"
 check_pause_and_stop
 check_reset
 
@@ -399,15 +496,19 @@ if command -v lsof >/dev/null; then
   LSOF=$(command -v lsof)
   stop_loupe
   sudo mv "$LSOF" "$LSOF.probe-off"
-  LFLAGS[${#LFLAGS[@]} - 1]=$OUT/trace-$((RUN + 1)).jsonl
-  start_loupe "PATH=$SDK/platform-tools:$PATH" "${WORKAROUND[@]}"
+  LFLAGS=("${LBASE[@]}" -trace "$OUT/trace-$((RUN + 1)).jsonl")
+  start_loupe "${ENVS[@]}"
+  check_port_holders_ss
   check_adb_restart "lsof hidden"
   sudo mv "$LSOF.probe-off" "$LSOF"
 fi
 api POST "/api/devices/shutdown?target=$T" "$OUT/shutdown-end.json" --max-time 60 >/dev/null
 check_default_lookup
+check_inhibit_warnings
+check_systemd_unit
 
 stop_loupe
 cp ~/.cache/loupe/*.log "$OUT/" 2>/dev/null
+cp "$SRC/loupe-run.log" "$OUT/" 2>/dev/null
 cat "$SUM" >>"${GITHUB_STEP_SUMMARY:-/dev/null}"
 echo "done $(el)"
