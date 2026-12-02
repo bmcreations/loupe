@@ -219,6 +219,26 @@ func (x *extensionRegistry) list() []Extension {
 	return out
 }
 
+// launchDefaults is every registered extension that asked to load at
+// launch, by name: what a launch with no with carries. A server without a
+// registry has none.
+func (x *extensionRegistry) launchDefaults() []*registeredExtension {
+	if x == nil {
+		return nil
+	}
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	x.expireLocked()
+	var out []*registeredExtension
+	for _, e := range x.all {
+		if e.Launch {
+			out = append(out, e)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
+}
+
 func (x *extensionRegistry) get(name string) *registeredExtension {
 	x.mu.Lock()
 	defer x.mu.Unlock()

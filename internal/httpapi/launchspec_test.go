@@ -3,8 +3,10 @@ package httpapi
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
+	"reflect"
 	"net/http/httptest"
 	"net/url"
 	"os"
@@ -26,9 +28,45 @@ type injectTarget struct {
 	got     [][]target.LaunchExtension
 	results *target.LaunchWithResult
 	gotOpts []target.LaunchOptions
+
+	// pid is AppPID's answer, 0 for an app that is not running; pidErr
+	// replaces it.
+	pid    int
+	pidErr error
+	// notDebuggable and debugErr are Debuggable's answer.
+	notDebuggable bool
+	debugErr      error
+	// terminated lists Terminate's apps.
+	terminated []string
+
+	pidCalls, debugCalls, factsCalls int
 }
 
-func (f *injectTarget) LaunchFacts(context.Context) (target.LaunchFacts, error) { return f.facts, nil }
+func (f *injectTarget) LaunchFacts(context.Context) (target.LaunchFacts, error) {
+	f.factsCalls++
+	return f.facts, nil
+}
+
+func (f *injectTarget) AppPID(_ context.Context, app string) (int, error) {
+	f.pidCalls++
+	if f.pidErr != nil {
+		return 0, f.pidErr
+	}
+	if f.pid == 0 {
+		return 0, target.ErrAppNotRunning
+	}
+	return f.pid, nil
+}
+
+func (f *injectTarget) Debuggable(_ context.Context, app string) (bool, error) {
+	f.debugCalls++
+	return !f.notDebuggable, f.debugErr
+}
+
+func (f *injectTarget) Terminate(_ context.Context, app string) error {
+	f.terminated = append(f.terminated, app)
+	return nil
+}
 
 func (f *injectTarget) LaunchWith(ctx context.Context, pkg, activity string, exts []target.LaunchExtension) (*target.LaunchWithResult, error) {
 	f.got = append(f.got, exts)
@@ -410,5 +448,242 @@ func TestRelaunchWithWithPassesValidation(t *testing.T) {
 	}
 	if len(f.got) != 1 {
 		t.Errorf("LaunchWith got %+v", f.got)
+	}
+}
+
+// launchAnswer posts a launch of com.example.app on dev1 with the fields in
+// extra, wants a 200 and decodes it.
+func launchAnswer(t *testing.T, s *Server, extra string) InputResponse {
+	t.Helper()
+	w := serveOn(s, http.MethodPost, "/api/input?target=dev1", `{"action":"launch","package":"com.example.app"`+extra+`}`, nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d: %s", w.Code, w.Body)
+	}
+	var resp InputResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	return resp
+}
+
+// gotNames is the names of the extensions LaunchWith was handed, per call.
+func gotNames(f *injectTarget) [][]string {
+	var out [][]string
+	for _, exts := range f.got {
+		var names []string
+		for _, e := range exts {
+			names = append(names, e.Name)
+		}
+		out = append(out, names)
+	}
+	return out
+}
+
+// skipsOnly is with as name -> skipped reason, failing on an entry that was
+// not skipped.
+func skipsOnly(t *testing.T, with []target.LaunchedExtension) map[string]string {
+	t.Helper()
+	out := map[string]string{}
+	for _, e := range with {
+		if e.Skipped == "" {
+			t.Errorf("%s was not skipped: %+v", e.Name, e)
+		}
+		out[e.Name] = e.Skipped
+	}
+	return out
+}
+
+func TestDefaultInjectsEveryLaunchExtension(t *testing.T) {
+	a := newStubExtension(t, http.StatusOK, agentSpec(t))
+	b := newStubExtension(t, http.StatusOK, agentSpec(t))
+	c := newStubExtension(t, http.StatusOK, agentSpec(t))
+	f := androidInject()
+	s := newInjectServer(t, f, map[string]*stubExtension{"b": b, "a": a}, true)
+	if _, err := s.exts.register(ExtensionRequest{Name: "c", URL: c.srv.URL, Launch: false}); err != nil {
+		t.Fatal(err)
+	}
+	resp := launchAnswer(t, s, "")
+	if got := gotNames(f); len(got) != 1 || strings.Join(got[0], ",") != "a,b" {
+		t.Fatalf("LaunchWith got %v, want [[a b]]", got)
+	}
+	if len(c.reqs) != 0 || len(f.launched) != 0 {
+		t.Errorf("c asked %d times; plain launch %v", len(c.reqs), f.launched)
+	}
+	if len(resp.With) != 2 || resp.With[0].Name != "a" || resp.With[1].Name != "b" || resp.With[0].Skipped != "" || resp.With[1].Skipped != "" {
+		t.Errorf("with = %+v", resp.With)
+	}
+}
+
+func TestDefaultNoExtensionsNoCalls(t *testing.T) {
+	f := androidInject()
+	s := newInjectServer(t, f, nil, true)
+	resp := launchAnswer(t, s, "")
+	if f.pidCalls != 0 || f.debugCalls != 0 || f.factsCalls != 0 || len(f.got) != 0 {
+		t.Errorf("AppPID %d, Debuggable %d, LaunchFacts %d, LaunchWith %v; want none", f.pidCalls, f.debugCalls, f.factsCalls, f.got)
+	}
+	if len(f.launched) != 1 || resp.With != nil {
+		t.Errorf("plain launch %v, with %+v", f.launched, resp.With)
+	}
+}
+
+func TestDefaultSkipsRunningApp(t *testing.T) {
+	x := newStubExtension(t, http.StatusOK, agentSpec(t))
+	f := androidInject()
+	f.pid = 4242
+	s := newInjectServer(t, f, map[string]*stubExtension{"a": x}, true)
+	resp := launchAnswer(t, s, "")
+	if got := skipsOnly(t, resp.With); got["a"] != "app is running; relaunch to load it" {
+		t.Errorf("with = %+v", resp.With)
+	}
+	if len(x.reqs) != 0 || len(f.got) != 0 || len(f.launched) != 1 {
+		t.Errorf("asked %d times, LaunchWith %v, plain %v", len(x.reqs), f.got, f.launched)
+	}
+}
+
+func TestDefaultRelaunchInjectsRunningApp(t *testing.T) {
+	x := newStubExtension(t, http.StatusOK, agentSpec(t))
+	f := androidInject()
+	f.pid = 4242
+	s := newInjectServer(t, f, map[string]*stubExtension{"a": x}, true)
+	resp := launchAnswer(t, s, `,"relaunch":true`)
+	if len(f.got) != 1 || len(f.launched) != 0 || len(f.gotOpts) != 0 {
+		t.Fatalf("LaunchWith %v, plain %v, options %v", f.got, f.launched, f.gotOpts)
+	}
+	if len(resp.With) != 1 || resp.With[0].Skipped != "" {
+		t.Errorf("with = %+v", resp.With)
+	}
+}
+
+func TestDefaultSkipsNotDebuggable(t *testing.T) {
+	x := newStubExtension(t, http.StatusOK, agentSpec(t))
+	f := androidInject()
+	f.notDebuggable = true
+	s := newInjectServer(t, f, map[string]*stubExtension{"a": x}, true)
+	resp := launchAnswer(t, s, "")
+	if got := skipsOnly(t, resp.With); got["a"] != "app is not debuggable" {
+		t.Errorf("with = %+v", resp.With)
+	}
+	if len(x.reqs) != 0 || len(f.got) != 0 || len(f.launched) != 1 {
+		t.Errorf("asked %d times, LaunchWith %v, plain %v", len(x.reqs), f.got, f.launched)
+	}
+}
+
+// A check that fails for another reason skips the extensions with that
+// reason; the launch still goes ahead.
+func TestDefaultSkipsOnCheckError(t *testing.T) {
+	x := newStubExtension(t, http.StatusOK, agentSpec(t))
+	f := androidInject()
+	f.pidErr = errors.New("adb: device offline")
+	s := newInjectServer(t, f, map[string]*stubExtension{"a": x}, true)
+	resp := launchAnswer(t, s, "")
+	if got := skipsOnly(t, resp.With); got["a"] != "adb: device offline" {
+		t.Errorf("with = %+v", resp.With)
+	}
+	if len(x.reqs) != 0 || len(f.launched) != 1 {
+		t.Errorf("asked %d times, plain %v", len(x.reqs), f.launched)
+	}
+}
+
+func TestDefaultSkipsArgsEnv(t *testing.T) {
+	x := newStubExtension(t, http.StatusOK, agentSpec(t))
+	f := androidInject()
+	s := newInjectServer(t, f, map[string]*stubExtension{"a": x}, true)
+	resp := launchAnswer(t, s, `,"args":["-a"]`)
+	if got := skipsOnly(t, resp.With); got["a"] != "launch has args or env" {
+		t.Errorf("with = %+v", resp.With)
+	}
+	if len(x.reqs) != 0 || f.pidCalls != 0 || len(f.gotOpts) != 1 {
+		t.Errorf("asked %d times, AppPID %d, options %v", len(x.reqs), f.pidCalls, f.gotOpts)
+	}
+}
+
+func TestDefaultSkipsTargetWithoutInjector(t *testing.T) {
+	x := newStubExtension(t, http.StatusOK, agentSpec(t))
+	f := &launchTarget{androidTarget: androidTarget{id: "dev1"}}
+	s := newInjectServer(t, f, map[string]*stubExtension{"a": x}, true)
+	resp := launchAnswer(t, s, "")
+	if got := skipsOnly(t, resp.With); got["a"] != "target cannot load extensions" {
+		t.Errorf("with = %+v", resp.With)
+	}
+	if len(x.reqs) != 0 || len(f.launched) != 1 {
+		t.Errorf("asked %d times, plain %v", len(x.reqs), f.launched)
+	}
+	// A physical iPhone is a LaunchInjector that takes no injection.
+	p := &phoneTarget{injectTarget: *androidInject()}
+	s = newInjectServer(t, p, map[string]*stubExtension{"a": x}, true)
+	resp = launchAnswer(t, s, "")
+	if got := skipsOnly(t, resp.With); got["a"] != "target cannot load extensions" {
+		t.Errorf("iPhone: with = %+v", resp.With)
+	}
+}
+
+func TestDefaultSkipsFailingSpec(t *testing.T) {
+	a := newStubExtension(t, http.StatusServiceUnavailable, "warming up")
+	b := newStubExtension(t, http.StatusOK, agentSpec(t))
+	f := androidInject()
+	s := newInjectServer(t, f, map[string]*stubExtension{"a": a, "b": b}, true)
+	resp := launchAnswer(t, s, "")
+	if got := gotNames(f); len(got) != 1 || strings.Join(got[0], ",") != "b" {
+		t.Fatalf("LaunchWith got %v, want [[b]]", got)
+	}
+	if len(resp.With) != 2 || resp.With[0].Name != "a" || resp.With[0].Skipped != "warming up" ||
+		resp.With[1].Name != "b" || resp.With[1].Skipped != "" || resp.With[1].PID != 1234 {
+		t.Errorf("with = %+v", resp.With)
+	}
+}
+
+// Every default extension failing its spec leaves a plain launch.
+func TestDefaultAllSpecsFailLaunchesPlain(t *testing.T) {
+	a := newStubExtension(t, http.StatusOK, `{}`)
+	f := androidInject()
+	s := newInjectServer(t, f, map[string]*stubExtension{"a": a}, true)
+	resp := launchAnswer(t, s, "")
+	if len(f.got) != 0 || len(f.launched) != 1 {
+		t.Fatalf("LaunchWith %v, plain %v", f.got, f.launched)
+	}
+	if got := skipsOnly(t, resp.With); !strings.Contains(got["a"], "no agent or reverse for Android") {
+		t.Errorf("with = %+v", resp.With)
+	}
+}
+
+func TestDeclinedIsSkipInBothModes(t *testing.T) {
+	for _, with := range []string{"", `,"with":["a"]`} {
+		x := newStubExtension(t, http.StatusNoContent, "")
+		f := androidInject()
+		s := newInjectServer(t, f, map[string]*stubExtension{"a": x}, true)
+		resp := launchAnswer(t, s, with)
+		if got := skipsOnly(t, resp.With); got["a"] != "declined" {
+			t.Errorf("with %q: with = %+v", with, resp.With)
+		}
+		if len(x.reqs) != 1 || len(f.got) != 0 || len(f.launched) != 1 {
+			t.Errorf("with %q: asked %d times, LaunchWith %v, plain %v", with, len(x.reqs), f.got, f.launched)
+		}
+	}
+}
+
+func TestStrictNotDebuggableRefusedBeforeLaunch(t *testing.T) {
+	x := newStubExtension(t, http.StatusOK, agentSpec(t))
+	f := androidInject()
+	f.notDebuggable = true
+	s := newInjectServer(t, f, map[string]*stubExtension{"a": x}, true)
+	w := serveOn(s, http.MethodPost, "/api/input?target=dev1", `{"action":"launch","package":"com.example.app","with":["a"]}`, nil)
+	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "com.example.app is not debuggable") {
+		t.Fatalf("status = %d: %s", w.Code, w.Body)
+	}
+	if len(x.reqs) != 0 || len(f.got) != 0 || len(f.launched) != 0 {
+		t.Errorf("asked %d times, LaunchWith %v, plain %v", len(x.reqs), f.got, f.launched)
+	}
+}
+
+func TestLaunchWithTraceRecordsSkips(t *testing.T) {
+	rec := launchWithTrace(map[string]any{}, []target.LaunchedExtension{
+		{Name: "a", Skipped: "declined"},
+		{Name: "b", PID: 1234, Attached: true},
+	})
+	if !reflect.DeepEqual(rec["with"], []string{"b"}) || !reflect.DeepEqual(rec["skipped"], map[string]string{"a": "declined"}) {
+		t.Errorf("trace = %v", rec)
+	}
+	if rec := launchWithTrace(map[string]any{}, nil); len(rec) != 0 {
+		t.Errorf("no extensions: trace = %v", rec)
 	}
 }

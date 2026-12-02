@@ -6881,6 +6881,9 @@
         },
         "pid": {
           "type": "integer"
+        },
+        "skipped": {
+          "type": "string"
         }
       },
       "required": [

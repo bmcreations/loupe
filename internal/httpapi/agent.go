@@ -702,13 +702,15 @@ func (s *Server) handleInput(w http.ResponseWriter, r *http.Request) {
 	if req.Action == "longPress" {
 		timeout += time.Duration(req.Ms) * time.Millisecond
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), timeout)
-	defer cancel()
 	// An Actuator method takes only a context, so a peer target reads who is
-	// acting from it.
+	// acting from it. base has no deadline: a launch hands its parts their
+	// own.
+	base := r.Context()
 	if pt, ok := t.(*target.PeerTarget); ok {
-		ctx = target.WithPeerAs(ctx, s.peerInputAs(pt, c))
+		base = target.WithPeerAs(base, s.peerInputAs(pt, c))
 	}
+	ctx, cancel := context.WithTimeout(base, timeout)
+	defer cancel()
 
 	// A zero Ms is resolved to the swipe default here, before the call, so
 	// what gets published is the duration that actually ran rather than a
@@ -721,12 +723,12 @@ func (s *Server) handleInput(w http.ResponseWriter, r *http.Request) {
 	var redaction *textRedaction
 	// extra is added to this action's trace record.
 	var extra map[string]any
-	// launched is a launch with extensions' result.
-	var launched *target.LaunchWithResult
 	// launchPID is a launch's app process ID, 0 where the target cannot tell.
 	var launchPID int
-	// relaunched is a launch with options that stopped a running process.
+	// relaunched is a launch that stopped a running process.
 	var relaunched bool
+	// launchedWith is each extension's part in a launch, skips included.
+	var launchedWith []target.LaunchedExtension
 	switch req.Action {
 	case "tap", "swipe", "text", "key", "button":
 		// All five need an Actuator: tap/swipe/text/key run one of its
@@ -886,39 +888,27 @@ func (s *Server) handleInput(w http.ResponseWriter, r *http.Request) {
 		// true for it, and an agent's launch during the hold is a 409
 		// humanHeld before anything reaches the device. Whether it can
 		// launch at all, and the names, were checked above.
-		ln := t.(target.Launcher)
-		if len(launchExts) > 0 {
-			var lerr *launchWithError
-			launched, lerr = s.launchWith(r.Context(), t.(target.LaunchInjector), t.ID(), req, launchExts, max(timeout, launchWithTimeout))
-			var res *target.LaunchResult
-			if launched != nil {
-				res = &launched.LaunchResult
-				launchPID = res.PID
+		var out launchOutcome
+		out, err = s.launchApp(base, t, req, launchExts, timeout)
+		if out.Result != nil {
+			launchPID = out.Result.PID
+		}
+		relaunched, launchedWith = out.Relaunched, out.With
+		extra = launchTrace(req.Package, req.Activity, out.Result, began)
+		launchOptionsTrace(extra, launchOptions(req), relaunched)
+		launchWithTrace(extra, launchedWith)
+		var lerr *launchWithError
+		if errors.As(err, &lerr) {
+			if req.With != nil && len(*req.With) > 0 {
+				extra["with"] = *req.With
 			}
-			extra = launchWithTrace(launchTrace(req.Package, req.Activity, res, began), *req.With, launched)
-			if lerr != nil {
-				s.traceInputWith(r, t.ID(), req.Action, c, lerr, extra)
-				if code, status, ok := launchErrCode(lerr); ok {
-					writeJSON(w, status, ErrorResponse{Error: lerr.Error(), Code: code})
-					return
-				}
-				writeJSON(w, lerr.status, ErrorResponse{Error: lerr.Error()})
+			s.traceInputWith(r, t.ID(), req.Action, c, lerr, extra)
+			if code, status, ok := launchErrCode(lerr); ok {
+				writeJSON(w, status, ErrorResponse{Error: lerr.Error(), Code: code})
 				return
 			}
-			break
-		}
-		var res *target.LaunchResult
-		opts := launchOptions(req)
-		if opts.Empty() {
-			res, err = ln.Launch(ctx, req.Package, req.Activity)
-		} else {
-			// Checked above that t takes them.
-			res, relaunched, err = t.(target.OptionLauncher).LaunchWithOptions(ctx, req.Package, req.Activity, opts)
-		}
-		extra = launchTrace(req.Package, req.Activity, res, began)
-		launchOptionsTrace(extra, opts, relaunched)
-		if res != nil {
-			launchPID = res.PID
+			writeJSON(w, lerr.status, ErrorResponse{Error: lerr.Error()})
+			return
 		}
 		if errors.Is(err, target.ErrBadLaunchName) || errors.Is(err, target.ErrBadLaunchOptions) {
 			s.traceInputWith(r, t.ID(), req.Action, c, err, extra)
@@ -1020,10 +1010,7 @@ func (s *Server) handleInput(w http.ResponseWriter, r *http.Request) {
 		s.inputs.touch(t.ID(), time.Now())
 	}
 	s.agentActed(t.ID(), req.Action, c)
-	resp := InputResponse{OK: true, Matched: matched, PID: launchPID, Relaunched: relaunched}
-	if launched != nil {
-		resp.Relaunched, resp.With = launched.Relaunched, launched.With
-	}
+	resp := InputResponse{OK: true, Matched: matched, PID: launchPID, Relaunched: relaunched, With: launchedWith}
 	writeJSON(w, http.StatusOK, resp)
 }
 
