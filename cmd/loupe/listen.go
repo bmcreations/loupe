@@ -41,3 +41,30 @@ func portOf(addr string) string {
 	}
 	return ""
 }
+
+// selfURL is where loupe's own children reach it: loopback when addr binds
+// every interface or a loopback one, else the host addr binds, since loupe
+// answers nowhere else. Over TLS, loopback is "localhost", the address
+// extensions default to; they skip the certificate check.
+func selfURL(addr string, useTLS bool) string {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return ""
+	}
+	scheme := "http"
+	if useTLS {
+		scheme = "https"
+	}
+	ip := net.ParseIP(host)
+	if host == "" || (ip != nil && ip.IsUnspecified()) || loopbackOnly(addr) {
+		switch {
+		case useTLS:
+			host = "localhost"
+		case ip == nil || ip.IsUnspecified():
+			// "localhost" binds 127.0.0.1, and every interface includes it.
+			host = "127.0.0.1"
+		}
+		// A loopback IP stays as given: [::1] binds IPv6 only.
+	}
+	return scheme + "://" + net.JoinHostPort(host, port)
+}

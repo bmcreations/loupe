@@ -30,10 +30,14 @@ type call struct {
 	cookie             *http.Cookie
 	origin             string
 	remote             string
+	header             map[string]string
 }
 
 func pdo(h http.Handler, c call) *httptest.ResponseRecorder {
 	r := httptest.NewRequest(c.method, c.path, strings.NewReader(c.body))
+	for k, v := range c.header {
+		r.Header.Set(k, v)
+	}
 	if c.auth != "" {
 		r.Header.Set("Authorization", c.auth)
 	}

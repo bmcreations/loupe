@@ -206,6 +206,11 @@ func cliSession(ctx context.Context, cmd cliCommand, g *cliGlobals, argv []strin
 		return nil, nil, nil, err
 	}
 	c.SetSession(g.session)
+	if cmd.tool == "call_extension" {
+		if wd, err := os.Getwd(); err == nil {
+			c.SetCwd(wd)
+		}
+	}
 
 	st, ct := mcp.NewInMemoryTransports()
 	ss, err := mcpserver.NewServer(c).Connect(ctx, st, nil)
@@ -597,6 +602,7 @@ usage:
   loupe <command> [args]     drive a running server
   loupe mcp                  the same commands as an MCP server on stdio
   loupe pair | sessions      pair a device, list and revoke sessions
+  loupe ext add | remove     install or remove an extension loupe runs itself
 
 commands:
 `)

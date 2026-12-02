@@ -374,3 +374,26 @@ func TestRegisterNoneIsRefused(t *testing.T) {
 		t.Error("none was registered")
 	}
 }
+
+// TestProxyPassesCwd checks that X-Loupe-Cwd from `loupe ext call` reaches
+// the extension as sent: the proxy strips only loupe's credentials.
+func TestProxyPassesCwd(t *testing.T) {
+	got := make(chan string, 1)
+	ext := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got <- r.Header.Get(HeaderCwd)
+	}))
+	defer ext.Close()
+	s := extServer()
+	registerSecret(t, s, ext.URL, "")
+	req := httptest.NewRequest(http.MethodGet, "/api/ext/liveswap/files", nil)
+	req.Header.Set("Authorization", "Bearer secret")
+	req.Header.Set(HeaderCwd, "/Users/someone/dev/app with space")
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("proxy: %d %s", rec.Code, rec.Body)
+	}
+	if cwd := <-got; cwd != "/Users/someone/dev/app with space" {
+		t.Fatalf("extension saw X-Loupe-Cwd %q", cwd)
+	}
+}

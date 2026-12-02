@@ -34,7 +34,9 @@ type Client struct {
 	// defaultTarget is -target: what a device tool drives when the call names none.
 	defaultTarget string
 	session       string
-	http          *http.Client
+	// cwd, when set, goes to extensions as X-Loupe-Cwd (SetCwd).
+	cwd  string
+	http *http.Client
 	// noFollow is http that hands back a redirect instead of following it,
 	// for call_extension: an extension's Location that starts with / names a
 	// path on loupe, outside /api/ext/{name}/.
@@ -99,6 +101,12 @@ func PlainHTTPAnswered(base *url.URL, err error) bool {
 // the next command, a new process, still holds it. With none the server keys
 // claims by agent name alone.
 func (c *Client) SetSession(s string) { c.session = s }
+
+// SetCwd sends dir as X-Loupe-Cwd on every request to an extension, so one
+// that works on files can resolve a relative path the way the caller's
+// shell would. `loupe ext call` sets it; `loupe mcp` never does, since its
+// working directory is whatever started it, not the agent's.
+func (c *Client) SetCwd(dir string) { c.cwd = dir }
 
 // SetSharedSession sends s, a session the agent also uses outside this
 // process, such as its own X-Loupe-Session over HTTP. The tools then act
@@ -232,6 +240,9 @@ func (c *Client) request(ctx context.Context, method, path string, q url.Values,
 	req.Header.Set(httpapi.HeaderAgent, c.agent)
 	if c.session != "" {
 		req.Header.Set(httpapi.HeaderSession, c.session)
+	}
+	if c.cwd != "" && strings.HasPrefix(path, "/api/ext/") {
+		req.Header.Set(httpapi.HeaderCwd, c.cwd)
 	}
 	if contentType != "" {
 		req.Header.Set("Content-Type", contentType)

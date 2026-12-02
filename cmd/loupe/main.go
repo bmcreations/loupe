@@ -13,6 +13,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -20,6 +21,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -33,6 +35,7 @@ import (
 	"github.com/bmcreations/loupe/internal/awake"
 	"github.com/bmcreations/loupe/internal/clipshare"
 	"github.com/bmcreations/loupe/internal/config"
+	"github.com/bmcreations/loupe/internal/extmgr"
 	"github.com/bmcreations/loupe/internal/httpapi"
 	"github.com/bmcreations/loupe/internal/peer"
 	"github.com/bmcreations/loupe/internal/record"
@@ -201,6 +204,14 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == "sessions" {
 		os.Exit(runSessions(os.Args[2:]))
 	}
+	// `loupe ext add` and `loupe ext remove` take the master token too: they
+	// change what loupe runs on this Mac.
+	if len(os.Args) > 2 && os.Args[1] == "ext" && os.Args[2] == "add" {
+		os.Exit(runExtAdd(os.Args[3:]))
+	}
+	if len(os.Args) > 2 && os.Args[1] == "ext" && os.Args[2] == "remove" {
+		os.Exit(runExtRemove(os.Args[3:]))
+	}
 	// Anything else that is not a flag is a CLI command against a running
 	// server. An unknown word is an error: flag.Parse would stop at it and
 	// start a server, ignoring it.
@@ -213,7 +224,7 @@ func main() {
 			cmd, rest, ok := resolveCLICommand(os.Args[1:])
 			if !ok {
 				if name == "ext" {
-					fmt.Fprintf(os.Stderr, "loupe: `loupe ext` takes list or call; `loupe help` lists them\n")
+					fmt.Fprintf(os.Stderr, "loupe: `loupe ext` takes list, call, add or remove; `loupe help` lists them\n")
 				} else {
 					fmt.Fprintf(os.Stderr, "loupe: unknown command %q; `loupe help` lists them\n", name)
 				}
@@ -848,6 +859,10 @@ func main() {
 		fmt.Println("WARNING: -no-auth: anyone who can reach this port can drive any target")
 	}
 
+	// Extensions loupe fetches, builds and runs itself. They start once the
+	// listener is up, so their registration reaches it.
+	extMgr := newExtensionManager(*addr, cfgPath, useTLS, authToken, api)
+
 	handler := api.Handler()
 
 	srv := &http.Server{
@@ -903,6 +918,15 @@ func main() {
 	api.SetHandoffURL(handoff)
 	api.SetLAN(*addr, bannerCert)
 
+	ln, err := net.Listen("tcp", *addr)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "server: %v\n", err)
+		os.Exit(1)
+	}
+	if extMgr != nil {
+		extMgr.Start(ctx)
+	}
+
 	go func() {
 		banner{
 			addr:         *addr,
@@ -917,9 +941,9 @@ func main() {
 
 		var err error
 		if useTLS {
-			err = srv.ListenAndServeTLS(*tlsCert, *tlsKey)
+			err = srv.ServeTLS(ln, *tlsCert, *tlsKey)
 		} else {
-			err = srv.ListenAndServe()
+			err = srv.Serve(ln)
 		}
 		if err != nil && !errors.Is(err, http.ErrServerClosed) {
 			fmt.Fprintf(os.Stderr, "server: %v\n", err)
@@ -942,6 +966,11 @@ func main() {
 		httpapi.StopBilledDevices(billCtx, remoteDevs, revylDevs)
 		close(billed)
 	}()
+	// Managed extensions stop before the HTTP server, so their removal on
+	// the way out still reaches it. Each gets SIGTERM, then SIGKILL after 10s.
+	if extMgr != nil {
+		extMgr.Shutdown()
+	}
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer shutdownCancel()
 	_ = srv.Shutdown(shutdownCtx)
@@ -1247,4 +1276,36 @@ func resolveSimcap(flagValue string) string {
 		return p
 	}
 	return local
+}
+
+// newExtensionManager sets up the extensions loupe fetches, builds and runs
+// itself, with their files under the cache dir by port, so two loupes on one
+// Mac keep theirs apart, and their record beside the config. It answers nil,
+// and loupe runs none, when it can't find the port or the cache dir.
+func newExtensionManager(addr, cfgPath string, useTLS bool, token string, api *httpapi.Server) *extmgr.Manager {
+	_, p, err := net.SplitHostPort(addr)
+	port, perr := strconv.Atoi(p)
+	if err != nil || perr != nil || port < 1 {
+		fmt.Fprintf(os.Stderr, "warning: managed extensions off: no port in -addr %q\n", addr)
+		return nil
+	}
+	cache, err := os.UserCacheDir()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "warning: managed extensions off: %v\n", err)
+		return nil
+	}
+	logf := func(format string, a ...any) { fmt.Fprintf(os.Stderr, format+"\n", a...) }
+	loupeURL := selfURL(addr, useTLS)
+	m := extmgr.New(extmgr.Config{
+		Paths:      extmgr.NewPaths(cache, port),
+		Store:      extmgr.Store{Path: filepath.Join(filepath.Dir(cfgPath), "managed-extensions.json")},
+		Fetcher:    &extmgr.Fetcher{Logf: logf},
+		LoupeURL:   loupeURL,
+		Token:      token,
+		Registered: api.RegisteredExtensions,
+		Deregister: api.DropExtension,
+		Logf:       logf,
+	})
+	api.SetManagedExtensions(m)
+	return m
 }

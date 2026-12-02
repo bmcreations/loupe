@@ -25,6 +25,34 @@ func TestLoopbackOnly(t *testing.T) {
 	}
 }
 
+func TestSelfURL(t *testing.T) {
+	cases := []struct {
+		addr string
+		tls  bool
+		want string
+	}{
+		{":18456", true, "https://localhost:18456"},
+		{":18456", false, "http://127.0.0.1:18456"},
+		{"0.0.0.0:8080", false, "http://127.0.0.1:8080"},
+		{"[::]:8080", true, "https://localhost:8080"},
+		{"127.0.0.1:18556", false, "http://127.0.0.1:18556"},
+		{"127.0.0.1:18556", true, "https://localhost:18556"},
+		{"localhost:8080", false, "http://127.0.0.1:8080"},
+		{"[::1]:8080", false, "http://[::1]:8080"},
+		{"[::1]:8080", true, "https://localhost:8080"},
+		// Bound to one interface, loupe answers only there.
+		{"192.168.1.5:8080", true, "https://192.168.1.5:8080"},
+		{"192.168.1.5:8080", false, "http://192.168.1.5:8080"},
+		{"[fd7a:115c:a1e0::1]:8080", true, "https://[fd7a:115c:a1e0::1]:8080"},
+		{"mac.local:8443", true, "https://mac.local:8443"},
+	}
+	for _, c := range cases {
+		if got := selfURL(c.addr, c.tls); got != c.want {
+			t.Errorf("selfURL(%q, tls %v) = %q, want %q", c.addr, c.tls, got, c.want)
+		}
+	}
+}
+
 func TestPlainHTTPRefusal(t *testing.T) {
 	cases := []struct {
 		addr          string

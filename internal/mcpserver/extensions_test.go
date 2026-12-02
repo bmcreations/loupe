@@ -1,12 +1,15 @@
 package mcpserver
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/bmcreations/loupe/internal/httpapi"
 )
 
 func TestListExtensionsPassesThroughTheServersList(t *testing.T) {
@@ -219,5 +222,44 @@ func TestFormatExtensionAnswerCutsALargeBodyAndHidesBinary(t *testing.T) {
 	}
 	if out := formatExtensionAnswer(200, http.Header{"Content-Type": {"image/png"}}, []byte{0xff, 0xfe, 0x00}); !strings.Contains(out, "3 bytes of non-text content") {
 		t.Errorf("binary: %q", out)
+	}
+}
+
+// TestMCPCallExtensionSendsNoCwd checks that `loupe mcp`, whose client never
+// has SetCwd called, sends no X-Loupe-Cwd: its working directory is wherever
+// it was started, not the agent's.
+func TestMCPCallExtensionSendsNoCwd(t *testing.T) {
+	fake := &fakeLoupe{}
+	cs, stop := connect(t, fake)
+	call(t, cs, "call_extension", map[string]any{"name": "slipway", "path": "files"})
+	stop()
+	if len(fake.heads) != 1 {
+		t.Fatalf("requests %q", fake.requests())
+	}
+	if got, ok := fake.heads[0][httpapi.HeaderCwd]; ok {
+		t.Errorf("X-Loupe-Cwd %q sent", got)
+	}
+}
+
+// TestSetCwdGoesOnlyToExtensions checks that a cwd set with SetCwd rides on
+// requests to /api/ext/ and no others.
+func TestSetCwdGoesOnlyToExtensions(t *testing.T) {
+	c, err := NewClient("http://127.0.0.1:1", "tok", "cli")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.SetCwd("/work/app")
+	for path, want := range map[string]string{
+		"/api/ext/slipway/files": "/work/app",
+		"/api/extensions":        "",
+		"/api/input":             "",
+	} {
+		req, err := c.request(context.Background(), http.MethodGet, path, nil, "", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := req.Header.Get(httpapi.HeaderCwd); got != want {
+			t.Errorf("%s: X-Loupe-Cwd %q, want %q", path, got, want)
+		}
 	}
 }

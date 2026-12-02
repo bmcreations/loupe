@@ -13,6 +13,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/bmcreations/loupe/internal/extmgr"
 )
 
 // Extensions are separate programs that talk to loupe over HTTP. One that has
@@ -44,6 +46,11 @@ var proxySecretPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{32,128}$`)
 // else on this machine that reaches its port. A client's own copy is never
 // passed on.
 const proxySecretHeader = "X-Loupe-Proxy-Secret"
+
+// HeaderCwd is the caller's working directory, which `loupe ext call` sends
+// so an extension can resolve a relative path the way the caller's shell
+// would. loupe passes it through unread.
+const HeaderCwd = "X-Loupe-Cwd"
 
 // ExtensionRequest is POST /api/extensions's body.
 type ExtensionRequest struct {
@@ -84,6 +91,9 @@ type Extension struct {
 // ExtensionsResponse is GET /api/extensions's body.
 type ExtensionsResponse struct {
 	Extensions []Extension `json:"extensions"`
+	// Managed is every extension loupe fetches, builds and runs itself,
+	// running or not. Left out when there are none.
+	Managed []extmgr.Status `json:"managed,omitempty"`
 }
 
 type registeredExtension struct {
@@ -302,7 +312,7 @@ func (x *extensionRegistry) newProxy(e *registeredExtension) *httputil.ReversePr
 func (s *Server) handleExtensions(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet, http.MethodHead:
-		writeJSON(w, http.StatusOK, ExtensionsResponse{Extensions: s.exts.list()})
+		writeJSON(w, http.StatusOK, ExtensionsResponse{Extensions: s.exts.list(), Managed: s.managedList()})
 	case http.MethodPost:
 		// Unknown fields are ignored, not refused, so an extension that sends
 		// a field a newer loupe added still registers with an older one.
