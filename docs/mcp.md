@@ -84,7 +84,10 @@ neither claims a device.
 
 The `record_*` tools wrap `/api/record` ([recording.md](recording.md)).
 `record_start` takes a target and answers the recording's `id`; the others
-take that `id`. `record_stop` with `path` also saves the MP4 there (a
+take that `id`. With `duration` (a Go duration or seconds, at most 10m),
+`record_start` waits that long, stops, and answers as `record_stop` does,
+saving to `path` when one is given; a call cancelled during the wait still
+stops the recording. `record_stop` with `path` also saves the MP4 there (a
 directory gets `<id>.mp4`) and adds `savedTo` and `savedBytes` to the answer;
 `record_save` saves a stopped recording later. `record_frames` returns the
 contact sheet as an image, with the tiles' times in milliseconds as text.
