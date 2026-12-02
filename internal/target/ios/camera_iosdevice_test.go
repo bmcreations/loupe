@@ -104,3 +104,58 @@ func TestSignPhoneShims(t *testing.T) {
 		t.Errorf("codesign fails: %v", err)
 	}
 }
+
+// The signed copies are reused while the keychain lists the same identities
+// and signed again when the list changes, without a restart: a renewed
+// certificate replaces the old one, and an identity added for another team
+// adds its copy.
+func TestPhoneShimsFollowTheKeychain(t *testing.T) {
+	oldSign, oldTeam, oldList := codesignSign, codesignTeam, listIdentities
+	t.Cleanup(func() {
+		codesignSign, codesignTeam, listIdentities = oldSign, oldTeam, oldList
+		phoneShimMu.Lock()
+		phoneShimAt = phoneShims{}
+		phoneShimMu.Unlock()
+	})
+	lib := filepath.Join(t.TempDir(), "loupecam.dylib")
+	os.WriteFile(lib, []byte("shim"), 0o644)
+	a, renewed, b := strings.Repeat("A", 40), strings.Repeat("C", 40), strings.Repeat("B", 40)
+	teams := map[string]string{a: "TEAMA00000", renewed: "TEAMA00000", b: "TEAMB00000"}
+	signs := 0
+	codesignSign = func(_ context.Context, id, path string) ([]byte, error) {
+		signs++
+		return nil, os.WriteFile(path, []byte("signed by "+id), 0o644)
+	}
+	codesignTeam = func(_ context.Context, path string) string {
+		b, _ := os.ReadFile(path)
+		return teams[strings.TrimPrefix(string(b), "signed by ")]
+	}
+	listed := []string{a}
+	listIdentities = func(context.Context) ([]string, error) { return listed, nil }
+
+	first, err := phoneShimsSigned(t.Context(), lib)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again, err := phoneShimsSigned(t.Context(), lib); err != nil || again.key != first.key || signs != 1 {
+		t.Errorf("same keychain: signed %d times, key %q then %q, %v", signs, first.key, again.key, err)
+	}
+
+	listed = []string{renewed}
+	got, err := phoneShimsSigned(t.Context(), lib)
+	if err != nil || got.ids["TEAMA00000"] != renewed || got.key == first.key {
+		t.Errorf("renewed certificate: %+v, %v", got, err)
+	}
+
+	listed = []string{renewed, b}
+	got, err = phoneShimsSigned(t.Context(), lib)
+	if err != nil || got.ids["TEAMB00000"] != b || len(got.teams) != 2 {
+		t.Errorf("identity added for another team: %+v, %v", got, err)
+	}
+
+	// No identity at all is ErrNoTeam and keeps nothing stale for later.
+	listed = nil
+	if _, err := phoneShimsSigned(t.Context(), lib); !errors.Is(err, ErrNoTeam) {
+		t.Errorf("empty keychain: %v", err)
+	}
+}

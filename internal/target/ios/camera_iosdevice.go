@@ -71,7 +71,7 @@ type phoneCam struct {
 // phoneShims is the shim built for iphoneos and signed by each local Apple
 // Development identity, one copy per team.
 type phoneShims struct {
-	key   string            // the unsigned build these were signed from
+	key   string            // the unsigned build and the identities that signed it: shimKey
 	teams map[string]string // team ID -> signed copy
 	ids   map[string]string // team ID -> the identity that signed it
 }
@@ -105,6 +105,17 @@ var (
 	phoneShimAt phoneShims
 )
 
+// listIdentities is this Mac's valid Apple Development identities, from
+// `security find-identity`, which takes about 40ms. A var so tests need no
+// keychain.
+var listIdentities = func(ctx context.Context) ([]string, error) {
+	out, err := exec.CommandContext(ctx, "security", "find-identity", "-v", "-p", "codesigning").Output()
+	if err != nil {
+		return nil, fmt.Errorf("%w: list signing identities: %v", target.ErrCameraShim, err)
+	}
+	return parseIdentities(string(out)), nil
+}
+
 // loupecamPhoneShims builds the shim for iphoneos and signs a copy with each
 // local Apple Development identity, keeping one per team.
 func loupecamPhoneShims(ctx context.Context) (phoneShims, error) {
@@ -112,21 +123,35 @@ func loupecamPhoneShims(ctx context.Context) (phoneShims, error) {
 	if err != nil {
 		return phoneShims{}, err
 	}
+	return phoneShimsSigned(ctx, lib)
+}
+
+// phoneShimsSigned is lib signed with each identity the keychain lists now.
+// The copies are reused while the list stays the same and signed again when
+// it changes, so a renewed certificate, or an identity added for another
+// team, works without restarting loupe.
+func phoneShimsSigned(ctx context.Context, lib string) (phoneShims, error) {
+	ids, err := listIdentities(ctx)
+	if err != nil {
+		return phoneShims{}, err
+	}
 	phoneShimMu.Lock()
 	defer phoneShimMu.Unlock()
-	if phoneShimAt.key == lib && len(phoneShimAt.teams) > 0 {
+	if phoneShimAt.key == shimKey(lib, ids) && len(phoneShimAt.teams) > 0 {
 		return phoneShimAt, nil
 	}
-	out, err := exec.CommandContext(ctx, "security", "find-identity", "-v", "-p", "codesigning").Output()
-	if err != nil {
-		return phoneShims{}, fmt.Errorf("%w: list signing identities: %v", target.ErrCameraShim, err)
-	}
-	shims, err := signPhoneShims(ctx, lib, parseIdentities(string(out)))
+	shims, err := signPhoneShims(ctx, lib, ids)
 	if err != nil {
 		return phoneShims{}, err
 	}
 	phoneShimAt = shims
 	return shims, nil
+}
+
+// shimKey names lib signed with ids, in any order. copyShims compares it
+// with what an app holds, so a new identity copies again too.
+func shimKey(lib string, ids []string) string {
+	return lib + "|" + strings.Join(slices.Sorted(slices.Values(ids)), ",")
 }
 
 // signPhoneShims signs a copy of lib with each of ids, keeping one per
@@ -137,7 +162,7 @@ func signPhoneShims(ctx context.Context, lib string, ids []string) (phoneShims, 
 	if len(ids) == 0 {
 		return phoneShims{}, noIdentity("this Mac's keychain has no Apple Development identity to sign a library for the phone with")
 	}
-	shims := phoneShims{key: lib, teams: map[string]string{}, ids: map[string]string{}}
+	shims := phoneShims{key: shimKey(lib, ids), teams: map[string]string{}, ids: map[string]string{}}
 	base := strings.TrimSuffix(lib, ".dylib")
 	for _, id := range ids {
 		tmp := base + "-" + id[:8] + ".dylib"
