@@ -154,8 +154,9 @@ covers the MCP server.
 ## 6. Add liveswap
 
 [liveswap](https://github.com/bmcreations/liveswap) swaps a code edit into a
-debug app running on a simulator or emulator, without a relaunch, and
-answers with a screenshot and the UI tree. It runs as a loupe extension:
+debug app running on a simulator, an emulator or a physical iPhone, without
+a relaunch, and answers with a screenshot and the UI tree. It runs as a
+loupe extension:
 
 ```sh
 loupe ext add liveswap
@@ -164,7 +165,9 @@ loupe ext add liveswap
 loupe fetches liveswap at the commit its index pins, builds it, starts it,
 and starts it again each time loupe starts. The build needs Go 1.26 and
 Python 3. For iOS, liveswap also needs Xcode with the simulator SDK, and
-`xcodegen` for an app that has only a `project.yml`. For Android it needs
+`xcodegen` for an app that has only a `project.yml`. On a physical iPhone
+the app must be development-signed, and this Mac needs an Apple Development
+identity for the team that signed it. For Android it needs
 JDK 21 and an Android SDK with build-tools and the NDK, and the app must be
 debuggable. Run `ext add` from a shell where `JAVA_HOME` and `ANDROID_HOME`
 are set: it passes them and `PATH` to liveswap, which would otherwise get
@@ -177,6 +180,17 @@ one app without it, add `-with none`:
 ```sh
 loupe launch sim:<udid> run.handset.porchlight              # loads liveswap
 loupe launch sim:<udid> run.handset.porchlight -with none   # doesn't
+```
+
+A launch that leaves out `-with` loads liveswap only when it starts the app.
+A physical iPhone takes no `relaunch`, so there a launch of a running app
+brings it to the front without liveswap, and naming liveswap restarts the
+app with it. liveswap's
+[limits](https://github.com/bmcreations/liveswap/blob/main/docs/limits.md)
+list what else differs on a phone.
+
+```sh
+loupe launch ios:<udid> run.handset.porchlight -with liveswap
 ```
 
 After an edit, call `apply` from the app's project directory. `ext call`
