@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -12,9 +13,11 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/bmcreations/loupe/internal/target"
 	"github.com/bmcreations/loupe/internal/target/android"
+	"github.com/bmcreations/loupe/internal/target/ios"
 )
 
 // injectTarget is a launchTarget that can launch with extensions, recording
@@ -44,10 +47,34 @@ func (f *injectTarget) LaunchWith(ctx context.Context, pkg, activity string, ext
 	return res, nil
 }
 
-// phoneTarget is a physical iPhone, which takes no launch injection.
-type phoneTarget struct{ injectTarget }
+// phoneTarget is a physical iPhone, whose facts name the team that signed
+// the app.
+type phoneTarget struct {
+	injectTarget
+	factsErr  error
+	factsFor  []string
+	budget    time.Duration // LaunchWithBudget
+	factsLeft time.Duration // what the facts' deadline left them
+}
 
 func (f *phoneTarget) Kind() target.Kind { return target.KindIOSDevice }
+
+func (f *phoneTarget) LaunchWithBudget() time.Duration { return f.budget }
+
+func (f *phoneTarget) AppLaunchFacts(ctx context.Context, app string) (target.LaunchFacts, error) {
+	if dl, ok := ctx.Deadline(); ok {
+		f.factsLeft = time.Until(dl)
+	}
+	f.factsFor = append(f.factsFor, app)
+	if f.factsErr != nil {
+		return target.LaunchFacts{}, f.factsErr
+	}
+	return target.LaunchFacts{Platform: target.LaunchIOSDevice, UDID: "00008140-0004583C22D8801C", IOSVersion: "27.2", Team: "2X56L589EV"}, nil
+}
+
+func phoneInject() *phoneTarget {
+	return &phoneTarget{injectTarget: injectTarget{launchTarget: launchTarget{androidTarget: androidTarget{id: "dev1"}}}}
+}
 
 // stubExtension answers /launch-spec with status and body, and records each
 // request it got.
@@ -206,9 +233,13 @@ func TestLaunchWithRefusals(t *testing.T) {
 		{name: "a target that cannot", status: http.StatusNotImplemented, launch: true,
 			target:  func() target.Target { return &launchTarget{androidTarget: androidTarget{id: "dev1"}} },
 			request: `{"action":"launch","package":"com.example.app","with":["ext"]}`, want: "cannot launch with extensions"},
-		{name: "a physical iPhone", status: http.StatusBadRequest, launch: true,
-			target:  func() target.Target { return &phoneTarget{injectTarget: *androidInject()} },
-			request: `{"action":"launch","package":"com.example.app","with":["ext"]}`, want: "launch injection is simulator-only"},
+		{name: "a Mac library on a phone", status: http.StatusBadGateway, launch: true, code: http.StatusOK,
+			target:  func() target.Target { return phoneInject() },
+			body:    `{"env":{"DYLD_INSERT_LIBRARIES":"/usr/lib/libz.dylib"}}`,
+			request: `{"action":"launch","package":"com.example.app","with":["ext"]}`, want: "is not @home/"},
+		{name: "files off a phone", status: http.StatusBadGateway, launch: true, code: http.StatusOK,
+			body:    `{"reverse":"ext-sock","marker":"Library/x"}`,
+			request: `{"action":"launch","package":"com.example.app","with":["ext"]}`, want: "physical iPhone only"},
 		{name: "extension refuses", status: http.StatusBadGateway, launch: true, code: http.StatusInternalServerError, body: "no build for\nsdk 36",
 			request: `{"action":"launch","package":"com.example.app","with":["ext"]}`, want: "extension ext: no build for sdk 36"},
 		{name: "extension redirects", status: http.StatusBadGateway, launch: true, code: http.StatusFound,
@@ -244,6 +275,10 @@ func TestLaunchWithRefusals(t *testing.T) {
 			}
 			switch f := tg.(type) {
 			case *injectTarget:
+				if len(f.got) != 0 || len(f.launched) != 0 {
+					t.Errorf("launched: with %+v, plain %v", f.got, f.launched)
+				}
+			case *phoneTarget:
 				if len(f.got) != 0 || len(f.launched) != 0 {
 					t.Errorf("launched: with %+v, plain %v", f.got, f.launched)
 				}
@@ -346,5 +381,133 @@ func TestExtensionRegistersLaunch(t *testing.T) {
 	}
 	if l := x.list(); len(l) != 1 || !l[0].Launch {
 		t.Errorf("list = %+v", l)
+	}
+}
+
+// A phone tells the extension the app's team and hands the launch the
+// extension's files and marker as it answered them.
+func TestLaunchWithOnAPhone(t *testing.T) {
+	lib := filepath.Join(t.TempDir(), "loader.dylib")
+	if err := os.WriteFile(lib, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	body, _ := json.Marshal(map[string]any{
+		"env":    map[string]string{"DYLD_INSERT_LIBRARIES": "@home/Library/stub/loader.dylib", "STUB_MARKER": "@home/Library/stub/loaded"},
+		"files":  []map[string]string{{"src": lib, "dst": "Library/stub/loader.dylib"}},
+		"marker": "Library/stub/loaded",
+	})
+	x := newStubExtension(t, http.StatusOK, string(body))
+	f := phoneInject()
+	f.budget = 4 * time.Minute
+	loaded := true
+	f.results = &target.LaunchWithResult{LaunchResult: target.LaunchResult{PID: 1234}, Relaunched: true,
+		With: []target.LaunchedExtension{{Name: "ext", PID: 1234, Loaded: &loaded}}}
+	s := newInjectServer(t, f, map[string]*stubExtension{"ext": x}, true)
+	w := serveOn(s, http.MethodPost, "/api/input?target=dev1", `{"action":"launch","package":"com.example.app","with":["ext"]}`, nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d: %s", w.Code, w.Body)
+	}
+	var asked map[string]any
+	if err := json.Unmarshal([]byte(x.bodies[0]), &asked); err != nil {
+		t.Fatal(err)
+	}
+	if asked["platform"] != "ios-device" || asked["team"] != "2X56L589EV" || asked["package"] != "com.example.app" {
+		t.Errorf("asked %v", asked)
+	}
+	if len(f.factsFor) != 1 || f.factsFor[0] != "com.example.app" {
+		t.Errorf("facts asked for %v", f.factsFor)
+	}
+	// Finding the team can launch the app twice, so the facts get the
+	// launch's budget, not an agent call's.
+	if f.factsLeft <= agentTimeout {
+		t.Errorf("facts had %v", f.factsLeft)
+	}
+	if len(f.got) != 1 || len(f.got[0]) != 1 {
+		t.Fatalf("launched with %+v", f.got)
+	}
+	e := f.got[0][0]
+	if len(e.Files) != 1 || e.Files[0] != (target.LaunchFile{Src: lib, Dst: "Library/stub/loader.dylib"}) || e.Marker != "Library/stub/loaded" {
+		t.Errorf("extension = %+v", e)
+	}
+	if !strings.Contains(w.Body.String(), `"loaded":true`) || !strings.Contains(w.Body.String(), `"relaunched":true`) {
+		t.Errorf("body = %s", w.Body)
+	}
+}
+
+// Two answers that pass alone can still collide on the phone: b's marker is
+// a's loader, which loupe would empty before the launch.
+func TestLaunchWithOnAPhoneCollidingAnswers(t *testing.T) {
+	lib := filepath.Join(t.TempDir(), "loader.dylib")
+	if err := os.WriteFile(lib, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	answer := func(dir, marker string) string {
+		b, _ := json.Marshal(map[string]any{
+			"env":    map[string]string{"DYLD_INSERT_LIBRARIES": "@home/Library/" + dir + "/loader.dylib"},
+			"files":  []map[string]string{{"src": lib, "dst": "Library/" + dir + "/loader.dylib"}},
+			"marker": marker,
+		})
+		return string(b)
+	}
+	a := newStubExtension(t, http.StatusOK, answer("a", "Library/a/loaded"))
+	b := newStubExtension(t, http.StatusOK, answer("b", "library/A/loader.dylib"))
+	f := phoneInject()
+	s := newInjectServer(t, f, map[string]*stubExtension{"a": a, "b": b}, true)
+	w := serveOn(s, http.MethodPost, "/api/input?target=dev1", `{"action":"launch","package":"com.example.app","with":["a","b"]}`, nil)
+	if w.Code != http.StatusBadGateway || !strings.Contains(w.Body.String(), "extension b: ") || !strings.Contains(w.Body.String(), "collides with extension a") {
+		t.Fatalf("status = %d: %s", w.Code, w.Body)
+	}
+	if len(f.got) != 0 {
+		t.Errorf("launched with %+v", f.got)
+	}
+}
+
+// An app dyld takes no environment for is the request's to fix, and its
+// refusal is not the camera's.
+func TestLaunchWithOnAPhoneNotDevSigned(t *testing.T) {
+	for _, where := range []string{"facts", "launch"} {
+		x := newStubExtension(t, http.StatusOK, `{"env":{"A":"b"}}`)
+		f := phoneInject()
+		if where == "facts" {
+			f.factsErr = fmt.Errorf("com.example.app: %w", ios.ErrNotDevSigned)
+		} else {
+			f.err = fmt.Errorf("com.example.app: %w", ios.ErrNotDevSigned)
+		}
+		s := newInjectServer(t, f, map[string]*stubExtension{"ext": x}, true)
+		w := serveOn(s, http.MethodPost, "/api/input?target=dev1", `{"action":"launch","package":"com.example.app","with":["ext"]}`, nil)
+		var resp ErrorResponse
+		_ = json.Unmarshal(w.Body.Bytes(), &resp)
+		if w.Code != http.StatusBadRequest || resp.Error != "com.example.app is not development-signed" || resp.Code != "" {
+			t.Errorf("%s: status %d %+v", where, w.Code, resp)
+		}
+		if where == "facts" && len(x.reqs) != 0 {
+			t.Errorf("the extension was asked")
+		}
+	}
+}
+
+// No identity to sign an extension's library with is the request's to fix
+// on this Mac: a 400 with no camera code, though the plain launch calls the
+// same error noCameraShim.
+func TestLaunchWithOnAPhoneNoTeam(t *testing.T) {
+	for _, where := range []string{"facts", "launch"} {
+		x := newStubExtension(t, http.StatusOK, `{"env":{"A":"b"}}`)
+		f := phoneInject()
+		err := fmt.Errorf("com.example.app (team ABCDE12345): %w", ios.ErrNoTeam)
+		if where == "facts" {
+			f.factsErr = err
+		} else {
+			f.err = err
+		}
+		s := newInjectServer(t, f, map[string]*stubExtension{"ext": x}, true)
+		w := serveOn(s, http.MethodPost, "/api/input?target=dev1", `{"action":"launch","package":"com.example.app","with":["ext"]}`, nil)
+		var resp ErrorResponse
+		_ = json.Unmarshal(w.Body.Bytes(), &resp)
+		if w.Code != http.StatusBadRequest || resp.Code != "" || !strings.Contains(resp.Error, "team ABCDE12345") {
+			t.Errorf("%s: status %d %+v", where, w.Code, resp)
+		}
+		if where == "facts" && len(x.reqs) != 0 {
+			t.Errorf("the extension was asked")
+		}
 	}
 }

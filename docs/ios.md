@@ -234,6 +234,18 @@ with 9001, "Remote control requires iOS 27.0".
   the shim in App Store, TestFlight and enterprise builds, the phone must be
   unlocked, and a Mac camera (`hostCamera`) answers 501
   (`docs/agent-api.md`).
+- **Launch extensions** load into a development-signed app as they do on a
+  simulator, with their files copied into the app's container and libraries
+  signed for the app's team. Loupe takes the team from its own install of
+  the app, or else finds the container and the team with two launches
+  before it asks the extensions anything. So the first launch with
+  extensions of an app loupe didn't install starts it three times. When a
+  marker comes back without the app's pid, loupe finds the container and
+  the team again and launches once more, up to three starts more. See Launch-time
+  injection in `docs/extensions.md`.
+- **App files** are `PUT` and `GET /api/app-file`: one file in an app's data
+  container, through devicectl. 1 MiB took about 0.6s each way over Wi-Fi
+  (`docs/agent-api.md`).
 - **`/api/ui`** reads the frontmost app's tree over a cable through
   `simcap-bridge`, which `make simcap` builds beside simcap (Rust, from
   simcap's `bridge` target). Over Wi-Fi it

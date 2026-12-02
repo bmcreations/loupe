@@ -78,15 +78,22 @@ func (s *Simulator) LaunchWith(ctx context.Context, bundle, activity string, ext
 }
 
 // simLaunchEnv is the SIMCTL_CHILD_ environment for a launch with the camera
-// shim (when shim is set) and exts, sorted by key. DYLD_INSERT_LIBRARIES
-// lists the shim first and then each extension's libraries in order, each
-// once. Any other key two extensions both set is an error: one of them
-// would silently lose.
+// shim (when shim is set) and exts.
 func simLaunchEnv(shim, cameraFile string, exts []target.LaunchExtension) ([]string, error) {
-	var inserts []string
+	var shims []string
 	if shim != "" {
-		inserts = append(inserts, shim)
+		shims = []string{shim}
 	}
+	return launchEnv("SIMCTL_CHILD_", shims, cameraFile, exts)
+}
+
+// launchEnv is the environment for a launch with the camera shims (when
+// any are set) and exts, each key with prefix and sorted by key.
+// DYLD_INSERT_LIBRARIES lists the shims first and then each extension's
+// libraries in order, each once. Any other key two extensions both set is
+// an error: one of them would silently lose.
+func launchEnv(prefix string, shims []string, cameraFile string, exts []target.LaunchExtension) ([]string, error) {
+	inserts := slices.Clone(shims)
 	vars := map[string]string{}
 	owner := map[string]string{}
 	if cameraFile != "" {
@@ -126,7 +133,7 @@ func simLaunchEnv(shim, cameraFile string, exts []target.LaunchExtension) ([]str
 	sort.Strings(keys)
 	env := make([]string, 0, len(keys))
 	for _, k := range keys {
-		env = append(env, "SIMCTL_CHILD_"+k+"="+vars[k])
+		env = append(env, prefix+k+"="+vars[k])
 	}
 	return env, nil
 }
