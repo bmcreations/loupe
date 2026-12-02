@@ -6740,6 +6740,16 @@
     "target.LaunchedExtension": {
       "properties": {
         "attached": {},
+        "loaded": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "name": {
           "type": "string"
         },

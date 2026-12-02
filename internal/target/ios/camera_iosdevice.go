@@ -1,7 +1,6 @@
 package ios
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -12,10 +11,8 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/bmcreations/loupe/internal/target"
@@ -50,8 +47,9 @@ const (
 	phoneCameraMarker = phoneCameraFile + ".loaded"
 )
 
-// ErrNotDevSigned is a phone app that dyld will not inject into.
-var ErrNotDevSigned = errors.New("the app is not development-signed (no get-task-allow), so iOS ignores the launch environment and the camera cannot be fed to it")
+// ErrNotDevSigned is a phone app that dyld will not inject into: neither
+// the camera nor a launch extension can reach it.
+var ErrNotDevSigned = errors.New("the app is not development-signed (no get-task-allow), so iOS ignores the launch environment loupe gives it")
 
 // ErrShimNotLoaded is a launch that went through but without the shim.
 var ErrShimNotLoaded = errors.New("the app launched without the camera shim: no local Apple Development identity matches the team that signed it")
@@ -61,6 +59,15 @@ type phoneCam struct {
 	home string // the data container's absolute path on the phone
 	libs string // the shim build whose copies are in the container
 	pid  int    // the process launched with the shim
+	// team signed the app, from its install through loupe or a probe
+	// launch; "" until one says.
+	team string
+	// url is the app bundle's file URL on the phone, which its running
+	// process's executable is under. It moves with home on a reinstall.
+	url string
+	// ranAt is when a probe launch stopped the app while it was running,
+	// so the launch that follows reports a relaunch.
+	ranAt time.Time
 }
 
 // phoneShims is the shim built for iphoneos and signed by each local Apple
@@ -68,7 +75,12 @@ type phoneCam struct {
 type phoneShims struct {
 	key   string            // the unsigned build these were signed from
 	teams map[string]string // team ID -> signed copy
+	ids   map[string]string // team ID -> the identity that signed it
 }
+
+// phoneShimsFor is loupecamPhoneShims. A var so tests need neither Xcode
+// nor a signing identity.
+var phoneShimsFor = loupecamPhoneShims
 
 // identityRE matches a line of `security find-identity -v -p codesigning`.
 var identityRE = regexp.MustCompile(`^\s*\d+\)\s+([0-9A-F]{40})\s+"Apple Development: `)
@@ -112,7 +124,7 @@ func loupecamPhoneShims(ctx context.Context) (phoneShims, error) {
 	if len(ids) == 0 {
 		return phoneShims{}, fmt.Errorf("%w: there is no Apple Development identity in the keychain to sign the camera shim with", target.ErrCameraShim)
 	}
-	shims := phoneShims{key: lib, teams: map[string]string{}}
+	shims := phoneShims{key: lib, teams: map[string]string{}, ids: map[string]string{}}
 	base := strings.TrimSuffix(lib, ".dylib")
 	for _, id := range ids {
 		tmp := base + "-" + id[:8] + ".dylib"
@@ -123,17 +135,17 @@ func loupecamPhoneShims(ctx context.Context) (phoneShims, error) {
 		if err := os.WriteFile(tmp, raw, 0o755); err != nil {
 			return phoneShims{}, err
 		}
-		if b, err := exec.CommandContext(ctx, "codesign", "-f", "-s", id, tmp).CombinedOutput(); err != nil {
+		if b, err := codesignSign(ctx, id, tmp); err != nil {
 			os.Remove(tmp)
 			return phoneShims{}, fmt.Errorf("%w: sign with %s: %v: %s", target.ErrCameraShim, id[:8], err, strings.TrimSpace(string(b)))
 		}
-		b, _ := exec.CommandContext(ctx, "codesign", "-dv", tmp).CombinedOutput()
-		m := teamRE.FindSubmatch(b)
-		if m == nil || shims.teams[string(m[1])] != "" {
+		team := codesignTeam(ctx, tmp)
+		if team == "" || shims.teams[team] != "" {
 			os.Remove(tmp)
 			continue
 		}
-		shims.teams[string(m[1])] = tmp
+		shims.teams[team] = tmp
+		shims.ids[team] = id
 	}
 	if len(shims.teams) == 0 {
 		return phoneShims{}, fmt.Errorf("%w: no identity gave a team-signed shim", target.ErrCameraShim)
@@ -144,6 +156,16 @@ func loupecamPhoneShims(ctx context.Context) (phoneShims, error) {
 
 // libName is a team's shim copy's name in the container.
 func (p phoneShims) libName(team string) string { return "Library/loupecam-" + team + ".dylib" }
+
+// paths is every team's copy's absolute path in a container at home, in
+// sortedTeams' order.
+func (p phoneShims) paths(home string) []string {
+	var out []string
+	for _, team := range p.sortedTeams() {
+		out = append(out, home+"/"+p.libName(team))
+	}
+	return out
+}
 
 // sortedTeams is the teams in a stable order.
 func (p phoneShims) sortedTeams() []string {
@@ -165,42 +187,27 @@ var homeRE = regexp.MustCompile(`dyld\[\d+\]: HOME=(/\S+)`)
 func (d *Device) phoneHome(ctx context.Context, bundle string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "xcrun", "devicectl", "device", "process", "launch",
-		"--device", d.device(), "--terminate-existing", "--console", bundle)
-	// devicectl block-buffers the console into a pipe, and a kill loses
-	// the buffer: NSUnbufferedIO makes it write each line as it comes.
-	cmd.Env = append(os.Environ(), "DEVICECTL_CHILD_DYLD_PRINT_ENV=1", "NSUnbufferedIO=YES")
-	cmd.SysProcAttr = target.ProcGroupAttr()
-	cmd.Cancel = func() error { return target.SignalGroup(cmd.Process.Pid, syscall.SIGKILL) }
-	pipe, err := cmd.StdoutPipe()
-	if err != nil {
-		return "", err
-	}
-	cmd.Stderr = cmd.Stdout
-	if err := cmd.Start(); err != nil {
-		return "", err
-	}
 	var home string
 	var said bytes.Buffer
-	sc := bufio.NewScanner(pipe)
-	for sc.Scan() {
-		l := sc.Text()
+	err := devicectlConsole(ctx, []string{"DEVICECTL_CHILD_DYLD_PRINT_ENV=1"}, func(l string) bool {
 		if m := homeRE.FindStringSubmatch(l); m != nil {
 			home = m[1]
-			break
+			return false
 		}
 		if said.Len() < 4096 {
 			said.WriteString(l + "\n")
 		}
 		// The app is up and dyld has had its say without HOME.
 		if strings.Contains(l, "Waiting for the application to terminate") {
-			go func() { time.Sleep(3 * time.Second); cancel() }()
+			go func() { time.Sleep(consoleGrace); cancel() }()
 		}
-	}
-	cancel()
-	cmd.Wait()
+		return true
+	}, "device", "process", "launch", "--device", d.device(), "--terminate-existing", "--console", bundle)
 	if home != "" {
 		return home, nil
+	}
+	if err != nil && said.Len() == 0 {
+		return "", fmt.Errorf("devicectl launch %s: %w", bundle, err)
 	}
 	if devicectlNotInstalled(said.Bytes()) {
 		return "", fmt.Errorf("%w: %s", target.ErrAppNotInstalled, bundle)
@@ -218,9 +225,9 @@ func (d *Device) phoneHome(ctx context.Context, bundle string) (string, error) {
 
 // copyToApp copies a local file into bundle's data container at rel.
 func (d *Device) copyToApp(ctx context.Context, bundle, src, rel string) error {
-	b, err := exec.CommandContext(ctx, "xcrun", "devicectl", "device", "copy", "to",
+	b, err := devicectl(ctx, nil, "device", "copy", "to",
 		"--device", d.device(), "--domain-type", "appDataContainer", "--domain-identifier", bundle,
-		"--source", src, "--destination", rel).CombinedOutput()
+		"--source", src, "--destination", rel)
 	if err != nil {
 		return fmt.Errorf("devicectl copy to %s: %v: %s", bundle, err, strings.TrimSpace(string(b)))
 	}
@@ -235,9 +242,9 @@ func (d *Device) readFromApp(ctx context.Context, bundle, rel string) ([]byte, e
 	}
 	defer os.RemoveAll(dir)
 	dst := filepath.Join(dir, "f")
-	b, err := exec.CommandContext(ctx, "xcrun", "devicectl", "device", "copy", "from",
+	b, err := devicectl(ctx, nil, "device", "copy", "from",
 		"--device", d.device(), "--domain-type", "appDataContainer", "--domain-identifier", bundle,
-		"--source", rel, "--destination", dst).CombinedOutput()
+		"--source", rel, "--destination", dst)
 	if err != nil {
 		return nil, fmt.Errorf("devicectl copy from %s: %v: %s", bundle, err, strings.TrimSpace(string(b)))
 	}
@@ -276,38 +283,58 @@ func launchPid(raw []byte) int {
 	return v.Result.Process.ProcessIdentifier
 }
 
-// runningPids is the phone's running processes' pids.
-func (d *Device) runningPids(ctx context.Context) (map[int]bool, error) {
+// phoneProc is one of the phone's running processes.
+type phoneProc struct {
+	PID        int    `json:"processIdentifier"`
+	Executable string `json:"executable"`
+}
+
+// processes is the phone's running processes.
+func (d *Device) processes(ctx context.Context) ([]phoneProc, error) {
 	dir, err := os.MkdirTemp("", "loupe-phonecam")
 	if err != nil {
 		return nil, err
 	}
 	defer os.RemoveAll(dir)
 	path := filepath.Join(dir, "p.json")
-	if b, err := exec.CommandContext(ctx, "xcrun", "devicectl", "device", "info", "processes",
-		"--device", d.device(), "-j", path).CombinedOutput(); err != nil {
+	if b, err := devicectl(ctx, nil, "device", "info", "processes",
+		"--device", d.device(), "-j", path); err != nil {
 		return nil, fmt.Errorf("devicectl processes: %v: %s", err, strings.TrimSpace(string(b)))
 	}
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
-	return parseRunningPids(raw), nil
+	return parseProcesses(raw), nil
+}
+
+// runningPids is the phone's running processes' pids.
+func (d *Device) runningPids(ctx context.Context) (map[int]bool, error) {
+	procs, err := d.processes(ctx)
+	if err != nil {
+		return nil, err
+	}
+	pids := map[int]bool{}
+	for _, p := range procs {
+		pids[p.PID] = true
+	}
+	return pids, nil
+}
+
+func parseProcesses(raw []byte) []phoneProc {
+	var v struct {
+		Result struct {
+			RunningProcesses []phoneProc `json:"runningProcesses"`
+		} `json:"result"`
+	}
+	json.Unmarshal(raw, &v)
+	return v.Result.RunningProcesses
 }
 
 func parseRunningPids(raw []byte) map[int]bool {
-	var v struct {
-		Result struct {
-			RunningProcesses []struct {
-				ProcessIdentifier int `json:"processIdentifier"`
-			} `json:"runningProcesses"`
-		} `json:"result"`
-	}
 	pids := map[int]bool{}
-	if json.Unmarshal(raw, &v) == nil {
-		for _, p := range v.Result.RunningProcesses {
-			pids[p.ProcessIdentifier] = true
-		}
+	for _, p := range parseProcesses(raw) {
+		pids[p.PID] = true
 	}
 	return pids
 }
@@ -379,7 +406,7 @@ func (d *Device) stagedCamera() string {
 func (d *Device) SetCamera(ctx context.Context, png []byte) (target.CameraApplies, error) {
 	// Built and signed now, so a missing Xcode or identity fails here
 	// rather than at the launch.
-	if _, err := loupecamPhoneShims(ctx); err != nil {
+	if _, err := phoneShimsFor(ctx); err != nil {
 		return "", err
 	}
 	path, err := target.CameraFile(d.cameraName())
@@ -452,93 +479,16 @@ func (d *Device) cameraLaunch(ctx context.Context, bundle string) (bool, error) 
 			}
 		}
 	}
-	shims, err := loupecamPhoneShims(ctx)
+	shims, err := phoneShimsFor(ctx)
 	if err != nil {
 		return true, err
 	}
-	err = d.shimLaunch(ctx, bundle, file, shims)
-	if errors.Is(err, ErrShimNotLoaded) {
-		// A reinstall moves the container, and dyld skips a path that is
-		// gone, so look for it again once.
-		d.cam(bundle).home = ""
-		err = d.shimLaunch(ctx, bundle, file, shims)
-	}
-	return true, err
-}
-
-func (d *Device) shimLaunch(ctx context.Context, bundle, file string, shims phoneShims) error {
-	c := d.cam(bundle)
-	d.camMu.Lock()
-	home, libs := c.home, c.libs
-	d.camMu.Unlock()
-	if home == "" {
-		h, err := d.phoneHome(ctx, bundle)
-		if err != nil {
-			return err
-		}
-		home, libs = h, ""
-	}
-	if libs != shims.key {
-		for _, team := range shims.sortedTeams() {
-			if err := d.copyToApp(ctx, bundle, shims.teams[team], shims.libName(team)); err != nil {
-				return err
-			}
-		}
-	}
-	d.camMu.Lock()
-	c.home, c.libs = home, shims.key
-	d.camMu.Unlock()
-	if err := d.copyToApp(ctx, bundle, file, phoneCameraFile); err != nil {
-		return err
-	}
-	empty, err := emptyFile()
+	r, err := d.appLaunchRetry(ctx, bundle, phoneLaunch{camera: file, shims: shims})
 	if err != nil {
-		return err
+		return true, err
 	}
-	if err := d.copyToApp(ctx, bundle, empty, phoneCameraMarker); err != nil {
-		return err
+	if !r.shim {
+		return true, fmt.Errorf("%s: %w", bundle, ErrShimNotLoaded)
 	}
-
-	var insert []string
-	for _, team := range shims.sortedTeams() {
-		insert = append(insert, home+"/"+shims.libName(team))
-	}
-	dir, err := os.MkdirTemp("", "loupe-phonecam")
-	if err != nil {
-		return err
-	}
-	defer os.RemoveAll(dir)
-	js := filepath.Join(dir, "launch.json")
-	cmd := exec.CommandContext(ctx, "xcrun", "devicectl", "device", "process", "launch",
-		"--device", d.device(), "--terminate-existing", "-j", js, bundle)
-	cmd.Env = append(os.Environ(),
-		"DEVICECTL_CHILD_DYLD_INSERT_LIBRARIES="+strings.Join(insert, ":"),
-		"DEVICECTL_CHILD_LOUPE_CAMERA_FILE="+phoneCameraFile,
-	)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		if devicectlNotInstalled(out) {
-			return fmt.Errorf("%w: %s", target.ErrAppNotInstalled, bundle)
-		}
-		return fmt.Errorf("devicectl launch %s: %w: %s", bundle, err, strings.TrimSpace(string(out)))
-	}
-	raw, _ := os.ReadFile(js)
-	pid := launchPid(raw)
-
-	// The shim writes its marker before the app's main runs, so it is
-	// there by the time devicectl answers; one retry covers a slow start.
-	var got []byte
-	for i := 0; i < 2; i++ {
-		got, _ = d.readFromApp(ctx, bundle, phoneCameraMarker)
-		if len(bytes.TrimSpace(got)) > 0 {
-			break
-		}
-		time.Sleep(time.Second)
-	}
-	if n, _ := strconv.Atoi(string(bytes.TrimSpace(got))); n == 0 || (pid != 0 && n != pid) {
-		return fmt.Errorf("%s: %w", bundle, ErrShimNotLoaded)
-	}
-	d.camMu.Lock()
-	c.pid = pid
-	d.camMu.Unlock()
-	return nil
+	return true, nil
 }

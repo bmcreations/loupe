@@ -897,7 +897,7 @@ func (s *Server) handleInput(w http.ResponseWriter, r *http.Request) {
 			extra = launchWithTrace(launchTrace(req.Package, req.Activity, res, began), req.With, launched)
 			if lerr != nil {
 				s.traceInputWith(r, t.ID(), req.Action, c, lerr, extra)
-				if code, status, ok := launchErrCode(lerr); ok {
+				if code, status, ok := launchErrCode(lerr); ok && !lerr.plain {
 					writeJSON(w, status, ErrorResponse{Error: lerr.Error(), Code: code})
 					return
 				}
