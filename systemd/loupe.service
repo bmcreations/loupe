@@ -1,0 +1,45 @@
+# The Linux counterpart of launchd/dev.bmcreations.loupe.plist, installed by
+# `make agent-install` as a systemd user unit. __ROOT__ is the checkout.
+[Unit]
+Description=loupe device streaming server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# systemd runs the supervisor, not the server. The supervisor runs a copy of
+# ./loupe so the binary stays replaceable while the server is up, and
+# restarts the server itself.
+ExecStart=/bin/bash "__ROOT__/loupe-supervisor.sh"
+WorkingDirectory=__ROOT__
+
+# The backstop for the supervisor process going away, as KeepAlive and
+# ThrottleInterval are in the plist.
+Restart=always
+RestartSec=10
+
+# How long systemd waits after SIGTERM before SIGKILL. loupe's exit stops
+# cloud devices (Revyl, Firebase) on a 10 s budget, then closes sessions and
+# recordings; the supervisor gives it STOP_GRACE (25 s) of this.
+TimeoutStopSec=30
+
+# Stop signals only the supervisor, which stops the server. An emulator runs
+# in its own session so that a restart leaves it up, as it does under launchd,
+# but it is still in this unit's cgroup: the default control-group mode would
+# kill it on every stop and restart. The journal then names each emulator
+# process as remaining after a stop and as left over at the next start; both
+# lines are expected.
+KillMode=process
+
+# Files the supervisor and the server create are the owner's alone. systemd
+# opens the log itself, so the supervisor chmods loupe-run.log at start.
+UMask=0077
+StandardOutput=append:__ROOT__/loupe-run.log
+StandardError=append:__ROOT__/loupe-run.log
+
+# adb is found on PATH only, so the SDK's platform-tools is on it. An SDK
+# somewhere else goes in a drop-in (`systemctl --user edit loupe`) that sets
+# ANDROID_HOME and this PATH to match.
+Environment=PATH=%h/Android/Sdk/platform-tools:/usr/local/bin:/usr/local/go/bin:/usr/bin:/bin:/usr/sbin:/sbin
+
+[Install]
+WantedBy=default.target

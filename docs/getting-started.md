@@ -6,9 +6,9 @@ starts, so stop at the first that fails.
 
 ## What you need
 
-- **A Mac.** The Windows binary from `make dist` compiles, but running
-  loupe on Windows is not supported. iOS simulators, the launchd service and
-  keeping the Mac awake are macOS only.
+- **A Mac, or a Linux host for Android only** ([On Linux](#on-linux)).
+  iOS simulators and iPhones need a Mac. The Windows binary from
+  `make dist` compiles, but running loupe on Windows is not supported.
 - **Go 1.26**, per `go.mod`. Nothing else is needed to build: the
   scrcpy-server jar and the Compose inspector agent are embedded, and the
   web client has no build step.
@@ -210,6 +210,45 @@ directory, so the path names the project:
 
 `loupe ext remove liveswap` stops it and deletes loupe's copy. liveswap's
 README covers which edits it can swap and what each answer means.
+
+## On Linux
+
+loupe runs on Linux for Android phones and AVDs. iOS needs a Mac
+([#116](https://github.com/bmcreations/loupe/issues/116)). The steps above
+hold, with these differences:
+
+- **The SDK.** loupe looks in `ANDROID_HOME`, `ANDROID_SDK_ROOT`, then
+  `~/Android/Sdk`, and finds adb on PATH. Google ships the emulator for
+  x86_64 Linux only, and it needs KVM: your user must be able to open
+  `/dev/kvm`, usually through the `kvm` group.
+- **No display.** With neither `DISPLAY` nor `WAYLAND_DISPLAY` set, as on a
+  server or under the service, loupe boots emulators with
+  `-gpu swiftshader_indirect` and `QT_QPA_PLATFORM=offscreen`. On a GitHub
+  ubuntu-latest runner, the emulator's default window system exited at once
+  there, and `-gpu host` failed with "Could not initialize emulated
+  framebuffer". swiftshader renders on the CPU. An explicit `-gpu` still
+  wins.
+- **Step 3.** `tailscale cert` run as your own user needs
+  `sudo tailscale set --operator=$USER` once; tailscaled otherwise answers
+  "Access denied".
+- **Step 4.** `make agent-install` writes a systemd user unit,
+  `~/.config/systemd/user/loupe.service`, from `systemd/loupe.service` and
+  starts it, and the other `make agent-*` targets drive it through
+  `systemctl --user`. A user unit stops when you log out and does not start
+  at boot unless linger is on: `sudo loginctl enable-linger $USER`. The unit
+  puts `~/Android/Sdk/platform-tools` on PATH. For an SDK elsewhere, or to
+  give the server a display, run `systemctl --user edit loupe` and set
+  `ANDROID_HOME`, `PATH` or `DISPLAY` there. The token is in
+  `~/.cache/loupe/token`.
+- **Emulators outlive a restart.** The unit stops only the supervisor
+  (`KillMode=process`), so an emulator stays up across `make agent-restart`
+  as it does under launchd. `make agent-uninstall` leaves running emulators
+  up too. The journal names each emulator process as "remains running" after
+  a stop and "Found left-over process" at the next start, with a hint about
+  unclean termination; with this mode both are expected.
+- **Sleep.** loupe asks logind not to sleep while anyone is watching
+  ([Sleep](architecture.md#sleep)). polkit can refuse that; loupe then warns
+  once and carries on.
 
 ## Next
 

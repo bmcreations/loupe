@@ -1,5 +1,6 @@
 #!/bin/bash
-# Supervise the loupe server under launchd.
+# Supervise the loupe server under launchd, or under a systemd user unit on
+# Linux (systemd/loupe.service).
 #
 # Two things make this more than a `while true` wrapper:
 #
@@ -12,9 +13,10 @@
 #      changes. That is the other half of the same idea: rebuilding is the
 #      deploy step, and nothing else has to be run by hand.
 #
-# launchd owns "start at login" and is the backstop if this script itself dies.
-# The restart-on-crash loop lives here, because launchd's ThrottleInterval is a
-# blunt 10s and this can be smarter about why the child went away.
+# launchd or systemd owns "start at login" and is the backstop if this script
+# itself dies. The restart-on-crash loop lives here, because their restart
+# delay (ThrottleInterval, RestartSec) is a blunt 10s and this can be smarter
+# about why the child went away.
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -30,6 +32,18 @@ find_tailscale() {
   return 1
 }
 
+# Self.DNSName from `tailscale status --json` on stdin. plutil is macOS's;
+# Linux has jq or python3 instead.
+self_dns_name() {
+  if command -v plutil >/dev/null 2>&1; then
+    plutil -extract Self.DNSName raw -o - -
+  elif command -v jq >/dev/null 2>&1; then
+    jq -r '.Self.DNSName // empty'
+  else
+    python3 -I -c 'import json, sys; print(json.load(sys.stdin).get("Self", {}).get("DNSName", ""))'
+  fi
+}
+
 # The tailnet name the cert is issued for: LOUPE_TS_HOSTNAME, else the name
 # of a cert already issued here, else this machine's name as tailscale reports
 # it, else a placeholder to replace. Asking tailscale lets a fresh checkout or
@@ -42,7 +56,7 @@ if [ -z "$HOSTNAME_TS" ]; then
   done
 fi
 if [ -z "$HOSTNAME_TS" ] && ts_cli="$(find_tailscale)"; then
-  HOSTNAME_TS="$("$ts_cli" status --json 2>/dev/null | plutil -extract Self.DNSName raw -o - - 2>/dev/null)"
+  HOSTNAME_TS="$("$ts_cli" status --json 2>/dev/null | self_dns_name 2>/dev/null)"
   HOSTNAME_TS="${HOSTNAME_TS%.}"
 fi
 HOSTNAME_TS="${HOSTNAME_TS:-my-mac.tailnet-0000.ts.net}"
@@ -60,16 +74,17 @@ FAST_EXIT=15       # a child gone sooner than this counts as a crash loop
 BACKOFF_MAX=60
 # Seconds loupe gets to exit after SIGTERM before it is SIGKILLed. Exit stops
 # cloud devices that bill until stopped (internal/httpapi/exit.go), so this has
-# to cover that budget, and it has to fit inside the plist's ExitTimeOut (30 s):
-# launchd's TERM reaches loupe only once the current `sleep $POLL` ends, up to
-# POLL seconds later, and launchd kills this script when ExitTimeOut runs out.
+# to cover that budget, and it has to fit inside the plist's ExitTimeOut and
+# the unit's TimeoutStopSec (both 30 s): the service manager's TERM reaches
+# loupe only once the current `sleep $POLL` ends, up to POLL seconds later, and
+# the manager kills this script when that timeout runs out.
 STOP_GRACE=25
 
 log() { printf '%s loupe-supervisor: %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*"; }
 
-# The run log and the traces are the owner's alone. launchd opens
-# loupe-run.log before this script runs, with its own umask, so the plist
-# cannot set that file's mode; it is tightened here instead, along with traces
+# The run log and the traces are the owner's alone. launchd or systemd opens
+# loupe-run.log before this script runs, with its own umask, so the plist or
+# unit cannot set that file's mode; it is tightened here instead, along with traces
 # an older build left 0644, which can hold the token in cleartext. New traces
 # are 0600 from trace.Open, and rotate_trace's mv keeps that.
 chmod 600 "$ROOT/loupe-run.log" "$ROOT"/loupe-trace*.jsonl* 2>/dev/null
@@ -95,7 +110,11 @@ trap 'log "supervisor exiting"; stop_child; exit 0' INT TERM
 trap 'stop_child' EXIT
 
 # ------------------------------------------------------------------- binary
-sha_of() { [ -f "$1" ] || return 1; shasum -a 256 "$1" 2>/dev/null | awk '{print $1}'; }
+if command -v shasum >/dev/null 2>&1; then
+  sha_of() { [ -f "$1" ] || return 1; shasum -a 256 "$1" 2>/dev/null | awk '{print $1}'; }
+else
+  sha_of() { [ -f "$1" ] || return 1; sha256sum "$1" 2>/dev/null | awk '{print $1}'; }
+fi
 
 # `go build` writes its output in place, so a hash read mid-build can catch a
 # partial file. Require the same hash twice before trusting it.
@@ -129,7 +148,16 @@ ensure_cert() {
 # socket whose REMOTE port is $PORT, so an open browser viewer (a WebKit
 # networking process with UDP sockets to :18456) read as a holder and stalled
 # every restart for the full 15 seconds.
+#
+# A Linux host without lsof uses ss, whose sport filter matches the local port
+# only. ss names no pid for another user's socket, so that holder prints as "?".
 port_holders() {
+  if ! command -v lsof >/dev/null 2>&1; then
+    ss -Hlntup "sport = :$PORT" 2>/dev/null | awk '
+      match($0, /pid=[0-9]+/) { print substr($0, RSTART + 4, RLENGTH - 4); next }
+      { print "?" }' | sort -u
+    return
+  fi
   {
     lsof -nP -t -iTCP:"$PORT" -sTCP:LISTEN
     lsof -nP -iUDP:"$PORT" -Fpn | awk -v port=":$PORT" '
