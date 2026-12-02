@@ -63,7 +63,9 @@ the server.
   answer; it does not vet the code. On a simulator and on Android loupe
   picks the device paths itself. On a phone the extension picks them: each
   file's `dst` may name any path in the app's data container except loupe's
-  camera files, and the copy replaces what is there, app data included.
+  camera files, and the copy replaces what is there, app data included. Its
+  `marker` is a path in the container too, which loupe empties before the
+  launch.
   Files a launch copied stay in the container, where `GET /api/app-file` can
   read them back. See Launch-time injection in [extensions.md](extensions.md).
 - **`/api/app-file` takes no claim.** A token holder can read and overwrite
