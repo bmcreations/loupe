@@ -24,14 +24,46 @@ import (
 
 // injectTarget is a launchTarget that can launch with extensions, recording
 // what it was handed.
-type injectTarget struct {
+// injectCore is what every target that launches with extensions has:
+// facts and LaunchWith.
+type injectCore struct {
 	launchTarget
 	facts    target.LaunchFacts
 	factsErr error
 	err      error
 	got      [][]target.LaunchExtension
 	results  *target.LaunchWithResult
-	gotOpts  []target.LaunchOptions
+	// log is Terminate and LaunchWith, in the order they ran.
+	log        []string
+	factsCalls int
+}
+
+func (f *injectCore) LaunchFacts(context.Context) (target.LaunchFacts, error) {
+	f.factsCalls++
+	return f.facts, f.factsErr
+}
+
+func (f *injectCore) LaunchWith(ctx context.Context, pkg, activity string, exts []target.LaunchExtension) (*target.LaunchWithResult, error) {
+	f.got = append(f.got, exts)
+	f.log = append(f.log, "launchWith "+pkg)
+	if f.err != nil {
+		return nil, f.err
+	}
+	if f.results != nil {
+		return f.results, nil
+	}
+	res := &target.LaunchWithResult{LaunchResult: target.LaunchResult{Activity: pkg + "/.Main"}}
+	for _, e := range exts {
+		res.With = append(res.With, target.LaunchedExtension{Name: e.Name, PID: 1234, Attached: true})
+	}
+	return res, nil
+}
+
+// injectTarget is an Android target: injectCore with run-as's checks,
+// Terminate and launch options.
+type injectTarget struct {
+	injectCore
+	gotOpts []target.LaunchOptions
 
 	// pid is AppPID's answer, 0 for an app that is not running; pidErr
 	// replaces it.
@@ -43,15 +75,8 @@ type injectTarget struct {
 	// terminated lists Terminate's apps; termErr fails Terminate.
 	terminated []string
 	termErr    error
-	// log is Terminate and LaunchWith, in the order they ran.
-	log []string
 
-	pidCalls, debugCalls, factsCalls int
-}
-
-func (f *injectTarget) LaunchFacts(context.Context) (target.LaunchFacts, error) {
-	f.factsCalls++
-	return f.facts, f.factsErr
+	pidCalls, debugCalls int
 }
 
 func (f *injectTarget) AppPID(_ context.Context, app string) (int, error) {
@@ -76,22 +101,6 @@ func (f *injectTarget) Terminate(_ context.Context, app string) error {
 	return f.termErr
 }
 
-func (f *injectTarget) LaunchWith(ctx context.Context, pkg, activity string, exts []target.LaunchExtension) (*target.LaunchWithResult, error) {
-	f.got = append(f.got, exts)
-	f.log = append(f.log, "launchWith "+pkg)
-	if f.err != nil {
-		return nil, f.err
-	}
-	if f.results != nil {
-		return f.results, nil
-	}
-	res := &target.LaunchWithResult{LaunchResult: target.LaunchResult{Activity: pkg + "/.Main"}}
-	for _, e := range exts {
-		res.With = append(res.With, target.LaunchedExtension{Name: e.Name, PID: 1234, Attached: true})
-	}
-	return res, nil
-}
-
 func (f *injectTarget) CheckLaunchOptions(o target.LaunchOptions) error { return o.Check() }
 
 func (f *injectTarget) LaunchWithOptions(ctx context.Context, pkg, activity string, o target.LaunchOptions) (*target.LaunchResult, bool, error) {
@@ -100,13 +109,29 @@ func (f *injectTarget) LaunchWithOptions(ctx context.Context, pkg, activity stri
 }
 
 // phoneTarget is a physical iPhone, whose facts name the team that signed
-// the app.
+// the app. Like the real one, it has no pid lookup, run-as check,
+// Terminate or launch options: it tells whether the app runs with
+// AppRunning.
 type phoneTarget struct {
-	injectTarget
+	injectCore
 	factsErr  error
 	factsFor  []string
 	budget    time.Duration // LaunchWithBudget
 	factsLeft time.Duration // what the facts' deadline left them
+	// running and runErr are AppRunning's answer; runLeft is what its
+	// deadline left it.
+	running  bool
+	runErr   error
+	runCalls int
+	runLeft  time.Duration
+}
+
+func (f *phoneTarget) AppRunning(ctx context.Context, app string) (bool, error) {
+	if dl, ok := ctx.Deadline(); ok {
+		f.runLeft = time.Until(dl)
+	}
+	f.runCalls++
+	return f.running, f.runErr
 }
 
 func (f *phoneTarget) Kind() target.Kind { return target.KindIOSDevice }
@@ -125,7 +150,7 @@ func (f *phoneTarget) AppLaunchFacts(ctx context.Context, app string) (target.La
 }
 
 func phoneInject() *phoneTarget {
-	return &phoneTarget{injectTarget: injectTarget{launchTarget: launchTarget{androidTarget: androidTarget{id: "dev1"}}}}
+	return &phoneTarget{injectCore: injectCore{launchTarget: launchTarget{androidTarget: androidTarget{id: "dev1"}}}}
 }
 
 // stubExtension answers /launch-spec with status and body, and records each
@@ -196,10 +221,10 @@ func newInjectServer(t *testing.T, f target.Target, exts map[string]*stubExtensi
 }
 
 func androidInject() *injectTarget {
-	return &injectTarget{
+	return &injectTarget{injectCore: injectCore{
 		launchTarget: launchTarget{androidTarget: androidTarget{id: "dev1"}},
 		facts:        target.LaunchFacts{Platform: target.LaunchAndroid, ABI: "arm64-v8a", SDK: 36},
-	}
+	}}
 }
 
 func TestLaunchWithAsksTheExtensionAndLaunches(t *testing.T) {
@@ -508,7 +533,7 @@ func launchAnswer(t *testing.T, s *Server, extra string) InputResponse {
 }
 
 // gotNames is the names of the extensions LaunchWith was handed, per call.
-func gotNames(f *injectTarget) [][]string {
+func (f *injectCore) gotNames() [][]string {
 	var out [][]string
 	for _, exts := range f.got {
 		var names []string
@@ -544,7 +569,7 @@ func TestDefaultInjectsEveryLaunchExtension(t *testing.T) {
 		t.Fatal(err)
 	}
 	resp := launchAnswer(t, s, "")
-	if got := gotNames(f); len(got) != 1 || strings.Join(got[0], ",") != "a,b" {
+	if got := f.gotNames(); len(got) != 1 || strings.Join(got[0], ",") != "a,b" {
 		t.Fatalf("LaunchWith got %v, want [[a b]]", got)
 	}
 	if len(c.reqs) != 0 || len(f.launched) != 0 {
@@ -649,13 +674,6 @@ func TestDefaultSkipsTargetWithoutInjector(t *testing.T) {
 	if len(x.reqs) != 0 || len(f.launched) != 1 {
 		t.Errorf("asked %d times, plain %v", len(x.reqs), f.launched)
 	}
-	// A physical iPhone is a LaunchInjector that takes no injection.
-	p := &phoneTarget{injectTarget: *androidInject()}
-	s = newInjectServer(t, p, map[string]*stubExtension{"a": x}, true)
-	resp = launchAnswer(t, s, "")
-	if got := skipsOnly(t, resp.With); got["a"] != "target cannot load extensions" {
-		t.Errorf("iPhone: with = %+v", resp.With)
-	}
 }
 
 func TestDefaultSkipsFailingSpec(t *testing.T) {
@@ -664,7 +682,7 @@ func TestDefaultSkipsFailingSpec(t *testing.T) {
 	f := androidInject()
 	s := newInjectServer(t, f, map[string]*stubExtension{"a": a, "b": b}, true)
 	resp := launchAnswer(t, s, "")
-	if got := gotNames(f); len(got) != 1 || strings.Join(got[0], ",") != "b" {
+	if got := f.gotNames(); len(got) != 1 || strings.Join(got[0], ",") != "b" {
 		t.Fatalf("LaunchWith got %v, want [[b]]", got)
 	}
 	if len(resp.With) != 2 || resp.With[0].Name != "a" || resp.With[0].Skipped != "warming up" ||
@@ -1041,5 +1059,144 @@ func TestLaunchWithOnAPhoneNoTeam(t *testing.T) {
 		if where == "facts" && len(x.reqs) != 0 {
 			t.Errorf("the extension was asked")
 		}
+	}
+}
+
+// phoneAnswer is a phone extension's answer: a loader copied into the
+// container under dir, and its marker.
+func phoneAnswer(t *testing.T, dir, marker string) string {
+	t.Helper()
+	lib := filepath.Join(t.TempDir(), "loader.dylib")
+	if err := os.WriteFile(lib, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := json.Marshal(map[string]any{
+		"env":    map[string]string{"DYLD_INSERT_LIBRARIES": "@home/Library/" + dir + "/loader.dylib"},
+		"files":  []map[string]string{{"src": lib, "dst": "Library/" + dir + "/loader.dylib"}},
+		"marker": marker,
+	})
+	return string(b)
+}
+
+func TestDefaultOnAPhoneInjects(t *testing.T) {
+	x := newStubExtension(t, http.StatusOK, phoneAnswer(t, "ext", "Library/ext/loaded"))
+	f := phoneInject()
+	s := newInjectServer(t, f, map[string]*stubExtension{"ext": x}, true)
+	resp := launchAnswer(t, s, "")
+	if f.runCalls != 1 {
+		t.Errorf("AppRunning called %d times", f.runCalls)
+	}
+	// Two devicectl calls can wait out a wake, which agentTimeout would cut.
+	if f.runLeft <= agentTimeout {
+		t.Errorf("the running check had %v", f.runLeft)
+	}
+	var asked map[string]any
+	if len(x.bodies) != 1 || json.Unmarshal([]byte(x.bodies[0]), &asked) != nil || asked["team"] != "2X56L589EV" {
+		t.Fatalf("asked %v", x.bodies)
+	}
+	if got := f.gotNames(); len(got) != 1 || strings.Join(got[0], ",") != "ext" {
+		t.Errorf("LaunchWith got %v", got)
+	}
+	if len(f.launched) != 0 {
+		t.Errorf("plain launches %v", f.launched)
+	}
+	if len(resp.With) != 1 || resp.With[0].Name != "ext" || resp.With[0].Skipped != "" {
+		t.Errorf("with = %+v", resp.With)
+	}
+}
+
+// Loading an extension into a running app would restart it, which a launch
+// naming no extension does not ask for. A phone takes no relaunch, so the
+// reason names the launch that does.
+func TestDefaultOnAPhoneSkipsRunningApp(t *testing.T) {
+	x := newStubExtension(t, http.StatusOK, phoneAnswer(t, "ext", "Library/ext/loaded"))
+	f := phoneInject()
+	f.running = true
+	s := newInjectServer(t, f, map[string]*stubExtension{"ext": x}, true)
+	resp := launchAnswer(t, s, "")
+	if got := skipsOnly(t, resp.With); got["ext"] != "app is running; name the extension in with to restart the app with it" {
+		t.Errorf("with = %+v", resp.With)
+	}
+	if len(f.factsFor) != 0 || len(x.reqs) != 0 || len(f.got) != 0 || len(f.launched) != 1 {
+		t.Errorf("facts %v, asked %d, launched with %v, plain %v", f.factsFor, len(x.reqs), f.got, f.launched)
+	}
+	w := serveOn(s, http.MethodPost, "/api/input?target=dev1", `{"action":"launch","package":"com.example.app","relaunch":true}`, nil)
+	if w.Code != http.StatusNotImplemented {
+		t.Errorf("relaunch on a phone: status = %d: %s", w.Code, w.Body)
+	}
+}
+
+func TestDefaultOnAPhoneSkipsOnRunningCheckError(t *testing.T) {
+	x := newStubExtension(t, http.StatusOK, phoneAnswer(t, "ext", "Library/ext/loaded"))
+	f := phoneInject()
+	f.runErr = errors.New("devicectl apps: device locked")
+	s := newInjectServer(t, f, map[string]*stubExtension{"ext": x}, true)
+	resp := launchAnswer(t, s, "")
+	if got := skipsOnly(t, resp.With); got["ext"] != "devicectl apps: device locked" {
+		t.Errorf("with = %+v", resp.With)
+	}
+	if len(f.factsFor) != 0 || len(x.reqs) != 0 || len(f.launched) != 1 {
+		t.Errorf("facts %v, asked %d, plain %v", f.factsFor, len(x.reqs), f.launched)
+	}
+}
+
+func TestDefaultOnAPhoneNoLaunchExtensionChecksNothing(t *testing.T) {
+	x := newStubExtension(t, http.StatusOK, phoneAnswer(t, "ext", "Library/ext/loaded"))
+	f := phoneInject()
+	s := newInjectServer(t, f, map[string]*stubExtension{"ext": x}, false)
+	resp := launchAnswer(t, s, "")
+	if f.runCalls != 0 || len(f.factsFor) != 0 || len(x.reqs) != 0 || len(resp.With) != 0 || len(f.launched) != 1 {
+		t.Errorf("running checks %d, facts %v, asked %d, with %+v, plain %v", f.runCalls, f.factsFor, len(x.reqs), resp.With, f.launched)
+	}
+}
+
+// An app that can take no extension launches without them, whether the
+// facts find it or the phone's launch does, in the words a launch naming
+// the extension is refused with.
+func TestDefaultOnAPhoneAppTakesNone(t *testing.T) {
+	for _, tc := range []struct {
+		name, want string
+		err        error
+	}{
+		{"not dev-signed", "com.example.app is not development-signed", fmt.Errorf("com.example.app: %w", ios.ErrNotDevSigned)},
+		{"no team", "team ABCDE12345", fmt.Errorf("com.example.app (team ABCDE12345): %w", ios.ErrNoTeam)},
+	} {
+		for _, where := range []string{"facts", "launch"} {
+			x := newStubExtension(t, http.StatusOK, phoneAnswer(t, "ext", "Library/ext/loaded"))
+			f := phoneInject()
+			if where == "facts" {
+				f.factsErr = tc.err
+			} else {
+				f.err = tc.err
+			}
+			s := newInjectServer(t, f, map[string]*stubExtension{"ext": x}, true)
+			resp := launchAnswer(t, s, "")
+			if got := skipsOnly(t, resp.With); !strings.Contains(got["ext"], tc.want) {
+				t.Errorf("%s, %s: with = %+v", tc.name, where, resp.With)
+			}
+			if len(f.launched) != 1 {
+				t.Errorf("%s, %s: plain launches %v", tc.name, where, f.launched)
+			}
+			if where == "facts" && (len(x.reqs) != 0 || len(f.got) != 0) {
+				t.Errorf("%s, %s: asked %d, launched with %v", tc.name, where, len(x.reqs), f.got)
+			}
+		}
+	}
+}
+
+// Answers that collide on the phone are skipped, not a 502, on a launch
+// that named neither.
+func TestDefaultOnAPhoneCollidingAnswersLaunchPlain(t *testing.T) {
+	a := newStubExtension(t, http.StatusOK, phoneAnswer(t, "a", "Library/a/loaded"))
+	b := newStubExtension(t, http.StatusOK, phoneAnswer(t, "b", "library/A/loader.dylib"))
+	f := phoneInject()
+	s := newInjectServer(t, f, map[string]*stubExtension{"a": a, "b": b}, true)
+	resp := launchAnswer(t, s, "")
+	got := skipsOnly(t, resp.With)
+	if len(got) != 2 || !strings.Contains(got["a"], "collides with extension a") || got["a"] != got["b"] {
+		t.Errorf("with = %+v", resp.With)
+	}
+	if len(f.got) != 0 || len(f.launched) != 1 {
+		t.Errorf("launched with %v, plain %v", f.got, f.launched)
 	}
 }

@@ -147,6 +147,9 @@ const (
 	skipArgsEnv       = "launch has args or env"
 	skipRunning       = "app is running; relaunch to load it"
 	skipNotDebuggable = "app is not debuggable"
+	// A phone takes no relaunch, but a launch naming the extension
+	// restarts the app.
+	skipRunningNamed = "app is running; name the extension in with to restart the app with it"
 )
 
 // errDeclined is an extension's 204 to /launch-spec: it has nothing for
@@ -178,7 +181,7 @@ func launchSpecs(ctx context.Context, t target.LaunchInjector, id, pkg string, e
 		if strict {
 			return nil, nil, launchTargetError(pkg, err)
 		}
-		return nil, skipAll(exts, err.Error()), nil
+		return nil, skipAll(exts, launchTargetError(pkg, err).Error()), nil
 	}
 	body, err := json.Marshal(launchSpecRequest{
 		Target: id, Platform: facts.Platform, Package: pkg,
@@ -371,16 +374,23 @@ func (s *Server) launchApp(ctx context.Context, t target.Target, req InputReques
 			}
 		}
 		res, lerr := launchWith(ctx, t.(target.LaunchInjector), req, specs, max(timeout, launchWithTimeout))
-		out.Relaunched = stopped
-		if res != nil {
-			out.Result, out.Relaunched = &res.LaunchResult, res.Relaunched || stopped
-			out.With = res.With
+		if lerr == nil || !lerr.plain || strict {
+			out.Relaunched = stopped
+			if res != nil {
+				out.Result, out.Relaunched = &res.LaunchResult, res.Relaunched || stopped
+				out.With = res.With
+			}
+			out.With = byName(append(out.With, skips...))
+			if lerr != nil {
+				return out, lerr
+			}
+			return out, nil
 		}
-		out.With = byName(append(out.With, skips...))
-		if lerr != nil {
-			return out, lerr
+		// The app can take none of them, which a phone may find only at
+		// the launch: launch it without them, as a check before would have.
+		for _, le := range specs {
+			skips = append(skips, target.LaunchedExtension{Name: le.Name, Skipped: lerr.Error()})
 		}
-		return out, nil
 	}
 	out.With = byName(skips)
 	dctx, cancel := context.WithTimeout(ctx, timeout)
@@ -431,16 +441,22 @@ func (s *Server) defaultLaunchExtensions(ctx context.Context, t target.Target, r
 	if len(exts) == 0 {
 		return nil, nil
 	}
-	if _, ok := t.(target.LaunchInjector); !ok || t.Kind() == target.KindIOSDevice {
+	if _, ok := t.(target.LaunchInjector); !ok {
 		return nil, skipAll(exts, skipNoInjector)
 	}
 	if len(req.Args) > 0 || len(req.Env) > 0 {
 		return nil, skipAll(exts, skipArgsEnv)
 	}
-	cctx, cancel := context.WithTimeout(ctx, agentTimeout)
+	timeout := agentTimeout
+	if t.Kind() == target.KindIOSDevice {
+		// The check is two devicectl calls, which may wait out a wake.
+		timeout = max(timeout, ios.DeviceInputDeadline())
+	}
+	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	// Loading an extension into a running app would mean starting it
-	// again, which only a relaunch asks for.
+	// again, which only a relaunch, or on a phone a launch naming the
+	// extension, asks for.
 	if pf, ok := t.(target.AppPIDFinder); ok && !req.Relaunch {
 		pid, err := pf.AppPID(cctx, req.Package)
 		switch {
@@ -448,6 +464,15 @@ func (s *Server) defaultLaunchExtensions(ctx context.Context, t target.Target, r
 			return nil, skipAll(exts, skipRunning)
 		case err != nil && !errors.Is(err, target.ErrAppNotRunning):
 			return nil, skipAll(exts, err.Error())
+		}
+	}
+	if rc, ok := t.(target.AppRunningChecker); ok && !req.Relaunch {
+		running, err := rc.AppRunning(cctx, req.Package)
+		switch {
+		case err != nil:
+			return nil, skipAll(exts, err.Error())
+		case running:
+			return nil, skipAll(exts, skipRunningNamed)
 		}
 	}
 	if dc, ok := t.(target.DebuggableChecker); ok {

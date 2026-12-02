@@ -379,8 +379,10 @@ POST /api/input?target=avd:Pixel_8
 ```
 
 Left out, a launch skips every extension when the target can't load them,
-when it has `args` or `env`, when the app is running and `relaunch` isn't set,
-or when an Android app isn't debuggable. It skips one extension whose answer is
+when it has `args` or `env`, when the app is running and `relaunch` isn't set
+(on a physical iPhone, which takes no `relaunch`, when the app is running),
+when an Android app isn't debuggable, or when a physical iPhone app is one
+loupe can't inject into, the 400 below. It skips one extension whose answer is
 204, fails or fails a check. Each skip is an entry with `skipped`, the reason:
 
 ```
