@@ -21,6 +21,13 @@ type AppPIDFinder interface {
 	AppPID(ctx context.Context, app string) (int, error)
 }
 
+// AppRunningChecker is a target that can tell whether an app is running
+// without naming its process: a physical iPhone, which reports a process
+// by its executable's path rather than by the bundle.
+type AppRunningChecker interface {
+	AppRunning(ctx context.Context, app string) (bool, error)
+}
+
 // App describes the foreground activity. Label and an icon are left out of
 // v1 -- the spec records the icon as a follow-up and the client shows a
 // letter tile instead. VersionName, VersionCode, PID and APKPath are filled

@@ -903,7 +903,7 @@ func (s *Server) handleInput(w http.ResponseWriter, r *http.Request) {
 				extra["with"] = *req.With
 			}
 			s.traceInputWith(r, t.ID(), req.Action, c, lerr, extra)
-			if code, status, ok := launchErrCode(lerr); ok {
+			if code, status, ok := launchErrCode(lerr); ok && !lerr.plain {
 				writeJSON(w, status, ErrorResponse{Error: lerr.Error(), Code: code})
 				return
 			}
@@ -2611,7 +2611,9 @@ func launchErrCode(err error) (code string, status int, ok bool) {
 		return ErrCodeNoSuchActivity, http.StatusNotFound, true
 	case errors.Is(err, target.ErrNoURLHandler):
 		return ErrCodeNoURLHandler, http.StatusUnprocessableEntity, true
-	case errors.Is(err, ios.ErrNotDevSigned), errors.Is(err, ios.ErrShimNotLoaded):
+	case errors.Is(err, ios.ErrNotDevSigned), errors.Is(err, ios.ErrShimNotLoaded), errors.Is(err, ios.ErrNoTeam):
+		// ErrNoTeam: this Mac has nothing to sign the shim with for the
+		// app's team, which a keychain change fixes, not a retry.
 		return ErrCodeNoCameraShim, http.StatusUnprocessableEntity, true
 	}
 	return "", 0, false

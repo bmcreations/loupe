@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/bmcreations/loupe/internal/target/android"
+	"github.com/bmcreations/loupe/internal/target/ios"
 
 	"github.com/bmcreations/loupe/internal/session"
 	"github.com/bmcreations/loupe/internal/target"
@@ -113,6 +114,9 @@ func TestLaunchActionErrorCodes(t *testing.T) {
 		{android.ErrNoSuchActivity, http.StatusNotFound, ErrCodeNoSuchActivity},
 		{target.ErrBadLaunchName, http.StatusBadRequest, ""},
 		{target.ErrDeviceUnreachable, http.StatusBadGateway, ""},
+		// A camera launch on a phone whose team this Mac cannot sign for.
+		{fmt.Errorf("com.example.app: %w", ios.ErrNoTeam), http.StatusUnprocessableEntity, ErrCodeNoCameraShim},
+		{fmt.Errorf("%w: sign with ABCDEF01: exit 1", target.ErrCameraShim), http.StatusBadGateway, ""},
 	} {
 		f := &launchTarget{androidTarget: androidTarget{id: "dev1"}, launchErr: c.err}
 		w := serveOn(newLaunchServer(t, f), http.MethodPost, "/api/input?target=dev1",

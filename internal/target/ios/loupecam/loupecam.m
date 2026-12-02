@@ -1161,7 +1161,9 @@ static BOOL LCWanted(void) {
 	if (![bundle hasSuffix:@".app"] || [bundle rangeOfString:@"/Containers/Bundle/Application/"].location == NSNotFound) {
 		return NO;
 	}
-	NSString *file = [[[NSProcessInfo processInfo] environment] objectForKey:@"LOUPE_CAMERA_FILE"];
+	// A phone passes the file relative to the app's home, so check it where
+	// LCPath resolves it, not against the working directory ("/").
+	NSString *file = LCPath();
 	return file.length > 0 && [[NSFileManager defaultManager] fileExistsAtPath:file];
 }
 

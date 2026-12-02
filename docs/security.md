@@ -54,12 +54,25 @@ the server.
   bug in an extension's page is an XSS bug in loupe. See Security model in
   [extensions.md](extensions.md).
 - **A launch extension chooses what an app loads.** A launch with `with`
-  loads the files an extension names into a simulator app, or into a
-  debuggable Android app as a JVMTI agent. Registering takes only the token,
-  so a token holder can load any file on the Mac that way, which the token
-  already allows by installing a build. loupe checks the extension's answer
-  and picks the device paths itself; it does not vet the code. See
-  Launch-time injection in [extensions.md](extensions.md).
+  loads the files an extension names into a simulator app, into a
+  development-signed app on a physical iPhone, or into a debuggable Android
+  app as a JVMTI agent. On a phone loupe signs each library with this Mac's
+  identity for the app's team, so dyld loads it. Registering takes only the
+  token, so a token holder can load any file on the Mac that way, which the
+  token already allows by installing a build. loupe checks the extension's
+  answer; it does not vet the code. On a simulator and on Android loupe
+  picks the device paths itself. On a phone the extension picks them: each
+  file's `dst` may name any path in the app's data container except loupe's
+  camera files, and the copy replaces what is there, app data included. Its
+  `marker` is a path in the container too, which loupe empties before the
+  launch.
+  Files a launch copied stay in the container, where `GET /api/app-file` can
+  read them back. See Launch-time injection in [extensions.md](extensions.md).
+- **`/api/app-file` takes no claim.** A token holder can read and overwrite
+  any file devicectl reaches in a phone app's data container, except
+  loupe's camera files, even while another agent holds the phone. It doesn't
+  drive the screen, so it isn't held to the claim rules; see
+  [agent-api.md](agent-api.md).
 - **A paired browser cannot open `/wt` yet.** The web client still builds
   the WebTransport URL from the master token cookie. Pairing currently
   serves native clients, bearer tokens and peer servers.
