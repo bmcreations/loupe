@@ -98,8 +98,8 @@ func agentExt(t *testing.T) target.LaunchExtension {
 	}
 }
 
-// The order docs/extensions.md gives: launch, wait for the process, check
-// run-as, reverse, push both files, replace the app's copies, attach with
+// The order docs/extensions.md gives: check run-as, launch, wait for the
+// process, reverse, push both files, replace the app's copies, attach with
 // the options built here, then see the agent in the process's maps.
 func TestLaunchWithAttachesInOrder(t *testing.T) {
 	f := &fakeLaunchDevice{pid: 1234, debuggable: true, loads: true}
@@ -109,9 +109,9 @@ func TestLaunchWithAttachesInOrder(t *testing.T) {
 	}
 	const dir = "/data/data/com.example.app/code_cache/loupe-ext"
 	want := []string{
+		"sh run-as 'com.example.app' sh -c 'true'",
 		"launch com.example.app ",
 		"sh pidof 'com.example.app'",
-		"sh run-as 'com.example.app' sh -c 'true'",
 		"reverse localabstract:ext-sock tcp:18492",
 		"sh run-as 'com.example.app' sh -c " + shellQuote("grep -c -F '/code_cache/loupe-ext/ext.so' /proc/1234/maps"),
 		"push libagent.so /data/local/tmp/loupe-ext/ext.so",
@@ -184,18 +184,54 @@ func TestLaunchWithSeesAnAgentAnEarlierLoupeAttached(t *testing.T) {
 	}
 }
 
-// run-as refusing the app is ErrNotDebuggable, after the launch and before
-// anything is pushed, reversed or attached.
-func TestLaunchWithRefusesAnAppThatIsNotDebuggable(t *testing.T) {
+// run-as refusing the app is ErrNotDebuggable, before anything is launched,
+// pushed, reversed or attached.
+func TestLaunchWithNotDebuggableStartsNothing(t *testing.T) {
 	f := &fakeLaunchDevice{pid: 1234, debuggable: false, loads: true}
 	_, err := f.injector(&attachLog{}).launchWith(context.Background(), "com.example.app", "", []target.LaunchExtension{agentExt(t)})
 	if !errors.Is(err, ErrNotDebuggable) {
 		t.Fatalf("err = %v, want ErrNotDebuggable", err)
 	}
 	for _, c := range f.log {
-		if strings.HasPrefix(c, "push ") || strings.HasPrefix(c, "reverse ") || strings.Contains(c, "attach-agent") {
+		if strings.HasPrefix(c, "launch ") || strings.HasPrefix(c, "push ") || strings.HasPrefix(c, "reverse ") || strings.Contains(c, "attach-agent") {
 			t.Errorf("ran %q", c)
 		}
+	}
+}
+
+func TestDebuggable(t *testing.T) {
+	for _, c := range []struct {
+		out  string
+		err  error
+		want bool
+	}{
+		{"", nil, true},
+		{"run-as: package not debuggable: com.example.app\n", errors.New("exit status 1"), false},
+		{"run-as: package not an application: com.example.app\n", errors.New("exit status 1"), false},
+	} {
+		var cmds []string
+		sh := func(_ context.Context, args ...string) (string, error) {
+			cmds = append(cmds, strings.Join(args, " "))
+			return c.out, c.err
+		}
+		got, err := debuggable(context.Background(), sh, "com.example.app")
+		if err != nil || got != c.want {
+			t.Errorf("%q: got %v, %v; want %v", c.out, got, err, c.want)
+		}
+		if len(cmds) != 1 || cmds[0] != "run-as 'com.example.app' sh -c 'true'" {
+			t.Errorf("%q: ran %q", c.out, cmds)
+		}
+	}
+	// Anything else run-as says is an error naming it.
+	sh := func(context.Context, ...string) (string, error) {
+		return "run-as: unknown package: com.example.app\n", errors.New("exit status 1")
+	}
+	if _, err := debuggable(context.Background(), sh, "com.example.app"); err == nil || !strings.Contains(err.Error(), "unknown package") {
+		t.Errorf("unknown package: err = %v", err)
+	}
+	// A bad name reaches no shell: the Device has none to reach.
+	if _, err := (&Device{}).Debuggable(context.Background(), "com.a;rm"); !errors.Is(err, target.ErrBadLaunchName) {
+		t.Errorf("bad name: err = %v, want ErrBadLaunchName", err)
 	}
 }
 

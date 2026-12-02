@@ -38,6 +38,8 @@ type injectTarget struct {
 	debugErr      error
 	// terminated lists Terminate's apps.
 	terminated []string
+	// log is Terminate and LaunchWith, in the order they ran.
+	log []string
 
 	pidCalls, debugCalls, factsCalls int
 }
@@ -65,11 +67,13 @@ func (f *injectTarget) Debuggable(_ context.Context, app string) (bool, error) {
 
 func (f *injectTarget) Terminate(_ context.Context, app string) error {
 	f.terminated = append(f.terminated, app)
+	f.log = append(f.log, "terminate "+app)
 	return nil
 }
 
 func (f *injectTarget) LaunchWith(ctx context.Context, pkg, activity string, exts []target.LaunchExtension) (*target.LaunchWithResult, error) {
 	f.got = append(f.got, exts)
+	f.log = append(f.log, "launchWith "+pkg)
 	if f.err != nil {
 		return nil, f.err
 	}
@@ -685,5 +689,32 @@ func TestLaunchWithTraceRecordsSkips(t *testing.T) {
 	}
 	if rec := launchWithTrace(map[string]any{}, nil); len(rec) != 0 {
 		t.Errorf("no extensions: trace = %v", rec)
+	}
+}
+
+// Android starts a running app again for a relaunch with extensions by
+// stopping it first: am start alone would bring the old process forward.
+func TestRelaunchWithWithTerminatesFirstOnAndroid(t *testing.T) {
+	for _, with := range []string{"", `,"with":["a"]`} {
+		x := newStubExtension(t, http.StatusOK, agentSpec(t))
+		f := androidInject()
+		f.pid = 4242
+		s := newInjectServer(t, f, map[string]*stubExtension{"a": x}, true)
+		resp := launchAnswer(t, s, `,"relaunch":true`+with)
+		want := []string{"terminate com.example.app", "launchWith com.example.app"}
+		if !reflect.DeepEqual(f.log, want) {
+			t.Errorf("with %q: ran %q, want %q", with, f.log, want)
+		}
+		if !resp.Relaunched {
+			t.Errorf("with %q: relaunched = false", with)
+		}
+	}
+	// Not running: nothing to stop, and not a relaunch.
+	x := newStubExtension(t, http.StatusOK, agentSpec(t))
+	f := androidInject()
+	s := newInjectServer(t, f, map[string]*stubExtension{"a": x}, true)
+	resp := launchAnswer(t, s, `,"relaunch":true`)
+	if len(f.terminated) != 0 || resp.Relaunched {
+		t.Errorf("not running: terminated %q, relaunched %v", f.terminated, resp.Relaunched)
 	}
 }

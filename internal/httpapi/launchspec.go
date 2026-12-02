@@ -326,9 +326,18 @@ func (s *Server) launchApp(ctx context.Context, t target.Target, req InputReques
 		skips = append(skips, more...)
 	}
 	if len(specs) > 0 {
+		stopped := false
+		if req.Relaunch {
+			var lerr *launchWithError
+			if stopped, lerr = stopForRelaunch(ctx, t, req.Package); lerr != nil {
+				out.With = byName(skips)
+				return out, lerr
+			}
+		}
 		res, lerr := launchWith(ctx, t.(target.LaunchInjector), req, specs, max(timeout, launchWithTimeout))
+		out.Relaunched = stopped
 		if res != nil {
-			out.Result, out.Relaunched = &res.LaunchResult, res.Relaunched
+			out.Result, out.Relaunched = &res.LaunchResult, res.Relaunched || stopped
 			out.With = res.With
 		}
 		out.With = byName(append(out.With, skips...))
@@ -348,6 +357,32 @@ func (s *Server) launchApp(ctx context.Context, t target.Target, req InputReques
 		out.Result, out.Relaunched, err = t.(target.OptionLauncher).LaunchWithOptions(dctx, req.Package, req.Activity, opts)
 	}
 	return out, err
+}
+
+// stopForRelaunch stops a running app before a launch with extensions on
+// Android, where am start alone brings the old process forward and the
+// agents would attach to nothing new. A simulator's LaunchWith already
+// stops the app. It reports whether an app was stopped.
+func stopForRelaunch(ctx context.Context, t target.Target, pkg string) (bool, *launchWithError) {
+	if t.Kind() == target.KindSimulator {
+		return false, nil
+	}
+	finder, ok := t.(target.AppPIDFinder)
+	term, ok2 := t.(target.Terminator)
+	if !ok || !ok2 {
+		return false, nil
+	}
+	cctx, cancel := context.WithTimeout(ctx, agentTimeout)
+	defer cancel()
+	if _, err := finder.AppPID(cctx, pkg); errors.Is(err, target.ErrAppNotRunning) {
+		return false, nil
+	} else if err != nil {
+		return false, &launchWithError{http.StatusBadGateway, fmt.Errorf("relaunch %s: %w", pkg, err)}
+	}
+	if err := term.Terminate(cctx, pkg); err != nil {
+		return false, &launchWithError{http.StatusBadGateway, fmt.Errorf("relaunch %s: stopping it: %w", pkg, err)}
+	}
+	return true, nil
 }
 
 // defaultLaunchExtensions is what a launch with no with carries: every
