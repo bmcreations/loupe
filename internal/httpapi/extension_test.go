@@ -361,3 +361,16 @@ func TestProxySecretLatestRegistrationWins(t *testing.T) {
 		t.Fatalf("after renewal without a secret extension saw %q, want none", got)
 	}
 }
+
+// "none" is what a launch's with uses to name no extension, so nothing can
+// register under it.
+func TestRegisterNoneIsRefused(t *testing.T) {
+	s := extServer()
+	w := extDo(s, http.MethodPost, "/api/extensions", `{"name":"none","url":"http://127.0.0.1:18492"}`)
+	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "reserved") {
+		t.Fatalf("status = %d: %s", w.Code, w.Body)
+	}
+	if s.exts.get("none") != nil {
+		t.Error("none was registered")
+	}
+}

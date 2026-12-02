@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -78,6 +79,26 @@ func (e *launchWithError) Unwrap() error { return e.err }
 
 func launchWithErrorf(status int, format string, a ...any) *launchWithError {
 	return &launchWithError{status: status, err: fmt.Errorf(format, a...)}
+}
+
+// noExtensions is the with entry that names no extension. The registry
+// refuses it as a name.
+const noExtensions = "none"
+
+// normalizeWith turns a launch's with into what the launch does: nil
+// leaves the choice to loupe, and ["none"] becomes the empty list, which
+// names no extension. none beside a name is an error.
+func normalizeWith(w *[]string) (*[]string, error) {
+	if w == nil {
+		return nil, nil
+	}
+	if !slices.Contains(*w, noExtensions) {
+		return w, nil
+	}
+	if len(*w) > 1 {
+		return nil, errors.New("none cannot be combined with other names")
+	}
+	return &[]string{}, nil
 }
 
 // launchExtensions checks a launch's with list before arbitration: that t

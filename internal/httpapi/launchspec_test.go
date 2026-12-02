@@ -25,6 +25,7 @@ type injectTarget struct {
 	err     error
 	got     [][]target.LaunchExtension
 	results *target.LaunchWithResult
+	gotOpts []target.LaunchOptions
 }
 
 func (f *injectTarget) LaunchFacts(context.Context) (target.LaunchFacts, error) { return f.facts, nil }
@@ -42,6 +43,13 @@ func (f *injectTarget) LaunchWith(ctx context.Context, pkg, activity string, ext
 		res.With = append(res.With, target.LaunchedExtension{Name: e.Name, PID: 1234, Attached: true})
 	}
 	return res, nil
+}
+
+func (f *injectTarget) CheckLaunchOptions(o target.LaunchOptions) error { return o.Check() }
+
+func (f *injectTarget) LaunchWithOptions(ctx context.Context, pkg, activity string, o target.LaunchOptions) (*target.LaunchResult, bool, error) {
+	f.gotOpts = append(f.gotOpts, o)
+	return &target.LaunchResult{PID: 4343}, o.Relaunch, nil
 }
 
 // phoneTarget is a physical iPhone, which takes no launch injection.
@@ -199,8 +207,6 @@ func TestLaunchWithRefusals(t *testing.T) {
 			request: `{"action":"launch","package":"com.example.app","with":["ext"]}`, want: `did not register with "launch": true`},
 		{name: "named twice", status: http.StatusBadRequest, launch: true,
 			request: `{"action":"launch","package":"com.example.app","with":["ext","ext"]}`, want: "named twice"},
-		{name: "empty with", status: http.StatusBadRequest, launch: true,
-			request: `{"action":"launch","package":"com.example.app","with":[]}`, want: "names no extension"},
 		{name: "with on a tap", status: http.StatusBadRequest, launch: true,
 			request: `{"action":"tap","x":1,"y":1,"with":["ext"]}`, want: "only for the launch action"},
 		{name: "a target that cannot", status: http.StatusNotImplemented, launch: true,
@@ -346,5 +352,63 @@ func TestExtensionRegistersLaunch(t *testing.T) {
 	}
 	if l := x.list(); len(l) != 1 || !l[0].Launch {
 		t.Errorf("list = %+v", l)
+	}
+}
+
+// An empty with, or ["none"], launches with no extension: none is asked
+// and the plain launch runs.
+func TestWithEmptyListMeansNone(t *testing.T) {
+	for _, with := range []string{`[]`, `["none"]`} {
+		x := newStubExtension(t, http.StatusOK, agentSpec(t))
+		f := androidInject()
+		s := newInjectServer(t, f, map[string]*stubExtension{"ext": x}, true)
+		w := serveOn(s, http.MethodPost, "/api/input?target=dev1", `{"action":"launch","package":"com.example.app","with":`+with+`}`, nil)
+		if w.Code != http.StatusOK {
+			t.Fatalf("with %s: status = %d: %s", with, w.Code, w.Body)
+		}
+		if len(x.reqs) != 0 || len(f.got) != 0 || len(f.launched) != 1 {
+			t.Errorf("with %s: extension asked %d times, LaunchWith %+v, plain %v", with, len(x.reqs), f.got, f.launched)
+		}
+		if strings.Contains(w.Body.String(), `"with"`) {
+			t.Errorf("with %s: body = %s", with, w.Body)
+		}
+	}
+}
+
+func TestWithNoneAndNameIs400(t *testing.T) {
+	x := newStubExtension(t, http.StatusOK, agentSpec(t))
+	f := androidInject()
+	s := newInjectServer(t, f, map[string]*stubExtension{"ext": x}, true)
+	w := serveOn(s, http.MethodPost, "/api/input?target=dev1", `{"action":"launch","package":"com.example.app","with":["none","ext"]}`, nil)
+	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "none cannot be combined with other names") {
+		t.Fatalf("status = %d: %s", w.Code, w.Body)
+	}
+	if len(x.reqs) != 0 || len(f.got) != 0 || len(f.launched) != 0 {
+		t.Errorf("launched: with %+v, plain %v", f.got, f.launched)
+	}
+}
+
+func TestWithArgsStillIs400(t *testing.T) {
+	x := newStubExtension(t, http.StatusOK, agentSpec(t))
+	f := androidInject()
+	s := newInjectServer(t, f, map[string]*stubExtension{"ext": x}, true)
+	w := serveOn(s, http.MethodPost, "/api/input?target=dev1", `{"action":"launch","package":"com.example.app","with":["ext"],"args":["-a"]}`, nil)
+	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "args and env do not combine with with") {
+		t.Fatalf("status = %d: %s", w.Code, w.Body)
+	}
+}
+
+// relaunch alone combines with with: the launch with extensions starts a
+// new process.
+func TestRelaunchWithWithPassesValidation(t *testing.T) {
+	x := newStubExtension(t, http.StatusOK, agentSpec(t))
+	f := androidInject()
+	s := newInjectServer(t, f, map[string]*stubExtension{"ext": x}, true)
+	w := serveOn(s, http.MethodPost, "/api/input?target=dev1", `{"action":"launch","package":"com.example.app","with":["ext"],"relaunch":true}`, nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d: %s", w.Code, w.Body)
+	}
+	if len(f.got) != 1 {
+		t.Errorf("LaunchWith got %+v", f.got)
 	}
 }

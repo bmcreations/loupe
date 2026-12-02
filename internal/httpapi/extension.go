@@ -158,6 +158,9 @@ func (x *extensionRegistry) register(req ExtensionRequest) (Extension, error) {
 	if !extensionNamePattern.MatchString(req.Name) {
 		return Extension{}, errors.New("name must be lowercase letters, digits and dashes, at most 32")
 	}
+	if req.Name == noExtensions {
+		return Extension{}, errors.New(`"none" is a reserved name`)
+	}
 	u, err := loopbackURL(req.URL)
 	if err != nil {
 		return Extension{}, err

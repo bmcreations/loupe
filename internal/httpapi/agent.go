@@ -367,9 +367,10 @@ type InputRequest struct {
 	// With names the extensions a launch carries, each registered with
 	// "launch": true. Loupe asks each, at its /launch-spec, for the
 	// environment (iOS simulator) or the JVMTI agent and reverse (Android)
-	// to launch with, and launches nothing unless every answer passes. See
-	// docs/extensions.md, "Launch-time injection".
-	With []string `json:"with,omitempty"`
+	// to launch with, and launches nothing unless every answer passes. An
+	// empty list, or ["none"], names none. See docs/extensions.md,
+	// "Launch-time injection".
+	With *[]string `json:"with,omitempty"`
 	// Args are the launch action's process arguments for the app, each
 	// its own argv entry. iOS simulator only.
 	Args []string `json:"args,omitempty"`
@@ -526,6 +527,10 @@ func (s *Server) handleInput(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: "with is only for the launch action"})
 		return
 	}
+	if req.With, err = normalizeWith(req.With); err != nil {
+		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: err.Error()})
+		return
+	}
 	// A launch the target cannot do, or one naming something that is not
 	// a package, is answered before arbitration: under a hold it would
 	// otherwise be a 409 that no retry can turn into a launch. So are the
@@ -545,10 +550,10 @@ func (s *Server) handleInput(w http.ResponseWriter, r *http.Request) {
 		}
 		if opts := launchOptions(req); !opts.Empty() {
 			// A simulator's launch with extensions already starts a new
-			// process with their env; mixing the request's in is not
-			// built.
-			if req.With != nil {
-				writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: "args, env and relaunch do not combine with with"})
+			// process with their env; mixing the request's args and env in
+			// is not built. Relaunch is: it stops the app first.
+			if req.With != nil && len(*req.With) > 0 && (len(req.Args) > 0 || len(req.Env) > 0) {
+				writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: "args and env do not combine with with"})
 				return
 			}
 			ol, ok := t.(target.OptionLauncher)
@@ -563,12 +568,8 @@ func (s *Server) handleInput(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		if req.With != nil {
-			if len(req.With) == 0 {
-				writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: "with names no extension"})
-				return
-			}
-			exts, lerr := s.launchExtensions(t, req.With)
+		if req.With != nil && len(*req.With) > 0 {
+			exts, lerr := s.launchExtensions(t, *req.With)
 			if lerr != nil {
 				writeJSON(w, lerr.status, ErrorResponse{Error: lerr.Error()})
 				return
@@ -894,7 +895,7 @@ func (s *Server) handleInput(w http.ResponseWriter, r *http.Request) {
 				res = &launched.LaunchResult
 				launchPID = res.PID
 			}
-			extra = launchWithTrace(launchTrace(req.Package, req.Activity, res, began), req.With, launched)
+			extra = launchWithTrace(launchTrace(req.Package, req.Activity, res, began), *req.With, launched)
 			if lerr != nil {
 				s.traceInputWith(r, t.ID(), req.Action, c, lerr, extra)
 				if code, status, ok := launchErrCode(lerr); ok {
