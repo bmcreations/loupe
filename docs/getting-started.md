@@ -247,12 +247,12 @@ hold, with these differences:
   a stop and "Found left-over process" at the next start, with a hint about
   unclean termination; with this mode both are expected.
 - **Sleep.** loupe asks logind not to sleep while anyone is watching
-  ([Sleep](architecture.md#sleep)). Under stock polkit the unit can't take
-  that lock: the policy for `org.freedesktop.login1.inhibit-block-sleep`
-  says `yes` only to sessions on a local seat, and the unit runs in no
-  session. loupe then warns once and carries on. This rule, with your user
-  name for `you`, lets it take the lock, and polkit reads it without a
-  restart:
+  ([Sleep](architecture.md#sleep)). On Ubuntu 26.04, polkit 127's stock
+  policy for that lock, `org.freedesktop.login1.inhibit-block-sleep`, says
+  `yes` to active and inactive sessions and `auth_admin_keep` to anything
+  else. The unit runs in no session, so polkit refused it there, and loupe
+  warned once and carried on. This rule, with your user name for `you`, let
+  the unit take the lock, and polkit read it without a restart:
 
   ```js
   // /etc/polkit-1/rules.d/49-loupe.rules

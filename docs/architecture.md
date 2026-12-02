@@ -138,16 +138,19 @@ display may turn off, which costs the stream nothing.
 On Linux the assertion is a logind inhibitor lock on sleep and idle, taken
 through `systemd-inhibit` and listed by `systemd-inhibit --list` with loupe as
 its owner. The helper checks every 5 s that loupe is still running, so a
-crash frees the lock within seconds. polkit decides who may take one, and its
-stock policy grants the sleep lock only to a session on a local seat. On a
-GitHub ubuntu-latest runner it refused the job's shell, a systemd user unit
-and a seatless login session alike, with "Access denied". loupe then warns
-once, traces the refusal, and does not ask again until it restarts. In two
-runs on the same runner with the polkit rule from
-[getting-started.md](getting-started.md#on-linux), the lock appeared within a
-second of a viewer opening, went as the viewer closed, and went 4 to 5 s after
-loupe was killed with SIGKILL. A host with no systemd, or no `systemd-inhibit`,
-gets no lock and no warning.
+crash frees the lock within seconds. polkit decides who may take one. On a
+GitHub ubuntu-latest runner (Ubuntu 26.04, polkit 127), the stock policy for
+the sleep lock says `yes` to active and inactive sessions, which polkit(8)
+defines as sessions on a local console, and `auth_admin_keep` to anything
+else. It refused the job's shell, a systemd user unit and a seatless login
+session alike, with "Access denied". A desktop session on a seat was not
+tried. loupe then warns once, traces the refusal, and does not ask again until
+it restarts. With the polkit rule from
+[getting-started.md](getting-started.md#on-linux) on the same runner, the lock
+appeared within a second of a viewer opening and went as the viewer closed,
+both with loupe started from the job's shell and under the user unit. Killed
+with SIGKILL while a viewer held the lock, loupe lost it 4 to 5 s later. A
+host with no systemd, or no `systemd-inhibit`, gets no lock and no warning.
 
 ### Auth
 
