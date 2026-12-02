@@ -545,7 +545,8 @@ cap: devicectl has copied the whole file to the Mac before loupe knows its
 size. A PUT body is at most 64 MiB, and devicectl makes the folders `path`
 names. The route needs the token but no claim, since it doesn't drive the
 screen. The trace records `app-file-put` or `app-file-get` with the package,
-path, size and time, never the bytes, and with the error for every refusal. Loupe neither signs what it writes nor deletes
+path, size and time, never the bytes, and with the error for every refusal
+once the target is found. Loupe neither signs what it writes nor deletes
 anything.
 
 | Status | Meaning |
