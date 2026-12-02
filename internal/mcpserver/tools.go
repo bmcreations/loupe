@@ -216,6 +216,7 @@ type launchIn struct {
 	Args     []string          `json:"args,omitempty" jsonschema:"iOS simulator only: the app's process arguments, each its own argv entry; implies relaunch"`
 	Env      map[string]string `json:"env,omitempty" jsonschema:"iOS simulator only: environment for the app, keys in capitals; implies relaunch"`
 	Relaunch bool              `json:"relaunch,omitempty" jsonschema:"stop the app first if it is running, so the launch starts a new process"`
+	With     []string          `json:"with,omitempty" jsonschema:"launch extensions to load: left out, every one that can serve this launch, the rest listed as skipped; [] or [\"none\"], none; names, exactly those, and the launch fails if one cannot load"`
 }
 
 type terminateIn struct {
@@ -368,9 +369,14 @@ func addTools(s *mcp.Server, c *Client) {
 		func(in buttonIn) (string, httpapi.InputRequest) {
 			return in.Target, httpapi.InputRequest{Action: "button", Button: in.Button}
 		})
-	addInput(s, c, "launch", "Open an installed app. A running app comes to the front unless relaunch, args or env asks for a new process; relaunched in the answer says one was stopped. The answer carries pid, the app's process ID on the target, when the target can tell it."+driving,
+	addInput(s, c, "launch", "Open an installed app. A running app comes to the front unless relaunch, args or env asks for a new process; relaunched in the answer says one was stopped. The answer carries pid, the app's process ID on the target, when the target can tell it, and with, each launch extension it loaded or skipped and why."+driving,
 		func(in launchIn) (string, httpapi.InputRequest) {
-			return in.Target, httpapi.InputRequest{Action: "launch", Package: in.Package, Activity: in.Activity, Args: in.Args, Env: in.Env, Relaunch: in.Relaunch}
+			req := httpapi.InputRequest{Action: "launch", Package: in.Package, Activity: in.Activity, Args: in.Args, Env: in.Env, Relaunch: in.Relaunch}
+			// Left out stays left out; an empty list is an explicit none.
+			if in.With != nil {
+				req.With = &in.With
+			}
+			return in.Target, req
 		})
 	addInput(s, c, "terminate", "Stop a running app, so the next launch starts it cold. An app that is not running is not an error; one that is not installed is a 404."+driving,
 		func(in terminateIn) (string, httpapi.InputRequest) {

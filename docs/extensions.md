@@ -47,7 +47,7 @@ POST /api/extensions
 | `url` | Where the extension listens. `http` or `https` on `127.0.0.1`, `::1` or `localhost`, with no user info, query or fragment. A path is allowed; requests are passed to paths under it. |
 | `label` | Optional. A name to show people. Defaults to `name`. |
 | `page` | Optional. A path under `url` that the web client opens as the extension's page, such as `/`. It must start with `/`, be at most 200 characters, and contain no `..`, `?`, `#`, backslash or control character, percent-encoded or not. |
-| `launch` | Optional. `true` lets a launch name the extension in `with`. See [Launch-time injection](#launch-time-injection). |
+| `launch` | Optional. `true` makes it a launch extension: every launch that leaves out `with` carries it, and a launch can name it in `with`. See [Launch-time injection](#launch-time-injection). |
 | `proxySecret` | Optional. 32 to 128 characters of `A-Z`, `a-z`, `0-9`, `_` or `-`. Loupe sends it as `X-Loupe-Proxy-Secret` on every request it passes through to the extension. See [Telling proxied requests apart](#telling-proxied-requests-apart). |
 
 The response is the registered entry:
@@ -181,18 +181,47 @@ extension's.
 ## Launch-time injection
 
 An extension registered with `"launch": true` can load its own code into an
-app that loupe launches, with no change to the app:
+app that loupe launches, with no change to the app. A launch's `with` picks the
+extensions:
 
 ```
 POST /api/input?target=<id>
 {"action": "launch", "package": "com.example.app", "with": ["myext"]}
 ```
 
-Before it launches anything, loupe asks each extension in `with`, in order,
-what the launch should carry. It POSTs to `<url>/launch-spec` directly, not
-through the proxy, with none of loupe's credentials. It follows no redirect
-and waits up to 60 seconds for each answer, so an extension can build what it
-hands back on its first call.
+| `with` | Extensions the launch carries |
+| --- | --- |
+| left out | Every launch extension, sorted by name. One that can't serve this launch is skipped, and the launch goes ahead without it. |
+| `[]` or `["none"]` | None. |
+| names | Exactly those. Any failure fails the launch. |
+
+The same holds for a launch step in `POST /api/sequence`, for
+`/api/install?launch=1` (which never names any), and for the MCP and CLI
+`launch`. With no launch extension registered, a launch makes no extra call.
+
+When `with` is left out, loupe skips every extension, without asking any, in
+the first of these cases that applies:
+
+| Case | `skipped` |
+| --- | --- |
+| The target can't load extensions: a physical iPhone, a peer's target | `target cannot load extensions` |
+| The launch has `args` or `env` | `launch has args or env` |
+| The app is running and `relaunch` isn't set | `app is running; relaunch to load it` |
+| Android: `run-as` refuses the app | `app is not debuggable` |
+| Loupe couldn't tell whether the app runs or is debuggable | the error |
+
+Otherwise it asks each one, and skips one whose answer is 204 (`declined`),
+fails, or fails a check (the error). So by default an extension is only asked
+about a launch that starts a new process it can load into, and a launch of a
+running app only brings it to the front.
+
+Loupe asks each extension what the launch should carry by POSTing to
+`<url>/launch-spec` directly, not through the proxy, with none of loupe's
+credentials. It follows no redirect and waits up to 60 seconds for each
+answer, so an extension can build what it hands back on its first call. An
+extension that has nothing for this launch answers 204: that is a skip, even
+when `with` names it. Use it on a simulator, where every app can load
+libraries, to pass over apps that aren't yours.
 
 On an iOS simulator:
 
@@ -225,18 +254,20 @@ POST <url>/launch-spec
  "reverse": "myext"}
 ```
 
-`abi` is `ro.product.cpu.abi` and `sdk` is `ro.build.version.sdk`. Loupe
+`abi` is `ro.product.cpu.abi` and `sdk` is `ro.build.version.sdk`. When an
+extension asks for an `agent`, loupe first checks that `run-as` enters the app,
+and answers 400 `<package> is not debuggable` without launching it if not.
+With `with` named, that check comes before any extension is asked. Loupe then
 launches the app as it would without `with` and waits up to 10 seconds for its
-process. Then, for each extension:
+process. With `relaunch`, it stops a running app first, so the agent attaches
+to a new process, and answers `"relaunched": true`. Then, for each extension:
 
 - **`reverse`** runs `adb reverse localabstract:<reverse> tcp:<port>`, where
   the port is the one in the extension's registered `url`. It runs on every
   launch, because an adb restart or a reboot drops it. A reverse belongs to
   the device, not the extension: a later launch with another extension that
   asks for the same name points the socket at that extension instead.
-- **`agent`** needs a debuggable app. If `run-as` refuses the app, the launch
-  answers 400 `<package> is not debuggable`, and the app is left running
-  without the agent. Loupe pushes the files to
+- **`agent`** needs a debuggable app, checked above. Loupe pushes the files to
   `/data/local/tmp/loupe-ext/<name>.so` and `<name>.dex`, deletes the app's
   old copies, copies them into the app's `code_cache/loupe-ext/`, and makes the
   dex read-only. It then runs `am attach-agent` with the options as
@@ -250,18 +281,22 @@ process. Then, for each extension:
   process's memory maps for the `.so` before it attaches, so this holds
   after loupe restarts too.
 
-The launch answers with one entry per extension:
+The launch answers with one entry per extension, sorted by name, skipped ones
+included:
 
 ```json
-{"ok": true, "with": [{"name": "myext", "pid": 4321, "attached": true}]}
+{"ok": true, "with": [{"name": "myext", "pid": 4321, "attached": true},
+                      {"name": "other", "skipped": "declined"}]}
 ```
 
 ### What loupe checks
 
-Loupe checks every answer before it launches anything. An answer that fails
-a check fails the launch with 502 `{"error": "extension <name>: ..."}`, and so
-does one that isn't a 2xx, which repeats up to 512 bytes of its body. Loupe
-never falls back to a launch without that extension.
+Loupe checks every answer before it launches anything. When `with` names the
+extension, an answer that fails a check fails the launch with 502
+`{"error": "extension <name>: ..."}`, and so does one that isn't a 2xx or 204,
+which repeats up to 512 bytes of its body; loupe never falls back to a launch
+without that extension. When `with` is left out, the same answer skips the
+extension, with that error as `skipped`.
 
 | Field | Rule |
 | --- | --- |
@@ -278,8 +313,8 @@ The device paths and the reverse's port come from loupe, never from the
 answer, and loupe builds the options string itself.
 
 Only an iOS simulator and an Android device or emulator on this Mac launch
-with extensions. A physical iPhone answers 400 `launch injection is
-simulator-only`, and a peer's target answers 501.
+with extensions. Named in `with`, a physical iPhone answers 400 `launch
+injection is simulator-only`, and a peer's target answers 501.
 
 ## Security model
 
@@ -296,6 +331,10 @@ That leads to three rules:
 - For anything that touches a device, call loupe with the caller's
   `X-Loupe-Agent` and `X-Loupe-Session` headers, as above, so loupe's claim
   check still applies.
+
+A `"launch": true` registration reaches every caller's launches that leave out
+`with`, not only the ones that name it. Registering still needs loupe's token
+and a loopback URL.
 
 ### Telling proxied requests apart
 

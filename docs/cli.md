@@ -73,7 +73,10 @@ claim before input, and requests. Routes, parameters and errors are in
 Any other field is a flag: `-ms 300` on `swipe`, `-until edge` on `scroll`, `--interactive` and `--compose` on `ui`,
 `-launch` and `-downgrade` on `install`, `-tag ReactNativeJS` and `-text "sent"` on `logcat`. Values are converted by the type in the tool's
 schema. A negative number is an argument, not a flag, and `--` ends flags,
-for text that starts with a dash.
+for text that starts with a dash. A list field takes its flag once per item:
+`-with a -with b` on `launch` loads exactly those launch extensions, and
+`-with none` loads none. Without `-with`, a launch carries every launch
+extension that can serve it.
 
 `tap` takes a point, or names a node with `--text`, `--id` or `--desc`
 (plus `--contains`, `--index`, `--waitMs`) and leaves the point out. `--text`
