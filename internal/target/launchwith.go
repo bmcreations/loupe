@@ -66,8 +66,10 @@ type LaunchExtension struct {
 	// files on the device after it, so the device paths never come from the
 	// extension.
 	Name string
-	// Env is an iOS simulator's launch environment, without the
-	// SIMCTL_CHILD_ prefix.
+	// Env is an iOS launch environment, without the SIMCTL_CHILD_ or
+	// DEVICECTL_CHILD_ prefix. On a physical iPhone "@home" in a value is
+	// the app's data container, and each DYLD_INSERT_LIBRARIES part is
+	// "@home/" and one of Files' Dst.
 	Env map[string]string
 	// Agent is a JVMTI agent to attach to an Android app after it starts.
 	Agent *LaunchAgent

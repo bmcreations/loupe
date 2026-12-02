@@ -18,8 +18,8 @@ import (
 // maxAppFileBytes bounds a PUT /api/app-file body.
 const maxAppFileBytes = 64 << 20
 
-// appFileTimeout bounds one copy. devicectl moved about 200 KB in 0.6s to
-// and 3s from a phone over Wi-Fi; 64 MiB over a slow link takes minutes.
+// appFileTimeout bounds one copy. A 1 MiB file took about 0.6s each way
+// over Wi-Fi; 64 MiB over a slow link takes minutes.
 const appFileTimeout = 5 * time.Minute
 
 // AppFileResponse is what PUT /api/app-file answers.

@@ -203,6 +203,57 @@ not load the library. The launch answers `"relaunched": true` when the app was
 running. While a camera image is staged, the camera shim comes first in
 `DYLD_INSERT_LIBRARIES`, then each extension's libraries in `with` order.
 
+On a physical iPhone:
+
+```
+POST <url>/launch-spec
+{"target": "ios:<udid>", "platform": "ios-device", "package": "com.example.app",
+ "udid": "<udid>", "iosVersion": "27.2", "team": "2X56L589EV"}
+
+{"env": {"DYLD_INSERT_LIBRARIES": "@home/Library/myext/loader.dylib",
+         "MYEXT_STATE": "@home/Library/myext"},
+ "files": [{"src": "/Users/me/Library/Caches/loupe/myext/loader.dylib",
+            "dst": "Library/myext/loader.dylib"}],
+ "marker": "Library/myext/loaded"}
+```
+
+dyld on a phone loads nothing from this Mac, and nothing signed by a team
+other than the app's. So the answer names `files` to copy into the app's data
+container, and loupe re-signs each Mach-O file among them with this Mac's
+Apple Development identity for `team` before it copies it. Other files are
+copied as they are.
+
+`team` is the team that signed the app. Loupe knows it when it installed the
+app. Otherwise it finds it once per app with a probe launch: it inserts a copy
+of its camera shim signed for each of this Mac's teams, sets
+`DYLD_PRINT_LIBRARIES`, and reads which copy dyld loaded. The probe stops the
+app if it is running. With no identity for the app's team, the launch answers
+400 with that error. An app without `get-task-allow` ignores the launch's
+environment, so it answers 400 `<package> is not development-signed`.
+
+`@home` in an env value stands for the app's data container, as the whole
+value or followed by `/`. Each `DYLD_INSERT_LIBRARIES` part must be
+`@home/<dst>` of one of the answer's `files`. Loupe passes each variable to
+`devicectl device process launch` as `DEVICECTL_CHILD_<KEY>`, with
+`--terminate-existing`, and the camera shim comes first in
+`DYLD_INSERT_LIBRARIES` while a camera image is staged.
+
+`marker` is how loupe learns the library loaded, since devicectl doesn't say.
+Loupe empties it before the launch, and the extension's code writes the
+process's pid into it. After the launch loupe reads it back, once more a
+second later if it is empty. If it still doesn't hold the launched pid,
+loupe finds the container again, since a reinstall moves it, and repeats the
+whole launch once. `"loaded"` is whether the last launch's marker held its
+pid. `false` doesn't fail the launch:
+
+```json
+{"ok": true, "pid": 1234, "relaunched": true,
+ "with": [{"name": "myext", "pid": 1234, "loaded": true}]}
+```
+
+A phone launch with extensions can take up to 4 minutes over Wi-Fi: the first
+one finds the container, copies loupe's shims and each file, and launches.
+
 On Android:
 
 ```
@@ -256,10 +307,12 @@ never falls back to a launch without that extension.
 
 | Field | Rule |
 | --- | --- |
-| The answer | At most 64 KiB. A simulator takes `env`; Android takes `agent`, `reverse` or both. An answer with nothing for the platform is an error. |
+| The answer | At most 64 KiB. A simulator takes `env`; a physical iPhone takes `env`, with `files` and `marker` optional; Android takes `agent`, `reverse` or both. An answer with nothing for the platform is an error, and so are `files` or `marker` anywhere but a phone. |
 | `env` keys | `^[A-Z][A-Z0-9_]{0,63}$`, at most 16. `LOUPE_CAMERA_FILE` is loupe's own. Two extensions in one launch can't set the same key, except `DYLD_INSERT_LIBRARIES`. |
 | `env` values | At most 1024 bytes, with no NUL or newline. |
-| `DYLD_INSERT_LIBRARIES` | Each `:`-separated part is an absolute path to a regular file on this Mac. |
+| `DYLD_INSERT_LIBRARIES` | Each `:`-separated part is an absolute path to a regular file on this Mac. On a phone, each part is `@home/<dst>` of one of `files`. |
+| `files` | At most 16, 128 MiB in all. Each `src` is an absolute path to a regular file on this Mac. |
+| `files[].dst`, `marker` | A path relative to the container, at most 255 bytes, each part `[A-Za-z0-9._-]+`, not starting with `-` and not `.` or `..`. Not one of the camera shim's paths (`Library/loupecam-*`, `Library/Caches/loupe-camera.png*`), and no two the same, ignoring case. |
 | `agent.so`, `agent.dex` | Both required, each an absolute path to a regular file on this Mac. |
 | `agent.options` keys | `^[a-z][a-z0-9_]{0,31}$` |
 | `agent.options` values | `^[A-Za-z0-9._:/@-]{1,200}$`: no comma, `=`, quote, space or `;`. |
@@ -268,9 +321,8 @@ never falls back to a launch without that extension.
 The device paths and the reverse's port come from loupe, never from the
 answer, and loupe builds the options string itself.
 
-Only an iOS simulator and an Android device or emulator on this Mac launch
-with extensions. A physical iPhone answers 400 `launch injection is
-simulator-only`, and a peer's target answers 501.
+An iOS simulator, a physical iPhone and an Android device or emulator on
+this Mac launch with extensions. A peer's target answers 501.
 
 ## Security model
 

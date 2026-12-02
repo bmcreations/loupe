@@ -41,6 +41,7 @@ Common refusals on routes that change a device:
 | `GET /api/screenshot` | One PNG |
 | `POST /api/input` | Tap, swipe, text, keys, buttons, launch, open URL, wait |
 | `GET /api/app` | The foreground app, or a named app's process ID |
+| `PUT`, `GET /api/app-file` | Write or read one file in a physical iPhone app's data container |
 | `POST /api/sequence` | Several input steps in one request |
 | `POST /api/drop` | Paste an image into a simulator text field |
 | `POST /api/install` | Install an APK, a split set or an App Bundle (`.aab`), or an iOS app |
@@ -374,7 +375,10 @@ POST /api/input?target=avd:Pixel_8
 Loupe asks each extension, at its `/launch-spec`, what to launch with, and
 launches nothing until every answer has passed its checks. On an iOS simulator
 that is environment for the app, and the app is always started again:
-`"relaunched": true` says it was running. On Android it is a JVMTI agent
+`"relaunched": true` says it was running. A physical iPhone takes environment
+too, plus files loupe copies into the app's container. An extension that names
+a marker gets `"loaded"`: true when its code wrote the launched pid there. On
+Android it is a JVMTI agent
 attached once the process is up, and an `adb reverse`. `attached` is
 `"already"` when loupe had attached that agent to the same process before.
 What an extension answers, and what loupe checks, is in Launch-time injection
@@ -382,7 +386,8 @@ in [extensions.md](extensions.md).
 
 | Status | Meaning |
 |---|---|
-| 400 | `with` is empty, is on another action, names an extension twice, or names one that is not registered or did not register with `launch`. Also a physical iPhone: `launch injection is simulator-only`. Checked before arbitration. |
+| 400 | `with` is empty, is on another action, names an extension twice, or names one that is not registered or did not register with `launch`. Checked before arbitration. |
+| 400 | A physical iPhone app that loupe can't inject into: `<package> is not development-signed`, or this Mac has no Apple Development identity for the team that signed it. |
 | 400 | `<package> is not debuggable`: an extension has an agent and `run-as` refuses the app. The app was launched by then, without any agent. |
 | 501 | The target cannot launch with extensions, such as a peer's. |
 | 502 | `extension <name>: ...`: the extension did not answer with a 2xx, its answer failed a check, or its reverse, push or attach failed. |
@@ -518,6 +523,36 @@ It is a read and needs no claim.
 | 409 | `appNotRunning` | The app has no process, including when it isn't installed. Launching it changes the answer. |
 | 501 | | The target cannot look one up: a physical iPhone, Revyl, synthetic, or a target on another Mac. |
 | 502 | | The lookup itself failed. |
+
+### `PUT /api/app-file?target=<id>&package=<bundle>&path=<path>`, `GET` the same
+
+Writes the request body to one file in a physical iPhone app's data
+container, or reads one back, through `devicectl device copy`. `path` is
+relative to the container, such as `Library/myext/state.json`. It is held to
+the same rules as an extension's `files[].dst` in
+[extensions.md](extensions.md#what-loupe-checks), so loupe's camera files are
+off limits. The app can be running or not.
+
+```
+PUT /api/app-file?target=ios:<udid>&package=com.example.app&path=Library/myext/state.json
+<bytes>
+
+{"path":"Library/myext/state.json","bytes":2048}
+```
+
+`GET` answers the file's bytes as `application/octet-stream`. A PUT body is
+at most 64 MiB, and devicectl makes the folders `path` names. The route
+needs the token but no claim, since it doesn't drive the screen. The trace
+records `app-file-put` or `app-file-get` with the package, path, size and
+time, never the bytes. Loupe neither signs what it writes nor deletes
+anything.
+
+| Status | Meaning |
+|---|---|
+| 400 | `package` or `path` fails its check, or the target isn't a physical iPhone: `app files are not supported on <kind>`. |
+| 404 | The app isn't installed, or a GET's file isn't there. |
+| 413 | The body is over 64 MiB. |
+| 502 | devicectl failed. |
 
 ### `POST /api/install?target=<id>`
 
