@@ -538,6 +538,24 @@ func TestAddExitBeforeRegisterReturnsLogTail(t *testing.T) {
 	}
 }
 
+// A first install that fails leaves no directory behind: with no entry,
+// Remove can't reach it.
+func TestFailedFirstAddLeavesNothing(t *testing.T) {
+	h := newHarness(t, "LOUPE_EXTMGR_HELPER_MODE=exit1")
+	installHelper(t, h.paths.Bin("liveswap", liveswapRef))
+	m := h.manager()
+
+	if _, err := m.Add(context.Background(), AddRequest{Name: "liveswap"}); err == nil {
+		t.Fatal("Add succeeded")
+	}
+	if _, err := os.Stat(h.paths.Dir("liveswap")); !os.IsNotExist(err) {
+		t.Errorf("Stat(%s) = %v, want it gone", h.paths.Dir("liveswap"), err)
+	}
+	if l := m.List(); len(l) != 0 {
+		t.Errorf("List = %+v, want none", l)
+	}
+}
+
 func TestAddTimesOutWaitingForRegistration(t *testing.T) {
 	h := newHarness(t, "LOUPE_EXTMGR_HELPER_MODE=noreg")
 	h.cfg.RegisterTimeout = 300 * time.Millisecond

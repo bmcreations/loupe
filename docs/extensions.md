@@ -397,7 +397,8 @@ extension, listed or added by URL, has to fit one shape:
 
 A repo that doesn't fit fails at the build or at the wait for registration,
 and the error says which. When it registers under a different name, loupe
-stops it and says to add it under that name.
+stops it and says to add it under that name. A first `ext add` that fails
+leaves nothing installed and deletes what it fetched and built.
 
 ### Which code
 

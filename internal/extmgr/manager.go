@@ -428,6 +428,11 @@ func (m *Manager) afterFailedAdd(x *ext, name string, prev *Entry, stopped bool,
 		return
 	}
 	if prev == nil {
+		// Delete before forget: once x is forgotten, another Add can acquire
+		// the name and fetch into this directory.
+		if rerr := os.RemoveAll(m.cfg.Paths.Dir(name)); rerr != nil {
+			m.cfg.Logf("extensions: %s: %v", name, rerr)
+		}
 		m.forget(name, x)
 		return
 	}
@@ -478,8 +483,10 @@ func (m *Manager) Remove(ctx context.Context, name string) error {
 	if err := m.dropStored(name); err != nil {
 		return err
 	}
+	// Delete before forget, as afterFailedAdd does.
+	err = os.RemoveAll(m.cfg.Paths.Dir(name))
 	m.forget(name, x)
-	return os.RemoveAll(m.cfg.Paths.Dir(name))
+	return err
 }
 
 // List answers every managed extension, by name.
