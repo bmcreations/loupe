@@ -311,8 +311,8 @@ never falls back to a launch without that extension.
 | `env` keys | `^[A-Z][A-Z0-9_]{0,63}$`, at most 16. `LOUPE_CAMERA_FILE` is loupe's own. Two extensions in one launch can't set the same key, except `DYLD_INSERT_LIBRARIES`. |
 | `env` values | At most 1024 bytes, with no NUL or newline. |
 | `DYLD_INSERT_LIBRARIES` | Each `:`-separated part is an absolute path to a regular file on this Mac. On a phone, each part is `@home/<dst>` of one of `files`. |
-| `files` | At most 16, 128 MiB in all. Each `src` is an absolute path to a regular file on this Mac. |
-| `files[].dst`, `marker` | A path relative to the container, at most 255 bytes, each part `[A-Za-z0-9._-]+`, not starting with `-` and not `.` or `..`. Not one of the camera shim's paths (`Library/loupecam-*`, `Library/Caches/loupe-camera.png*`), and no two the same, ignoring case. |
+| `files` | At most 16, 128 MiB in all, counted across every extension in the launch. Each `src` is an absolute path to a regular file on this Mac. |
+| `files[].dst`, `marker` | A path relative to the container, at most 255 bytes, each part `[A-Za-z0-9._-]+`, not starting with `-` and not `.` or `..`. Not one of the camera shim's paths (`Library/loupecam-*`, `Library/Caches/loupe-camera.png*`), and no two the same, ignoring case, across every extension in the launch. No path sits inside another, so one extension's marker can't be another's file or its folder. |
 | `agent.so`, `agent.dex` | Both required, each an absolute path to a regular file on this Mac. |
 | `agent.options` keys | `^[a-z][a-z0-9_]{0,31}$` |
 | `agent.options` values | `^[A-Za-z0-9._:/@-]{1,200}$`: no comma, `=`, quote, space or `;`. |

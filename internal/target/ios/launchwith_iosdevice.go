@@ -346,6 +346,9 @@ func (d *Device) LaunchWith(ctx context.Context, bundle, activity string, exts [
 			return nil, fmt.Errorf("extension %s: %w", e.Name, err)
 		}
 	}
+	if err := target.CheckPhoneLaunch(exts); err != nil {
+		return nil, err
+	}
 	running, _ := d.appRunning(ctx, bundle)
 	c := d.cam(bundle)
 	d.camMu.Lock()

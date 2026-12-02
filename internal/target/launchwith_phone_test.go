@@ -111,6 +111,76 @@ func TestLaunchExtensionValidatePhoneRefuses(t *testing.T) {
 	}
 }
 
+func TestCheckPhoneLaunch(t *testing.T) {
+	so, _, dir := launchFiles(t)
+	big := filepath.Join(dir, "half")
+	f, err := os.Create(big)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Sparse: two of these pass alone and are over the cap together.
+	if err := f.Truncate(MaxLaunchFilesBytes/2 + 1); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	named := func(name, sub string) LaunchExtension {
+		return LaunchExtension{
+			Name:   name,
+			Env:    map[string]string{InsertLibrariesKey: "@home/Library/" + sub + "/loader.dylib"},
+			Files:  []LaunchFile{{Src: so, Dst: "Library/" + sub + "/loader.dylib"}},
+			Marker: "Library/" + sub + "/loaded",
+		}
+	}
+	if err := CheckPhoneLaunch([]LaunchExtension{named("a", "a"), named("b", "b")}); err != nil {
+		t.Errorf("two apart: %v", err)
+	}
+	// Half the per-launch count each, under different names.
+	half := func(prefix string) []LaunchFile {
+		var fs []LaunchFile
+		for i := range MaxLaunchFiles / 2 {
+			fs = append(fs, LaunchFile{Src: so, Dst: prefix + strings.Repeat("x", i)})
+		}
+		return fs
+	}
+	for name, c := range map[string]func(a, b *LaunchExtension){
+		// Emptying b's marker before the launch would empty a's loader.
+		"marker on the other's file": func(a, b *LaunchExtension) { b.Marker = "library/A/LOADER.dylib" },
+		"same file dst": func(a, b *LaunchExtension) {
+			b.Files = append(b.Files, LaunchFile{Src: so, Dst: "Library/a/loader.dylib"})
+		},
+		"same marker": func(a, b *LaunchExtension) { b.Marker = "Library/A/loaded" },
+		"file inside the other's": func(a, b *LaunchExtension) {
+			b.Files = append(b.Files, LaunchFile{Src: so, Dst: "Library/a/loader.dylib/x"})
+		},
+		"marker above the other's": func(a, b *LaunchExtension) { b.Marker = "Library/a" },
+		"over the file count in all": func(a, b *LaunchExtension) {
+			a.Files = append(a.Files[:1], half("f")[1:]...)
+			b.Files = append(b.Files, half("g")...) // 8 + 9
+		},
+		"over the size cap in all": func(a, b *LaunchExtension) {
+			a.Files = append(a.Files, LaunchFile{Src: big, Dst: "big-a"})
+			b.Files = append(b.Files, LaunchFile{Src: big, Dst: "big-b"})
+		},
+	} {
+		a, b := named("a", "a"), named("b", "b")
+		c(&a, &b)
+		if err := a.Validate(LaunchIOSDevice); err != nil {
+			t.Fatalf("%s: a alone: %v", name, err)
+		}
+		if err := b.Validate(LaunchIOSDevice); err != nil {
+			t.Fatalf("%s: b alone: %v", name, err)
+		}
+		err := CheckPhoneLaunch([]LaunchExtension{a, b})
+		if err == nil {
+			t.Errorf("%s: accepted", name)
+			continue
+		}
+		if !errors.Is(err, ErrBadLaunchSpec) || !strings.HasPrefix(err.Error(), "extension b: ") {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
 func TestCheckAppPath(t *testing.T) {
 	for _, ok := range []string{"a", "Library/stub/loaded", "Documents/.hidden", "_x/y.z-1"} {
 		if err := CheckAppPath(ok); err != nil {

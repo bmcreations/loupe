@@ -420,6 +420,34 @@ func TestLaunchWithOnAPhone(t *testing.T) {
 	}
 }
 
+// Two answers that pass alone can still collide on the phone: b's marker is
+// a's loader, which loupe would empty before the launch.
+func TestLaunchWithOnAPhoneCollidingAnswers(t *testing.T) {
+	lib := filepath.Join(t.TempDir(), "loader.dylib")
+	if err := os.WriteFile(lib, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	answer := func(dir, marker string) string {
+		b, _ := json.Marshal(map[string]any{
+			"env":    map[string]string{"DYLD_INSERT_LIBRARIES": "@home/Library/" + dir + "/loader.dylib"},
+			"files":  []map[string]string{{"src": lib, "dst": "Library/" + dir + "/loader.dylib"}},
+			"marker": marker,
+		})
+		return string(b)
+	}
+	a := newStubExtension(t, http.StatusOK, answer("a", "Library/a/loaded"))
+	b := newStubExtension(t, http.StatusOK, answer("b", "library/A/loader.dylib"))
+	f := phoneInject()
+	s := newInjectServer(t, f, map[string]*stubExtension{"a": a, "b": b}, true)
+	w := serveOn(s, http.MethodPost, "/api/input?target=dev1", `{"action":"launch","package":"com.example.app","with":["a","b"]}`, nil)
+	if w.Code != http.StatusBadGateway || !strings.Contains(w.Body.String(), "extension b: ") || !strings.Contains(w.Body.String(), "collides with extension a") {
+		t.Fatalf("status = %d: %s", w.Code, w.Body)
+	}
+	if len(f.got) != 0 {
+		t.Errorf("launched with %+v", f.got)
+	}
+}
+
 // An app dyld takes no environment for is the request's to fix, and its
 // refusal is not the camera's.
 func TestLaunchWithOnAPhoneNotDevSigned(t *testing.T) {

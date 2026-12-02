@@ -170,6 +170,11 @@ func launchSpecs(ctx context.Context, t target.LaunchInjector, id, pkg string, e
 		}
 		specs = append(specs, le)
 	}
+	if facts.Platform == target.LaunchIOSDevice {
+		if err := target.CheckPhoneLaunch(specs); err != nil {
+			return nil, launchWithErrorf(http.StatusBadGateway, "%v", err)
+		}
+	}
 	return specs, nil
 }
 

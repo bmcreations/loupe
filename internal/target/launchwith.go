@@ -308,6 +308,49 @@ func checkLaunchFiles(files []LaunchFile, marker string) error {
 	return nil
 }
 
+// CheckPhoneLaunch checks the files and markers of every extension in one
+// physical iPhone launch together, after each has passed Validate: at most
+// MaxLaunchFiles and MaxLaunchFilesBytes in all, and no two paths the same
+// or one inside the other, ignoring case as APFS does. One extension's
+// marker on another's file would empty that file before the launch. The
+// error names the later extension and wraps ErrBadLaunchSpec.
+func CheckPhoneLaunch(exts []LaunchExtension) error {
+	type owned struct{ path, what, ext string }
+	var paths []owned
+	var n int
+	var total int64
+	for _, e := range exts {
+		for _, f := range e.Files {
+			n++
+			fi, err := os.Stat(f.Src)
+			if err != nil {
+				return fmt.Errorf("extension %s: %w: file src %s: %v", e.Name, ErrBadLaunchSpec, f.Src, err)
+			}
+			total += fi.Size()
+			paths = append(paths, owned{f.Dst, "file dst", e.Name})
+		}
+		if e.Marker != "" {
+			paths = append(paths, owned{e.Marker, "marker", e.Name})
+		}
+		if n > MaxLaunchFiles {
+			return fmt.Errorf("extension %s: %w: the launch has %d files, at most %d", e.Name, ErrBadLaunchSpec, n, MaxLaunchFiles)
+		}
+		if total > MaxLaunchFilesBytes {
+			return fmt.Errorf("extension %s: %w: the launch's files total %d bytes, at most %d", e.Name, ErrBadLaunchSpec, total, MaxLaunchFilesBytes)
+		}
+	}
+	for j, b := range paths {
+		lb := strings.ToLower(b.path)
+		for _, a := range paths[:j] {
+			la := strings.ToLower(a.path)
+			if la == lb || strings.HasPrefix(lb, la+"/") || strings.HasPrefix(la, lb+"/") {
+				return fmt.Errorf("extension %s: %w: %s %q collides with extension %s's %s %q", b.ext, ErrBadLaunchSpec, b.what, b.path, a.ext, a.what, a.path)
+			}
+		}
+	}
+	return nil
+}
+
 // ErrBadAppPath is a path in an app's data container that fails
 // CheckAppPath.
 var ErrBadAppPath = errors.New("bad app path")
