@@ -540,16 +540,17 @@ PUT /api/app-file?target=ios:<udid>&package=com.example.app&path=Library/myext/s
 {"path":"Library/myext/state.json","bytes":2048}
 ```
 
-`GET` answers the file's bytes as `application/octet-stream`. A PUT body is
-at most 64 MiB, and devicectl makes the folders `path` names. The route
-needs the token but no claim, since it doesn't drive the screen. The trace
-records `app-file-put` or `app-file-get` with the package, path, size and
-time, never the bytes. Loupe neither signs what it writes nor deletes
+`GET` answers the file's bytes as `application/octet-stream`, with no size
+cap: devicectl has copied the whole file to the Mac before loupe knows its
+size. A PUT body is at most 64 MiB, and devicectl makes the folders `path`
+names. The route needs the token but no claim, since it doesn't drive the
+screen. The trace records `app-file-put` or `app-file-get` with the package,
+path, size and time, never the bytes, and with the error for every refusal. Loupe neither signs what it writes nor deletes
 anything.
 
 | Status | Meaning |
 |---|---|
-| 400 | `package` or `path` fails its check, or the target isn't a physical iPhone: `app files are not supported on <kind>`. |
+| 400 | `package` or `path` fails its check, the target isn't a physical iPhone (`app files are not supported on <kind>`), or a GET's `path` is a folder. |
 | 404 | The app isn't installed, or a GET's file isn't there. |
 | 413 | The body is over 64 MiB. |
 | 502 | devicectl failed. |

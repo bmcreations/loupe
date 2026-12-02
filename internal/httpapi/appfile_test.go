@@ -9,10 +9,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/bmcreations/loupe/internal/target"
+	"github.com/bmcreations/loupe/internal/trace"
 )
 
 // fileTarget is an AppFiler backed by a map, with the real path check.
@@ -44,6 +46,13 @@ func (f *fileTarget) PutAppFile(_ context.Context, app, rel, src string) error {
 func (f *fileTarget) GetAppFile(_ context.Context, app, rel, dst string) error {
 	if app == "com.example.gone" {
 		return fmt.Errorf("%w: %s", target.ErrAppNotInstalled, app)
+	}
+	if rel == "Library" {
+		// devicectl copies a folder whole.
+		if err := os.Mkdir(dst, 0o700); err != nil {
+			return err
+		}
+		return os.WriteFile(filepath.Join(dst, "inside"), []byte("x"), 0o600)
 	}
 	b, ok := f.files[app+"/"+rel]
 	if !ok {
@@ -167,5 +176,65 @@ func TestAppFileNeedsTheToken(t *testing.T) {
 	s.Handler().ServeHTTP(w, r)
 	if w.Code != http.StatusUnauthorized {
 		t.Fatalf("status = %d", w.Code)
+	}
+}
+
+// A folder is refused before the status goes out, not sent as a 200 with
+// no body.
+func TestAppFileGetAFolder(t *testing.T) {
+	s := newFileServer(t, &fileTarget{androidTarget: androidTarget{id: "ph"}, files: map[string][]byte{}})
+	w := serveOn(s, http.MethodGet, "/api/app-file?target=ph&package=com.x&path=Library", "", nil)
+	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "Library in com.x is a folder") {
+		t.Fatalf("status = %d: %s", w.Code, w.Body)
+	}
+}
+
+// Every answer is in the trace, refusals included, and none carries the
+// body.
+func TestAppFileTracesRefusals(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "trace.jsonl")
+	tw, err := trace.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := &fileTarget{androidTarget: androidTarget{id: "ph"}, files: map[string][]byte{}}
+	s := newFileServer(t, f)
+	s.trace = tw
+	u := newFileServer(t, &androidTarget{id: "dev1"})
+	u.trace = tw
+	for _, c := range []struct {
+		s             *Server
+		method, query string
+		body          string
+	}{
+		{u, http.MethodGet, "target=dev1&package=com.x&path=a", ""},                                     // unsupported
+		{s, http.MethodPut, "target=ph&package=com.x&path=/etc/passwd", "SECRETBODY"},                   // bad path
+		{s, http.MethodPut, "target=ph&package=com.x&path=big", strings.Repeat("a", maxAppFileBytes+1)}, // too big
+		{s, http.MethodGet, "target=ph&package=com.x&path=Library", ""},                                 // a folder
+		{s, http.MethodGet, "target=ph&package=com.x&path=none", ""},                                    // missing
+	} {
+		serveOn(c.s, c.method, "/api/app-file?"+c.query, c.body, nil)
+	}
+	tw.Close()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "SECRETBODY") {
+		t.Errorf("trace carries a body")
+	}
+	var refused []string
+	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		var rec map[string]any
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			t.Fatalf("%q: %v", line, err)
+		}
+		if a, _ := rec["action"].(string); strings.HasPrefix(a, "app-file-") && rec["err"] != nil {
+			refused = append(refused, a+" "+rec["path"].(string))
+		}
+	}
+	want := []string{"app-file-get a", "app-file-put /etc/passwd", "app-file-put big", "app-file-get Library", "app-file-get none"}
+	if strings.Join(refused, ",") != strings.Join(want, ",") {
+		t.Errorf("traced refusals %q, want %q", refused, want)
 	}
 }
