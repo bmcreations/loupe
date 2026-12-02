@@ -8,7 +8,8 @@ import (
 
 // SDKRoot finds the Android SDK: the explicit path if one was given, then
 // ANDROID_HOME, then ANDROID_SDK_ROOT, then Android Studio's default install
-// on macOS. It returns "" if none of them is a directory.
+// on macOS, then its default on Linux. It returns "" if none of them is a
+// directory.
 //
 // Both variables are unset on the machine this runs on, and launchd's PATH
 // does not reach the SDK, which is why a bare "emulator" could never start an
@@ -22,7 +23,9 @@ func SDKRoot(explicit string) string {
 		os.Getenv("ANDROID_SDK_ROOT"),
 	}
 	if home != "" {
-		candidates = append(candidates, filepath.Join(home, "Library", "Android", "sdk"))
+		candidates = append(candidates,
+			filepath.Join(home, "Library", "Android", "sdk"),
+			filepath.Join(home, "Android", "Sdk"))
 	}
 	for _, c := range candidates {
 		if c == "" {

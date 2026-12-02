@@ -23,11 +23,15 @@ type DeviceInfo struct {
 	Identifier string
 	// UDID is the hardware UDID, which is what the target id is built
 	// from: it is the same number Xcode and Finder show.
-	UDID      string
-	Name      string
-	Model     string // "iPhone 17 Pro"
-	OSVersion string // "27.0"
-	Form      string // phone or tablet
+	UDID  string
+	Name  string
+	Model string // "iPhone 17 Pro"
+	// ProductType is the hardware model identifier, "iPhone17,1" for an
+	// iPhone 16 Pro. Xcode's simulator device types carry the same string
+	// as modelIdentifier, which is how a phone finds its bezel.
+	ProductType string
+	OSVersion   string // "27.0"
+	Form        string // phone or tablet
 	// Transport is "wired" over a cable and "localNetwork" over Wi-Fi, and
 	// empty when the Mac cannot currently reach the device.
 	Transport     string
@@ -84,6 +88,7 @@ type devicectlDevice struct {
 			Platform      string `json:"platform"`
 			DeviceType    string `json:"deviceType"`
 			MarketingName string `json:"marketingName"`
+			ProductType   string `json:"productType"`
 			UDID          string `json:"udid"`
 		} `json:"hardware"`
 		Software struct {
@@ -106,6 +111,7 @@ type devicectlDevice struct {
 		Platform      string `json:"platform"`
 		DeviceType    string `json:"deviceType"`
 		MarketingName string `json:"marketingName"`
+		ProductType   string `json:"productType"`
 		UDID          string `json:"udid"`
 	} `json:"hardwareProperties"`
 	DeviceProperties struct {
@@ -192,6 +198,7 @@ func parseDevicectlList(raw []byte) ([]DeviceInfo, error) {
 			UDID:          cmp.Or(hw.UDID, old.UDID),
 			Name:          cmp.Or(p.State.Name, d.DeviceProperties.Name, cmp.Or(hw.MarketingName, old.MarketingName)),
 			Model:         cmp.Or(hw.MarketingName, old.MarketingName),
+			ProductType:   cmp.Or(hw.ProductType, old.ProductType),
 			OSVersion:     cmp.Or(p.Software.OSVersionNumber.StringValue, d.DeviceProperties.OSVersionNumber),
 			Form:          form,
 			Transport:     transport,
@@ -231,6 +238,11 @@ type Device struct {
 	// bundle ID. Guarded by camMu.
 	camMu sync.Mutex
 	cams  map[string]*phoneCam
+
+	// frameType is the simulator device type whose bezel this phone wears,
+	// looked up for the productType in frameModel. Guarded by mu.
+	frameModel string
+	frameType  string
 }
 
 // NewDevice returns a target for info.
