@@ -1140,6 +1140,23 @@ func TestDefaultOnAPhoneSkipsOnRunningCheckError(t *testing.T) {
 	}
 }
 
+// An App Store app is found not development-signed by the running
+// check, and skipped in the words a launch naming the extension refuses
+// it with.
+func TestDefaultOnAPhoneSkipsAnAppTheRunningCheckFindsNotDevSigned(t *testing.T) {
+	x := newStubExtension(t, http.StatusOK, phoneAnswer(t, "ext", "Library/ext/loaded"))
+	f := phoneInject()
+	f.runErr = fmt.Errorf("com.example.app: %w", ios.ErrNotDevSigned)
+	s := newInjectServer(t, f, map[string]*stubExtension{"ext": x}, true)
+	resp := launchAnswer(t, s, "")
+	if got := skipsOnly(t, resp.With); got["ext"] != "com.example.app is not development-signed" {
+		t.Errorf("with = %+v", resp.With)
+	}
+	if len(f.factsFor) != 0 || len(x.reqs) != 0 || len(f.launched) != 1 {
+		t.Errorf("facts %v, asked %d, plain %v", f.factsFor, len(x.reqs), f.launched)
+	}
+}
+
 func TestDefaultOnAPhoneNoLaunchExtensionChecksNothing(t *testing.T) {
 	x := newStubExtension(t, http.StatusOK, phoneAnswer(t, "ext", "Library/ext/loaded"))
 	f := phoneInject()

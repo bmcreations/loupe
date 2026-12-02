@@ -207,6 +207,7 @@ the first of these cases that applies:
 | The target can't load extensions, such as a peer's target | `target cannot load extensions` |
 | The launch has `args` or `env` | `launch has args or env` |
 | The app is running and `relaunch` isn't set | `app is running; relaunch to load it` |
+| A physical iPhone app from the App Store or the system, one devicectl lists only with `--include-default-apps` | `<package> is not development-signed` |
 | A physical iPhone, which takes no `relaunch`: the app is running | `app is running; name the extension in with to restart the app with it` |
 | Android: `run-as` refuses the app | `app is not debuggable` |
 | A physical iPhone app loupe can't inject into: not development-signed, or no identity on this Mac for its team | the error a launch naming the extension answers 400 with |
@@ -220,11 +221,14 @@ brings it to the front.
 
 On a physical iPhone these checks cost device calls, and only while a launch
 extension is registered: two devicectl calls to see whether the app runs, and
-finding the team when loupe doesn't know it yet. An app that isn't
-development-signed is found to be so by starting it, and loupe doesn't
-remember it, so each launch of one starts it once before the plain launch. A
-phone can also refuse an app only at the launch, when the team loupe knew has
-no identity here: that launch goes ahead without the extensions too.
+finding the team when loupe doesn't know it yet. For an App Store or system
+app both calls are app lists, the second with `--include-default-apps`, and
+loupe skips without listing processes or starting the app. Any other app
+that isn't development-signed is found to be so by starting it, and loupe
+doesn't remember it, so each launch of one starts it once before the plain
+launch. A phone can also refuse an app only at the launch, when the team
+loupe knew has no identity here: that launch goes ahead without the
+extensions too.
 
 Loupe asks each extension what the launch should carry by POSTing to
 `<url>/launch-spec` directly, not through the proxy, with none of loupe's

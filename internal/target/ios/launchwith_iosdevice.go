@@ -299,7 +299,11 @@ func (d *Device) probeTeam(ctx context.Context, bundle, home string, shims phone
 	return "", fmt.Errorf("%s: %w (tried %s)", bundle, ErrNoTeam, strings.Join(shims.sortedTeams(), ", "))
 }
 
-// appURL is bundle's app bundle as a file URL on the phone.
+// appURL is bundle's app bundle as a file URL on the phone. devicectl
+// lists developer apps by default; an app it lists only with
+// --include-default-apps (App Store, system) is taken to be
+// not development-signed, and appURL answers ErrNotDevSigned for it
+// rather than claiming it isn't installed.
 func (d *Device) appURL(ctx context.Context, bundle string) (string, error) {
 	c := d.cam(bundle)
 	d.camMu.Lock()
@@ -308,22 +312,18 @@ func (d *Device) appURL(ctx context.Context, bundle string) (string, error) {
 	if u != "" {
 		return u, nil
 	}
-	dir, err := os.MkdirTemp("", "loupe-phoneapp")
+	u, err := d.listedAppURL(ctx, bundle)
 	if err != nil {
 		return "", err
 	}
-	defer os.RemoveAll(dir)
-	path := filepath.Join(dir, "apps.json")
-	if b, err := devicectl(ctx, nil, "device", "info", "apps",
-		"--device", d.device(), "--bundle-id", bundle, "-j", path); err != nil {
-		return "", fmt.Errorf("devicectl apps: %v: %s", err, strings.TrimSpace(string(b)))
-	}
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return "", err
-	}
-	u = parseAppURL(raw)
 	if u == "" {
+		other, err := d.listedAppURL(ctx, bundle, "--include-default-apps")
+		if err != nil {
+			return "", err
+		}
+		if other != "" {
+			return "", fmt.Errorf("%s: %w", bundle, ErrNotDevSigned)
+		}
 		return "", fmt.Errorf("%w: %s", target.ErrAppNotInstalled, bundle)
 	}
 	d.camMu.Lock()
@@ -332,22 +332,52 @@ func (d *Device) appURL(ctx context.Context, bundle string) (string, error) {
 	return u, nil
 }
 
-func parseAppURL(raw []byte) string {
+// listedAppURL is bundle's URL from devicectl's app list with extra
+// flags, or "" when the list leaves it out.
+func (d *Device) listedAppURL(ctx context.Context, bundle string, extra ...string) (string, error) {
+	dir, err := os.MkdirTemp("", "loupe-phoneapp")
+	if err != nil {
+		return "", err
+	}
+	defer os.RemoveAll(dir)
+	path := filepath.Join(dir, "apps.json")
+	args := append([]string{"device", "info", "apps",
+		"--device", d.device(), "--bundle-id", bundle}, extra...)
+	if b, err := devicectl(ctx, nil, append(args, "-j", path)...); err != nil {
+		return "", fmt.Errorf("devicectl apps: %v: %s", err, strings.TrimSpace(string(b)))
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	return parseAppURL(raw, bundle), nil
+}
+
+// parseAppURL is bundle's URL in devicectl's app list JSON, with a
+// trailing slash, or "".
+func parseAppURL(raw []byte, bundle string) string {
 	var v struct {
 		Result struct {
 			Apps []struct {
-				URL string `json:"url"`
+				Bundle string `json:"bundleIdentifier"`
+				URL    string `json:"url"`
 			} `json:"apps"`
 		} `json:"result"`
 	}
-	if json.Unmarshal(raw, &v) != nil || len(v.Result.Apps) == 0 {
+	if json.Unmarshal(raw, &v) != nil {
 		return ""
 	}
-	u := v.Result.Apps[0].URL
-	if u != "" && !strings.HasSuffix(u, "/") {
-		u += "/"
+	for _, a := range v.Result.Apps {
+		if a.Bundle != bundle || a.URL == "" {
+			continue
+		}
+		u := a.URL
+		if !strings.HasSuffix(u, "/") {
+			u += "/"
+		}
+		return u
 	}
-	return u
+	return ""
 }
 
 var _ target.AppRunningChecker = (*Device)(nil)
