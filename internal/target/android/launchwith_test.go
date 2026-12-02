@@ -98,8 +98,8 @@ func agentExt(t *testing.T) target.LaunchExtension {
 	}
 }
 
-// The order docs/extensions.md gives: launch, wait for the process, check
-// run-as, reverse, push both files, replace the app's copies, attach with
+// The order docs/extensions.md gives: check run-as, launch, wait for the
+// process, reverse, push both files, replace the app's copies, attach with
 // the options built here, then see the agent in the process's maps.
 func TestLaunchWithAttachesInOrder(t *testing.T) {
 	f := &fakeLaunchDevice{pid: 1234, debuggable: true, loads: true}
@@ -109,9 +109,9 @@ func TestLaunchWithAttachesInOrder(t *testing.T) {
 	}
 	const dir = "/data/data/com.example.app/code_cache/loupe-ext"
 	want := []string{
+		"sh run-as 'com.example.app' sh -c 'true'",
 		"launch com.example.app ",
 		"sh pidof 'com.example.app'",
-		"sh run-as 'com.example.app' sh -c 'true'",
 		"reverse localabstract:ext-sock tcp:18492",
 		"sh run-as 'com.example.app' sh -c " + shellQuote("grep -c -F '/code_cache/loupe-ext/ext.so' /proc/1234/maps"),
 		"push libagent.so /data/local/tmp/loupe-ext/ext.so",
@@ -184,17 +184,78 @@ func TestLaunchWithSeesAnAgentAnEarlierLoupeAttached(t *testing.T) {
 	}
 }
 
-// run-as refusing the app is ErrNotDebuggable, after the launch and before
-// anything is pushed, reversed or attached.
-func TestLaunchWithRefusesAnAppThatIsNotDebuggable(t *testing.T) {
+// run-as refusing the app is ErrNotDebuggable, before anything is launched,
+// pushed, reversed or attached.
+func TestLaunchWithNotDebuggableStartsNothing(t *testing.T) {
 	f := &fakeLaunchDevice{pid: 1234, debuggable: false, loads: true}
 	_, err := f.injector(&attachLog{}).launchWith(context.Background(), "com.example.app", "", []target.LaunchExtension{agentExt(t)})
 	if !errors.Is(err, ErrNotDebuggable) {
 		t.Fatalf("err = %v, want ErrNotDebuggable", err)
 	}
 	for _, c := range f.log {
-		if strings.HasPrefix(c, "push ") || strings.HasPrefix(c, "reverse ") || strings.Contains(c, "attach-agent") {
+		if strings.HasPrefix(c, "launch ") || strings.HasPrefix(c, "push ") || strings.HasPrefix(c, "reverse ") || strings.Contains(c, "attach-agent") {
 			t.Errorf("ran %q", c)
+		}
+	}
+}
+
+func TestDebuggable(t *testing.T) {
+	for _, c := range []struct {
+		out  string
+		err  error
+		want bool
+	}{
+		{"", nil, true},
+		{"run-as: package not debuggable: com.example.app\n", errors.New("exit status 1"), false},
+		{"run-as: package not an application: com.example.app\n", errors.New("exit status 1"), false},
+	} {
+		var cmds []string
+		sh := func(_ context.Context, args ...string) (string, error) {
+			cmds = append(cmds, strings.Join(args, " "))
+			return c.out, c.err
+		}
+		got, err := debuggable(context.Background(), sh, "com.example.app")
+		if err != nil || got != c.want {
+			t.Errorf("%q: got %v, %v; want %v", c.out, got, err, c.want)
+		}
+		if len(cmds) != 1 || cmds[0] != "run-as 'com.example.app' sh -c 'true'" {
+			t.Errorf("%q: ran %q", c.out, cmds)
+		}
+	}
+	// A package pm does not know is not installed, whatever run-as calls it.
+	runAsFails := func(pmPath string) shellFunc {
+		return func(_ context.Context, args ...string) (string, error) {
+			if args[0] == "pm" {
+				return pmPath, nil
+			}
+			return "run-as: unknown package: com.example.app\n", errors.New("exit status 1")
+		}
+	}
+	if _, err := debuggable(context.Background(), runAsFails(""), "com.example.app"); !errors.Is(err, target.ErrAppNotInstalled) {
+		t.Errorf("not installed: err = %v, want ErrAppNotInstalled", err)
+	}
+	// Anything else run-as says, of an installed app, is an error naming it.
+	_, err := debuggable(context.Background(), runAsFails("package:/data/app/base.apk\n"), "com.example.app")
+	if err == nil || errors.Is(err, target.ErrAppNotInstalled) || !strings.Contains(err.Error(), "unknown package") {
+		t.Errorf("installed: err = %v", err)
+	}
+	// A bad name reaches no shell: the Device has none to reach.
+	if _, err := (&Device{}).Debuggable(context.Background(), "com.a;rm"); !errors.Is(err, target.ErrBadLaunchName) {
+		t.Errorf("bad name: err = %v, want ErrBadLaunchName", err)
+	}
+}
+
+// An agent launch of an app that is not installed fails as not installed,
+// before am start, as a plain launch would.
+func TestLaunchWithAppNotInstalledStartsNothing(t *testing.T) {
+	f := &fakeLaunchDevice{pid: 1234, refusal: "run-as: unknown package: com.example.app\n"}
+	_, err := f.injector(&attachLog{}).launchWith(context.Background(), "com.example.app", "", []target.LaunchExtension{agentExt(t)})
+	if !errors.Is(err, target.ErrAppNotInstalled) {
+		t.Fatalf("err = %v, want ErrAppNotInstalled", err)
+	}
+	for _, l := range f.log {
+		if strings.HasPrefix(l, "launch ") {
+			t.Errorf("launched: %v", f.log)
 		}
 	}
 }

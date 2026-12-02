@@ -362,8 +362,14 @@ The trace record has `package`, `tookMs`, `activity` when named, `pid` when
 known, and `started`, the component the device reports. For a trampoline that
 is not the one asked for.
 
-`with` names extensions whose part the launch carries, each registered with
-`"launch": true`:
+`with` picks the launch extensions, those registered with `"launch": true`,
+whose part the launch carries:
+
+| `with` | Extensions |
+|---|---|
+| left out | Every launch extension that can serve this launch; the rest are listed with `skipped`. |
+| `[]` or `["none"]` | None. |
+| names | Exactly those, and the launch fails if one can't load. |
 
 ```
 POST /api/input?target=avd:Pixel_8
@@ -372,30 +378,41 @@ POST /api/input?target=avd:Pixel_8
 {"ok":true,"with":[{"name":"myext","pid":4321,"attached":true}]}
 ```
 
+Left out, a launch skips every extension when the target can't load them,
+when it has `args` or `env`, when the app is running and `relaunch` isn't set
+(on a physical iPhone, which takes no `relaunch`, when the app is running),
+when an Android app isn't debuggable, or when a physical iPhone app is one
+loupe can't inject into, the 400 below. It skips one extension whose answer is
+204, fails or fails a check. Each skip is an entry with `skipped`, the reason:
+
+```
+{"ok":true,"pid":4242,"with":[{"name":"myext","skipped":"app is running; relaunch to load it"}]}
+```
+
 Loupe asks each extension, at its `/launch-spec`, what to launch with, and
 launches nothing until every answer has passed its checks. On an iOS simulator
 that is environment for the app, and the app is always started again:
 `"relaunched": true` says it was running. A physical iPhone takes environment
 too, plus files loupe copies into the app's container. Before asking, it
 finds the team that signed the app, which can launch the app twice when loupe
-didn't install it. An extension that names
-a marker gets `"loaded"`: true when its code wrote the launched pid there. On
-Android it is a JVMTI agent
-attached once the process is up, and an `adb reverse`. `attached` is
-`"already"` when loupe had attached that agent to the same process before.
-What an extension answers, and what loupe checks, is in Launch-time injection
-in [extensions.md](extensions.md).
+didn't install it. An extension that names a marker gets `"loaded"`: true
+when its code wrote the launched pid there. On Android it is a JVMTI agent
+attached once the process is up, and an `adb reverse`; with `relaunch`, loupe
+stops a running app first. `attached` is `"already"` when loupe had attached
+that agent to the same process before. What an extension answers, and what
+loupe checks, is in Launch-time injection in [extensions.md](extensions.md).
 
 | Status | Meaning |
 |---|---|
-| 400 | `with` is empty, is on another action, names an extension twice, or names one that is not registered or did not register with `launch`. Checked before arbitration. |
+| 400 | `with` is on another action, names an extension twice, mixes `none` with names, or names one that is not registered or did not register with `launch`. Checked before arbitration. |
 | 400 | A physical iPhone app that loupe can't inject into: `<package> is not development-signed`, or this Mac has no Apple Development identity for the team that signed it, or none at all. When loupe has to find the team, this comes before any extension is asked. |
-| 400 | `<package> is not debuggable`: an extension has an agent and `run-as` refuses the app. The app was launched by then, without any agent. |
+| 400 | `<package> is not debuggable`: `with` names an extension and `run-as` refuses the app. Nothing was launched. |
 | 501 | The target cannot launch with extensions, such as a peer's. |
-| 502 | `extension <name>: ...`: the extension did not answer with a 2xx, its answer failed a check, or its reverse, push or attach failed. |
+| 502 | `extension <name>: ...`: the extension did not answer with a 2xx or 204, its answer failed a check, or its reverse, push or attach failed. |
 
 The other launch statuses above apply as well. The trace record adds `with`,
-and `relaunched` when it is true.
+the extensions carried, `skipped`, each skipped one's reason by name, and
+`relaunched` when it is true.
 
 `relaunch`, `args` and `env` start a new process rather than bringing a
 running one to the front:
@@ -421,7 +438,7 @@ sees them. `"relaunched": true` says a running process was stopped.
 
 | Status | Meaning |
 |---|---|
-| 400 | `args` or `env` on Android, an arg or env key that fails its check, or any of the three with `with`. Checked before arbitration. |
+| 400 | `args` or `env` on Android, an arg or env key that fails its check, or `args` or `env` with names in `with`. Checked before arbitration. |
 | 501 | The target cannot launch with them, such as a physical iPhone. |
 
 The trace record adds `args` (the count), `envKeys`, `relaunch` and
@@ -612,7 +629,9 @@ missing, `?package=` stands in. If `aapt2` reads a different name than
 
 `launch=1` arbitrates like `/api/input` (a held target is
 `launch.code: "humanHeld"`). The outcome is a nested `launch` object (`ok`,
-`activity`, `error`, `code`, `retryAfterMs`, `tookMs`). **The response status
+`activity`, `pid`, `with`, `error`, `code`, `retryAfterMs`, `tookMs`). It
+carries every launch extension that can serve it, like a launch that leaves
+out `with`, and `with` lists each one loaded or skipped. **The response status
 stays the install's**: the APK is on the device whatever the launch says.
 
 **On an iPhone or a simulator** the body is one `.ipa`, or a zipped `.app`

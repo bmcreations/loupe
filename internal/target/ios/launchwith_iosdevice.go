@@ -125,7 +125,7 @@ func (d *Device) AppLaunchFacts(ctx context.Context, bundle string) (target.Laun
 	if f.Team != "" {
 		return f, nil
 	}
-	running, _ := d.appRunning(ctx, bundle)
+	running, _ := d.AppRunning(ctx, bundle)
 	team, err := d.appTeam(ctx, bundle)
 	if err != nil {
 		return f, err
@@ -350,9 +350,11 @@ func parseAppURL(raw []byte) string {
 	return u
 }
 
-// appRunning reports whether a process of bundle is running: one whose
-// executable is inside its app bundle.
-func (d *Device) appRunning(ctx context.Context, bundle string) (bool, error) {
+var _ target.AppRunningChecker = (*Device)(nil)
+
+// AppRunning implements target.AppRunningChecker: whether a process of
+// bundle is running, one whose executable is inside its app bundle.
+func (d *Device) AppRunning(ctx context.Context, bundle string) (bool, error) {
 	u, err := d.appURL(ctx, bundle)
 	if err != nil {
 		return false, err
@@ -386,7 +388,7 @@ func (d *Device) LaunchWith(ctx context.Context, bundle, activity string, exts [
 	if err := target.CheckPhoneLaunch(exts); err != nil {
 		return nil, err
 	}
-	running, _ := d.appRunning(ctx, bundle)
+	running, _ := d.AppRunning(ctx, bundle)
 	running = d.takeStopped(bundle) || running
 	l := phoneLaunch{exts: exts}
 	if file := d.stagedCamera(); file != "" {

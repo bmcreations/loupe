@@ -128,6 +128,60 @@ func (t *Device) LaunchWith(ctx context.Context, pkg, activity string, exts []ta
 	return d.launchWith(ctx, pkg, activity, exts)
 }
 
+// Debuggable implements target.DebuggableChecker: whether run-as enters
+// pkg, which an agent needs.
+func (t *Device) Debuggable(ctx context.Context, pkg string) (bool, error) {
+	if !ValidPackageName(pkg) {
+		return false, fmt.Errorf("%w: %q is not a package name", target.ErrBadLaunchName, pkg)
+	}
+	if !t.info.Ready() {
+		return false, fmt.Errorf("%w: device %s is in state %q", target.ErrDeviceUnreachable, t.info.Serial, t.info.State)
+	}
+	serial := t.info.Serial
+	return debuggable(ctx, func(ctx context.Context, args ...string) (string, error) {
+		return t.adb.Shell(ctx, serial, args...)
+	}, pkg)
+}
+
+func (e *Emulator) Debuggable(ctx context.Context, pkg string) (bool, error) {
+	in, done, err := e.running()
+	if err != nil {
+		return false, err
+	}
+	defer done()
+	return in.Debuggable(ctx, pkg)
+}
+
+func debuggable(ctx context.Context, sh shellFunc, pkg string) (bool, error) {
+	switch err := runAsCheck(ctx, sh, pkg); {
+	case err == nil:
+		return true, nil
+	case errors.Is(err, ErrNotDebuggable):
+		return false, nil
+	default:
+		return false, err
+	}
+}
+
+// runAsCheck is whether run-as enters pkg: nil, ErrNotDebuggable, or
+// target.ErrAppNotInstalled when pm knows no such package. run-as words
+// that last case differently by release, so pm is asked, and only once
+// run-as has failed. It runs before am start, which would otherwise be
+// the one to say the app is not installed.
+func runAsCheck(ctx context.Context, sh shellFunc, pkg string) error {
+	out, err := runAsPkg(ctx, sh, pkg, "true")
+	if err == nil || errors.Is(err, ErrNotDebuggable) {
+		return err
+	}
+	if p, _ := sh(ctx, "pm", "path", shellQuote(pkg)); !strings.Contains(p, "package:") && ctx.Err() == nil {
+		return fmt.Errorf("%w: %s", target.ErrAppNotInstalled, pkg)
+	}
+	if msg := strings.TrimSpace(out); msg != "" {
+		return fmt.Errorf("run-as %s: %w: %s", pkg, err, msg)
+	}
+	return fmt.Errorf("run-as %s: %w", pkg, err)
+}
+
 func (d *launchInjector) launchWith(ctx context.Context, pkg, activity string, exts []target.LaunchExtension) (*target.LaunchWithResult, error) {
 	if err := checkAndroidLaunch(pkg, activity); err != nil {
 		return nil, err
@@ -150,6 +204,13 @@ func (d *launchInjector) launchWith(ctx context.Context, pkg, activity string, e
 		reverses[e.Reverse] = e.Name
 		agents = agents || e.Agent != nil
 	}
+	if agents {
+		// Before am start, so an app run-as refuses is not left running
+		// without the agents it was launched for.
+		if err := runAsCheck(ctx, d.sh, pkg); err != nil {
+			return nil, err
+		}
+	}
 	lr, err := d.launch(ctx, pkg, activity)
 	if err != nil {
 		return nil, err
@@ -157,16 +218,6 @@ func (d *launchInjector) launchWith(ctx context.Context, pkg, activity string, e
 	pid, err := d.waitPid(ctx, pkg)
 	if err != nil {
 		return nil, err
-	}
-	if agents {
-		// The app is up by now: a 400 here leaves it running, without the
-		// agents.
-		if _, err := runAsPkg(ctx, d.sh, pkg, "true"); err != nil {
-			if errors.Is(err, ErrNotDebuggable) {
-				return nil, err
-			}
-			return nil, fmt.Errorf("run-as %s: %w", pkg, err)
-		}
 	}
 	res := &target.LaunchWithResult{LaunchResult: *lr}
 	for _, e := range exts {

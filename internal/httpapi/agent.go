@@ -367,9 +367,10 @@ type InputRequest struct {
 	// With names the extensions a launch carries, each registered with
 	// "launch": true. Loupe asks each, at its /launch-spec, for the
 	// environment (iOS simulator) or the JVMTI agent and reverse (Android)
-	// to launch with, and launches nothing unless every answer passes. See
-	// docs/extensions.md, "Launch-time injection".
-	With []string `json:"with,omitempty"`
+	// to launch with, and launches nothing unless every answer passes. An
+	// empty list, or ["none"], names none. See docs/extensions.md,
+	// "Launch-time injection".
+	With *[]string `json:"with,omitempty"`
 	// Args are the launch action's process arguments for the app, each
 	// its own argv entry. iOS simulator only.
 	Args []string `json:"args,omitempty"`
@@ -526,6 +527,10 @@ func (s *Server) handleInput(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: "with is only for the launch action"})
 		return
 	}
+	if req.With, err = normalizeWith(req.With); err != nil {
+		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: err.Error()})
+		return
+	}
 	// A launch the target cannot do, or one naming something that is not
 	// a package, is answered before arbitration: under a hold it would
 	// otherwise be a 409 that no retry can turn into a launch. So are the
@@ -545,10 +550,10 @@ func (s *Server) handleInput(w http.ResponseWriter, r *http.Request) {
 		}
 		if opts := launchOptions(req); !opts.Empty() {
 			// A simulator's launch with extensions already starts a new
-			// process with their env; mixing the request's in is not
-			// built.
-			if req.With != nil {
-				writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: "args, env and relaunch do not combine with with"})
+			// process with their env; mixing the request's args and env in
+			// is not built. Relaunch is: it stops the app first.
+			if req.With != nil && len(*req.With) > 0 && (len(req.Args) > 0 || len(req.Env) > 0) {
+				writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: "args and env do not combine with with"})
 				return
 			}
 			ol, ok := t.(target.OptionLauncher)
@@ -563,12 +568,8 @@ func (s *Server) handleInput(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		if req.With != nil {
-			if len(req.With) == 0 {
-				writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: "with names no extension"})
-				return
-			}
-			exts, lerr := s.launchExtensions(t, req.With)
+		if req.With != nil && len(*req.With) > 0 {
+			exts, lerr := s.launchExtensions(t, *req.With)
 			if lerr != nil {
 				writeJSON(w, lerr.status, ErrorResponse{Error: lerr.Error()})
 				return
@@ -701,13 +702,15 @@ func (s *Server) handleInput(w http.ResponseWriter, r *http.Request) {
 	if req.Action == "longPress" {
 		timeout += time.Duration(req.Ms) * time.Millisecond
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), timeout)
-	defer cancel()
 	// An Actuator method takes only a context, so a peer target reads who is
-	// acting from it.
+	// acting from it. base has no deadline: a launch hands its parts their
+	// own.
+	base := r.Context()
 	if pt, ok := t.(*target.PeerTarget); ok {
-		ctx = target.WithPeerAs(ctx, s.peerInputAs(pt, c))
+		base = target.WithPeerAs(base, s.peerInputAs(pt, c))
 	}
+	ctx, cancel := context.WithTimeout(base, timeout)
+	defer cancel()
 
 	// A zero Ms is resolved to the swipe default here, before the call, so
 	// what gets published is the duration that actually ran rather than a
@@ -720,12 +723,12 @@ func (s *Server) handleInput(w http.ResponseWriter, r *http.Request) {
 	var redaction *textRedaction
 	// extra is added to this action's trace record.
 	var extra map[string]any
-	// launched is a launch with extensions' result.
-	var launched *target.LaunchWithResult
 	// launchPID is a launch's app process ID, 0 where the target cannot tell.
 	var launchPID int
-	// relaunched is a launch with options that stopped a running process.
+	// relaunched is a launch that stopped a running process.
 	var relaunched bool
+	// launchedWith is each extension's part in a launch, skips included.
+	var launchedWith []target.LaunchedExtension
 	switch req.Action {
 	case "tap", "swipe", "text", "key", "button":
 		// All five need an Actuator: tap/swipe/text/key run one of its
@@ -885,39 +888,27 @@ func (s *Server) handleInput(w http.ResponseWriter, r *http.Request) {
 		// true for it, and an agent's launch during the hold is a 409
 		// humanHeld before anything reaches the device. Whether it can
 		// launch at all, and the names, were checked above.
-		ln := t.(target.Launcher)
-		if len(launchExts) > 0 {
-			var lerr *launchWithError
-			launched, lerr = s.launchWith(r.Context(), t.(target.LaunchInjector), t.ID(), req, launchExts, max(timeout, launchWithTimeout))
-			var res *target.LaunchResult
-			if launched != nil {
-				res = &launched.LaunchResult
-				launchPID = res.PID
+		var out launchOutcome
+		out, err = s.launchApp(base, t, req, launchExts, timeout)
+		if out.Result != nil {
+			launchPID = out.Result.PID
+		}
+		relaunched, launchedWith = out.Relaunched, out.With
+		extra = launchTrace(req.Package, req.Activity, out.Result, began)
+		launchOptionsTrace(extra, launchOptions(req), relaunched)
+		launchWithTrace(extra, launchedWith)
+		var lerr *launchWithError
+		if errors.As(err, &lerr) {
+			if req.With != nil && len(*req.With) > 0 {
+				extra["with"] = *req.With
 			}
-			extra = launchWithTrace(launchTrace(req.Package, req.Activity, res, began), req.With, launched)
-			if lerr != nil {
-				s.traceInputWith(r, t.ID(), req.Action, c, lerr, extra)
-				if code, status, ok := launchErrCode(lerr); ok && !lerr.plain {
-					writeJSON(w, status, ErrorResponse{Error: lerr.Error(), Code: code})
-					return
-				}
-				writeJSON(w, lerr.status, ErrorResponse{Error: lerr.Error()})
+			s.traceInputWith(r, t.ID(), req.Action, c, lerr, extra)
+			if code, status, ok := launchErrCode(lerr); ok && !lerr.plain {
+				writeJSON(w, status, ErrorResponse{Error: lerr.Error(), Code: code})
 				return
 			}
-			break
-		}
-		var res *target.LaunchResult
-		opts := launchOptions(req)
-		if opts.Empty() {
-			res, err = ln.Launch(ctx, req.Package, req.Activity)
-		} else {
-			// Checked above that t takes them.
-			res, relaunched, err = t.(target.OptionLauncher).LaunchWithOptions(ctx, req.Package, req.Activity, opts)
-		}
-		extra = launchTrace(req.Package, req.Activity, res, began)
-		launchOptionsTrace(extra, opts, relaunched)
-		if res != nil {
-			launchPID = res.PID
+			writeJSON(w, lerr.status, ErrorResponse{Error: lerr.Error()})
+			return
 		}
 		if errors.Is(err, target.ErrBadLaunchName) || errors.Is(err, target.ErrBadLaunchOptions) {
 			s.traceInputWith(r, t.ID(), req.Action, c, err, extra)
@@ -1019,10 +1010,7 @@ func (s *Server) handleInput(w http.ResponseWriter, r *http.Request) {
 		s.inputs.touch(t.ID(), time.Now())
 	}
 	s.agentActed(t.ID(), req.Action, c)
-	resp := InputResponse{OK: true, Matched: matched, PID: launchPID, Relaunched: relaunched}
-	if launched != nil {
-		resp.Relaunched, resp.With = launched.Relaunched, launched.With
-	}
+	resp := InputResponse{OK: true, Matched: matched, PID: launchPID, Relaunched: relaunched, With: launchedWith}
 	writeJSON(w, http.StatusOK, resp)
 }
 
@@ -1724,6 +1712,9 @@ type LaunchResponse struct {
 	Code         string `json:"code,omitempty"`
 	RetryAfterMs int64  `json:"retryAfterMs,omitempty"`
 	TookMs       int64  `json:"tookMs"`
+	// With is the launch extensions this launch carried or skipped, as
+	// for POST /api/input's launch with no with.
+	With []target.LaunchedExtension `json:"with,omitempty"`
 }
 
 // handleInstall installs the request body as an APK, or a multipart body as
@@ -2117,8 +2108,7 @@ func (s *Server) launchInstalled(r *http.Request, t target.Target, pkg, pkgErr s
 		out.Error = "not launched: " + pkgErr
 		return out
 	}
-	ln, ok := t.(target.Launcher)
-	if !ok {
+	if _, ok := t.(target.Launcher); !ok {
 		out.Error = fmt.Sprintf("target %q cannot launch an app", t.ID())
 		return out
 	}
@@ -2131,10 +2121,13 @@ func (s *Server) launchInstalled(r *http.Request, t target.Target, pkg, pkgErr s
 	if lb, ok := t.(target.LaunchBudgeter); ok {
 		timeout = max(timeout, lb.LaunchBudget())
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), timeout)
-	defer cancel()
-	res, err := ln.Launch(ctx, pkg, "")
-	s.traceInputWith(r, t.ID(), "launch", c, err, launchTrace(pkg, "", res, began))
+	// The launch POST /api/input runs with no with: every launch extension
+	// that can serve it, the rest skipped.
+	res, err := s.launchApp(r.Context(), t, InputRequest{Action: "launch", Package: pkg}, nil, timeout)
+	extra := launchTrace(pkg, "", res.Result, began)
+	launchWithTrace(extra, res.With)
+	s.traceInputWith(r, t.ID(), "launch", c, err, extra)
+	out.With = res.With
 	if err != nil {
 		s.agentFailed(t.ID(), "launch", c)
 		out.Error = err.Error()
@@ -2143,7 +2136,10 @@ func (s *Server) launchInstalled(r *http.Request, t target.Target, pkg, pkgErr s
 	}
 	s.inputs.touch(t.ID(), time.Now())
 	s.agentActed(t.ID(), "launch", c)
-	out.OK, out.Activity, out.PID = true, res.Activity, res.PID
+	out.OK = true
+	if res.Result != nil {
+		out.Activity, out.PID = res.Result.Activity, res.Result.PID
+	}
 	return out
 }
 

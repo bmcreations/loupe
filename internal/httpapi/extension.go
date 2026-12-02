@@ -158,6 +158,9 @@ func (x *extensionRegistry) register(req ExtensionRequest) (Extension, error) {
 	if !extensionNamePattern.MatchString(req.Name) {
 		return Extension{}, errors.New("name must be lowercase letters, digits and dashes, at most 32")
 	}
+	if req.Name == noExtensions {
+		return Extension{}, errors.New(`"none" is a reserved name`)
+	}
 	u, err := loopbackURL(req.URL)
 	if err != nil {
 		return Extension{}, err
@@ -211,6 +214,26 @@ func (x *extensionRegistry) list() []Extension {
 	out := make([]Extension, 0, len(x.all))
 	for _, e := range x.all {
 		out = append(out, e.Extension)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
+}
+
+// launchDefaults is every registered extension that asked to load at
+// launch, by name: what a launch with no with carries. A server without a
+// registry has none.
+func (x *extensionRegistry) launchDefaults() []*registeredExtension {
+	if x == nil {
+		return nil
+	}
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	x.expireLocked()
+	var out []*registeredExtension
+	for _, e := range x.all {
+		if e.Launch {
+			out = append(out, e)
+		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out

@@ -144,6 +144,14 @@ func TestParseCLIArgs(t *testing.T) {
 	if b, _ := json.Marshal(in); err != nil || string(b) != `{"args":["-flag","two words"],"env":{"APP_MODE":"bench"},"package":"com.example.app","relaunch":true,"target":"sim:X"}` {
 		t.Errorf("launch = %s, %v; want args repeated, env decoded as JSON", b, err)
 	}
+	in, err = parseCLIArgs(launch, tools["launch"], []string{"avd:x", "com.a", "-with", "none"}, &cliGlobals{})
+	if b, _ := json.Marshal(in); err != nil || string(b) != `{"package":"com.a","target":"avd:x","with":["none"]}` {
+		t.Errorf("launch -with none = %s, %v", b, err)
+	}
+	in, err = parseCLIArgs(launch, tools["launch"], []string{"avd:x", "com.a", "-with", "a", "-with", "b"}, &cliGlobals{})
+	if b, _ := json.Marshal(in); err != nil || string(b) != `{"package":"com.a","target":"avd:x","with":["a","b"]}` {
+		t.Errorf("launch -with a -with b = %s, %v", b, err)
+	}
 	for _, bad := range [][]string{{"avd:P"}, {"avd:P", "[{"}, {"avd:P", "@/nonexistent/steps.json"}} {
 		var g cliGlobals
 		if _, err := parseCLIArgs(seq, tools["sequence"], bad, &g); err == nil {

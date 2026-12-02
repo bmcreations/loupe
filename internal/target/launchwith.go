@@ -116,6 +116,8 @@ type LaunchWithResult struct {
 // LaunchedExtension is what one extension's part of a launch did. Attached
 // is true when loupe attached the agent, "already" when it had attached it
 // to this process before, and nil when the extension asked for no agent.
+// Skipped is why the launch went ahead without the extension; the other
+// fields are then empty.
 //
 // Loaded is set for an extension that named a marker: true when the marker
 // held the launched pid.
@@ -123,7 +125,15 @@ type LaunchedExtension struct {
 	Name     string `json:"name"`
 	PID      int    `json:"pid,omitempty"`
 	Attached any    `json:"attached,omitempty"`
+	Skipped  string `json:"skipped,omitempty"`
 	Loaded   *bool  `json:"loaded,omitempty"`
+}
+
+// DebuggableChecker is a target that can tell whether an app takes an
+// agent: on Android, whether run-as enters it. A launch asks before it asks
+// any extension, so an app that cannot load one is launched without it.
+type DebuggableChecker interface {
+	Debuggable(ctx context.Context, app string) (bool, error)
 }
 
 // AttachedAlready is LaunchedExtension.Attached for an agent loupe had

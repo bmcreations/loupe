@@ -62,6 +62,12 @@ app. `install` takes `downgrade` as
 (`10m`, or `0` to return at once), and `boot_status` reports on a boot still
 running; it reads only and claims nothing.
 
+`launch` takes `with` as `/api/input` does
+([agent-api.md](agent-api.md)): left out, it loads every launch extension
+that can serve the launch and lists the rest as skipped; `[]` or `["none"]`
+loads none; names load exactly those or fail. The answer's `with` names each
+extension loaded or skipped, and why.
+
 `list_extensions` returns `GET /api/extensions` as the server sends it: each
 registered extension's `name`, `label` and `path`, and `page` when it has
 one. There is no description field. `call_extension` takes `name`, `path`

@@ -246,8 +246,10 @@ with 9001, "Remote control requires iOS 27.0".
   before it asks the extensions anything. So the first launch with
   extensions of an app loupe didn't install starts it three times. When a
   marker comes back without the app's pid, loupe finds the container and
-  the team again and launches once more, up to three starts more. See Launch-time
-  injection in `docs/extensions.md`.
+  the team again and launches once more, up to three starts more. A launch
+  that leaves out `with` carries every launch extension when the app isn't
+  running and can take them, and otherwise launches without them. See
+  Launch-time injection in `docs/extensions.md`.
 - **App files** are `PUT` and `GET /api/app-file`: one file in an app's data
   container, through devicectl. 1 MiB took about 0.6s each way over Wi-Fi
   (`docs/agent-api.md`).

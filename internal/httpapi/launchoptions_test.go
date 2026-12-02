@@ -83,7 +83,7 @@ func TestLaunchActionRefusesOptionsBeforeLaunching(t *testing.T) {
 	}{
 		{"target refuses env", `{"action":"launch","package":"com.example.app","env":{"APP_MODE":"bench"}}`, http.StatusBadRequest},
 		{"bad arg", `{"action":"launch","package":"com.example.app","args":["a\u0000b"]}`, http.StatusBadRequest},
-		{"with an extension", `{"action":"launch","package":"com.example.app","with":["x"],"relaunch":true}`, http.StatusBadRequest},
+		{"args with an extension", `{"action":"launch","package":"com.example.app","with":["x"],"args":["-a"]}`, http.StatusBadRequest},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			f := &optionLaunchTarget{launchTarget: launchTarget{androidTarget: androidTarget{id: "dev1"}}}
