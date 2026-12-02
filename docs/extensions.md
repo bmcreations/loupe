@@ -191,7 +191,7 @@ POST /api/input?target=<id>
 
 | `with` | Extensions the launch carries |
 | --- | --- |
-| left out | Every launch extension, sorted by name. One that can't serve this launch is skipped, and the launch goes ahead without it. |
+| left out or `null` | Every launch extension, sorted by name. One that can't serve this launch is skipped, and the launch goes ahead without it. |
 | `[]` or `["none"]` | None. |
 | names | Exactly those. Any failure fails the launch. |
 
@@ -208,7 +208,7 @@ the first of these cases that applies:
 | The launch has `args` or `env` | `launch has args or env` |
 | The app is running and `relaunch` isn't set | `app is running; relaunch to load it` |
 | Android: `run-as` refuses the app | `app is not debuggable` |
-| Loupe couldn't tell whether the app runs or is debuggable | the error |
+| Loupe couldn't tell whether the app runs or is debuggable, or couldn't read the target's platform, ABI or SDK | the error |
 
 Otherwise it asks each one, and skips one whose answer is 204 (`declined`),
 fails, or fails a check (the error). So by default an extension is only asked
@@ -254,10 +254,12 @@ POST <url>/launch-spec
  "reverse": "myext"}
 ```
 
-`abi` is `ro.product.cpu.abi` and `sdk` is `ro.build.version.sdk`. When an
-extension asks for an `agent`, loupe first checks that `run-as` enters the app,
-and answers 400 `<package> is not debuggable` without launching it if not.
-With `with` named, that check comes before any extension is asked. Loupe then
+`abi` is `ro.product.cpu.abi` and `sdk` is `ro.build.version.sdk`. Before an
+Android launch that carries extensions, loupe checks that `run-as` enters the
+app, whether or not any extension asks for an `agent`. With `with` named, that
+check comes before any extension is asked, and an app it refuses gets 400
+`<package> is not debuggable`, or 404 `notInstalled` when it isn't installed,
+with nothing launched. Loupe then
 launches the app as it would without `with` and waits up to 10 seconds for its
 process. With `relaunch`, it stops a running app first, so the agent attaches
 to a new process, and answers `"relaunched": true`. Then, for each extension:

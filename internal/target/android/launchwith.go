@@ -153,17 +153,33 @@ func (e *Emulator) Debuggable(ctx context.Context, pkg string) (bool, error) {
 }
 
 func debuggable(ctx context.Context, sh shellFunc, pkg string) (bool, error) {
-	out, err := runAsPkg(ctx, sh, pkg, "true")
-	switch {
+	switch err := runAsCheck(ctx, sh, pkg); {
 	case err == nil:
 		return true, nil
 	case errors.Is(err, ErrNotDebuggable):
 		return false, nil
+	default:
+		return false, err
+	}
+}
+
+// runAsCheck is whether run-as enters pkg: nil, ErrNotDebuggable, or
+// target.ErrAppNotInstalled when pm knows no such package. run-as words
+// that last case differently by release, so pm is asked, and only once
+// run-as has failed. It runs before am start, which would otherwise be
+// the one to say the app is not installed.
+func runAsCheck(ctx context.Context, sh shellFunc, pkg string) error {
+	out, err := runAsPkg(ctx, sh, pkg, "true")
+	if err == nil || errors.Is(err, ErrNotDebuggable) {
+		return err
+	}
+	if p, _ := sh(ctx, "pm", "path", shellQuote(pkg)); !strings.Contains(p, "package:") && ctx.Err() == nil {
+		return fmt.Errorf("%w: %s", target.ErrAppNotInstalled, pkg)
 	}
 	if msg := strings.TrimSpace(out); msg != "" {
-		return false, fmt.Errorf("run-as %s: %w: %s", pkg, err, msg)
+		return fmt.Errorf("run-as %s: %w: %s", pkg, err, msg)
 	}
-	return false, fmt.Errorf("run-as %s: %w", pkg, err)
+	return fmt.Errorf("run-as %s: %w", pkg, err)
 }
 
 func (d *launchInjector) launchWith(ctx context.Context, pkg, activity string, exts []target.LaunchExtension) (*target.LaunchWithResult, error) {
@@ -191,11 +207,8 @@ func (d *launchInjector) launchWith(ctx context.Context, pkg, activity string, e
 	if agents {
 		// Before am start, so an app run-as refuses is not left running
 		// without the agents it was launched for.
-		if _, err := runAsPkg(ctx, d.sh, pkg, "true"); err != nil {
-			if errors.Is(err, ErrNotDebuggable) {
-				return nil, err
-			}
-			return nil, fmt.Errorf("run-as %s: %w", pkg, err)
+		if err := runAsCheck(ctx, d.sh, pkg); err != nil {
+			return nil, err
 		}
 	}
 	lr, err := d.launch(ctx, pkg, activity)

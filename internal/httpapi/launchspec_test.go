@@ -4,13 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
-	"reflect"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -23,11 +24,12 @@ import (
 // what it was handed.
 type injectTarget struct {
 	launchTarget
-	facts   target.LaunchFacts
-	err     error
-	got     [][]target.LaunchExtension
-	results *target.LaunchWithResult
-	gotOpts []target.LaunchOptions
+	facts    target.LaunchFacts
+	factsErr error
+	err      error
+	got      [][]target.LaunchExtension
+	results  *target.LaunchWithResult
+	gotOpts  []target.LaunchOptions
 
 	// pid is AppPID's answer, 0 for an app that is not running; pidErr
 	// replaces it.
@@ -36,8 +38,9 @@ type injectTarget struct {
 	// notDebuggable and debugErr are Debuggable's answer.
 	notDebuggable bool
 	debugErr      error
-	// terminated lists Terminate's apps.
+	// terminated lists Terminate's apps; termErr fails Terminate.
 	terminated []string
+	termErr    error
 	// log is Terminate and LaunchWith, in the order they ran.
 	log []string
 
@@ -46,7 +49,7 @@ type injectTarget struct {
 
 func (f *injectTarget) LaunchFacts(context.Context) (target.LaunchFacts, error) {
 	f.factsCalls++
-	return f.facts, nil
+	return f.facts, f.factsErr
 }
 
 func (f *injectTarget) AppPID(_ context.Context, app string) (int, error) {
@@ -68,7 +71,7 @@ func (f *injectTarget) Debuggable(_ context.Context, app string) (bool, error) {
 func (f *injectTarget) Terminate(_ context.Context, app string) error {
 	f.terminated = append(f.terminated, app)
 	f.log = append(f.log, "terminate "+app)
-	return nil
+	return f.termErr
 }
 
 func (f *injectTarget) LaunchWith(ctx context.Context, pkg, activity string, exts []target.LaunchExtension) (*target.LaunchWithResult, error) {
@@ -676,6 +679,78 @@ func TestStrictNotDebuggableRefusedBeforeLaunch(t *testing.T) {
 	}
 	if len(x.reqs) != 0 || len(f.got) != 0 || len(f.launched) != 0 {
 		t.Errorf("asked %d times, LaunchWith %v, plain %v", len(x.reqs), f.got, f.launched)
+	}
+}
+
+// strictLaunch launches com.example.app on dev1 naming extension a.
+func strictLaunch(s *Server, extra string) *httptest.ResponseRecorder {
+	return serveOn(s, http.MethodPost, "/api/input?target=dev1", `{"action":"launch","package":"com.example.app","with":["a"]`+extra+`}`, nil)
+}
+
+// A check that fails, rather than answering, skips every extension in
+// default mode and fails a strict launch, before any extension is asked.
+func TestCheckErrorsSkipOrFail(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		set    func(*injectTarget)
+		text   string
+		status int
+	}{
+		{"debuggable", func(f *injectTarget) { f.debugErr = errors.New("run-as com.example.app: exit status 1: boom") }, "run-as com.example.app: exit status 1: boom", http.StatusBadGateway},
+		{"not installed", func(f *injectTarget) { f.debugErr = fmt.Errorf("%w: com.example.app", target.ErrAppNotInstalled) }, "app is not installed: com.example.app", http.StatusNotFound},
+		{"launch facts", func(f *injectTarget) { f.factsErr = errors.New("getprop: device offline") }, "getprop: device offline", http.StatusBadGateway},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			x := newStubExtension(t, http.StatusOK, agentSpec(t))
+			f := androidInject()
+			c.set(f)
+			s := newInjectServer(t, f, map[string]*stubExtension{"a": x}, true)
+			resp := launchAnswer(t, s, "")
+			if got := skipsOnly(t, resp.With); !strings.Contains(got["a"], c.text) {
+				t.Errorf("default: with = %+v, want skipped %q", resp.With, c.text)
+			}
+			if len(x.reqs) != 0 || len(f.launched) != 1 {
+				t.Errorf("default: asked %d times, plain %v", len(x.reqs), f.launched)
+			}
+			f.launched = nil
+			w := strictLaunch(s, "")
+			if w.Code != c.status || !strings.Contains(w.Body.String(), c.text) {
+				t.Fatalf("strict: status = %d, want %d: %s", w.Code, c.status, w.Body)
+			}
+			if c.status == http.StatusNotFound && !strings.Contains(w.Body.String(), `"code":"notInstalled"`) {
+				t.Errorf("strict: no notInstalled code: %s", w.Body)
+			}
+			if len(x.reqs) != 0 || len(f.got) != 0 || len(f.launched) != 0 {
+				t.Errorf("strict: asked %d times, LaunchWith %v, plain %v", len(x.reqs), f.got, f.launched)
+			}
+		})
+	}
+}
+
+// An Android relaunch with extensions that cannot stop the running app
+// launches nothing.
+func TestRelaunchStopFailureLaunchesNothing(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		set  func(*injectTarget)
+		text string
+	}{
+		{"app pid", func(f *injectTarget) { f.pidErr = errors.New("adb: device offline") }, "adb: device offline"},
+		{"terminate", func(f *injectTarget) { f.pid = 4242; f.termErr = errors.New("am force-stop: boom") }, "stopping it: am force-stop: boom"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			x := newStubExtension(t, http.StatusOK, agentSpec(t))
+			f := androidInject()
+			c.set(f)
+			s := newInjectServer(t, f, map[string]*stubExtension{"a": x}, true)
+			w := strictLaunch(s, `,"relaunch":true`)
+			if w.Code != http.StatusBadGateway || !strings.Contains(w.Body.String(), c.text) {
+				t.Fatalf("status = %d: %s", w.Code, w.Body)
+			}
+			if len(f.got) != 0 || len(f.launched) != 0 {
+				t.Errorf("LaunchWith %v, plain %v", f.got, f.launched)
+			}
+		})
 	}
 }
 

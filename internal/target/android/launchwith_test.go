@@ -222,16 +222,41 @@ func TestDebuggable(t *testing.T) {
 			t.Errorf("%q: ran %q", c.out, cmds)
 		}
 	}
-	// Anything else run-as says is an error naming it.
-	sh := func(context.Context, ...string) (string, error) {
-		return "run-as: unknown package: com.example.app\n", errors.New("exit status 1")
+	// A package pm does not know is not installed, whatever run-as calls it.
+	runAsFails := func(pmPath string) shellFunc {
+		return func(_ context.Context, args ...string) (string, error) {
+			if args[0] == "pm" {
+				return pmPath, nil
+			}
+			return "run-as: unknown package: com.example.app\n", errors.New("exit status 1")
+		}
 	}
-	if _, err := debuggable(context.Background(), sh, "com.example.app"); err == nil || !strings.Contains(err.Error(), "unknown package") {
-		t.Errorf("unknown package: err = %v", err)
+	if _, err := debuggable(context.Background(), runAsFails(""), "com.example.app"); !errors.Is(err, target.ErrAppNotInstalled) {
+		t.Errorf("not installed: err = %v, want ErrAppNotInstalled", err)
+	}
+	// Anything else run-as says, of an installed app, is an error naming it.
+	_, err := debuggable(context.Background(), runAsFails("package:/data/app/base.apk\n"), "com.example.app")
+	if err == nil || errors.Is(err, target.ErrAppNotInstalled) || !strings.Contains(err.Error(), "unknown package") {
+		t.Errorf("installed: err = %v", err)
 	}
 	// A bad name reaches no shell: the Device has none to reach.
 	if _, err := (&Device{}).Debuggable(context.Background(), "com.a;rm"); !errors.Is(err, target.ErrBadLaunchName) {
 		t.Errorf("bad name: err = %v, want ErrBadLaunchName", err)
+	}
+}
+
+// An agent launch of an app that is not installed fails as not installed,
+// before am start, as a plain launch would.
+func TestLaunchWithAppNotInstalledStartsNothing(t *testing.T) {
+	f := &fakeLaunchDevice{pid: 1234, refusal: "run-as: unknown package: com.example.app\n"}
+	_, err := f.injector(&attachLog{}).launchWith(context.Background(), "com.example.app", "", []target.LaunchExtension{agentExt(t)})
+	if !errors.Is(err, target.ErrAppNotInstalled) {
+		t.Fatalf("err = %v, want ErrAppNotInstalled", err)
+	}
+	for _, l := range f.log {
+		if strings.HasPrefix(l, "launch ") {
+			t.Errorf("launched: %v", f.log)
+		}
 	}
 }
 
