@@ -29,9 +29,13 @@ func (d *Device) InstallApp(ctx context.Context, archive string) (*target.AppIns
 	if err != nil {
 		return nil, err
 	}
+	team := codesignTeam(ctx, app)
 	js := filepath.Join(dir, "result.json")
 	out, runErr := devicectlInstall(ctx, d.device(), app, js)
 	if runErr == nil {
+		// A launch with extensions needs the team, and the install moved
+		// the app's container.
+		d.noteInstall(bundle, team)
 		return &target.AppInstallResult{BundleID: bundle, Output: strings.TrimSpace(string(out))}, nil
 	}
 	if ctx.Err() != nil {

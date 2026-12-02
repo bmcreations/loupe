@@ -482,6 +482,7 @@ var routeExemptions = map[string]string{
 	"/api/flags/shot":     "returns a flag's screenshot as PNG, not JSON",
 	"/api/ext/":           "passes through to a registered extension, whose responses loupe does not read",
 	"/api/logcat":         "returns logcat's threadtime text, not JSON",
+	"/api/app-file":       "GET returns the file's bytes, not JSON (PUT's answer has its own row)",
 	"/api/crashes/":       "returns one .ips report as it was written, two JSON documents read as text",
 	"/api/record/":        "an id-addressed subtree: an MP4, a JPEG, metadata or 204",
 	"/api/log":            "accepts client telemetry; writes no body worth pinning",
