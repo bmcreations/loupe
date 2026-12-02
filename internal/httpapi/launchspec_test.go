@@ -718,3 +718,91 @@ func TestRelaunchWithWithTerminatesFirstOnAndroid(t *testing.T) {
 		t.Errorf("not running: terminated %q, relaunched %v", f.terminated, resp.Relaunched)
 	}
 }
+
+// installLaunched installs to dev1 with ?launch=1 and answers the launch,
+// as JSON and decoded.
+func installLaunched(t *testing.T, s *Server) (map[string]any, *LaunchResponse) {
+	t.Helper()
+	w := serveOn(s, http.MethodPost, "/api/install?target=dev1&launch=1&package=com.example.app", apk, nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d: %s", w.Code, w.Body)
+	}
+	var raw struct {
+		Launch map[string]any `json:"launch"`
+	}
+	var resp InstallResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &raw); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp.Launch == nil {
+		t.Fatalf("no launch: %s", w.Body)
+	}
+	return raw.Launch, resp.Launch
+}
+
+func TestInstallLaunchCarriesDefaults(t *testing.T) {
+	x := newStubExtension(t, http.StatusOK, agentSpec(t))
+	f := androidInject()
+	s := newInjectServer(t, f, map[string]*stubExtension{"a": x}, true)
+	_, l := installLaunched(t, s)
+	if !l.OK || len(f.got) != 1 || len(f.launched) != 0 {
+		t.Fatalf("launch %+v; LaunchWith %d, plain %v", l, len(f.got), f.launched)
+	}
+	if len(l.With) != 1 || l.With[0].Name != "a" || l.With[0].PID != 1234 || l.With[0].Skipped != "" {
+		t.Errorf("with = %+v", l.With)
+	}
+}
+
+func TestInstallLaunchSkipsNotDebuggable(t *testing.T) {
+	x := newStubExtension(t, http.StatusOK, agentSpec(t))
+	f := androidInject()
+	f.notDebuggable = true
+	s := newInjectServer(t, f, map[string]*stubExtension{"a": x}, true)
+	_, l := installLaunched(t, s)
+	if !l.OK || len(f.got) != 0 || len(f.launched) != 1 || len(x.reqs) != 0 {
+		t.Fatalf("launch %+v; LaunchWith %d, plain %v, spec asked %d", l, len(f.got), f.launched, len(x.reqs))
+	}
+	want := []target.LaunchedExtension{{Name: "a", Skipped: skipNotDebuggable}}
+	if !reflect.DeepEqual(l.With, want) {
+		t.Errorf("with = %+v, want %+v", l.With, want)
+	}
+}
+
+func TestInstallLaunchUnchangedWithoutExtensions(t *testing.T) {
+	f := androidInject()
+	s := newInjectServer(t, f, nil, true)
+	raw, l := installLaunched(t, s)
+	if !l.OK || len(f.launched) != 1 {
+		t.Fatalf("launch %+v, launched %v", l, f.launched)
+	}
+	if _, ok := raw["with"]; ok {
+		t.Errorf("answer carries with: %v", raw)
+	}
+	if f.pidCalls+f.debugCalls+f.factsCalls != 0 {
+		t.Errorf("device calls: pid %d debuggable %d facts %d", f.pidCalls, f.debugCalls, f.factsCalls)
+	}
+}
+
+func TestSequenceLaunchCarriesDefaults(t *testing.T) {
+	x := newStubExtension(t, http.StatusOK, agentSpec(t))
+	f := androidInject()
+	s := newInjectServer(t, f, map[string]*stubExtension{"a": x}, true)
+	w := serveOn(s, http.MethodPost, "/api/sequence?target=dev1", `{"steps":[{"action":"launch","package":"com.example.app"}]}`, nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d: %s", w.Code, w.Body)
+	}
+	var resp SequenceResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil || len(resp.Steps) != 1 {
+		t.Fatalf("answer %s: %v", w.Body, err)
+	}
+	var step InputResponse
+	if err := json.Unmarshal(resp.Steps[0].Body, &step); err != nil {
+		t.Fatal(err)
+	}
+	if len(step.With) != 1 || step.With[0].Name != "a" || step.With[0].PID != 1234 {
+		t.Errorf("step with = %+v", step.With)
+	}
+}

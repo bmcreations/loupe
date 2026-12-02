@@ -1712,6 +1712,9 @@ type LaunchResponse struct {
 	Code         string `json:"code,omitempty"`
 	RetryAfterMs int64  `json:"retryAfterMs,omitempty"`
 	TookMs       int64  `json:"tookMs"`
+	// With is the launch extensions this launch carried or skipped, as
+	// for POST /api/input's launch with no with.
+	With []target.LaunchedExtension `json:"with,omitempty"`
 }
 
 // handleInstall installs the request body as an APK, or a multipart body as
@@ -2105,8 +2108,7 @@ func (s *Server) launchInstalled(r *http.Request, t target.Target, pkg, pkgErr s
 		out.Error = "not launched: " + pkgErr
 		return out
 	}
-	ln, ok := t.(target.Launcher)
-	if !ok {
+	if _, ok := t.(target.Launcher); !ok {
 		out.Error = fmt.Sprintf("target %q cannot launch an app", t.ID())
 		return out
 	}
@@ -2119,10 +2121,13 @@ func (s *Server) launchInstalled(r *http.Request, t target.Target, pkg, pkgErr s
 	if lb, ok := t.(target.LaunchBudgeter); ok {
 		timeout = max(timeout, lb.LaunchBudget())
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), timeout)
-	defer cancel()
-	res, err := ln.Launch(ctx, pkg, "")
-	s.traceInputWith(r, t.ID(), "launch", c, err, launchTrace(pkg, "", res, began))
+	// The launch POST /api/input runs with no with: every launch extension
+	// that can serve it, the rest skipped.
+	res, err := s.launchApp(r.Context(), t, InputRequest{Action: "launch", Package: pkg}, nil, timeout)
+	extra := launchTrace(pkg, "", res.Result, began)
+	launchWithTrace(extra, res.With)
+	s.traceInputWith(r, t.ID(), "launch", c, err, extra)
+	out.With = res.With
 	if err != nil {
 		s.agentFailed(t.ID(), "launch", c)
 		out.Error = err.Error()
@@ -2131,7 +2136,10 @@ func (s *Server) launchInstalled(r *http.Request, t target.Target, pkg, pkgErr s
 	}
 	s.inputs.touch(t.ID(), time.Now())
 	s.agentActed(t.ID(), "launch", c)
-	out.OK, out.Activity, out.PID = true, res.Activity, res.PID
+	out.OK = true
+	if res.Result != nil {
+		out.Activity, out.PID = res.Result.Activity, res.Result.PID
+	}
 	return out
 }
 

@@ -4820,6 +4820,12 @@
         },
         "tookMs": {
           "type": "integer"
+        },
+        "with": {
+          "items": {
+            "$ref": "#/$defs/target.LaunchedExtension"
+          },
+          "type": "array"
         }
       },
       "required": [
