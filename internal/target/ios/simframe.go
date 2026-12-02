@@ -81,9 +81,10 @@ type simChrome struct {
 	corner int
 }
 
-// simFrameCache holds the rasterised art for one simulator. The art depends
-// only on the device type, and rendering takes sips a few hundred
-// milliseconds, so it is done once.
+// simFrameCache holds the rasterised art for one panel of one device type.
+// The art depends only on the device type, and rendering takes sips a few
+// hundred milliseconds, so it is done once per process: every simulator of
+// that type and every physical iPhone of that model share it.
 type simFrameCache struct {
 	once  sync.Once
 	frame *target.DeviceFrame
@@ -92,10 +93,46 @@ type simFrameCache struct {
 	err   error
 }
 
+type simFrameKey struct {
+	deviceType string
+	screen     int
+}
+
+var (
+	simFramesMu sync.Mutex
+	simFrames   = map[simFrameKey]*simFrameCache{}
+)
+
+// frameArt is the bezel for one panel of a device type, rendered on first
+// request.
+func frameArt(ctx context.Context, deviceType string, screen int) *simFrameCache {
+	key := simFrameKey{deviceType, screen}
+	simFramesMu.Lock()
+	c := simFrames[key]
+	if c == nil {
+		c = &simFrameCache{}
+		simFrames[key] = c
+	}
+	simFramesMu.Unlock()
+	c.once.Do(func() {
+		c.frame, c.back, c.mask, c.err = renderSimFrame(ctx, deviceType, screen)
+		if c.err != nil {
+			// A failure is not cached: it may be a timeout on a busy machine,
+			// and the next fetch should get to try again.
+			simFramesMu.Lock()
+			if simFrames[key] == c {
+				delete(simFrames, key)
+			}
+			simFramesMu.Unlock()
+		}
+	})
+	return c
+}
+
 // DeviceFrame implements Framer from the device type's DeviceKit chrome,
 // for the panel that is lit.
 func (s *Simulator) DeviceFrame(ctx context.Context) (*target.DeviceFrame, error) {
-	c := s.frameArt(ctx, s.framePanel(ctx))
+	c := frameArt(ctx, s.Info().DeviceType, s.framePanel(ctx))
 	if c.err != nil {
 		return nil, c.err
 	}
@@ -116,7 +153,7 @@ func (s *Simulator) FrameAsset(ctx context.Context, name string) ([]byte, string
 	if screen != 0 && !slices.Contains(s.chromePanels(ctx), screen) {
 		return nil, "", fmt.Errorf("frame asset %q is not declared by this simulator", name)
 	}
-	c := s.frameArt(ctx, screen)
+	c := frameArt(ctx, s.Info().DeviceType, screen)
 	if c.err != nil {
 		return nil, "", c.err
 	}
@@ -171,32 +208,6 @@ func (s *Simulator) chromePanels(ctx context.Context) []int {
 	s.framePanels = p
 	s.frameMu.Unlock()
 	return p
-}
-
-func (s *Simulator) frameArt(ctx context.Context, screen int) *simFrameCache {
-	s.frameMu.Lock()
-	if s.frames == nil {
-		s.frames = map[int]*simFrameCache{}
-	}
-	c := s.frames[screen]
-	if c == nil {
-		c = &simFrameCache{}
-		s.frames[screen] = c
-	}
-	s.frameMu.Unlock()
-	c.once.Do(func() {
-		c.frame, c.back, c.mask, c.err = renderSimFrame(ctx, s.Info().DeviceType, screen)
-		if c.err != nil {
-			// A failure is not cached: it may be a timeout on a busy machine,
-			// and the next fetch should get to try again.
-			s.frameMu.Lock()
-			if s.frames[screen] == c {
-				delete(s.frames, screen)
-			}
-			s.frameMu.Unlock()
-		}
-	})
-	return c
 }
 
 func renderSimFrame(ctx context.Context, deviceType string, screen int) (*target.DeviceFrame, []byte, []byte, error) {
@@ -295,22 +306,69 @@ func deviceTypeBundle(ctx context.Context, id string) (string, error) {
 	return parseDeviceTypeBundle(out, id)
 }
 
-func parseDeviceTypeBundle(raw []byte, id string) (string, error) {
+// simDeviceType is one entry of `simctl list -j devicetypes`.
+type simDeviceType struct {
+	Identifier string `json:"identifier"`
+	BundlePath string `json:"bundlePath"`
+	// ModelIdentifier is the hardware model the device type simulates,
+	// "iPhone17,1", the same string devicectl reports as a phone's
+	// productType.
+	ModelIdentifier string `json:"modelIdentifier"`
+	ProductFamily   string `json:"productFamily"`
+}
+
+func parseDeviceTypes(raw []byte) ([]simDeviceType, error) {
 	var doc struct {
-		DeviceTypes []struct {
-			Identifier string `json:"identifier"`
-			BundlePath string `json:"bundlePath"`
-		} `json:"devicetypes"`
+		DeviceTypes []simDeviceType `json:"devicetypes"`
 	}
 	if err := json.Unmarshal(raw, &doc); err != nil {
-		return "", fmt.Errorf("simctl list devicetypes: %w", err)
+		return nil, fmt.Errorf("simctl list devicetypes: %w", err)
 	}
-	for _, t := range doc.DeviceTypes {
+	return doc.DeviceTypes, nil
+}
+
+func parseDeviceTypeBundle(raw []byte, id string) (string, error) {
+	types, err := parseDeviceTypes(raw)
+	if err != nil {
+		return "", err
+	}
+	for _, t := range types {
 		if t.Identifier == id {
 			return t.BundlePath, nil
 		}
 	}
 	return "", fmt.Errorf("device type %s is not installed", id)
+}
+
+// deviceTypeForModel finds the simulator device type for a physical iPhone's
+// hardware model identifier, so the phone can wear the bezel Xcode draws for
+// that model's simulator.
+func deviceTypeForModel(ctx context.Context, productType string) (string, error) {
+	out, err := exec.CommandContext(ctx, "xcrun", "simctl", "list", "-j", "devicetypes").Output()
+	if err != nil {
+		return "", fmt.Errorf("simctl list devicetypes: %w", err)
+	}
+	return parseDeviceTypeForModel(out, productType)
+}
+
+// parseDeviceTypeForModel matches iPhones only: an iPad's device type has no
+// phone chrome to lend, and the frame is drawn for a phone. Each device type
+// names one model identifier, so a model sold under two (iPhone X is
+// iPhone10,3 and iPhone10,6) matches only the one Xcode lists.
+func parseDeviceTypeForModel(raw []byte, productType string) (string, error) {
+	if productType == "" {
+		return "", fmt.Errorf("device reports no hardware model")
+	}
+	types, err := parseDeviceTypes(raw)
+	if err != nil {
+		return "", err
+	}
+	for _, t := range types {
+		if t.ModelIdentifier == productType && t.ProductFamily == "iPhone" {
+			return t.Identifier, nil
+		}
+	}
+	return "", fmt.Errorf("no iPhone simulator device type for model %s", productType)
 }
 
 // readSimChrome reads the profile and capabilities plists of a device type

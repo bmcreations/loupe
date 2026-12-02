@@ -401,3 +401,140 @@ esac`)
 		}
 	}
 }
+
+// A physical device has no AVD, so its skin is found by model name under the
+// SDK's skins directory. adb lists ro.product.model with spaces as "_", so
+// both spellings must land on the SDK's lower-case directory name.
+func TestAPhysicalDeviceFindsItsSkinByModel(t *testing.T) {
+	sdk := t.TempDir()
+	for _, name := range []string{"pixel_8_pro", "pixel_6a", "pixel_tablet"} {
+		dir := filepath.Join(sdk, "skins", name)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "layout"), []byte(pixel10Layout), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A fold's skin keeps its layouts in subdirectories, with none at the
+	// top, so it is not one this can draw.
+	if err := os.MkdirAll(filepath.Join(sdk, "skins", "pixel_9_pro_fold", "default"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// A directory named layout is not a layout.
+	if err := os.MkdirAll(filepath.Join(sdk, "skins", "odd", "layout"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		model string
+		want  string // skin directory name, "" for no skin
+	}{
+		{"Pixel_8_Pro", "pixel_8_pro"},
+		{"Pixel 8 Pro", "pixel_8_pro"},
+		{"Pixel_6a", "pixel_6a"},
+		{"Pixel Tablet", "pixel_tablet"},
+		{"Pixel_9_Pro_Fold", ""},
+		{"Pixel_7", ""}, // not installed in this SDK
+		{"Seeker", ""},
+		{"SM-S918B", ""}, // "-" is never in a skin name
+		{"odd", ""},
+		{"", ""},
+		{"../../etc", ""},
+		{"pixel_8_pro/../pixel_6a", ""},
+	} {
+		got, err := modelSkinDir(sdk, tc.model)
+		if tc.want == "" {
+			if err == nil {
+				t.Errorf("%q: resolved to %q, want no skin", tc.model, got)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("%q: %v, want skins/%s", tc.model, err, tc.want)
+			continue
+		}
+		if want := filepath.Join(sdk, "skins", tc.want); got != want {
+			t.Errorf("%q: resolved to %q, want %q", tc.model, got, want)
+		}
+	}
+
+	if _, err := modelSkinDir("", "Pixel_8_Pro"); err == nil {
+		t.Error("a skin was found with no SDK")
+	}
+}
+
+// With ANDROID_HOME pointing at an SDK that has its skin, a physical Pixel is
+// drawn in that skin and serves its art; anything else gets the derived frame.
+func TestAPhysicalPixelIsDrawnInItsSDKSkin(t *testing.T) {
+	sdk := t.TempDir()
+	dir := filepath.Join(sdk, "skins", "pixel_10")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "layout"), []byte(pixel10Layout), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "back.webp"), []byte("webp"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ANDROID_HOME", sdk)
+
+	adb, _ := fakeADB(t, `case "$*" in
+*"wm size"*) echo 'Physical size: 1080x2424' ;;
+*"wm density"*) echo 'Physical density: 420' ;;
+*"dumpsys window displays"*) echo '  mDisplayRotation=ROTATION_0' ;;
+esac`)
+
+	pixel := NewDevice(ADB{Path: adb}, DeviceInfo{Serial: "P", State: "device", Model: "Pixel_10"}, "", "")
+	f, err := pixel.DeviceFrame(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.Source != "skin" || f.Background != "back.webp" {
+		t.Fatalf("frame %+v, want the pixel_10 skin", f)
+	}
+	raw, mime, err := pixel.FrameAsset(context.Background(), "back.webp")
+	if err != nil || string(raw) != "webp" || mime != "image/webp" {
+		t.Errorf("back.webp: %q %q %v", raw, mime, err)
+	}
+	if _, _, err := pixel.FrameAsset(context.Background(), "layout"); err == nil {
+		t.Error("served a file the skin does not declare as art")
+	}
+
+	// A Pixel rendering at three quarters of its panel keeps the skin;
+	// a `wm size` override of another shape would be stretched into it.
+	for _, tc := range []struct {
+		size string
+		want string
+	}{
+		{"810x1818", "skin"},
+		{"1080x2000", "derived"},
+	} {
+		adb, _ := fakeADB(t, `case "$*" in
+*"wm size"*) echo 'Physical size: 1080x2424'; echo 'Override size: `+tc.size+`' ;;
+*"wm density"*) echo 'Physical density: 420' ;;
+*"dumpsys window displays"*) echo '  mDisplayRotation=ROTATION_0' ;;
+esac`)
+		d := NewDevice(ADB{Path: adb}, DeviceInfo{Serial: "P", State: "device", Model: "Pixel_10"}, "", "")
+		f, err := d.DeviceFrame(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if f.Source != tc.want {
+			t.Errorf("override %s: source %q, want %q", tc.size, f.Source, tc.want)
+		}
+	}
+
+	other := NewDevice(ADB{Path: adb}, DeviceInfo{Serial: "S", State: "device", Model: "Seeker"}, "", "")
+	f, err = other.DeviceFrame(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.Source != "derived" {
+		t.Errorf("frame %+v, want derived for a model with no skin", f)
+	}
+	if _, _, err := other.FrameAsset(context.Background(), "back.webp"); err == nil {
+		t.Error("a device with no skin served skin art")
+	}
+}
