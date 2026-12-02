@@ -842,8 +842,18 @@ run_inhibit() {
   for a in org.freedesktop.login1.inhibit-block-sleep org.freedesktop.login1.inhibit-block-idle; do
     res "polkit defaults for $a" INFO "$(pkaction --action-id "$a" --verbose 2>&1 | grep -E 'implicit (any|inactive|active)' | tr -s ' ' | tr '\n' ';')"
   done
-  command -v ffmpeg >/dev/null || sudo apt-get install -y -qq ffmpeg >"$OUT/apt-ffmpeg.txt" 2>&1
-  res "ffmpeg for the synthetic target" INFO "$(command -v ffmpeg || echo missing)"
+  command -v ffmpeg >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends ffmpeg; } >"$OUT/apt-ffmpeg.txt" 2>&1
+  res "ffmpeg for the synthetic target" INFO "$(command -v ffmpeg || echo "missing: $(tail -n 2 "$OUT/apt-ffmpeg.txt")")"
+  # Stock policy, from inside a PAM login session (pam_systemd registers one),
+  # where pkaction says active and inactive sessions get "yes".
+  sudo systemd-run --quiet --wait --collect --pipe --uid="$(id -u)" -p PAMName=login \
+    /bin/sh -c 'echo "session: ${XDG_SESSION_ID:-none}"; systemd-inhibit --what=sleep:idle --who=loupe-probe-session --why=probe --mode=block /bin/sh -c "systemd-inhibit --list | grep loupe-probe-session"' \
+    </dev/null >"$OUT/inhibit-session.txt" 2>&1
+  if grep -q '^ *loupe-probe-session ' "$OUT/inhibit-session.txt"; then
+    res "inhibitor from a login session, stock polkit" OK "$(tr '\n' ' ' <"$OUT/inhibit-session.txt" | head -c 300)"
+  else
+    res "inhibitor from a login session, stock polkit" FAIL "$(tr '\n' ' ' <"$OUT/inhibit-session.txt" | head -c 300)"
+  fi
   sudo tee /etc/polkit-1/rules.d/49-loupe-probe.rules >/dev/null <<EOF
 polkit.addRule(function(action, subject) {
   if (action.id.indexOf("org.freedesktop.login1.inhibit-") == 0 && subject.user == "$(id -un)") {
