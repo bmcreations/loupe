@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -294,5 +295,97 @@ func TestAddMediaFollowsPlainHTTPWithTheWholeFile(t *testing.T) {
 	}
 	if !bytes.Equal(got, data) || length != int64(len(data)) {
 		t.Errorf("server got %d bytes with Content-Length %d, want %d", len(got), length, len(data))
+	}
+}
+
+// record_start with duration records for that long, then stops and saves in
+// the same call, as record_stop with path does.
+func TestRecordStartWithDurationStopsAndSaves(t *testing.T) {
+	mp4 := []byte("ftypisom")
+	fake := &fakeLoupe{handle: func(w http.ResponseWriter, r *http.Request) bool {
+		switch r.URL.Path {
+		case "/api/record":
+			w.WriteHeader(http.StatusCreated)
+			io.WriteString(w, `{"id":"r1"}`)
+		case "/api/record/r1/stop":
+			io.WriteString(w, `{"id":"r1","reason":"stopped","frames":3}`)
+		case "/api/record/r1.mp4":
+			w.Write(mp4)
+		default:
+			return false
+		}
+		return true
+	}}
+	dir := t.TempDir()
+	cs, stop := connect(t, fake)
+	res := call(t, cs, "record_start", map[string]any{"target": "avd:P", "duration": "0.05", "path": dir})
+	stop()
+	if res.IsError {
+		t.Fatalf("start %s", text(res))
+	}
+	var got map[string]any
+	if err := json.Unmarshal([]byte(text(res)), &got); err != nil {
+		t.Fatalf("answer %q: %v", text(res), err)
+	}
+	want := filepath.Join(dir, "r1.mp4")
+	if got["reason"] != "stopped" || got["savedTo"] != want {
+		t.Errorf("answer %v", got)
+	}
+	reqs := []string{"POST /api/record?target=avd%3AP", "POST /api/record/r1/stop", "GET /api/record/r1.mp4"}
+	if g := fake.requests(); strings.Join(g, "\n") != strings.Join(reqs, "\n") {
+		t.Errorf("requests %v, want %v", g, reqs)
+	}
+}
+
+// A duration loupe cannot use, or a path with nothing to stop, fails before
+// a recording starts.
+func TestRecordStartRefusesBadDurationBeforeStarting(t *testing.T) {
+	fake := &fakeLoupe{}
+	cs, stop := connect(t, fake)
+	defer stop()
+	for _, args := range []map[string]any{
+		{"target": "avd:P", "duration": "soon"},
+		{"target": "avd:P", "duration": "0"},
+		{"target": "avd:P", "duration": "-3s"},
+		{"target": "avd:P", "duration": "11m"},
+		{"target": "avd:P", "path": t.TempDir()},
+	} {
+		if res := call(t, cs, "record_start", args); !res.IsError {
+			t.Errorf("%v: answered %s", args, text(res))
+		}
+	}
+	if g := fake.requests(); len(g) != 0 {
+		t.Errorf("requests %v, want none", g)
+	}
+}
+
+// A call cancelled during the wait still stops the recording, so Ctrl-C on
+// `loupe record start --duration` leaves nothing running.
+func TestRecordStartCancelledDuringWaitStops(t *testing.T) {
+	started := make(chan struct{})
+	stopped := make(chan struct{})
+	fake := &fakeLoupe{handle: func(w http.ResponseWriter, r *http.Request) bool {
+		switch r.URL.Path {
+		case "/api/record":
+			w.WriteHeader(http.StatusCreated)
+			io.WriteString(w, `{"id":"r1"}`)
+			close(started)
+		case "/api/record/r1/stop":
+			io.WriteString(w, `{"id":"r1","reason":"stopped"}`)
+			close(stopped)
+		default:
+			return false
+		}
+		return true
+	}}
+	cs, stop := connect(t, fake)
+	defer stop()
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() { <-started; cancel() }()
+	cs.CallTool(ctx, &mcp.CallToolParams{Name: "record_start", Arguments: map[string]any{"target": "avd:P", "duration": "5m"}})
+	select {
+	case <-stopped:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("not stopped; requests %v", fake.requests())
 	}
 }

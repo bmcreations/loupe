@@ -11,12 +11,39 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 type recordIDIn struct {
 	ID string `json:"id" jsonschema:"a recording id, from record_start or recordings"`
+}
+
+type recordStartIn struct {
+	Targeted
+	Duration string `json:"duration,omitempty" jsonschema:"record for this long, then stop and answer as record_stop does: a Go duration (30s, 1m30s) or seconds, at most 10m. Leave out to answer {id} at once and stop later with record_stop"`
+	Path     string `json:"path,omitempty" jsonschema:"with duration: also save the MP4 here, a file on the Mac running loupe mcp; a directory gets <id>.mp4 inside it"`
+}
+
+// maxRecordDuration is the server's own cap on a recording (reason limit).
+const maxRecordDuration = 10 * time.Minute
+
+// parseRecordDuration reads duration as a Go duration or a number of
+// seconds, the forms record_frames' from and to take.
+func parseRecordDuration(s string) (time.Duration, error) {
+	d, err := time.ParseDuration(s)
+	if err != nil {
+		secs, ferr := strconv.ParseFloat(s, 64)
+		if ferr != nil {
+			return 0, fmt.Errorf("duration %q: a Go duration such as 30s, or seconds", s)
+		}
+		d = time.Duration(secs * float64(time.Second))
+	}
+	if d <= 0 || d > maxRecordDuration {
+		return 0, fmt.Errorf("duration %s: above 0 and at most %s", d, maxRecordDuration)
+	}
+	return d, nil
 }
 
 type recordStopIn struct {
@@ -40,6 +67,26 @@ type recordFramesIn struct {
 	FPS  float64 `json:"fps,omitempty" jsonschema:"thin the samples to this rate, above 0 and at most 240; default every frame. At most 60 tiles are kept"`
 }
 
+// stopRecording stops id and answers its metadata, with the MP4 saved to
+// path when one is given.
+func (c *Client) stopRecording(ctx context.Context, id, path string) *mcp.CallToolResult {
+	b, err := c.postJSON(ctx, recordPath(id, "/stop"), nil, nil)
+	if err != nil || path == "" {
+		res, _, _ := jsonResult(b, err)
+		return res
+	}
+	dst, n, err := c.saveRecording(ctx, id, path)
+	if err != nil {
+		// The stop took; only the copy failed, and record_save can retry it.
+		res := textResult(string(b))
+		res.Content = append(res.Content, &mcp.TextContent{Text: "stopped, but saving the MP4 failed: " + err.Error() + "; retry with record_save"})
+		res.IsError = true
+		return res
+	}
+	res, _, _ := jsonResult(withSaved(b, dst, n))
+	return res
+}
+
 // recordPath is the id-addressed route under /api/record/, with the id
 // escaped so a stray slash cannot reach another route.
 func recordPath(id, suffix string) string {
@@ -51,9 +98,40 @@ func recordPath(id, suffix string) string {
 func addRecordTools(s *mcp.Server, c *Client) {
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "record_start",
-		Description: "Start recording the target's screen to an MP4 on the loupe server: the encoder's H.264 unchanged, at the session's size and bitrate, timed by the device's clock. It needs no viewer and claims nothing; a person driving does not refuse it, and a shut-down AVD boots for it. Answers {id}. One recording per target: a second is 409 code recording with the running one's id. A recording ends on its own at 10 minutes or 1 GiB (reason limit), on a rotation (resized: an MP4 has one picture size), or when the session closes; recordings reports the reason. Stop it with record_stop.",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, in Targeted) (*mcp.CallToolResult, any, error) {
-		return jsonResult(c.postJSON(ctx, "/api/record", url.Values{"target": {in.Target}}, nil))
+		Description: "Start recording the target's screen to an MP4 on the loupe server: the encoder's H.264 unchanged, at the session's size and bitrate, timed by the device's clock. It needs no viewer and claims nothing; a person driving does not refuse it, and a shut-down AVD boots for it. Answers {id}. One recording per target: a second is 409 code recording with the running one's id. A recording ends on its own at 10 minutes or 1 GiB (reason limit), on a rotation (resized: an MP4 has one picture size), or when the session closes; recordings reports the reason. Stop it with record_stop, or pass duration to record for a fixed time in this one call: it then answers as record_stop does, and with path saves the MP4 too. A call cancelled during the wait still stops the recording.",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in recordStartIn) (*mcp.CallToolResult, any, error) {
+		var d time.Duration
+		if in.Duration != "" {
+			var err error
+			if d, err = parseRecordDuration(in.Duration); err != nil {
+				return errResult(err), nil, nil
+			}
+		} else if in.Path != "" {
+			return errResult(fmt.Errorf("path: needs duration; without one, pass path to record_stop")), nil, nil
+		}
+		b, err := c.postJSON(ctx, "/api/record", url.Values{"target": {in.Target}}, nil)
+		if err != nil || d == 0 {
+			return jsonResult(b, err)
+		}
+		var started struct {
+			ID string `json:"id"`
+		}
+		if err := json.Unmarshal(b, &started); err != nil || started.ID == "" {
+			return errResult(fmt.Errorf("record_start: no id in %s", b)), nil, nil
+		}
+		t := time.NewTimer(d)
+		defer t.Stop()
+		select {
+		case <-t.C:
+			return c.stopRecording(ctx, started.ID, in.Path), nil, nil
+		case <-ctx.Done():
+			// Cancelled mid-wait: stop anyway, so no recording runs on to
+			// the 10-minute cap with nobody holding its id.
+			sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+			defer cancel()
+			_, _ = c.postJSON(sctx, recordPath(started.ID, "/stop"), nil, nil)
+			return errResult(fmt.Errorf("cancelled after starting %s; it was stopped", started.ID)), nil, nil
+		}
 	})
 
 	mcp.AddTool(s, &mcp.Tool{
@@ -63,19 +141,7 @@ func addRecordTools(s *mcp.Server, c *Client) {
 		if in.ID == "" {
 			return errResult(fmt.Errorf("id: the recording to stop")), nil, nil
 		}
-		b, err := c.postJSON(ctx, recordPath(in.ID, "/stop"), nil, nil)
-		if err != nil || in.Path == "" {
-			return jsonResult(b, err)
-		}
-		dst, n, err := c.saveRecording(ctx, in.ID, in.Path)
-		if err != nil {
-			// The stop took; only the copy failed, and record_save can retry it.
-			res := textResult(string(b))
-			res.Content = append(res.Content, &mcp.TextContent{Text: "stopped, but saving the MP4 failed: " + err.Error() + "; retry with record_save"})
-			res.IsError = true
-			return res, nil, nil
-		}
-		return jsonResult(withSaved(b, dst, n))
+		return c.stopRecording(ctx, in.ID, in.Path), nil, nil
 	})
 
 	mcp.AddTool(s, &mcp.Tool{
