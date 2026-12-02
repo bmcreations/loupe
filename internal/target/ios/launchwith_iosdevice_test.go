@@ -216,10 +216,10 @@ func TestPhoneTeamFromInstall(t *testing.T) {
 	}
 }
 
-// Without an install record the facts name no team and touch nothing. The
-// launch finds it with a probe that inserts every team's shim copy, and dyld
-// names the one it loaded; the launch says relaunched, since the app was
-// running before the probe stopped it.
+// Without an install record the facts find the team before any extension is
+// asked, with a probe that inserts every team's shim copy, and dyld names
+// the one it loaded. The launch after it says relaunched, since the app was
+// running before the probe stopped it, and probes no more.
 func TestPhoneTeamFromProbe(t *testing.T) {
 	d, f := newFakePhone(t)
 	f.team, f.running = team, true
@@ -228,8 +228,8 @@ func TestPhoneTeamFromProbe(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if facts.Team != "" || f.homes != 0 || len(f.probes) != 0 {
-		t.Fatalf("facts %+v after %d homes, %d probes", facts, f.homes, len(f.probes))
+	if facts.Team != team || f.homes != 1 || len(f.probes) != 1 || f.running {
+		t.Fatalf("facts %+v after %d homes, %d probes, running %v", facts, f.homes, len(f.probes), f.running)
 	}
 
 	ext, _ := stubExt(t)
@@ -261,6 +261,40 @@ func TestPhoneTeamFromProbe(t *testing.T) {
 	}
 	if _, err := d.LaunchWith(ctx, bundle, "", []target.LaunchExtension{ext}); err != nil || len(f.probes) != 1 || f.homes != 1 {
 		t.Errorf("second launch: %v, %d probes, %d homes", err, len(f.probes), f.homes)
+	}
+}
+
+// A probe of an app that was not running leaves the launch saying it was
+// not relaunched.
+func TestPhoneTeamProbeNotRunning(t *testing.T) {
+	d, f := newFakePhone(t)
+	f.team = team
+	ctx := context.Background()
+	if facts, err := d.AppLaunchFacts(ctx, bundle); err != nil || facts.Team != team {
+		t.Fatalf("facts %+v, %v", facts, err)
+	}
+	ext, _ := stubExt(t)
+	f.onLaunch = writePid(ext.Marker)
+	res, err := d.LaunchWith(ctx, bundle, "", []target.LaunchExtension{ext})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Relaunched {
+		t.Error("relaunched, though the app was not running")
+	}
+}
+
+// The facts' probe refuses what the launch's would: no identity for the
+// app's team, and an app that ignores the environment.
+func TestPhoneFactsProbeErrors(t *testing.T) {
+	d, _ := newFakePhone(t)
+	if _, err := d.AppLaunchFacts(context.Background(), bundle); !errors.Is(err, ErrNoTeam) {
+		t.Errorf("no team: err = %v", err)
+	}
+	d, f := newFakePhone(t)
+	f.notDev = true
+	if _, err := d.AppLaunchFacts(context.Background(), bundle); !errors.Is(err, ErrNotDevSigned) {
+		t.Errorf("not dev-signed: err = %v", err)
 	}
 }
 

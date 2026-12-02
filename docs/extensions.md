@@ -223,13 +223,15 @@ container, and loupe re-signs each Mach-O file among them with this Mac's
 Apple Development identity for `team` before it copies it. Other files are
 copied as they are.
 
-`team` is the team that signed the app, sent when loupe knows it: it installed
-the app, or an earlier launch found the team. Asking an extension never
-touches the phone. When an answer has a Mach-O file and loupe doesn't know the
-team, the launch finds it with a probe launch: it inserts a copy of its camera
-shim signed for each of this Mac's teams, sets `DYLD_PRINT_LIBRARIES`, and
-reads which copy dyld loaded. With no identity for the app's team, the launch
-answers 400 with that error. An app without `get-task-allow` ignores the
+`team` is the team that signed the app, and it is always sent: an extension
+that hands over a library has to sign what it later puts in the container with
+it. Loupe knows it when it installed the app or an earlier launch found it.
+Otherwise it finds it before asking any extension, with two launches that stop
+the app if it is running: one with `DYLD_PRINT_ENV` that reads the container
+off `HOME`, then a probe that inserts a copy of its camera shim signed for each
+of this Mac's teams, sets `DYLD_PRINT_LIBRARIES`, and reads which copy dyld
+loaded. With no identity for the app's team, the launch answers 400 with that
+error before any extension is asked. An app without `get-task-allow` ignores the
 launch's environment, so it answers 400 `<package> is not development-signed`.
 
 `@home` in an env value stands for the app's data container, as the whole

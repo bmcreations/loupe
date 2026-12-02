@@ -124,8 +124,14 @@ func (s *Server) launchExtensions(t target.Target, names []string) ([]*registere
 func launchSpecs(ctx context.Context, t target.LaunchInjector, id, pkg string, exts []*registeredExtension) ([]target.LaunchExtension, *launchWithError) {
 	var facts target.LaunchFacts
 	var err error
-	fctx, cancel := context.WithTimeout(ctx, agentTimeout)
-	if af, ok := t.(target.AppLaunchFacter); ok {
+	timeout := agentTimeout
+	af, appFacts := t.(target.AppLaunchFacter)
+	if b, ok := t.(target.LaunchWithBudgeter); ok && appFacts {
+		// A phone's facts can launch the app to find its team.
+		timeout = max(timeout, b.LaunchWithBudget())
+	}
+	fctx, cancel := context.WithTimeout(ctx, timeout)
+	if appFacts {
 		facts, err = af.AppLaunchFacts(fctx, pkg)
 	} else {
 		facts, err = t.LaunchFacts(fctx)

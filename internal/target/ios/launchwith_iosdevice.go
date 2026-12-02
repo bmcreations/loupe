@@ -34,9 +34,10 @@ import (
 // Development identity of that team, on a copy.
 //
 // The team comes from the app's install through loupe (codesign -dv on the
-// .app) or, failing that, from a probe launch: every team's shim copy goes
-// into the insert list with DYLD_PRINT_LIBRARIES, and the copy dyld names
-// on the console is the team's.
+// .app) or, failing that, from a probe launch before any extension is
+// asked: every team's shim copy goes into the insert list with
+// DYLD_PRINT_LIBRARIES, and the copy dyld names on the console is the
+// team's.
 
 // devicectl runs `xcrun devicectl args...` with env added to loupe's own and
 // returns what it printed. A var so tests stand in for the phone.
@@ -108,9 +109,10 @@ func (d *Device) LaunchFacts(ctx context.Context) (target.LaunchFacts, error) {
 }
 
 // AppLaunchFacts implements target.AppLaunchFacter: LaunchFacts and the
-// team that signed bundle, when loupe knows it from an install or an
-// earlier launch. It never touches the phone: a launch whose answers have
-// a Mach-O to sign finds the team itself.
+// team that signed bundle. An extension that hands over a library has to
+// sign what it later puts in the container with that team, so the team is
+// always found: from an install through loupe or an earlier launch, or else
+// with appTeam's probe launch, which stops the app if it was running.
 func (d *Device) AppLaunchFacts(ctx context.Context, bundle string) (target.LaunchFacts, error) {
 	f, _ := d.LaunchFacts(ctx)
 	if err := d.CheckLaunch(bundle, ""); err != nil {
@@ -118,9 +120,32 @@ func (d *Device) AppLaunchFacts(ctx context.Context, bundle string) (target.Laun
 	}
 	c := d.cam(bundle)
 	d.camMu.Lock()
-	f.Team = c.team
+	f.Team, c.stopped = c.team, false
 	d.camMu.Unlock()
+	if f.Team != "" {
+		return f, nil
+	}
+	running, _ := d.appRunning(ctx, bundle)
+	team, err := d.appTeam(ctx, bundle)
+	if err != nil {
+		return f, err
+	}
+	d.camMu.Lock()
+	c.stopped = running
+	d.camMu.Unlock()
+	f.Team = team
 	return f, nil
+}
+
+// takeStopped reports whether AppLaunchFacts's probe stopped bundle while it
+// was running, and clears it.
+func (d *Device) takeStopped(bundle string) bool {
+	c := d.cam(bundle)
+	d.camMu.Lock()
+	defer d.camMu.Unlock()
+	s := c.stopped
+	c.stopped = false
+	return s
 }
 
 // LaunchWithBudget implements target.LaunchWithBudgeter. A first launch
@@ -362,6 +387,7 @@ func (d *Device) LaunchWith(ctx context.Context, bundle, activity string, exts [
 		return nil, err
 	}
 	running, _ := d.appRunning(ctx, bundle)
+	running = d.takeStopped(bundle) || running
 	l := phoneLaunch{exts: exts}
 	if file := d.stagedCamera(); file != "" {
 		shims, err := phoneShimsFor(ctx)

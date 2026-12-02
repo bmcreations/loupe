@@ -28,7 +28,8 @@ type LaunchInjector interface {
 
 // AppLaunchFacter is a LaunchInjector whose facts depend on the app: a
 // physical iPhone, which names the team that signed it. A launch asks it
-// instead of LaunchFacts.
+// instead of LaunchFacts, within the LaunchWithBudget when there is one:
+// finding the team can launch the app.
 type AppLaunchFacter interface {
 	AppLaunchFacts(ctx context.Context, app string) (LaunchFacts, error)
 }
@@ -48,7 +49,7 @@ const (
 
 // LaunchFacts describes a target to an extension. UDID and IOSVersion are
 // set for an iOS simulator and a physical iPhone, Team for a physical
-// iPhone when loupe knows it, and ABI and SDK for Android.
+// iPhone, and ABI and SDK for Android.
 type LaunchFacts struct {
 	Platform   string
 	UDID       string

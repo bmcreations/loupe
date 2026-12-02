@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/bmcreations/loupe/internal/target"
 	"github.com/bmcreations/loupe/internal/target/android"
@@ -50,13 +51,20 @@ func (f *injectTarget) LaunchWith(ctx context.Context, pkg, activity string, ext
 // the app.
 type phoneTarget struct {
 	injectTarget
-	factsErr error
-	factsFor []string
+	factsErr  error
+	factsFor  []string
+	budget    time.Duration // LaunchWithBudget
+	factsLeft time.Duration // what the facts' deadline left them
 }
 
 func (f *phoneTarget) Kind() target.Kind { return target.KindIOSDevice }
 
-func (f *phoneTarget) AppLaunchFacts(_ context.Context, app string) (target.LaunchFacts, error) {
+func (f *phoneTarget) LaunchWithBudget() time.Duration { return f.budget }
+
+func (f *phoneTarget) AppLaunchFacts(ctx context.Context, app string) (target.LaunchFacts, error) {
+	if dl, ok := ctx.Deadline(); ok {
+		f.factsLeft = time.Until(dl)
+	}
 	f.factsFor = append(f.factsFor, app)
 	if f.factsErr != nil {
 		return target.LaunchFacts{}, f.factsErr
@@ -390,6 +398,7 @@ func TestLaunchWithOnAPhone(t *testing.T) {
 	})
 	x := newStubExtension(t, http.StatusOK, string(body))
 	f := phoneInject()
+	f.budget = 4 * time.Minute
 	loaded := true
 	f.results = &target.LaunchWithResult{LaunchResult: target.LaunchResult{PID: 1234}, Relaunched: true,
 		With: []target.LaunchedExtension{{Name: "ext", PID: 1234, Loaded: &loaded}}}
@@ -407,6 +416,11 @@ func TestLaunchWithOnAPhone(t *testing.T) {
 	}
 	if len(f.factsFor) != 1 || f.factsFor[0] != "com.example.app" {
 		t.Errorf("facts asked for %v", f.factsFor)
+	}
+	// Finding the team can launch the app twice, so the facts get the
+	// launch's budget, not an agent call's.
+	if f.factsLeft <= agentTimeout {
+		t.Errorf("facts had %v", f.factsLeft)
 	}
 	if len(f.got) != 1 || len(f.got[0]) != 1 {
 		t.Fatalf("launched with %+v", f.got)
@@ -476,14 +490,24 @@ func TestLaunchWithOnAPhoneNotDevSigned(t *testing.T) {
 // on this Mac: a 400 with no camera code, though the plain launch calls the
 // same error noCameraShim.
 func TestLaunchWithOnAPhoneNoTeam(t *testing.T) {
-	x := newStubExtension(t, http.StatusOK, `{"env":{"A":"b"}}`)
-	f := phoneInject()
-	f.err = fmt.Errorf("com.example.app (team ABCDE12345): %w", ios.ErrNoTeam)
-	s := newInjectServer(t, f, map[string]*stubExtension{"ext": x}, true)
-	w := serveOn(s, http.MethodPost, "/api/input?target=dev1", `{"action":"launch","package":"com.example.app","with":["ext"]}`, nil)
-	var resp ErrorResponse
-	_ = json.Unmarshal(w.Body.Bytes(), &resp)
-	if w.Code != http.StatusBadRequest || resp.Code != "" || !strings.Contains(resp.Error, "team ABCDE12345") {
-		t.Errorf("status %d %+v", w.Code, resp)
+	for _, where := range []string{"facts", "launch"} {
+		x := newStubExtension(t, http.StatusOK, `{"env":{"A":"b"}}`)
+		f := phoneInject()
+		err := fmt.Errorf("com.example.app (team ABCDE12345): %w", ios.ErrNoTeam)
+		if where == "facts" {
+			f.factsErr = err
+		} else {
+			f.err = err
+		}
+		s := newInjectServer(t, f, map[string]*stubExtension{"ext": x}, true)
+		w := serveOn(s, http.MethodPost, "/api/input?target=dev1", `{"action":"launch","package":"com.example.app","with":["ext"]}`, nil)
+		var resp ErrorResponse
+		_ = json.Unmarshal(w.Body.Bytes(), &resp)
+		if w.Code != http.StatusBadRequest || resp.Code != "" || !strings.Contains(resp.Error, "team ABCDE12345") {
+			t.Errorf("%s: status %d %+v", where, w.Code, resp)
+		}
+		if where == "facts" && len(x.reqs) != 0 {
+			t.Errorf("the extension was asked")
+		}
 	}
 }
