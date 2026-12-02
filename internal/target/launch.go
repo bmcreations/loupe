@@ -82,7 +82,7 @@ func (o LaunchOptions) Check() error {
 			return fmt.Errorf("%w: arg %d holds a NUL", ErrBadLaunchOptions, i)
 		}
 	}
-	if err := checkLaunchEnv(o.Env); err != nil {
+	if err := checkLaunchEnv(o.Env, nil, false); err != nil {
 		// The rules are an extension's, but the env is the request's own.
 		return fmt.Errorf("%w: %s", ErrBadLaunchOptions, strings.TrimPrefix(err.Error(), ErrBadLaunchSpec.Error()+": "))
 	}

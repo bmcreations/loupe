@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 )
 
 // LaunchInjector is a Launcher that can start an app with what extensions
@@ -25,20 +26,39 @@ type LaunchInjector interface {
 	LaunchWith(ctx context.Context, app, activity string, exts []LaunchExtension) (*LaunchWithResult, error)
 }
 
+// AppLaunchFacter is a LaunchInjector whose facts depend on the app: a
+// physical iPhone, which names the team that signed it. A launch asks it
+// instead of LaunchFacts, within the LaunchWithBudget when there is one:
+// finding the team can launch the app.
+type AppLaunchFacter interface {
+	AppLaunchFacts(ctx context.Context, app string) (LaunchFacts, error)
+}
+
+// LaunchWithBudgeter is a LaunchInjector whose launch with extensions can
+// take longer than the ordinary budget for one.
+type LaunchWithBudgeter interface {
+	LaunchWithBudget() time.Duration
+}
+
 // The platforms a LaunchFacts names.
 const (
 	LaunchIOSSimulator = "ios-simulator"
+	LaunchIOSDevice    = "ios-device"
 	LaunchAndroid      = "android"
 )
 
 // LaunchFacts describes a target to an extension. UDID and IOSVersion are
-// set for an iOS simulator, ABI and SDK for Android.
+// set for an iOS simulator and a physical iPhone, Team for a physical
+// iPhone, and ABI and SDK for Android.
 type LaunchFacts struct {
 	Platform   string
 	UDID       string
 	IOSVersion string
-	ABI        string
-	SDK        int
+	// Team is the team ID that signed the app, which every library dyld
+	// loads into it must be signed by too.
+	Team string
+	ABI  string
+	SDK  int
 }
 
 // LaunchExtension is one extension's part of a launch.
@@ -47,8 +67,10 @@ type LaunchExtension struct {
 	// files on the device after it, so the device paths never come from the
 	// extension.
 	Name string
-	// Env is an iOS simulator's launch environment, without the
-	// SIMCTL_CHILD_ prefix.
+	// Env is an iOS launch environment, without the SIMCTL_CHILD_ or
+	// DEVICECTL_CHILD_ prefix. On a physical iPhone "@home" in a value is
+	// the app's data container, and each DYLD_INSERT_LIBRARIES part is
+	// "@home/" and one of Files' Dst.
 	Env map[string]string
 	// Agent is a JVMTI agent to attach to an Android app after it starts.
 	Agent *LaunchAgent
@@ -57,6 +79,20 @@ type LaunchExtension struct {
 	// extension's registered URL, never one the extension answered with.
 	Reverse     string
 	ReversePort int
+	// Files are copied into a physical iPhone app's data container before
+	// the launch. Env values name the container as "@home".
+	Files []LaunchFile
+	// Marker is a file in the container, relative to it, that loupe empties
+	// before the launch and reads back after it: the extension's code
+	// writes the pid it loaded into there. A physical iPhone only.
+	Marker string
+}
+
+// LaunchFile is one file a launch copies into a physical iPhone app's data
+// container: Src on this Mac to Dst, relative to the container.
+type LaunchFile struct {
+	Src string
+	Dst string
 }
 
 // LaunchAgent is a JVMTI agent: the .so and the dex on this Mac, and the
@@ -80,10 +116,14 @@ type LaunchWithResult struct {
 // LaunchedExtension is what one extension's part of a launch did. Attached
 // is true when loupe attached the agent, "already" when it had attached it
 // to this process before, and nil when the extension asked for no agent.
+//
+// Loaded is set for an extension that named a marker: true when the marker
+// held the launched pid.
 type LaunchedExtension struct {
 	Name     string `json:"name"`
 	PID      int    `json:"pid,omitempty"`
 	Attached any    `json:"attached,omitempty"`
+	Loaded   *bool  `json:"loaded,omitempty"`
 }
 
 // AttachedAlready is LaunchedExtension.Attached for an agent loupe had
@@ -105,7 +145,15 @@ var (
 const (
 	maxLaunchEnvKeys     = 16
 	maxLaunchEnvValueLen = 1024
+	// MaxLaunchFiles and MaxLaunchFilesBytes bound one extension's files:
+	// each is a devicectl copy, a second or more over Wi-Fi.
+	MaxLaunchFiles      = 16
+	MaxLaunchFilesBytes = 128 << 20
 )
+
+// HomeRef in an env value stands for the app's data container on a physical
+// iPhone: the whole value, or its prefix followed by a slash.
+const HomeRef = "@home"
 
 // InsertLibrariesKey is dyld's insert list, the one key whose value is a
 // list of files: loupe checks each and joins it with the camera shim's.
@@ -122,7 +170,21 @@ func (e LaunchExtension) Validate(platform string) error {
 	if !launchExtensionRE.MatchString(e.Name) {
 		return fmt.Errorf("%w: extension name %q", ErrBadLaunchSpec, e.Name)
 	}
+	if platform != LaunchIOSDevice && (len(e.Files) != 0 || e.Marker != "") {
+		return fmt.Errorf("%w: files and marker are for a physical iPhone only", ErrBadLaunchSpec)
+	}
 	switch platform {
+	case LaunchIOSDevice:
+		if e.Agent != nil || e.Reverse != "" {
+			return fmt.Errorf("%w: an iOS device takes env and files, not an agent or a reverse", ErrBadLaunchSpec)
+		}
+		if len(e.Env) == 0 {
+			return fmt.Errorf("%w: no env for an iOS device", ErrBadLaunchSpec)
+		}
+		if err := checkLaunchFiles(e.Files, e.Marker); err != nil {
+			return err
+		}
+		return checkLaunchEnv(e.Env, e.Files, true)
 	case LaunchIOSSimulator:
 		if e.Agent != nil || e.Reverse != "" {
 			return fmt.Errorf("%w: an iOS simulator takes env, not an agent or a reverse", ErrBadLaunchSpec)
@@ -130,7 +192,7 @@ func (e LaunchExtension) Validate(platform string) error {
 		if len(e.Env) == 0 {
 			return fmt.Errorf("%w: no env for an iOS simulator", ErrBadLaunchSpec)
 		}
-		return checkLaunchEnv(e.Env)
+		return checkLaunchEnv(e.Env, nil, false)
 	case LaunchAndroid:
 		if len(e.Env) != 0 {
 			return fmt.Errorf("%w: Android takes an agent or a reverse, not env", ErrBadLaunchSpec)
@@ -156,7 +218,10 @@ func (e LaunchExtension) Validate(platform string) error {
 	return fmt.Errorf("%w: unknown platform %q", ErrBadLaunchSpec, platform)
 }
 
-func checkLaunchEnv(env map[string]string) error {
+// checkLaunchEnv checks env. On a phone each DYLD_INSERT_LIBRARIES part must
+// be one of files in the container, as "@home/<dst>": dyld skips a path on
+// this Mac without a word. Elsewhere each part is a file on this Mac.
+func checkLaunchEnv(env map[string]string, files []LaunchFile, phone bool) error {
 	if len(env) > maxLaunchEnvKeys {
 		return fmt.Errorf("%w: %d env keys, at most %d", ErrBadLaunchSpec, len(env), maxLaunchEnvKeys)
 	}
@@ -175,10 +240,155 @@ func checkLaunchEnv(env map[string]string) error {
 		}
 		if k == InsertLibrariesKey {
 			for _, p := range strings.Split(v, ":") {
+				if phone {
+					if !insertsFile(p, files) {
+						return fmt.Errorf("%w: %s part %q is not @home/ and the dst of one of the files", ErrBadLaunchSpec, k, p)
+					}
+					continue
+				}
 				if err := checkMacFile(k, p); err != nil {
 					return err
 				}
 			}
+		}
+	}
+	return nil
+}
+
+func insertsFile(p string, files []LaunchFile) bool {
+	rel, ok := strings.CutPrefix(p, HomeRef+"/")
+	if !ok {
+		return false
+	}
+	for _, f := range files {
+		if f.Dst == rel {
+			return true
+		}
+	}
+	return false
+}
+
+// checkLaunchFiles checks a phone launch's files and marker: at most
+// MaxLaunchFiles and MaxLaunchFilesBytes, each from a file on this Mac to an
+// app path no other file or the marker names.
+func checkLaunchFiles(files []LaunchFile, marker string) error {
+	if len(files) > MaxLaunchFiles {
+		return fmt.Errorf("%w: %d files, at most %d", ErrBadLaunchSpec, len(files), MaxLaunchFiles)
+	}
+	var total int64
+	dst := map[string]bool{}
+	for _, f := range files {
+		if err := checkMacFile("file src", f.Src); err != nil {
+			return err
+		}
+		if err := CheckAppPath(f.Dst); err != nil {
+			return fmt.Errorf("%w: file dst: %v", ErrBadLaunchSpec, err)
+		}
+		k := strings.ToLower(f.Dst)
+		if dst[k] {
+			return fmt.Errorf("%w: file dst %q is named twice", ErrBadLaunchSpec, f.Dst)
+		}
+		dst[k] = true
+		fi, err := os.Stat(f.Src)
+		if err != nil {
+			return fmt.Errorf("%w: file src %s: %v", ErrBadLaunchSpec, f.Src, err)
+		}
+		total += fi.Size()
+	}
+	if total > MaxLaunchFilesBytes {
+		return fmt.Errorf("%w: files total %d bytes, at most %d", ErrBadLaunchSpec, total, MaxLaunchFilesBytes)
+	}
+	if marker != "" {
+		if err := CheckAppPath(marker); err != nil {
+			return fmt.Errorf("%w: marker: %v", ErrBadLaunchSpec, err)
+		}
+		if dst[strings.ToLower(marker)] {
+			return fmt.Errorf("%w: marker %q is also a file's dst", ErrBadLaunchSpec, marker)
+		}
+	}
+	return nil
+}
+
+// CheckPhoneLaunch checks the files and markers of every extension in one
+// physical iPhone launch together, after each has passed Validate: at most
+// MaxLaunchFiles and MaxLaunchFilesBytes in all, and no two paths the same
+// or one inside the other, ignoring case as APFS does. One extension's
+// marker on another's file would empty that file before the launch. The
+// error names the later extension and wraps ErrBadLaunchSpec.
+func CheckPhoneLaunch(exts []LaunchExtension) error {
+	type owned struct{ path, what, ext string }
+	var paths []owned
+	var n int
+	var total int64
+	for _, e := range exts {
+		for _, f := range e.Files {
+			n++
+			fi, err := os.Stat(f.Src)
+			if err != nil {
+				return fmt.Errorf("extension %s: %w: file src %s: %v", e.Name, ErrBadLaunchSpec, f.Src, err)
+			}
+			total += fi.Size()
+			paths = append(paths, owned{f.Dst, "file dst", e.Name})
+		}
+		if e.Marker != "" {
+			paths = append(paths, owned{e.Marker, "marker", e.Name})
+		}
+		if n > MaxLaunchFiles {
+			return fmt.Errorf("extension %s: %w: the launch has %d files, at most %d", e.Name, ErrBadLaunchSpec, n, MaxLaunchFiles)
+		}
+		if total > MaxLaunchFilesBytes {
+			return fmt.Errorf("extension %s: %w: the launch's files total %d bytes, at most %d", e.Name, ErrBadLaunchSpec, total, MaxLaunchFilesBytes)
+		}
+	}
+	for j, b := range paths {
+		lb := strings.ToLower(b.path)
+		for _, a := range paths[:j] {
+			la := strings.ToLower(a.path)
+			if la == lb || strings.HasPrefix(lb, la+"/") || strings.HasPrefix(la, lb+"/") {
+				return fmt.Errorf("extension %s: %w: %s %q collides with extension %s's %s %q", b.ext, ErrBadLaunchSpec, b.what, b.path, a.ext, a.what, a.path)
+			}
+		}
+	}
+	return nil
+}
+
+// ErrBadAppPath is a path in an app's data container that fails
+// CheckAppPath.
+var ErrBadAppPath = errors.New("bad app path")
+
+var appPathSegmentRE = regexp.MustCompile(`^[A-Za-z0-9._][A-Za-z0-9._-]*$`)
+
+// maxAppPathLen bounds a path in an app's data container.
+const maxAppPathLen = 255
+
+// loupeAppPaths are the paths in a phone app's container that loupe's camera
+// shim uses, matched as prefixes and without case: the shim's copies
+// (Library/loupecam-<team>.dylib), the image and its marker. A test in
+// package ios holds them to its names.
+var loupeAppPaths = []string{"library/loupecam-", "library/caches/loupe-camera.png"}
+
+// CheckAppPath requires rel to be a clean relative path in an app's data
+// container, each segment [A-Za-z0-9._-]+ not starting with '-' and not "."
+// or "..", that is not one of the camera shim's files or a folder that holds
+// them. Errors wrap ErrBadAppPath.
+func CheckAppPath(rel string) error {
+	if rel == "" || len(rel) > maxAppPathLen {
+		return fmt.Errorf("%w: %q must be 1 to %d bytes", ErrBadAppPath, rel, maxAppPathLen)
+	}
+	for _, seg := range strings.Split(rel, "/") {
+		if seg == "." || seg == ".." || !appPathSegmentRE.MatchString(seg) {
+			return fmt.Errorf("%w: %q: each part must match %s and not be . or ..", ErrBadAppPath, rel, appPathSegmentRE)
+		}
+	}
+	low := strings.ToLower(rel)
+	for _, p := range loupeAppPaths {
+		if strings.HasPrefix(low, p) {
+			return fmt.Errorf("%w: %q is loupe's own", ErrBadAppPath, rel)
+		}
+		// A file written over the folder, or a marker emptied there, would
+		// replace the shim's files.
+		if strings.HasPrefix(p, low+"/") {
+			return fmt.Errorf("%w: %q holds loupe's own files", ErrBadAppPath, rel)
 		}
 	}
 	return nil

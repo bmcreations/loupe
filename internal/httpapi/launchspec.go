@@ -14,6 +14,7 @@ import (
 
 	"github.com/bmcreations/loupe/internal/target"
 	"github.com/bmcreations/loupe/internal/target/android"
+	"github.com/bmcreations/loupe/internal/target/ios"
 )
 
 // A launch with extensions: {"action":"launch","package":...,"with":[names]}
@@ -51,15 +52,22 @@ type launchSpecRequest struct {
 	Package    string `json:"package"`
 	UDID       string `json:"udid,omitempty"`
 	IOSVersion string `json:"iosVersion,omitempty"`
+	Team       string `json:"team,omitempty"`
 	ABI        string `json:"abi,omitempty"`
 	SDK        int    `json:"sdk,omitempty"`
 }
 
 // launchSpecResponse is an extension's answer: env for an iOS simulator,
-// agent and reverse for Android.
+// env, files and marker for a physical iPhone, agent and reverse for
+// Android.
 type launchSpecResponse struct {
 	Env   map[string]string `json:"env"`
-	Agent *struct {
+	Files []struct {
+		Src string `json:"src"`
+		Dst string `json:"dst"`
+	} `json:"files"`
+	Marker string `json:"marker"`
+	Agent  *struct {
 		SO      string            `json:"so"`
 		Dex     string            `json:"dex"`
 		Options map[string]string `json:"options"`
@@ -67,10 +75,13 @@ type launchSpecResponse struct {
 	Reverse string `json:"reverse"`
 }
 
-// launchWithError is a launch with extensions refused with status.
+// launchWithError is a launch with extensions refused with status. plain
+// keeps the launch's error codes off it: a refusal that wraps a camera error
+// is not about the camera.
 type launchWithError struct {
 	status int
 	err    error
+	plain  bool
 }
 
 func (e *launchWithError) Error() string { return e.err.Error() }
@@ -85,9 +96,6 @@ func launchWithErrorf(status int, format string, a ...any) *launchWithError {
 // once. It returns the registrations it found, which the launch then
 // uses, so one that is renewed or dropped meanwhile does not change it.
 func (s *Server) launchExtensions(t target.Target, names []string) ([]*registeredExtension, *launchWithError) {
-	if t.Kind() == target.KindIOSDevice {
-		return nil, launchWithErrorf(http.StatusBadRequest, "launch injection is simulator-only")
-	}
 	if _, ok := t.(target.LaunchInjector); !ok {
 		return nil, launchWithErrorf(http.StatusNotImplemented, "target %q cannot launch with extensions", t.ID())
 	}
@@ -114,15 +122,27 @@ func (s *Server) launchExtensions(t target.Target, names []string) ([]*registere
 // carry and checks every answer. Any failure is an error, never a launch
 // without that extension.
 func launchSpecs(ctx context.Context, t target.LaunchInjector, id, pkg string, exts []*registeredExtension) ([]target.LaunchExtension, *launchWithError) {
-	fctx, cancel := context.WithTimeout(ctx, agentTimeout)
-	facts, err := t.LaunchFacts(fctx)
+	var facts target.LaunchFacts
+	var err error
+	timeout := agentTimeout
+	af, appFacts := t.(target.AppLaunchFacter)
+	if b, ok := t.(target.LaunchWithBudgeter); ok && appFacts {
+		// A phone's facts can launch the app to find its team.
+		timeout = max(timeout, b.LaunchWithBudget())
+	}
+	fctx, cancel := context.WithTimeout(ctx, timeout)
+	if appFacts {
+		facts, err = af.AppLaunchFacts(fctx, pkg)
+	} else {
+		facts, err = t.LaunchFacts(fctx)
+	}
 	cancel()
 	if err != nil {
-		return nil, &launchWithError{status: http.StatusBadGateway, err: err}
+		return nil, launchTargetError(pkg, err)
 	}
 	body, err := json.Marshal(launchSpecRequest{
 		Target: id, Platform: facts.Platform, Package: pkg,
-		UDID: facts.UDID, IOSVersion: facts.IOSVersion, ABI: facts.ABI, SDK: facts.SDK,
+		UDID: facts.UDID, IOSVersion: facts.IOSVersion, Team: facts.Team, ABI: facts.ABI, SDK: facts.SDK,
 	})
 	if err != nil {
 		return nil, &launchWithError{status: http.StatusInternalServerError, err: err}
@@ -133,7 +153,10 @@ func launchSpecs(ctx context.Context, t target.LaunchInjector, id, pkg string, e
 		if err != nil {
 			return nil, launchWithErrorf(http.StatusBadGateway, "extension %s: %v", e.Name, err)
 		}
-		le := target.LaunchExtension{Name: e.Name, Env: spec.Env, Reverse: spec.Reverse}
+		le := target.LaunchExtension{Name: e.Name, Env: spec.Env, Reverse: spec.Reverse, Marker: spec.Marker}
+		for _, f := range spec.Files {
+			le.Files = append(le.Files, target.LaunchFile{Src: f.Src, Dst: f.Dst})
+		}
 		if spec.Agent != nil {
 			le.Agent = &target.LaunchAgent{SO: spec.Agent.SO, Dex: spec.Agent.Dex, Options: spec.Agent.Options}
 		}
@@ -147,6 +170,11 @@ func launchSpecs(ctx context.Context, t target.LaunchInjector, id, pkg string, e
 			return nil, launchWithErrorf(http.StatusBadGateway, "extension %s: %v", e.Name, err)
 		}
 		specs = append(specs, le)
+	}
+	if facts.Platform == target.LaunchIOSDevice {
+		if err := target.CheckPhoneLaunch(specs); err != nil {
+			return nil, launchWithErrorf(http.StatusBadGateway, "%v", err)
+		}
 	}
 	return specs, nil
 }
@@ -227,20 +255,45 @@ func (s *Server) launchWith(ctx context.Context, t target.LaunchInjector, id str
 	if lerr != nil {
 		return nil, lerr
 	}
+	if b, ok := t.(target.LaunchWithBudgeter); ok {
+		budget = max(budget, b.LaunchWithBudget())
+	}
 	dctx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
 	res, err := t.LaunchWith(dctx, req.Package, req.Activity, specs)
-	switch {
-	case err == nil:
+	if err == nil {
 		return res, nil
-	case errors.Is(err, target.ErrBadLaunchName):
-		return nil, &launchWithError{status: http.StatusBadRequest, err: err}
-	case errors.Is(err, android.ErrNotDebuggable):
+	}
+	if errors.Is(err, android.ErrNotDebuggable) {
 		// The app was launched by now, without the agents.
 		return nil, &launchWithError{status: http.StatusBadRequest, err: notDebuggable(req.Package)}
 	}
-	return nil, &launchWithError{status: http.StatusBadGateway, err: err}
+	return nil, launchTargetError(req.Package, err)
 }
+
+// launchTargetError is the status for an error from the target's side of a
+// launch with extensions: its facts or its launch.
+func launchTargetError(pkg string, err error) *launchWithError {
+	switch {
+	case errors.Is(err, target.ErrBadLaunchName):
+		return &launchWithError{status: http.StatusBadRequest, err: err}
+	case errors.Is(err, ios.ErrNotDevSigned):
+		// Nothing an extension answers can reach the app.
+		return &launchWithError{status: http.StatusBadRequest, err: notDevSigned(pkg), plain: true}
+	case errors.Is(err, ios.ErrNoTeam):
+		// plain, so it stays the 400 docs/agent-api.md gives it rather than
+		// the plain launch's noCameraShim.
+		return &launchWithError{status: http.StatusBadRequest, err: err, plain: true}
+	}
+	return &launchWithError{status: http.StatusBadGateway, err: err}
+}
+
+// notDevSigned is a phone launch's refusal of an app dyld takes no
+// environment for, in the words docs/extensions.md gives it.
+type notDevSigned string
+
+func (p notDevSigned) Error() string { return string(p) + " is not development-signed" }
+func (notDevSigned) Unwrap() error   { return ios.ErrNotDevSigned }
 
 // notDebuggable is a launch's refusal of an app run-as will not enter, in
 // the words docs/extensions.md gives it.
