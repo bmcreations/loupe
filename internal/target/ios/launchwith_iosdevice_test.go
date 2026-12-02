@@ -34,7 +34,13 @@ type fakePhone struct {
 	running bool
 	team    string // the shim copy dyld loads on a probe, "" for none
 	notDev  bool   // dyld prints nothing: no get-task-allow
+	// appKind is how devicectl lists the app: "" a developer app,
+	// "default" only with --include-default-apps, "missing" not at all.
+	appKind string
 	shims   phoneShims
+
+	appLists [][]string // `device info apps` calls' args
+	procList int        // `device info processes` calls
 
 	homes    int        // DYLD_PRINT_ENV launches
 	probes   [][]string // DYLD_PRINT_LIBRARIES launches' env
@@ -100,8 +106,15 @@ func (f *fakePhone) run(_ context.Context, env []string, args ...string) ([]byte
 		}
 		return nil, os.WriteFile(flag(args, "--destination"), b, 0o644)
 	case "device info apps":
-		return nil, os.WriteFile(flag(args, "-j"), []byte(`{"result":{"apps":[{"bundleIdentifier":"`+bundle+`","url":"`+strings.TrimSuffix(fakeApp, "/")+`"}]}}`), 0o644)
+		f.appLists = append(f.appLists, args)
+		apps := `{"bundleIdentifier":"` + bundle + `","url":"` + strings.TrimSuffix(fakeApp, "/") + `"}`
+		switch {
+		case f.appKind == "missing", f.appKind == "default" && !slices.Contains(args, "--include-default-apps"):
+			apps = ""
+		}
+		return nil, os.WriteFile(flag(args, "-j"), []byte(`{"result":{"apps":[`+apps+`]}}`), 0o644)
 	case "device info processes":
+		f.procList++
 		procs := `{"processIdentifier":1,"executable":"file:///sbin/launchd"}`
 		if f.running {
 			procs += fmt.Sprintf(`,{"processIdentifier":%d,"executable":"%sPorchlight"}`, f.pid, fakeApp)
@@ -616,13 +629,59 @@ func TestIsMachO(t *testing.T) {
 func TestParseAppURL(t *testing.T) {
 	// `devicectl device info apps --bundle-id -j`, devicectl 651, shortened.
 	raw := []byte(`{"result":{"apps":[{"bundleIdentifier":"run.handset.porchlight","url":"file:///private/var/containers/Bundle/Application/9C1E/Porchlight.app"}]}}`)
-	if got := parseAppURL(raw); got != fakeApp {
+	if got := parseAppURL(raw, bundle); got != fakeApp {
 		t.Errorf("got %q", got)
 	}
-	for _, raw := range []string{`{"result":{"apps":[]}}`, `junk`} {
-		if got := parseAppURL([]byte(raw)); got != "" {
+	other := `{"result":{"apps":[{"bundleIdentifier":"com.apple.Maps","url":"file:///Applications/Maps.app"}]}}`
+	for _, raw := range []string{`{"result":{"apps":[]}}`, `junk`, other} {
+		if got := parseAppURL([]byte(raw), bundle); got != "" {
 			t.Errorf("%s: got %q", raw, got)
 		}
+	}
+}
+
+func TestAppRunningOnADeveloperApp(t *testing.T) {
+	d, f := newFakePhone(t)
+	for _, running := range []bool{false, true} {
+		f.running = running
+		got, err := d.AppRunning(context.Background(), bundle)
+		if err != nil || got != running {
+			t.Errorf("running %v: got %v, %v", running, got, err)
+		}
+	}
+	// The URL is remembered: one app list for both checks.
+	if len(f.appLists) != 1 || slices.Contains(f.appLists[0], "--include-default-apps") {
+		t.Errorf("app lists %v", f.appLists)
+	}
+}
+
+// An App Store or system app is one devicectl lists only
+// with --include-default-apps: not development-signed, found without
+// starting it or listing processes.
+func TestAppRunningOnADefaultAppIsNotDevSigned(t *testing.T) {
+	d, f := newFakePhone(t)
+	f.appKind = "default"
+	_, err := d.AppRunning(context.Background(), bundle)
+	if !errors.Is(err, ErrNotDevSigned) || errors.Is(err, target.ErrAppNotInstalled) {
+		t.Errorf("err = %v", err)
+	}
+	if len(f.appLists) != 2 || !slices.Contains(f.appLists[1], "--include-default-apps") {
+		t.Errorf("app lists %v", f.appLists)
+	}
+	if f.procList != 0 || len(f.launches) != 0 || f.homes != 0 {
+		t.Errorf("processes %d, launches %d, probes %d", f.procList, len(f.launches), f.homes)
+	}
+}
+
+func TestAppRunningOnAMissingAppIsNotInstalled(t *testing.T) {
+	d, f := newFakePhone(t)
+	f.appKind = "missing"
+	_, err := d.AppRunning(context.Background(), bundle)
+	if !errors.Is(err, target.ErrAppNotInstalled) || errors.Is(err, ErrNotDevSigned) {
+		t.Errorf("err = %v", err)
+	}
+	if len(f.appLists) != 2 || f.procList != 0 {
+		t.Errorf("app lists %v, processes %d", f.appLists, f.procList)
 	}
 }
 

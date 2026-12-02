@@ -470,7 +470,7 @@ func (s *Server) defaultLaunchExtensions(ctx context.Context, t target.Target, r
 		running, err := rc.AppRunning(cctx, req.Package)
 		switch {
 		case err != nil:
-			return nil, skipAll(exts, err.Error())
+			return nil, skipAll(exts, launchTargetError(req.Package, err).Error())
 		case running:
 			return nil, skipAll(exts, skipRunningNamed)
 		}
