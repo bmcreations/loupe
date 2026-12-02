@@ -1,26 +1,22 @@
 #!/usr/bin/env bash
 # The work behind action.yml, in two phases picked by $1:
 #
-#   resolve  decides the platform, the Android mode and the Xcode, and turns
-#            KVM on, so action.yml can key the simcap cache before `up`
+#   resolve  decides the platform and the Xcode, and turns KVM on, so
+#            action.yml can key the simcap cache before `up`
 #   up       installs loupe, starts it on 127.0.0.1, brings up the device and
 #            waits until its accessibility tree has something in it
 #
 # Inputs come from the environment (action.yml maps them):
 #   IN_VERSION         release tag, latest, or source
 #   IN_PLATFORM        auto, android or ios
-#   IN_ANDROID_MODE    auto, emulator or redroid
-#   IN_API_LEVEL       emulator image API level
-#   IN_SYSTEM_IMAGE    emulator image tag, or a whole system-images;... package
-#   IN_REDROID_IMAGE   Docker image for redroid
+#   IN_ANDROID_PROFILE android CLI device profile (medium_phone, ...)
 #   IN_IOS_DEVICE_TYPE simulator device type name or identifier, or empty
 #   IN_IOS_RUNTIME     simulator runtime name, version or identifier, or empty
 #   IN_XCODE           auto, keep, newest, a version, or a path to an Xcode app
 #   IN_SIMCAP_REF      bmcreations/simcap commit; empty means SIMCAP_REF_DEFAULT
 #   IN_SIMCAP_DIR      where the built simcap is cached
 #   IN_PORT            port on 127.0.0.1
-# `up` also reads RESOLVED_PLATFORM, RESOLVED_ANDROID_MODE and
-# RESOLVED_SIMCAP_REF from `resolve`.
+# `up` also reads RESOLVED_PLATFORM and RESOLVED_SIMCAP_REF from `resolve`.
 #
 # Everything it writes goes under $RUNNER_TEMP/loupe: the binary in bin/,
 # the server's log in loupe.log, and each answer it acted on.
@@ -37,6 +33,12 @@ now() { date +%s; }
 # The simcap-ref input's default in action.yml. A caller that passes an empty
 # value (a matrix entry left out) gets this rather than nothing.
 SIMCAP_REF_DEFAULT=e9ac7337d048f85607d40b511c61329782e7f046
+
+# Google's android CLI for linux_x86_64, pinned with its sha256 from Homebrew's
+# android-cli cask. There is no linux_arm64 checksum, and no emulator without
+# KVM anyway.
+ANDROID_CLI_VERSION=1.1.16919734
+ANDROID_CLI_SHA256=2aabb936c5e67d580ba164a9ee6c01e5142db55e2cd567b5c57a25d92b1b84cf
 
 DIR=${RUNNER_TEMP:?}/loupe
 BIN=$DIR/bin/loupe
@@ -58,7 +60,7 @@ resolve() {
     android/Linux) resolve_android ;;
     ios/macOS) resolve_ios ;;
     android/macOS)
-      die "Android needs a Linux runner. GitHub's macOS runners have no nested virtualization, so no emulator runs at a usable speed there. Run this step in a job on ubuntu-latest (emulator with KVM) or ubuntu-24.04-arm (Redroid)." ;;
+      die "Android needs an x86_64 Linux runner with KVM. GitHub's macOS runners have no nested virtualization, so no emulator runs at a usable speed there. Run this step in a job on ubuntu-latest." ;;
     ios/Linux)
       die "iOS simulators need a macOS runner: macos-26 (Xcode 26) or xcode-27." ;;
     *) die "platform must be auto, android or ios, not '$platform'." ;;
@@ -84,26 +86,14 @@ enable_kvm() {
 }
 
 resolve_android() {
-  local mode=${IN_ANDROID_MODE:-auto} arch
+  local arch
   arch=$(uname -m)
-  case "$mode" in
-    auto | emulator | redroid) ;;
-    *) die "android-mode must be auto, emulator or redroid, not '$mode'." ;;
-  esac
-  if [ "$mode" != redroid ] && [ "$arch" = x86_64 ]; then
-    enable_kvm
-  fi
-  if [ "$mode" = auto ]; then
-    if [ "$arch" = x86_64 ] && kvm_usable; then mode=emulator; else mode=redroid; fi
-  fi
-  if [ "$mode" = emulator ]; then
-    [ "$arch" = x86_64 ] ||
-      die "android-mode emulator needs an x86_64 Linux runner with KVM, and this one is $arch. Use android-mode redroid, or auto."
-    kvm_usable ||
-      die "android-mode emulator needs a usable /dev/kvm, and this runner has none. There is no software emulator: use android-mode redroid, or auto."
-  fi
-  note "android-mode $mode on $arch"
-  out android-mode "$mode"
+  [ "$arch" = x86_64 ] ||
+    die "Android needs an x86_64 Linux runner with KVM, and this one is $arch. Use ubuntu-latest."
+  enable_kvm
+  kvm_usable ||
+    die "Android needs a usable /dev/kvm, and this runner has none. There is no software emulator. Use ubuntu-latest."
+  note "emulator with KVM on $arch"
 }
 
 xcode_version() { xcodebuild -version 2>/dev/null | awk 'NR == 1 { print $2 }'; }
@@ -158,6 +148,8 @@ resolve_ios() {
 # --- up ----------------------------------------------------------------------
 
 TOKEN=
+SDK=
+ANDROID_CLI=
 TARGET=
 FLAGS=()
 
@@ -193,10 +185,6 @@ diagnose() {
     echo "--- $f (last 40 lines)"
     tail -n 40 "$f"
   done
-  if docker inspect loupe-redroid >/dev/null 2>&1; then
-    echo "--- docker logs loupe-redroid (last 40 lines)"
-    docker logs --tail 40 loupe-redroid 2>&1
-  fi
   echo "::endgroup::"
 }
 
@@ -354,101 +342,76 @@ sdk_root() {
   echo "$sdk"
 }
 
+# Downloads the pinned android CLI into $DIR/bin, which is on PATH for later
+# steps, and checks it against ANDROID_CLI_SHA256.
+install_android_cli() {
+  local cli=$DIR/bin/android have
+  if [ ! -x "$cli" ]; then
+    note "installing the android CLI $ANDROID_CLI_VERSION"
+    curl -fsSL --retry 3 -o "$cli.download" \
+      "https://dl.google.com/android/cli/$ANDROID_CLI_VERSION/linux_x86_64/android" ||
+      die "could not download the android CLI $ANDROID_CLI_VERSION."
+    have=$(sha256sum "$cli.download" | awk '{ print $1 }')
+    [ "$have" = "$ANDROID_CLI_SHA256" ] ||
+      die "the android CLI $ANDROID_CLI_VERSION does not match its pinned sha256 (got $have)."
+    chmod +x "$cli.download"
+    mv "$cli.download" "$cli"
+  fi
+  ANDROID_CLI=$cli
+}
+
+# android CLI output, with progress bars cut to lines, into a log under $DIR.
+android_cli() { # LOG ARGS...
+  local log=$DIR/$1
+  shift
+  "$ANDROID_CLI" --sdk="$SDK" "$@" </dev/null 2>&1 | tr '\r' '\n' | grep -v '%' >"$log" || true
+}
+
 up_emulator() {
-  local sdk sdkm avdm img t0 boot_s
-  sdk=$(sdk_root) || die "android-mode emulator needs the Android SDK, and ANDROID_HOME is unset or missing."
-  sdkm=$sdk/cmdline-tools/latest/bin/sdkmanager
-  avdm=$sdk/cmdline-tools/latest/bin/avdmanager
-  [ -x "$sdkm" ] || die "no sdkmanager at $sdkm."
-  case "$IN_SYSTEM_IMAGE" in
-    system-images\;*) img=$IN_SYSTEM_IMAGE ;;
-    *) img="system-images;android-$IN_API_LEVEL;$IN_SYSTEM_IMAGE;x86_64" ;;
-  esac
-  note "installing emulator, platform-tools and $img"
-  yes 2>/dev/null | "$sdkm" --licenses >/dev/null 2>&1 || true
-  "$sdkm" --install emulator platform-tools "$img" 2>&1 | tr '\r' '\n' | grep -v '%' >"$DIR/sdkmanager.log" ||
-    true
-  [ -d "$sdk/system-images/$(echo "$img" | cut -d';' -f2-4 | tr ';' '/')" ] || {
-    tail -n 20 "$DIR/sdkmanager.log"
-    die "sdkmanager did not install $img."
+  local profile=${IN_ANDROID_PROFILE:-medium_phone} avd_home t0 boot_s
+  SDK=$(sdk_root) || die "Android needs the Android SDK, and ANDROID_HOME is unset or missing."
+  install_android_cli
+
+  android_cli android-profiles.log emulator create --list-profiles
+  grep -qxF "$profile" "$DIR/android-profiles.log" ||
+    die "android-profile '$profile' is not a profile of the android CLI. It lists: $(tr '\n' ' ' <"$DIR/android-profiles.log")"
+
+  # The CLI's exit status is not its verdict: check for what it should have
+  # put on disk.
+  note "installing emulator and platform-tools"
+  android_cli android-sdk.log sdk install emulator platform-tools
+  [ -x "$SDK/emulator/emulator" ] && [ -x "$SDK/platform-tools/adb" ] || {
+    tail -n 20 "$DIR/android-sdk.log"
+    die "android sdk install did not install the emulator and platform-tools into $SDK."
   }
+
+  # The CLI names the AVD after the profile and creates it under
+  # ANDROID_USER_HOME, ignoring ANDROID_AVD_HOME; loupe is pointed at the same
+  # directory below.
+  avd_home=${ANDROID_USER_HOME:-$HOME/.android}/avd
+  if [ -f "$avd_home/$profile.ini" ]; then
+    note "AVD $profile already exists"
+  else
+    note "creating AVD $profile, with its system image"
+    android_cli android-create.log emulator create "$profile"
+    [ -f "$avd_home/$profile.ini" ] || {
+      tail -n 20 "$DIR/android-create.log"
+      die "android emulator create $profile made no $avd_home/$profile.ini."
+    }
+  fi
   # The emulator needs libpulse even with -no-audio.
   sudo apt-get install -y -qq libpulse0 >/dev/null 2>&1 || note "apt could not install libpulse0; carrying on"
 
-  export ANDROID_AVD_HOME=$HOME/.android/avd
-  mkdir -p "$ANDROID_AVD_HOME"
-  echo no | "$avdm" create avd -n loupe-ci -k "$img" -d pixel_6 --force \
-    -p "$ANDROID_AVD_HOME/loupe-ci.avd" >"$DIR/avdmanager.log" 2>&1 || {
-    tail -n 20 "$DIR/avdmanager.log"
-    die "avdmanager could not create the loupe-ci AVD from $img."
-  }
-
-  FLAGS=(-addr "127.0.0.1:$IN_PORT" -adb "$sdk/platform-tools/adb"
+  FLAGS=(-addr "127.0.0.1:$IN_PORT" -adb "$SDK/platform-tools/adb" -android-cli "$ANDROID_CLI"
     -emulator-pause 0 -emulator-shutdown 0 -gpu swiftshader_indirect)
   # QT_QPA_PLATFORM=offscreen lets the emulator's hidden Qt window start with
   # no display; it is set on loupe's process only, which passes it on.
-  start_loupe QT_QPA_PLATFORM=offscreen "ANDROID_AVD_HOME=$ANDROID_AVD_HOME" \
-    "ANDROID_HOME=$sdk" "ANDROID_SDK_ROOT=$sdk" "PATH=$sdk/emulator:$sdk/platform-tools:$PATH"
+  start_loupe QT_QPA_PLATFORM=offscreen "ANDROID_AVD_HOME=$avd_home" \
+    "ANDROID_HOME=$SDK" "ANDROID_SDK_ROOT=$SDK" "PATH=$SDK/emulator:$SDK/platform-tools:$PATH"
   t0=$(now)
-  boot avd:loupe-ci 10m 660
+  boot "avd:$profile" 10m 660
   boot_s=$(($(now) - t0))
   note "loupe booted $TARGET in $boot_s s"
-  wait_ui
-  BOOT_SECONDS=$(($(now) - t0))
-}
-
-# The adb that runs `adb connect` must be the one loupe runs, or the two
-# restart each other's server and drop the connection.
-find_adb() {
-  local sdk
-  if sdk=$(sdk_root) && "$sdk/platform-tools/adb" version >/dev/null 2>&1; then
-    echo "$sdk/platform-tools/adb"
-    return
-  fi
-  if command -v adb >/dev/null && adb version >/dev/null 2>&1; then
-    command -v adb
-    return
-  fi
-  # Google ships no platform-tools for Linux arm64; Ubuntu's adb runs there.
-  sudo apt-get install -y -qq adb >/dev/null 2>&1 || true
-  if ! /usr/bin/adb version >/dev/null 2>&1; then
-    die "no working adb, and apt could not install one."
-  fi
-  echo /usr/bin/adb
-}
-
-up_redroid() {
-  local adb serial=127.0.0.1:15555 t0 booted=
-  command -v docker >/dev/null || die "android-mode redroid needs Docker on the runner."
-  adb=$(find_adb)
-  note "adb $adb"
-  sudo modprobe binder_linux devices="binder,hwbinder,vndbinder" 2>"$DIR/modprobe.err" ||
-    die "Redroid needs the binder_linux kernel module, and modprobe failed: $(head -c 300 "$DIR/modprobe.err")"
-  t0=$(now)
-  note "starting $IN_REDROID_IMAGE"
-  docker run -d --privileged --name loupe-redroid -p 127.0.0.1:15555:5555 \
-    "$IN_REDROID_IMAGE" >"$DIR/docker-run.txt" 2>&1 || {
-    cat "$DIR/docker-run.txt"
-    die "docker run $IN_REDROID_IMAGE failed."
-  }
-  while [ $(($(now) - t0)) -lt 300 ]; do
-    "$adb" connect "$serial" >/dev/null 2>&1 || true
-    if [ "$("$adb" -s "$serial" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = 1 ]; then
-      booted=1
-      break
-    fi
-    sleep 3
-  done
-  [ -n "$booted" ] || {
-    diagnose
-    die "Redroid did not finish booting within 300 s."
-  }
-  note "Redroid booted in $(($(now) - t0)) s"
-
-  FLAGS=(-addr "127.0.0.1:$IN_PORT" -adb "$adb" -emulator-pause 0 -emulator-shutdown 0)
-  start_loupe
-  TARGET=$serial
-  check_listed
   wait_ui
   BOOT_SECONDS=$(($(now) - t0))
 }
@@ -540,11 +503,7 @@ up() {
   BOOT_SECONDS=
   install_loupe
   case "$RESOLVED_PLATFORM" in
-    android)
-      case "${RESOLVED_ANDROID_MODE:?}" in
-        emulator) up_emulator ;;
-        redroid) up_redroid ;;
-      esac ;;
+    android) up_emulator ;;
     ios) up_ios ;;
   esac
   check_listed

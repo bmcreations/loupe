@@ -33,32 +33,16 @@ jobs:
   android:
     name: android (${{ matrix.leg }})
     needs: testapp
-    runs-on: ${{ matrix.runner }}
+    runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         include:
           - leg: emulator
-            runner: ubuntu-latest
-            mode: auto
             version: source
-            expect: avd:*
-          - leg: redroid x64
-            runner: ubuntu-latest
-            mode: redroid
-            version: source
-            expect: 127.0.0.1:15555
-          - leg: redroid arm64
-            runner: ubuntu-24.04-arm
-            mode: auto
-            version: source
-            expect: 127.0.0.1:15555
           - leg: release v0.5.0
-            runner: ubuntu-latest
-            mode: auto
             version: v0.5.0
-            expect: avd:*
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -70,17 +54,14 @@ jobs:
         uses: ./action/setup
         with:
           version: ${{ matrix.version }}
-          android-mode: ${{ matrix.mode }}
 
       - name: target is the expected kind
         env:
           TARGET: ${{ steps.loupe.outputs.target }}
-          EXPECT: ${{ matrix.expect }}
         run: |
-          # shellcheck disable=SC2254 # EXPECT is a glob on purpose
           case "$TARGET" in
-            $EXPECT) echo "target $TARGET" ;;
-            *) echo "::error::target is $TARGET, expected $EXPECT"; exit 1 ;;
+            avd:*) echo "target $TARGET" ;;
+            *) echo "::error::target is $TARGET, expected avd:<profile>"; exit 1 ;;
           esac
 
       - name: acceptance
@@ -109,9 +90,6 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/loupe/device"
           cp ~/.cache/loupe/*.log "$RUNNER_TEMP/loupe/device/" 2>/dev/null || true
-          if docker inspect loupe-redroid >/dev/null 2>&1; then
-            docker logs loupe-redroid >"$RUNNER_TEMP/loupe/device/redroid.log" 2>&1 || true
-          fi
       - if: failure()
         uses: actions/upload-artifact@v4
         with:

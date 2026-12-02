@@ -1,8 +1,8 @@
 name: Set up loupe and a device
 description: >
   Installs loupe, starts it on 127.0.0.1 and brings up one device: an Android
-  emulator or Redroid container on Linux, an iOS simulator on macOS. Later
-  steps drive the device through the outputs.
+  emulator on x86_64 Linux with KVM, an iOS simulator on macOS. Later steps
+  drive the device through the outputs.
 branding:
   icon: smartphone
   color: blue
@@ -16,24 +16,11 @@ inputs:
   platform:
     description: "`auto` (Linux gives android, macOS gives ios), `android` or `ios`."
     default: auto
-  android-mode:
+  android-profile:
     description: >
-      `auto` boots an emulator where /dev/kvm works (x86_64 Linux) and runs
-      Redroid otherwise. `emulator` or `redroid` forces one. There is no
-      software emulator: without KVM it is Redroid or nothing.
-    default: auto
-  api-level:
-    description: Emulator system image API level.
-    default: "34"
-  system-image:
-    description: >
-      Emulator image tag (google_apis, default, aosp_atd, ...) for x86_64 at
-      api-level, or a whole sdkmanager package (system-images;android-33;aosp_atd;x86_64),
-      which overrides api-level.
-    default: google_apis
-  redroid-image:
-    description: Docker image for android-mode redroid.
-    default: redroid/redroid:13.0.0-latest
+      Device profile for `android emulator create` (small_phone, medium_phone,
+      medium_tablet, ...). The AVD and the target are named after it.
+    default: medium_phone
   ios-device-type:
     description: >
       Simulator device type, by name (iPhone 17) or identifier. Empty picks
@@ -70,7 +57,7 @@ outputs:
     description: The access token, masked in logs. Same name as the preview action's input.
     value: ${{ steps.up.outputs.token }}
   target:
-    description: The device's id in loupe (avd:loupe-ci, 127.0.0.1:15555, sim:<udid>). Same name as the preview action's input.
+    description: The device's id in loupe (avd:medium_phone, sim:<udid>). Same name as the preview action's input.
     value: ${{ steps.up.outputs.target }}
   platform:
     description: android or ios.
@@ -89,7 +76,6 @@ runs:
       shell: bash
       env:
         IN_PLATFORM: ${{ inputs.platform }}
-        IN_ANDROID_MODE: ${{ inputs.android-mode }}
         IN_XCODE: ${{ inputs.xcode }}
         IN_SIMCAP_REF: ${{ inputs.simcap-ref }}
       run: bash "$GITHUB_ACTION_PATH/setup.sh" resolve
@@ -110,11 +96,8 @@ runs:
       shell: bash
       env:
         RESOLVED_PLATFORM: ${{ steps.resolve.outputs.platform }}
-        RESOLVED_ANDROID_MODE: ${{ steps.resolve.outputs.android-mode }}
         IN_VERSION: ${{ inputs.version }}
-        IN_API_LEVEL: ${{ inputs.api-level }}
-        IN_SYSTEM_IMAGE: ${{ inputs.system-image }}
-        IN_REDROID_IMAGE: ${{ inputs.redroid-image }}
+        IN_ANDROID_PROFILE: ${{ inputs.android-profile }}
         IN_IOS_DEVICE_TYPE: ${{ inputs.ios-device-type }}
         IN_IOS_RUNTIME: ${{ inputs.ios-runtime }}
         RESOLVED_SIMCAP_REF: ${{ steps.resolve.outputs.simcap-ref }}
