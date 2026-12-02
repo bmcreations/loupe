@@ -376,7 +376,9 @@ Loupe asks each extension, at its `/launch-spec`, what to launch with, and
 launches nothing until every answer has passed its checks. On an iOS simulator
 that is environment for the app, and the app is always started again:
 `"relaunched": true` says it was running. A physical iPhone takes environment
-too, plus files loupe copies into the app's container. An extension that names
+too, plus files loupe copies into the app's container. Before asking, it
+finds the team that signed the app, which can launch the app twice when loupe
+didn't install it. An extension that names
 a marker gets `"loaded"`: true when its code wrote the launched pid there. On
 Android it is a JVMTI agent
 attached once the process is up, and an `adb reverse`. `attached` is
@@ -387,7 +389,7 @@ in [extensions.md](extensions.md).
 | Status | Meaning |
 |---|---|
 | 400 | `with` is empty, is on another action, names an extension twice, or names one that is not registered or did not register with `launch`. Checked before arbitration. |
-| 400 | A physical iPhone app that loupe can't inject into: `<package> is not development-signed`, or this Mac has no Apple Development identity for the team that signed it, or none at all. |
+| 400 | A physical iPhone app that loupe can't inject into: `<package> is not development-signed`, or this Mac has no Apple Development identity for the team that signed it, or none at all. When loupe has to find the team, this comes before any extension is asked. |
 | 400 | `<package> is not debuggable`: an extension has an agent and `run-as` refuses the app. The app was launched by then, without any agent. |
 | 501 | The target cannot launch with extensions, such as a peer's. |
 | 502 | `extension <name>: ...`: the extension did not answer with a 2xx, its answer failed a check, or its reverse, push or attach failed. |

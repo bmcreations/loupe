@@ -231,7 +231,7 @@ the app if it is running: one with `DYLD_PRINT_ENV` that reads the container
 off `HOME`, then a probe that inserts a copy of its camera shim signed for each
 of this Mac's teams, sets `DYLD_PRINT_LIBRARIES`, and reads which copy dyld
 loaded. With no identity for the app's team, the launch answers 400 with that
-error before any extension is asked. An app without `get-task-allow` ignores the
+error, before any extension is asked when loupe had to find the team. An app without `get-task-allow` ignores the
 launch's environment, so it answers 400 `<package> is not development-signed`.
 
 `@home` in an env value stands for the app's data container, as the whole
