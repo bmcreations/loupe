@@ -952,10 +952,323 @@ run_inhibit_unit() {
   rm -f "$SRC/$name.crt" "$SRC/$name.key"
 }
 
+# ---- seat: stock polkit with a local console session -------------------------
+# polkit 127 judges a process that is in no session by its user's display
+# session (sd_uid_get_display). An autologin on tty1 gives the runner user a
+# local session on seat0. With no polkit rule, does the lock come, and does it
+# go again after that session logs out?
+need_ffmpeg() {
+  command -v ffmpeg >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends ffmpeg; } >"$OUT/apt-ffmpeg.txt" 2>&1
+  res "ffmpeg for the synthetic target" INFO "$(command -v ffmpeg || echo "missing: $(tail -n 2 "$OUT/apt-ffmpeg.txt")")"
+}
+seat_session() {
+  local s
+  for s in $(loginctl list-sessions --no-legend 2>/dev/null | awk '{print $1}'); do
+    if [ "$(loginctl show-session "$s" -p TTY --value 2>/dev/null)" = tty1 ] &&
+      [ "$(loginctl show-session "$s" -p Name --value 2>/dev/null)" = "$(id -un)" ]; then
+      echo "$s"
+      return 0
+    fi
+  done
+  return 1
+}
+sess_props() { loginctl show-session "$1" -p Seat -p VTNr -p TTY -p Active -p State -p Type -p Class -p Remote 2>&1 | tr '\n' ' '; }
+user_display() { loginctl show-user "$(id -un)" -p Display -p Sessions 2>&1 | tr '\n' ' '; }
+lock_try() { # TAG -> "shell=yes|no unit=yes|no": systemd-inhibit from the job shell, then from a user unit
+  local r1=no r2=no p
+  systemd-inhibit --what=sleep:idle --who="$1-shell" --why=probe --mode=block sleep 6 >"$OUT/$1-shell.txt" 2>&1 &
+  p=$!
+  sleep 2
+  systemd-inhibit --list 2>/dev/null | grep -q "$1-shell" && r1=yes
+  wait "$p"
+  systemd-run --user --quiet --collect --unit="$1-unit" systemd-inhibit --what=sleep:idle --who="$1-unit" \
+    --why=probe --mode=block sleep 6 >"$OUT/$1-unit.txt" 2>&1
+  sleep 2
+  systemd-inhibit --list 2>/dev/null | grep -q "$1-unit" && r2=yes
+  echo "shell=$r1 unit=$r2; shell said: $(head -c 120 "$OUT/$1-shell.txt")"
+}
+viewer_lock() { # TOKEN SCHEME -> "held N s after a viewer opened" or "not held in 10 s"
+  local s wp
+  "$OUT/bin/wsprobe" -for 12s -token "$1" -out "$OUT/wsprobe-seat-$RUN.jsonl" "$2://127.0.0.1:$PORT/ws?target=synthetic" >"$OUT/wsprobe-seat-$RUN.txt" 2>&1 &
+  wp=$!
+  RUN=$((RUN + 1))
+  if s=$(wait_inhibit held 10); then echo "held $s s after a viewer opened: $(inhibit_line)"; else echo "not held in 10 s"; fi
+  wait "$wp"
+}
+run_seat() {
+  local s i name=probe.tailnet-0000.ts.net utoken
+  need_ffmpeg
+  res "seats" INFO "$(loginctl list-seats --no-legend 2>&1 | tr '\n' ' ')"
+  res "seat0" INFO "$(loginctl show-seat seat0 -p CanTTY -p CanGraphical -p ActiveSession 2>&1 | tr '\n' ' ')"
+  res "tty1 and the active VT" INFO "$(ls -l /dev/tty1 2>&1); active: $(cat /sys/class/tty/tty0/active 2>&1)"
+  res "polkit rules.d" INFO "$(ls /etc/polkit-1/rules.d/ 2>&1 | tr '\n' ' ')"
+  res "display session before autologin" INFO "$(user_display)"
+  res "stock polkit, no local session" INFO "$(lock_try seat-none)"
+  sudo mkdir -p /etc/systemd/system/getty@tty1.service.d
+  printf '[Service]\nExecStart=\nExecStart=-/sbin/agetty --autologin %s --noclear %%I $TERM\n' "$(id -un)" |
+    sudo tee /etc/systemd/system/getty@tty1.service.d/autologin.conf >/dev/null
+  sudo systemctl daemon-reload
+  sudo systemctl restart getty@tty1 >"$OUT/getty.txt" 2>&1
+  sudo chvt 1 >>"$OUT/getty.txt" 2>&1
+  s=
+  for i in $(seq 1 30); do s=$(seat_session) && break; sleep 1; done
+  if [ -z "$s" ]; then
+    res "autologin session on tty1" FAIL "none in 30 s: $(tail -c 200 "$OUT/getty.txt"); $(systemctl status getty@tty1 --no-pager 2>&1 | tail -n 3 | tr '\n' ' ')"
+    return
+  fi
+  res "autologin session on tty1" OK "session $s: $(sess_props "$s")"
+  res "display session with tty1 logged in" INFO "$(user_display)"
+  res "stock polkit, tty1 logged in" INFO "$(lock_try seat-tty1)"
+
+  openssl req -x509 -newkey rsa:2048 -nodes -days 30 -subj "/CN=$name" \
+    -keyout "$SRC/$name.key" -out "$SRC/$name.crt" >"$OUT/cert-seat.txt" 2>&1
+  mark_log
+  (cd "$SRC" && timeout 300 make agent-install) >"$OUT/agent-install-seat.txt" 2>&1
+  wait_tls 90
+  utoken=$(cat ~/.cache/loupe/token 2>/dev/null)
+  res "loupe under the unit, stock polkit, tty1 logged in" INFO "$(viewer_lock "$utoken" wss)"
+
+  sudo systemctl stop getty@tty1 >>"$OUT/getty.txt" 2>&1
+  for i in $(seq 1 20); do seat_session >/dev/null || break; sleep 1; done
+  res "display session after tty1 logs out" INFO "$(user_display)"
+  res "stock polkit, tty1 logged out" INFO "$(lock_try seat-gone)"
+  res "loupe under the unit, stock polkit, tty1 logged out" INFO "$(viewer_lock "$utoken" wss)"
+  res "unit log, keep awake lines (seat)" INFO "$(new_log | grep 'keep awake' | tr '\n' ';')"
+  (cd "$SRC" && timeout 120 make agent-uninstall) >>"$OUT/agent-install-seat.txt" 2>&1
+  rm -f "$SRC/$name.crt" "$SRC/$name.key"
+}
+
+# ---- vm: reboot with linger, and real suspend, in a nested Ubuntu guest -------
+# The runner can't reboot or suspend itself, but it has KVM, so a QEMU guest
+# can. The guest has S3 turned on, and QMP reads its run state from outside, so
+# no login inside the guest is open while logind decides whether it is idle.
+VM=$OUT/vm
+GPORT=28456
+GIMG=https://cloud-images.ubuntu.com/resolute/current/resolute-server-cloudimg-amd64.img
+g() { ssh -i "$VM/key" -p 2222 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+  -o ConnectTimeout=5 -o LogLevel=ERROR loupe@127.0.0.1 "$@"; }
+qmp() { # COMMAND -> the reply's "return" as JSON
+  python3 -I - "$VM/qmp.sock" "$1" <<'EOF'
+import json, socket, sys
+s = socket.socket(socket.AF_UNIX)
+s.connect(sys.argv[1])
+f = s.makefile('rw')
+def rd():
+    while True:
+        m = json.loads(f.readline())
+        if 'event' not in m:
+            return m
+rd()
+for c in ('qmp_capabilities', sys.argv[2]):
+    f.write(json.dumps({'execute': c}) + '\n')
+    f.flush()
+    r = rd()
+print(json.dumps(r.get('return', r)))
+EOF
+}
+vm_status() { qmp query-status 2>/dev/null | jq -r .status; }
+is_suspended() { [ "$(vm_status)" = suspended ]; }
+is_running() { [ "$(vm_status)" = running ]; }
+gtls_up() { curl -kfsS -o /dev/null --max-time 3 "https://127.0.0.1:$GPORT/healthz" 2>/dev/null; }
+gtls_down() { ! gtls_up; }
+g_up() { g true 2>/dev/null; }
+wait_until() { # SECONDS CMD... -> prints seconds taken
+  local t=$(now)
+  while [ $(($(now) - t)) -lt "$1" ]; do
+    "${@:2}" && { echo $(($(now) - t)); return 0; }
+    sleep 1
+  done
+  echo "over $1"
+  return 1
+}
+# Watches the run state for SECONDS; prints when it first left "running", or "running throughout".
+watch_state() {
+  local t=$(now) st
+  while [ $(($(now) - t)) -lt "$1" ]; do
+    st=$(vm_status)
+    [ "$st" != running ] && { echo "$st after $(($(now) - t)) s"; return 0; }
+    sleep 2
+  done
+  echo "running throughout $1 s"
+}
+# A non-tty login keeps logind's idle hint false, so setup steps can't be
+# interrupted by IdleAction. It is off during every observation window.
+KEEPER=
+keeper_on() { [ -n "$KEEPER" ] && return; g 'sleep 3000' </dev/null >/dev/null 2>&1 & KEEPER=$!; sleep 2; }
+keeper_off() { [ -n "$KEEPER" ] || return 0; kill "$KEEPER" 2>/dev/null; wait "$KEEPER" 2>/dev/null; KEEPER=; sleep 3; }
+gview() { # SECONDS TAG -> starts a viewer against the guest, sets VP
+  "$OUT/bin/wsprobe" -for "$1s" -token "$GTOKEN" -out "$OUT/wsprobe-vm-$2.jsonl" "wss://127.0.0.1:$GPORT/ws?target=synthetic" >"$OUT/wsprobe-vm-$2.txt" 2>&1 &
+  VP=$!
+}
+gframes() { jq -s '[.[] | select(.summary) | .frames] | add // 0' "$OUT/wsprobe-vm-$1.jsonl" 2>/dev/null || echo 0; }
+glock() { g "systemd-inhibit --list 2>/dev/null | grep -E '^ *loupe ' || echo none" 2>&1 | head -c 200; }
+wake() { # TAG
+  local s
+  qmp system_wakeup >/dev/null
+  s=$(wait_until 30 is_running)
+  res "wake ($1)" "$(is_running && echo OK || echo FAIL)" "running $s s after system_wakeup"
+  s=$(wait_until 60 gtls_up)
+  res "loupe after resume ($1)" "$(gtls_up && echo OK || echo FAIL)" "/healthz $s s after system_wakeup"
+}
+
+vm_boot() {
+  local s
+  mkdir -p "$VM"
+  if [ -e /dev/kvm ] && ! { [ -r /dev/kvm ] && [ -w /dev/kvm ]; }; then
+    echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' |
+      sudo tee /etc/udev/rules.d/99-loupe-kvm.rules >/dev/null
+    sudo udevadm control --reload-rules
+    sudo udevadm trigger --name-match=kvm
+    sleep 2
+  fi
+  { sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends qemu-system-x86 qemu-utils cloud-image-utils; } >"$OUT/apt-qemu.txt" 2>&1 ||
+    { res "qemu install" FAIL "$(tail -c 300 "$OUT/apt-qemu.txt")"; return 1; }
+  res "qemu" INFO "$(qemu-system-x86_64 --version | head -1)"
+  curl -fsSL -o "$VM/base.img" "$GIMG" || { res "guest image" FAIL "download failed"; return 1; }
+  qemu-img create -q -f qcow2 -F qcow2 -b "$VM/base.img" "$VM/disk.qcow2" 20G
+  ssh-keygen -q -t ed25519 -N '' -f "$VM/key"
+  cat >"$VM/user-data" <<EOF
+#cloud-config
+users:
+  - name: loupe
+    shell: /bin/bash
+    sudo: ALL=(ALL) NOPASSWD:ALL
+    ssh_authorized_keys:
+      - $(cat "$VM/key.pub")
+EOF
+  printf 'instance-id: loupe-probe\nlocal-hostname: loupe-probe\n' >"$VM/meta-data"
+  cloud-localds "$VM/seed.img" "$VM/user-data" "$VM/meta-data"
+  qemu-system-x86_64 -enable-kvm -cpu host -smp 2 -m 4096 -machine pc -global PIIX4_PM.disable_s3=0 \
+    -drive file="$VM/disk.qcow2",if=virtio -drive file="$VM/seed.img",if=virtio,format=raw \
+    -netdev user,id=n0,hostfwd=tcp:127.0.0.1:2222-:22,hostfwd=tcp:127.0.0.1:$GPORT-:18456 \
+    -device virtio-net-pci,netdev=n0 -qmp unix:"$VM/qmp.sock",server=on,wait=off \
+    -serial file:"$OUT/guest-serial.log" -display none -daemonize -pidfile "$VM/qemu.pid" >"$OUT/qemu.txt" 2>&1 ||
+    { res "guest boots" FAIL "$(tail -c 300 "$OUT/qemu.txt")"; return 1; }
+  s=$(wait_until 300 g_up) || { res "guest boots" FAIL "no ssh in $s s; serial: $(tail -c 300 "$OUT/guest-serial.log")"; return 1; }
+  res "guest boots" OK "ssh $s s after qemu started"
+  g 'cloud-init status --wait' >"$OUT/guest-cloud-init.txt" 2>&1
+  g 'sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends make ffmpeg polkitd jq' >"$OUT/guest-apt.txt" 2>&1 ||
+    res "guest packages" FAIL "$(tail -c 300 "$OUT/guest-apt.txt")"
+  res "guest" INFO "$(g '. /etc/os-release; echo "$PRETTY_NAME, $(uname -srm), $(systemctl --version | head -1), polkit $(pkaction --version 2>&1)"' 2>&1)"
+  res "guest sleep states" INFO "$(g 'echo "state: $(cat /sys/power/state); mem_sleep: $(cat /sys/power/mem_sleep)"' 2>&1)"
+}
+
+vm_install() {
+  local name=probe.tailnet-0000.ts.net s
+  cp "$LOUPE" "$SRC/loupe"
+  tar -C "$SRC" --exclude=.git -czf "$VM/src.tgz" .
+  openssl req -x509 -newkey rsa:2048 -nodes -days 30 -subj "/CN=$name" \
+    -keyout "$VM/$name.key" -out "$VM/$name.crt" >"$OUT/cert-vm.txt" 2>&1
+  g 'mkdir -p ~/loupe && tar -xzf - -C ~/loupe' <"$VM/src.tgz"
+  g "cat > ~/loupe/$name.crt" <"$VM/$name.crt"
+  g "cat > ~/loupe/$name.key" <"$VM/$name.key"
+  # The guest has no Go: -o build installs the binary copied in.
+  g 'sudo loginctl enable-linger loupe && cd ~/loupe && make -o build agent-install' >"$OUT/guest-agent-install.txt" 2>&1
+  s=$(wait_until 90 gtls_up)
+  res "guest: make agent-install" "$(gtls_up && echo OK || echo FAIL)" "/healthz $s s; $(tail -c 200 "$OUT/guest-agent-install.txt")"
+  GTOKEN=$(g 'cat ~/.cache/loupe/token' 2>/dev/null)
+}
+
+vm_reboot() {
+  local s
+  g 'sudo systemctl reboot' >/dev/null 2>&1
+  s=$(wait_until 60 gtls_down)
+  res "guest reboot begins" INFO "/healthz gone $s s after systemctl reboot"
+  s=$(wait_until 300 gtls_up)
+  res "loupe after a reboot, before any login" "$(gtls_up && echo OK || echo FAIL)" "/healthz $s s after it went down; no ssh until then"
+  res "guest after reboot" INFO "$(g 'echo "linger: $(loginctl show-user loupe -p Linger --value); unit active since: $(systemctl --user show loupe -p ActiveEnterTimestamp --value); this login since: $(loginctl show-session "$XDG_SESSION_ID" -p Timestamp --value); sessions: $(loginctl list-sessions --no-legend | wc -l)"' 2>&1)"
+  gview 10 reboot
+  wait "$VP"
+  res "stream from the guest after reboot (10 s)" INFO "$(gframes reboot) frames"
+}
+
+vm_suspend() {
+  local s
+  keeper_on
+  g 'sudo mkdir -p /etc/systemd/logind.conf.d && printf "[Login]\nIdleAction=suspend\nIdleActionSec=60\n" | sudo tee /etc/systemd/logind.conf.d/50-probe.conf >/dev/null && echo deep | sudo tee /sys/power/mem_sleep >/dev/null; cat /sys/power/mem_sleep; sudo systemctl restart systemd-logind' >"$OUT/guest-idle.txt" 2>&1
+  res "guest idle action" INFO "IdleAction=suspend IdleActionSec=60; mem_sleep: $(tr '\n' ' ' <"$OUT/guest-idle.txt")"
+
+  # A: stock polkit. The unit is in no session, so its lock should be refused,
+  # and the guest should sleep with a viewer open.
+  keeper_off
+  gview 150 stock
+  res "stock polkit: guest with a viewer open" INFO "$(watch_state 150)"
+  kill "$VP" 2>/dev/null
+  wait "$VP" 2>/dev/null
+  if is_suspended; then wake stock; fi
+  keeper_on
+  res "stock polkit: lock and log" INFO "lock: $(glock); log: $(g "grep 'keep awake' ~/loupe/loupe-run.log | tail -n 2" 2>&1 | tr '\n' ';')"
+
+  # B1: the rule from getting-started.md, with loupe left running after its
+  # refusal.
+  g "sudo tee /etc/polkit-1/rules.d/49-loupe.rules >/dev/null" <<'EOF'
+polkit.addRule(function(action, subject) {
+  if (action.id == "org.freedesktop.login1.inhibit-block-sleep" &&
+      subject.user == "loupe") {
+    return polkit.Result.YES;
+  }
+});
+EOF
+  sleep 3
+  gview 15 rule-norestart
+  sleep 6
+  res "rule added, loupe not restarted: lock with a viewer" INFO "$(glock)"
+  wait "$VP"
+
+  # B2: the rule, after make agent-restart.
+  g 'cd ~/loupe && make agent-restart' >"$OUT/guest-agent-restart.txt" 2>&1
+  s=$(wait_until 60 gtls_up)
+  res "guest: make agent-restart" INFO "/healthz $s s"
+  gview 200 rule
+  sleep 6
+  # Read over ssh before the keeper goes: no login may open inside a window.
+  res "polkit rule: lock while the viewer streams" INFO "$(glock)"
+  keeper_off
+  s=$(watch_state 150)
+  res "polkit rule: guest with a viewer open" "$(echo "$s" | grep -q throughout && echo OK || echo FAIL)" "$s"
+  wait "$VP"
+  res "stream from the guest under the rule (200 s)" INFO "$(gframes rule) frames"
+  s=$(watch_state 180)
+  res "polkit rule: guest after the viewer closes" "$(echo "$s" | grep -q suspended && echo OK || echo FAIL)" "$s"
+  if is_suspended; then wake rule; fi
+  keeper_on
+  gview 15 resume
+  sleep 5
+  res "polkit rule: lock with a viewer after resume" INFO "$(glock)"
+  wait "$VP"
+  res "stream from the guest after resume (15 s)" INFO "$(gframes resume) frames"
+  g "grep 'keep awake' ~/loupe/loupe-run.log" >"$OUT/guest-keepawake.txt" 2>&1
+  g 'journalctl -b --no-pager -o short-iso -u systemd-logind' >"$OUT/guest-logind.txt" 2>&1
+  g 'journalctl -k -b --no-pager -o short-iso' >"$OUT/guest-kernel.txt" 2>&1
+  g 'cp ~/loupe/loupe-run.log /tmp/ && cat /tmp/loupe-run.log' >"$OUT/guest-loupe-run.log" 2>&1
+  res "guest keep-awake lines" INFO "$(tr '\n' ';' <"$OUT/guest-keepawake.txt")"
+  res "guest logind idle and sleep lines" INFO "$(grep -E 'idle|Suspend|suspend|inhibit' "$OUT/guest-logind.txt" | tail -n 8 | tr '\n' ';')"
+  res "guest kernel suspend lines" INFO "$(grep -E 'PM: suspend (entry|exit)|ACPI: PM: (Preparing|Waking)|ACPI: PM: Low-level resume' "$OUT/guest-kernel.txt" | tr '\n' ';')"
+  keeper_off
+}
+
+run_vm() {
+  vm_boot || return
+  vm_install
+  gtls_up || return
+  vm_reboot
+  gtls_up && vm_suspend
+  kill "$(cat "$VM/qemu.pid" 2>/dev/null)" 2>/dev/null
+}
+
 # ---- run -------------------------------------------------------------------
 facts
 systemd_user
 build
+if [ "${PROBE_SET:-all}" = vm ]; then
+  run_seat
+  run_vm
+  cp "$SRC/loupe-run.log" "$OUT/" 2>/dev/null
+  rm -f "$VM/base.img" "$VM/disk.qcow2" "$VM/src.tgz" "$VM/key" "$VM"/*.ts.net.key
+  cat "$SUM" >>"${GITHUB_STEP_SUMMARY:-/dev/null}"
+  echo "done $(el)"
+  exit 0
+fi
 if [ "${PROBE_SET:-all}" = inhibit ]; then
   run_inhibit
   stop_loupe
