@@ -1,44 +1,137 @@
 // Package extmgr installs and runs managed extensions: it resolves a name
-// through loupe's embedded index (or a --url), fetches and builds the repo
-// per loupe port, and supervises the binary as loupe's child.
+// through loupe's index of official extensions (or a --url), fetches and
+// builds the repo per loupe port, and supervises the binary as loupe's child.
 package extmgr
 
 import (
-	_ "embed"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"maps"
+	"net/http"
 	"net/url"
 	"regexp"
 	"slices"
 	"strings"
 	"sync"
+	"time"
+
+	"github.com/bmcreations/loupe/extensions"
 )
 
-//go:embed index.json
-var indexJSON []byte
-
-// IndexEntry is one official extension: where its source lives, the commit
+// IndexEntry is one official extension: where its source lives, the ref
 // loupe pins it to, and the port it listens on when that port is free.
 type IndexEntry struct {
-	URL  string `json:"url"`
-	Ref  string `json:"ref"`
-	Port int    `json:"port"`
+	URL string `json:"url"`
+	// Ref is a full commit SHA or a vX.Y.Z tag.
+	Ref string `json:"ref"`
+	// Port is 0 for any free port.
+	Port int `json:"port,omitempty"`
 }
 
-var parsedIndex = sync.OnceValue(func() map[string]IndexEntry {
+// tagPattern is the tag form an index ref may take besides a commit SHA.
+var tagPattern = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$`)
+
+// ParseIndex reads an index.json and checks every entry: a valid name, an
+// https repo URL, a ref that is a full commit SHA or a vX.Y.Z tag, and a port
+// that is 0 or 1024-65535. The index built into loupe and the one fetched
+// from loupe's main both go through it.
+func ParseIndex(b []byte) (map[string]IndexEntry, error) {
 	var idx map[string]IndexEntry
-	if err := json.Unmarshal(indexJSON, &idx); err != nil {
-		panic("extmgr: index.json: " + err.Error())
+	if err := json.Unmarshal(b, &idx); err != nil {
+		return nil, fmt.Errorf("index: %w", err)
+	}
+	if len(idx) == 0 {
+		return nil, errors.New("index lists no extensions")
+	}
+	for _, name := range slices.Sorted(maps.Keys(idx)) {
+		e := idx[name]
+		if !ValidName(name) {
+			return nil, fmt.Errorf("index: %q is not a valid extension name", name)
+		}
+		if u, err := url.Parse(e.URL); err != nil || u.Scheme != "https" || !validRepoURL(e.URL) {
+			return nil, fmt.Errorf("index: %s: url %q is not an https repo URL", name, e.URL)
+		}
+		if !shaPattern.MatchString(e.Ref) && (!tagPattern.MatchString(e.Ref) || strings.Contains(e.Ref, "..")) {
+			return nil, fmt.Errorf("index: %s: ref %q is neither a full commit SHA nor a vX.Y.Z tag", name, e.Ref)
+		}
+		if e.Port != 0 && (e.Port < 1024 || e.Port > 65535) {
+			return nil, fmt.Errorf("index: %s: port %d is outside 1024-65535", name, e.Port)
+		}
+	}
+	return idx, nil
+}
+
+var embeddedIndex = sync.OnceValue(func() map[string]IndexEntry {
+	idx, err := ParseIndex(extensions.IndexJSON)
+	if err != nil {
+		panic("extmgr: extensions/index.json: " + err.Error())
 	}
 	return idx
 })
 
-// Index answers loupe's index of official extensions, by name.
-func Index() map[string]IndexEntry { return maps.Clone(parsedIndex()) }
+// EmbeddedIndex answers the index built into this loupe, by name.
+// Fetcher.Index answers the current one from loupe's main when it can.
+func EmbeddedIndex() map[string]IndexEntry { return maps.Clone(embeddedIndex()) }
 
-// IndexNames answers the index's names, sorted.
-func IndexNames() []string { return slices.Sorted(maps.Keys(parsedIndex())) }
+// DefaultIndexURL is the index on loupe's main branch. Moving a pin there
+// reaches every loupe without a release.
+const DefaultIndexURL = "https://raw.githubusercontent.com/bmcreations/loupe/main/extensions/index.json"
+
+const (
+	indexTimeout  = 5 * time.Second
+	maxIndexBytes = 64 << 10
+)
+
+// Index answers the index at f.IndexURL and true. loupe's repo is public, so
+// the request carries no credentials. When the fetch or ParseIndex fails, it
+// logs why and answers EmbeddedIndex and false.
+func (f *Fetcher) Index(ctx context.Context) (idx map[string]IndexEntry, remote bool) {
+	idx, err := f.remoteIndex(ctx)
+	if err != nil {
+		if f.Logf != nil {
+			f.Logf("extensions: using the index built into loupe: %v", err)
+		}
+		return EmbeddedIndex(), false
+	}
+	return idx, true
+}
+
+func (f *Fetcher) remoteIndex(ctx context.Context) (map[string]IndexEntry, error) {
+	u := f.IndexURL
+	if u == "" {
+		u = DefaultIndexURL
+	}
+	ctx, cancel := context.WithTimeout(ctx, indexTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", "loupe")
+	client := f.HTTP
+	if client == nil {
+		client = http.DefaultClient
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("GET %s: %s", u, resp.Status)
+	}
+	b, err := io.ReadAll(io.LimitReader(resp.Body, maxIndexBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("GET %s: %w", u, err)
+	}
+	if len(b) > maxIndexBytes {
+		return nil, fmt.Errorf("%s is over %d KiB", u, maxIndexBytes>>10)
+	}
+	return ParseIndex(b)
+}
 
 // namePattern is the registry's rule for an extension name
 // (internal/httpapi/extension.go).
@@ -96,11 +189,11 @@ func (e *UnknownError) Error() string {
 		e.Name, strings.Join(e.Names, ", "))
 }
 
-// ResolveSource turns ext add's name, --url and --ref into a Source. With no
-// url, name must be in the index. With a url, name defaults to the URL's last
-// path element, and a name the index lists is refused unless url is the
-// index's own.
-func ResolveSource(name, rawURL, ref string) (Source, error) {
+// ResolveSource turns ext add's name, --url and --ref into a Source through
+// idx. With no url, name must be in idx. With a url, name defaults to the
+// URL's last path element, and a name idx lists is refused unless url is
+// idx's own.
+func ResolveSource(idx map[string]IndexEntry, name, rawURL, ref string) (Source, error) {
 	if ref != "" && (!refPattern.MatchString(ref) || strings.Contains(ref, "..")) {
 		return Source{}, fmt.Errorf("ref %q is not a branch, tag or commit name", ref)
 	}
@@ -111,9 +204,9 @@ func ResolveSource(name, rawURL, ref string) (Source, error) {
 		if !ValidName(name) {
 			return Source{}, badName(name)
 		}
-		e, ok := Index()[name]
+		e, ok := idx[name]
 		if !ok {
-			return Source{}, &UnknownError{Name: name, Names: IndexNames()}
+			return Source{}, &UnknownError{Name: name, Names: slices.Sorted(maps.Keys(idx))}
 		}
 		return official(name, e, ref), nil
 	}
@@ -129,7 +222,7 @@ func ResolveSource(name, rawURL, ref string) (Source, error) {
 	if !ValidName(name) {
 		return Source{}, badName(name)
 	}
-	if e, ok := Index()[name]; ok {
+	if e, ok := idx[name]; ok {
 		if !sameRepo(rawURL, e.URL) {
 			return Source{}, fmt.Errorf("%q is an official extension from %s; install it without --url, or give %s another name", name, e.URL, rawURL)
 		}

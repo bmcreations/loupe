@@ -1,56 +1,122 @@
 package extmgr
 
 import (
+	"context"
 	"errors"
-	"net/url"
-	"regexp"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
+
+	"github.com/bmcreations/loupe/extensions"
 )
 
-var fortyHex = regexp.MustCompile(`^[0-9a-f]{40}$`)
-
 func TestIndexIsValid(t *testing.T) {
-	idx := Index()
-	if len(idx) == 0 {
-		t.Fatal("index is empty")
+	idx, err := ParseIndex(extensions.IndexJSON)
+	if err != nil {
+		t.Fatal(err)
 	}
-	for name, e := range idx {
-		if !ValidName(name) {
-			t.Errorf("%q: not a valid extension name", name)
-		}
-		u, err := url.Parse(e.URL)
-		if err != nil || u.Scheme != "https" || u.Host == "" {
-			t.Errorf("%q: url %q is not https", name, e.URL)
-		}
-		if !fortyHex.MatchString(e.Ref) {
-			t.Errorf("%q: ref %q is not a full commit SHA", name, e.Ref)
-		}
-		if e.Port < 1024 || e.Port > 65535 {
-			t.Errorf("%q: port %d is outside 1024-65535", name, e.Port)
-		}
+	if _, ok := idx["liveswap"]; !ok {
+		t.Fatalf("index %v lacks liveswap", idx)
 	}
-	names := IndexNames()
-	if len(names) != len(idx) {
-		t.Fatalf("IndexNames() = %v, want %d names", names, len(idx))
+}
+
+func TestParseIndex(t *testing.T) {
+	const sha = "8b7ff962b53fa53fd6248df2396143a45680e604"
+	entry := func(url, ref string, port int) string {
+		return fmt.Sprintf(`{"x": {"url": %q, "ref": %q, "port": %d}}`, url, ref, port)
 	}
-	for i := 1; i < len(names); i++ {
-		if names[i-1] >= names[i] {
-			t.Fatalf("IndexNames() = %v, not sorted", names)
+	cases := []struct {
+		name, in string
+		ok       bool
+	}{
+		{"sha", entry("https://github.com/me/x", sha, 18492), true},
+		{"tag", entry("https://github.com/me/x", "v0.1.0", 18492), true},
+		{"prerelease tag", entry("https://github.com/me/x", "v1.2.3-rc.1", 18492), true},
+		{"no port", `{"x": {"url": "https://github.com/me/x", "ref": "v0.1.0"}}`, true},
+		{"branch", entry("https://github.com/me/x", "main", 18492), false},
+		{"short sha", entry("https://github.com/me/x", sha[:12], 18492), false},
+		{"http url", entry("http://github.com/me/x", sha, 18492), false},
+		{"ssh url", entry("ssh://git@github.com/me/x", sha, 18492), false},
+		{"port too big", entry("https://github.com/me/x", sha, 70000), false},
+		{"privileged port", entry("https://github.com/me/x", sha, 80), false},
+		{"negative port", entry("https://github.com/me/x", sha, -1), false},
+		{"bad name", `{"Bad_Name": {"url": "https://github.com/me/x", "ref": "v0.1.0"}}`, false},
+		{"none", `{"none": {"url": "https://github.com/me/x", "ref": "v0.1.0"}}`, false},
+		{"null entry", `{"x": null}`, false},
+		{"empty", `{}`, false},
+		{"not json", `<html>`, false},
+	}
+	for _, c := range cases {
+		idx, err := ParseIndex([]byte(c.in))
+		if c.ok && err != nil {
+			t.Errorf("%s: %v", c.name, err)
+		}
+		if !c.ok && err == nil {
+			t.Errorf("%s: ParseIndex(%s) = %v, want an error", c.name, c.in, idx)
 		}
 	}
 }
 
+func TestFetcherIndexRemote(t *testing.T) {
+	var auth []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth = append(auth, r.Header.Get("Authorization"))
+		fmt.Fprint(w, `{"liveswap": {"url": "https://github.com/bmcreations/liveswap", "ref": "v0.2.0"}}`)
+	}))
+	defer srv.Close()
+	f := &Fetcher{HTTP: srv.Client(), IndexURL: srv.URL + "/index.json"}
+	idx, remote := f.Index(context.Background())
+	if !remote || idx["liveswap"].Ref != "v0.2.0" || idx["liveswap"].Port != 0 {
+		t.Fatalf("Index = %v, %v; want the served index", idx, remote)
+	}
+	if len(auth) != 1 || auth[0] != "" {
+		t.Fatalf("Authorization headers %q, want one empty", auth)
+	}
+}
+
+func TestFetcherIndexFallsBack(t *testing.T) {
+	big := `{"x": {"url": "https://github.com/me/x", "ref": "v0.1.0", "pad": "` + strings.Repeat("a", 64<<10) + `"}}`
+	for name, h := range map[string]http.HandlerFunc{
+		"500": func(w http.ResponseWriter, r *http.Request) { http.Error(w, "down", 500) },
+		"invalid": func(w http.ResponseWriter, r *http.Request) {
+			fmt.Fprint(w, `{"x": {"url": "http://x/y", "ref": "main"}}`)
+		},
+		"too big": func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, big) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := httptest.NewServer(h)
+			defer srv.Close()
+			var mu sync.Mutex
+			var logs []string
+			f := &Fetcher{HTTP: srv.Client(), IndexURL: srv.URL, Logf: func(format string, a ...any) {
+				mu.Lock()
+				logs = append(logs, fmt.Sprintf(format, a...))
+				mu.Unlock()
+			}}
+			idx, remote := f.Index(context.Background())
+			if remote || idx["liveswap"] != EmbeddedIndex()["liveswap"] {
+				t.Fatalf("Index = %v, %v; want the embedded index", idx, remote)
+			}
+			if len(logs) != 1 || !strings.Contains(logs[0], "built into loupe") {
+				t.Fatalf("logs %q, want one saying why", logs)
+			}
+		})
+	}
+}
+
 func TestResolveSourceOfficial(t *testing.T) {
-	want := Index()["liveswap"]
-	src, err := ResolveSource("liveswap", "", "")
+	want := EmbeddedIndex()["liveswap"]
+	src, err := ResolveSource(EmbeddedIndex(), "liveswap", "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !src.Official || src.Name != "liveswap" || src.URL != want.URL || src.Ref != want.Ref || src.Port != 18492 {
 		t.Fatalf("ResolveSource(liveswap) = %+v", src)
 	}
-	src, err = ResolveSource("liveswap", "", "main")
+	src, err = ResolveSource(EmbeddedIndex(), "liveswap", "", "main")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -60,7 +126,7 @@ func TestResolveSourceOfficial(t *testing.T) {
 }
 
 func TestResolveSourceUnknown(t *testing.T) {
-	_, err := ResolveSource("nope", "", "")
+	_, err := ResolveSource(EmbeddedIndex(), "nope", "", "")
 	var unknown *UnknownError
 	if !errors.As(err, &unknown) {
 		t.Fatalf("err = %v, want *UnknownError", err)
@@ -74,17 +140,25 @@ func TestResolveSourceUnknown(t *testing.T) {
 			t.Errorf("error %q does not contain %q", msg, want)
 		}
 	}
+	idx := map[string]IndexEntry{
+		"beta":  {URL: "https://github.com/me/beta", Ref: "v1.0.0"},
+		"alpha": {URL: "https://github.com/me/alpha", Ref: "v1.0.0"},
+	}
+	_, err = ResolveSource(idx, "liveswap", "", "")
+	if !errors.As(err, &unknown) || strings.Join(unknown.Names, ",") != "alpha,beta" {
+		t.Fatalf("err = %v, want an UnknownError naming the given index's alpha,beta", err)
+	}
 }
 
 func TestResolveSourceURL(t *testing.T) {
-	src, err := ResolveSource("", "https://github.com/me/Foo-Ext.git", "")
+	src, err := ResolveSource(EmbeddedIndex(), "", "https://github.com/me/Foo-Ext.git", "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if src.Name != "foo-ext" || src.Official || src.Port != 0 || src.URL != "https://github.com/me/Foo-Ext.git" || src.Ref != "" {
 		t.Fatalf("ResolveSource(url) = %+v", src)
 	}
-	src, err = ResolveSource("mine", "https://example.com/me/foo", "v1.2")
+	src, err = ResolveSource(EmbeddedIndex(), "mine", "https://example.com/me/foo", "v1.2")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -94,8 +168,8 @@ func TestResolveSourceURL(t *testing.T) {
 }
 
 func TestResolveSourceURLIndexNameClash(t *testing.T) {
-	official := Index()["liveswap"].URL
-	_, err := ResolveSource("liveswap", "https://github.com/me/liveswap", "")
+	official := EmbeddedIndex()["liveswap"].URL
+	_, err := ResolveSource(EmbeddedIndex(), "liveswap", "https://github.com/me/liveswap", "")
 	if err == nil || !strings.Contains(err.Error(), official) {
 		t.Fatalf("err = %v, want one naming %s", err, official)
 	}
@@ -104,16 +178,16 @@ func TestResolveSourceURLIndexNameClash(t *testing.T) {
 		"https://GitHub.com/bmcreations/liveswap.git",
 		"https://github.com/bmcreations/liveswap/",
 	} {
-		src, err := ResolveSource("liveswap", u, "")
+		src, err := ResolveSource(EmbeddedIndex(), "liveswap", u, "")
 		if err != nil {
 			t.Fatalf("%s: %v", u, err)
 		}
-		if !src.Official || src.Port != 18492 || src.Ref != Index()["liveswap"].Ref {
+		if !src.Official || src.Port != 18492 || src.Ref != EmbeddedIndex()["liveswap"].Ref {
 			t.Fatalf("%s: %+v, want the official entry", u, src)
 		}
 	}
 	// The name comes from the URL too.
-	if _, err := ResolveSource("", "https://github.com/me/liveswap.git", ""); err == nil {
+	if _, err := ResolveSource(EmbeddedIndex(), "", "https://github.com/me/liveswap.git", ""); err == nil {
 		t.Fatal("a URL named like an index entry, not the index's URL, was accepted")
 	}
 }
@@ -130,7 +204,7 @@ func TestResolveSourceBadNames(t *testing.T) {
 		{"", ""},
 	}
 	for _, c := range cases {
-		if src, err := ResolveSource(c.name, c.url, ""); err == nil {
+		if src, err := ResolveSource(EmbeddedIndex(), c.name, c.url, ""); err == nil {
 			t.Errorf("ResolveSource(%q, %q) = %+v, want an error", c.name, c.url, src)
 		}
 	}
@@ -145,7 +219,7 @@ func TestResolveSourceRefusesOptionLikeInput(t *testing.T) {
 		{"liveswap", "", "-x"},
 	}
 	for _, c := range cases {
-		if src, err := ResolveSource(c.name, c.url, c.ref); err == nil {
+		if src, err := ResolveSource(EmbeddedIndex(), c.name, c.url, c.ref); err == nil {
 			t.Errorf("ResolveSource(%q, %q, %q) = %+v, want an error", c.name, c.url, c.ref, src)
 		}
 	}

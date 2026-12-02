@@ -12,8 +12,8 @@ func TestStoreRoundTrip(t *testing.T) {
 	dir := t.TempDir()
 	s := Store{Path: filepath.Join(dir, "managed-extensions.json")}
 	in := []Entry{
-		{Name: "liveswap", Official: true, Track: "pin", Commit: testSHA, Port: 18492, Env: map[string]string{"JAVA_HOME": "/jdk"}},
-		{Name: "mine", URL: "https://example.com/me/mine", Track: "main", Commit: testSHA, Port: 40000},
+		{Name: "liveswap", Official: true, Track: "pin", Ref: "v0.1.0", PinFrom: "remote", Commit: testSHA, Port: 18492, Env: map[string]string{"JAVA_HOME": "/jdk"}},
+		{Name: "mine", URL: "https://example.com/me/mine", Track: "main", Ref: "main", Commit: testSHA, Port: 40000},
 	}
 	for range 2 {
 		if err := s.Save(in); err != nil {

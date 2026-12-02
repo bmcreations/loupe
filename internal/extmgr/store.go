@@ -19,9 +19,16 @@ type Entry struct {
 	URL      string `json:"url,omitempty"`
 	// Track is "pin" for an official extension installed without --ref,
 	// else the --ref given.
-	Track  string `json:"track"`
-	Commit string `json:"commit"`
-	Port   int    `json:"port"`
+	Track string `json:"track"`
+	// Ref is the ref it was installed at: the index's ref for Track "pin",
+	// else the --ref given.
+	Ref string `json:"ref"`
+	// PinFrom is where a pin's Ref came from: "remote" for the index on
+	// loupe's main, "embedded" for the one built into loupe. An offline start
+	// moves only an embedded pin, so it never downgrades a remote one.
+	PinFrom string `json:"pinFrom,omitempty"`
+	Commit  string `json:"commit"`
+	Port    int    `json:"port"`
 	// Env is the environment captured at ext add, from EnvAllowlist only.
 	Env map[string]string `json:"env,omitempty"`
 }

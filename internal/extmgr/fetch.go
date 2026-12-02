@@ -38,6 +38,11 @@ type Fetcher struct {
 	// searched first for gh and git, and it overlays loupe's environment
 	// for both.
 	Env []string
+	// IndexURL is where Index reads the current index; "" means
+	// DefaultIndexURL.
+	IndexURL string
+	// Logf, when set, says why Index fell back to the embedded index.
+	Logf func(format string, a ...any)
 }
 
 // maxExtractBytes caps the bytes a tarball may unpack to. Tests lower it.
