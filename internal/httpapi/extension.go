@@ -36,6 +36,15 @@ const (
 
 var extensionNamePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,31}$`)
 
+// proxySecretPattern is what an extension's proxySecret must match.
+var proxySecretPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{32,128}$`)
+
+// proxySecretHeader carries an extension's proxySecret on every request
+// loupe passes through to it, so the extension can tell those from anything
+// else on this machine that reaches its port. A client's own copy is never
+// passed on.
+const proxySecretHeader = "X-Loupe-Proxy-Secret"
+
 // ExtensionRequest is POST /api/extensions's body.
 type ExtensionRequest struct {
 	// Name is the path segment clients reach it under, /api/ext/{name}/.
@@ -52,6 +61,11 @@ type ExtensionRequest struct {
 	// loupe ask it, at URL + "/launch-spec", what the launch should carry.
 	// See docs/extensions.md, "Launch-time injection".
 	Launch bool `json:"launch,omitempty"`
+	// ProxySecret, when set, is sent as X-Loupe-Proxy-Secret on every
+	// request loupe passes through to the extension. The extension makes it
+	// up; loupe never answers with it. Each registration replaces it, so a
+	// renewal without one stops it being sent.
+	ProxySecret string `json:"proxySecret,omitempty"`
 }
 
 // Extension is one registered extension.
@@ -75,6 +89,7 @@ type ExtensionsResponse struct {
 type registeredExtension struct {
 	Extension
 	target  *url.URL
+	secret  string
 	expires time.Time
 	proxy   *httputil.ReverseProxy
 }
@@ -152,6 +167,9 @@ func (x *extensionRegistry) register(req ExtensionRequest) (Extension, error) {
 			return Extension{}, err
 		}
 	}
+	if req.ProxySecret != "" && !proxySecretPattern.MatchString(req.ProxySecret) {
+		return Extension{}, errors.New("proxySecret must be 32 to 128 characters of A-Z, a-z, 0-9, _ or -")
+	}
 	label := req.Label
 	if label == "" {
 		label = req.Name
@@ -169,6 +187,7 @@ func (x *extensionRegistry) register(req ExtensionRequest) (Extension, error) {
 	e := &registeredExtension{
 		Extension: ext,
 		target:    u,
+		secret:    req.ProxySecret,
 		expires:   x.now().Add(extensionTTL),
 	}
 	e.proxy = x.newProxy(e)
@@ -223,7 +242,8 @@ func (x *extensionRegistry) dropIf(name string, e *registeredExtension) {
 }
 
 // newProxy passes a request through to e with loupe's own credentials taken
-// off: the extension has its own token and has no need of the client's.
+// off: the extension has its own token and has no need of the client's. It
+// carries e's proxy secret in their place, and never the client's copy.
 func (x *extensionRegistry) newProxy(e *registeredExtension) *httputil.ReverseProxy {
 	return &httputil.ReverseProxy{
 		Rewrite: func(r *httputil.ProxyRequest) {
@@ -238,6 +258,10 @@ func (x *extensionRegistry) newProxy(e *registeredExtension) *httputil.ReversePr
 			r.Out.Host = e.target.Host
 			r.Out.Header.Del("Authorization")
 			r.Out.Header.Del("Cookie")
+			r.Out.Header.Del(proxySecretHeader)
+			if e.secret != "" {
+				r.Out.Header.Set(proxySecretHeader, e.secret)
+			}
 		},
 		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {
 			// It stopped without saying so; it re-registers when it is back.
@@ -250,7 +274,7 @@ func (x *extensionRegistry) newProxy(e *registeredExtension) *httputil.ReversePr
 // handleExtensions lists, registers or removes extensions.
 //
 //	GET    /api/extensions
-//	POST   /api/extensions  {"name", "url", "label", "page"}
+//	POST   /api/extensions  {"name", "url", "label", "page", "launch", "proxySecret"}
 //	DELETE /api/extensions?name=
 func (s *Server) handleExtensions(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {

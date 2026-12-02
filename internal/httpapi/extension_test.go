@@ -241,3 +241,123 @@ func TestExtensionPageIsServedFromUnderTheExtensionsURL(t *testing.T) {
 		t.Errorf("extension saw %q, want /base/", path)
 	}
 }
+
+// secretExt is an extension that records the X-Loupe-Proxy-Secret headers
+// each request carried.
+func secretExt(t *testing.T) (*httptest.Server, func() []string) {
+	t.Helper()
+	var seen [][]string
+	ext := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen = append(seen, r.Header.Values(proxySecretHeader))
+	}))
+	t.Cleanup(ext.Close)
+	return ext, func() []string {
+		if len(seen) == 0 {
+			t.Fatal("no request reached the extension")
+		}
+		return seen[len(seen)-1]
+	}
+}
+
+func registerSecret(t *testing.T, s *Server, url, secret string) {
+	t.Helper()
+	body := `{"name":"liveswap","url":"` + url + `"`
+	if secret != "" {
+		body += `,"proxySecret":"` + secret + `"`
+	}
+	if rec := extDo(s, http.MethodPost, "/api/extensions", body+"}"); rec.Code != http.StatusOK {
+		t.Fatalf("register: %d %s", rec.Code, rec.Body)
+	}
+}
+
+func proxyWithHeader(s *Server, header string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(http.MethodPost, "/api/ext/liveswap/apply", nil)
+	req.Header.Set("Authorization", "Bearer secret")
+	if header != "" {
+		req.Header.Set(proxySecretHeader, header)
+	}
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, req)
+	return rec
+}
+
+const testProxySecret = "Zr0_x-9kQ2mN4pL6vB8cD1eF3gH5jK7wYa"
+
+func TestProxySecretReplacesClientHeader(t *testing.T) {
+	ext, last := secretExt(t)
+	s := extServer()
+	registerSecret(t, s, ext.URL, testProxySecret)
+	if rec := proxyWithHeader(s, "forged"); rec.Code != http.StatusOK {
+		t.Fatalf("proxy: %d %s", rec.Code, rec.Body)
+	}
+	if got := last(); len(got) != 1 || got[0] != testProxySecret {
+		t.Fatalf("extension saw %q, want only the registered secret", got)
+	}
+}
+
+func TestProxyWithoutSecretStripsClientHeader(t *testing.T) {
+	ext, last := secretExt(t)
+	s := extServer()
+	registerSecret(t, s, ext.URL, "")
+	proxyWithHeader(s, "forged")
+	if got := last(); len(got) != 0 {
+		t.Fatalf("extension saw %q, want no secret header", got)
+	}
+}
+
+func TestProxySecretMalformedIs400(t *testing.T) {
+	s := extServer()
+	for _, secret := range []string{
+		strings.Repeat("a", 31),
+		strings.Repeat("a", 129),
+		"a b" + strings.Repeat("a", 29),
+		"é" + strings.Repeat("a", 31),
+		strings.Repeat("a", 31) + "=",
+	} {
+		body, _ := json.Marshal(ExtensionRequest{Name: "liveswap", URL: "http://127.0.0.1:1", ProxySecret: secret})
+		if rec := extDo(s, http.MethodPost, "/api/extensions", string(body)); rec.Code != http.StatusBadRequest {
+			t.Errorf("%q: status %d, want 400", secret, rec.Code)
+		}
+	}
+	if s.exts.get("liveswap") != nil {
+		t.Fatal("a malformed secret registered the extension")
+	}
+	for _, secret := range []string{strings.Repeat("a", 32), strings.Repeat("Z", 128)} {
+		body, _ := json.Marshal(ExtensionRequest{Name: "liveswap", URL: "http://127.0.0.1:1", ProxySecret: secret})
+		if rec := extDo(s, http.MethodPost, "/api/extensions", string(body)); rec.Code != http.StatusOK {
+			t.Errorf("%d chars: status %d: %s", len(secret), rec.Code, rec.Body)
+		}
+	}
+}
+
+func TestProxySecretNeverReturned(t *testing.T) {
+	s := extServer()
+	body := `{"name":"liveswap","url":"http://127.0.0.1:1","proxySecret":"` + testProxySecret + `"}`
+	post := extDo(s, http.MethodPost, "/api/extensions", body)
+	list := extDo(s, http.MethodGet, "/api/extensions", "")
+	for name, rec := range map[string]*httptest.ResponseRecorder{"POST": post, "GET": list} {
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s: %d %s", name, rec.Code, rec.Body)
+		}
+		if strings.Contains(rec.Body.String(), testProxySecret) {
+			t.Errorf("%s answer carries the secret: %s", name, rec.Body)
+		}
+	}
+}
+
+func TestProxySecretLatestRegistrationWins(t *testing.T) {
+	ext, last := secretExt(t)
+	s := extServer()
+	registerSecret(t, s, ext.URL, testProxySecret)
+	second := strings.Repeat("b", 40)
+	registerSecret(t, s, ext.URL, second)
+	proxyWithHeader(s, "")
+	if got := last(); len(got) != 1 || got[0] != second {
+		t.Fatalf("after renewal extension saw %q, want %q", got, second)
+	}
+	registerSecret(t, s, ext.URL, "")
+	proxyWithHeader(s, "")
+	if got := last(); len(got) != 0 {
+		t.Fatalf("after renewal without a secret extension saw %q, want none", got)
+	}
+}
