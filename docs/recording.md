@@ -93,7 +93,7 @@ call these routes:
 
 | CLI | MCP tool | Route |
 |---|---|---|
-| `record start <target>` | `record_start` | `POST /api/record` |
+| `record start <target> [--duration d] [--path p]` | `record_start` | `POST /api/record`; with a duration, the stop and save below after it |
 | `record stop <id> [path]` | `record_stop` | `POST /api/record/{id}/stop`, then the MP4 when a path is given |
 | `record save <id> <path>` | `record_save` | `GET /api/record/{id}.mp4` |
 | `record list [id]` | `recordings` | `GET /api/record`, `GET /api/record/{id}` |

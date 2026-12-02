@@ -57,7 +57,7 @@ claim before input, and requests. Routes, parameters and errors are in
 | `feedback` | `submit_feedback` | title |
 | `ext list` | `list_extensions` | |
 | `ext call` | `call_extension` | name [path] |
-| `record start` | `record_start` | target |
+| `record start` | `record_start` | target [--duration] [--path] |
 | `record stop` | `record_stop` | id [path] |
 | `record save` | `record_save` | id path |
 | `record list` | `recordings` | [id] |
@@ -120,6 +120,14 @@ id=$(loupe record start avd:Pixel_10 | jq -r .id)
 # ... drive the device ...
 loupe record stop "$id" ./out          # stops, then saves ./out/<id>.mp4
 loupe record frames "$id" --from 2s --to 4s --fps 5 -o sheet.jpg
+```
+
+To record for a fixed time in one command, pass `--duration`. It waits that
+long (at most 10m), stops, and prints what `record stop` prints; `--path`
+saves the MP4 too. Ctrl-C during the wait stops the recording.
+
+```sh
+loupe record start avd:Pixel_10 --duration 10s --path ./out
 ```
 
 `record stop` with no path only stops; `record save <id> <path>` downloads
