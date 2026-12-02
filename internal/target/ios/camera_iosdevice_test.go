@@ -6,11 +6,13 @@ import (
 )
 
 func TestParseIdentities(t *testing.T) {
-	// `security find-identity -v -p codesigning`, shortened.
+	// `security find-identity -v -p codesigning`, shortened. An identity in
+	// two keychains is listed twice.
 	out := `  1) F91AF5852254D4F431DE0ED4147F3C2313E76855 "Apple Development: Jane Doe (ABCDE12345)"
   2) 1111111111111111111111111111111111111111 "Developer ID Application: Jane Doe (2X56L589EV)"
   3) A8FE56FC3881C00F8A78371E77E27E946A1B4CC4 "Apple Development: jane@example.com (FGHIJ67890)"
-     3 valid identities found
+  4) F91AF5852254D4F431DE0ED4147F3C2313E76855 "Apple Development: Jane Doe (ABCDE12345)"
+     4 valid identities found
 `
 	got := parseIdentities(out)
 	want := []string{"F91AF5852254D4F431DE0ED4147F3C2313E76855", "A8FE56FC3881C00F8A78371E77E27E946A1B4CC4"}

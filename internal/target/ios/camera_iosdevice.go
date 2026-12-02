@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -85,11 +86,14 @@ var phoneShimsFor = loupecamPhoneShims
 // identityRE matches a line of `security find-identity -v -p codesigning`.
 var identityRE = regexp.MustCompile(`^\s*\d+\)\s+([0-9A-F]{40})\s+"Apple Development: `)
 
-// parseIdentities returns the Apple Development identities' hashes.
+// parseIdentities returns the Apple Development identities' hashes, each
+// once. security lists an identity once per keychain that holds it, and a
+// repeat would sign the copy already kept for its team and then remove it as
+// that team's second copy.
 func parseIdentities(out string) []string {
 	var ids []string
 	for _, l := range strings.Split(out, "\n") {
-		if m := identityRE.FindStringSubmatch(l); m != nil {
+		if m := identityRE.FindStringSubmatch(l); m != nil && !slices.Contains(ids, m[1]) {
 			ids = append(ids, m[1])
 		}
 	}
