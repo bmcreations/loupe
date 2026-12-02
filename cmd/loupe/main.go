@@ -1295,10 +1295,7 @@ func newExtensionManager(addr, cfgPath string, useTLS bool, token string, api *h
 		return nil
 	}
 	logf := func(format string, a ...any) { fmt.Fprintf(os.Stderr, format+"\n", a...) }
-	loupeURL := fmt.Sprintf("http://127.0.0.1:%d", port)
-	if useTLS {
-		loupeURL = fmt.Sprintf("https://localhost:%d", port)
-	}
+	loupeURL := selfURL(addr, useTLS)
 	m := extmgr.New(extmgr.Config{
 		Paths:      extmgr.NewPaths(cache, port),
 		Store:      extmgr.Store{Path: filepath.Join(filepath.Dir(cfgPath), "managed-extensions.json")},

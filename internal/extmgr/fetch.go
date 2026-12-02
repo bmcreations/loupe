@@ -25,7 +25,7 @@ type RunFunc func(ctx context.Context, dir string, env []string, name string, ar
 
 // Fetcher resolves a Source's ref to a commit and fetches that commit's tree.
 type Fetcher struct {
-	// HTTP talks to the GitHub API; nil means http.DefaultClient.
+	// HTTP talks to the GitHub API; nil means defaultHTTP.
 	HTTP *http.Client
 	// APIBase is the GitHub API's root; "" means https://api.github.com.
 	APIBase string
@@ -45,8 +45,30 @@ type Fetcher struct {
 	Logf func(format string, a ...any)
 }
 
-// maxExtractBytes caps the bytes a tarball may unpack to. Tests lower it.
-var maxExtractBytes int64 = 200 << 20
+// maxExtractBytes caps the bytes a tarball may unpack to, and
+// maxExtractEntries the files and directories. Tests lower them.
+var (
+	maxExtractBytes   int64 = 200 << 20
+	maxExtractEntries       = 100_000
+)
+
+// defaultHTTP is the client a Fetcher with no HTTP uses. A server that
+// accepts the connection and then says nothing fails the fetch within a
+// minute, and no download holds ext add open past fetchTimeout.
+var defaultHTTP = func() *http.Client {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.ResponseHeaderTimeout = 30 * time.Second
+	return &http.Client{Transport: t, Timeout: fetchTimeout}
+}()
+
+const fetchTimeout = 10 * time.Minute
+
+func (f *Fetcher) client() *http.Client {
+	if f.HTTP != nil {
+		return f.HTTP
+	}
+	return defaultHTTP
+}
 
 var shaPattern = regexp.MustCompile(`^[0-9a-f]{40}$`)
 
@@ -233,11 +255,7 @@ func (f *Fetcher) get(ctx context.Context, path, accept, token string) (*http.Re
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
-	client := f.HTTP
-	if client == nil {
-		client = http.DefaultClient
-	}
-	return client.Do(req)
+	return f.client().Do(req)
 }
 
 // refusedForAuth is a status GitHub answers for a private repo without the
@@ -253,17 +271,22 @@ func refusedForAuth(code int) bool {
 func statusErr(resp *http.Response) error {
 	defer resp.Body.Close()
 	b, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-	return fmt.Errorf("GET %s: %s: %s", resp.Request.URL.Redacted(), resp.Status, snippet(b))
+	// The error reaches the CLI and the log; a query may carry a token.
+	u := *resp.Request.URL
+	u.RawQuery = ""
+	return fmt.Errorf("GET %s: %s: %s", u.Redacted(), resp.Status, snippet(b))
 }
 
-// ghToken answers `gh auth token`, or "" when gh is missing or logged out.
+// ghToken answers `gh auth token` for github.com, or "" when gh is missing or
+// logged out. Without --hostname, gh answers the token of whichever host
+// GH_HOST names.
 func (f *Fetcher) ghToken(ctx context.Context, missing *[]string) string {
 	gh, err := f.find("gh")
 	if err != nil {
 		*missing = append(*missing, "gh")
 		return ""
 	}
-	out, err := f.run(ctx, "", f.toolEnv(), gh, "auth", "token")
+	out, err := f.run(ctx, "", f.toolEnv(), gh, "auth", "token", "--hostname", "github.com")
 	if err != nil {
 		return ""
 	}
@@ -346,7 +369,8 @@ func checkSource(src Source) error {
 
 // extractTarball unpacks a gzipped tarball into dest, dropping each entry's
 // first path element. It takes regular files and directories only, refuses
-// any entry that would land outside dest, and stops past maxExtractBytes.
+// any entry that would land outside dest, and stops past maxExtractBytes or
+// maxExtractEntries.
 func extractTarball(r io.Reader, dest string) error {
 	gz, err := gzip.NewReader(r)
 	if err != nil {
@@ -358,13 +382,16 @@ func extractTarball(r io.Reader, dest string) error {
 	}
 	tr := tar.NewReader(gz)
 	var total int64
-	for {
+	for entries := 0; ; entries++ {
 		h, err := tr.Next()
 		if err == io.EOF {
 			return nil
 		}
 		if err != nil {
 			return err
+		}
+		if entries >= maxExtractEntries {
+			return fmt.Errorf("the repo has more than %d files and directories", maxExtractEntries)
 		}
 		if h.Typeflag == tar.TypeXGlobalHeader {
 			// GitHub puts the commit in a pax global header first.

@@ -395,6 +395,11 @@ extension, listed or added by URL, has to fit one shape:
   `-data-dir <dir>`, and reads loupe's token from `LOUPE_TOKEN`;
 - it registers itself with loupe at the `-addr` it was given, within 60 s.
 
+`-loupe` is `https://localhost:<port>`, or `http://127.0.0.1:<port>` without
+TLS (`[::1]` for a loupe bound there), when loupe's `-addr` binds every
+interface or a loopback one, and the host `-addr` names otherwise, since loupe
+answers nowhere else.
+
 A repo that doesn't fit fails at the build or at the wait for registration,
 and the error says which. When it registers under a different name, loupe
 stops it and says to add it under that name. A first `ext add` that fails
@@ -413,13 +418,19 @@ repo's last path element, and a name the index lists is refused with a URL
 other than the index's, so `liveswap` always means the official one.
 Without `-ref` it tracks the repo's default branch. The answer carries
 `"official": false`, and the CLI warns that the code runs on this Mac with
-loupe's token. Only `https://`, `http://`, `ssh://`, `git://` and scp-style
-`user@host:path` URLs are accepted, not `file://`.
+loupe's token. Only `https://`, `ssh://` and scp-style `user@host:path`
+URLs are accepted, plus `http://` and `git://` to a repo on this Mac, since
+anyone on the network path could swap unencrypted code. `file://` is
+refused, and so is a URL with a password in it: the URL is stored and
+listed to every paired session.
 
 A github.com repo is fetched as a tarball of the resolved commit, first
-without credentials, then with `gh auth token`, then through `git` and its
-credential helper, so a private repo works for anyone `gh` or `git` can
-already reach it as. Any other host needs `git` on the `PATH`.
+without credentials, then with `gh auth token --hostname github.com`, then
+through `git` and its credential helper, so a private repo works for anyone
+`gh` or `git` can already reach it as. Any other host needs `git` on the
+`PATH`. A GitHub request fails when the server sends no answer within 30 s
+or the download runs past 10 minutes, and a tarball that unpacks to more
+than 200 MB or 100,000 files and directories is refused.
 
 `ext add` also sends `JAVA_HOME`, `ANDROID_HOME`, `ANDROID_SDK_ROOT`,
 `ANDROID_NDK_HOME` and `PATH` from the shell it runs in, the ones that are
@@ -479,9 +490,19 @@ port, log path, last error and note.
 Adding an extension runs code from a repo on this Mac with loupe's token,
 and the environment it sends names the programs that code will run. So
 loupe takes `POST` and `DELETE /api/extensions/managed` only with the
-master token, from a loopback address. A paired session's token gets 403,
-and so does the master token from a phone or another host.
+master token in the `Authorization: Bearer` header, from a loopback
+address. Each of these gets 403:
 
-The loopback check trusts the connection's address. A reverse proxy on this
-Mac, such as `tailscale serve` in front of loupe, makes every caller it
-forwards look local, and then the master token alone is enough.
+- a paired session's token, or the master token from a phone or another
+  host;
+- the master token as the cookie or `?token=`, which a page open in the
+  browser could send;
+- a request with an `Origin` header, which every browser `POST` carries;
+- a request with `X-Forwarded-For`, `Forwarded`, `X-Real-IP` or
+  `Tailscale-User-Login`, which a reverse proxy such as `tailscale serve`
+  adds when it relays a caller from elsewhere over loopback;
+- any request while loupe runs with `-no-auth`, where every caller holds
+  the master token.
+
+A `POST` body that isn't `application/json` gets 415. `loupe ext add` and
+`ext remove` send what passes.

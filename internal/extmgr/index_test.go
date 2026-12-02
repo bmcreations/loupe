@@ -214,6 +214,9 @@ func TestResolveSourceRefusesOptionLikeInput(t *testing.T) {
 	cases := []struct{ name, url, ref string }{
 		{"x", "--upload-pack=touch /tmp/pwned", ""},
 		{"x", "file:///etc", ""},
+		{"x", "https://me:glpat-secret@gitlab.example/me/x", ""},
+		{"x", "http://example.com/me/x", ""},
+		{"x", "git://example.com/me/x", ""},
 		{"x", "https://github.com/me/x", "--output=/tmp/x"},
 		{"x", "https://github.com/me/x", "a..b"},
 		{"liveswap", "", "-x"},
@@ -221,6 +224,20 @@ func TestResolveSourceRefusesOptionLikeInput(t *testing.T) {
 	for _, c := range cases {
 		if src, err := ResolveSource(EmbeddedIndex(), c.name, c.url, c.ref); err == nil {
 			t.Errorf("ResolveSource(%q, %q, %q) = %+v, want an error", c.name, c.url, c.ref, src)
+		}
+	}
+}
+
+func TestResolveSourceTakesPlainTextOnlyFromThisMac(t *testing.T) {
+	for _, u := range []string{
+		"git://127.0.0.1:19418/stub",
+		"http://localhost:8080/me/stub.git",
+		"ssh://git@example.com/me/stub",
+		"git@example.com:me/stub.git",
+		"https://token@example.com/me/stub",
+	} {
+		if _, err := ResolveSource(EmbeddedIndex(), "", u, ""); err != nil {
+			t.Errorf("ResolveSource(%q) = %v, want it accepted", u, err)
 		}
 	}
 }

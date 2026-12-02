@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"mime"
 	"net/http"
 
 	"github.com/bmcreations/loupe/internal/extmgr"
@@ -14,8 +15,9 @@ import (
 // here like any other extension; these routes only add and remove them.
 //
 // Adding one runs code from a repository on this Mac with loupe's token, so
-// only the master token from this machine may: not a paired session, and not
-// a caller on the LAN or tailnet. See docs/extensions.md, "Managed
+// only the master token, in the Authorization header, from this machine may:
+// not a paired session, not a caller on the LAN or tailnet, not a request a
+// proxy relayed, and not a web page. See docs/extensions.md, "Managed
 // extensions".
 
 // ManagedExtensions is what the routes need of extmgr.Manager.
@@ -80,8 +82,8 @@ func (s *Server) managedList() []extmgr.Status {
 //	POST   /api/extensions/managed  {"name", "url", "ref", "env"}
 //	DELETE /api/extensions/managed?name=
 func (s *Server) handleManagedExtensions(w http.ResponseWriter, r *http.Request) {
-	if credOf(r).method != credMaster || !isLoopbackAddr(r.RemoteAddr) {
-		writeJSON(w, http.StatusForbidden, ErrorResponse{Error: "managed extensions take the master token from this machine"})
+	if why := s.managedRefusal(r); why != "" {
+		writeJSON(w, http.StatusForbidden, ErrorResponse{Error: why})
 		return
 	}
 	if s.managed == nil {
@@ -90,6 +92,10 @@ func (s *Server) handleManagedExtensions(w http.ResponseWriter, r *http.Request)
 	}
 	switch r.Method {
 	case http.MethodPost:
+		if mt, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type")); mt != "application/json" {
+			writeJSON(w, http.StatusUnsupportedMediaType, ErrorResponse{Error: "the body must be application/json"})
+			return
+		}
 		var req ManagedExtensionRequest
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxManagedBody)).Decode(&req); err != nil {
 			writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: "bad body: " + err.Error()})
@@ -108,6 +114,32 @@ func (s *Server) handleManagedExtensions(w http.ResponseWriter, r *http.Request)
 		}
 		writeJSON(w, http.StatusOK, OKResponse{OK: true})
 	}
+}
+
+// relayHeaders are set by a reverse proxy, such as tailscale serve, whose
+// requests reach loupe from loopback on behalf of a caller elsewhere.
+var relayHeaders = []string{"X-Forwarded-For", "Forwarded", "X-Real-IP", "Tailscale-User-Login"}
+
+// managedRefusal answers why r may not add or remove a managed extension, or
+// "" when it may. The token must be the master token in the Authorization
+// header, which a browser does not send on its own: a cookie or ?token= would
+// let any page the person opens make the request.
+func (s *Server) managedRefusal(r *http.Request) string {
+	if s.token == "" {
+		return "managed extensions are off while loupe runs with -no-auth"
+	}
+	if !s.tokenMatches(bearer(r)) || !isLoopbackAddr(r.RemoteAddr) {
+		return "managed extensions take the master token from this machine"
+	}
+	for _, h := range relayHeaders {
+		if r.Header.Get(h) != "" {
+			return "managed extensions take no request a proxy relayed (" + h + ")"
+		}
+	}
+	if r.Header.Get("Origin") != "" {
+		return "managed extensions take no request from a web page"
+	}
+	return ""
 }
 
 // writeManagedError answers with the status extmgr's error calls for, or

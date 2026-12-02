@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -111,11 +112,7 @@ func (f *Fetcher) remoteIndex(ctx context.Context) (map[string]IndexEntry, error
 		return nil, err
 	}
 	req.Header.Set("User-Agent", "loupe")
-	client := f.HTTP
-	if client == nil {
-		client = http.DefaultClient
-	}
-	resp, err := client.Do(req)
+	resp, err := f.client().Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -211,7 +208,7 @@ func ResolveSource(idx map[string]IndexEntry, name, rawURL, ref string) (Source,
 		return official(name, e, ref), nil
 	}
 	if !validRepoURL(rawURL) {
-		return Source{}, fmt.Errorf("--url %q is not a repo URL: use https://, http://, ssh:// or git://, or user@host:path", rawURL)
+		return Source{}, fmt.Errorf("--url %q is not a repo URL: use https://, ssh:// or user@host:path, with no password in it (http:// and git:// only for a repo on this Mac)", rawURL)
 	}
 	if name == "" {
 		name = NameFromURL(rawURL)
@@ -255,11 +252,26 @@ func validRepoURL(raw string) bool {
 	if err != nil || u.Host == "" || strings.HasPrefix(u.Host, "-") {
 		return false
 	}
+	// The URL is stored, and listed to every paired session.
+	if _, ok := u.User.Password(); ok {
+		return false
+	}
 	switch u.Scheme {
-	case "https", "http", "ssh", "git":
+	case "https", "ssh":
 		return true
+	case "http", "git":
+		// Unencrypted: anyone on the network path could swap the code.
+		return isLoopbackHost(u.Hostname())
 	}
 	return false
+}
+
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 // sameRepo compares two repo URLs, ignoring a trailing ".git" or "/" and the

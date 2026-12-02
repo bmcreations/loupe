@@ -167,7 +167,8 @@ arguments exit 2.
 
 Both take `-server`/`LOUPE_URL` and `-token`/`LOUPE_TOKEN` as below, but
 the token has to be the master token, sent from this Mac: loupe refuses a
-paired session's token and any other host. Managed extensions in
+paired session's token, any other host, and every caller while it runs
+with `-no-auth`. Managed extensions in
 [extensions.md](extensions.md) has what loupe does with one.
 
 ## Server, token and identity

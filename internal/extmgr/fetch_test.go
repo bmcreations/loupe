@@ -124,7 +124,7 @@ func TestResolveFallsBackToGhToken(t *testing.T) {
 	}))
 	defer srv.Close()
 	tools := &fakeTools{have: map[string]bool{"gh": true}, reply: func(c fakeCall) ([]byte, error) {
-		if c.Name == "gh" && slices.Equal(c.Args, []string{"auth", "token"}) {
+		if c.Name == "gh" && slices.Equal(c.Args, []string{"auth", "token", "--hostname", "github.com"}) {
 			return []byte("tok\n"), nil
 		}
 		return nil, errors.New("unexpected")
@@ -353,6 +353,47 @@ func TestFetchTarballSizeCap(t *testing.T) {
 		t.Fatal("Fetch of an oversized tarball succeeded")
 	}
 	assertOnly(t, parent)
+}
+
+func TestFetchTarballEntryCap(t *testing.T) {
+	old := maxExtractEntries
+	maxExtractEntries = 2
+	t.Cleanup(func() { maxExtractEntries = old })
+	entries := []tarEntry{
+		{hdr: tar.Header{Typeflag: tar.TypeDir, Name: "r-abc/", Mode: 0o755}},
+		{hdr: tar.Header{Typeflag: tar.TypeReg, Name: "r-abc/a", Mode: 0o644}, body: "1"},
+	}
+	fetch := func(tb []byte) error {
+		srv, _ := tarballServer(t, tb)
+		parent := t.TempDir()
+		err := (&fakeTools{}).fetcher(srv).Fetch(context.Background(), Source{URL: "https://github.com/o/r"}, testSHA, filepath.Join(parent, "src"))
+		if err != nil {
+			assertOnly(t, parent)
+		}
+		return err
+	}
+	if err := fetch(makeTarball(t, entries...)); err != nil {
+		t.Fatalf("Fetch of %d entries with a cap of 2: %v", len(entries), err)
+	}
+	entries = append(entries, tarEntry{hdr: tar.Header{Typeflag: tar.TypeReg, Name: "r-abc/b", Mode: 0o644}, body: "2"})
+	if err := fetch(makeTarball(t, entries...)); err == nil || !strings.Contains(err.Error(), "more than 2") {
+		t.Fatalf("Fetch of %d entries with a cap of 2 = %v, want a refusal", len(entries), err)
+	}
+}
+
+func TestStatusErrLeavesOutTheQuery(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "nope", http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+	resp, err := http.Get(srv.URL + "/repos/o/r?access_token=hunter2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	msg := statusErr(resp).Error()
+	if strings.Contains(msg, "hunter2") || !strings.Contains(msg, "/repos/o/r") {
+		t.Fatalf("statusErr = %q, want the path without the query", msg)
+	}
 }
 
 func TestFetchOtherHostUsesGit(t *testing.T) {

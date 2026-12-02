@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 
@@ -79,6 +80,84 @@ func realManaged(t *testing.T) *extmgr.Manager {
 
 const loopback = "127.0.0.1:5555"
 
+var jsonBody = map[string]string{"Content-Type": "application/json"}
+
+// A page in the person's browser can make a request from loopback, with the
+// token cookie, and a proxy on this Mac relays requests from elsewhere: none
+// of them may install code.
+func TestManagedRoutesRefuseBrowsersAndProxies(t *testing.T) {
+	f := &fakeManaged{}
+	_, h := managedServer(t, f)
+	ok := call{method: http.MethodPost, path: "/api/extensions/managed", body: `{"name":"liveswap"}`,
+		auth: master, remote: loopback, header: jsonBody}
+	cases := []struct {
+		what string
+		edit func(c *call)
+		want int
+	}{
+		{"master token as the cookie", func(c *call) {
+			c.auth, c.cookie = "", &http.Cookie{Name: tokenCookie, Value: "secret"}
+		}, http.StatusForbidden},
+		{"master token in ?token=", func(c *call) { c.auth, c.path = "", c.path+"?token=secret" }, http.StatusForbidden},
+		{"an Origin", func(c *call) { c.origin = "https://example.com" }, http.StatusForbidden},
+		{"a loopback Origin", func(c *call) { c.origin = "https://localhost:18456" }, http.StatusForbidden},
+		{"X-Forwarded-For", func(c *call) {
+			c.header = map[string]string{"Content-Type": "application/json", "X-Forwarded-For": "100.64.0.7"}
+		}, http.StatusForbidden},
+		{"Forwarded", func(c *call) {
+			c.header = map[string]string{"Content-Type": "application/json", "Forwarded": "for=100.64.0.7"}
+		}, http.StatusForbidden},
+		{"X-Real-IP", func(c *call) {
+			c.header = map[string]string{"Content-Type": "application/json", "X-Real-IP": "100.64.0.7"}
+		}, http.StatusForbidden},
+		{"Tailscale-User-Login", func(c *call) {
+			c.header = map[string]string{"Content-Type": "application/json", "Tailscale-User-Login": "me@example.com"}
+		}, http.StatusForbidden},
+		{"a text/plain body", func(c *call) { c.header = map[string]string{"Content-Type": "text/plain"} }, http.StatusUnsupportedMediaType},
+		{"no Content-Type", func(c *call) { c.header = nil }, http.StatusUnsupportedMediaType},
+	}
+	for _, c := range cases {
+		req := ok
+		c.edit(&req)
+		if rec := pdo(h, req); rec.Code != c.want {
+			t.Errorf("%s: POST = %d %s, want %d", c.what, rec.Code, rec.Body, c.want)
+		}
+	}
+	if adds, _ := f.calls(); adds != 0 {
+		t.Fatalf("refused requests reached the manager: %d adds", adds)
+	}
+	ok.header = map[string]string{"Content-Type": "application/json; charset=utf-8"}
+	if rec := pdo(h, ok); rec.Code != http.StatusOK {
+		t.Fatalf("POST with the master token = %d %s, want 200", rec.Code, rec.Body)
+	}
+}
+
+// With -no-auth every caller holds the master token, so any page could
+// install code: the routes are off.
+func TestManagedRoutesAreOffWithNoAuth(t *testing.T) {
+	f := &fakeManaged{}
+	s := &Server{exts: newExtensionRegistry()}
+	s.SetManagedExtensions(f)
+	for _, c := range []call{
+		{method: http.MethodPost, path: "/api/extensions/managed", body: `{"name":"liveswap"}`, remote: loopback, header: jsonBody},
+		{method: http.MethodPost, path: "/api/extensions/managed", body: `{"name":"liveswap"}`, remote: loopback, origin: "https://example.com",
+			header: map[string]string{"Content-Type": "text/plain"}},
+		{method: http.MethodDelete, path: "/api/extensions/managed?name=liveswap", remote: loopback},
+	} {
+		rec := pdo(s.Handler(), c)
+		if rec.Code != http.StatusForbidden {
+			t.Errorf("%s with -no-auth = %d %s, want 403", c.method, rec.Code, rec.Body)
+			continue
+		}
+		if e := decode[ErrorResponse](t, rec); !strings.Contains(e.Error, "-no-auth") {
+			t.Errorf("%s error = %q, want it to name -no-auth", c.method, e.Error)
+		}
+	}
+	if adds, removes := f.calls(); adds != 0 || removes != 0 {
+		t.Fatalf("requests reached the manager: %d adds, %d removes", adds, removes)
+	}
+}
+
 func TestManagedRoutesRequireMasterFromLoopback(t *testing.T) {
 	f := &fakeManaged{}
 	_, h := managedServer(t, f)
@@ -94,7 +173,7 @@ func TestManagedRoutesRequireMasterFromLoopback(t *testing.T) {
 	}
 	for _, c := range refused {
 		for _, req := range []call{
-			{method: http.MethodPost, path: "/api/extensions/managed", body: `{"name":"liveswap"}`},
+			{method: http.MethodPost, path: "/api/extensions/managed", header: jsonBody, body: `{"name":"liveswap"}`},
 			{method: http.MethodDelete, path: "/api/extensions/managed?name=liveswap"},
 		} {
 			req.auth, req.remote = c.auth, c.remote
@@ -113,7 +192,7 @@ func TestManagedRoutesRequireMasterFromLoopback(t *testing.T) {
 	}
 
 	for _, remote := range []string{loopback, "[::1]:5555"} {
-		rec := pdo(h, call{method: http.MethodPost, path: "/api/extensions/managed", auth: master, remote: remote,
+		rec := pdo(h, call{method: http.MethodPost, path: "/api/extensions/managed", header: jsonBody, auth: master, remote: remote,
 			body: `{"name":"liveswap","ref":"main","env":{"JAVA_HOME":"/jdk"}}`})
 		if rec.Code != http.StatusOK {
 			t.Fatalf("POST from %s = %d %s, want 200", remote, rec.Code, rec.Body)
@@ -139,7 +218,7 @@ func TestManagedRoutesRequireMasterFromLoopback(t *testing.T) {
 
 func TestManagedUnknownNameIs404WithNames(t *testing.T) {
 	_, h := managedServer(t, realManaged(t))
-	rec := pdo(h, call{method: http.MethodPost, path: "/api/extensions/managed", auth: master, remote: loopback,
+	rec := pdo(h, call{method: http.MethodPost, path: "/api/extensions/managed", header: jsonBody, auth: master, remote: loopback,
 		body: `{"name":"nosuch"}`})
 	if rec.Code != http.StatusNotFound {
 		t.Fatalf("POST = %d %s, want 404", rec.Code, rec.Body)
@@ -163,7 +242,7 @@ func TestManagedEnvOutsideAllowlistIs400(t *testing.T) {
 		`{"name":"stub","url":"file:///tmp/stub"}`,
 		`{"name":`,
 	} {
-		rec := pdo(h, call{method: http.MethodPost, path: "/api/extensions/managed", auth: master, remote: loopback, body: body})
+		rec := pdo(h, call{method: http.MethodPost, path: "/api/extensions/managed", header: jsonBody, auth: master, remote: loopback, body: body})
 		if rec.Code != http.StatusBadRequest {
 			t.Errorf("POST %s = %d %s, want 400", body, rec.Code, rec.Body)
 		}
@@ -180,7 +259,7 @@ func TestManagedAddErrorsMapToStatus(t *testing.T) {
 		{context.DeadlineExceeded, http.StatusBadGateway},
 	} {
 		_, h := managedServer(t, &fakeManaged{addErr: c.err})
-		rec := pdo(h, call{method: http.MethodPost, path: "/api/extensions/managed", auth: master, remote: loopback,
+		rec := pdo(h, call{method: http.MethodPost, path: "/api/extensions/managed", header: jsonBody, auth: master, remote: loopback,
 			body: `{"name":"liveswap"}`})
 		if rec.Code != c.want {
 			t.Errorf("Add error %v: %d %s, want %d", c.err, rec.Code, rec.Body, c.want)
