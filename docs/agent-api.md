@@ -631,6 +631,8 @@ in Photos or Google Photos. Answers 200 `{target, ok, name, kind, bytes, tookMs}
   devices and synthetic answer 501.
 - Not arbitrated, because it changes no screen.
 
+The MCP tool is `add_media`, which takes a path on the machine running it.
+
 Dropping a file on the viewer page routes it by type (`web/drop.js`). A picture
 goes into a simulator text field through `/api/drop`, not here.
 
@@ -705,7 +707,7 @@ Handset Camera; 501 on other targets.
 The Mac's cameras as the AVD's emulator lists them:
 `{target, cameras: [{name, label}]}`. `name` is what `hostCamera` takes;
 `label` is the emulator's current `webcamN`, which changes between boots.
-Other targets answer 501.
+Other targets answer 501. The MCP tool is `camera_sources`.
 
 **iOS simulators.** The simulator has no camera, so loupe builds a shim on the
 first `POST` (about 4 seconds) and `launch` (the `/api/input` action and the
@@ -1198,7 +1200,7 @@ the config.
   are left out and named in `skipped`, so a preset with `posture` still
   applies its other settings on a phone. If nothing is left, the answer is 409.
 
-The MCP tool is `apply_preset`.
+The MCP tool is `apply_preset`, and `presets` lists them.
 
 ## Clipboard
 
@@ -1224,6 +1226,8 @@ than 1 KiB past the cap is 400.
 - Neither claims nor the human hold gate this route, so an agent can set or
   paste while a person is driving.
 - The text is never traced.
+
+The MCP tool is `clipboard`: without `text` it reads, with it it sets.
 
 ### `GET /api/clipboard/shared`, `POST /api/clipboard/shared`
 
