@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -20,8 +21,9 @@ const derivedBezelFraction = 0.035
 // derivedCornerFraction is the same choice for the screen's corner radius.
 const derivedCornerFraction = 0.055
 
-// DeviceFrame describes the device's bezel, preferring the emulator skin the
-// SDK already has over anything derived.
+// DeviceFrame describes the device's bezel, preferring the skin the SDK
+// already has, for an emulator's AVD or a physical phone's model, over
+// anything derived.
 //
 // The skin is read from the user's own SDK rather than vendored. The art is
 // pixel-accurate and it is the only way to make a Pixel look like a Pixel, but
@@ -40,11 +42,12 @@ func (t *Device) DeviceFrame(ctx context.Context) (*target.DeviceFrame, error) {
 	if err != nil {
 		display = 0
 	}
-	var f *target.DeviceFrame
-	if t.info.Emulator {
-		f, err = t.skinFrame(ctx, display)
-		// A missing skin is the ordinary case for an AVD built from a
-		// hardware profile with no art, not a reason to answer nothing.
+	// A missing skin is the ordinary case for an AVD built from a hardware
+	// profile with no art, and for any phone Google did not make, not a reason
+	// to answer nothing.
+	f, _ := t.skinFrame(ctx, display)
+	if f != nil && !t.info.Emulator && !t.fitsSkin(ctx, f) {
+		f = nil
 	}
 	if f == nil {
 		if f, err = t.derivedFrame(ctx); err != nil {
@@ -99,26 +102,34 @@ func (t *Device) skinFrame(ctx context.Context, rotation int) (*target.DeviceFra
 	return frame, nil
 }
 
-// skinLayout resolves a running emulator back to the skin directory the SDK
-// installed for it, and parses the layout inside.
+// skinLayout resolves a device back to the skin directory the SDK installed
+// for it, and parses the layout inside.
 //
-// The chain is emulator console -> AVD config -> skin path. config.ini records
-// skin.path absolutely, which is why nothing here has to find ANDROID_HOME --
-// it is routinely unset on a machine where the SDK still works fine.
+// For an emulator the chain is emulator console -> AVD config -> skin path.
+// config.ini records skin.path absolutely, which is why that path does not
+// have to find ANDROID_HOME -- it is routinely unset on a machine where the
+// SDK still works fine. A physical device has no AVD, so its skin is found by
+// model name under the SDK's skins directory instead (modelSkinDir).
 func (t *Device) skinLayout(ctx context.Context) (string, *skinNode, error) {
-	avd, err := nameEmulator(ctx, t.adb, t.info.Serial)
-	if err != nil {
-		return "", nil, err
-	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return "", nil, err
-	}
-
-	cfg := filepath.Join(home, ".android", "avd", avd+".avd", "config.ini")
-	dir, err := skinPathFromConfig(cfg)
-	if err != nil {
-		return "", nil, err
+	var dir string
+	if t.info.Emulator {
+		avd, err := nameEmulator(ctx, t.adb, t.info.Serial)
+		if err != nil {
+			return "", nil, err
+		}
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", nil, err
+		}
+		cfg := filepath.Join(home, ".android", "avd", avd+".avd", "config.ini")
+		if dir, err = skinPathFromConfig(cfg); err != nil {
+			return "", nil, err
+		}
+	} else {
+		var err error
+		if dir, err = modelSkinDir(SDKRoot(""), t.info.Model); err != nil {
+			return "", nil, err
+		}
 	}
 
 	raw, err := os.ReadFile(filepath.Join(dir, "layout"))
@@ -130,6 +141,48 @@ func (t *Device) skinLayout(ctx context.Context) (string, *skinNode, error) {
 		return "", nil, err
 	}
 	return dir, node, nil
+}
+
+// modelSkinName turns a model as adb lists it ("Pixel_8_Pro", ro.product.model
+// with spaces as "_") into the name the SDK gives that phone's skin
+// directory ("pixel_8_pro"). It reports false for a model that cannot be a
+// skin directory: the model comes from the device, and anything but lower
+// case letters, digits and "_" after folding could leave skins/.
+func modelSkinName(model string) (string, bool) {
+	name := strings.ToLower(strings.Join(strings.FieldsFunc(model, func(r rune) bool {
+		return r == ' ' || r == '_'
+	}), "_"))
+	if name == "" {
+		return "", false
+	}
+	for _, r := range name {
+		if !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '_') {
+			return "", false
+		}
+	}
+	return name, true
+}
+
+// modelSkinDir finds the skin the SDK installed for a physical device's model:
+// <sdk>/skins/<name>, if it holds a layout. The SDK ships skins for Google's
+// own phones and tablets only, so for most devices there is none and the
+// caller falls back to a derived frame.
+//
+// The SDK root is found the default way (SDKRoot) rather than from
+// -android-sdk, which a device target is not given.
+func modelSkinDir(sdk, model string) (string, error) {
+	if sdk == "" {
+		return "", fmt.Errorf("no Android SDK found for device skins")
+	}
+	name, ok := modelSkinName(model)
+	if !ok {
+		return "", fmt.Errorf("model %q names no skin", model)
+	}
+	dir := filepath.Join(sdk, "skins", name)
+	if fi, err := os.Stat(filepath.Join(dir, "layout")); err != nil || fi.IsDir() {
+		return "", fmt.Errorf("the SDK has no skin for model %q", model)
+	}
+	return dir, nil
 }
 
 // skinPathFromConfig reads skin.path out of an AVD's config.ini.
@@ -158,6 +211,22 @@ func skinPathFromConfig(path string) (string, error) {
 		return "", fmt.Errorf("read avd config: %w", err)
 	}
 	return "", fmt.Errorf("avd config has no skin.path")
+}
+
+// fitsSkin reports whether a physical device's display has the shape of the
+// skin found by its model name. A Pixel rendering below its panel's
+// resolution keeps the panel's shape and the client scales the stream into
+// the skin's display rect; a `wm size` override of another shape would be
+// stretched, so that device gets a derived frame instead. Emulators are not
+// checked: their skin is the one their AVD was built with.
+func (t *Device) fitsSkin(ctx context.Context, f *target.DeviceFrame) bool {
+	w, h, err := t.adb.DisplaySize(ctx, t.info.Serial)
+	if err != nil || w <= 0 || h <= 0 || f.Display.Width <= 0 || f.Display.Height <= 0 {
+		return false
+	}
+	// Compare long side over short side, so the skin's turn does not matter.
+	ratio := func(a, b int) float64 { return float64(max(a, b)) / float64(min(a, b)) }
+	return math.Abs(ratio(w, h)-ratio(f.Display.Width, f.Display.Height)) <= 0.01*ratio(w, h)
 }
 
 // derivedFrame builds a generic bezel around what the device says about

@@ -2,6 +2,7 @@ package ios
 
 import (
 	"bytes"
+	"context"
 	"image"
 	"image/color"
 	"image/png"
@@ -261,5 +262,60 @@ func TestNineSliceKeepsCornersAndStretchesEdges(t *testing.T) {
 	}
 	if _, err := nineSlice(buf.Bytes(), 16, 20, 5); err == nil {
 		t.Error("a corner half the art accepted")
+	}
+}
+
+// Entries as `simctl list -j devicetypes` writes them on Xcode 27, cut to the
+// fields read and to the shapes that matter: an iPhone, an iPad, and a model
+// identifier two device types could be confused over.
+func TestDeviceTypeForModel(t *testing.T) {
+	raw := []byte(`{"devicetypes":[
+		{"productFamily":"iPhone","bundlePath":"/P/iPhone 16 Pro.simdevicetype","identifier":"com.apple.CoreSimulator.SimDeviceType.iPhone-16-Pro","modelIdentifier":"iPhone17,1","name":"iPhone 16 Pro"},
+		{"productFamily":"iPhone","bundlePath":"/P/iPhone 17.simdevicetype","identifier":"com.apple.CoreSimulator.SimDeviceType.iPhone-17","modelIdentifier":"iPhone18,3","name":"iPhone 17"},
+		{"productFamily":"iPhone","bundlePath":"/P/iPhone X.simdevicetype","identifier":"com.apple.CoreSimulator.SimDeviceType.iPhone-X","modelIdentifier":"iPhone10,6","name":"iPhone X"},
+		{"productFamily":"iPad","bundlePath":"/P/iPad Pro.simdevicetype","identifier":"com.apple.CoreSimulator.SimDeviceType.iPad-Pro-11-inch-M4-8GB","modelIdentifier":"iPad16,3","name":"iPad Pro 11-inch (M4)"},
+		{"productFamily":"Apple Watch","bundlePath":"/P/Watch.simdevicetype","identifier":"com.apple.CoreSimulator.SimDeviceType.Apple-Watch-Series-10-46mm","modelIdentifier":"Watch7,4","name":"Apple Watch Series 10 (46mm)"}]}`)
+	for _, tc := range []struct {
+		model string
+		want  string // "" for no frame
+	}{
+		{"iPhone17,1", "com.apple.CoreSimulator.SimDeviceType.iPhone-16-Pro"},
+		{"iPhone18,3", "com.apple.CoreSimulator.SimDeviceType.iPhone-17"},
+		{"iPhone10,6", "com.apple.CoreSimulator.SimDeviceType.iPhone-X"},
+		// The same phone's other identifier: Xcode lists one per type.
+		{"iPhone10,3", ""},
+		{"iPad16,3", ""},
+		{"Watch7,4", ""},
+		{"iPhone99,9", ""},
+		{"", ""},
+	} {
+		got, err := parseDeviceTypeForModel(raw, tc.model)
+		if tc.want == "" {
+			if err == nil {
+				t.Errorf("%q: matched %q, want no device type", tc.model, got)
+			}
+			continue
+		}
+		if err != nil || got != tc.want {
+			t.Errorf("%q: got %q %v, want %q", tc.model, got, err, tc.want)
+		}
+	}
+	if _, err := parseDeviceTypeForModel([]byte("not json"), "iPhone17,1"); err == nil {
+		t.Error("unreadable list matched")
+	}
+}
+
+// An iPad has no phone chrome to wear, and is refused before anything is
+// asked of simctl. Neither has any name but the two the frame declares.
+func TestAPhysicalIPadHasNoFrame(t *testing.T) {
+	ipad := NewDevice(DeviceInfo{UDID: "U", Form: "tablet", ProductType: "iPad16,3"})
+	if f, err := ipad.DeviceFrame(context.Background()); err == nil {
+		t.Errorf("iPad framed: %+v", f)
+	}
+	phone := NewDevice(DeviceInfo{UDID: "U", Form: "phone", ProductType: "iPhone17,1"})
+	for _, name := range []string{"layout", "../back.png", "back-1.png", ""} {
+		if _, _, err := phone.FrameAsset(context.Background(), name); err == nil {
+			t.Errorf("served undeclared asset %q", name)
+		}
 	}
 }

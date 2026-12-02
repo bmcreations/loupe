@@ -32,7 +32,7 @@ func TestDevicectlListKeepsPairedPhysicalIOSDevicesOnly(t *testing.T) {
 	phone := devs[0]
 	want := DeviceInfo{
 		Identifier: "11111111-AAAA-BBBB-CCCC-000000000001", UDID: "00008140-000A00000000001C",
-		Name: "Brandon’s iPhone", Model: "iPhone 16 Pro", OSVersion: "26.6", Form: "phone",
+		Name: "Brandon’s iPhone", Model: "iPhone 16 Pro", ProductType: "iPhone17,1", OSVersion: "26.6", Form: "phone",
 		Transport: "localNetwork", DeveloperMode: "enabled",
 	}
 	if phone != want {
@@ -154,5 +154,22 @@ func TestDevicectlLaunchOfAMissingAppReadsNotInstalled(t *testing.T) {
 	}
 	if devicectlNotInstalled([]byte("ERROR: The application failed to launch. (com.apple.dt.CoreDeviceError error 10002 (0x2712))\n       NSLocalizedFailureReason = The device is locked.")) {
 		t.Error("a locked device reads as not installed")
+	}
+}
+
+// Xcode 27 writes productType under properties.hardware and, deprecated,
+// under hardwareProperties. Either alone is read.
+func TestDevicectlListReadsProductTypeFromEitherShape(t *testing.T) {
+	const list = `{"result": {"devices": [
+	  {"identifier": "N", "properties": {"hardware": {"reality": "physical", "platform": "iOS", "deviceType": "iPhone", "udid": "UN", "productType": "iPhone18,3"},
+	    "connection": {"pairingState": "paired", "transportType": "wired", "state": "connected"}, "state": {"name": "new"}}},
+	  {"identifier": "O", "hardwareProperties": {"reality": "physical", "platform": "iOS", "deviceType": "iPhone", "udid": "UO", "productType": "iPhone17,1"},
+	    "connectionProperties": {"pairingState": "paired", "transportType": "wired"}, "deviceProperties": {"name": "old"}}]}}`
+	devs, err := parseDevicectlList([]byte(list))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(devs) != 2 || devs[0].ProductType != "iPhone18,3" || devs[1].ProductType != "iPhone17,1" {
+		t.Errorf("devices %+v", devs)
 	}
 }
