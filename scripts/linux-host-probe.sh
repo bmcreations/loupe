@@ -917,6 +917,41 @@ EOF
   res "keep-awake warnings with the rule on" "$(grep -q 'warning: keep awake' "$logf" && echo FAIL || echo OK)" "$(grep -c 'warning: keep awake' "$logf")"
 }
 
+# The same rule with loupe under the systemd user unit, which runs outside any
+# logind session. The holder's cgroup shows where the lock came from.
+run_inhibit_unit() {
+  local name=probe.tailnet-0000.ts.net rc s p wp frames utoken
+  openssl req -x509 -newkey rsa:2048 -nodes -days 30 -subj "/CN=$name" \
+    -keyout "$SRC/$name.key" -out "$SRC/$name.crt" >"$OUT/cert-unit.txt" 2>&1
+  mark_log
+  (cd "$SRC" && timeout 300 make agent-install) >"$OUT/agent-install-inhibit.txt" 2>&1
+  rc=$?
+  wait_tls 90
+  res "make agent-install, polkit rule on" "$([ $rc = 0 ] && tls_up && echo OK || echo FAIL)" "exit $rc: $(tail -c 200 "$OUT/agent-install-inhibit.txt")"
+  res "unit inhibitor before any viewer" "$([ -z "$(inhibit_line)" ] && echo OK || echo FAIL)" "$(inhibit_line)"
+  utoken=$(cat ~/.cache/loupe/token 2>/dev/null)
+  "$OUT/bin/wsprobe" -for 20s -token "$utoken" -out "$OUT/wsprobe-inhibit-unit.jsonl" "wss://127.0.0.1:$PORT/ws?target=synthetic" >"$OUT/wsprobe-inhibit-unit.txt" 2>&1 &
+  wp=$!
+  if s=$(wait_inhibit held 10); then
+    p=$(inhibit_line | awk '{print $4}')
+    res "unit inhibitor while a viewer streams" OK "listed $s s after the viewer opened: $(inhibit_line); holder cgroup: $(cat "/proc/$p/cgroup" 2>&1 | tr '\n' ' ')"
+  else
+    res "unit inhibitor while a viewer streams" FAIL "not listed in $s s; log: $(new_log | grep 'keep awake' | tail -n 2)"
+  fi
+  wait "$wp"
+  frames=$(jq -s '[.[] | select(.summary) | .frames] | add // 0' "$OUT/wsprobe-inhibit-unit.jsonl" 2>/dev/null || echo 0)
+  res "synthetic stream from the unit (wsprobe 20 s)" INFO "$frames frames; $(tail -c 150 "$OUT/wsprobe-inhibit-unit.txt")"
+  if s=$(wait_inhibit gone 30); then
+    res "unit inhibitor after the viewer closes" OK "gone $s s after wsprobe exited"
+  else
+    res "unit inhibitor after the viewer closes" FAIL "still listed $s s on: $(inhibit_line)"
+  fi
+  res "unit log, keep awake lines" INFO "$(new_log | grep 'keep awake' | tr '\n' ';')"
+  res "unit keep-awake warnings with the rule on" "$(new_log | grep -q 'warning: keep awake' && echo FAIL || echo OK)" "$(new_log | grep -c 'warning: keep awake')"
+  (cd "$SRC" && timeout 120 make agent-uninstall) >>"$OUT/agent-install-inhibit.txt" 2>&1
+  rm -f "$SRC/$name.crt" "$SRC/$name.key"
+}
+
 # ---- run -------------------------------------------------------------------
 facts
 systemd_user
@@ -924,6 +959,9 @@ build
 if [ "${PROBE_SET:-all}" = inhibit ]; then
   run_inhibit
   stop_loupe
+  run_inhibit_unit
+  cp "$SRC/loupe-run.log" "$OUT/" 2>/dev/null
+  journalctl --no-pager -o short-iso --user-unit=loupe.service >"$OUT/journal-unit-user.txt" 2>&1
   cat "$SUM" >>"${GITHUB_STEP_SUMMARY:-/dev/null}"
   echo "done $(el)"
   exit 0
