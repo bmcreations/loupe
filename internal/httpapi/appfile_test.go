@@ -47,7 +47,7 @@ func (f *fileTarget) GetAppFile(_ context.Context, app, rel, dst string) error {
 	if app == "com.example.gone" {
 		return fmt.Errorf("%w: %s", target.ErrAppNotInstalled, app)
 	}
-	if rel == "Library" {
+	if rel == "Documents" {
 		// devicectl copies a folder whole.
 		if err := os.Mkdir(dst, 0o700); err != nil {
 			return err
@@ -114,6 +114,7 @@ func TestAppFileRefusals(t *testing.T) {
 		{"dot", http.MethodGet, "package=com.x&path=.", http.StatusBadRequest, ""},
 		{"space", http.MethodGet, "package=com.x&path=a%20b", http.StatusBadRequest, ""},
 		{"loupe's own", http.MethodPut, "package=com.x&path=Library/loupecam-shim.dylib", http.StatusBadRequest, ""},
+		{"holds loupe's own", http.MethodGet, "package=com.x&path=Library/Caches", http.StatusBadRequest, "holds loupe's own"},
 		{"missing file", http.MethodGet, "package=com.x&path=Library/none", http.StatusNotFound, "file does not exist"},
 		{"missing app", http.MethodGet, "package=com.example.gone&path=Library/none", http.StatusNotFound, "not installed"},
 		{"wrong method", http.MethodPost, "package=com.x&path=a", http.StatusMethodNotAllowed, ""},
@@ -183,8 +184,8 @@ func TestAppFileNeedsTheToken(t *testing.T) {
 // no body.
 func TestAppFileGetAFolder(t *testing.T) {
 	s := newFileServer(t, &fileTarget{androidTarget: androidTarget{id: "ph"}, files: map[string][]byte{}})
-	w := serveOn(s, http.MethodGet, "/api/app-file?target=ph&package=com.x&path=Library", "", nil)
-	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "Library in com.x is a folder") {
+	w := serveOn(s, http.MethodGet, "/api/app-file?target=ph&package=com.x&path=Documents", "", nil)
+	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "Documents in com.x is a folder") {
 		t.Fatalf("status = %d: %s", w.Code, w.Body)
 	}
 }
@@ -210,7 +211,7 @@ func TestAppFileTracesRefusals(t *testing.T) {
 		{u, http.MethodGet, "target=dev1&package=com.x&path=a", ""},                                     // unsupported
 		{s, http.MethodPut, "target=ph&package=com.x&path=/etc/passwd", "SECRETBODY"},                   // bad path
 		{s, http.MethodPut, "target=ph&package=com.x&path=big", strings.Repeat("a", maxAppFileBytes+1)}, // too big
-		{s, http.MethodGet, "target=ph&package=com.x&path=Library", ""},                                 // a folder
+		{s, http.MethodGet, "target=ph&package=com.x&path=Documents", ""},                               // a folder
 		{s, http.MethodGet, "target=ph&package=com.x&path=none", ""},                                    // missing
 	} {
 		serveOn(c.s, c.method, "/api/app-file?"+c.query, c.body, nil)
@@ -233,7 +234,7 @@ func TestAppFileTracesRefusals(t *testing.T) {
 			refused = append(refused, a+" "+rec["path"].(string))
 		}
 	}
-	want := []string{"app-file-get a", "app-file-put /etc/passwd", "app-file-put big", "app-file-get Library", "app-file-get none"}
+	want := []string{"app-file-get a", "app-file-put /etc/passwd", "app-file-put big", "app-file-get Documents", "app-file-get none"}
 	if strings.Join(refused, ",") != strings.Join(want, ",") {
 		t.Errorf("traced refusals %q, want %q", refused, want)
 	}

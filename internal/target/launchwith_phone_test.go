@@ -182,12 +182,12 @@ func TestCheckPhoneLaunch(t *testing.T) {
 }
 
 func TestCheckAppPath(t *testing.T) {
-	for _, ok := range []string{"a", "Library/stub/loaded", "Documents/.hidden", "_x/y.z-1"} {
+	for _, ok := range []string{"a", "Library/stub/loaded", "Documents/.hidden", "_x/y.z-1", "Library/Caches/other.png", "Librar", "Library2"} {
 		if err := CheckAppPath(ok); err != nil {
 			t.Errorf("%q: %v", ok, err)
 		}
 	}
-	for _, bad := range []string{"", "/a", "a/", "a//b", ".", "..", "a/./b", "a/../b", "-a", "a b", "a:b", "a\x00b", "Library/LOUPECAM-x.dylib", strings.Repeat("a", 256)} {
+	for _, bad := range []string{"", "/a", "a/", "a//b", ".", "..", "a/./b", "a/../b", "-a", "a b", "a:b", "a\x00b", "Library/LOUPECAM-x.dylib", "Library", "library/CACHES", strings.Repeat("a", 256)} {
 		if err := CheckAppPath(bad); !errors.Is(err, ErrBadAppPath) {
 			t.Errorf("%q: %v", bad, err)
 		}

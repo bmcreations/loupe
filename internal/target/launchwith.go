@@ -368,8 +368,8 @@ var loupeAppPaths = []string{"library/loupecam-", "library/caches/loupe-camera.p
 
 // CheckAppPath requires rel to be a clean relative path in an app's data
 // container, each segment [A-Za-z0-9._-]+ not starting with '-' and not "."
-// or "..", that is not one of the camera shim's files. Errors wrap
-// ErrBadAppPath.
+// or "..", that is not one of the camera shim's files or a folder that holds
+// them. Errors wrap ErrBadAppPath.
 func CheckAppPath(rel string) error {
 	if rel == "" || len(rel) > maxAppPathLen {
 		return fmt.Errorf("%w: %q must be 1 to %d bytes", ErrBadAppPath, rel, maxAppPathLen)
@@ -383,6 +383,11 @@ func CheckAppPath(rel string) error {
 	for _, p := range loupeAppPaths {
 		if strings.HasPrefix(low, p) {
 			return fmt.Errorf("%w: %q is loupe's own", ErrBadAppPath, rel)
+		}
+		// A file written over the folder, or a marker emptied there, would
+		// replace the shim's files.
+		if strings.HasPrefix(p, low+"/") {
+			return fmt.Errorf("%w: %q holds loupe's own files", ErrBadAppPath, rel)
 		}
 	}
 	return nil
