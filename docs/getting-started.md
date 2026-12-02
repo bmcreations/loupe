@@ -151,6 +151,52 @@ curl -H "Authorization: Bearer $(cat ~/Library/Caches/loupe/token)" \
 [agent-api.md](agent-api.md) lists every route, and [mcp.md](mcp.md)
 covers the MCP server.
 
+## 6. Add liveswap
+
+[liveswap](https://github.com/bmcreations/liveswap) swaps a code edit into a
+debug app running on a simulator or emulator, without a relaunch, and
+answers with a screenshot and the UI tree. It runs as a loupe extension:
+
+```sh
+loupe ext add liveswap
+```
+
+loupe fetches liveswap at the commit its index pins, builds it, starts it,
+and starts it again each time loupe starts. The build needs Go 1.26 and
+Python 3. For iOS, liveswap also needs Xcode with the simulator SDK, and
+`xcodegen` for an app that has only a `project.yml`. For Android it needs
+JDK 21 and an Android SDK with build-tools and the NDK, and the app must be
+debuggable. Run `ext add` from a shell where `JAVA_HOME` and `ANDROID_HOME`
+are set: it passes them and `PATH` to liveswap, which would otherwise get
+launchd's environment ([extensions.md](extensions.md#managed-extensions)).
+
+From then on, every launch through loupe loads liveswap into the app, with
+nothing extra on the launch, and the answer lists it under `with`. To launch
+one app without it, add `-with none`:
+
+```sh
+loupe launch sim:<udid> run.handset.porchlight              # loads liveswap
+loupe launch sim:<udid> run.handset.porchlight -with none   # doesn't
+```
+
+After an edit, call `apply` from the app's project directory. `ext call`
+sends the directory it runs in, and liveswap builds that project:
+
+```sh
+cd ~/src/porchlight/swiftui
+loupe ext call liveswap 'apply?target=sim:<udid>' -method POST
+```
+
+The answer carries the UI tree in `ui` and a screenshot. The first iOS
+apply rebuilds and relaunches the app with liveswap's Swift flags and
+answers `"fallback": "bootstrap"`; later applies swap the edit in place.
+An agent makes the same call with the `call_extension` tool, which sends no
+directory, so the path names the project:
+`apply?target=sim:<udid>&project=/abs/path/to/app`.
+
+`loupe ext remove liveswap` stops it and deletes loupe's copy. liveswap's
+README covers which edits it can swap and what each answer means.
+
 ## Next
 
 - [running.md](running.md): every flag, the settings file, and how to read
