@@ -47,7 +47,7 @@ connection.
 | `internal/peer/`, `internal/dest/`, `internal/t3/` | Other servers this one knows about, flag destinations, T3 Code's CLI |
 | `internal/mcpserver/` | MCP server on stdio over the Agent API |
 | `internal/trace/`, `internal/tspath/` | NDJSON trace writer; how Tailscale carries a viewer (direct, peer relay, DERP) |
-| `internal/awake/` | Holds off the Mac's idle sleep while a viewer or agent is active |
+| `internal/awake/` | Holds off the host's idle sleep while a viewer or agent is active |
 | `web/` | Browser client: vanilla ES modules, no build step. `app.js` is the only importer of client modules |
 | `testdata/client/` | JSON fixtures the `web/*.test.mjs` suites load |
 | `action/` | GitHub Action: install a PR's APK through `/api/install` and comment a viewer link |
@@ -134,6 +134,14 @@ with the server. Each change is traced as `kind:"awake"`.
 
 It prevents idle sleep only. Closing a MacBook's lid still sleeps it, and the
 display may turn off, which costs the stream nothing.
+
+On Linux the assertion is a logind inhibitor lock on sleep and idle, taken
+through `systemd-inhibit` and listed by `systemd-inhibit --list` with loupe as
+its owner. polkit decides who may take one. On a GitHub ubuntu-latest runner
+it refused, from the job's shell and from a systemd user unit alike, with
+"Access denied". loupe then warns once, traces the refusal, and does not ask
+again until it restarts. A host with no systemd, or no `systemd-inhibit`,
+gets no lock and no warning.
 
 ### Auth
 

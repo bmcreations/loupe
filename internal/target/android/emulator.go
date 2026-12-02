@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -30,7 +31,7 @@ type EmulatorConfig struct {
 	EmulatorPath string
 	// GPU is the -gpu mode. "host" renders on the host GPU. On an M3 Max,
 	// "swiftshader_indirect" matched it under scrolling at the same three to
-	// four cores; a cloud vCPU is unmeasured.
+	// four cores; a cloud vCPU is unmeasured. Empty means DefaultGPU.
 	GPU string
 	// Port fixes the console port. Zero picks a free one when the AVD boots,
 	// which is the only safe choice: a port assigned up front belongs to
@@ -59,7 +60,7 @@ func (c EmulatorConfig) withDefaults() EmulatorConfig {
 		c.EmulatorPath = "emulator"
 	}
 	if c.GPU == "" {
-		c.GPU = "host"
+		c.GPU = DefaultGPU()
 	}
 	if c.BootBudget == 0 {
 		c.BootBudget = 3 * time.Minute
@@ -287,6 +288,7 @@ func (e *Emulator) ensureBooted(ctx context.Context) (*Device, error) {
 	}
 	args = append(args, emulatorCameraArgs(e.cfg.AVD, e.cfg.EmulatorPath)...)
 	cmd := exec.Command(e.cfg.EmulatorPath, args...)
+	cmd.Env = emulatorEnv(runtime.GOOS, os.Getenv, os.Environ())
 	// The emulator's output is the only place it says whether the snapshot
 	// loaded. A file, not a pipe: the emulator outlives this process, and a
 	// pipe with no reader would kill it on its next write.

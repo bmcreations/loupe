@@ -3,6 +3,7 @@ package android
 import (
 	"bufio"
 	"context"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
@@ -15,15 +16,45 @@ type process struct {
 	args []string
 }
 
-// listProcesses reads the process table. A package var so a test can supply
-// one without a real emulator running.
-var listProcesses = func(ctx context.Context) ([]process, error) {
+// listProcesses reads the process table: /proc on Linux, ps elsewhere. A
+// package var so a test can supply one without a real emulator running.
+var listProcesses = readProcesses
+
+// psProcesses reads the process table through ps.
+func psProcesses(ctx context.Context) ([]process, error) {
 	// -ww so a long SDK path does not truncate the argv the AVD name is in.
 	out, err := exec.CommandContext(ctx, "ps", "-axww", "-o", "pid=,args=").Output()
 	if err != nil {
 		return nil, err
 	}
 	return parseProcesses(string(out)), nil
+}
+
+// procProcesses reads the process table from a /proc laid out as Linux's
+// is. Each argv comes NUL-separated from cmdline, so an SDK path with a space
+// in it stays one argument, where ps's output splits it. Kernel threads have
+// an empty cmdline and are left out, as is a process that exits mid-read.
+func procProcesses(ctx context.Context, root string) ([]process, error) {
+	ents, err := os.ReadDir(root)
+	if err != nil {
+		return nil, err
+	}
+	var ps []process
+	for _, e := range ents {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		pid, err := strconv.Atoi(e.Name())
+		if err != nil || pid <= 0 {
+			continue
+		}
+		b, err := os.ReadFile(filepath.Join(root, e.Name(), "cmdline"))
+		if err != nil || len(b) == 0 {
+			continue
+		}
+		ps = append(ps, process{pid: pid, args: strings.Split(strings.TrimRight(string(b), "\x00"), "\x00")})
+	}
+	return ps, nil
 }
 
 func parseProcesses(out string) []process {

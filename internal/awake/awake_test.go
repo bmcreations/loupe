@@ -1,6 +1,8 @@
 package awake
 
 import (
+	"errors"
+	"fmt"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -50,6 +52,41 @@ func TestTouchHoldsUntilItsWindowEnds(t *testing.T) {
 			t.Fatal("assertion still held after the window ended")
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestKeeperStopsAskingAfterARefusal(t *testing.T) {
+	var asked, noted atomic.Int32
+	k := New(func() (func(), error) {
+		asked.Add(1)
+		return nil, fmt.Errorf("systemd-inhibit: Access denied (%w)", ErrRefused)
+	}, func(on bool, err error) {
+		if on || err == nil {
+			t.Errorf("note(%v, %v), want the refusal", on, err)
+		}
+		noted.Add(1)
+	})
+	k.Hold()()
+	k.Touch(time.Second)
+	k.Hold()()
+	if asked.Load() != 1 || noted.Load() != 1 {
+		t.Errorf("asked %d times, noted %d, want 1 and 1", asked.Load(), noted.Load())
+	}
+	if k.Active() {
+		t.Error("active after a refusal")
+	}
+}
+
+func TestKeeperRetriesAnOrdinaryFailure(t *testing.T) {
+	var asked atomic.Int32
+	k := New(func() (func(), error) {
+		asked.Add(1)
+		return nil, errors.New("timed out")
+	}, nil)
+	k.Hold()()
+	k.Hold()()
+	if asked.Load() != 2 {
+		t.Errorf("asked %d times, want 2", asked.Load())
 	}
 }
 

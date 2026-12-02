@@ -24,7 +24,7 @@ started from Android Studio is the same target as one this server booted.
   reports it as `serial`. The alias lasts only while the AVD runs.
 - `-avd <name>` boots that AVD at startup.
 - The emulator binary comes from the SDK: `-android-sdk`, `ANDROID_HOME`,
-  `ANDROID_SDK_ROOT`, then `~/Library/Android/sdk`.
+  `ANDROID_SDK_ROOT`, then `~/Library/Android/sdk`, or `~/Android/Sdk` on Linux.
 - A boot picks a free even console port in 5554-5584.
 - The emulator runs in its own session, so restarting the server leaves it
   running and the next process attaches by name. Only the picker's Shut Down or

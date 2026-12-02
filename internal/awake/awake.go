@@ -8,16 +8,23 @@
 // the Mac sleeps on its own schedule again.
 //
 // It prevents idle sleep only. Closing the lid still sleeps the Mac, and the
-// display is free to turn off, which costs the stream nothing.
+// display is free to turn off, which costs the stream nothing. On Linux the
+// assertion is a logind inhibitor lock (assert_linux.go).
 package awake
 
 import (
+	"errors"
 	"sync"
 	"time"
 )
 
 // Assert takes the power assertion and returns the function that drops it.
 type Assert func() (release func(), err error)
+
+// ErrRefused marks an Assert failure that will not change while this process
+// runs, so the Keeper stops asking after it. logind refusing an inhibitor
+// through polkit is one.
+var ErrRefused = errors.New("not asking again")
 
 // Keeper holds one assertion for as long as anything wants the Mac awake:
 // open holds (viewers) or an unexpired linger (recent agent input).
@@ -31,6 +38,10 @@ type Keeper struct {
 	until   time.Time
 	timer   *time.Timer
 	release func()
+	// refused is set once assert fails with ErrRefused, and assert is not
+	// called again. Without it every agent request would start another
+	// attempt and print another warning.
+	refused bool
 }
 
 // New returns a Keeper that takes assertions through assert. note, if not
@@ -97,9 +108,10 @@ func (k *Keeper) Active() bool {
 func (k *Keeper) updateLocked() {
 	want := k.holds > 0 || k.now().Before(k.until)
 	switch {
-	case want && k.release == nil:
+	case want && k.release == nil && !k.refused:
 		rel, err := k.assert()
 		if err != nil {
+			k.refused = errors.Is(err, ErrRefused)
 			if k.note != nil {
 				k.note(false, err)
 			}

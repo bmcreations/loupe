@@ -36,8 +36,8 @@ type CLIInstaller struct {
 	Brew string
 	// PrivatePath is where the download lands; android.FindCLI looks there.
 	PrivatePath string
-	// Arch is runtime.GOARCH; tests set it.
-	Arch string
+	// OS and Arch are runtime.GOOS and runtime.GOARCH; tests set them.
+	OS, Arch string
 
 	runBrew func(ctx context.Context, brew string) ([]byte, error)
 	fetch   func(ctx context.Context, url string) ([]byte, error)
@@ -46,7 +46,7 @@ type CLIInstaller struct {
 // NewCLIInstaller looks for brew in the two places Homebrew installs to,
 // since launchd's PATH reaches neither.
 func NewCLIInstaller(privatePath string) *CLIInstaller {
-	in := &CLIInstaller{PrivatePath: privatePath, Arch: runtime.GOARCH, runBrew: runBrewInstall, fetch: httpFetch}
+	in := &CLIInstaller{PrivatePath: privatePath, OS: runtime.GOOS, Arch: runtime.GOARCH, runBrew: runBrewInstall, fetch: httpFetch}
 	for _, c := range []string{"/opt/homebrew/bin/brew", "/usr/local/bin/brew"} {
 		if fi, err := os.Stat(c); err == nil && !fi.IsDir() {
 			in.Brew = c
@@ -87,9 +87,12 @@ func httpFetch(ctx context.Context, url string) ([]byte, error) {
 	return b, nil
 }
 
-// caskDownload picks the macOS download for arch out of Homebrew's cask
-// record: the top level is Apple silicon, and Intel is under variations.
-func caskDownload(record []byte, arch string) (url, sum string, err error) {
+// caskDownload picks the download for goos and arch out of Homebrew's cask
+// record. The top level is macOS on Apple silicon. Intel Macs are under
+// variations keyed by macOS release, and Linux under <arch>_linux. Only a
+// dl.google.com download with a checksum is taken: the record publishes none
+// for arm64_linux.
+func caskDownload(record []byte, goos, arch string) (url, sum string, err error) {
 	var cask struct {
 		URL        string `json:"url"`
 		SHA256     string `json:"sha256"`
@@ -101,9 +104,15 @@ func caskDownload(record []byte, arch string) (url, sum string, err error) {
 	if err := json.Unmarshal(record, &cask); err != nil {
 		return "", "", fmt.Errorf("read the cask record: %w", err)
 	}
-	url, sum = cask.URL, cask.SHA256
-	if arch == "amd64" {
-		url, sum = "", ""
+	switch {
+	case goos == "linux":
+		key := map[string]string{"amd64": "x86_64_linux", "arm64": "arm64_linux"}[arch]
+		if v, ok := cask.Variations[key]; ok && key != "" && strings.Contains(v.URL, "linux") {
+			url, sum = v.URL, v.SHA256
+		}
+	case goos == "darwin" && arch != "amd64":
+		url, sum = cask.URL, cask.SHA256
+	case goos == "darwin":
 		keys := make([]string, 0, len(cask.Variations))
 		for k := range cask.Variations {
 			keys = append(keys, k)
@@ -117,7 +126,7 @@ func caskDownload(record []byte, arch string) (url, sum string, err error) {
 		}
 	}
 	if !strings.HasPrefix(url, "https://dl.google.com/") || len(sum) != 64 {
-		return "", "", errors.New("the cask record has no Google download with a checksum for this Mac")
+		return "", "", fmt.Errorf("the cask record has no Google download with a checksum for %s/%s", goos, arch)
 	}
 	return url, sum, nil
 }
@@ -149,7 +158,7 @@ func (in *CLIInstaller) download(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("look up the android CLI download: %w", err)
 	}
-	url, want, err := caskDownload(record, in.Arch)
+	url, want, err := caskDownload(record, in.OS, in.Arch)
 	if err != nil {
 		return err
 	}
