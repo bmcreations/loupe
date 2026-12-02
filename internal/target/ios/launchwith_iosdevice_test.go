@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/bmcreations/loupe/internal/target"
 )
@@ -634,5 +635,56 @@ func TestCopyError(t *testing.T) {
 		if !strings.Contains(err.Error(), c.want) {
 			t.Errorf("%s %q: %v, want %q in it", c.verb, c.out, err, c.want)
 		}
+	}
+}
+
+// A signed copy is reused for the same content, team and identity, signed
+// again for a new identity, and dropped once unused for signedCacheAge.
+func TestSignedCopyCache(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	old := codesignSign
+	t.Cleanup(func() { codesignSign = old })
+	var signs []string
+	codesignSign = func(_ context.Context, id, path string) ([]byte, error) {
+		signs = append(signs, id)
+		b, _ := os.ReadFile(path)
+		return nil, os.WriteFile(path, append(b, []byte(" signed by "+id)...), 0o644)
+	}
+	src := filepath.Join(t.TempDir(), "loader.dylib")
+	os.WriteFile(src, []byte("lib"), 0o644)
+
+	a1, err := signedCopy(t.Context(), src, team, "F91AF5852254")
+	if err != nil {
+		t.Fatal(err)
+	}
+	old30 := time.Now().Add(-signedCacheAge - time.Hour)
+	os.Chtimes(a1, old30, old30)
+	a2, _ := signedCopy(t.Context(), src, team, "F91AF5852254")
+	if a2 != a1 || len(signs) != 1 {
+		t.Fatalf("same identity: %s then %s, %d signs", a1, a2, len(signs))
+	}
+	if info, _ := os.Stat(a1); info.ModTime().Before(time.Now().Add(-time.Hour)) {
+		t.Errorf("a hit left the copy's time at %v", info.ModTime())
+	}
+
+	b, _ := signedCopy(t.Context(), src, team, "A8FE56FC3881")
+	if b == a1 || len(signs) != 2 {
+		t.Fatalf("new identity reused %s, %d signs", b, len(signs))
+	}
+	if got, _ := os.ReadFile(b); !strings.HasSuffix(string(got), "signed by A8FE56FC3881") {
+		t.Errorf("copy is %q", got)
+	}
+
+	// Unused past the age, a1 goes at the next miss.
+	os.Chtimes(a1, old30, old30)
+	os.WriteFile(src, []byte("lib v2"), 0o644)
+	if _, err := signedCopy(t.Context(), src, team, "F91AF5852254"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(a1); !os.IsNotExist(err) {
+		t.Errorf("old copy kept: %v", err)
+	}
+	if _, err := os.Stat(b); err != nil {
+		t.Errorf("recent copy dropped: %v", err)
 	}
 }

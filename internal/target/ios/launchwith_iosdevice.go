@@ -589,8 +589,15 @@ func (d *Device) launchFileSrc(ctx context.Context, bundle, src string) (string,
 	return signedCopy(ctx, src, team, id)
 }
 
+// signedCacheAge is how long a signed copy no launch has used stays in the
+// cache.
+const signedCacheAge = 30 * 24 * time.Hour
+
 // signedCopy is src signed by identity, kept in loupe's cache by src's
-// content and team.
+// content, team and identity: a new identity for the same team, after a
+// certificate is renewed or revoked, signs a new copy. The copy is renamed
+// into place whole, so one that exists was signed. A hit marks it used; a
+// miss drops copies unused for signedCacheAge.
 func signedCopy(ctx context.Context, src, team, identity string) (string, error) {
 	f, err := os.Open(src)
 	if err != nil {
@@ -609,10 +616,13 @@ func signedCopy(ctx context.Context, src, team, identity string) (string, error)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", err
 	}
-	dst := filepath.Join(dir, hex.EncodeToString(h.Sum(nil))[:32]+"-"+team)
+	dst := filepath.Join(dir, hex.EncodeToString(h.Sum(nil))[:32]+"-"+team+"-"+identity[:min(8, len(identity))])
 	if _, err := os.Stat(dst); err == nil {
+		now := time.Now()
+		os.Chtimes(dst, now, now)
 		return dst, nil
 	}
+	pruneSignedCache(dir, time.Now().Add(-signedCacheAge))
 	tmp, err := os.CreateTemp(dir, "signing-")
 	if err != nil {
 		return "", err
@@ -636,6 +646,20 @@ func signedCopy(ctx context.Context, src, team, identity string) (string, error)
 		return "", err
 	}
 	return dst, nil
+}
+
+// pruneSignedCache removes the copies in dir last used before cutoff, and
+// signings left behind before it.
+func pruneSignedCache(dir string, cutoff time.Time) {
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, e := range ents {
+		if info, err := e.Info(); err == nil && info.Mode().IsRegular() && info.ModTime().Before(cutoff) {
+			os.Remove(filepath.Join(dir, e.Name()))
+		}
+	}
 }
 
 // isMachO reports whether path starts with a Mach-O or universal binary's
