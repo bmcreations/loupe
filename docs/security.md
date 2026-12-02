@@ -60,8 +60,12 @@ the server.
   identity for the app's team, so dyld loads it. Registering takes only the
   token, so a token holder can load any file on the Mac that way, which the
   token already allows by installing a build. loupe checks the extension's
-  answer and picks the device paths itself; it does not vet the code. See
-  Launch-time injection in [extensions.md](extensions.md).
+  answer; it does not vet the code. On a simulator and on Android loupe
+  picks the device paths itself. On a phone the extension picks them: each
+  file's `dst` may name any path in the app's data container except loupe's
+  camera files, and the copy replaces what is there, app data included.
+  Files a launch copied stay in the container, where `GET /api/app-file` can
+  read them back. See Launch-time injection in [extensions.md](extensions.md).
 - **`/api/app-file` takes no claim.** A token holder can read and overwrite
   any file devicectl reaches in a phone app's data container, except
   loupe's camera files, even while another agent holds the phone. It doesn't
