@@ -15,6 +15,12 @@
     "DELETE /api/extensions": {
       "$ref": "#/$defs/httpapi.OKResponse"
     },
+    "DELETE /api/extensions/managed 200": {
+      "$ref": "#/$defs/httpapi.OKResponse"
+    },
+    "DELETE /api/extensions/managed 404": {
+      "$ref": "#/$defs/httpapi.ErrorResponse"
+    },
     "DELETE /api/flags": {
       "$ref": "#/$defs/httpapi.DeleteFlagsResponse"
     },
@@ -311,6 +317,27 @@
     },
     "POST /api/extensions request": {
       "$ref": "#/$defs/httpapi.ExtensionRequest"
+    },
+    "POST /api/extensions/managed 200": {
+      "$ref": "#/$defs/extmgr.Status"
+    },
+    "POST /api/extensions/managed 400": {
+      "$ref": "#/$defs/httpapi.ErrorResponse"
+    },
+    "POST /api/extensions/managed 403": {
+      "$ref": "#/$defs/httpapi.ErrorResponse"
+    },
+    "POST /api/extensions/managed 404": {
+      "$ref": "#/$defs/httpapi.ErrorResponse"
+    },
+    "POST /api/extensions/managed 409": {
+      "$ref": "#/$defs/httpapi.ErrorResponse"
+    },
+    "POST /api/extensions/managed 502": {
+      "$ref": "#/$defs/httpapi.ErrorResponse"
+    },
+    "POST /api/extensions/managed request": {
+      "$ref": "#/$defs/httpapi.ManagedExtensionRequest"
     },
     "POST /api/feedback 200": {
       "$ref": "#/$defs/httpapi.Feedback"
@@ -617,6 +644,53 @@
         "on",
         "source",
         "reason"
+      ],
+      "type": "object"
+    },
+    "extmgr.Status": {
+      "properties": {
+        "commit": {
+          "type": "string"
+        },
+        "lastError": {
+          "type": "string"
+        },
+        "log": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "note": {
+          "type": "string"
+        },
+        "official": {
+          "type": "boolean"
+        },
+        "pid": {
+          "type": "integer"
+        },
+        "port": {
+          "type": "integer"
+        },
+        "ref": {
+          "type": "string"
+        },
+        "state": {
+          "type": "string"
+        },
+        "url": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "official",
+        "ref",
+        "commit",
+        "port",
+        "state",
+        "log"
       ],
       "type": "object"
     },
@@ -1255,6 +1329,12 @@
           },
           "type": "array"
         },
+        "names": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "retryAfterMs": {
           "type": "integer"
         }
@@ -1336,6 +1416,12 @@
         "extensions": {
           "items": {
             "$ref": "#/$defs/httpapi.Extension"
+          },
+          "type": "array"
+        },
+        "managed": {
+          "items": {
+            "$ref": "#/$defs/extmgr.Status"
           },
           "type": "array"
         }
@@ -4832,6 +4918,26 @@
         "ok",
         "tookMs"
       ],
+      "type": "object"
+    },
+    "httpapi.ManagedExtensionRequest": {
+      "properties": {
+        "env": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "name": {
+          "type": "string"
+        },
+        "ref": {
+          "type": "string"
+        },
+        "url": {
+          "type": "string"
+        }
+      },
       "type": "object"
     },
     "httpapi.MediaResponse": {

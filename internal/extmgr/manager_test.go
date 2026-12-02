@@ -554,6 +554,35 @@ func TestAddTimesOutWaitingForRegistration(t *testing.T) {
 	waitGone(t, "helper", pids[0])
 }
 
+// TestAddSortsRefusals checks the error types the routes map to status codes:
+// a request Add refuses up front is an InvalidError, and a name the index
+// doesn't list is an UnknownError, not an InvalidError.
+func TestAddSortsRefusals(t *testing.T) {
+	h := newHarness(t)
+	m := h.manager()
+	for _, req := range []AddRequest{
+		{Name: "liveswap", Env: map[string]string{"HOME": "/x"}},
+		{Name: "Bad Name"},
+		{Name: "stub", URL: "file:///tmp/stub"},
+		{Name: "liveswap", Ref: "-bad"},
+	} {
+		_, err := m.Add(context.Background(), req)
+		if _, ok := errors.AsType[*InvalidError](err); !ok {
+			t.Errorf("Add(%+v) err = %v, want an InvalidError", req, err)
+		}
+	}
+	_, err := m.Add(context.Background(), AddRequest{Name: "nosuch"})
+	if _, ok := errors.AsType[*UnknownError](err); !ok {
+		t.Errorf("unknown name err = %v, want an UnknownError", err)
+	}
+	if _, ok := errors.AsType[*InvalidError](err); ok {
+		t.Errorf("unknown name err = %v is also an InvalidError", err)
+	}
+	if pids := h.startPIDs(); len(pids) != 0 {
+		t.Errorf("started %v", pids)
+	}
+}
+
 func TestAddRefusesNameRegisteredElsewhere(t *testing.T) {
 	h := newHarness(t)
 	installHelper(t, h.paths.Bin("liveswap", liveswapRef))

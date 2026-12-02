@@ -48,6 +48,9 @@ type Server struct {
 	bgBoots sync.Map
 	// exts is the registry /api/ext/ passes through to (extension.go).
 	exts *extensionRegistry
+	// managed adds and removes the extensions loupe runs itself
+	// (managed.go); nil when it runs none.
+	managed ManagedExtensions
 	// flags holds what people flagged for agents (flags.go).
 	flags *flagStore
 	// presets holds named groups of device settings (presets.go).
@@ -328,6 +331,7 @@ var routes = []route{
 	{"/api/lan", []string{http.MethodGet}, (*Server).handleLAN, ""},
 	{"/api/overlays", []string{http.MethodGet, http.MethodPost, http.MethodDelete}, (*Server).handleOverlays, ""},
 	{"/api/extensions", []string{http.MethodGet, http.MethodPost, http.MethodDelete}, (*Server).handleExtensions, ""},
+	{"/api/extensions/managed", []string{http.MethodPost, http.MethodDelete}, (*Server).handleManagedExtensions, ""},
 	{"/api/ext/", []string{http.MethodGet, http.MethodPost, http.MethodPut, http.MethodDelete}, (*Server).handleExtensionProxy, ""},
 	{"/api/overlays/image", []string{http.MethodGet}, (*Server).handleOverlayImage, ""},
 	{"/api/frame/asset", []string{http.MethodGet}, (*Server).handleFrameAsset, ""},

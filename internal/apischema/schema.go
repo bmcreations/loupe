@@ -25,6 +25,7 @@ import (
 
 	"github.com/bmcreations/loupe/internal/clipshare"
 	"github.com/bmcreations/loupe/internal/config"
+	"github.com/bmcreations/loupe/internal/extmgr"
 	"github.com/bmcreations/loupe/internal/httpapi"
 	"github.com/bmcreations/loupe/internal/session"
 	"github.com/bmcreations/loupe/internal/target"
@@ -241,6 +242,22 @@ var endpoints = []endpoint{
 	{"POST /api/extensions request", dirRequest, httpapi.ExtensionRequest{}},
 	{"POST /api/extensions 200", dirResponse, httpapi.Extension{}},
 	{"DELETE /api/extensions", dirResponse, httpapi.OKResponse{}},
+	// Only the master token from this machine: 403 for a session or a
+	// caller on the LAN or tailnet.
+	{"POST /api/extensions/managed request", dirRequest, httpapi.ManagedExtensionRequest{}},
+	{"POST /api/extensions/managed 200", dirResponse, extmgr.Status{}},
+	// 400 for a bad name, ref, url or env; 403 as above; 404 for a name the
+	// index doesn't list, with `names`; 409 when the name is registered from
+	// a copy loupe doesn't run; 502 when the fetch, build or start fails;
+	// 503 while loupe shuts down.
+	{"POST /api/extensions/managed 400", dirResponse, httpapi.ErrorResponse{}},
+	{"POST /api/extensions/managed 403", dirResponse, httpapi.ErrorResponse{}},
+	{"POST /api/extensions/managed 404", dirResponse, httpapi.ErrorResponse{}},
+	{"POST /api/extensions/managed 409", dirResponse, httpapi.ErrorResponse{}},
+	{"POST /api/extensions/managed 502", dirResponse, httpapi.ErrorResponse{}},
+	{"DELETE /api/extensions/managed 200", dirResponse, httpapi.OKResponse{}},
+	// 404 for a name loupe doesn't manage.
+	{"DELETE /api/extensions/managed 404", dirResponse, httpapi.ErrorResponse{}},
 	{"GET /api/handoff", dirResponse, httpapi.HandoffResponse{}},
 	{"GET /api/lan", dirResponse, httpapi.LANResponse{}},
 	// Open to callers with no credential, which get method "none".

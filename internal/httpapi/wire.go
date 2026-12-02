@@ -42,6 +42,9 @@ type ErrorResponse struct {
 	// At is the node found at the tap's point behind an ErrCodeExpectMismatch
 	// 409, without its children. It is absent when no node holds the point.
 	At *target.Node `json:"at,omitempty"`
+	// Names are the extensions loupe's index lists, behind a 404 from POST
+	// /api/extensions/managed for a name it doesn't.
+	Names []string `json:"names,omitempty"`
 }
 
 // ErrCodeHubHeld is POST /api/input's 409 when Device Hub holds an iOS

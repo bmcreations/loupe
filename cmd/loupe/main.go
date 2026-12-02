@@ -13,6 +13,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -20,6 +21,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -33,6 +35,7 @@ import (
 	"github.com/bmcreations/loupe/internal/awake"
 	"github.com/bmcreations/loupe/internal/clipshare"
 	"github.com/bmcreations/loupe/internal/config"
+	"github.com/bmcreations/loupe/internal/extmgr"
 	"github.com/bmcreations/loupe/internal/httpapi"
 	"github.com/bmcreations/loupe/internal/peer"
 	"github.com/bmcreations/loupe/internal/record"
@@ -848,6 +851,10 @@ func main() {
 		fmt.Println("WARNING: -no-auth: anyone who can reach this port can drive any target")
 	}
 
+	// Extensions loupe fetches, builds and runs itself. They start once the
+	// listener is up, so their registration reaches it.
+	extMgr := newExtensionManager(*addr, cfgPath, useTLS, authToken, api)
+
 	handler := api.Handler()
 
 	srv := &http.Server{
@@ -903,6 +910,15 @@ func main() {
 	api.SetHandoffURL(handoff)
 	api.SetLAN(*addr, bannerCert)
 
+	ln, err := net.Listen("tcp", *addr)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "server: %v\n", err)
+		os.Exit(1)
+	}
+	if extMgr != nil {
+		extMgr.Start(ctx)
+	}
+
 	go func() {
 		banner{
 			addr:         *addr,
@@ -917,9 +933,9 @@ func main() {
 
 		var err error
 		if useTLS {
-			err = srv.ListenAndServeTLS(*tlsCert, *tlsKey)
+			err = srv.ServeTLS(ln, *tlsCert, *tlsKey)
 		} else {
-			err = srv.ListenAndServe()
+			err = srv.Serve(ln)
 		}
 		if err != nil && !errors.Is(err, http.ErrServerClosed) {
 			fmt.Fprintf(os.Stderr, "server: %v\n", err)
@@ -942,6 +958,11 @@ func main() {
 		httpapi.StopBilledDevices(billCtx, remoteDevs, revylDevs)
 		close(billed)
 	}()
+	// Managed extensions stop before the HTTP server, so their removal on
+	// the way out still reaches it. Each gets SIGTERM, then SIGKILL after 10s.
+	if extMgr != nil {
+		extMgr.Shutdown()
+	}
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer shutdownCancel()
 	_ = srv.Shutdown(shutdownCtx)
@@ -1247,4 +1268,39 @@ func resolveSimcap(flagValue string) string {
 		return p
 	}
 	return local
+}
+
+// newExtensionManager sets up the extensions loupe fetches, builds and runs
+// itself, with their files under the cache dir by port, so two loupes on one
+// Mac keep theirs apart, and their record beside the config. It answers nil,
+// and loupe runs none, when it can't find the port or the cache dir.
+func newExtensionManager(addr, cfgPath string, useTLS bool, token string, api *httpapi.Server) *extmgr.Manager {
+	_, p, err := net.SplitHostPort(addr)
+	port, perr := strconv.Atoi(p)
+	if err != nil || perr != nil || port < 1 {
+		fmt.Fprintf(os.Stderr, "warning: managed extensions off: no port in -addr %q\n", addr)
+		return nil
+	}
+	cache, err := os.UserCacheDir()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "warning: managed extensions off: %v\n", err)
+		return nil
+	}
+	logf := func(format string, a ...any) { fmt.Fprintf(os.Stderr, format+"\n", a...) }
+	loupeURL := fmt.Sprintf("http://127.0.0.1:%d", port)
+	if useTLS {
+		loupeURL = fmt.Sprintf("https://localhost:%d", port)
+	}
+	m := extmgr.New(extmgr.Config{
+		Paths:      extmgr.NewPaths(cache, port),
+		Store:      extmgr.Store{Path: filepath.Join(filepath.Dir(cfgPath), "managed-extensions.json")},
+		Fetcher:    &extmgr.Fetcher{Logf: logf},
+		LoupeURL:   loupeURL,
+		Token:      token,
+		Registered: api.RegisteredExtensions,
+		Deregister: api.DropExtension,
+		Logf:       logf,
+	})
+	api.SetManagedExtensions(m)
+	return m
 }

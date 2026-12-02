@@ -97,7 +97,15 @@ func (e *RegisteredElsewhereError) Error() string {
 	return fmt.Sprintf("%s is already registered from %s, outside loupe; stop that copy first", e.Name, e.URL)
 }
 
-var errShutdown = errors.New("loupe is shutting down")
+// InvalidError is Add's answer to a request it refuses before doing anything:
+// a bad name, ref, repo URL or env.
+type InvalidError struct{ Err error }
+
+func (e *InvalidError) Error() string { return e.Err.Error() }
+func (e *InvalidError) Unwrap() error { return e.Err }
+
+// ErrShutdown is Add's and Remove's answer once Shutdown has begun.
+var ErrShutdown = errors.New("loupe is shutting down")
 
 // Manager installs managed extensions and runs each as a child of loupe in
 // a process group of its own, restarting it when it exits.
@@ -315,11 +323,14 @@ func (m *Manager) Add(ctx context.Context, req AddRequest) (st Status, err error
 	idx, remote := m.fetcher(nil).Index(ctx)
 	src, err := ResolveSource(idx, req.Name, req.URL, req.Ref)
 	if err != nil {
-		return Status{}, err
+		if _, ok := errors.AsType[*UnknownError](err); ok {
+			return Status{}, err
+		}
+		return Status{}, &InvalidError{err}
 	}
 	env, err := FilterEnv(req.Env)
 	if err != nil {
-		return Status{}, err
+		return Status{}, &InvalidError{err}
 	}
 	x, release, err := m.acquire(src.Name)
 	if err != nil {
@@ -516,7 +527,7 @@ func (m *Manager) acquire(name string) (*ext, func(), error) {
 		m.mu.Lock()
 		if m.closed {
 			m.mu.Unlock()
-			return nil, nil, errShutdown
+			return nil, nil, ErrShutdown
 		}
 		x := m.exts[name]
 		if x == nil {
@@ -536,7 +547,7 @@ func (m *Manager) acquire(name string) (*ext, func(), error) {
 		x.op.Unlock()
 		m.wg.Done()
 		if closed {
-			return nil, nil, errShutdown
+			return nil, nil, ErrShutdown
 		}
 	}
 }
