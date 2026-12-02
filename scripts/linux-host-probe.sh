@@ -987,16 +987,17 @@ lock_try() { # TAG -> "shell=yes|no unit=yes|no": systemd-inhibit from the job s
   systemd-inhibit --list 2>/dev/null | grep -q "$1-unit" && r2=yes
   echo "shell=$r1 unit=$r2; shell said: $(head -c 120 "$OUT/$1-shell.txt")"
 }
-viewer_lock() { # TOKEN SCHEME -> "held N s after a viewer opened" or "not held in 10 s"
-  local s wp
-  "$OUT/bin/wsprobe" -for 12s -token "$1" -out "$OUT/wsprobe-seat-$RUN.jsonl" "$2://127.0.0.1:$PORT/ws?target=synthetic" >"$OUT/wsprobe-seat-$RUN.txt" 2>&1 &
+viewer_lock() { # TOKEN SCHEME [SECONDS] -> "held N s after a viewer opened" or "not held in SECONDS s"
+  local s wp n=${3:-10}
+  "$OUT/bin/wsprobe" -for "$((n + 2))s" -token "$1" -out "$OUT/wsprobe-seat-$RUN.jsonl" "$2://127.0.0.1:$PORT/ws?target=synthetic" >"$OUT/wsprobe-seat-$RUN.txt" 2>&1 &
   wp=$!
   RUN=$((RUN + 1))
-  if s=$(wait_inhibit held 10); then echo "held $s s after a viewer opened: $(inhibit_line)"; else echo "not held in 10 s"; fi
-  wait "$wp"
+  if s=$(wait_inhibit held "$n"); then echo "held $s s after a viewer opened: $(inhibit_line)"; else echo "not held in $n s"; fi
+  kill "$wp" 2>/dev/null
+  wait "$wp" 2>/dev/null
 }
 run_seat() {
-  local s i name=probe.tailnet-0000.ts.net utoken
+  local s i r name=probe.tailnet-0000.ts.net utoken
   need_ffmpeg
   res "seats" INFO "$(loginctl list-seats --no-legend 2>&1 | tr '\n' ' ')"
   res "seat0" INFO "$(loginctl show-seat seat0 -p CanTTY -p CanGraphical -p ActiveSession 2>&1 | tr '\n' ' ')"
@@ -1033,6 +1034,17 @@ run_seat() {
   res "display session after tty1 logs out" INFO "$(user_display)"
   res "stock polkit, tty1 logged out" INFO "$(lock_try seat-gone)"
   res "loupe under the unit, stock polkit, tty1 logged out" INFO "$(viewer_lock "$utoken" wss)"
+
+  # The same loupe, not restarted, after tty1 logs in again. It was refused
+  # just now, so it should ask again within a minute.
+  sudo systemctl start getty@tty1 >>"$OUT/getty.txt" 2>&1
+  sudo chvt 1 >>"$OUT/getty.txt" 2>&1
+  s=
+  for i in $(seq 1 30); do s=$(seat_session) && break; sleep 1; done
+  res "tty1 logs in again" "$([ -n "$s" ] && echo OK || echo FAIL)" "session ${s:-none}; $(user_display)"
+  r=$(viewer_lock "$utoken" wss 75)
+  res "loupe under the unit, tty1 logged in again, no restart" "$(echo "$r" | grep -q '^held' && echo OK || echo FAIL)" "$r"
+  sudo systemctl stop getty@tty1 >>"$OUT/getty.txt" 2>&1
   res "unit log, keep awake lines (seat)" INFO "$(new_log | grep 'keep awake' | tr '\n' ';')"
   (cd "$SRC" && timeout 120 make agent-uninstall) >>"$OUT/agent-install-seat.txt" 2>&1
   rm -f "$SRC/$name.crt" "$SRC/$name.key"
@@ -1092,10 +1104,45 @@ watch_state() {
   echo "running throughout $1 s"
 }
 # A non-tty login keeps logind's idle hint false, so setup steps can't be
-# interrupted by IdleAction. It is off during every observation window.
+# interrupted by IdleAction. It is off during every observation window. Killing
+# only the local ssh leaves the guest's sleep running and its session open, so
+# keeper_off kills it in the guest.
 KEEPER=
-keeper_on() { [ -n "$KEEPER" ] && return; g 'sleep 3000' </dev/null >/dev/null 2>&1 & KEEPER=$!; sleep 2; }
-keeper_off() { [ -n "$KEEPER" ] || return 0; kill "$KEEPER" 2>/dev/null; wait "$KEEPER" 2>/dev/null; KEEPER=; sleep 3; }
+keeper_on() { [ -n "$KEEPER" ] && return; g 'exec sleep 3001' </dev/null >/dev/null 2>&1 & KEEPER=$!; sleep 2; }
+keeper_off() {
+  [ -n "$KEEPER" ] || return 0
+  g "pkill -f '^sleep 3001\$'" >/dev/null 2>&1
+  kill "$KEEPER" 2>/dev/null
+  wait "$KEEPER" 2>/dev/null
+  KEEPER=
+  sleep 3
+}
+glock_wait() { # SECONDS -> "held N s" or "none in SECONDS s", polling over ssh; keeper on
+  local t=$(now) l
+  while [ $(($(now) - t)) -lt "$1" ]; do
+    l=$(glock)
+    [ "$l" != none ] && [ -n "$l" ] && { echo "held $(($(now) - t)) s: $l"; return 0; }
+    sleep 5
+  done
+  echo "none in $1 s"
+  return 1
+}
+# A root service in no session logs logind's idle hint, every session and the
+# inhibitors every 5 s, so a window that does not end in sleep says why.
+idlelog_start() {
+  g 'cat > /tmp/idlelog.sh' <<'EOF'
+while :; do
+  echo "== $(date -u +%T) $(busctl get-property org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager IdleHint)"
+  for s in $(loginctl list-sessions --no-legend | awk '{print $1}'); do
+    echo "  session $s $(loginctl show-session "$s" -p Class -p Type -p State -p IdleHint -p Remote -p Service | tr '\n' ' ')"
+  done
+  systemd-inhibit --list 2>/dev/null | grep -Ev '^(WHO|$)|listed' | sed 's/^/  inhibit /'
+  sleep 5
+done
+EOF
+  g 'sudo systemd-run --unit=probe-idlelog /bin/sh /tmp/idlelog.sh' >"$OUT/guest-idlelog-start.txt" 2>&1
+}
+WAKES=0
 gview() { # SECONDS TAG -> starts a viewer against the guest, sets VP
   "$OUT/bin/wsprobe" -for "$1s" -token "$GTOKEN" -out "$OUT/wsprobe-vm-$2.jsonl" "wss://127.0.0.1:$GPORT/ws?target=synthetic" >"$OUT/wsprobe-vm-$2.txt" 2>&1 &
   VP=$!
@@ -1105,6 +1152,7 @@ glock() { g "systemd-inhibit --list 2>/dev/null | grep -E '^ *loupe ' || echo no
 wake() { # TAG
   local s
   qmp system_wakeup >/dev/null
+  WAKES=$((WAKES + 1))
   s=$(wait_until 30 is_running)
   res "wake ($1)" "$(is_running && echo OK || echo FAIL)" "running $s s after system_wakeup"
   s=$(wait_until 60 gtls_up)
@@ -1156,7 +1204,8 @@ EOF
 vm_install() {
   local name=probe.tailnet-0000.ts.net s
   cp "$LOUPE" "$SRC/loupe"
-  tar -C "$SRC" --exclude=.git -czf "$VM/src.tgz" .
+  # The runner's own run log would read as the guest's.
+  tar -C "$SRC" --exclude=.git --exclude='*.log' -czf "$VM/src.tgz" .
   openssl req -x509 -newkey rsa:2048 -nodes -days 30 -subj "/CN=$name" \
     -keyout "$VM/$name.key" -out "$VM/$name.crt" >"$OUT/cert-vm.txt" 2>&1
   g 'mkdir -p ~/loupe && tar -xzf - -C ~/loupe' <"$VM/src.tgz"
@@ -1183,67 +1232,92 @@ vm_reboot() {
 }
 
 vm_suspend() {
-  local s
+  local s r slept=no
   keeper_on
-  g 'sudo mkdir -p /etc/systemd/logind.conf.d && printf "[Login]\nIdleAction=suspend\nIdleActionSec=60\n" | sudo tee /etc/systemd/logind.conf.d/50-probe.conf >/dev/null && echo deep | sudo tee /sys/power/mem_sleep >/dev/null; cat /sys/power/mem_sleep; sudo systemctl restart systemd-logind' >"$OUT/guest-idle.txt" 2>&1
-  res "guest idle action" INFO "IdleAction=suspend IdleActionSec=60; mem_sleep: $(tr '\n' ' ' <"$OUT/guest-idle.txt")"
+  # KillUserProcesses makes each ssh login end with its command, so no
+  # leftover session holds the idle hint false. loupe runs under the user
+  # manager (linger), which it does not touch.
+  g 'sudo mkdir -p /etc/systemd/logind.conf.d && printf "[Login]\nIdleAction=suspend\nIdleActionSec=60\nKillUserProcesses=yes\n" | sudo tee /etc/systemd/logind.conf.d/50-probe.conf >/dev/null && echo deep | sudo tee /sys/power/mem_sleep >/dev/null && sudo systemctl restart systemd-logind && sleep 2 && echo "mem_sleep: $(cat /sys/power/mem_sleep); $(busctl get-property org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager IdleAction) $(busctl get-property org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager IdleActionUSec)"' >"$OUT/guest-idle.txt" 2>&1
+  res "guest idle action" INFO "$(tr '\n' ' ' <"$OUT/guest-idle.txt")"
+  idlelog_start
+
+  # 0: does the detector see a suspend at all, and does loupe come back?
+  g 'sudo systemd-run --quiet --on-active=5 --unit=probe-suspend systemctl suspend' >"$OUT/guest-forced-suspend.txt" 2>&1
+  s=$(watch_state 60)
+  res "detector: forced systemctl suspend" "$(echo "$s" | grep -q suspended && echo OK || echo FAIL)" "$s"
+  if is_suspended; then
+    wake forced
+    keeper_off
+    keeper_on
+    gview 10 forced
+    wait "$VP"
+    res "stream from the guest after a forced suspend (10 s)" INFO "$(gframes forced) frames"
+  fi
 
   # A: stock polkit. The unit is in no session, so its lock should be refused,
-  # and the guest should sleep with a viewer open.
+  # and the guest should idle-sleep with a viewer open.
   keeper_off
   gview 150 stock
-  res "stock polkit: guest with a viewer open" INFO "$(watch_state 150)"
+  s=$(watch_state 150)
+  res "stock polkit: guest with a viewer open" INFO "$s"
+  echo "$s" | grep -q suspended && slept=yes
   kill "$VP" 2>/dev/null
   wait "$VP" 2>/dev/null
   if is_suspended; then wake stock; fi
   keeper_on
-  res "stock polkit: lock and log" INFO "lock: $(glock); log: $(g "grep 'keep awake' ~/loupe/loupe-run.log | tail -n 2" 2>&1 | tr '\n' ';')"
+  res "stock polkit: lock and log" INFO "lock: $(glock); log: $(g "grep 'keep awake' ~/loupe/loupe-run.log | tail -n 3" 2>&1 | tr '\n' ';')"
 
-  # B1: the rule from getting-started.md, with loupe left running after its
-  # refusal.
-  g "sudo tee /etc/polkit-1/rules.d/49-loupe.rules >/dev/null" <<'EOF'
+  # B1: the rule from getting-started.md, added while this loupe runs after its
+  # refusal. It should ask again within a minute of the refusal.
+  g "sudo tee /etc/polkit-1/rules.d/49-loupe.rules >/dev/null" <<'RULE'
 polkit.addRule(function(action, subject) {
   if (action.id == "org.freedesktop.login1.inhibit-block-sleep" &&
       subject.user == "loupe") {
     return polkit.Result.YES;
   }
 });
-EOF
-  sleep 3
-  gview 15 rule-norestart
-  sleep 6
-  res "rule added, loupe not restarted: lock with a viewer" INFO "$(glock)"
-  wait "$VP"
+RULE
+  gview 80 rule-norestart
+  r=$(glock_wait 75)
+  res "rule added, loupe not restarted: lock with a viewer" "$(echo "$r" | grep -q '^held' && echo OK || echo FAIL)" "$r"
+  kill "$VP" 2>/dev/null
+  wait "$VP" 2>/dev/null
 
-  # B2: the rule, after make agent-restart.
-  g 'cd ~/loupe && make agent-restart' >"$OUT/guest-agent-restart.txt" 2>&1
-  s=$(wait_until 60 gtls_up)
-  res "guest: make agent-restart" INFO "/healthz $s s"
+  # C: the same loupe under the rule. With a viewer open the guest should stay
+  # up; once it closes, it should idle-sleep. Only meaningful if A slept.
   gview 200 rule
-  sleep 6
-  # Read over ssh before the keeper goes: no login may open inside a window.
-  res "polkit rule: lock while the viewer streams" INFO "$(glock)"
+  r=$(glock_wait 15)
+  res "polkit rule: lock while the viewer streams" INFO "$r"
   keeper_off
   s=$(watch_state 150)
-  res "polkit rule: guest with a viewer open" "$(echo "$s" | grep -q throughout && echo OK || echo FAIL)" "$s"
+  if [ "$slept" = yes ]; then
+    res "polkit rule: guest with a viewer open" "$(echo "$s" | grep -q throughout && echo OK || echo FAIL)" "$s"
+  else
+    res "polkit rule: guest with a viewer open" INFO "$s; not a result: the stock control did not sleep"
+  fi
   wait "$VP"
   res "stream from the guest under the rule (200 s)" INFO "$(gframes rule) frames"
   s=$(watch_state 180)
   res "polkit rule: guest after the viewer closes" "$(echo "$s" | grep -q suspended && echo OK || echo FAIL)" "$s"
-  if is_suspended; then wake rule; fi
+  if is_suspended; then
+    wake rule
+    keeper_on
+    gview 15 resume
+    r=$(glock_wait 10)
+    res "polkit rule: lock with a viewer after resume" "$(echo "$r" | grep -q '^held' && echo OK || echo FAIL)" "$r"
+    wait "$VP"
+    res "stream from the guest after resume (15 s)" INFO "$(gframes resume) frames"
+  fi
   keeper_on
-  gview 15 resume
-  sleep 5
-  res "polkit rule: lock with a viewer after resume" INFO "$(glock)"
-  wait "$VP"
-  res "stream from the guest after resume (15 s)" INFO "$(gframes resume) frames"
   g "grep 'keep awake' ~/loupe/loupe-run.log" >"$OUT/guest-keepawake.txt" 2>&1
-  g 'journalctl -b --no-pager -o short-iso -u systemd-logind' >"$OUT/guest-logind.txt" 2>&1
-  g 'journalctl -k -b --no-pager -o short-iso' >"$OUT/guest-kernel.txt" 2>&1
-  g 'cp ~/loupe/loupe-run.log /tmp/ && cat /tmp/loupe-run.log' >"$OUT/guest-loupe-run.log" 2>&1
-  res "guest keep-awake lines" INFO "$(tr '\n' ';' <"$OUT/guest-keepawake.txt")"
-  res "guest logind idle and sleep lines" INFO "$(grep -E 'idle|Suspend|suspend|inhibit' "$OUT/guest-logind.txt" | tail -n 8 | tr '\n' ';')"
-  res "guest kernel suspend lines" INFO "$(grep -E 'PM: suspend (entry|exit)|ACPI: PM: (Preparing|Waking)|ACPI: PM: Low-level resume' "$OUT/guest-kernel.txt" | tr '\n' ';')"
+  g 'sudo journalctl -b --no-pager -o short-iso -u systemd-logind' >"$OUT/guest-logind.txt" 2>&1
+  g 'sudo journalctl -k -b --no-pager -o short-iso' >"$OUT/guest-kernel.txt" 2>&1
+  g 'sudo journalctl -b --no-pager -o cat -u probe-idlelog' >"$OUT/guest-idlelog.txt" 2>&1
+  g 'cat ~/loupe/loupe-run.log' >"$OUT/guest-loupe-run.log" 2>&1
+  res "guest wakes" INFO "$WAKES system_wakeup calls"
+  res "guest keep-awake lines" INFO "$(tr '\n' ';' <"$OUT/guest-keepawake.txt" | tail -c 600)"
+  res "guest logind idle and sleep lines" INFO "$(grep -Ei 'idle|suspend|sleep|inhibit' "$OUT/guest-logind.txt" | tail -n 10 | tr '\n' ';')"
+  res "guest kernel suspend lines" INFO "$(grep -cE 'PM: suspend entry' "$OUT/guest-kernel.txt") suspend entries, $(grep -cE 'PM: suspend exit' "$OUT/guest-kernel.txt") exits"
   keeper_off
 }
 
