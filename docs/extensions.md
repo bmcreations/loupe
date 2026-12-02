@@ -376,3 +376,111 @@ is a good default.
 
 An extension can be a Go binary with its own `main` package, but nothing
 requires it. Any program that speaks HTTP on loopback works.
+
+## Managed extensions
+
+`loupe ext add <name>` has loupe fetch an extension, build it and run it as
+its child, so nothing else has to keep it running. `loupe ext remove <name>`
+stops it and deletes it. Both are in [cli.md](cli.md); the routes behind them
+are in [agent-api.md](agent-api.md).
+
+### The contract
+
+loupe has no per-extension build or run settings, so every managed
+extension, listed or added by URL, has to fit one shape:
+
+- a Go main package at the repo root, which loupe builds with
+  `go build -o <bin> .`;
+- it takes `-loupe <url>`, `-addr <host:port>`, `-src <dir>` and
+  `-data-dir <dir>`, and reads loupe's token from `LOUPE_TOKEN`;
+- it registers itself with loupe at the `-addr` it was given, within 60 s.
+
+A repo that doesn't fit fails at the build or at the wait for registration,
+and the error says which. When it registers under a different name, loupe
+stops it and says to add it under that name.
+
+### Which code
+
+A name on its own comes from loupe's index, `extensions/index.json`: a
+repo, a pinned commit and a port for each extension loupe knows. loupe
+reads the index from its own `main` branch on GitHub and falls back to the
+copy built into it when that fails. `-ref` tracks a branch, tag or commit
+instead of the pin.
+
+`-url <repo>` adds a repo the index doesn't list. The name defaults to the
+repo's last path element, and a name the index lists is refused with a URL
+other than the index's, so `liveswap` always means the official one.
+Without `-ref` it tracks the repo's default branch. The answer carries
+`"official": false`, and the CLI warns that the code runs on this Mac with
+loupe's token. Only `https://`, `http://`, `ssh://`, `git://` and scp-style
+`user@host:path` URLs are accepted, not `file://`.
+
+A github.com repo is fetched as a tarball of the resolved commit, first
+without credentials, then with `gh auth token`, then through `git` and its
+credential helper, so a private repo works for anyone `gh` or `git` can
+already reach it as. Any other host needs `git` on the `PATH`.
+
+`ext add` also sends `JAVA_HOME`, `ANDROID_HOME`, `ANDROID_SDK_ROOT`,
+`ANDROID_NDK_HOME` and `PATH` from the shell it runs in, the ones that are
+set. loupe uses them for the build and the extension, which would otherwise
+get launchd's environment and miss a Homebrew JDK. No other name is
+accepted. Running `ext add` again refreshes them.
+
+### Where it lives
+
+Each loupe server keeps its own copies, keyed by its port, so a spare server
+on another port never touches the launchd server's:
+
+```
+<cache>/loupe/ext/<loupe port>/<name>/src-<sha12>/     the source at that commit
+<cache>/loupe/ext/<loupe port>/<name>/<name>-<sha12>   the binary
+<cache>/loupe/ext/<loupe port>/<name>/data/            its -data-dir
+<cache>/loupe/ext/<loupe port>/<name>/<name>.log       its output
+<cache>/loupe/ext/<loupe port>/<name>/<name>.pid       its pid and binary
+```
+
+`<cache>` is `~/Library/Caches` on macOS. What is installed is recorded in
+`managed-extensions.json`, beside the file `-config` names: the name, the
+URL for an unofficial one, what it tracks and the commit that resolved to,
+its port, and the environment from `ext add`. The port is the index's when
+it is free at `ext add`, else any free one, and it is kept, so a restarted
+extension is where running apps expect it. `ext remove` deletes the name's
+whole directory, data included.
+
+### Restart and stop
+
+- **It exits:** loupe starts it again after 1 s, doubling up to 60 s, and
+  goes back to 1 s once a copy has run for 5 minutes.
+- **loupe starts:** every recorded extension starts in the background. One
+  that tracks the index's pin is moved to the index's commit first, so a pin
+  bump reaches every machine on its next deploy. When loupe can't reach its
+  main branch, it moves only an extension whose pin came from the copy built
+  into loupe, so an offline start never undoes a newer pin from main. When
+  the move fails to fetch or build, loupe runs the
+  binary it already has, keeps the recorded commit, and the next start tries
+  again. The extension's `note` in `ext list` says why. It is `failed` only
+  when there is no binary to run.
+- **`ext add` again fails:** the command reports the error and the
+  installed copy runs on. If loupe had already stopped it to swap in the new
+  one, it starts again, and its `note` says why.
+- **loupe stops:** each extension gets SIGTERM, then SIGKILL after 10 s,
+  before loupe's HTTP server closes, so its own DELETE still reaches loupe.
+  An extension runs in a process group of its own, so when loupe is killed
+  without a shutdown the extension outlives it; the next start finds it from
+  the pid file and stops it if its executable is the recorded binary.
+
+`GET /api/extensions` lists them under `managed`, with each one's state
+(`building`, `starting`, `running`, `restarting` or `failed`), commit,
+port, log path, last error and note.
+
+### Who may add one
+
+Adding an extension runs code from a repo on this Mac with loupe's token,
+and the environment it sends names the programs that code will run. So
+loupe takes `POST` and `DELETE /api/extensions/managed` only with the
+master token, from a loopback address. A paired session's token gets 403,
+and so does the master token from a phone or another host.
+
+The loopback check trusts the connection's address. A reverse proxy on this
+Mac, such as `tailscale serve` in front of loupe, makes every caller it
+forwards look local, and then the master token alone is enough.

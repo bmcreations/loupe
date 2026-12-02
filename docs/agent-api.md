@@ -66,6 +66,7 @@ Common refusals on routes that change a device:
 | `DELETE /api/flags` | Delete one flag by `?id=`, or every flag on a `?target=` |
 | `GET`, `POST`, `DELETE /api/overlays` | Images and boxes over the video |
 | `GET`, `POST /api/extensions` | Extension registry and proxy |
+| `POST`, `DELETE /api/extensions/managed` | Add or remove an extension loupe runs itself |
 | `GET`, `POST`, `DELETE /api/claims` | Claims |
 | `POST /api/devices/handsoff` | Hands-off marker |
 | `POST /api/control/release` | A viewer hands the target back before its hold runs out |
@@ -1411,7 +1412,36 @@ re-registers on a timer. `GET` lists them.
 `Authorization` and `Cookie` headers and the `token` query parameter removed,
 so a client reads it with loupe's token alone. An extension that does not answer gets 502
 and drops out of the list. [extensions.md](extensions.md) is the contract for
-writing one.
+writing one. `X-Loupe-Cwd`, which `loupe ext call` sets to the directory it
+runs in, passes through unchanged.
+
+`GET` adds `managed` when loupe runs extensions itself: one entry per
+extension with `name`, `official`, `url` (for an unofficial one), `ref`,
+`commit`, `port`, `state` (`building`, `starting`, `running`, `restarting`
+or `failed`), `pid`, `log`, `lastError` and `note`. A managed extension
+registers like any other, so it is in the main list too while it runs.
+
+### `/api/extensions/managed`
+
+`POST {name?, url?, ref?, env?}` fetches, builds and starts an extension, and
+answers once it has registered, which can take minutes on a first build.
+`name` alone comes from loupe's index; `url` adds a repo the index doesn't
+list. `env` takes only `JAVA_HOME`, `ANDROID_HOME`, `ANDROID_SDK_ROOT`,
+`ANDROID_NDK_HOME` and `PATH`. `DELETE ?name=` stops one and deletes its
+copy. Managed extensions in [extensions.md](extensions.md) has the rest.
+
+Both take only the master token, from a loopback address.
+
+| Status | When |
+|---|---|
+| 200 | `POST` answers the extension's status, as in `managed`; `DELETE` answers `{"ok": true}` |
+| 400 | A bad body, name, URL or ref, or an `env` name outside the list |
+| 403 | A session token, or the master token from another host |
+| 404 | `POST`: a name the index doesn't list, with the ones it does in `names`. `DELETE`: a name loupe doesn't manage |
+| 409 | `POST`: the name is registered from somewhere other than loupe's copy |
+| 500 | `DELETE`: stopping it, updating loupe's record or deleting its directory failed |
+| 502 | `POST`: the fetch, build or start failed |
+| 503 | loupe is shutting down, or manages no extensions |
 
 ## Claims and the human hold
 

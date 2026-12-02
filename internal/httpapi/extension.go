@@ -47,6 +47,11 @@ var proxySecretPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{32,128}$`)
 // passed on.
 const proxySecretHeader = "X-Loupe-Proxy-Secret"
 
+// HeaderCwd is the caller's working directory, which `loupe ext call` sends
+// so an extension can resolve a relative path the way the caller's shell
+// would. loupe passes it through unread.
+const HeaderCwd = "X-Loupe-Cwd"
+
 // ExtensionRequest is POST /api/extensions's body.
 type ExtensionRequest struct {
 	// Name is the path segment clients reach it under, /api/ext/{name}/.

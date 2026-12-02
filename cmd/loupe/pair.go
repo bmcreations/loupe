@@ -52,17 +52,46 @@ func newAdminClient(rawURL, tokenFlag string) (*adminClient, error) {
 // do sends a request and decodes a 2xx JSON answer into out, which may be
 // nil. A non-2xx answer is an error carrying the server's message.
 func (c *adminClient) do(method, path string, body, out any) error {
+	status, raw, err := c.exchange(method, path, body)
+	if err != nil {
+		return err
+	}
+	if unsupported(status, path, raw) {
+		return errors.New("this server does not support pairing; update it")
+	}
+	if status/100 != 2 {
+		var e httpapi.ErrorResponse
+		if json.Unmarshal(raw, &e) == nil && e.Error != "" {
+			return fmt.Errorf("%s %s: %d: %s", method, path, status, e.Error)
+		}
+		return fmt.Errorf("%s %s: %d: %s", method, path, status, strings.TrimSpace(string(raw)))
+	}
+	if out != nil && len(raw) > 0 {
+		return json.Unmarshal(raw, out)
+	}
+	return nil
+}
+
+// unsupported reports whether an answer is a 404 from a server that has no
+// such route, rather than one of the route's own 404s, which carry an error.
+func unsupported(status int, path string, raw []byte) bool {
+	return status == http.StatusNotFound && strings.HasPrefix(path, "/api/") && !bytes.Contains(raw, []byte(`"error"`))
+}
+
+// exchange sends a request with the master token and answers the status and
+// up to 1 MiB of the body.
+func (c *adminClient) exchange(method, path string, body any) (int, []byte, error) {
 	var rd io.Reader
 	if body != nil {
 		b, err := json.Marshal(body)
 		if err != nil {
-			return err
+			return 0, nil, err
 		}
 		rd = bytes.NewReader(b)
 	}
 	req, err := http.NewRequest(method, c.base.String()+path, rd)
 	if err != nil {
-		return err
+		return 0, nil, err
 	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
@@ -73,29 +102,16 @@ func (c *adminClient) do(method, path string, body, out any) error {
 	if err != nil {
 		if mcpserver.PlainHTTPAnswered(c.base, err) {
 			c.base.Scheme = "http"
-			return c.do(method, path, body, out)
+			return c.exchange(method, path, body)
 		}
-		return err
+		return 0, nil, err
 	}
 	defer resp.Body.Close()
 	if resp.TLS != nil && len(resp.TLS.PeerCertificates) > 0 && len(resp.TLS.PeerCertificates[0].DNSNames) > 0 {
 		c.certName = resp.TLS.PeerCertificates[0].DNSNames[0]
 	}
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if resp.StatusCode == http.StatusNotFound && strings.HasPrefix(path, "/api/") && !bytes.Contains(raw, []byte(`"error"`)) {
-		return errors.New("this server does not support pairing; update it")
-	}
-	if resp.StatusCode/100 != 2 {
-		var e httpapi.ErrorResponse
-		if json.Unmarshal(raw, &e) == nil && e.Error != "" {
-			return fmt.Errorf("%s %s: %d: %s", method, path, resp.StatusCode, e.Error)
-		}
-		return fmt.Errorf("%s %s: %d: %s", method, path, resp.StatusCode, strings.TrimSpace(string(raw)))
-	}
-	if out != nil && len(raw) > 0 {
-		return json.Unmarshal(raw, out)
-	}
-	return nil
+	return resp.StatusCode, raw, nil
 }
 
 type stringList []string

@@ -204,6 +204,14 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == "sessions" {
 		os.Exit(runSessions(os.Args[2:]))
 	}
+	// `loupe ext add` and `loupe ext remove` take the master token too: they
+	// change what loupe runs on this Mac.
+	if len(os.Args) > 2 && os.Args[1] == "ext" && os.Args[2] == "add" {
+		os.Exit(runExtAdd(os.Args[3:]))
+	}
+	if len(os.Args) > 2 && os.Args[1] == "ext" && os.Args[2] == "remove" {
+		os.Exit(runExtRemove(os.Args[3:]))
+	}
 	// Anything else that is not a flag is a CLI command against a running
 	// server. An unknown word is an error: flag.Parse would stop at it and
 	// start a server, ignoring it.
@@ -216,7 +224,7 @@ func main() {
 			cmd, rest, ok := resolveCLICommand(os.Args[1:])
 			if !ok {
 				if name == "ext" {
-					fmt.Fprintf(os.Stderr, "loupe: `loupe ext` takes list or call; `loupe help` lists them\n")
+					fmt.Fprintf(os.Stderr, "loupe: `loupe ext` takes list, call, add or remove; `loupe help` lists them\n")
 				} else {
 					fmt.Fprintf(os.Stderr, "loupe: unknown command %q; `loupe help` lists them\n", name)
 				}

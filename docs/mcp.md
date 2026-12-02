@@ -70,7 +70,10 @@ extension loaded or skipped, and why.
 
 `list_extensions` returns `GET /api/extensions` as the server sends it: each
 registered extension's `name`, `label` and `path`, and `page` when it has
-one. There is no description field. `call_extension` takes `name`, `path`
+one. There is no description field. When loupe runs extensions itself,
+`managed` lists them with their state, commit, port and log path
+([extensions.md](extensions.md), Managed extensions); adding one takes
+`loupe ext add`, not a tool. `call_extension` takes `name`, `path`
 (relative to `/api/ext/{name}/`, with an optional `?query`), `method` (`GET`
 by default, or `POST`, `PUT`, `DELETE`; the proxy routes no `PATCH`) and
 `body` as text, sent as `application/json` when it parses as JSON. It goes

@@ -110,7 +110,10 @@ with the CLI's token and prints the extension's status, content type and body.
 The answer is on stdout whatever the status. `ext call` exits 1 when the
 status is 400 or more, which includes loupe's own 401 for a bad token, 404 for
 a name that isn't registered and 502 for an extension that isn't answering. A
-redirect exits 0.
+redirect exits 0. `ext call` also sends the directory it runs in as
+`X-Loupe-Cwd`, so an extension can resolve a relative path the way the shell
+would. `call_extension` in `loupe mcp` sends none: its directory is wherever
+the MCP server was started, not the agent's.
 
 `screenshot` writes the PNG to `-o`, or to stdout when stdout is a pipe. On
 a terminal without `-o` it refuses rather than print binary. `record frames`
@@ -137,6 +140,35 @@ loupe record start avd:Pixel_10 --duration 10s --path ./out
 later. `clipboard avd:Pixel_10` reads the clipboard and `clipboard avd:Pixel_10
 hello --paste` sets it and pastes. `settings avd:Pixel_10` reads the settings,
 and `--changes '{"darkMode":true}'` writes them under a claim.
+
+## Adding an extension
+
+`ext add` and `ext remove` aren't MCP tools. They have loupe fetch, build
+and run an extension as its child, and stop and delete it:
+
+```sh
+loupe ext add liveswap                            # from loupe's index, at its pin
+loupe ext add liveswap -ref main                  # a branch, tag or commit instead
+loupe ext add -url https://github.com/you/stub    # a repo the index doesn't list
+loupe ext remove liveswap
+```
+
+The name can come before or after the flags. `add` sends `JAVA_HOME`,
+`ANDROID_HOME`, `ANDROID_SDK_ROOT`, `ANDROID_NDK_HOME` and `PATH` from the
+shell, the ones that are set, for the build and the extension to run with.
+A first `add` fetches and builds before it answers, so both commands wait up
+to 10 minutes.
+
+stdout gets the extension's status as JSON: state, commit, port and log
+path. stderr gets `log: <path>`, and for an extension the index doesn't
+list, `not an official extension: <url> at <commit>. It runs on this Mac
+with loupe's token.` An error goes to stderr with exit status 1, and bad
+arguments exit 2.
+
+Both take `-server`/`LOUPE_URL` and `-token`/`LOUPE_TOKEN` as below, but
+the token has to be the master token, sent from this Mac: loupe refuses a
+paired session's token and any other host. Managed extensions in
+[extensions.md](extensions.md) has what loupe does with one.
 
 ## Server, token and identity
 
