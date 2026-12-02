@@ -261,6 +261,8 @@ type harness struct {
 
 	mu   sync.Mutex
 	runs [][]string
+	// build, when set, replaces copySelf as the fake go build.
+	build func(bin string) error
 }
 
 // newHarness sets env, as K=V, for the fake extension and builds a Config
@@ -327,8 +329,12 @@ func (h *harness) manager() *Manager {
 func (h *harness) run(ctx context.Context, dir string, env []string, name string, args ...string) ([]byte, error) {
 	h.mu.Lock()
 	h.runs = append(h.runs, append([]string{filepath.Base(name)}, args...))
+	build := h.build
 	h.mu.Unlock()
 	if filepath.Base(name) == "go" && len(args) == 4 && args[0] == "build" && args[1] == "-o" {
+		if build != nil {
+			return nil, build(args[2])
+		}
 		return nil, copySelf(args[2])
 	}
 	return nil, fmt.Errorf("unexpected command %s %q", name, args)
@@ -762,9 +768,27 @@ func pinHarness(t *testing.T, e Entry) *harness {
 	if err := h.store.Save([]Entry{e}); err != nil {
 		t.Fatal(err)
 	}
-	h.gh.serveTarball(makeTarball(t, paxGlobal,
-		tarEntry{hdr: tar.Header{Typeflag: tar.TypeReg, Name: "bmcreations-liveswap-x/main.go", Mode: 0o644}, body: "package main\n"}))
+	h.gh.serveTarball(liveswapTarball(t))
 	return h
+}
+
+func liveswapTarball(t *testing.T) []byte {
+	return makeTarball(t, paxGlobal,
+		tarEntry{hdr: tar.Header{Typeflag: tar.TypeReg, Name: "bmcreations-liveswap-x/main.go", Mode: 0o644}, body: "package main\n"})
+}
+
+// listed waits for List to hold just name in state, and answers its Status.
+func listed(t *testing.T, m *Manager, name, state string) Status {
+	t.Helper()
+	var st Status
+	waitFor(t, name+" to be "+state, 20*time.Second, func() bool {
+		l := m.List()
+		if len(l) == 1 {
+			st = l[0]
+		}
+		return len(l) == 1 && st.Name == name && st.State == state
+	})
+	return st
 }
 
 func TestStartMovesPinFromRemote(t *testing.T) {
@@ -835,6 +859,123 @@ func TestStartNeverMovesTrackMain(t *testing.T) {
 	}
 	if rep.Argv[0] != h.paths.Bin("liveswap", oldSHA) {
 		t.Fatalf("started %s", rep.Argv[0])
+	}
+}
+
+func TestStartPinMoveFailureRunsInstalledBinary(t *testing.T) {
+	h := pinHarness(t, Entry{Name: "liveswap", Official: true, Track: "pin", Ref: oldSHA, PinFrom: "embedded", Commit: oldSHA})
+	h.gh.serveTarball(nil)
+	m := h.manager()
+	m.Start(context.Background())
+
+	rep := h.waitRegistered("liveswap")
+	if rep.Argv[0] != h.paths.Bin("liveswap", oldSHA) {
+		t.Fatalf("started %s", rep.Argv[0])
+	}
+	st := listed(t, m, "liveswap", "running")
+	if st.Commit != oldSHA || !strings.Contains(st.Note, "moving the pin to "+liveswapRef) || st.LastError != "" {
+		t.Fatalf("List() = %+v", st)
+	}
+	if e := h.stored("liveswap"); e.Ref != oldSHA || e.Commit != oldSHA || e.PinFrom != "embedded" {
+		t.Fatalf("stored %+v", e)
+	}
+
+	// The next start tries the move again, and this time it fetches.
+	m.Shutdown()
+	h.gh.serveTarball(liveswapTarball(t))
+	m = h.manager()
+	m.Start(context.Background())
+	waitFor(t, "liveswap to start at the new pin", 20*time.Second, func() bool {
+		rep, ok := h.reg.report("liveswap")
+		_, reg := h.reg.Registered()["liveswap"]
+		return ok && reg && rep.Argv[0] == h.paths.Bin("liveswap", liveswapRef)
+	})
+	if e := h.stored("liveswap"); e.Ref != liveswapRef || e.Commit != liveswapRef {
+		t.Fatalf("stored %+v after the second start", e)
+	}
+	if st := listed(t, m, "liveswap", "running"); st.Commit != liveswapRef || st.Note != "" {
+		t.Fatalf("List() = %+v after the second start", st)
+	}
+}
+
+func TestStartPinMoveFailureWithoutBinaryFails(t *testing.T) {
+	h := pinHarness(t, Entry{Name: "liveswap", Official: true, Track: "pin", Ref: oldSHA, PinFrom: "embedded", Commit: oldSHA})
+	h.gh.serveTarball(nil)
+	if err := os.Remove(h.paths.Bin("liveswap", oldSHA)); err != nil {
+		t.Fatal(err)
+	}
+	m := h.manager()
+	m.Start(context.Background())
+
+	st := listed(t, m, "liveswap", "failed")
+	if !strings.Contains(st.LastError, "moving the pin to "+liveswapRef) || st.PID != 0 || st.Commit != oldSHA {
+		t.Fatalf("List() = %+v", st)
+	}
+	if pids := h.startPIDs(); len(pids) != 0 {
+		t.Fatalf("started %v", pids)
+	}
+	if e := h.stored("liveswap"); e.Ref != oldSHA || e.Commit != oldSHA {
+		t.Fatalf("stored %+v", e)
+	}
+}
+
+// reAdd installs liveswap at the index's pin, then asks for it at newSHA
+// with build as the fake go build, and answers the first copy's Status and
+// the second Add's error.
+func reAdd(t *testing.T, h *harness, build func(bin string) error) (*Manager, Status, error) {
+	t.Helper()
+	goDir, _ := fakeGo(t)
+	installHelper(t, h.paths.Bin("liveswap", liveswapRef))
+	m := h.manager()
+	first, err := m.Add(context.Background(), AddRequest{Name: "liveswap"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.gh.serveTarball(liveswapTarball(t))
+	h.mu.Lock()
+	h.build = build
+	h.mu.Unlock()
+	_, err = m.Add(context.Background(), AddRequest{Name: "liveswap", Ref: newSHA, Env: map[string]string{"PATH": goDir}})
+	return m, first, err
+}
+
+func TestReAddBuildFailureKeepsOldCopy(t *testing.T) {
+	h := newHarness(t)
+	m, first, err := reAdd(t, h, func(string) error { return errors.New("no JDK") })
+	if err == nil || !strings.Contains(err.Error(), "no JDK") {
+		t.Fatalf("Add = %v, want the build's error", err)
+	}
+	if gone(first.PID) {
+		t.Fatal("the installed copy stopped")
+	}
+	if st := listed(t, m, "liveswap", "running"); st.PID != first.PID || st.Commit != liveswapRef || st.Ref != "pin" {
+		t.Fatalf("List() = %+v, want the first copy %+v", st, first)
+	}
+	if e := h.stored("liveswap"); e.Track != "pin" || e.Commit != liveswapRef {
+		t.Fatalf("stored %+v", e)
+	}
+}
+
+func TestReAddStartFailureRestartsOldCopy(t *testing.T) {
+	h := newHarness(t)
+	m, first, err := reAdd(t, h, func(bin string) error {
+		return os.WriteFile(bin, []byte("#!/bin/sh\necho no JDK >&2\nexit 1\n"), 0o755)
+	})
+	if err == nil || !strings.Contains(err.Error(), "exited before it registered") || !strings.Contains(err.Error(), "no JDK") {
+		t.Fatalf("Add = %v, want the new copy's exit", err)
+	}
+	waitGone(t, "the first copy", first.PID)
+	waitFor(t, "the installed copy to run again", 20*time.Second, func() bool {
+		rep, ok := h.reg.report("liveswap")
+		u, reg := h.reg.Registered()["liveswap"]
+		return ok && reg && rep.PID != first.PID && rep.Argv[0] == h.paths.Bin("liveswap", liveswapRef) && urlPort(u) == first.Port
+	})
+	st := listed(t, m, "liveswap", "running")
+	if st.Commit != liveswapRef || st.Ref != "pin" || st.Port != first.Port || !strings.Contains(st.Note, "ext add failed") {
+		t.Fatalf("List() = %+v", st)
+	}
+	if e := h.stored("liveswap"); e.Track != "pin" || e.Commit != liveswapRef {
+		t.Fatalf("stored %+v", e)
 	}
 }
 

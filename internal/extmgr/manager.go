@@ -79,6 +79,9 @@ type Status struct {
 	PID       int    `json:"pid,omitempty"`
 	Log       string `json:"log"`
 	LastError string `json:"lastError,omitempty"`
+	// Note says why it runs the commit it does rather than the one last
+	// asked for: a pin move at start, or an ext add, that failed.
+	Note string `json:"note,omitempty"`
 }
 
 // ErrNotManaged is Remove's answer for a name loupe doesn't manage.
@@ -120,6 +123,7 @@ type ext struct {
 	entry        *Entry
 	state        string
 	lastErr      string
+	note         string
 	pid          int
 	sup          *supervisor
 	startPending bool
@@ -174,7 +178,9 @@ func New(cfg Config) *Manager {
 // a copy an earlier loupe left running. A pinned official extension moves
 // to the index's ref first: the index on loupe's main when it loads, else
 // the embedded one, but only if the pin came from the embedded index, so
-// an offline start never moves a pin back.
+// an offline start never moves a pin back. When the move fails and the
+// installed binary is there, that binary starts, its Status.Note says why,
+// and the next Start tries the move again.
 func (m *Manager) Start(ctx context.Context) {
 	entries, err := m.loadStore()
 	if err != nil {
@@ -226,7 +232,7 @@ func (m *Manager) startOne(ctx context.Context, x *ext, e Entry, idx func() (map
 		return // an Add or Remove got there first
 	}
 	m.killStale(e.Name)
-	ne, err := m.prepare(ctx, x, e, idx)
+	ne, note, err := m.prepare(ctx, x, e, idx)
 	var p *proc
 	if err == nil {
 		m.deregisterAt(ne.Name, ne.Port)
@@ -235,41 +241,34 @@ func (m *Manager) startOne(ctx context.Context, x *ext, e Entry, idx func() (map
 	if err != nil {
 		m.cfg.Logf("extensions: %s: %v", e.Name, err)
 		m.mu.Lock()
-		x.entry, x.state, x.lastErr, x.pid = &e, "failed", err.Error(), 0
+		x.entry, x.state, x.lastErr, x.note, x.pid = &e, "failed", err.Error(), "", 0
 		m.mu.Unlock()
 		return
 	}
-	m.supervise(x, ne, p, "starting")
+	m.supervise(x, ne, p, "starting", note)
 	if err := Prune(m.cfg.Paths, ne.Name, ne.Commit); err != nil {
 		m.cfg.Logf("extensions: %s: %v", ne.Name, err)
 	}
 }
 
 // prepare answers the entry to start, with its binary built: e, or e moved
-// to the index's ref when its pin moved.
-func (m *Manager) prepare(ctx context.Context, x *ext, e Entry, idx func() (map[string]IndexEntry, bool)) (Entry, error) {
+// to the index's ref when its pin moved. When the move fails and e's binary
+// is there, it answers e and the failure as a note.
+func (m *Manager) prepare(ctx context.Context, x *ext, e Entry, idx func() (map[string]IndexEntry, bool)) (Entry, string, error) {
 	fe := m.fetcher(envList(e.Env))
 	if e.Official && e.Track == "pin" {
 		cur, remote := idx()
 		if ie, ok := cur[e.Name]; ok && ie.Ref != e.Ref && (remote || e.PinFrom == "embedded") {
-			src := Source{Name: e.Name, URL: ie.URL, Ref: ie.Ref, Official: true, Port: ie.Port}
-			sha, err := fe.Resolve(ctx, src)
-			if err != nil {
-				return Entry{}, fmt.Errorf("moving the pin to %s: %w", ie.Ref, err)
+			ne, err := m.movePin(ctx, x, fe, e, ie, remote)
+			if err == nil {
+				return ne, "", nil
 			}
-			ne := e
-			ne.Ref, ne.Commit, ne.PinFrom = ie.Ref, sha, "embedded"
-			if remote {
-				ne.PinFrom = "remote"
+			err = fmt.Errorf("moving the pin to %s: %w", ie.Ref, err)
+			if !isFile(m.cfg.Paths.Bin(e.Name, e.Commit)) {
+				return Entry{}, "", err
 			}
-			if err := m.ensureBuilt(ctx, x, fe, src, ne); err != nil {
-				return Entry{}, fmt.Errorf("moving the pin to %s: %w", ie.Ref, err)
-			}
-			if err := m.updateStore(ne); err != nil {
-				return Entry{}, err
-			}
-			m.cfg.Logf("extensions: %s moved from %s to %s", e.Name, sha12(e.Commit), sha12(sha))
-			return ne, nil
+			m.cfg.Logf("extensions: %s: %v; starting %s, as installed", e.Name, err, sha12(e.Commit))
+			return e, firstLine(err.Error()), nil
 		}
 	}
 	src := Source{Name: e.Name, URL: e.URL, Ref: e.Ref, Official: e.Official}
@@ -277,15 +276,39 @@ func (m *Manager) prepare(ctx context.Context, x *ext, e Entry, idx func() (map[
 		cur, _ := idx()
 		ie, ok := cur[e.Name]
 		if !ok {
-			return Entry{}, fmt.Errorf("%s is not in loupe's index any more, and its binary is gone", e.Name)
+			return Entry{}, "", fmt.Errorf("%s is not in loupe's index any more, and its binary is gone", e.Name)
 		}
 		src.URL = ie.URL
 	}
-	return e, m.ensureBuilt(ctx, x, fe, src, e)
+	return e, "", m.ensureBuilt(ctx, x, fe, src, e)
+}
+
+// movePin fetches and builds e at ie's ref and records it.
+func (m *Manager) movePin(ctx context.Context, x *ext, fe *Fetcher, e Entry, ie IndexEntry, remote bool) (Entry, error) {
+	src := Source{Name: e.Name, URL: ie.URL, Ref: ie.Ref, Official: true, Port: ie.Port}
+	sha, err := fe.Resolve(ctx, src)
+	if err != nil {
+		return Entry{}, err
+	}
+	ne := e
+	ne.Ref, ne.Commit, ne.PinFrom = ie.Ref, sha, "embedded"
+	if remote {
+		ne.PinFrom = "remote"
+	}
+	if err := m.ensureBuilt(ctx, x, fe, src, ne); err != nil {
+		return Entry{}, err
+	}
+	if err := m.updateStore(ne); err != nil {
+		return Entry{}, err
+	}
+	m.cfg.Logf("extensions: %s moved from %s to %s", e.Name, sha12(e.Commit), sha12(sha))
+	return ne, nil
 }
 
 // Add installs an extension, or reinstalls one, and answers once it has
-// registered. The copy it starts outlives ctx.
+// registered. The copy it starts outlives ctx. When a reinstall fails, the
+// installed copy runs on, or runs again if Add had stopped it, and Add still
+// answers the error.
 func (m *Manager) Add(ctx context.Context, req AddRequest) (st Status, err error) {
 	ctx, cancel := m.merge(ctx)
 	defer cancel()
@@ -314,19 +337,10 @@ func (m *Manager) Add(ctx context.Context, req AddRequest) (st Status, err error
 		prev = old
 	}
 	m.mu.Unlock()
+	stopped := false // whether this Add stopped a running copy
 	defer func() {
-		if err == nil {
-			return
-		}
-		m.mu.Lock()
-		defer m.mu.Unlock()
-		switch {
-		case x.sup != nil:
-			// It failed before the running copy was stopped; that copy runs on.
-		case prev != nil:
-			x.entry, x.state, x.lastErr, x.pid = prev, "failed", err.Error(), 0
-		case m.exts[src.Name] == x:
-			delete(m.exts, src.Name)
+		if err != nil {
+			m.afterFailedAdd(x, src.Name, prev, stopped, err)
 		}
 	}()
 
@@ -355,11 +369,11 @@ func (m *Manager) Add(ctx context.Context, req AddRequest) (st Status, err error
 		return Status{}, err
 	}
 
-	m.stopSupervisor(x)
+	stopped = m.stopSupervisor(x)
 	m.killStale(e.Name)
 	m.mu.Lock()
 	ec := e
-	x.entry, x.state, x.lastErr, x.pid = &ec, "starting", "", 0
+	x.entry, x.state, x.lastErr, x.note, x.pid = &ec, "starting", "", "", 0
 	m.mu.Unlock()
 	// Names already at the port aren't this copy registering under another
 	// name: they are what the last copy left, and expire on their own.
@@ -388,7 +402,38 @@ func (m *Manager) Add(ctx context.Context, req AddRequest) (st Status, err error
 	if err := Prune(m.cfg.Paths, e.Name, e.Commit); err != nil {
 		m.cfg.Logf("extensions: %s: %v", e.Name, err)
 	}
-	return m.supervise(x, e, p, "running"), nil
+	return m.supervise(x, e, p, "running", ""), nil
+}
+
+// afterFailedAdd settles x after Add failed with err; x's op is held. A copy
+// still running runs on. If Add stopped the running copy, the stored copy
+// starts again when its binary is there; else it shows as failed. A fresh
+// install leaves nothing.
+func (m *Manager) afterFailedAdd(x *ext, name string, prev *Entry, stopped bool, err error) {
+	m.mu.Lock()
+	running, closed := x.sup != nil, m.closed
+	m.mu.Unlock()
+	if running {
+		return
+	}
+	if prev == nil {
+		m.forget(name, x)
+		return
+	}
+	note := "ext add failed: " + firstLine(err.Error())
+	if stored, serr := m.storedEntry(name); stopped && serr == nil && stored != nil && !closed && isFile(m.cfg.Paths.Bin(name, stored.Commit)) {
+		m.deregisterAt(name, stored.Port)
+		p, perr := m.spawn(*stored)
+		if perr == nil {
+			m.cfg.Logf("extensions: %s: %s; starting %s again", name, note, sha12(stored.Commit))
+			m.supervise(x, *stored, p, "starting", note)
+			return
+		}
+		m.cfg.Logf("extensions: %s: %v", name, perr)
+	}
+	m.mu.Lock()
+	x.entry, x.state, x.lastErr, x.note, x.pid = prev, "failed", err.Error(), "", 0
+	m.mu.Unlock()
 }
 
 // Remove stops name, drops its registration and deletes its directory.
@@ -457,7 +502,7 @@ func (m *Manager) Shutdown() {
 func (m *Manager) status(x *ext, reg map[string]string) Status {
 	e := x.entry
 	st := Status{Name: e.Name, Official: e.Official, URL: e.URL, Ref: e.Track, Commit: e.Commit, Port: e.Port,
-		State: x.state, PID: x.pid, Log: m.cfg.Paths.Log(e.Name), LastError: x.lastErr}
+		State: x.state, PID: x.pid, Log: m.cfg.Paths.Log(e.Name), LastError: x.lastErr, Note: x.note}
 	if st.State == "starting" && urlPort(reg[e.Name]) == e.Port {
 		st.State = "running"
 	}
@@ -531,7 +576,7 @@ func (m *Manager) ensureBuilt(ctx context.Context, x *ext, fe *Fetcher, src Sour
 	m.mu.Lock()
 	if x.sup == nil {
 		ec := e
-		x.entry, x.state, x.lastErr, x.pid = &ec, "building", "", 0
+		x.entry, x.state, x.lastErr, x.note, x.pid = &ec, "building", "", "", 0
 	}
 	m.mu.Unlock()
 	dir := m.cfg.Paths.Src(e.Name, e.Commit)
@@ -677,13 +722,13 @@ func (m *Manager) awaitRegistration(ctx context.Context, e Entry, p *proc, ignor
 
 // supervise records p as x's running copy and restarts it each time it
 // exits, until the Manager shuts down or x's supervisor is stopped. It
-// answers x's status as it sets it.
-func (m *Manager) supervise(x *ext, e Entry, p *proc, state string) Status {
+// answers x's status as it sets it. note lasts as long as this supervisor.
+func (m *Manager) supervise(x *ext, e Entry, p *proc, state, note string) Status {
 	ctx, cancel := context.WithCancel(m.ctx)
 	sup := &supervisor{cancel: cancel, done: make(chan struct{})}
 	m.mu.Lock()
 	ec := e
-	x.entry, x.sup, x.pid, x.state, x.lastErr = &ec, sup, p.pid, state, ""
+	x.entry, x.sup, x.pid, x.state, x.lastErr, x.note = &ec, sup, p.pid, state, "", note
 	st := m.status(x, nil)
 	m.wg.Add(1)
 	m.mu.Unlock()
@@ -740,17 +785,19 @@ func (m *Manager) setState(x *ext, sup *supervisor, state, lastErr string, pid i
 	}
 }
 
-// stopSupervisor stops x's running copy and waits for it.
-func (m *Manager) stopSupervisor(x *ext) {
+// stopSupervisor stops x's running copy and waits for it. It reports
+// whether there was one.
+func (m *Manager) stopSupervisor(x *ext) bool {
 	m.mu.Lock()
 	sup := x.sup
 	x.sup = nil
 	m.mu.Unlock()
 	if sup == nil {
-		return
+		return false
 	}
 	sup.cancel()
 	<-sup.done
+	return true
 }
 
 // stopProc stops p's whole process group: SIGTERM, then SIGKILL after
@@ -881,6 +928,11 @@ func (p *proc) tail() string {
 	from := min(max(p.logStart, fi.Size()-256<<10), fi.Size())
 	b, _ := io.ReadAll(io.NewSectionReader(f, from, fi.Size()-from))
 	return lastLines(b, tailLines)
+}
+
+func firstLine(s string) string {
+	line, _, _ := strings.Cut(s, "\n")
+	return line
 }
 
 func exitText(err error) string {
