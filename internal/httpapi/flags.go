@@ -60,6 +60,14 @@ var activeWindow = 15 * time.Minute
 // when the server fails to answer.
 var listenerGrace = 5 * time.Second
 
+// flagCaptureTimeout bounds a flag's start capture, which runs after the
+// post has answered. captureFlag's own reads give up sooner.
+const flagCaptureTimeout = 20 * time.Second
+
+// flagReadWait is how long GET /api/flags?id= and the start screenshot wait
+// for a flag's start capture before answering without it.
+var flagReadWait = 5 * time.Second
+
 // FlagRequest is POST /api/flags's body.
 type FlagRequest struct {
 	// Note is what the person typed, if anything.
@@ -140,13 +148,18 @@ type FlagEvent struct {
 type FlagSnapshot struct {
 	T int64 `json:"t"` // unix milliseconds
 	// Screenshot is the path of the PNG, the region outlined in red;
-	// empty when the capture failed, and ScreenshotError says why.
+	// empty while Pending, or when the capture failed, and ScreenshotError
+	// says why.
 	Screenshot      string `json:"screenshot,omitempty"`
 	ScreenshotError string `json:"screenshotError,omitempty"`
 	// UI is the interactive tree, as /api/ui?interactive=1 returns it. Only
 	// GET /api/flags?id= carries it; a list leaves it out.
 	UI      []*target.Node `json:"ui,omitempty"`
 	UIError string         `json:"uiError,omitempty"`
+	// Pending is true on a start screen still being captured. A flag is
+	// stored and announced before its screen is captured, which can take
+	// seconds; the screenshot and tree arrive with a later revision.
+	Pending bool `json:"pending,omitempty"`
 }
 
 // Flag is one flag as the API returns it.
@@ -212,6 +225,9 @@ type storedFlag struct {
 	// poster is the caller key that posted it, left out when an
 	// interrupt's end picks again.
 	poster string
+	// captured is closed once the start capture is attached; nil when there
+	// is none to wait for.
+	captured chan struct{}
 }
 
 // interruptGate is an interrupt its agent has yet to read. gate is the
@@ -312,7 +328,7 @@ func (st *flagStore) read(id uint64, key string) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	f := st.get(id)
-	if f == nil || f.Kind != FlagInterrupt || f.Watching {
+	if f == nil || f.Kind != FlagInterrupt || f.Watching || f.End == nil {
 		return
 	}
 	if g, ok := st.interrupts[f.Target]; ok && g.id == id && (g.gate == "" || g.gate == key) {
@@ -467,6 +483,46 @@ func (st *flagStore) add(f *storedFlag, gate *string) {
 		st.flags = st.flags[1:]
 	}
 	st.bumpLocked(f)
+}
+
+// attachStart records flag id's start capture and wakes waiters. A flag
+// deleted meanwhile stays gone.
+func (st *flagStore) attachStart(id uint64, snap FlagSnapshot, shot []byte) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	f := st.get(id)
+	if f == nil {
+		return
+	}
+	// The flag's time stays the post's, so it does not move between the
+	// revision that announced it and this one.
+	snap.T = f.Start.T
+	f.Start = snap
+	f.shots[0] = shot
+	if shot != nil {
+		f.Start.Screenshot = flagShotPath(f, 0)
+	}
+	st.bumpLocked(f)
+}
+
+// awaitStart waits for flag id's start capture, up to d or until ctx ends.
+func (st *flagStore) awaitStart(ctx context.Context, id uint64, d time.Duration) {
+	st.mu.Lock()
+	var captured chan struct{}
+	if f := st.get(id); f != nil {
+		captured = f.captured
+	}
+	st.mu.Unlock()
+	if captured == nil {
+		return
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-captured:
+	case <-t.C:
+	case <-ctx.Done():
+	}
 }
 
 func (st *flagStore) get(id uint64) *storedFlag {
@@ -703,30 +759,51 @@ func (s *Server) handleFlags(w http.ResponseWriter, r *http.Request) {
 	if req.Region != nil && f.Width > 0 {
 		f.Region = regionPixels(req.Region, f.Width, f.Height)
 	}
-	f.Start, f.shots[0] = captureFlag(ctx, t, req.Region)
-
-	if f.Watching {
+	watching := f.Watching
+	if watching {
 		if sess, ok := s.mgr.Session(t.ID()); ok {
 			page := sess.EventsSince(^uint64(0))
 			f.session, f.startSeq = page.Session, page.Latest
 		}
 	}
+
+	// Stored, and long-polls answered, before the screen is captured, which
+	// takes seconds on a slow device: the agent hears of the flag at once.
+	// The capture lands as a later revision, which loupe mcp does not push
+	// again, and reading the flag waits for it. An interrupt's gate goes up
+	// here too, so the agent stops before the capture rather than after.
+	f.Start = FlagSnapshot{T: time.Now().UnixMilli(), Pending: true}
+	captured := make(chan struct{})
+	f.captured = captured
 	if interrupt {
 		s.flags.add(f, &gate)
 	} else {
 		s.flags.add(f, nil)
 	}
-	if f.Watching {
-		id := f.ID
+	id := f.ID
+	if watching {
+		s.flags.mu.Lock()
 		f.timer = time.AfterFunc(maxWatch, func() { s.endFlag(context.Background(), nil, id) })
+		s.flags.mu.Unlock()
 	}
 	s.traceAgent(r, t.ID(), "flag", nil)
-	if !f.Watching {
-		s.deliverFlag(f.ID)
-	}
-	v := s.flagView(f.ID)
+
+	// The request ends with this answer, so the capture keeps only its values,
+	// such as a peer read's caller.
+	cctx, cancelCapture := context.WithTimeout(context.WithoutCancel(ctx), flagCaptureTimeout)
+	go func() {
+		defer cancelCapture()
+		snap, shot := captureFlag(cctx, t, req.Region)
+		s.flags.attachStart(id, snap, shot)
+		close(captured)
+		if !watching {
+			// A T3 thread, command or webhook gets the screenshot too.
+			s.deliverFlag(id)
+		}
+	}()
+	v := s.flagView(id)
 	if v == nil {
-		writeJSON(w, http.StatusNotFound, ErrorResponse{Error: fmt.Sprintf("flag %d was deleted as it was made", f.ID)})
+		writeJSON(w, http.StatusNotFound, ErrorResponse{Error: fmt.Sprintf("flag %d was deleted as it was made", id)})
 		return
 	}
 	writeJSON(w, http.StatusOK, v)
@@ -740,14 +817,20 @@ func (s *Server) listFlags(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: "id must be a flag id"})
 			return
 		}
+		// A person's app names its viewer; its reads, such as watching a
+		// delivery, are not the agent catching up on an interrupt, and do
+		// not wait. The agent reads a flag as soon as it hears of it, which
+		// can be before its screen is captured: wait for that a while.
+		viewer := r.Header.Get(HeaderViewer) != ""
+		if !viewer {
+			s.flags.awaitStart(r.Context(), id, flagReadWait)
+		}
 		f := s.flagView(id)
 		if f == nil {
 			writeJSON(w, http.StatusNotFound, ErrorResponse{Error: fmt.Sprintf("no flag %d; the server keeps the last %d", id, maxFlags)})
 			return
 		}
-		// A person's app names its viewer; its reads, such as watching a
-		// delivery, are not the agent catching up on an interrupt.
-		if r.Header.Get(HeaderViewer) == "" {
+		if !viewer {
 			s.flags.read(id, callerKey(agentName(r.Header.Get(HeaderAgent)), agentName(r.Header.Get(HeaderSession))))
 		}
 		writeJSON(w, http.StatusOK, f)
@@ -941,6 +1024,10 @@ func (s *Server) handleFlagEnd(w http.ResponseWriter, r *http.Request) {
 // endFlag closes flag id's watch, capturing the screen again and the
 // person's input since it began. r is nil when maxWatch ends it.
 func (s *Server) endFlag(ctx context.Context, r *http.Request, id uint64) (*Flag, int, string) {
+	// An end while the start is still captured waits for it: an interrupt's
+	// hold stays pinned through it, the two captures do not overlap, and
+	// what is delivered carries both screens.
+	s.flags.awaitStart(ctx, id, flagCaptureTimeout)
 	s.flags.mu.Lock()
 	f := s.flags.get(id)
 	if f == nil {
@@ -1037,14 +1124,23 @@ func (s *Server) handleFlagShot(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: "which is start or end"})
 		return
 	}
+	if which == 0 {
+		s.flags.awaitStart(r.Context(), id, flagReadWait)
+	}
 	s.flags.mu.Lock()
 	var shot []byte
+	pending := false
 	if f := s.flags.get(id); f != nil {
 		shot = f.shots[which]
+		pending = which == 0 && f.Start.Pending
 	}
 	s.flags.mu.Unlock()
 	if shot == nil {
-		writeJSON(w, http.StatusNotFound, ErrorResponse{Error: "no such screenshot"})
+		msg := "no such screenshot"
+		if pending {
+			msg = "the start screenshot is still pending: the device is slow to capture it; try again shortly"
+		}
+		writeJSON(w, http.StatusNotFound, ErrorResponse{Error: msg})
 		return
 	}
 	w.Header().Set("Content-Type", "image/png")

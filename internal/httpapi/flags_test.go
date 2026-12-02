@@ -80,6 +80,9 @@ func TestFlagKeepsTheScreenAndTheRegionInDevicePixels(t *testing.T) {
 	if f.Region == nil || *f.Region != (FlagRect{X: 10, Y: 50, Width: 40, Height: 50}) {
 		t.Errorf("region = %+v, want 10,50 40x50", f.Region)
 	}
+	// The screen is captured after the post answers; reading the flag waits
+	// for it.
+	f = decodeFlag(t, serveOn(s, http.MethodGet, "/api/flags?id=1", "", nil).Body.Bytes())
 	if len(f.Start.UI) != 1 || f.Start.UI[0].Text != "Send" {
 		t.Errorf("ui = %+v", f.Start.UI)
 	}
@@ -119,15 +122,19 @@ func TestFlagRefusesABadRegion(t *testing.T) {
 
 func TestFlagListLeavesOutTheTreeAndFiltersByRevision(t *testing.T) {
 	s, _ := newFlagServer(t)
+	// Each flag is revised twice: stored, then its screen captured. Reading
+	// one waits for its capture, so flag 1's revisions come before flag 2's.
 	serveOn(s, http.MethodPost, "/api/flags?target=dev1", `{"note":"one"}`, nil)
+	serveOn(s, http.MethodGet, "/api/flags?id=1", "", nil)
 	serveOn(s, http.MethodPost, "/api/flags?target=dev1", `{"note":"two"}`, nil)
+	serveOn(s, http.MethodGet, "/api/flags?id=2", "", nil)
 
 	var list FlagsResponse
-	w := serveOn(s, http.MethodGet, "/api/flags?after=1", "", nil)
+	w := serveOn(s, http.MethodGet, "/api/flags?after=2", "", nil)
 	if err := json.Unmarshal(w.Body.Bytes(), &list); err != nil {
 		t.Fatal(err)
 	}
-	if list.Rev != 2 || len(list.Flags) != 1 || list.Flags[0].Note != "two" || list.Flags[0].Start.UI != nil {
+	if list.Rev != 4 || len(list.Flags) != 1 || list.Flags[0].Note != "two" || list.Flags[0].Start.UI != nil {
 		t.Errorf("list = %+v", list)
 	}
 
@@ -169,12 +176,13 @@ func TestFlagWatchEndsWithASecondScreen(t *testing.T) {
 		t.Fatalf("end status = %d: %s", w.Code, w.Body)
 	}
 	f = decodeFlag(t, w.Body.Bytes())
-	if f.Watching || f.End == nil || f.End.Screenshot != "/api/flags/shot?id=1&which=end" || f.Rev != 2 {
+	// Revisions: stored, start captured (the end waits for it), ended.
+	if f.Watching || f.End == nil || f.End.Screenshot != "/api/flags/shot?id=1&which=end" || f.Rev != 3 {
 		t.Errorf("ended flag = %+v", f)
 	}
 	// Ending again changes nothing.
 	again := decodeFlag(t, serveOn(s, http.MethodPost, "/api/flags/end?id=1", "", nil).Body.Bytes())
-	if again.Rev != 2 {
+	if again.Rev != 3 {
 		t.Errorf("second end moved rev to %d", again.Rev)
 	}
 }
