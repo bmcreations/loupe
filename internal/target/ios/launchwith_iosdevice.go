@@ -17,6 +17,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -593,6 +594,10 @@ func (d *Device) launchFileSrc(ctx context.Context, bundle, src string) (string,
 // cache.
 const signedCacheAge = 30 * 24 * time.Hour
 
+// signedCacheMu keeps one launch's prune from removing a copy another
+// launch has just found.
+var signedCacheMu sync.Mutex
+
 // signedCopy is src signed by identity, kept in loupe's cache by src's
 // content, team and identity: a new identity for the same team, after a
 // certificate is renewed or revoked, signs a new copy. The copy is renamed
@@ -617,12 +622,18 @@ func signedCopy(ctx context.Context, src, team, identity string) (string, error)
 		return "", err
 	}
 	dst := filepath.Join(dir, hex.EncodeToString(h.Sum(nil))[:32]+"-"+team+"-"+identity[:min(8, len(identity))])
-	if _, err := os.Stat(dst); err == nil {
-		now := time.Now()
-		os.Chtimes(dst, now, now)
+	// Marking the copy used is the lookup: a copy that is gone fails it and
+	// is signed again.
+	signedCacheMu.Lock()
+	now := time.Now()
+	hit := os.Chtimes(dst, now, now) == nil
+	if !hit {
+		pruneSignedCache(dir, now.Add(-signedCacheAge))
+	}
+	signedCacheMu.Unlock()
+	if hit {
 		return dst, nil
 	}
-	pruneSignedCache(dir, time.Now().Add(-signedCacheAge))
 	tmp, err := os.CreateTemp(dir, "signing-")
 	if err != nil {
 		return "", err
