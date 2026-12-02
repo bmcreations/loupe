@@ -58,6 +58,7 @@ Common refusals on routes that change a device:
 | `GET`, `PUT`, `DELETE /api/presets`, `POST /api/presets/apply` | Named groups of device settings |
 | `GET`, `POST /api/clipboard` | Device clipboard |
 | `GET`, `POST /api/clipboard/shared` | Shared clipboard |
+| `GET`, `POST`, `DELETE /api/record` and `/api/record/{id}` | Screen recording to MP4 ([recording.md](recording.md)) |
 | `GET /api/handoff` | Link that moves a session to another browser |
 | `GET /api/lan` | Addresses on the local network, and the key to check there |
 | `GET /api/version` | The running server's version |

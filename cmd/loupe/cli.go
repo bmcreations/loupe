@@ -64,7 +64,23 @@ var cliCommands = []cliCommand{
 	{"feedback", "submit_feedback", []string{"title"}},
 	{"ext list", "list_extensions", nil},
 	{"ext call", "call_extension", []string{"name", "path?"}},
+	{"record start", "record_start", []string{"target"}},
+	{"record stop", "record_stop", []string{"id", "path?"}},
+	{"record save", "record_save", []string{"id", "path"}},
+	{"record list", "recordings", []string{"id?"}},
+	{"record frames", "record_frames", []string{"id"}},
+	{"record delete", "record_delete", []string{"id"}},
+	{"shutdown", "shutdown", []string{"target"}},
+	{"clipboard", "clipboard", []string{"target", "text?"}},
+	{"settings", "settings", []string{"target"}},
+	{"presets", "presets", nil},
+	{"media", "add_media", []string{"target", "path"}},
+	{"camera-sources", "camera_sources", []string{"target"}},
 }
+
+// imageTools answer with an image, which goes to -o or a pipe, never a
+// terminal.
+var imageTools = map[string]bool{"screenshot": true, "record_frames": true}
 
 func findCLICommand(name string) (cliCommand, bool) {
 	for _, c := range cliCommands {
@@ -77,7 +93,7 @@ func findCLICommand(name string) (cliCommand, bool) {
 
 // resolveCLICommand finds the command args name and returns the arguments
 // left after it. A command is one word, or two when its first word is the
-// group of others (`ext list`, `ext call`): the two-word name is tried first.
+// group of others (`ext list`, `record start`): the two-word name is tried first.
 func resolveCLICommand(args []string) (cliCommand, []string, bool) {
 	if len(args) > 1 {
 		if c, ok := findCLICommand(args[0] + " " + args[1]); ok {
@@ -140,8 +156,8 @@ func runCLI(cmd cliCommand, argv []string) int {
 		fmt.Fprintf(os.Stderr, "loupe %s: %v\n%s", cmd.name, err, usageLine(cmd, tool))
 		return 2
 	}
-	if cmd.tool == "screenshot" && g.out == "" && isTerminal(os.Stdout) {
-		fmt.Fprintf(os.Stderr, "loupe screenshot: pass -o <file.png>, or pipe stdout\n")
+	if imageTools[cmd.tool] && g.out == "" && isTerminal(os.Stdout) {
+		fmt.Fprintf(os.Stderr, "loupe %s: pass -o <file>, or pipe stdout\n", cmd.name)
 		return 2
 	}
 
@@ -567,7 +583,7 @@ global flags:
   -token token   shared token (LOUPE_TOKEN, then the server's token file)
   -agent name    X-Loupe-Agent, shown on the viewer's banner (LOUPE_AGENT, default cli)
   -session id    X-Loupe-Session, to keep two agents' claims apart (LOUPE_SESSION)
-  -o file        screenshot: write the PNG here
+  -o file        screenshot, record frames: write the image here
 `
 
 // printCLIHelp is `loupe help`: the commands, then the server's own flags

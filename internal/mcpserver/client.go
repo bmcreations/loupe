@@ -178,22 +178,9 @@ func (c *Client) do(ctx context.Context, method, path string, q url.Values, cont
 // read after that many bytes and closes the body, so a large or endless one
 // costs no more than the limit.
 func (c *Client) send(ctx context.Context, hc *http.Client, method, path string, q url.Values, contentType string, body io.Reader, limit int64) (int, http.Header, []byte, error) {
-	u := *c.base
-	u.Path = c.base.Path + path
-	u.RawQuery = q.Encode()
-	req, err := http.NewRequestWithContext(ctx, method, u.String(), body)
+	req, err := c.request(ctx, method, path, q, contentType, body)
 	if err != nil {
 		return 0, nil, nil, err
-	}
-	if c.token != "" {
-		req.Header.Set("Authorization", "Bearer "+c.token)
-	}
-	req.Header.Set(httpapi.HeaderAgent, c.agent)
-	if c.session != "" {
-		req.Header.Set(httpapi.HeaderSession, c.session)
-	}
-	if contentType != "" {
-		req.Header.Set("Content-Type", contentType)
 	}
 	resp, err := hc.Do(req)
 	if err != nil {
@@ -222,6 +209,34 @@ func (c *Client) send(ctx context.Context, hc *http.Client, method, path string,
 		return 0, nil, nil, err
 	}
 	return resp.StatusCode, resp.Header, b, nil
+}
+
+// request builds a request to path on the server with this client's token,
+// agent and session.
+func (c *Client) request(ctx context.Context, method, path string, q url.Values, contentType string, body io.Reader) (*http.Request, error) {
+	u := *c.base
+	u.Path = c.base.Path + path
+	u.RawQuery = q.Encode()
+	req, err := http.NewRequestWithContext(ctx, method, u.String(), body)
+	if err != nil {
+		return nil, err
+	}
+	if sr, ok := body.(*io.SectionReader); ok {
+		// A file's bytes (add_media): sent with its length, not chunked.
+		// The retry in send seeks back to 0 first, so this is the whole size.
+		req.ContentLength = sr.Size()
+	}
+	if c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
+	}
+	req.Header.Set(httpapi.HeaderAgent, c.agent)
+	if c.session != "" {
+		req.Header.Set(httpapi.HeaderSession, c.session)
+	}
+	if contentType != "" {
+		req.Header.Set("Content-Type", contentType)
+	}
+	return req, nil
 }
 
 func (c *Client) getJSON(ctx context.Context, path string, q url.Values) (json.RawMessage, error) {

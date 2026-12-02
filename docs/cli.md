@@ -57,6 +57,18 @@ claim before input, and requests. Routes, parameters and errors are in
 | `feedback` | `submit_feedback` | title |
 | `ext list` | `list_extensions` | |
 | `ext call` | `call_extension` | name [path] |
+| `record start` | `record_start` | target |
+| `record stop` | `record_stop` | id [path] |
+| `record save` | `record_save` | id path |
+| `record list` | `recordings` | [id] |
+| `record frames` | `record_frames` | id |
+| `record delete` | `record_delete` | id |
+| `shutdown` | `shutdown` | target |
+| `clipboard` | `clipboard` | target [text] |
+| `settings` | `settings` | target |
+| `presets` | `presets` | |
+| `media` | `add_media` | target path |
+| `camera-sources` | `camera_sources` | target |
 
 Any other field is a flag: `-ms 300` on `swipe`, `-until edge` on `scroll`, `--interactive` and `--compose` on `ui`,
 `-launch` and `-downgrade` on `install`, `-tag ReactNativeJS` and `-text "sent"` on `logcat`. Values are converted by the type in the tool's
@@ -98,7 +110,22 @@ a name that isn't registered and 502 for an extension that isn't answering. A
 redirect exits 0.
 
 `screenshot` writes the PNG to `-o`, or to stdout when stdout is a pipe. On
-a terminal without `-o` it refuses rather than print binary.
+a terminal without `-o` it refuses rather than print binary. `record frames`
+does the same with its contact sheet, and prints the tiles' times to stderr.
+
+A recording is started and stopped by id:
+
+```sh
+id=$(loupe record start avd:Pixel_10 | jq -r .id)
+# ... drive the device ...
+loupe record stop "$id" ./out          # stops, then saves ./out/<id>.mp4
+loupe record frames "$id" --from 2s --to 4s --fps 5 -o sheet.jpg
+```
+
+`record stop` with no path only stops; `record save <id> <path>` downloads
+later. `clipboard avd:Pixel_10` reads the clipboard and `clipboard avd:Pixel_10
+hello --paste` sets it and pastes. `settings avd:Pixel_10` reads the settings,
+and `--changes '{"darkMode":true}'` writes them under a claim.
 
 ## Server, token and identity
 

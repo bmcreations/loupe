@@ -86,6 +86,23 @@ Recordings live in `~/Library/Caches/loupe/recordings` as `<id>.mp4` and
 - Shutdown ends every recording as `sessionEnded` and waits for the files to
   close.
 
+## From the CLI and MCP
+
+The `record_*` tools in [mcp.md](mcp.md) and `loupe record` in [cli.md](cli.md)
+call these routes:
+
+| CLI | MCP tool | Route |
+|---|---|---|
+| `record start <target>` | `record_start` | `POST /api/record` |
+| `record stop <id> [path]` | `record_stop` | `POST /api/record/{id}/stop`, then the MP4 when a path is given |
+| `record save <id> <path>` | `record_save` | `GET /api/record/{id}.mp4` |
+| `record list [id]` | `recordings` | `GET /api/record`, `GET /api/record/{id}` |
+| `record frames <id>` | `record_frames` | `GET /api/record/{id}/frames` |
+| `record delete <id>` | `record_delete` | `DELETE /api/record/{id}` |
+
+The file is saved by the CLI or `loupe mcp` process, so the path is on the machine
+running it. None of them claims the device.
+
 ## In the viewer
 
 Record in the More menu starts one on the current target. The pill shows a red

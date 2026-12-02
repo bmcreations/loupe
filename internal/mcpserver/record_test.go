@@ -1,0 +1,298 @@
+package mcpserver
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+// A recording is a read on the server, so starting and stopping one claims
+// nothing, and stop with path saves the MP4 after the stop answers.
+func TestRecordStartAndStopClaimNothingAndSave(t *testing.T) {
+	mp4 := bytes.Repeat([]byte("ftyp"), 4096)
+	fake := &fakeLoupe{handle: func(w http.ResponseWriter, r *http.Request) bool {
+		switch r.URL.Path {
+		case "/api/record":
+			w.WriteHeader(http.StatusCreated)
+			io.WriteString(w, `{"id":"r1"}`)
+		case "/api/record/r1/stop":
+			io.WriteString(w, `{"id":"r1","reason":"stopped","frames":12}`)
+		case "/api/record/r1.mp4":
+			w.Header().Set("Content-Type", "video/mp4")
+			w.Write(mp4)
+		default:
+			return false
+		}
+		return true
+	}}
+	dir := t.TempDir()
+	cs, stop := connect(t, fake)
+	start := call(t, cs, "record_start", map[string]any{"target": "avd:P"})
+	res := call(t, cs, "record_stop", map[string]any{"id": "r1", "path": dir})
+	stop()
+	if start.IsError || !strings.Contains(text(start), `"id":"r1"`) {
+		t.Fatalf("start %+v", start)
+	}
+	if res.IsError {
+		t.Fatalf("stop %s", text(res))
+	}
+	var got map[string]any
+	if err := json.Unmarshal([]byte(text(res)), &got); err != nil {
+		t.Fatalf("stop answer %q: %v", text(res), err)
+	}
+	want := filepath.Join(dir, "r1.mp4")
+	if got["reason"] != "stopped" || got["savedTo"] != want || got["savedBytes"] != float64(len(mp4)) {
+		t.Errorf("stop answer %v", got)
+	}
+	if b, err := os.ReadFile(want); err != nil || !bytes.Equal(b, mp4) {
+		t.Errorf("saved file: %d bytes, %v", len(b), err)
+	}
+	if _, err := os.Stat(want + ".part"); !os.IsNotExist(err) {
+		t.Errorf(".part left behind: %v", err)
+	}
+	reqs := []string{"POST /api/record?target=avd%3AP", "POST /api/record/r1/stop", "GET /api/record/r1.mp4"}
+	if g := fake.requests(); strings.Join(g, "\n") != strings.Join(reqs, "\n") {
+		t.Errorf("requests %v, want %v", g, reqs)
+	}
+}
+
+// A refused download is a tool error with the server's answer, and leaves
+// no file behind.
+func TestRecordSaveRefusedLeavesNoFile(t *testing.T) {
+	fake := &fakeLoupe{handle: func(w http.ResponseWriter, r *http.Request) bool {
+		w.WriteHeader(http.StatusConflict)
+		io.WriteString(w, `{"error":"recording in progress","code":"recording"}`)
+		return true
+	}}
+	dst := filepath.Join(t.TempDir(), "out.mp4")
+	cs, stop := connect(t, fake)
+	res := call(t, cs, "record_save", map[string]any{"id": "r1", "path": dst})
+	stop()
+	if !res.IsError || !strings.Contains(text(res), "recording") {
+		t.Fatalf("result %s", text(res))
+	}
+	if _, err := os.Stat(dst); !os.IsNotExist(err) {
+		t.Errorf("file written: %v", err)
+	}
+	if _, err := os.Stat(dst + ".part"); !os.IsNotExist(err) {
+		t.Errorf(".part written: %v", err)
+	}
+}
+
+// The contact sheet comes back as an image, with the tiles' PTS beside it.
+func TestRecordFramesIsAnImageWithItsTimes(t *testing.T) {
+	fake := &fakeLoupe{handle: func(w http.ResponseWriter, r *http.Request) bool {
+		w.Header().Set("Content-Type", "image/jpeg")
+		w.Header().Set("X-Loupe-Frames", "0,33,66")
+		w.Write([]byte("\xff\xd8jpeg"))
+		return true
+	}}
+	cs, stop := connect(t, fake)
+	res := call(t, cs, "record_frames", map[string]any{"id": "r1", "from": "1s", "to": "3s", "fps": 2})
+	stop()
+	if res.IsError || len(res.Content) != 2 {
+		t.Fatalf("result %+v", res)
+	}
+	img, ok := res.Content[0].(*mcp.ImageContent)
+	if !ok || img.MIMEType != "image/jpeg" || string(img.Data) != "\xff\xd8jpeg" {
+		t.Errorf("image %+v", res.Content[0])
+	}
+	if !strings.Contains(text(res), "0,33,66") {
+		t.Errorf("text %q", text(res))
+	}
+	want := "GET /api/record/r1/frames?fps=2&from=1s&to=3s"
+	if g := fake.requests(); len(g) != 1 || g[0] != want {
+		t.Errorf("requests %v, want %s", g, want)
+	}
+}
+
+func TestRecordingsListsOrReadsOne(t *testing.T) {
+	fake := &fakeLoupe{}
+	cs, stop := connect(t, fake)
+	call(t, cs, "recordings", nil)
+	call(t, cs, "recordings", map[string]any{"id": "r1"})
+	call(t, cs, "record_delete", map[string]any{"id": "r1"})
+	stop()
+	want := []string{"GET /api/record", "GET /api/record/r1", "DELETE /api/record/r1"}
+	if g := fake.requests(); strings.Join(g, "\n") != strings.Join(want, "\n") {
+		t.Errorf("requests %v, want %v", g, want)
+	}
+}
+
+// The default-target middleware writes a target into the call's arguments,
+// which a tool whose schema has no target field would refuse. Every such
+// tool has to be left alone.
+func TestEveryToolWithoutATargetGetsNoDefault(t *testing.T) {
+	cs, stop := connect(t, &fakeLoupe{})
+	defer stop()
+	res, err := cs.ListTools(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tl := range res.Tools {
+		b, _ := json.Marshal(tl.InputSchema)
+		var s struct {
+			Properties map[string]any `json:"properties"`
+		}
+		_ = json.Unmarshal(b, &s)
+		if _, has := s.Properties["target"]; !has && !noDefaultTarget[tl.Name] {
+			t.Errorf("tool %s takes no target but is not in noDefaultTarget", tl.Name)
+		}
+	}
+}
+
+// A call that names no target still works for an id-only tool when a
+// default is set.
+func TestRecordStopIgnoresTheDefaultTarget(t *testing.T) {
+	fake := &fakeLoupe{}
+	cs, stop := connect(t, fake)
+	defer stop()
+	res := call(t, cs, "record_stop", map[string]any{"id": "r1"})
+	if res.IsError {
+		t.Fatalf("result %s", text(res))
+	}
+	if g := fake.requests(); len(g) != 1 || g[0] != "POST /api/record/r1/stop" {
+		t.Errorf("requests %v", g)
+	}
+}
+
+func TestSettingsReadsFreeAndWritesUnderAClaim(t *testing.T) {
+	var body string
+	fake := &fakeLoupe{handle: func(w http.ResponseWriter, r *http.Request) bool {
+		if r.Method == http.MethodPut {
+			b, _ := io.ReadAll(r.Body)
+			body = string(b)
+		}
+		return false
+	}}
+	cs, stop := connect(t, fake)
+	call(t, cs, "settings", map[string]any{"target": "avd:P"})
+	call(t, cs, "settings", map[string]any{"target": "avd:P", "changes": map[string]any{"darkMode": true}})
+	stop()
+	want := []string{
+		"GET /api/settings?target=avd%3AP",
+		"POST /api/claims?target=avd%3AP",
+		"PUT /api/settings?target=avd%3AP",
+		"DELETE /api/claims?target=avd%3AP",
+	}
+	if g := fake.requests(); strings.Join(g, "\n") != strings.Join(want, "\n") {
+		t.Errorf("requests:\n%s\nwant:\n%s", strings.Join(g, "\n"), strings.Join(want, "\n"))
+	}
+	if body != `{"changes":{"darkMode":true}}` {
+		t.Errorf("body %s", body)
+	}
+}
+
+func TestShutdownClaimsAndSendsSave(t *testing.T) {
+	fake := &fakeLoupe{}
+	cs, stop := connect(t, fake)
+	call(t, cs, "shutdown", map[string]any{"target": "avd:P", "save": true})
+	stop()
+	want := []string{
+		"POST /api/claims?target=avd%3AP",
+		"POST /api/devices/shutdown?save=1&target=avd%3AP",
+		"DELETE /api/claims?target=avd%3AP",
+	}
+	if g := fake.requests(); strings.Join(g, "\n") != strings.Join(want, "\n") {
+		t.Errorf("requests %v, want %v", g, want)
+	}
+}
+
+// clipboard reads without text, sets with it (an empty string included),
+// and claims nothing either way.
+func TestClipboardReadsAndSets(t *testing.T) {
+	var bodies []string
+	fake := &fakeLoupe{handle: func(w http.ResponseWriter, r *http.Request) bool {
+		if r.Method == http.MethodPost {
+			b, _ := io.ReadAll(r.Body)
+			bodies = append(bodies, string(b))
+		}
+		return false
+	}}
+	cs, stop := connect(t, fake)
+	call(t, cs, "clipboard", map[string]any{"target": "avd:P"})
+	call(t, cs, "clipboard", map[string]any{"target": "avd:P", "text": "hi", "paste": true})
+	call(t, cs, "clipboard", map[string]any{"target": "avd:P", "text": ""})
+	stop()
+	want := []string{
+		"GET /api/clipboard?target=avd%3AP",
+		"POST /api/clipboard?target=avd%3AP",
+		"POST /api/clipboard?target=avd%3AP",
+	}
+	if g := fake.requests(); strings.Join(g, "\n") != strings.Join(want, "\n") {
+		t.Errorf("requests %v", g)
+	}
+	if len(bodies) != 2 || bodies[0] != `{"text":"hi","paste":true}` || bodies[1] != `{"text":""}` {
+		t.Errorf("bodies %q", bodies)
+	}
+}
+
+func TestAddMediaSendsTheFileBytes(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "a.png")
+	if err := os.WriteFile(p, []byte("\x89PNGdata"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var got []byte
+	fake := &fakeLoupe{handle: func(w http.ResponseWriter, r *http.Request) bool {
+		got, _ = io.ReadAll(r.Body)
+		return false
+	}}
+	cs, stop := connect(t, fake)
+	res := call(t, cs, "add_media", map[string]any{"target": "avd:P", "path": p})
+	stop()
+	if res.IsError || string(got) != "\x89PNGdata" {
+		t.Errorf("result %s, body %q", text(res), got)
+	}
+	if g := fake.requests(); len(g) != 1 || g[0] != "POST /api/media?target=avd%3AP" {
+		t.Errorf("requests %v", g)
+	}
+}
+
+// add_media sends the file with its length, and sends it again when a
+// loopback server without TLS answers the https request: Do closes a body
+// that is a Closer, so an *os.File could not be sent twice.
+func TestAddMediaFollowsPlainHTTPWithTheWholeFile(t *testing.T) {
+	data := bytes.Repeat([]byte("\x89PNG"), 1000)
+	p := filepath.Join(t.TempDir(), "a.png")
+	if err := os.WriteFile(p, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var got []byte
+	var length int64
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		length = r.ContentLength
+		got, _ = io.ReadAll(r.Body)
+		io.WriteString(w, `{"ok":true}`)
+	}))
+	defer ts.Close()
+	c, err := NewClient(strings.Replace(ts.URL, "http://", "https://", 1), "tok", "claude")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.noPush = true
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	st, ct := mcp.NewInMemoryTransports()
+	go Run(ctx, c, st)
+	cs, err := mcp.NewClient(&mcp.Implementation{Name: "test"}, nil).Connect(ctx, ct, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cs.Close()
+	res := call(t, cs, "add_media", map[string]any{"target": "avd:P", "path": p})
+	if res.IsError {
+		t.Fatalf("result %s", text(res))
+	}
+	if !bytes.Equal(got, data) || length != int64(len(data)) {
+		t.Errorf("server got %d bytes with Content-Length %d, want %d", len(got), length, len(data))
+	}
+}

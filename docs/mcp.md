@@ -51,6 +51,8 @@ Any other MCP client takes the same command, `~/.local/bin/loupe mcp`, with
 `long_press`, `swipe`, `scroll`, `type_text`, `key`, `button`, `launch`, `terminate`,
 `app_pid`, `open_url`, `sequence`,
 `logcat`, `crashes`, `crash`, `install`, `uninstall`, `camera`, `drop`, `boot`, `boot_status`,
+`shutdown`, `clipboard`, `settings`, `presets`, `add_media`, `camera_sources`,
+`record_start`, `record_stop`, `record_save`, `recordings`, `record_frames`, `record_delete`,
 `release`, `flags`, `flag`, `submit_feedback`, `list_extensions` and `call_extension`. `logcat` takes `tag` and
 `text` as `/api/logcat` does
 ([agent-api.md](agent-api.md#get-apilogcattargetid)): in Expo Go, where
@@ -79,6 +81,19 @@ before it is checked, so `a%2Fb` is sent as `a/b` and `%2e%2e` counts as
 of encoding such as `%252e`, a leading `//` or a URL, and any other method
 are refused without a request. Neither tool takes a `target`, so
 neither claims a device.
+
+The `record_*` tools wrap `/api/record` ([recording.md](recording.md)).
+`record_start` takes a target and answers the recording's `id`; the others
+take that `id`. `record_stop` with `path` also saves the MP4 there (a
+directory gets `<id>.mp4`) and adds `savedTo` and `savedBytes` to the answer;
+`record_save` saves a stopped recording later. `record_frames` returns the
+contact sheet as an image, with the tiles' times in milliseconds as text.
+Recording is a read, so none of them claims the device.
+
+`shutdown` and a `settings` call with `changes` claim the target like the
+input tools. `settings` without `changes`, `clipboard`, `add_media` (a file
+path on the Mac running `loupe mcp`) and `camera_sources` claim nothing.
+`presets` lists the saved presets that `apply_preset` takes.
 
 ## Feedback
 
@@ -124,7 +139,7 @@ other people's agents run, prefer a webhook to a thread.
 | `-url` | `https://localhost:18456` | The loupe server. |
 | `-token` | `LOUPE_TOKEN`, then the server's token file | `loupe mcp` never writes one. |
 | `-agent` | `claude` | Name shown in the trace and on the banner. |
-| `-target` | `LOUPE_TARGET` | The target a device tool drives when its call leaves `target` out. Unset, a call without one drives the only device that is up; with several up it fails and lists them. `targets`, `flags`, `flag`, `boot`, `boot_status`, `submit_feedback`, `list_extensions` and `call_extension` never get a default. |
+| `-target` | `LOUPE_TARGET` | The target a device tool drives when its call leaves `target` out. Unset, a call without one drives the only device that is up; with several up it fails and lists them. `targets`, `flags`, `flag`, `boot`, `boot_status`, `submit_feedback`, `list_extensions`, `call_extension`, `presets` and the `record_*` tools other than `record_start` never get a default. |
 | `-session` | `LOUPE_SESSION`, then `CLAUDE_CODE_SESSION_ID`, else a new UUID | The `X-Loupe-Session` every request carries. Set it to the session the agent sends in its own HTTP calls, and the tools act under the claim those calls hold; see [Claims and refusals](#claims-and-refusals). Claude Code sets `CLAUDE_CODE_SESSION_ID` in its MCP servers' environment. |
 
 `ui`, and the screen that `sequence` and `scroll` end with, come as one line
