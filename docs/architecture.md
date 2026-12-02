@@ -137,10 +137,16 @@ display may turn off, which costs the stream nothing.
 
 On Linux the assertion is a logind inhibitor lock on sleep and idle, taken
 through `systemd-inhibit` and listed by `systemd-inhibit --list` with loupe as
-its owner. polkit decides who may take one. On a GitHub ubuntu-latest runner
-it refused, from the job's shell and from a systemd user unit alike, with
-"Access denied". loupe then warns once, traces the refusal, and does not ask
-again until it restarts. A host with no systemd, or no `systemd-inhibit`,
+its owner. The helper checks every 5 s that loupe is still running, so a
+crash frees the lock within seconds. polkit decides who may take one, and its
+stock policy grants the sleep lock only to a session on a local seat. On a
+GitHub ubuntu-latest runner it refused the job's shell, a systemd user unit
+and a seatless login session alike, with "Access denied". loupe then warns
+once, traces the refusal, and does not ask again until it restarts. In two
+runs on the same runner with the polkit rule from
+[getting-started.md](getting-started.md#on-linux), the lock appeared within a
+second of a viewer opening, went as the viewer closed, and went 4 to 5 s after
+loupe was killed with SIGKILL. A host with no systemd, or no `systemd-inhibit`,
 gets no lock and no warning.
 
 ### Auth

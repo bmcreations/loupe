@@ -247,8 +247,22 @@ hold, with these differences:
   a stop and "Found left-over process" at the next start, with a hint about
   unclean termination; with this mode both are expected.
 - **Sleep.** loupe asks logind not to sleep while anyone is watching
-  ([Sleep](architecture.md#sleep)). polkit can refuse that; loupe then warns
-  once and carries on.
+  ([Sleep](architecture.md#sleep)). Under stock polkit the unit can't take
+  that lock: the policy for `org.freedesktop.login1.inhibit-block-sleep`
+  says `yes` only to sessions on a local seat, and the unit runs in no
+  session. loupe then warns once and carries on. This rule, with your user
+  name for `you`, lets it take the lock, and polkit reads it without a
+  restart:
+
+  ```js
+  // /etc/polkit-1/rules.d/49-loupe.rules
+  polkit.addRule(function(action, subject) {
+    if (action.id == "org.freedesktop.login1.inhibit-block-sleep" &&
+        subject.user == "you") {
+      return polkit.Result.YES;
+    }
+  });
+  ```
 - **UDP buffers.** For WebTransport and raw QUIC, quic-go asks for 7 MiB
   socket buffers, and Linux caps them at `net.core.rmem_max` and
   `net.core.wmem_max`. Below that, loupe logs "failed to sufficiently
