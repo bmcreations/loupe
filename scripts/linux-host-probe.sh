@@ -847,22 +847,25 @@ run_inhibit() {
   # Stock policy, from inside a PAM login session (pam_systemd registers one),
   # where pkaction says active and inactive sessions get "yes".
   sudo systemd-run --quiet --wait --collect --pipe --uid="$(id -u)" -p PAMName=login \
-    /bin/sh -c 'echo "session: ${XDG_SESSION_ID:-none}"; systemd-inhibit --what=sleep:idle --who=loupe-probe-session --why=probe --mode=block /bin/sh -c "systemd-inhibit --list | grep loupe-probe-session"' \
+    /bin/sh -c 'echo "session: ${XDG_SESSION_ID:-none} $(loginctl show-session "${XDG_SESSION_ID:-x}" -p Seat -p Remote -p Type -p Class -p State 2>&1 | tr "\n" " ")"; systemd-inhibit --what=sleep:idle --who=loupe-probe-session --why=probe --mode=block /bin/sh -c "systemd-inhibit --list | grep loupe-probe-session"' \
     </dev/null >"$OUT/inhibit-session.txt" 2>&1
   if grep -q '^ *loupe-probe-session ' "$OUT/inhibit-session.txt"; then
     res "inhibitor from a login session, stock polkit" OK "$(tr '\n' ' ' <"$OUT/inhibit-session.txt" | head -c 300)"
   else
     res "inhibitor from a login session, stock polkit" FAIL "$(tr '\n' ' ' <"$OUT/inhibit-session.txt" | head -c 300)"
   fi
-  sudo tee /etc/polkit-1/rules.d/49-loupe-probe.rules >/dev/null <<EOF
+  # The rule exactly as the docs give it, with no polkit restart: polkitd
+  # reloads rules.d on its own.
+  sudo tee /etc/polkit-1/rules.d/49-loupe.rules >/dev/null <<EOF
 polkit.addRule(function(action, subject) {
-  if (action.id.indexOf("org.freedesktop.login1.inhibit-") == 0 && subject.user == "$(id -un)") {
+  if (action.id == "org.freedesktop.login1.inhibit-block-sleep" &&
+      subject.user == "$(id -un)") {
     return polkit.Result.YES;
   }
 });
 EOF
-  sudo systemctl restart polkit >"$OUT/polkit-restart.txt" 2>&1
-  sleep 2
+  sleep 3
+  journalctl --no-pager -u polkit -n 5 >"$OUT/polkit-restart.txt" 2>&1
   systemd-inhibit --what=sleep:idle --who=loupe-probe-grant --why=probe --mode=block sleep 20 >"$OUT/inhibit-grant-shell.txt" 2>&1 &
   p=$!
   sleep 2
