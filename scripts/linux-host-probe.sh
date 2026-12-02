@@ -227,7 +227,7 @@ check_stream() {
   res "inhibitor held by loupe while a viewer is on" INFO "$(grep -i loupe "$OUT/inhibit-while-viewing.txt" | head -3 || echo none)"
   wait "$wp"
   local frames
-  frames=$(jq -s '[.[] | .frames // 0] | add // 0' "$OUT/wsprobe.jsonl" 2>/dev/null || echo 0)
+  frames=$(jq -s '[.[] | select(.summary) | .frames] | add // 0' "$OUT/wsprobe.jsonl" 2>/dev/null || echo 0)
   res "stream over /ws (wsprobe 20 s)" "$([ "${frames:-0}" -gt 0 ] && echo OK || echo FAIL)" "$frames frames; last line: $(tail -n 1 "$OUT/wsprobe.jsonl" 2>/dev/null | head -c 200) $(tail -c 200 "$OUT/wsprobe.txt")"
 }
 
@@ -310,7 +310,9 @@ fake_adb_up() {
   local i fp
   for i in $(seq 1 10); do
     "$ADB" kill-server >/dev/null 2>&1
-    python3 - "$OUT/fake-adb.pid" <<'EOF' &
+    # Its output goes nowhere: this runs inside $(...), which would otherwise
+    # wait for the fake to exit.
+    python3 - "$OUT/fake-adb.pid" >/dev/null 2>&1 <<'EOF' &
 import socket, sys, os
 s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 s.bind(("127.0.0.1", 5037)); s.listen(16)

@@ -17,7 +17,7 @@ concurrency:
 jobs:
   probe:
     runs-on: ubuntu-latest
-    timeout-minutes: 80
+    timeout-minutes: 50
     steps:
       - uses: actions/checkout@v4
       - id: ref
