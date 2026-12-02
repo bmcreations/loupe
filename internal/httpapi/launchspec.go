@@ -275,7 +275,9 @@ func launchTargetError(pkg string, err error) *launchWithError {
 		// Nothing an extension answers can reach the app.
 		return &launchWithError{status: http.StatusBadRequest, err: notDevSigned(pkg), plain: true}
 	case errors.Is(err, ios.ErrNoTeam):
-		return &launchWithError{status: http.StatusBadRequest, err: err}
+		// plain, so it stays the 400 docs/agent-api.md gives it rather than
+		// the plain launch's noCameraShim.
+		return &launchWithError{status: http.StatusBadRequest, err: err, plain: true}
 	}
 	return &launchWithError{status: http.StatusBadGateway, err: err}
 }

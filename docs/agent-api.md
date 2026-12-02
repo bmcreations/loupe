@@ -351,8 +351,8 @@ the launcher activity is used. On a simulator `package` is the bundle ID and
 | 404 | `notInstalled` | The package is not on the device. |
 | 422 | `noLaunchActivity` | Installed, with no launcher activity. |
 | 404 | `noSuchActivity` | The named activity does not exist. |
-| 422 | `noCameraShim` | A camera image is staged and the app could not load the camera shim (see Camera). |
-| 502 | | Any other failure. A shim that could not be built or signed has an error starting "camera shim:". |
+| 422 | `noCameraShim` | A camera image is staged and the app could not load the camera shim (see Camera). On a physical iPhone this includes a Mac with no Apple Development identity for the app's team, or none at all. |
+| 502 | | Any other failure. A shim that could not be built, or that codesign refused to sign, has an error starting "camera shim:". |
 
 A 200 carries `pid`, the app's process ID on the target, when the target can
 tell it: from `simctl launch` on a simulator, from `pidof` straight after the
@@ -387,7 +387,7 @@ in [extensions.md](extensions.md).
 | Status | Meaning |
 |---|---|
 | 400 | `with` is empty, is on another action, names an extension twice, or names one that is not registered or did not register with `launch`. Checked before arbitration. |
-| 400 | A physical iPhone app that loupe can't inject into: `<package> is not development-signed`, or this Mac has no Apple Development identity for the team that signed it. |
+| 400 | A physical iPhone app that loupe can't inject into: `<package> is not development-signed`, or this Mac has no Apple Development identity for the team that signed it, or none at all. |
 | 400 | `<package> is not debuggable`: an extension has an agent and `run-as` refuses the app. The app was launched by then, without any agent. |
 | 501 | The target cannot launch with extensions, such as a peer's. |
 | 502 | `extension <name>: ...`: the extension did not answer with a 2xx, its answer failed a check, or its reverse, push or attach failed. |

@@ -121,9 +121,21 @@ func loupecamPhoneShims(ctx context.Context) (phoneShims, error) {
 	if err != nil {
 		return phoneShims{}, fmt.Errorf("%w: list signing identities: %v", target.ErrCameraShim, err)
 	}
-	ids := parseIdentities(string(out))
+	shims, err := signPhoneShims(ctx, lib, parseIdentities(string(out)))
+	if err != nil {
+		return phoneShims{}, err
+	}
+	phoneShimAt = shims
+	return shims, nil
+}
+
+// signPhoneShims signs a copy of lib with each of ids, keeping one per
+// team. No identity, or none that names a team, is ErrNoTeam: the request
+// can be fixed by adding one to the keychain. A copy codesign refuses is
+// ErrCameraShim, this Mac's failure.
+func signPhoneShims(ctx context.Context, lib string, ids []string) (phoneShims, error) {
 	if len(ids) == 0 {
-		return phoneShims{}, fmt.Errorf("%w: there is no Apple Development identity in the keychain to sign the camera shim with", target.ErrCameraShim)
+		return phoneShims{}, noIdentity("this Mac's keychain has no Apple Development identity to sign a library for the phone with")
 	}
 	shims := phoneShims{key: lib, teams: map[string]string{}, ids: map[string]string{}}
 	base := strings.TrimSuffix(lib, ".dylib")
@@ -149,11 +161,17 @@ func loupecamPhoneShims(ctx context.Context) (phoneShims, error) {
 		shims.ids[team] = id
 	}
 	if len(shims.teams) == 0 {
-		return phoneShims{}, fmt.Errorf("%w: no identity gave a team-signed shim", target.ErrCameraShim)
+		return phoneShims{}, noIdentity("no Apple Development identity in this Mac's keychain names a team to sign a library for the phone with")
 	}
-	phoneShimAt = shims
 	return shims, nil
 }
+
+// noIdentity is ErrNoTeam for a keychain with nothing to sign with, in its
+// own words.
+type noIdentity string
+
+func (e noIdentity) Error() string { return string(e) }
+func (noIdentity) Unwrap() error   { return ErrNoTeam }
 
 // libName is a team's shim copy's name in the container.
 func (p phoneShims) libName(team string) string { return "Library/loupecam-" + team + ".dylib" }

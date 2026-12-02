@@ -471,3 +471,19 @@ func TestLaunchWithOnAPhoneNotDevSigned(t *testing.T) {
 		}
 	}
 }
+
+// No identity to sign an extension's library with is the request's to fix
+// on this Mac: a 400 with no camera code, though the plain launch calls the
+// same error noCameraShim.
+func TestLaunchWithOnAPhoneNoTeam(t *testing.T) {
+	x := newStubExtension(t, http.StatusOK, `{"env":{"A":"b"}}`)
+	f := phoneInject()
+	f.err = fmt.Errorf("com.example.app (team ABCDE12345): %w", ios.ErrNoTeam)
+	s := newInjectServer(t, f, map[string]*stubExtension{"ext": x}, true)
+	w := serveOn(s, http.MethodPost, "/api/input?target=dev1", `{"action":"launch","package":"com.example.app","with":["ext"]}`, nil)
+	var resp ErrorResponse
+	_ = json.Unmarshal(w.Body.Bytes(), &resp)
+	if w.Code != http.StatusBadRequest || resp.Code != "" || !strings.Contains(resp.Error, "team ABCDE12345") {
+		t.Errorf("status %d %+v", w.Code, resp)
+	}
+}
