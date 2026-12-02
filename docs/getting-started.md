@@ -250,9 +250,10 @@ hold, with these differences:
   ([Sleep](architecture.md#sleep)). On Ubuntu 26.04, polkit 127's stock
   policy for that lock, `org.freedesktop.login1.inhibit-block-sleep`, says
   `yes` to active and inactive sessions and `auth_admin_keep` to anything
-  else. The unit runs in no session, so polkit refused it there, and loupe
-  warned once and carried on. This rule, with your user name for `you`, let
-  the unit take the lock, and polkit read it without a restart:
+  else. The unit runs in no session, so polkit refused it there unless the
+  same user was logged in on the console, and loupe warned once and asked
+  again each minute. This rule, with your user name for `you`, let the unit
+  take the lock, and polkit read it without a restart:
 
   ```js
   // /etc/polkit-1/rules.d/49-loupe.rules

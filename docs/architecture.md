@@ -143,9 +143,13 @@ GitHub ubuntu-latest runner (Ubuntu 26.04, polkit 127), the stock policy for
 the sleep lock says `yes` to active and inactive sessions, which polkit(8)
 defines as sessions on a local console, and `auth_admin_keep` to anything
 else. It refused the job's shell, a systemd user unit and a seatless login
-session alike, with "Access denied". A desktop session on a seat was not
-tried. loupe then warns once, traces the refusal, and does not ask again until
-it restarts. With the polkit rule from
+session alike, with "Access denied". While the same user was logged in on
+tty1, a text session on seat0, polkit gave the user unit the lock, and refused
+it again once that login ended; the job's shell was refused throughout. A
+graphical session was not tried. After a refusal loupe warns once, traces it,
+and asks again a minute later if a viewer or agent still wants the lock, so a
+login or a rule that changes polkit's answer does not need a loupe restart.
+With the polkit rule from
 [getting-started.md](getting-started.md#on-linux) on the same runner, the lock
 appeared within a second of a viewer opening and went as the viewer closed,
 both with loupe started from the job's shell and under the user unit. Killed

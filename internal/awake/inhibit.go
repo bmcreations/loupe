@@ -35,6 +35,11 @@ func inhibit(bin string, pid int, wait time.Duration) (release func(), err error
 		"/bin/sh", "-c", `echo held; while kill -0 "$1" 2>/dev/null; do sleep 5; done`, "sh", strconv.Itoa(pid))
 	cmd.Stdout = w
 	cmd.Stderr = &stderr
+	// Wait also waits for stderr to close. On macOS under -race, a release took
+	// over 5 s in 7 of 10 runs of TestInhibitHoldsUntilRelease, with a `sleep 5`
+	// left over and reparented to launchd, and the Keeper holds its lock through
+	// a release. WaitDelay caps that wait; with it, 20 of 20 runs passed.
+	cmd.WaitDelay = time.Second
 	cmd.SysProcAttr = target.ProcGroupAttr()
 	err = cmd.Start()
 	w.Close()
@@ -70,8 +75,9 @@ func inhibit(bin string, pid int, wait time.Duration) (release func(), err error
 
 // refused explains why systemd-inhibit exited without taking the lock. "Access
 // denied" is polkit's answer, which a GitHub ubuntu-latest runner gave both
-// from the job's shell and from a systemd user unit; it will not change while
-// this process runs, so it is ErrRefused.
+// from the job's shell and from a systemd user unit. Asking again at once gets
+// the same answer, so it is ErrRefused; a login or a polkit rule can change it
+// later, and the Keeper asks again after a wait.
 func refused(err error, stderr string) error {
 	if msg := target.LastLine(stderr); msg != "" {
 		if strings.Contains(msg, "Access denied") {
