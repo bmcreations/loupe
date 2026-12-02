@@ -441,6 +441,9 @@
     "POST /api/servers request": {
       "$ref": "#/$defs/httpapi.ServerAddRequest"
     },
+    "PUT /api/app-file": {
+      "$ref": "#/$defs/httpapi.AppFileResponse"
+    },
     "PUT /api/config": {
       "$ref": "#/$defs/httpapi.PutResponse"
     },
@@ -714,6 +717,21 @@
         "canInstall",
         "installing",
         "adbInstalled"
+      ],
+      "type": "object"
+    },
+    "httpapi.AppFileResponse": {
+      "properties": {
+        "bytes": {
+          "type": "integer"
+        },
+        "path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "bytes"
       ],
       "type": "object"
     },

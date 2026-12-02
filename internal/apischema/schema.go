@@ -85,6 +85,7 @@ var endpoints = []endpoint{
 	{"GET /api/app", dirResponse, target.App{}},
 	// ?package=<name> answers a named app's process ID instead.
 	{"GET /api/app ?package=", dirResponse, httpapi.AppPIDResponse{}},
+	{"PUT /api/app-file", dirResponse, httpapi.AppFileResponse{}},
 	{"GET /api/settings", dirResponse, httpapi.SettingsResponse{}},
 	{"PUT /api/settings request", dirRequest, httpapi.SettingsPutRequest{}},
 	{"PUT /api/settings 200", dirResponse, httpapi.SettingsResponse{}},

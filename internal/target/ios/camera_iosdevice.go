@@ -229,7 +229,7 @@ func (d *Device) copyToApp(ctx context.Context, bundle, src, rel string) error {
 		"--device", d.device(), "--domain-type", "appDataContainer", "--domain-identifier", bundle,
 		"--source", src, "--destination", rel)
 	if err != nil {
-		return fmt.Errorf("devicectl copy to %s: %v: %s", bundle, err, strings.TrimSpace(string(b)))
+		return copyError("to", bundle, rel, b, err)
 	}
 	return nil
 }
@@ -242,13 +242,22 @@ func (d *Device) readFromApp(ctx context.Context, bundle, rel string) ([]byte, e
 	}
 	defer os.RemoveAll(dir)
 	dst := filepath.Join(dir, "f")
+	if err := d.copyFromApp(ctx, bundle, rel, dst); err != nil {
+		return nil, err
+	}
+	return os.ReadFile(dst)
+}
+
+// copyFromApp copies rel out of bundle's data container to the local file
+// dst.
+func (d *Device) copyFromApp(ctx context.Context, bundle, rel, dst string) error {
 	b, err := devicectl(ctx, nil, "device", "copy", "from",
 		"--device", d.device(), "--domain-type", "appDataContainer", "--domain-identifier", bundle,
 		"--source", rel, "--destination", dst)
 	if err != nil {
-		return nil, fmt.Errorf("devicectl copy from %s: %v: %s", bundle, err, strings.TrimSpace(string(b)))
+		return copyError("from", bundle, rel, b, err)
 	}
-	return os.ReadFile(dst)
+	return nil
 }
 
 // emptyFile is a zero-byte file to copy over one on the phone: devicectl

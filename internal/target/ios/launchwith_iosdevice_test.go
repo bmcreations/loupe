@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -515,6 +516,33 @@ func TestCheckAppPathRefusesTheShimsFiles(t *testing.T) {
 	for _, p := range []string{phoneCameraFile, phoneCameraMarker, s.libName(team), strings.ToUpper(s.libName(team))} {
 		if err := target.CheckAppPath(p); !errors.Is(err, target.ErrBadAppPath) {
 			t.Errorf("%s: %v", p, err)
+		}
+	}
+}
+
+func TestCopyError(t *testing.T) {
+	boom := errors.New("exit status 1")
+	for _, c := range []struct {
+		verb, out string
+		is        error
+		want      string
+	}{
+		{"from", "ERROR: Failed to retrieve the file node for Library/nope/missing (com.apple.dt.CoreDeviceError error 7000 (0x1B58))", fs.ErrNotExist, "Library/x in com.x"},
+		{"to", "ERROR: ... ContainerLookupErrorDomain error -1.", target.ErrAppNotInstalled, "com.x"},
+		{"from", "ERROR: ... ContainerLookupErrorDomain error -1.", target.ErrAppNotInstalled, "com.x"},
+		// Only a copy from can miss its source file.
+		{"to", "ERROR: Failed to retrieve the file node for x", nil, "devicectl copy to com.x"},
+		{"from", "ERROR: The specified file could not be transferred", nil, "could not be transferred"},
+	} {
+		err := copyError(c.verb, "com.x", "Library/x", []byte(c.out), boom)
+		if c.is != nil && !errors.Is(err, c.is) {
+			t.Errorf("%s %q: %v, want %v", c.verb, c.out, err, c.is)
+		}
+		if c.is == nil && (errors.Is(err, fs.ErrNotExist) || errors.Is(err, target.ErrAppNotInstalled)) {
+			t.Errorf("%s %q: %v, want a plain error", c.verb, c.out, err)
+		}
+		if !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s %q: %v, want %q in it", c.verb, c.out, err, c.want)
 		}
 	}
 }
