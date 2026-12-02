@@ -148,8 +148,8 @@ the tools, and [docs/agent-api.md](docs/agent-api.md) every HTTP route.
 
 - A GitHub Action installs a pull request's APK on a target and comments on
   the PR with a link that opens it. See [action/README.md](action/README.md).
-- Another starts loupe and an emulator, Redroid container or iOS simulator
-  on a GitHub-hosted runner, for tests and agents in CI. See
+- Another starts loupe and an Android emulator or iOS simulator on a
+  GitHub-hosted runner, for tests and agents in CI. See
   [docs/ci.md](docs/ci.md).
 - Extensions are separate programs that loupe proxies under `/api/ext`, and
   they can draw overlays on a device. See

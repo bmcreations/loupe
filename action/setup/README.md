@@ -6,8 +6,7 @@ the same job can install an app and drive it through loupe's API, its CLI or
 
 | Runner | Device | Target id |
 | --- | --- | --- |
-| `ubuntu-latest` (x86_64, KVM) | Android emulator, AVD `loupe-ci` | `avd:loupe-ci` |
-| `ubuntu-24.04-arm`, or any Linux runner without KVM | Redroid container | `127.0.0.1:15555` |
+| `ubuntu-latest` (x86_64, KVM) | Android emulator, AVD named after `android-profile` | `avd:medium_phone` |
 | `macos-26` (Xcode 26) | iOS simulator, without the features listed under iOS below | `sim:<udid>` |
 | `xcode-27` (macOS with Xcode 27) | iOS simulator | `sim:<udid>` |
 
@@ -62,10 +61,7 @@ so use the token in the job that ran this action.
 | --- | --- | --- |
 | `version` | `latest` | A release tag (`v0.5.0`), `latest`, or `source` to build the loupe checkout the action comes from with Go |
 | `platform` | `auto` | `auto` picks `android` on Linux and `ios` on macOS |
-| `android-mode` | `auto` | `auto` boots the emulator when `/dev/kvm` works and Redroid otherwise. `emulator` or `redroid` forces one |
-| `api-level` | `34` | Emulator system image API level |
-| `system-image` | `google_apis` | Emulator image tag (`google_apis`, `default`, `aosp_atd`) for x86_64, or a whole sdkmanager package (`system-images;android-33;aosp_atd;x86_64`) |
-| `redroid-image` | `redroid/redroid:13.0.0-latest` | Docker image for Redroid |
+| `android-profile` | `medium_phone` | Profile for `android emulator create`: `small_phone`, `medium_phone`, `medium_tablet`, `foldable_1_1`, `foldable_4_3` or a desktop. The CLI picks the system image |
 | `ios-device-type` | | By name (`iPhone 17`) or identifier. Empty picks the newest numbered iPhone the runtime supports |
 | `ios-runtime` | | By name (`iOS 27.2`), version or identifier. Empty picks the newest iOS runtime with a numbered iPhone |
 | `xcode` | `auto` | `auto` selects the newest installed Xcode 27, and otherwise keeps the selected one. `keep`, `newest`, a version (`27.2`) or an app path |
@@ -74,18 +70,15 @@ so use the token in the job that ran this action.
 
 ## What runs where
 
-**Android emulator.** The action installs the emulator, platform-tools and
-the system image with the runner's `sdkmanager`, creates AVD `loupe-ci`
-(`pixel_6`), opens `/dev/kvm` to the runner user with a udev rule, and asks
-loupe to boot it through `POST /api/devices/boot`. loupe starts the emulator
-with `-gpu swiftshader_indirect` and `QT_QPA_PLATFORM=offscreen` set on its
-own process only, so the job needs no display server.
-
-**Redroid.** Android in a privileged Docker container on the runner's kernel,
-with `binder_linux` loaded. It needs no KVM, so it is what an arm64 runner
-gets. loupe sees it as a plain adb device, not an AVD, so the device
-lifecycle routes (boot, shutdown, reset) answer 422, and the image has no
-Play Services.
+**Android emulator.** The action opens `/dev/kvm` to the runner user with a
+udev rule, downloads Google's `android` CLI (a pinned, checksum-verified
+version), installs the emulator and platform-tools with `android sdk
+install`, and creates the AVD with `android emulator create <profile>`, which
+also fetches the system image. It then asks loupe to boot the AVD through
+`POST /api/devices/boot`. loupe starts the emulator with `-gpu
+swiftshader_indirect` and `QT_QPA_PLATFORM=offscreen` set on its own process
+only, so the job needs no display server. `android` is on `PATH` after the
+action.
 
 **iOS simulator.** simcap, loupe's simulator helper, is built from
 `simcap-ref` and cached per commit and Xcode build. It builds on GitHub's
@@ -101,8 +94,9 @@ build, the action says which `simcap-ref` or runner to use.
 The action boots a simulator of the chosen type that already exists on the
 runner, or creates one, with `-simulator-slim`.
 
-Android on macOS and iOS on Linux fail at once with the runner to use. There
-is no software Android emulator: without KVM, it is Redroid or nothing.
+Android needs an x86_64 Linux runner with a usable `/dev/kvm`. Anywhere
+else (macOS, `ubuntu-24.04-arm`, a Linux runner without KVM) the action fails
+at once and names `ubuntu-latest`. iOS on Linux fails the same way.
 
 ## For an agent in the same job
 
@@ -161,8 +155,7 @@ keep them from a later failing step:
           if-no-files-found: ignore
 ```
 
-The emulator's own log is `~/.cache/loupe/emulator-loupe-ci.log`, and
-Redroid's is `docker logs loupe-redroid`.
+The emulator's own log is `~/.cache/loupe/emulator-<profile>.log`.
 
 [docs/ci.md](../../docs/ci.md) has measured boot times and the limits in
 more detail.
