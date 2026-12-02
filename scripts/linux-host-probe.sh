@@ -818,10 +818,103 @@ run_vet2() {
   check_gpu_host_xvfb
 }
 
+# ---- inhibit: the lock when polkit grants it ---------------------------------
+# Probes 3 and 4 only saw polkit refuse the inhibitor. A rule for the runner
+# user makes logind grant it, so loupe's hold, release and crash paths run
+# against a real logind. The synthetic target needs no AVD.
+inhibit_line() { systemd-inhibit --list 2>/dev/null | grep -E '^ *loupe ' | head -1; }
+wait_inhibit() { # held|gone SECONDS -> prints seconds taken; 1 on timeout
+  local t=$(now) cur
+  while [ $(($(now) - t)) -lt "$2" ]; do
+    cur=$(inhibit_line)
+    if { [ "$1" = held ] && [ -n "$cur" ]; } || { [ "$1" = gone ] && [ -z "$cur" ]; }; then
+      echo $(($(now) - t))
+      return 0
+    fi
+    sleep 0.5
+  done
+  echo "over $2"
+  return 1
+}
+
+run_inhibit() {
+  local a s p wp logf frames
+  for a in org.freedesktop.login1.inhibit-block-sleep org.freedesktop.login1.inhibit-block-idle; do
+    res "polkit defaults for $a" INFO "$(pkaction --action-id "$a" --verbose 2>&1 | grep -E 'implicit (any|inactive|active)' | tr -s ' ' | tr '\n' ';')"
+  done
+  command -v ffmpeg >/dev/null || sudo apt-get install -y -qq ffmpeg >"$OUT/apt-ffmpeg.txt" 2>&1
+  res "ffmpeg for the synthetic target" INFO "$(command -v ffmpeg || echo missing)"
+  sudo tee /etc/polkit-1/rules.d/49-loupe-probe.rules >/dev/null <<EOF
+polkit.addRule(function(action, subject) {
+  if (action.id.indexOf("org.freedesktop.login1.inhibit-") == 0 && subject.user == "$(id -un)") {
+    return polkit.Result.YES;
+  }
+});
+EOF
+  sudo systemctl restart polkit >"$OUT/polkit-restart.txt" 2>&1
+  sleep 2
+  systemd-inhibit --what=sleep:idle --who=loupe-probe-grant --why=probe --mode=block sleep 20 >"$OUT/inhibit-grant-shell.txt" 2>&1 &
+  p=$!
+  sleep 2
+  if systemd-inhibit --list 2>&1 | grep -q loupe-probe-grant; then
+    res "inhibitor from the job shell, polkit rule on" OK "sleep:idle block listed"
+  else
+    res "inhibitor from the job shell, polkit rule on" FAIL "$(head -c 300 "$OUT/inhibit-grant-shell.txt"); polkit restart: $(tail -c 200 "$OUT/polkit-restart.txt")"
+  fi
+  kill "$p" 2>/dev/null
+  wait "$p" 2>/dev/null
+
+  LFLAGS=(-no-simulators -no-ios-devices -no-devices -synthetic -addr "127.0.0.1:$PORT" -trace "$OUT/trace-inhibit.jsonl")
+  start_loupe || return
+  logf=$OUT/loupe-$RUN.log
+  res "loupe inhibitor before any viewer" "$([ -z "$(inhibit_line)" ] && echo OK || echo FAIL)" "$(inhibit_line)"
+
+  "$OUT/bin/wsprobe" -for 20s -token "$TOKEN" -out "$OUT/wsprobe-inhibit-1.jsonl" "ws://127.0.0.1:$PORT/ws?target=synthetic" >"$OUT/wsprobe-inhibit-1.txt" 2>&1 &
+  wp=$!
+  if s=$(wait_inhibit held 10); then
+    res "loupe inhibitor while a viewer streams" OK "listed $s s after the viewer opened: $(inhibit_line)"
+  else
+    res "loupe inhibitor while a viewer streams" FAIL "not listed in $s s; log: $(grep 'keep awake' "$logf" | tail -n 2)"
+  fi
+  wait "$wp"
+  frames=$(jq -s '[.[] | select(.summary) | .frames] | add // 0' "$OUT/wsprobe-inhibit-1.jsonl" 2>/dev/null || echo 0)
+  res "synthetic stream (wsprobe 20 s)" INFO "$frames frames; $(tail -c 150 "$OUT/wsprobe-inhibit-1.txt")"
+  if s=$(wait_inhibit gone 30); then
+    res "loupe inhibitor after the viewer closes" OK "gone $s s after wsprobe exited"
+  else
+    res "loupe inhibitor after the viewer closes" FAIL "still listed $s s on: $(inhibit_line)"
+  fi
+
+  "$OUT/bin/wsprobe" -for 60s -token "$TOKEN" -out "$OUT/wsprobe-inhibit-2.jsonl" "ws://127.0.0.1:$PORT/ws?target=synthetic" >"$OUT/wsprobe-inhibit-2.txt" 2>&1 &
+  wp=$!
+  if wait_inhibit held 10 >/dev/null; then
+    kill -9 "$LPID"
+    LPID=
+    if s=$(wait_inhibit gone 30); then
+      res "loupe inhibitor after kill -9 of loupe" OK "gone $s s after the kill"
+    else
+      res "loupe inhibitor after kill -9 of loupe" FAIL "still listed $s s on: $(inhibit_line)"
+    fi
+  else
+    res "loupe inhibitor after kill -9 of loupe" FAIL "not held for the second viewer"
+  fi
+  kill "$wp" 2>/dev/null
+  wait "$wp" 2>/dev/null
+  res "loupe log, keep awake lines" INFO "$(grep 'keep awake' "$logf" | tr '\n' ';')"
+  res "keep-awake warnings with the rule on" "$(grep -q 'warning: keep awake' "$logf" && echo FAIL || echo OK)" "$(grep -c 'warning: keep awake' "$logf")"
+}
+
 # ---- run -------------------------------------------------------------------
 facts
 systemd_user
 build
+if [ "${PROBE_SET:-all}" = inhibit ]; then
+  run_inhibit
+  stop_loupe
+  cat "$SUM" >>"${GITHUB_STEP_SUMMARY:-/dev/null}"
+  echo "done $(el)"
+  exit 0
+fi
 if [ "${PROBE_SET:-all}" = vet2 ]; then
   run_vet2
   stop_loupe
