@@ -150,20 +150,21 @@ func (in longPressIn) request() httpapi.InputRequest {
 // pointers so a 0 is sent rather than dropped, which the server would read
 // as a missing field.
 type stepIn struct {
-	Action   string        `json:"action" jsonschema:"tap, longPress, swipe, scroll, text, key, button, launch, terminate, openURL, move or wait"`
-	X        *int          `json:"x,omitempty" jsonschema:"device pixels: tap, swipe start, move"`
-	Y        *int          `json:"y,omitempty" jsonschema:"device pixels"`
-	X2       *int          `json:"x2,omitempty" jsonschema:"swipe end, device pixels"`
-	Y2       *int          `json:"y2,omitempty" jsonschema:"swipe end, device pixels"`
-	Ms       *int          `json:"ms,omitempty" jsonschema:"swipe duration, how long a longPress holds (up to 10000), or how long a wait without a match pauses (up to 20000)"`
-	Text     string        `json:"text,omitempty" jsonschema:"text to type"`
-	Keycode  *int          `json:"keycode,omitempty" jsonschema:"an Android KeyEvent keycode"`
-	Button   string        `json:"button,omitempty"`
-	Package  string        `json:"package,omitempty" jsonschema:"launch or terminate: Android package or iOS bundle ID"`
-	Activity string        `json:"activity,omitempty"`
-	URL      string        `json:"url,omitempty" jsonschema:"openURL: the URL"`
-	Match    *target.Match `json:"match,omitempty" jsonschema:"tap, longPress or wait: the node by id, text or desc instead of x and y; a wait with a match waits for the node to appear, 10s unless waitMs says otherwise"`
-	Expect   *target.Match `json:"expect,omitempty" jsonschema:"tap at x and y: send it only if the tap would land on a node with this id, text or desc, or inside one; otherwise the step fails with 409 expectMismatch and the rest do not run"`
+	Action    string        `json:"action" jsonschema:"tap, longPress, swipe, scroll, text, key, button, launch, terminate, openURL, move or wait"`
+	X         *int          `json:"x,omitempty" jsonschema:"device pixels: tap, swipe start, move"`
+	Y         *int          `json:"y,omitempty" jsonschema:"device pixels"`
+	X2        *int          `json:"x2,omitempty" jsonschema:"swipe end, device pixels"`
+	Y2        *int          `json:"y2,omitempty" jsonschema:"swipe end, device pixels"`
+	Ms        *int          `json:"ms,omitempty" jsonschema:"swipe duration, how long a longPress holds (up to 10000), or how long a wait without a match pauses (up to 20000)"`
+	Text      string        `json:"text,omitempty" jsonschema:"text to type"`
+	Keycode   *int          `json:"keycode,omitempty" jsonschema:"an Android KeyEvent keycode"`
+	Modifiers []string      `json:"modifiers,omitempty" jsonschema:"key: modifiers held with the key, from shift, ctrl, alt and meta (cmd on a Mac)"`
+	Button    string        `json:"button,omitempty"`
+	Package   string        `json:"package,omitempty" jsonschema:"launch or terminate: Android package or iOS bundle ID"`
+	Activity  string        `json:"activity,omitempty"`
+	URL       string        `json:"url,omitempty" jsonschema:"openURL: the URL"`
+	Match     *target.Match `json:"match,omitempty" jsonschema:"tap, longPress or wait: the node by id, text or desc instead of x and y; a wait with a match waits for the node to appear, 10s unless waitMs says otherwise"`
+	Expect    *target.Match `json:"expect,omitempty" jsonschema:"tap at x and y: send it only if the tap would land on a node with this id, text or desc, or inside one; otherwise the step fails with 409 expectMismatch and the rest do not run"`
 	// The scroll fields; see scrollIn.
 	Direction string        `json:"direction,omitempty" jsonschema:"scroll: up, down, left or right, toward the content to reveal"`
 	Until     string        `json:"until,omitempty" jsonschema:"scroll: edge to keep going to the top, bottom or end"`
@@ -204,7 +205,8 @@ type textIn struct {
 
 type keyIn struct {
 	Targeted
-	Keycode int `json:"keycode" jsonschema:"an Android KeyEvent keycode, e.g. 66 Enter, 67 Backspace"`
+	Keycode   int      `json:"keycode" jsonschema:"an Android KeyEvent keycode, e.g. 66 Enter, 67 Backspace"`
+	Modifiers []string `json:"modifiers,omitempty" jsonschema:"held with the key, from shift, ctrl, alt and meta (cmd on a Mac): 66 with shift is Shift+Return, which breaks a line where Return sends. An error where the target cannot hold them"`
 }
 
 type buttonIn struct {
@@ -372,7 +374,7 @@ func addTools(s *mcp.Server, c *Client) {
 		})
 	addInput(s, c, "key", "Press one key by keycode."+driving,
 		func(in keyIn) (string, httpapi.InputRequest) {
-			return in.Target, httpapi.InputRequest{Action: "key", Keycode: in.Keycode}
+			return in.Target, httpapi.InputRequest{Action: "key", Keycode: in.Keycode, Modifiers: in.Modifiers}
 		})
 	addInput(s, c, "button", "Press a device button by name: "+strings.Join(android.ButtonNames(), ", ")+"."+driving,
 		func(in buttonIn) (string, httpapi.InputRequest) {

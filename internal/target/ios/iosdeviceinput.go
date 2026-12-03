@@ -318,6 +318,21 @@ func (d *Device) PressKey(ctx context.Context, keycode int) error {
 	return err
 }
 
+// PressKeyMods implements target.ModKeyPresser.
+func (d *Device) PressKeyMods(ctx context.Context, keycode int, mods target.Mods) error {
+	k, ok := androidToIOS[int32(keycode)]
+	if !ok {
+		return fmt.Errorf("keycode %d has no iOS equivalent", keycode)
+	}
+	if k.button != "" {
+		if mods != 0 {
+			return errButtonMods(int32(keycode))
+		}
+		return d.PressButton(ctx, k.button)
+	}
+	return pressWithMods(ctx, d.do, k.usage, mods)
+}
+
 // PressButton implements ButtonPresser: home and lock are CoreDevice's
 // consumer usages, and the app switcher is two Home presses.
 func (d *Device) PressButton(ctx context.Context, name string) error {

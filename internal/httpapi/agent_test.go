@@ -2427,6 +2427,95 @@ func TestAgentKeyTheTargetCannotPressIs501(t *testing.T) {
 	}
 }
 
+// modKeyTarget is a fakeAgentTarget that can also press a key with modifiers,
+// and records what it was asked to press.
+type modKeyTarget struct {
+	fakeAgentTarget
+	plain   int
+	gotKey  int
+	gotMods target.Mods
+	modsErr error
+}
+
+func (m *modKeyTarget) PressKey(ctx context.Context, keycode int) error {
+	m.plain++
+	return nil
+}
+
+func (m *modKeyTarget) PressKeyMods(ctx context.Context, keycode int, mods target.Mods) error {
+	m.gotKey, m.gotMods = keycode, mods
+	return m.modsErr
+}
+
+// A key with modifiers reaches the target's PressKeyMods with the bitmask,
+// aliases and case folded, and is published with the names. A key without
+// them still takes the plain PressKey.
+func TestAgentKeyWithModifiersReachesTheTarget(t *testing.T) {
+	m := NewManager(target.Options{})
+	mt := &modKeyTarget{fakeAgentTarget: fakeAgentTarget{id: "dev1", screenW: 1080, screenH: 2400}}
+	m.Register(mt)
+	sess, err := m.Acquire(t.Context(), "dev1")
+	if err != nil {
+		t.Fatalf("Acquire: %v", err)
+	}
+	defer sess.Close()
+	s := &Server{mgr: m}
+
+	rec := postInput(s, "dev1", `{"action":"key","keycode":66,"modifiers":["Shift","cmd"]}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d: %s", rec.Code, rec.Body.String())
+	}
+	if mt.gotKey != 66 || mt.gotMods != target.ModShift|target.ModMeta || mt.plain != 0 {
+		t.Fatalf("PressKeyMods got key %d mods %v, plain calls %d; want 66, shift+meta, 0", mt.gotKey, mt.gotMods, mt.plain)
+	}
+	events := sess.EventsAfter(0)
+	if len(events) != 1 || events[0].Kind != "key" || events[0].Keycode != 66 ||
+		strings.Join(events[0].Modifiers, ",") != "shift,meta" {
+		t.Fatalf("events = %+v; want one key event carrying modifiers shift,meta", events)
+	}
+
+	rec = postInput(s, "dev1", `{"action":"key","keycode":66}`)
+	if rec.Code != http.StatusOK || mt.plain != 1 {
+		t.Fatalf("plain key = %d, plain calls %d; want 200 and 1", rec.Code, mt.plain)
+	}
+	if e := sess.EventsAfter(0); len(e) != 2 || len(e[1].Modifiers) != 0 {
+		t.Fatalf("plain key event = %+v; want no modifiers", e)
+	}
+}
+
+// A modified key is never answered by pressing the plain key: an unknown
+// modifier is 400, a target that cannot hold one is 501, and modifiers on
+// any other action are refused.
+func TestAgentKeyModifiersAreNeverDropped(t *testing.T) {
+	m := NewManager(target.Options{})
+	mt := &modKeyTarget{fakeAgentTarget: fakeAgentTarget{id: "dev1", screenW: 1080, screenH: 2400}}
+	m.Register(mt)
+	m.Register(&fakeAgentTarget{id: "plain", screenW: 1080, screenH: 2400})
+	m.Register(&modKeyTarget{
+		fakeAgentTarget: fakeAgentTarget{id: "refuses", screenW: 1080, screenH: 2400},
+		modsErr:         target.ErrModsUnsupported,
+	})
+	s := &Server{mgr: m}
+
+	for _, tc := range []struct {
+		name, id, body string
+		want           int
+	}{
+		{"unknown modifier", "dev1", `{"action":"key","keycode":66,"modifiers":["hyper"]}`, http.StatusBadRequest},
+		{"target without ModKeyPresser", "plain", `{"action":"key","keycode":66,"modifiers":["shift"]}`, http.StatusNotImplemented},
+		{"target refusing them", "refuses", `{"action":"key","keycode":66,"modifiers":["shift"]}`, http.StatusNotImplemented},
+		{"modifiers on a tap", "dev1", `{"action":"tap","x":1,"y":1,"modifiers":["shift"]}`, http.StatusBadRequest},
+	} {
+		rec := postInput(s, tc.id, tc.body)
+		if rec.Code != tc.want {
+			t.Errorf("%s = %d %s; want %d", tc.name, rec.Code, rec.Body.String(), tc.want)
+		}
+	}
+	if mt.plain != 0 || mt.gotKey != 0 {
+		t.Fatalf("a refused request still pressed a key: plain %d, key %d", mt.plain, mt.gotKey)
+	}
+}
+
 // Typing that needs a session, or a tap first, answers 409 in the target's
 // fixed words: they say what to do, and carry nothing that was typed even
 // when something wrapped them with it. Any other text error is still

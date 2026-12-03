@@ -98,9 +98,36 @@ func (t *Device) TypeText(ctx context.Context, s string) error {
 // PressKey takes the same route as TypeText, for the same reason.
 func (t *Device) PressKey(ctx context.Context, keycode int) error {
 	if st := t.liveStream(); st != nil {
-		return st.pressKey(keycode)
+		return st.pressKey(keycode, 0)
 	}
 	return t.input(ctx, "keyevent", strconv.Itoa(keycode))
+}
+
+// modifierKeycodes are the left-hand modifier keys, which `input
+// keycombination` takes ahead of the key.
+var modifierKeycodes = [...]struct {
+	mod     target.Mods
+	keycode int
+}{{target.ModCtrl, 113}, {target.ModAlt, 57}, {target.ModShift, 59}, {target.ModMeta, 117}}
+
+// PressKeyMods implements target.ModKeyPresser. A live stream carries the
+// modifiers as the key event's meta state. Without one the key goes through
+// `input keycombination`, which Android 14 added; an older device answers
+// that it does not know the command, and the error says so.
+func (t *Device) PressKeyMods(ctx context.Context, keycode int, mods target.Mods) error {
+	if mods == 0 {
+		return t.PressKey(ctx, keycode)
+	}
+	if st := t.liveStream(); st != nil {
+		return st.pressKey(keycode, mods)
+	}
+	args := []string{"keycombination"}
+	for _, m := range modifierKeycodes {
+		if mods&m.mod != 0 {
+			args = append(args, strconv.Itoa(m.keycode))
+		}
+	}
+	return t.input(ctx, append(args, strconv.Itoa(keycode))...)
 }
 
 // input runs `input <args>` on the device. It reports the device's own output
@@ -114,7 +141,7 @@ func (t *Device) input(ctx context.Context, args ...string) error {
 	if err != nil {
 		return fmt.Errorf("input %s: %w: %s", args[0], err, strings.TrimSpace(out))
 	}
-	if msg := strings.TrimSpace(out); msg != "" && strings.Contains(msg, "Exception") {
+	if msg := strings.TrimSpace(out); msg != "" && (strings.Contains(msg, "Exception") || strings.Contains(msg, "Unknown command")) {
 		return fmt.Errorf("input %s: %s", args[0], msg)
 	}
 	return nil

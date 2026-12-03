@@ -212,12 +212,22 @@ Coordinates are in the space `Meta.Width`/`Height` describes -- what
 
 ### Key
 
-Fixture: `testdata/protocol/key.hex`. Decoded by `session.DecodeKey`.
+Fixtures: `testdata/protocol/key.hex` (no modifiers) and
+`testdata/protocol/key-mods.hex` (one modifier byte). Decoded by
+`session.DecodeKey`.
 
 | Bytes | Field | Meaning |
 | --- | --- | --- |
 | 1 | action | `0` down, `1` up (`web/app.js`'s `KEY_DOWN`/`KEY_UP`) |
 | 2-5 | keycode | i32 big-endian, an Android keycode |
+| 6 | mods | optional. Modifiers held with the key, a bitmask: `1` shift, `2` ctrl, `4` alt, `8` meta (cmd). Absent is none. A bit outside these four is malformed. |
+
+A sender leaves the byte off when no modifier is held, so a plain key is the
+six bytes it always was. A receiver that predates the byte ignores it, and
+presses the plain key. On an iOS simulator or device a modified key is
+pressed once, on key-up, with the modifiers held around it; a Revyl device
+refuses it. The viewer sends modifiers only for Enter (Shift+Enter breaks a
+line in a chat composer where plain Enter sends).
 
 A key-up whose keycode names a device button (`target.ButtonForKeycode`)
 publishes as an [Event](#event-json) with `kind:"button"`, not `kind:"key"`.
@@ -430,6 +440,7 @@ Fixture: `testdata/protocol/event.hex`.
 | `pointers` | pointer count, for `multiTouch` |
 | `scale` | zoom, for `pinch`: above 1 spreads, below 1 closes |
 | `keycode` | raw Android keycode, for a `key` event with no named button (see [Key](#key) -- this is never redacted) |
+| `modifiers` | names held with a `key` event, in the order `shift`, `ctrl`, `alt`, `meta`; omitted when none |
 | `button` | named button, for a `button` event -- see below |
 | `text` | typed text, or the redaction marker -- see below |
 | `rotation` | quarter turns, for a `rotate` event; a pointer field because `0` (back to portrait) is a real value distinct from "no rotation" |

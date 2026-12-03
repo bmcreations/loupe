@@ -74,6 +74,26 @@ func TestDecodeKey(t *testing.T) {
 	}
 }
 
+// TestDecodeKeyMods pins the optional sixth byte: absent means no modifiers,
+// present is a bitmask, and a bit nobody owns is malformed rather than
+// ignored, so a newer sender's modifier is not silently dropped.
+func TestDecodeKeyMods(t *testing.T) {
+	e, err := DecodeKey([]byte{1, 0, 0, 0, 66, 0x03})
+	if err != nil {
+		t.Fatalf("DecodeKey: %v", err)
+	}
+	if e.Action != 1 || e.Keycode != 66 || e.Mods != 3 {
+		t.Errorf("decoded %+v, want action=1 keycode=66 mods=3", e)
+	}
+	e, err = DecodeKey([]byte{0, 0, 0, 0, 66})
+	if err != nil || e.Mods != 0 {
+		t.Errorf("no mods byte: %+v, %v; want mods 0", e, err)
+	}
+	if _, err := DecodeKey([]byte{0, 0, 0, 0, 66, 0x10}); err != ErrMalformed {
+		t.Errorf("unowned mods bit error = %v, want ErrMalformed", err)
+	}
+}
+
 func TestDecodeScroll(t *testing.T) {
 	body := make([]byte, 16)
 	// x=50, y=60

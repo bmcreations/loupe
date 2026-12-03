@@ -493,6 +493,58 @@ var charToIOS = func() map[rune]iosKey {
 	return m
 }()
 
+// modUsages are the HID usages of the modifier keys: left control, shift,
+// option and command.
+var modUsages = [...]struct {
+	mod   target.Mods
+	usage int
+}{{target.ModCtrl, 224}, {target.ModShift, 225}, {target.ModAlt, 226}, {target.ModMeta, 227}}
+
+// inputDo is one line sent to an input process: simInput.do, Device.do and
+// simStream.do all have this shape.
+type inputDo func(ctx context.Context, budget time.Duration, format string, a ...any) (string, error)
+
+// pressWithMods presses usage with mods held. Shift alone is simcap's own
+// `key USAGE shift`; any other set holds each modifier with keydown around a
+// plain key, which is how simcap holds shift too. The modifiers are released
+// on a context of their own, so a key that failed or a caller that gave up
+// does not leave one held down.
+func pressWithMods(ctx context.Context, do inputDo, usage int, mods target.Mods) error {
+	if mods == 0 {
+		_, err := do(ctx, 0, "key %d", usage)
+		return err
+	}
+	if mods == target.ModShift {
+		_, err := do(ctx, 0, "key %d shift", usage)
+		return err
+	}
+	var held []int
+	defer func() {
+		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		defer cancel()
+		for i := len(held) - 1; i >= 0; i-- {
+			_, _ = do(rctx, 0, "keyup %d", held[i])
+		}
+	}()
+	for _, m := range modUsages {
+		if mods&m.mod == 0 {
+			continue
+		}
+		held = append(held, m.usage)
+		if _, err := do(ctx, 0, "keydown %d", m.usage); err != nil {
+			return err
+		}
+	}
+	_, err := do(ctx, 0, "key %d", usage)
+	return err
+}
+
+// errButtonMods is what a modified home or lock press is: nothing a
+// simulator has.
+func errButtonMods(keycode int32) error {
+	return fmt.Errorf("keycode %d is a device button on iOS and takes no modifiers", keycode)
+}
+
 func (k iosKey) command() string {
 	if k.shift {
 		return fmt.Sprintf("key %d shift", k.usage)
@@ -651,6 +703,28 @@ func (s *Simulator) PressKey(ctx context.Context, keycode int) error {
 	}
 	_, err = s.input().do(ctx, 0, "%s", k.command())
 	return err
+}
+
+// PressKeyMods implements target.ModKeyPresser.
+func (s *Simulator) PressKeyMods(ctx context.Context, keycode int, mods target.Mods) error {
+	if err := s.requireBooted(); err != nil {
+		return err
+	}
+	k, ok := androidToIOS[int32(keycode)]
+	if !ok {
+		return fmt.Errorf("keycode %d has no iOS equivalent", keycode)
+	}
+	if k.button != "" {
+		if mods != 0 {
+			return errButtonMods(int32(keycode))
+		}
+		return s.PressButton(ctx, k.button)
+	}
+	ctx, err := s.checkHub(ctx)
+	if err != nil {
+		return err
+	}
+	return pressWithMods(ctx, s.input().do, k.usage, mods)
 }
 
 // iosButtons are the buttons PressButton knows. Siri is absent on purpose:
@@ -1095,11 +1169,22 @@ func (st *simStream) Key(k target.Key) error {
 		if k.Action != target.KeyUp {
 			return nil
 		}
+		if k.Mods != 0 {
+			return errButtonMods(k.Keycode)
+		}
 		return st.sim.PressButton(context.Background(), ik.button)
 	}
 	ctx, err := st.sim.keyContext(context.Background())
 	if err != nil {
 		return err
+	}
+	if k.Mods != 0 {
+		// A modified key is pressed once, on its up, with the modifiers held
+		// around it, like a button. The down alone would leave them to the up.
+		if k.Action != target.KeyUp {
+			return nil
+		}
+		return pressWithMods(ctx, st.do, ik.usage, k.Mods)
 	}
 	verb := "keydown"
 	if k.Action == target.KeyUp {

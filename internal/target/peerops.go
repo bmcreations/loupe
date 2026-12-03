@@ -221,6 +221,12 @@ func (p *PeerTarget) PressKey(ctx context.Context, keycode int) error {
 	return p.input(ctx, map[string]any{"action": "key", "keycode": keycode})
 }
 
+// PressKeyMods implements ModKeyPresser; the owner decides whether its
+// target can hold them.
+func (p *PeerTarget) PressKeyMods(ctx context.Context, keycode int, mods Mods) error {
+	return p.input(ctx, map[string]any{"action": "key", "keycode": keycode, "modifiers": mods.Names()})
+}
+
 // PressButton implements ButtonPresser, so the owner names its own buttons:
 // an iOS owner's home is not keycode 3.
 func (p *PeerTarget) PressButton(ctx context.Context, name string) error {
