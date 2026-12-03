@@ -25,13 +25,18 @@ const (
 
 func fakeDeviceKit(t *testing.T) string {
 	t.Helper()
+	return fakeDeviceKitWith(t, "phone11", `{"images":{"composite":"PhoneComposite"}}`)
+}
+
+// fakeDeviceKitWith is a DeviceKit directory holding one chrome.
+func fakeDeviceKitWith(t *testing.T, chrome, chromeJSON string) string {
+	t.Helper()
 	kit := t.TempDir()
-	res := filepath.Join(kit, "Chrome", "phone11.devicechrome", "Contents", "Resources")
+	res := filepath.Join(kit, "Chrome", chrome+".devicechrome", "Contents", "Resources")
 	if err := os.MkdirAll(res, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(res, "chrome.json"),
-		[]byte(`{"images":{"composite":"PhoneComposite"}}`), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(res, "chrome.json"), []byte(chromeJSON), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	return kit
@@ -50,6 +55,184 @@ func TestParseSimChromeResolvesTheChromeAndMask(t *testing.T) {
 	}
 	if ch != want {
 		t.Fatalf("got %+v\nwant %+v", ch, want)
+	}
+}
+
+// iPhone 17e on Xcode 27 gives its corner radius in fractional points.
+const iPhone17eCaps = `{"capabilities":{
+	"ScreenDimensionsCapability":{"main-screen-scale":3,"main-screen-width":1170,"main-screen-height":2532},
+	"displays":[{"cornerRadiusUL":47.33333206176758,"width":1170,"height":2532,"scale":3}]}}`
+
+func TestParseSimChromeReadsAFractionalCornerRadius(t *testing.T) {
+	kit := fakeDeviceKit(t)
+	ch, err := parseSimChrome([]byte(iPhone17Profile), []byte(iPhone17eCaps), kit, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := simFrameGeometry(436, 908, ch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 47.33 points at 3x is 142 pixels; rounding the points first gives 141.
+	if f.CornerRadius != 142 {
+		t.Fatalf("corner radius %d px, want 142", f.CornerRadius)
+	}
+}
+
+// iPhone 17e's profile on Xcode 27, and its phone13 chrome.json trimmed to
+// the images and the outer border: no composite, only the pieces.
+const (
+	iPhone17eProfile = `{"chromeIdentifier":"com.apple.dt.devicekit.chrome.phone13",
+		"framebufferMask":"9A0C207C-B633-46E3-ACF9-D32963533173"}`
+	phone13Chrome = `{"identifier":"com.apple.dt.devicekit.chrome.phone13",
+		"images":{"topLeft":"Phone TL","top":"PhoneTop","topRight":"Phone TR","right":"PhoneRight",
+			"bottomRight":"Phone BR","bottom":"PhoneBase","bottomLeft":"Phone BL","left":"PhoneLeft",
+			"screen":"Screen",
+			"sizing":{"leftWidth":22,"rightWidth":22,"topHeight":22,"bottomHeight":22},
+			"padding":{"width":9,"height":0},"devicePadding":{"top":0,"left":9,"bottom":0,"right":9}},
+		"paths":{"simpleOutsideBorder":{"cornerRadiusX":68,"cornerRadiusY":68}}}`
+)
+
+func TestParseSimChromeReadsAChromeInPieces(t *testing.T) {
+	kit := fakeDeviceKitWith(t, "phone13", phone13Chrome)
+	ch, err := parseSimChrome([]byte(iPhone17eProfile), []byte(iPhone17eCaps), kit, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := filepath.Join(kit, "Chrome", "phone13.devicechrome", "Contents", "Resources")
+	pdf := func(name string) string { return filepath.Join(res, name+".pdf") }
+	want := simChrome{
+		pieces: simPieces{
+			pieceTopLeft: pdf("Phone TL"), pieceTop: pdf("PhoneTop"), pieceTopRight: pdf("Phone TR"),
+			pieceRight: pdf("PhoneRight"), pieceBottomRight: pdf("Phone BR"), pieceBottom: pdf("PhoneBase"),
+			pieceBottomLeft: pdf("Phone BL"), pieceLeft: pdf("PhoneLeft"), pieceScreen: pdf("Screen"),
+		},
+		mask:  filepath.Join(kit, "FramebufferMasks", "9A0C207C-B633-46E3-ACF9-D32963533173.pdf"),
+		scale: 3, screenW: 1170, screenH: 2532, radius: 47.33333206176758,
+		rim: [4]int{22, 22, 22, 22}, corner: 68,
+	}
+	if ch != want {
+		t.Fatalf("got %+v\nwant %+v", ch, want)
+	}
+	// With no composite the frame is the screen plus the 22 pt rim.
+	f, err := simFrameGeometry(0, 0, ch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.Width != 1302 || f.Height != 2664 || f.CornerRadius != 142 ||
+		f.Display != (target.FrameRect{X: 66, Y: 66, Width: 1170, Height: 2532}) {
+		t.Errorf("frame %+v", f)
+	}
+	ch.rim = [4]int{}
+	if _, err := simFrameGeometry(0, 0, ch); err == nil {
+		t.Error("a chrome in pieces with no sizing accepted")
+	}
+}
+
+// phone11 names its pieces as well as a composite, with a sizing a point
+// wider than the composite's bezel. The composite is what it draws.
+func TestParseSimChromePrefersTheComposite(t *testing.T) {
+	kit := fakeDeviceKitWith(t, "phone11", `{"images":{"composite":"PhoneComposite",
+		"topLeft":"Phone TL","top":"Phone Top","topRight":"Phone TR","right":"Phone Right",
+		"bottomRight":"Phone BR","bottom":"Phone Base","bottomLeft":"Phone BL","left":"Phone Left",
+		"screen":"Screen","sizing":{"leftWidth":18,"rightWidth":18,"topHeight":18,"bottomHeight":18}}}`)
+	ch, err := parseSimChrome([]byte(iPhone17Profile), []byte(iPhone17Caps), kit, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ch.pieces.named() || filepath.Base(ch.composite) != "PhoneComposite.pdf" {
+		t.Fatalf("chrome %+v", ch)
+	}
+	f, err := simFrameGeometry(436, 908, ch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.Width != 1308 || f.Height != 2724 || f.Display.X != 51 {
+		t.Errorf("frame %+v, want iPhone 17's 1308x2724 at 51", f)
+	}
+}
+
+func TestParseSimChromeRefusesAMissingOrPathPiece(t *testing.T) {
+	for _, images := range []string{
+		`{"topLeft":"TL","top":"T","topRight":"TR","right":"R","bottomRight":"BR","bottom":"B","bottomLeft":"BL","left":"L"}`,
+		`{"topLeft":"../TL","top":"T","topRight":"TR","right":"R","bottomRight":"BR","bottom":"B","bottomLeft":"BL","left":"L","screen":"S"}`,
+		`{}`,
+	} {
+		kit := fakeDeviceKitWith(t, "phone13", `{"images":`+images+`}`)
+		if _, err := parseSimChrome([]byte(iPhone17eProfile), []byte(iPhone17eCaps), kit, 0); err == nil {
+			t.Errorf("%s: accepted", images)
+		}
+	}
+}
+
+// solid is a w x h piece of one colour.
+func solid(w, h int, c color.NRGBA) image.Image {
+	img := image.NewNRGBA(image.Rect(0, 0, w, h))
+	for i := 0; i < len(img.Pix); i += 4 {
+		img.Pix[i], img.Pix[i+1], img.Pix[i+2], img.Pix[i+3] = c.R, c.G, c.B, c.A
+	}
+	return img
+}
+
+// Pieces shaped like phone13's at 1x: 3 px corners, edges 3 px deep and one
+// long, a one-pixel screen. Each lands in its own place, the edges and the
+// screen stretched to fill what the corners leave.
+func TestAssemblePiecesTilesTheBezel(t *testing.T) {
+	colour := func(i int) color.NRGBA { return color.NRGBA{R: uint8(20 * (i + 1)), G: 7, B: 9, A: 255} }
+	var parts [len(simPieces{})]image.Image
+	for i := range parts {
+		switch i {
+		case pieceTop, pieceBottom:
+			parts[i] = solid(1, 3, colour(i))
+		case pieceLeft, pieceRight:
+			parts[i] = solid(3, 1, colour(i))
+		case pieceScreen:
+			parts[i] = solid(1, 1, colour(i))
+		default:
+			parts[i] = solid(3, 3, colour(i))
+		}
+	}
+	// A clear pixel in the top-left corner must stay clear and in place.
+	parts[pieceTopLeft].(*image.NRGBA).SetNRGBA(0, 0, color.NRGBA{})
+	out, err := assemblePieces(parts, 10, 12)
+	if err != nil {
+		t.Fatal(err)
+	}
+	img, err := png.Decode(bytes.NewReader(out))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b := img.Bounds(); b.Dx() != 10 || b.Dy() != 12 {
+		t.Fatalf("size %v", b)
+	}
+	for _, c := range []struct {
+		x, y, piece int
+	}{
+		{1, 0, pieceTopLeft}, {2, 2, pieceTopLeft},
+		{3, 0, pieceTop}, {6, 2, pieceTop},
+		{7, 0, pieceTopRight}, {9, 2, pieceTopRight},
+		{9, 3, pieceRight}, {7, 8, pieceRight},
+		{7, 9, pieceBottomRight}, {9, 11, pieceBottomRight},
+		{3, 9, pieceBottom}, {6, 11, pieceBottom},
+		{0, 9, pieceBottomLeft}, {2, 11, pieceBottomLeft},
+		{0, 3, pieceLeft}, {2, 8, pieceLeft},
+		{3, 3, pieceScreen}, {6, 8, pieceScreen},
+	} {
+		if got := color.NRGBAModel.Convert(img.At(c.x, c.y)).(color.NRGBA); got != colour(c.piece) {
+			t.Errorf("(%d,%d) is %v, want piece %d's %v", c.x, c.y, got, c.piece, colour(c.piece))
+		}
+	}
+	if _, _, _, a := img.At(0, 0).RGBA(); a != 0 {
+		t.Error("the corner's clear pixel was filled")
+	}
+
+	// Corners wider than the bezel, and an edge shallower than its corners.
+	if _, err := assemblePieces(parts, 6, 12); err == nil {
+		t.Error("corners wider than the bezel accepted")
+	}
+	parts[pieceTop] = solid(1, 2, colour(pieceTop))
+	if _, err := assemblePieces(parts, 10, 12); err == nil {
+		t.Error("an edge shallower than its corners accepted")
 	}
 }
 

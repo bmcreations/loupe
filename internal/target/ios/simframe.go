@@ -4,10 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"image"
 	"image/color"
+	"image/draw"
 	"image/png"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -41,6 +44,12 @@ import (
 // smaller than the 669x951 pt screen it frames, so it is stretched (see
 // nineSlice). That panel is also turned upright by simcap (nativeRotation
 // 270), and its frame is turned the same way.
+//
+// Older chromes have no composite, only the pieces DeviceKit assembles the
+// phone from: four corners, four one-point edges and a screen fill. iPhone
+// 17e's phone13 is one, with 97 pt corners around a 390x844 pt screen. Those
+// are put together at the screen plus chrome.json's sizing rim, the size the
+// phone14 path gives a frame (see assemblePieces).
 
 // deviceKitDir is where Xcode installs the chrome and the masks.
 var deviceKitDir = "/Library/Developer/DeviceKit"
@@ -65,21 +74,40 @@ func simFrameAssets(screen int) (back, mask string) {
 
 // simChrome is what the device type says about its bezel, resolved to files.
 type simChrome struct {
-	composite string // PDF of the whole phone
-	mask      string // PDF of the screen's shape
+	composite string    // PDF of the whole phone
+	pieces    simPieces // PDFs of its parts, when it has no composite
+	mask      string    // PDF of the screen's shape
 	scale     int
 	screenW   int // framebuffer pixels
 	screenH   int
-	radius    int // screen corner radius, in points
+	radius    float64 // screen corner radius, in points; fractional on some device types
 	// turns is the quarter turns clockwise simcap gives this panel's
 	// picture to stand it upright, from the display's nativeRotation.
 	turns int
 	// rim is the bezel in points, left, right, top and bottom, and corner
 	// the outer corner radius, both from chrome.json. Only a composite
-	// smaller than its screen uses them.
+	// smaller than its screen, and a chrome in pieces, use them.
 	rim    [4]int
 	corner int
 }
+
+// simPieces are the PDFs of a chrome drawn in parts, indexed by the piece
+// constants below, all set or none.
+type simPieces [9]string
+
+const (
+	pieceTopLeft = iota
+	pieceTop
+	pieceTopRight
+	pieceRight
+	pieceBottomRight
+	pieceBottom
+	pieceBottomLeft
+	pieceLeft
+	pieceScreen
+)
+
+func (p simPieces) named() bool { return p != simPieces{} }
 
 // simFrameCache holds the rasterised art for one panel of one device type.
 // The art depends only on the device type, and rendering takes sips a few
@@ -222,15 +250,25 @@ func renderSimFrame(ctx context.Context, deviceType string, screen int) (*target
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	var frame *target.DeviceFrame
+	var back []byte
+	if ch.pieces.named() {
+		// A chrome in pieces has no size of its own; the rim sets it.
+		if frame, err = simFrameGeometry(0, 0, ch); err != nil {
+			return nil, nil, nil, err
+		}
+		if back, err = renderPieces(ctx, ch.pieces, frame.Width, frame.Height, ch.scale); err != nil {
+			return nil, nil, nil, err
+		}
+		return finishSimFrame(ctx, ch, frame, back, screen)
+	}
 	pw, ph, err := pdfSize(ctx, ch.composite)
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	frame, err := simFrameGeometry(pw, ph, ch)
-	if err != nil {
+	if frame, err = simFrameGeometry(pw, ph, ch); err != nil {
 		return nil, nil, nil, err
 	}
-	var back []byte
 	if cw, chh := pw*ch.scale, ph*ch.scale; cw != frame.Width || chh != frame.Height {
 		art, err := rasterise(ctx, ch.composite, cw, chh)
 		if err != nil {
@@ -243,6 +281,12 @@ func renderSimFrame(ctx context.Context, deviceType string, screen int) (*target
 	} else if back, err = rasterise(ctx, ch.composite, frame.Width, frame.Height); err != nil {
 		return nil, nil, nil, err
 	}
+	return finishSimFrame(ctx, ch, frame, back, screen)
+}
+
+// finishSimFrame adds the corner mask to a frame and its bezel art, names
+// the panel's assets and turns it upright.
+func finishSimFrame(ctx context.Context, ch simChrome, frame *target.DeviceFrame, back []byte, screen int) (*target.DeviceFrame, []byte, []byte, error) {
 	rawMask, err := rasterise(ctx, ch.mask, ch.screenW, ch.screenH)
 	if err != nil {
 		return nil, nil, nil, err
@@ -262,20 +306,25 @@ func renderSimFrame(ctx context.Context, deviceType string, screen int) (*target
 //
 // A composite smaller than the screen is the exception: phone14 is drawn for
 // no screen in particular, and DeviceKit stretches it with chrome.json's
-// sizing as the bezel. The frame is then the screen plus that rim.
+// sizing as the bezel. The frame is then the screen plus that rim, and so is
+// a chrome in pieces, which has no composite at all.
 func simFrameGeometry(compositeW, compositeH int, ch simChrome) (*target.DeviceFrame, error) {
 	if ch.scale <= 0 || ch.screenW <= 0 || ch.screenH <= 0 {
 		return nil, fmt.Errorf("device type reports no screen size")
 	}
 	w, h := compositeW*ch.scale, compositeH*ch.scale
-	if (w < ch.screenW || h < ch.screenH) && ch.rim[0] > 0 && ch.rim[1] > 0 && ch.rim[2] > 0 && ch.rim[3] > 0 {
+	rim := ch.rim[0] > 0 && ch.rim[1] > 0 && ch.rim[2] > 0 && ch.rim[3] > 0
+	if ch.pieces.named() && !rim {
+		return nil, fmt.Errorf("chrome in pieces declares no sizing")
+	}
+	if rim && (ch.pieces.named() || w < ch.screenW || h < ch.screenH) {
 		l, r, t, b := ch.rim[0]*ch.scale, ch.rim[1]*ch.scale, ch.rim[2]*ch.scale, ch.rim[3]*ch.scale
 		return &target.DeviceFrame{
 			Source:       "skin",
 			Width:        ch.screenW + l + r,
 			Height:       ch.screenH + t + b,
 			Display:      target.FrameRect{X: l, Y: t, Width: ch.screenW, Height: ch.screenH},
-			CornerRadius: ch.radius * ch.scale,
+			CornerRadius: int(math.Round(ch.radius * float64(ch.scale))),
 			Background:   simFrameBack,
 			Mask:         simFrameMask,
 		}, nil
@@ -290,7 +339,7 @@ func simFrameGeometry(compositeW, compositeH int, ch simChrome) (*target.DeviceF
 		Width:        w,
 		Height:       h,
 		Display:      target.FrameRect{X: dx / 2, Y: dy / 2, Width: ch.screenW, Height: ch.screenH},
-		CornerRadius: ch.radius * ch.scale,
+		CornerRadius: int(math.Round(ch.radius * float64(ch.scale))),
 		Background:   simFrameBack,
 		Mask:         simFrameMask,
 	}, nil
@@ -389,14 +438,14 @@ func readSimChrome(ctx context.Context, bundle string, screen int) (simChrome, e
 
 // simDisplay is one entry of a device type's capabilities displays.
 type simDisplay struct {
-	ScreenID int    `json:"screenID"`
-	Chrome   string `json:"chromeIdentifier"`
-	Mask     string `json:"framebufferMaskIdentifier"`
-	Width    int    `json:"width"`
-	Height   int    `json:"height"`
-	Scale    int    `json:"scale"`
-	Radius   int    `json:"cornerRadiusUL"`
-	Rotation int    `json:"nativeRotation"`
+	ScreenID int     `json:"screenID"`
+	Chrome   string  `json:"chromeIdentifier"`
+	Mask     string  `json:"framebufferMaskIdentifier"`
+	Width    int     `json:"width"`
+	Height   int     `json:"height"`
+	Scale    int     `json:"scale"`
+	Radius   float64 `json:"cornerRadiusUL"`
+	Rotation int     `json:"nativeRotation"`
 }
 
 // simChromePanels is the screen IDs of the displays that name a chrome:
@@ -469,8 +518,17 @@ func parseSimChrome(profile, caps []byte, kit string, screen int) (simChrome, er
 	chromeRes := filepath.Join(kit, "Chrome", name+".devicechrome", "Contents", "Resources")
 	var cj struct {
 		Images struct {
-			Composite string `json:"composite"`
-			Sizing    struct {
+			Composite   string `json:"composite"`
+			TopLeft     string `json:"topLeft"`
+			Top         string `json:"top"`
+			TopRight    string `json:"topRight"`
+			Right       string `json:"right"`
+			BottomRight string `json:"bottomRight"`
+			Bottom      string `json:"bottom"`
+			BottomLeft  string `json:"bottomLeft"`
+			Left        string `json:"left"`
+			Screen      string `json:"screen"`
+			Sizing      struct {
 				L int `json:"leftWidth"`
 				R int `json:"rightWidth"`
 				T int `json:"topHeight"`
@@ -479,7 +537,7 @@ func parseSimChrome(profile, caps []byte, kit string, screen int) (simChrome, er
 		} `json:"images"`
 		Paths struct {
 			Border struct {
-				Radius int `json:"cornerRadiusX"`
+				Radius float64 `json:"cornerRadiusX"`
 			} `json:"simpleOutsideBorder"`
 		} `json:"paths"`
 	}
@@ -490,20 +548,41 @@ func parseSimChrome(profile, caps []byte, kit string, screen int) (simChrome, er
 	if err := json.Unmarshal(raw, &cj); err != nil {
 		return simChrome{}, fmt.Errorf("chrome.json: %w", err)
 	}
-	if cj.Images.Composite == "" || strings.Contains(cj.Images.Composite, "/") {
-		return simChrome{}, fmt.Errorf("chrome %s declares no composite", name)
-	}
 	s := c.Caps.Screen
 	ch := simChrome{
-		composite: filepath.Join(chromeRes, cj.Images.Composite+".pdf"),
-		mask:      filepath.Join(kit, "FramebufferMasks", p.Mask+".pdf"),
-		scale:     s.Scale,
-		screenW:   s.Width,
-		screenH:   s.Height,
+		mask:    filepath.Join(kit, "FramebufferMasks", p.Mask+".pdf"),
+		scale:   s.Scale,
+		screenW: s.Width,
+		screenH: s.Height,
+	}
+	im := cj.Images
+	if im.Composite != "" {
+		// A chrome with a composite draws it whole, even when it names its
+		// pieces too: phone11's sizing is a point wider than its composite's
+		// bezel, and the composite is what Simulator shows.
+		if strings.Contains(im.Composite, "/") {
+			return simChrome{}, fmt.Errorf("chrome %s names a composite outside its bundle", name)
+		}
+		ch.composite = filepath.Join(chromeRes, im.Composite+".pdf")
+	} else {
+		names := simPieces{
+			pieceTopLeft: im.TopLeft, pieceTop: im.Top, pieceTopRight: im.TopRight,
+			pieceRight: im.Right, pieceBottomRight: im.BottomRight, pieceBottom: im.Bottom,
+			pieceBottomLeft: im.BottomLeft, pieceLeft: im.Left, pieceScreen: im.Screen,
+		}
+		for i, n := range names {
+			if n == "" {
+				return simChrome{}, fmt.Errorf("chrome %s declares neither a composite nor its pieces", name)
+			}
+			if strings.Contains(n, "/") {
+				return simChrome{}, fmt.Errorf("chrome %s names a piece outside its bundle", name)
+			}
+			ch.pieces[i] = filepath.Join(chromeRes, n+".pdf")
+		}
 	}
 	z := cj.Images.Sizing
 	ch.rim = [4]int{z.L, z.R, z.T, z.B}
-	ch.corner = cj.Paths.Border.Radius
+	ch.corner = int(math.Round(cj.Paths.Border.Radius))
 	if panel != nil {
 		ch.scale, ch.screenW, ch.screenH = panel.Scale, panel.Width, panel.Height
 		ch.radius = panel.Radius
@@ -614,6 +693,103 @@ func nineSlice(raw []byte, w, h, corner int) ([]byte, error) {
 		return nil, err
 	}
 	return buf.Bytes(), nil
+}
+
+// renderPieces rasterises each piece of a chrome at its own size times the
+// screen's scale and assembles them into a w x h bezel. The eighteen sips
+// calls take about a second one after another, so they run together.
+func renderPieces(ctx context.Context, p simPieces, w, h, scale int) ([]byte, error) {
+	var parts [len(simPieces{})]image.Image
+	errs := make([]error, len(p))
+	var wg sync.WaitGroup
+	for i, pdf := range p {
+		wg.Go(func() {
+			pw, ph, err := pdfSize(ctx, pdf)
+			if err != nil {
+				errs[i] = err
+				return
+			}
+			raw, err := rasterise(ctx, pdf, pw*scale, ph*scale)
+			if err != nil {
+				errs[i] = err
+				return
+			}
+			if parts[i], err = png.Decode(bytes.NewReader(raw)); err != nil {
+				errs[i] = fmt.Errorf("decode %s: %w", filepath.Base(pdf), err)
+			}
+		})
+	}
+	wg.Wait()
+	if err := errors.Join(errs...); err != nil {
+		return nil, err
+	}
+	return assemblePieces(parts, w, h)
+}
+
+// assemblePieces lays a chrome's pieces out on a w x h bezel the way DeviceKit
+// does: each corner at its own size in its corner, each edge stretched along
+// the side between its two corners, and the screen piece stretched over the
+// middle. phone13's corners are 97 pt square and its edges 97 pt deep and one
+// point long, so the corners carry the outer curve and part of the black
+// around the screen, and the screen fill makes the middle opaque the way a
+// composite is. Checked against phone9, which ships both pieces and a
+// composite: assembled at its sizing rim, the two match but for antialiased
+// edge pixels and three rows where phone9's own bottom edge sits a pixel
+// below its corners.
+//
+// Each edge must be as deep as the corners it runs between, so the nine
+// pieces tile the bezel without a gap or an overlap.
+func assemblePieces(parts [len(simPieces{})]image.Image, w, h int) ([]byte, error) {
+	size := func(i int) image.Point { return parts[i].Bounds().Size() }
+	tl, tr, br, bl := size(pieceTopLeft), size(pieceTopRight), size(pieceBottomRight), size(pieceBottomLeft)
+	top, bottom := size(pieceTop).Y, size(pieceBottom).Y
+	left, right := size(pieceLeft).X, size(pieceRight).X
+	if tl.Y != top || tr.Y != top || bl.Y != bottom || br.Y != bottom ||
+		tl.X != left || bl.X != left || tr.X != right || br.X != right {
+		return nil, fmt.Errorf("chrome pieces do not meet: corners %v %v %v %v, edges %d %d %d %d",
+			tl, tr, br, bl, top, right, bottom, left)
+	}
+	if left+right >= w || top+bottom >= h {
+		return nil, fmt.Errorf("chrome corners %dx%d do not fit a %dx%d bezel", left+right, top+bottom, w, h)
+	}
+	dst := image.NewNRGBA(image.Rect(0, 0, w, h))
+	place := [len(simPieces{})]image.Rectangle{
+		pieceTopLeft:     image.Rect(0, 0, left, top),
+		pieceTop:         image.Rect(left, 0, w-right, top),
+		pieceTopRight:    image.Rect(w-right, 0, w, top),
+		pieceRight:       image.Rect(w-right, top, w, h-bottom),
+		pieceBottomRight: image.Rect(w-right, h-bottom, w, h),
+		pieceBottom:      image.Rect(left, h-bottom, w-right, h),
+		pieceBottomLeft:  image.Rect(0, h-bottom, left, h),
+		pieceLeft:        image.Rect(0, top, left, h-bottom),
+		pieceScreen:      image.Rect(left, top, w-right, h-bottom),
+	}
+	for i, r := range place {
+		stretchInto(dst, r, parts[i])
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, dst); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+// stretchInto draws src over r of dst, nearest-neighbour. A corner is drawn
+// at its own size, so it lands pixel for pixel.
+func stretchInto(dst *image.NRGBA, r image.Rectangle, src image.Image) {
+	sb := src.Bounds()
+	s := image.NewNRGBA(image.Rect(0, 0, sb.Dx(), sb.Dy()))
+	draw.Draw(s, s.Bounds(), src, sb.Min, draw.Src)
+	sw, sh := sb.Dx(), sb.Dy()
+	for y := 0; y < r.Dy(); y++ {
+		sy := y * sh / r.Dy()
+		for x := 0; x < r.Dx(); x++ {
+			sx := x * sw / r.Dx()
+			si := s.PixOffset(sx, sy)
+			di := dst.PixOffset(r.Min.X+x, r.Min.Y+y)
+			copy(dst.Pix[di:di+4], s.Pix[si:si+4])
+		}
+	}
 }
 
 // cornerMask builds what covers the screen's corners: the bezel art cropped to
