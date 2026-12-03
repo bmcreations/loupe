@@ -208,9 +208,11 @@ platform-tools, the emulator and the system image into it (37 MB, 1.2 GB and
 rather than under `/api/remote` because emulators need the CLI with no
 Firebase account.
 
-- `GET` reports `installed` and `path` for the CLI, `adbInstalled` and
-  `adbPath`, `canInstall`, `installing` with `step` (`cli`, then
-  `platform-tools`), and `error` from the last install.
+- `GET` reports `installed`, `path` and `version` for the CLI, `adbInstalled`,
+  `adbPath` and `adbVersion`, `canInstall`, `canUpgrade`, `installing` with
+  `step` (`cli`, then `platform-tools`), and `error` from the last install or
+  upgrade. Both versions are left out when unknown, and while an install or
+  upgrade runs.
 - `POST` installs whatever is missing in the background and answers 202, or
   200 when nothing is. A missing CLI that this server cannot install is 501.
 - The CLI comes from Homebrew's `android-cli` cask when brew is installed, else
@@ -219,8 +221,29 @@ Firebase account.
 - adb comes from `android sdk install platform-tools`, with the same `--sdk` as
   a create. The verdict is adb being found and no `Error:` line, not the exit
   status.
-- One install runs at a time, shared with `POST /api/remote/cli`. During either
-  one, `POST /api/android/cli` answers 409 `installing`. `/api/remote/cli`
+- `version` is what `android --version` prints (`1.1.16919734`). `adbVersion`
+  is the platform-tools release from the `Version 37.0.1-15733141` line of
+  `adb version`, without the build number: the first line, `Android Debug
+  Bridge version 1.0.41`, is the protocol's version and does not change
+  between releases. Each is asked once per file, again when the file's size or
+  modification time changes. A probe that gives nothing, such as a CLI's
+  first-ever run, which takes about 12s, is not repeated for 30s, and a GET
+  does not wait for one in flight.
+- `POST /api/android/cli/upgrade` upgrades an installed CLI and answers 202.
+  It runs `android update`, the CLI's own self-update, then
+  `android sdk update --no-downgrade platform-tools` when `android sdk list
+  platform-tools` shows them installed in the SDK. That is the adb loupe runs
+  only when `<sdk>/platform-tools` is on loupe's `PATH`, as Handset arranges;
+  with another adb first, such as Homebrew's `android-platform-tools`,
+  `adbVersion` does not move. The CLI's update is its own, so a CLI installed by
+  Homebrew's cask is updated in place and not by `brew upgrade`. The same
+  `installing`, `step` and `error` report it. `canUpgrade` is true when the CLI
+  is installed and `canInstall` is true. The upgrade is 503 with no CLI, and
+  501 when this server cannot install. No latest version is reported: the CLI
+  has no cheap way to ask for it.
+- One install or upgrade runs at a time, shared with `POST /api/remote/cli`.
+  During one, `POST /api/android/cli` answers 409 `installing`, or 200 with
+  nothing missing, and the upgrade route answers 409 `installing`. `/api/remote/cli`
   still answers 202 and reports the running CLI step as `cliInstalling`.
 - adb counts as installed only where loupe runs it from: `-adb`, else `PATH`.
   The Handset Mac app launches loupe with `<sdk>/platform-tools` on `PATH`

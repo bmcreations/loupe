@@ -167,6 +167,12 @@ var endpoints = []endpoint{
 	{"POST /api/android/cli 202", dirResponse, httpapi.AndroidCLIResponse{}},
 	{"POST /api/android/cli 200", dirResponse, httpapi.AndroidCLIResponse{}},
 	{"POST /api/android/cli 409", dirResponse, httpapi.ErrorResponse{}},
+	// Upgrades the CLI (`android update`), then the SDK's platform-tools when
+	// it has them. 202 when it started. 409 with code "installing" while an
+	// install or upgrade runs; 503 when the CLI is missing; 501 when this
+	// server cannot change the tools.
+	{"POST /api/android/cli/upgrade 202", dirResponse, httpapi.AndroidCLIResponse{}},
+	{"POST /api/android/cli/upgrade 409", dirResponse, httpapi.ErrorResponse{}},
 	// Firebase remote devices, reserved through the android CLI. 404 on all
 	// of these when the CLI is not installed.
 	{"GET /api/remote", dirResponse, httpapi.RemoteListResponse{}},

@@ -243,6 +243,12 @@
     "POST /api/android/cli 409": {
       "$ref": "#/$defs/httpapi.ErrorResponse"
     },
+    "POST /api/android/cli/upgrade 202": {
+      "$ref": "#/$defs/httpapi.AndroidCLIResponse"
+    },
+    "POST /api/android/cli/upgrade 409": {
+      "$ref": "#/$defs/httpapi.ErrorResponse"
+    },
     "POST /api/avds 202": {
       "$ref": "#/$defs/httpapi.CreateAVDResponse"
     },
@@ -767,7 +773,13 @@
         "adbPath": {
           "type": "string"
         },
+        "adbVersion": {
+          "type": "string"
+        },
         "canInstall": {
+          "type": "boolean"
+        },
+        "canUpgrade": {
           "type": "boolean"
         },
         "error": {
@@ -784,11 +796,15 @@
         },
         "step": {
           "type": "string"
+        },
+        "version": {
+          "type": "string"
         }
       },
       "required": [
         "installed",
         "canInstall",
+        "canUpgrade",
         "installing",
         "adbInstalled"
       ],

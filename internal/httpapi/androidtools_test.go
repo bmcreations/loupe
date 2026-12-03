@@ -3,13 +3,16 @@ package httpapi
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/bmcreations/loupe/internal/target"
 )
@@ -29,6 +32,10 @@ type toolsEnv struct {
 	mu     sync.Mutex
 	calls  [][]string
 	result func(args []string) (stdout string)
+	// exit, when set, is the error the fake CLI returns for args.
+	exit func(args []string) error
+	// hold, when set, makes `android update` wait for it to close.
+	hold chan struct{}
 }
 
 func newToolsEnv(t *testing.T) *toolsEnv {
@@ -45,12 +52,23 @@ func newToolsEnv(t *testing.T) *toolsEnv {
 	e.tools.run = func(_ context.Context, cli string, args ...string) ([]byte, []byte, error) {
 		e.mu.Lock()
 		e.calls = append(e.calls, append([]string{cli}, args...))
-		result := e.result
+		result, exit, hold := e.result, e.exit, e.hold
 		e.mu.Unlock()
-		if result != nil {
-			return []byte(result(args)), nil, nil
+		if hold != nil && slices.Contains(args, "update") && !slices.Contains(args, "sdk") {
+			<-hold
 		}
-		_ = os.WriteFile(e.adb, []byte("adb"), 0o755)
+		var exitErr error
+		if exit != nil {
+			exitErr = exit(args)
+		}
+		if result != nil {
+			return []byte(result(args)), nil, exitErr
+		}
+		// Only an install puts adb down; version probes and upgrades run
+		// through here too.
+		if slices.Contains(args, "install") {
+			_ = os.WriteFile(e.adb, []byte("adb"), 0o755)
+		}
 		return nil, nil, nil
 	}
 	e.rd = NewRemoteDevices(e.tools.findCLI, func(string, string) {}, nil)
@@ -59,6 +77,20 @@ func newToolsEnv(t *testing.T) *toolsEnv {
 	e.s.SetAndroidTools(e.tools)
 	e.s.SetRemoteDevices(e.rd)
 	return e
+}
+
+// work is what the fake CLI was asked to do, leaving out the version
+// probes that GET /api/android/cli makes.
+func (e *toolsEnv) work() [][]string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	var out [][]string
+	for _, c := range e.calls {
+		if a := c[1:]; !slices.Equal(a, []string{"--version"}) && !slices.Equal(a, []string{"version"}) {
+			out = append(out, c)
+		}
+	}
+	return out
 }
 
 // installs counts CLI installs: each looks up the cask record once.
@@ -131,8 +163,8 @@ func TestAndroidCLIRouteInstallsTheCLIThenADB(t *testing.T) {
 		t.Fatalf("after = %+v", st)
 	}
 	want := []string{e.in.PrivatePath, "--sdk=/sdk", "sdk", "install", "platform-tools"}
-	if len(e.calls) != 1 || strings.Join(e.calls[0], " ") != strings.Join(want, " ") {
-		t.Errorf("CLI calls = %q, want one %q", e.calls, want)
+	if len(e.work()) != 1 || strings.Join(e.work()[0], " ") != strings.Join(want, " ") {
+		t.Errorf("CLI calls = %q, want one %q", e.work(), want)
 	}
 	// The device watcher is told adb is there, so it need not wait out
 	// its backoff.
@@ -143,8 +175,8 @@ func TestAndroidCLIRouteInstallsTheCLIThenADB(t *testing.T) {
 	if rec := do(e.s, http.MethodPost, "/api/android/cli", ""); rec.Code != http.StatusOK {
 		t.Errorf("POST with both installed = %d %s", rec.Code, rec.Body)
 	}
-	if len(e.calls) != 1 || e.installs() != 1 {
-		t.Errorf("second POST ran something: calls %q, installs %d", e.calls, e.installs())
+	if len(e.work()) != 1 || e.installs() != 1 {
+		t.Errorf("second POST ran something: calls %q, installs %d", e.work(), e.installs())
 	}
 }
 
@@ -209,8 +241,8 @@ func TestAndroidCLIRouteIs409WhileTheRemoteFlowInstalls(t *testing.T) {
 	release()
 	waitFor(t, func() bool { return !androidStatus(t, e.s).Installing })
 	// The remote flow installs the CLI only; adb is left to this route.
-	if st := androidStatus(t, e.s); !st.Installed || st.ADBInstalled || len(e.calls) != 0 {
-		t.Errorf("after the remote install = %+v, CLI calls %q", st, e.calls)
+	if st := androidStatus(t, e.s); !st.Installed || st.ADBInstalled || len(e.work()) != 0 {
+		t.Errorf("after the remote install = %+v, CLI calls %q", st, e.work())
 	}
 }
 
@@ -275,4 +307,424 @@ func TestAndroidCLIRouteWithoutAnInstaller(t *testing.T) {
 		t.Errorf("adb missing = %d %s", rec.Code, rec.Body)
 	}
 	waitFor(t, func() bool { return !androidStatus(t, e.s).Installing })
+}
+
+// Real output, read from the CLI and adb on a Mac: `android --version`,
+// `adb version`, and `android sdk list platform-tools`.
+const (
+	realADBVersion = "Android Debug Bridge version 1.0.41\nVersion 37.0.1-15733141\nInstalled as /opt/homebrew/bin/adb\nRunning on Darwin 27.0.0 (arm64)\n"
+	realSDKList    = "Installed packages:\n  platform-tools         36.0.0   ->        37.0.3  Android SDK Platform-Tools\n"
+)
+
+// toolsWithVersions is a Mac with both tools, the fake CLI and adb answering
+// their version commands like the real ones.
+func toolsWithVersions(t *testing.T) *toolsEnv {
+	t.Helper()
+	e := newToolsEnv(t)
+	_ = os.MkdirAll(filepath.Dir(e.in.PrivatePath), 0o755)
+	_ = os.WriteFile(e.in.PrivatePath, fakeCLIBin, 0o755)
+	_ = os.WriteFile(e.adb, []byte("adb"), 0o755)
+	e.result = func(args []string) string {
+		switch {
+		case slices.Equal(args, []string{"--version"}):
+			return "1.1.16919734\n"
+		case slices.Equal(args, []string{"version"}):
+			return realADBVersion
+		case slices.Contains(args, "list"):
+			return realSDKList
+		}
+		return ""
+	}
+	return e
+}
+
+func (e *toolsEnv) callLines() []string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	var lines []string
+	for _, c := range e.calls {
+		lines = append(lines, strings.Join(c[1:], " "))
+	}
+	return lines
+}
+
+func TestAndroidCLIRouteReportsVersions(t *testing.T) {
+	e := toolsWithVersions(t)
+	st := androidStatus(t, e.s)
+	if st.Version != "1.1.16919734" || st.ADBVersion != "37.0.1" || !st.CanUpgrade || !st.CanInstall {
+		t.Fatalf("GET = %+v", st)
+	}
+	// A poll does not run either binary again.
+	androidStatus(t, e.s)
+	androidStatus(t, e.s)
+	if got := e.callLines(); len(got) != 2 {
+		t.Errorf("3 GETs ran %q, want one --version and one version", got)
+	}
+	// A new build at the same path is asked again.
+	e.mu.Lock()
+	e.result = func(args []string) string {
+		if slices.Equal(args, []string{"--version"}) {
+			return "1.2.1\n"
+		}
+		return realADBVersion
+	}
+	e.mu.Unlock()
+	if err := os.WriteFile(e.in.PrivatePath, append([]byte("newer "), fakeCLIBin...), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if st := androidStatus(t, e.s); st.Version != "1.2.1" {
+		t.Errorf("after the CLI changed = %+v", st)
+	}
+}
+
+func TestAndroidCLIRouteLeavesOutVersionsItCannotRead(t *testing.T) {
+	e := newToolsEnv(t)
+	body := func() map[string]any {
+		var m map[string]any
+		if err := json.Unmarshal(do(e.s, http.MethodGet, "/api/android/cli", "").Body.Bytes(), &m); err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+	// Nothing installed.
+	m := body()
+	for _, k := range []string{"version", "adbVersion"} {
+		if _, ok := m[k]; ok {
+			t.Errorf("%s present with nothing installed: %v", k, m)
+		}
+	}
+	if m["canUpgrade"] != false {
+		t.Errorf("canUpgrade = %v with no CLI", m["canUpgrade"])
+	}
+	// Both installed, but neither says a version.
+	_ = os.MkdirAll(filepath.Dir(e.in.PrivatePath), 0o755)
+	_ = os.WriteFile(e.in.PrivatePath, fakeCLIBin, 0o755)
+	_ = os.WriteFile(e.adb, []byte("adb"), 0o755)
+	e.result = func([]string) string { return "Error: something else\n" }
+	m = body()
+	for _, k := range []string{"version", "adbVersion"} {
+		if _, ok := m[k]; ok {
+			t.Errorf("%s present from an unreadable answer: %v", k, m)
+		}
+	}
+	if m["installed"] != true || m["adbInstalled"] != true || m["canUpgrade"] != true {
+		t.Errorf("GET = %v", m)
+	}
+}
+
+func TestAndroidCLIResponseStillDecodesInAnOldClient(t *testing.T) {
+	e := toolsWithVersions(t)
+	var old struct {
+		Installed    bool   `json:"installed"`
+		Path         string `json:"path"`
+		CanInstall   bool   `json:"canInstall"`
+		Installing   bool   `json:"installing"`
+		Step         string `json:"step"`
+		Error        string `json:"error"`
+		ADBInstalled bool   `json:"adbInstalled"`
+		ADBPath      string `json:"adbPath"`
+	}
+	dec := json.NewDecoder(strings.NewReader(do(e.s, http.MethodGet, "/api/android/cli", "").Body.String()))
+	if err := dec.Decode(&old); err != nil || !old.Installed || !old.ADBInstalled || !old.CanInstall {
+		t.Errorf("old shape = %+v, %v", old, err)
+	}
+}
+
+func TestAndroidUpgradeUpdatesTheCLIThenPlatformTools(t *testing.T) {
+	e := toolsWithVersions(t)
+	var steps []string
+	var smu sync.Mutex
+	inner := e.result
+	e.result = func(args []string) string {
+		if slices.Contains(args, "update") {
+			smu.Lock()
+			steps = append(steps, androidStatusStep(e.tools))
+			smu.Unlock()
+		}
+		return inner(args)
+	}
+	rec := do(e.s, http.MethodPost, "/api/android/cli/upgrade", "")
+	var st AndroidCLIResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &st); rec.Code != http.StatusAccepted || err != nil || !st.Installing || st.Step != stepCLI {
+		t.Fatalf("POST = %d %s", rec.Code, rec.Body)
+	}
+	waitFor(t, func() bool { return !androidStatus(t, e.s).Installing })
+	if st := androidStatus(t, e.s); st.Error != "" || !st.Installed || !st.ADBInstalled {
+		t.Errorf("after = %+v", st)
+	}
+	want := []string{
+		"update",
+		"--sdk=/sdk sdk list platform-tools",
+		"--sdk=/sdk sdk update --no-downgrade platform-tools",
+	}
+	var upgrade []string
+	for _, l := range e.callLines() {
+		if l != "--version" && l != "version" {
+			upgrade = append(upgrade, l)
+		}
+	}
+	if !slices.Equal(upgrade, want) {
+		t.Errorf("upgrade ran %q, want %q", upgrade, want)
+	}
+	if e.installs() != 0 {
+		t.Errorf("an upgrade installed the CLI %d times", e.installs())
+	}
+	// The step names say where the upgrade is.
+	smu.Lock()
+	defer smu.Unlock()
+	if !slices.Equal(steps, []string{stepCLI, stepPlatformTools}) {
+		t.Errorf("steps at each update = %q", steps)
+	}
+}
+
+func androidStatusStep(t *AndroidTools) string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.step
+}
+
+func TestAndroidUpgradeSkipsPlatformToolsTheSDKLacks(t *testing.T) {
+	e := toolsWithVersions(t)
+	inner := e.result
+	e.result = func(args []string) string {
+		if slices.Contains(args, "list") {
+			// adb is Homebrew's: the SDK lists platform-tools as available only.
+			return "Available packages:\n  platform-tools         37.0.3   Android SDK Platform-Tools\n"
+		}
+		return inner(args)
+	}
+	do(e.s, http.MethodPost, "/api/android/cli/upgrade", "")
+	waitFor(t, func() bool { return !androidStatus(t, e.s).Installing })
+	if st := androidStatus(t, e.s); st.Error != "" {
+		t.Errorf("after = %+v", st)
+	}
+	for _, l := range e.callLines() {
+		if strings.Contains(l, "sdk update") {
+			t.Errorf("updated platform-tools the SDK does not have: %q", e.callLines())
+		}
+	}
+}
+
+func TestAndroidUpgradeStopsAtACLIFailure(t *testing.T) {
+	for name, tc := range map[string]struct {
+		result func([]string) string
+		exit   func([]string) error
+		want   string
+	}{
+		"an error line despite exit 0": {
+			result: func(a []string) string {
+				if slices.Contains(a, "update") {
+					return "Checking\nError: could not reach dl.google.com\n"
+				}
+				return ""
+			},
+			want: "could not reach dl.google.com",
+		},
+		"a non-zero exit": {
+			exit: func(a []string) error {
+				if slices.Equal(a, []string{"update"}) {
+					return errors.New("exit status 1")
+				}
+				return nil
+			},
+			want: "android update: exit status 1",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := toolsWithVersions(t)
+			if tc.result != nil {
+				e.result = tc.result
+			}
+			e.exit = tc.exit
+			do(e.s, http.MethodPost, "/api/android/cli/upgrade", "")
+			waitFor(t, func() bool { return !androidStatus(t, e.s).Installing })
+			st := androidStatus(t, e.s)
+			if st.Error != tc.want || !st.Installed {
+				t.Errorf("after = %+v, want error %q", st, tc.want)
+			}
+			if got := e.callLines(); slices.ContainsFunc(got, func(l string) bool { return strings.Contains(l, "sdk") }) {
+				t.Errorf("platform-tools ran after the CLI failed: %q", got)
+			}
+			// The CLI is installed, so this is not an install error.
+			if acct := remoteAccount(t, e.s); acct.CLIInstallError != "" {
+				t.Errorf("remote account = %+v", acct)
+			}
+		})
+	}
+}
+
+func TestAndroidUpgradeReportsAPlatformToolsFailure(t *testing.T) {
+	e := toolsWithVersions(t)
+	inner := e.result
+	e.result = func(args []string) string {
+		if slices.Contains(args, "update") && slices.Contains(args, "sdk") {
+			return "Error: Failed to fetch the repository\n"
+		}
+		return inner(args)
+	}
+	do(e.s, http.MethodPost, "/api/android/cli/upgrade", "")
+	waitFor(t, func() bool { return !androidStatus(t, e.s).Installing })
+	if st := androidStatus(t, e.s); st.Error != "Failed to fetch the repository" {
+		t.Errorf("after = %+v", st)
+	}
+}
+
+func TestAndroidUpgradeIs409WhileAnythingRuns(t *testing.T) {
+	e := toolsWithVersions(t)
+	e.hold = make(chan struct{})
+	var once sync.Once
+	release := func() { once.Do(func() { close(e.hold) }) }
+	defer release()
+	if rec := do(e.s, http.MethodPost, "/api/android/cli/upgrade", ""); rec.Code != http.StatusAccepted {
+		t.Fatalf("POST = %d %s", rec.Code, rec.Body)
+	}
+	// While it runs the versions are not read: the binary is being replaced.
+	if st := androidStatus(t, e.s); !st.Installing || st.Version != "" || st.ADBVersion != "" {
+		t.Errorf("GET mid-upgrade = %+v", st)
+	}
+	// The remote flow's account does not call an upgrade an install.
+	if acct := remoteAccount(t, e.s); acct.CLIInstalling || !acct.CLIInstalled {
+		t.Errorf("remote account mid-upgrade = %+v", acct)
+	}
+	rec := do(e.s, http.MethodPost, "/api/android/cli/upgrade", "")
+	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), `"code":"installing"`) {
+		t.Errorf("second upgrade = %d %s", rec.Code, rec.Body)
+	}
+	// Nothing is missing, so the install route has nothing to start; it
+	// answers 200 and shows the upgrade running.
+	var st AndroidCLIResponse
+	rec = do(e.s, http.MethodPost, "/api/android/cli", "")
+	if err := json.Unmarshal(rec.Body.Bytes(), &st); rec.Code != http.StatusOK || err != nil || !st.Installing {
+		t.Errorf("POST /api/android/cli mid-upgrade = %d %s", rec.Code, rec.Body)
+	}
+	release()
+	waitFor(t, func() bool { return !androidStatus(t, e.s).Installing })
+	if st := androidStatus(t, e.s); st.Version != "1.1.16919734" {
+		t.Errorf("after = %+v", st)
+	}
+}
+
+func TestAndroidUpgradeRefusals(t *testing.T) {
+	if rec := do(&Server{mgr: NewManager(target.Options{})}, http.MethodPost, "/api/android/cli/upgrade", ""); rec.Code != http.StatusNotFound {
+		t.Errorf("no tools = %d", rec.Code)
+	}
+	e := newToolsEnv(t)
+	if rec := do(e.s, http.MethodPost, "/api/android/cli/upgrade", ""); rec.Code != http.StatusServiceUnavailable {
+		t.Errorf("CLI missing = %d %s", rec.Code, rec.Body)
+	}
+	if rec := do(e.s, http.MethodGet, "/api/android/cli/upgrade", ""); rec.Code != http.StatusMethodNotAllowed {
+		t.Errorf("GET = %d", rec.Code)
+	}
+	e = toolsWithVersions(t)
+	e.tools.cfg.Installer = nil
+	if st := androidStatus(t, e.s); st.CanUpgrade || st.CanInstall {
+		t.Errorf("GET without an installer = %+v", st)
+	}
+	if rec := do(e.s, http.MethodPost, "/api/android/cli/upgrade", ""); rec.Code != http.StatusNotImplemented {
+		t.Errorf("no installer = %d %s", rec.Code, rec.Body)
+	}
+	for _, l := range e.callLines() {
+		if l == "update" {
+			t.Errorf("a server that cannot upgrade ran %q", l)
+		}
+	}
+}
+
+func TestParseToolVersions(t *testing.T) {
+	for _, tc := range []struct {
+		name, in, want string
+		parse          func([]byte) string
+	}{
+		{"cli", "1.1.16919734\n", "1.1.16919734", parseCLIVersion},
+		{"cli with a blank first line", "\n 1.2.0 \n", "1.2.0", parseCLIVersion},
+		{"cli banner", "Android CLI\n", "", parseCLIVersion},
+		{"cli error", "Error: nope\n", "", parseCLIVersion},
+		{"cli empty", "", "", parseCLIVersion},
+		{"adb", realADBVersion, "37.0.1", parseADBVersion},
+		{"adb without a build", "Android Debug Bridge version 1.0.41\nVersion 35.0.2\n", "35.0.2", parseADBVersion},
+		{"adb protocol line only", "Android Debug Bridge version 1.0.41\n", "", parseADBVersion},
+		{"adb empty", "", "", parseADBVersion},
+	} {
+		if got := tc.parse([]byte(tc.in)); got != tc.want {
+			t.Errorf("%s: got %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestSDKHasInstalled(t *testing.T) {
+	for name, tc := range map[string]struct {
+		in   string
+		want bool
+	}{
+		"installed with a newer release": {realSDKList, true},
+		"installed and current":          {"Installed packages:\n  platform-tools         37.0.3   Android SDK Platform-Tools\n", true},
+		"installed, then available":      {"Installed packages:\n  emulator  36.1.0  Emulator\n\nAvailable packages:\n  platform-tools  37.0.3  Android SDK Platform-Tools\n", false},
+		"available only":                 {"Available packages:\n  platform-tools         37.0.3   Android SDK Platform-Tools\n", false},
+		"another package":                {"Installed packages:\n  platform-tools-extra  1.0  Extra\n", false},
+		"empty":                          {"", false},
+	} {
+		if got := sdkHasInstalled([]byte(tc.in), "platform-tools"); got != tc.want {
+			t.Errorf("%s: got %v, want %v", name, got, tc.want)
+		}
+	}
+}
+
+func TestAndroidCLIRouteDoesNotWaitOnAHungCLI(t *testing.T) {
+	defer func(a, b time.Duration) { versionTimeout, versionRetry = a, b }(versionTimeout, versionRetry)
+	versionTimeout, versionRetry = 50*time.Millisecond, time.Hour
+	e := toolsWithVersions(t)
+	var probes atomic.Int32
+	e.tools.run = func(ctx context.Context, _ string, args ...string) ([]byte, []byte, error) {
+		if slices.Equal(args, []string{"--version"}) {
+			probes.Add(1)
+			<-ctx.Done()
+			return nil, nil, ctx.Err()
+		}
+		return []byte(realADBVersion), nil, nil
+	}
+	start := time.Now()
+	if st := androidStatus(t, e.s); st.Version != "" || st.ADBVersion != "37.0.1" || !st.Installed {
+		t.Errorf("GET = %+v", st)
+	}
+	if d := time.Since(start); d > 2*time.Second {
+		t.Errorf("GET took %s with a hung CLI", d)
+	}
+	// Left alone until the retry: no second probe on the next polls.
+	androidStatus(t, e.s)
+	androidStatus(t, e.s)
+	if n := probes.Load(); n != 1 {
+		t.Errorf("hung CLI probed %d times, want 1", n)
+	}
+}
+
+func TestAndroidCLIRouteDoesNotQueueBehindARunningProbe(t *testing.T) {
+	e := toolsWithVersions(t)
+	started, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	defer once.Do(func() { close(release) })
+	e.tools.run = func(_ context.Context, _ string, args ...string) ([]byte, []byte, error) {
+		if slices.Equal(args, []string{"--version"}) {
+			close(started)
+			<-release
+			return []byte("1.1.16919734\n"), nil, nil
+		}
+		return nil, nil, nil
+	}
+	get := func() AndroidCLIResponse {
+		var st AndroidCLIResponse
+		_ = json.Unmarshal(do(e.s, http.MethodGet, "/api/android/cli", "").Body.Bytes(), &st)
+		return st
+	}
+	go get()
+	<-started
+	done := make(chan AndroidCLIResponse)
+	go func() { done <- get() }()
+	select {
+	case st := <-done:
+		if st.Version != "" || !st.Installed {
+			t.Errorf("GET beside a running probe = %+v", st)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("GET queued behind a running probe")
+	}
 }
