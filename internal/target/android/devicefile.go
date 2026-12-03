@@ -165,6 +165,11 @@ func (d *Device) OpenDeviceFile(ctx context.Context, app, p string) (*target.Dev
 	if err != nil && ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
+	// runAsCheck covers user 0; for another user, run-as's refusal shows
+	// in the probe's output.
+	if pkg != "" && (strings.Contains(out, "not debuggable") || strings.Contains(out, "not an application")) {
+		return nil, fmt.Errorf("%w: %s is app-private data, which run-as reads only for a debuggable build: %s: %w", target.ErrPathOutOfScope, full, pkg, ErrNotDebuggable)
+	}
 	r, perr := parseProbe(out)
 	if perr != nil {
 		return nil, perr

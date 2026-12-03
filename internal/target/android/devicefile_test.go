@@ -230,6 +230,18 @@ func TestOpenDeviceFileReadsAppDataAsTheApp(t *testing.T) {
 	}
 }
 
+// For another user, run-as's refusal in the probe's output is a 403.
+func TestOpenDeviceFileRefusesAnotherUsersReleaseBuild(t *testing.T) {
+	d, argv := pullADB(t, "run-as: package not debuggable: com.example.release\n", nil)
+	_, err := d.OpenDeviceFile(context.Background(), "", "/data/user/10/com.example.release/databases")
+	if !errors.Is(err, target.ErrPathOutOfScope) || !errors.Is(err, ErrNotDebuggable) {
+		t.Fatalf("OpenDeviceFile = %v; want out of scope, not debuggable", err)
+	}
+	if calls := readArgv(t, argv); len(calls) != 1 || !strings.Contains(calls[0], "run-as --user '10' 'com.example.release'") {
+		t.Errorf("adb calls = %q; want only the probe, as user 10", calls)
+	}
+}
+
 // A user other than 0 is passed to run-as with --user.
 func TestAsAppPassesTheUser(t *testing.T) {
 	pkg, user := runAsFor("/data/user/10/com.example.debug/files")
