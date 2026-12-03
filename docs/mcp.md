@@ -53,7 +53,8 @@ Any other MCP client takes the same command, `~/.local/bin/loupe mcp`, with
 `logcat`, `crashes`, `crash`, `install`, `uninstall`, `camera`, `pull`, `drop`, `boot`, `boot_status`,
 `shutdown`, `clipboard`, `settings`, `presets`, `add_media`, `camera_sources`,
 `record_start`, `record_stop`, `record_save`, `recordings`, `record_frames`, `record_delete`,
-`claim`, `release`, `flags`, `flag`, `submit_feedback`, `list_extensions` and `call_extension`. `logcat` takes `tag` and
+`claim`, `release`, `flags`, `flag`, `submit_feedback`, `list_extensions` and `call_extension`, plus
+`edit_source` with `-edit` (MCP only; see [Editing source](#editing-source)). `logcat` takes `tag` and
 `text` as `/api/logcat` does
 ([agent-api.md](agent-api.md#get-apilogcattargetid)): in Expo Go, where
 `package` narrows only to Expo Go, `tag: "ReactNativeJS"` narrows to the
@@ -162,7 +163,8 @@ other people's agents run, prefer a webhook to a thread.
 | `-url` | `https://localhost:18456` | The loupe server. |
 | `-token` | `LOUPE_TOKEN`, then the server's token file | `loupe mcp` never writes one. |
 | `-agent` | `claude` | Name shown in the trace and on the banner. |
-| `-target` | `LOUPE_TARGET` | The target a device tool drives when its call leaves `target` out. Unset, a call without one drives the only device that is up; with several up it fails and lists them. `targets`, `flags`, `flag`, `boot`, `boot_status`, `submit_feedback`, `list_extensions`, `call_extension`, `presets` and the `record_*` tools other than `record_start` never get a default. |
+| `-target` | `LOUPE_TARGET` | The target a device tool drives when its call leaves `target` out. Unset, a call without one drives the only device that is up; with several up it fails and lists them. `targets`, `flags`, `flag`, `boot`, `boot_status`, `submit_feedback`, `edit_source`, `list_extensions`, `call_extension`, `presets` and the `record_*` tools other than `record_start` never get a default. |
+| `-edit` | off | Adds the `edit_source` tool, which changes files under `loupe mcp`'s working directory; see [Editing source](#editing-source). |
 | `-session` | `LOUPE_SESSION`, then `CLAUDE_CODE_SESSION_ID`, else a new UUID | The `X-Loupe-Session` every request carries. Set it to the session the agent sends in its own HTTP calls, and the tools act under the claim those calls hold; see [Claims and refusals](#claims-and-refusals). Claude Code sets `CLAUDE_CODE_SESSION_ID` in its MCP servers' environment. |
 
 `ui`, and the screen that `sequence` and `scroll` end with, come as one line
@@ -175,6 +177,35 @@ package are printed without it. `ui` with `json: true` returns `/api/ui`'s JSON.
 
 TLS is verified except for a loopback host, whose certificate names the ts.net
 host instead.
+
+## Editing source
+
+`loupe mcp -edit` adds `edit_source`, which replaces text in the files of the
+project `loupe mcp` runs in, so acting on a flag takes one call instead of a
+read and an edit. It is off by default: it writes files, and it needs its own
+permission allow (`mcp__loupe__edit_source`) in a session that should not ask.
+
+A call takes `edits`, a list of `{path, old, new}` applied in order, all or
+none: if any edit fails, nothing is written and the error says which one and
+why. One call can change several places in a file and several files.
+
+- `path` is relative to the working directory, or absolute inside it. A
+  path outside it, through a symlink or not, in a hidden or build directory,
+  a hidden file, a missing file, or a file that is not UTF-8 text is refused.
+- `old` must occur once. When it occurs more than once, `line` picks the
+  occurrence nearest that line, numbered as the file was before the call (as
+  the flag message quotes it), and `all: true` replaces every one; without
+  either the call fails and lists the lines.
+- In a file with CRLF line ends, `old` and `new` written with `\n` match and
+  are written as CRLF.
+- When `old` does not match, the error quotes the file's numbered lines: the
+  match with whitespace ignored, the lines near `line`, or where `old`'s first
+  line occurs, so the retry needs no read.
+- The answer quotes each changed region with two lines around it.
+
+Claude Code defers MCP tools behind its tool search; With `-edit`, `edit_source`
+and `ui` are marked `anthropic/alwaysLoad`, so they load with the session and
+an agent acting on a flag needs no search to edit, then read `ui` to check.
 
 ## Claims and refusals
 
@@ -245,10 +276,35 @@ session's agent name is `claude`.
   start, though it still stops input on the target. One picked only at the
   interrupt's end gets the `state=ended` message. A session pushed the start
   hears `state=released` when the person sends it to another session.
+- The message carries what the person boxed, so an agent can act without
+  calling `flag` first: up to six labelled UI nodes the box covers (text,
+  desc or value, class, id, bounds in device pixels; the flag's
+  `regionNodes`), and the path of the screenshot with the box outlined in
+  red. Channel content is text only, so `loupe mcp` saves the PNG to a
+  `loupe-flags-*` directory under the system temp directory and names the
+  file; the directory is removed when `loupe mcp` exits. An `ended` message
+  uses the end screen and still points to `flag` for the inputs.
+- A raised flag's message also names, after "Likely source:", up to four
+  lines in the session's project that the boxed nodes most likely come from.
+  `loupe mcp` searches its working directory (never `/` or the home
+  directory) for each node's text or desc as a string literal, and for its
+  id: an Android view id as `R.id.<name>` or `@+id/<name>`, another id as a
+  quoted string. Text kept in a resource is followed to the code that reads
+  it: an Android `<string name="k">` (escapes such as `\'` undone) to
+  `R.string.k`, `Res.string.k` (Compose Multiplatform) and `@string/k`, an
+  iOS `.strings` or `.xcstrings` key to the quoted key. App code comes
+  first, then the resource line; tests and comments only when nothing else
+  matches. Text that comes from data matches nothing, and the message then
+  names no source. The search skips hidden and build directories and stops
+  after 300 ms. With `-edit`, the message also quotes the numbered lines
+  around the first match, so an agent can change them with `edit_source`
+  without reading the file.
 - Flags already on the server when `loupe mcp` starts are not sent.
-- A flag is pushed as soon as the server has stored it, before its screen is
-  captured ([flags.md](flags.md#routes)). The capture landing revises the flag
-  but is not pushed again.
+- An interrupt is pushed as soon as the server has stored it, before its
+  screen is captured ([flags.md](flags.md#routes)). A raised flag waits for
+  its start screen, up to 5 seconds, so its message can name the boxed nodes
+  and their source; past that it goes out without them. Either way a flag is
+  pushed once.
 - Without channels the same flags are available through the `flags` tool
   (`wait_seconds` to wait) and `flag`, which returns the record and both
   screenshots. `flag` waits up to 5 seconds for a start screen still being

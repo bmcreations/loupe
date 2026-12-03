@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -153,7 +154,7 @@ func TestAnInterruptIsPushedAsStateInterruptThenEnded(t *testing.T) {
 	if m["state"] != "interrupt" || m["kind"] != "interrupt" || m["held_by_you"] != "true" {
 		t.Errorf("open meta = %v", m)
 	}
-	if msg := flagMessage(open, false); !strings.Contains(msg, "Stop driving") {
+	if msg := flagMessage(open, false, "", nil); !strings.Contains(msg, "Stop driving") {
 		t.Errorf("open message = %q", msg)
 	}
 	ended := open
@@ -163,7 +164,7 @@ func TestAnInterruptIsPushedAsStateInterruptThenEnded(t *testing.T) {
 	if m := flagMeta(ended, true); m["state"] != "ended" || m["kind"] != "interrupt" {
 		t.Errorf("ended meta = %v", m)
 	}
-	if msg := flagMessage(ended, true); !strings.Contains(msg, `"wrong chat"`) || !strings.Contains(msg, "refused until you do") {
+	if msg := flagMessage(ended, true, "", nil); !strings.Contains(msg, `"wrong chat"`) || !strings.Contains(msg, "refused until you do") {
 		t.Errorf("ended message = %q", msg)
 	}
 }
@@ -284,7 +285,7 @@ func TestAnInterruptSentToT3StillReachesTheHolder(t *testing.T) {
 	if m := flagMeta(f, true); m["to_you"] != "" || m["state"] != "ended" {
 		t.Errorf("meta = %v; want ended, not to_you", m)
 	}
-	if msg := flagMessage(f, true); !strings.Contains(msg, "T3 Code thread") || !strings.Contains(msg, "refused until you do") {
+	if msg := flagMessage(f, true, "", nil); !strings.Contains(msg, "T3 Code thread") || !strings.Contains(msg, "refused until you do") {
 		t.Errorf("message = %q", msg)
 	}
 }
@@ -430,5 +431,64 @@ func TestPushFlagsSendsAFlagWithNoToToEverySessionFromAnOlderServer(t *testing.T
 	ctx, conn := startPush(t, c)
 	if m := readPushes(t, ctx, conn, 1)[0].Meta; m["flag_id"] != "1" || m["for_you"] != "" {
 		t.Errorf("push = %v, want flag 1 without for_you", m)
+	}
+}
+
+func TestFlagMessageNamesTheRegionNodesAndTheScreenshotFile(t *testing.T) {
+	f := httpapi.Flag{ID: 4, Target: "sim", Note: "wrong title",
+		Region: &httpapi.FlagRect{X: 10, Y: 20, Width: 300, Height: 80},
+		RegionNodes: []httpapi.FlagNode{
+			{Class: "StaticText", Text: "Porchlight", Bounds: [4]int{12, 24, 200, 60}},
+			{Class: "Button", ID: "com.x:id/menu", Desc: "Menu", Bounds: [4]int{250, 24, 300, 60}},
+		}}
+	msg := flagMessage(f, false, "/tmp/loupe-flags-1/flag-4-start.png", nil)
+	for _, want := range []string{
+		`text "Porchlight" (StaticText) at 12,24-200,60`,
+		`desc "Menu" (Button, id com.x:id/menu) at 250,24-300,60`,
+		"outlined in red: /tmp/loupe-flags-1/flag-4-start.png",
+		"flag tool, id 4, has the full UI tree",
+	} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("message %q lacks %q", msg, want)
+		}
+	}
+}
+
+func TestShotDirSavesTheFlagsScreenshot(t *testing.T) {
+	png := []byte("\x89PNG fake")
+	var asked string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		asked = r.URL.RawQuery
+		w.Write(png)
+	}))
+	t.Cleanup(ts.Close)
+	c, err := NewClient(ts.URL, "tok", "claude")
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := &shotDir{}
+	t.Cleanup(func() { os.RemoveAll(d.path) })
+	f := httpapi.Flag{ID: 7, Start: httpapi.FlagSnapshot{Screenshot: "/api/flags/shot?id=7&which=start"}}
+	p := d.save(context.Background(), c, f, false)
+	if p == "" || asked != "id=7&which=start" {
+		t.Fatalf("path %q, query %q", p, asked)
+	}
+	if b, err := os.ReadFile(p); err != nil || string(b) != string(png) {
+		t.Errorf("file = %q, %v", b, err)
+	}
+	if p := d.save(context.Background(), c, httpapi.Flag{ID: 8}, false); p != "" {
+		t.Errorf("flag with no screenshot saved %q", p)
+	}
+}
+
+func TestEndedFlagMessageStillSendsTheModelToItsInputs(t *testing.T) {
+	f := httpapi.Flag{ID: 5, Target: "sim", End: &httpapi.FlagSnapshot{Screenshot: "x"},
+		Events:      []httpapi.FlagEvent{{Kind: "tap"}},
+		RegionNodes: []httpapi.FlagNode{{Text: "Porchlight", Bounds: [4]int{1, 2, 3, 4}}}}
+	msg := flagMessage(f, true, "/tmp/flag-5-end.png", nil)
+	for _, want := range []string{"1 inputs", `text "Porchlight"`, "/tmp/flag-5-end.png", "Read their inputs with the flag tool, id 5"} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("message %q lacks %q", msg, want)
+		}
 	}
 }

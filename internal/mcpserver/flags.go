@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -29,11 +31,47 @@ func pushFlags(ctx context.Context, c *Client, ct *channelTransport) {
 	// pushed holds the open interrupts whose start was sent here, so only
 	// those sessions hear they are released.
 	pushed := map[uint64]bool{}
+	// shots is where flag screenshots are saved for the model to read:
+	// channel content is text, so the message names a file.
+	shots := &shotDir{}
+	// root is the session's project, searched for where a boxed node comes
+	// from.
+	root, _ := os.Getwd()
+	// held holds raised flags whose start screen is still being captured:
+	// their message names what was boxed, so it waits for the capture, up to
+	// flagHold, rather than going out bare.
+	held := map[uint64]heldFlag{}
+	first := func(f httpapi.Flag) {
+		interrupt := f.Kind == httpapi.FlagInterrupt
+		// A watch can end while its start is held.
+		endedNow := !f.Watching && (interrupt || f.End != nil)
+		var src []sourceHit
+		if !interrupt {
+			src = findSource(root, f.RegionNodes)
+			if c.editRoot != "" && len(src) > 0 {
+				src[0].Around = sourceAround(root, src[0], 3)
+			}
+		}
+		ct.notify(ctx, flagMessage(f, endedNow, shots.save(ctx, c, f, endedNow), src), flagMeta(f, c.holds(f.Target)))
+		if interrupt && f.Watching {
+			pushed[f.ID] = true
+		}
+	}
+	defer func() {
+		// The screens are the person's; don't leave them behind.
+		if shots.path != "" {
+			os.RemoveAll(shots.path)
+		}
+	}()
 	for ctx.Err() == nil {
 		q := url.Values{}
 		if started {
 			q.Set("after", strconv.FormatUint(rev, 10))
-			q.Set("waitMs", "25000")
+			wait := 25 * time.Second
+			for _, h := range held {
+				wait = min(wait, max(time.Until(h.until), 0))
+			}
+			q.Set("waitMs", strconv.FormatInt(wait.Milliseconds(), 10))
 		}
 		polled := time.Now()
 		b, err := c.getJSON(ctx, "/api/flags", q)
@@ -64,6 +102,16 @@ func pushFlags(ctx context.Context, c *Client, ct *channelTransport) {
 			continue
 		}
 		for _, f := range resp.Flags {
+			if h, ok := held[f.ID]; ok {
+				if f.Start.Pending && time.Now().Before(h.until) {
+					held[f.ID] = heldFlag{f, h.until}
+					continue
+				}
+				delete(held, f.ID)
+				watching[f.ID] = f.Watching
+				first(f)
+				continue
+			}
 			was, seen := watching[f.ID]
 			watching[f.ID] = f.Watching
 			interrupt := f.Kind == httpapi.FlagInterrupt
@@ -94,16 +142,22 @@ func pushFlags(ctx context.Context, c *Client, ct *channelTransport) {
 					m["state"] = "released"
 					ct.notify(ctx, flagReleased(f), m)
 				}
+			case !seen && !interrupt && f.Start.Pending:
+				held[f.ID] = heldFlag{f, time.Now().Add(flagHold)}
 			case !seen:
-				ct.notify(ctx, flagMessage(f, interrupt && !f.Watching), flagMeta(f, c.holds(f.Target)))
-				if interrupt && f.Watching {
-					pushed[f.ID] = true
-				}
+				first(f)
 			case ended:
-				ct.notify(ctx, flagMessage(f, true), flagMeta(f, c.holds(f.Target)))
+				ct.notify(ctx, flagMessage(f, true, shots.save(ctx, c, f, true), nil), flagMeta(f, c.holds(f.Target)))
 			}
 			if ended {
 				delete(pushed, f.ID)
+			}
+		}
+		for id, h := range held {
+			if !time.Now().Before(h.until) {
+				// The capture is slow: send what there is.
+				delete(held, id)
+				first(h.f)
 			}
 		}
 		if resp.Rev > rev {
@@ -112,8 +166,85 @@ func pushFlags(ctx context.Context, c *Client, ct *channelTransport) {
 	}
 }
 
+// flagHold is how long a raised flag's message waits for its start screen.
+var flagHold = 5 * time.Second
+
+type heldFlag struct {
+	f     httpapi.Flag
+	until time.Time
+}
+
+// shotDir saves flag screenshots to a directory made on first use.
+type shotDir struct{ path string }
+
+// save writes f's start screenshot, or its end one when ended, and returns
+// the file's path; "" when f has none, the interrupt's start, or the
+// fetch or write fails: the message then leaves the screenshot to the
+// flag tool.
+func (d *shotDir) save(ctx context.Context, c *Client, f httpapi.Flag, ended bool) string {
+	which := "start"
+	have := f.Start.Screenshot != ""
+	if ended {
+		which, have = "end", f.End != nil && f.End.Screenshot != ""
+	} else if f.Kind == httpapi.FlagInterrupt {
+		return ""
+	}
+	if !have {
+		return ""
+	}
+	png, _, err := c.do(ctx, http.MethodGet, "/api/flags/shot", url.Values{"id": {strconv.FormatUint(f.ID, 10)}, "which": {which}}, "", nil)
+	if err != nil {
+		return ""
+	}
+	if d.path == "" {
+		if d.path, err = os.MkdirTemp("", "loupe-flags-"); err != nil {
+			d.path = ""
+			return ""
+		}
+	}
+	p := filepath.Join(d.path, fmt.Sprintf("flag-%d-%s.png", f.ID, which))
+	if os.WriteFile(p, png, 0o600) != nil {
+		return ""
+	}
+	return p
+}
+
+// writeRegion says what f's box covers and where its screenshot is.
+func writeRegion(b *strings.Builder, f httpapi.Flag, shot string) {
+	if len(f.RegionNodes) > 0 {
+		b.WriteString(" The box covers:")
+		for i, n := range f.RegionNodes {
+			if i > 0 {
+				b.WriteString(";")
+			}
+			switch {
+			case n.Text != "":
+				fmt.Fprintf(b, " text %q", n.Text)
+			case n.Desc != "":
+				fmt.Fprintf(b, " desc %q", n.Desc)
+			default:
+				fmt.Fprintf(b, " value %q", n.Value)
+			}
+			if n.Class != "" {
+				fmt.Fprintf(b, " (%s", n.Class)
+				if n.ID != "" {
+					fmt.Fprintf(b, ", id %s", n.ID)
+				}
+				b.WriteString(")")
+			}
+			fmt.Fprintf(b, " at %d,%d-%d,%d", n.Bounds[0], n.Bounds[1], n.Bounds[2], n.Bounds[3])
+		}
+		b.WriteString(".")
+	}
+	if shot != "" {
+		fmt.Fprintf(b, " Screenshot, the box outlined in red: %s", shot)
+	}
+}
+
 // flagMessage is the text the model reads for f: raised, or its watch ended.
-func flagMessage(f httpapi.Flag, ended bool) string {
+// shot is the path of the screenshot saved for it, or "". src is where the
+// boxed nodes likely come from in the session's project.
+func flagMessage(f httpapi.Flag, ended bool, shot string, src []sourceHit) string {
 	var b strings.Builder
 	if f.Kind == httpapi.FlagInterrupt {
 		if ended {
@@ -124,6 +255,7 @@ func flagMessage(f httpapi.Flag, ended bool) string {
 			if r := f.Region; r != nil {
 				fmt.Fprintf(&b, " They boxed the area at %d,%d, %dx%d device pixels.", r.X, r.Y, r.Width, r.Height)
 			}
+			writeRegion(&b, f, shot)
 			if f.To.IsExternal() {
 				fmt.Fprintf(&b, " They sent it to %s to deal with, not to you.", f.To.External())
 			}
@@ -139,6 +271,7 @@ func flagMessage(f httpapi.Flag, ended bool) string {
 			b.WriteString(" (the earliest were lost)")
 		}
 		b.WriteString(".")
+		writeRegion(&b, f, shot)
 	} else {
 		fmt.Fprintf(&b, "The person flagged something off on %s's screen (flag %d).", f.Target, f.ID)
 		if f.Note != "" {
@@ -147,11 +280,21 @@ func flagMessage(f httpapi.Flag, ended bool) string {
 		if r := f.Region; r != nil {
 			fmt.Fprintf(&b, " They boxed the area at %d,%d, %dx%d device pixels.", r.X, r.Y, r.Width, r.Height)
 		}
+		writeRegion(&b, f, shot)
+		writeSource(&b, src)
 		if f.Watching {
 			b.WriteString(" They are reproducing it now; another message comes when they stop.")
 		}
 	}
-	fmt.Fprintf(&b, " Read it with the flag tool, id %d.", f.ID)
+	switch {
+	case ended:
+		// The inputs themselves are only in the record.
+		fmt.Fprintf(&b, " Read their inputs with the flag tool, id %d.", f.ID)
+	case len(f.RegionNodes) > 0 || shot != "":
+		fmt.Fprintf(&b, " The flag tool, id %d, has the full UI tree and both screenshots if you need more.", f.ID)
+	default:
+		fmt.Fprintf(&b, " Read it with the flag tool, id %d.", f.ID)
+	}
 	return b.String()
 }
 

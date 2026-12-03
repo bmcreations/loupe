@@ -45,8 +45,15 @@ human hold gate them, and reading one claims nothing.
 - The flag is stored, and long-polls answer, as soon as the post is checked.
   The screenshot and tree are captured after that, which takes seconds on a
   slow device. Until they land, `start.pending` is true and the post's own
-  answer carries no screenshot. Their landing is a new revision of the flag,
-  which `loupe mcp` does not push again.
+  answer carries no screenshot. Their landing is a new revision of the flag.
+  `loupe mcp` pushes an interrupt before it and a raised flag after it
+  ([mcp.md](mcp.md#flags-over-channels)).
+- `regionNodes` lists up to six labelled nodes the region covers, at least
+  half of each node inside it, in reading order; with none, the smallest
+  labelled node holding the region's centre. They are set when the start
+  screen lands. A watch's end recomputes them
+  from the end screen. Unlike the tree, the list (`GET /api/flags`) keeps
+  them.
 - `to` picks the destination:
 
   | `to` | Goes to |

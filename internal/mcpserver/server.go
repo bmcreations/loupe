@@ -12,8 +12,12 @@ const Version = "0.1.0"
 
 // NewServer returns an MCP server whose tools call c.
 func NewServer(c *Client) *mcp.Server {
+	ins := instructions
+	if c.editRoot != "" {
+		ins += editInstructions
+	}
 	s := mcp.NewServer(&mcp.Implementation{Name: "loupe", Version: Version}, &mcp.ServerOptions{
-		Instructions: instructions,
+		Instructions: ins,
 		// Tools stays nil so the SDK still infers it from addTools.
 		Capabilities: &mcp.ServerCapabilities{
 			Logging:      &mcp.LoggingCapabilities{},
@@ -25,6 +29,7 @@ func NewServer(c *Client) *mcp.Server {
 	})
 	addTools(s, c)
 	addFlagTools(s, c)
+	addEditTool(s, c)
 	s.AddReceivingMiddleware(defaultTargetMiddleware(c))
 	return s
 }
@@ -42,7 +47,7 @@ Every tool call is a round trip through you, so a task finishes as fast as its n
 
 To capture a screen as video, call record_start, then record_stop with a path: it writes the MP4 there and answers its duration and frames. Use it instead of adb or simctl screen recording. record_frames shows stills from a recording as one image.
 
-The person can flag something that looks off on a device's screen. In a Claude Code session started with channels, each flag arrives as a <channel source="loupe" target="..." flag_id="..." state="..."> message (source="plugin:loupe:loupe" when loupe was installed as a plugin); claimed_by, when present, names the agent holding that target, and held_by_you="true" means that claim is yours. Act on a flag when to_you, for_you or held_by_you is set, or claimed_by is absent; leave it to its holder otherwise. to_you="true" means the person sent it to this session by name, so it is yours even if another agent holds the target. for_you="true" means they named no session and loupe picked this one, on a flag or an interrupt: it holds the target, is the only session listening, or was the last to call loupe about the target. To act: read it with the flag tool (note, boxed region, UI tree, screenshots), then look into it. state="watching" means the person is reproducing it and a second message comes with state="ended" and their inputs. state="interrupt" (kind="interrupt") means the person stopped you mid-task: stop driving that target now and wait for the state="ended" message, or state="released", which means they sent it to another session and you may go on. Until you then read that flag with the flag tool, input on the target fails with code "interrupted"; read it, look at the screen as it is now, and decide whether what you were doing still applies before you act again. An input error with code "interrupted" means the same thing without channels. Without channels, check the flags tool, or wait on it with wait_seconds.
+The person can flag something that looks off on a device's screen. In a Claude Code session started with channels, each flag arrives as a <channel source="loupe" target="..." flag_id="..." state="..."> message (source="plugin:loupe:loupe" when loupe was installed as a plugin); claimed_by, when present, names the agent holding that target, and held_by_you="true" means that claim is yours. Act on a flag when to_you, for_you or held_by_you is set, or claimed_by is absent; leave it to its holder otherwise. to_you="true" means the person sent it to this session by name, so it is yours even if another agent holds the target. for_you="true" means they named no session and loupe picked this one, on a flag or an interrupt: it holds the target, is the only session listening, or was the last to call loupe about the target. The message names the UI nodes the person's box covers and the path of a screenshot with the box outlined in red; read that file with your file tool to see it. When it names a likely source, those are lines in your project that show the boxed text or id; open them before searching. Act on that when it is enough; the flag tool has the full UI tree and both screenshots when it is not. state="watching" means the person is reproducing it and a second message comes with state="ended" and their inputs. state="interrupt" (kind="interrupt") means the person stopped you mid-task: stop driving that target now and wait for the state="ended" message, or state="released", which means they sent it to another session and you may go on. Until you then read that flag with the flag tool, input on the target fails with code "interrupted"; read it, look at the screen as it is now, and decide whether what you were doing still applies before you act again. An input error with code "interrupted" means the same thing without channels. Without channels, check the flags tool, or wait on it with wait_seconds.
 
 When loupe itself gets in your way (a tool fails or answers wrongly, a tool or option you need is missing, an error does not say what to do, a doc is wrong), report it once with submit_feedback after you have worked around it or given up, with what you sent, what came back and the change you would make to loupe. Leave secrets and screen contents out of it: it may leave this Mac.`
 

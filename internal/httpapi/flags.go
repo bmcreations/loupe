@@ -144,6 +144,17 @@ type FlagEvent struct {
 	Keycode int    `json:"keycode,omitempty"`
 }
 
+// FlagNode is a UI node a flag's region covers, without its children.
+type FlagNode struct {
+	Class string `json:"class,omitempty"`
+	ID    string `json:"id,omitempty"`
+	Text  string `json:"text,omitempty"`
+	Desc  string `json:"desc,omitempty"`
+	Value string `json:"value,omitempty"`
+	// Bounds is [x1,y1,x2,y2] in device pixels.
+	Bounds [4]int `json:"bounds"`
+}
+
 // FlagSnapshot is the screen at one moment of a flag.
 type FlagSnapshot struct {
 	T int64 `json:"t"` // unix milliseconds
@@ -176,6 +187,10 @@ type Flag struct {
 	Width  int       `json:"width,omitempty"`
 	Height int       `json:"height,omitempty"`
 	Region *FlagRect `json:"region,omitempty"`
+	// RegionNodes are the labelled UI nodes the region covers, in reading
+	// order, from the end screen once a watch ends. Unlike the tree, a list
+	// keeps them, so loupe mcp can name them in its channel message.
+	RegionNodes []FlagNode `json:"regionNodes,omitempty"`
 	// ClaimedBy is the agent holding the target when it was flagged.
 	ClaimedBy string `json:"claimedBy,omitempty"`
 	// To is who the person sent it to. Absent, the server picks For.
@@ -501,6 +516,10 @@ func (st *flagStore) attachStart(id uint64, snap FlagSnapshot, shot []byte) {
 	f.shots[0] = shot
 	if shot != nil {
 		f.Start.Screenshot = flagShotPath(f, 0)
+	}
+	if f.End == nil {
+		// A watch that ended first named them from its end screen.
+		f.RegionNodes = regionNodes(snap.UI, f.Region)
 	}
 	st.bumpLocked(f)
 }
@@ -1083,6 +1102,9 @@ func (s *Server) endFlag(ctx context.Context, r *http.Request, id uint64) (*Flag
 	if f != nil {
 		f.End = &end
 		f.shots[1] = shot
+		if nodes := regionNodes(end.UI, f.Region); nodes != nil {
+			f.RegionNodes = nodes
+		}
 		if shot != nil {
 			f.End.Screenshot = flagShotPath(f, 1)
 		}
@@ -1209,6 +1231,62 @@ func regionPixels(r []float64, w, h int) *FlagRect {
 	x0, y0 := int(r[0]*float64(w)), int(r[1]*float64(h))
 	x1, y1 := int(r[2]*float64(w)), int(r[3]*float64(h))
 	return &FlagRect{X: x0, Y: y0, Width: x1 - x0, Height: y1 - y0}
+}
+
+// maxRegionNodes caps RegionNodes: a box drawn round half a screen names
+// what is in it, not every row.
+const maxRegionNodes = 6
+
+// regionNodes picks the labelled nodes of ui that r covers: at least half of
+// a node's area inside r, in reading order. When none is, it falls back to
+// the smallest labelled node holding r's centre, so a box drawn inside one
+// big button still names it. Nil when r or ui is.
+func regionNodes(ui []*target.Node, r *FlagRect) []FlagNode {
+	if r == nil || len(ui) == 0 || r.Width <= 0 || r.Height <= 0 {
+		return nil
+	}
+	rx1, ry1, rx2, ry2 := r.X, r.Y, r.X+r.Width, r.Y+r.Height
+	cx, cy := r.X+r.Width/2, r.Y+r.Height/2
+	var covered []*target.Node
+	var holder *target.Node
+	area := func(b [4]int) int { return max(0, b[2]-b[0]) * max(0, b[3]-b[1]) }
+	var walk func(ns []*target.Node)
+	walk = func(ns []*target.Node) {
+		for _, n := range ns {
+			walk(n.Children)
+			if n.Text == "" && n.Desc == "" && n.Value == "" {
+				continue
+			}
+			b := n.Bounds
+			a := area(b)
+			if a == 0 {
+				continue
+			}
+			in := area([4]int{max(b[0], rx1), max(b[1], ry1), min(b[2], rx2), min(b[3], ry2)})
+			if 2*in >= a {
+				covered = append(covered, n)
+			}
+			if b[0] <= cx && cx < b[2] && b[1] <= cy && cy < b[3] && (holder == nil || a < area(holder.Bounds)) {
+				holder = n
+			}
+		}
+	}
+	walk(ui)
+	if len(covered) == 0 && holder != nil {
+		covered = []*target.Node{holder}
+	}
+	sort.SliceStable(covered, func(i, j int) bool {
+		a, b := covered[i].Bounds, covered[j].Bounds
+		if a[1] != b[1] {
+			return a[1] < b[1]
+		}
+		return a[0] < b[0]
+	})
+	var out []FlagNode
+	for _, n := range covered[:min(len(covered), maxRegionNodes)] {
+		out = append(out, FlagNode{Class: n.Class, ID: n.ID, Text: n.Text, Desc: n.Desc, Value: n.Value, Bounds: n.Bounds})
+	}
+	return out
 }
 
 // flagEvents keeps the person's input from events, in device pixels.

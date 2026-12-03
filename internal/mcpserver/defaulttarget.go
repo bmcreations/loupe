@@ -17,6 +17,7 @@ var noDefaultTarget = map[string]bool{
 	"flags":           true,
 	"flag":            true,
 	"submit_feedback": true,
+	"edit_source":     true, // edits files, not a device
 	"boot":            true,
 	"boot_status":     true,
 	"list_extensions": true,

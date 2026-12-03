@@ -29,6 +29,7 @@ func runMCP(args []string) int {
 		token = fs.String("token", "", "shared token (default: LOUPE_TOKEN, then the server's token file)")
 		agent = fs.String("agent", "claude", "name sent as X-Loupe-Agent, shown on the viewer's banner and in claims")
 		tgt   = fs.String("target", os.Getenv("LOUPE_TARGET"), "the target a device tool drives when its call names none (default: LOUPE_TARGET, else the one running device)")
+		edit  = fs.Bool("edit", false, "add the edit_source tool, which changes files under the working directory without a Read first, and quote the lines around a flag's likely source so the model can edit from the message")
 		sess  = fs.String("session", mcpSession(), "X-Loupe-Session on every call, so the tools act under the claim the agent holds over HTTP with the same session (default: LOUPE_SESSION, then CLAUDE_CODE_SESSION_ID, else a new one per process)")
 	)
 	if err := fs.Parse(args); err != nil {
@@ -50,6 +51,14 @@ func runMCP(args []string) int {
 		c.SetSharedSession(*sess)
 	}
 	c.SetDefaultTarget(*tgt)
+	if *edit {
+		wd, err := os.Getwd()
+		if err != nil {
+			logger.Print(err)
+			return 1
+		}
+		c.SetEditRoot(wd)
+	}
 
 	// SIGHUP too: an agent in a terminal that closes, or a tmux pane that is
 	// killed or respawned, takes this process down with that hangup, and Go's

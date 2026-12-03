@@ -819,3 +819,39 @@ func TestCancellingAnInterruptNobodyWasPickedForEndsIt(t *testing.T) {
 		t.Errorf("flag = %+v, want ended for nobody", f)
 	}
 }
+
+func TestRegionNodesPicksWhatTheBoxCoversInReadingOrder(t *testing.T) {
+	ui := []*target.Node{{Class: "Window", Bounds: [4]int{0, 0, 1000, 2000}, Children: []*target.Node{
+		{Class: "StaticText", Text: "Title", Bounds: [4]int{100, 100, 400, 160}},
+		{Class: "Button", Desc: "Menu", Bounds: [4]int{20, 110, 80, 150}},
+		{Class: "Cell", Text: "Row", Bounds: [4]int{0, 500, 1000, 600}},
+		{Class: "Group", Bounds: [4]int{0, 80, 1000, 200}}, // no label
+	}}}
+	got := regionNodes(ui, &FlagRect{X: 0, Y: 90, Width: 500, Height: 80})
+	if len(got) != 2 || got[0].Text != "Title" || got[0].Class != "StaticText" || got[1].Desc != "Menu" {
+		t.Errorf("covered = %+v, want Title then Menu", got)
+	}
+
+	// A box inside one big row names the row.
+	got = regionNodes(ui, &FlagRect{X: 400, Y: 520, Width: 50, Height: 50})
+	if len(got) != 1 || got[0].Text != "Row" {
+		t.Errorf("inside a row = %+v, want Row", got)
+	}
+	if got := regionNodes(ui, nil); got != nil {
+		t.Errorf("no region = %+v", got)
+	}
+}
+
+func TestFlagListKeepsTheRegionNodes(t *testing.T) {
+	s, _ := newFlagServer(t)
+	serveOn(s, http.MethodPost, "/api/flags?target=dev1", `{"region":[0,0,1,0.5]}`, nil)
+	// The nodes come with the start screen, captured after the post answers.
+	s.flags.awaitStart(context.Background(), 1, 5*time.Second)
+	var list FlagsResponse
+	if err := json.Unmarshal(serveOn(s, http.MethodGet, "/api/flags", "", nil).Body.Bytes(), &list); err != nil {
+		t.Fatal(err)
+	}
+	if len(list.Flags) != 1 || len(list.Flags[0].RegionNodes) != 1 || list.Flags[0].RegionNodes[0].Text != "Send" {
+		t.Errorf("list = %+v", list.Flags)
+	}
+}

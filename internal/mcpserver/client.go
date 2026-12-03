@@ -41,6 +41,8 @@ type Client struct {
 	// for call_extension: an extension's Location that starts with / names a
 	// path on loupe, outside /api/ext/{name}/.
 	noFollow *http.Client
+	// editRoot, when set, turns on edit_source for files under it (SetEditRoot).
+	editRoot string
 	// noPush keeps Run from pushing flags, for tests that count requests.
 	noPush bool
 
