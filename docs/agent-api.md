@@ -657,6 +657,12 @@ curl --data-binary @Name.ipa "$URL/api/install?target=ios:$UDID&launch=1"
   422 with `code: "simctlInstall"`.
 - An archive with no `.app`, two of them, or an entry or link that leaves the
   bundle is a 400.
+- macOS's own entries are skipped when the archive is unpacked: `__MACOSX/`,
+  and the AppleDouble `._*` files plain `ditto` writes beside each file with
+  extended attributes. Installed as they were, a `PlugIns/._Name.appex` failed
+  a simulator install with "Failed to create app extension placeholder". If
+  a refusal still names a `._` file, `reason` says so and gives the zip that
+  leaves them out: `ditto -c -k --norsrc --noextattr --noqtn --keepParent`.
 
 ### `DELETE /api/install?target=<id>&package=<name>`
 

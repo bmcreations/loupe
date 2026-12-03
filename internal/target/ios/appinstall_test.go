@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -190,5 +191,144 @@ func TestSimctlReason(t *testing.T) {
 	out := "An error was encountered processing the command (domain=IXUserPresentableErrorDomain, code=1):\nThis app could not be installed at this time.\nUnderlying error..."
 	if got := simctlReason(out); got != "This app could not be installed at this time." {
 		t.Fatalf("got %q", got)
+	}
+}
+
+// appleDoubleZip is Tiny.app with a notification extension, zipped with
+// plain `ditto -c -k --keepParent`: a ._ file beside every file and
+// folder that has extended attributes, including PlugIns/._Probe.appex,
+// which simctl reads as an extension of its own.
+func appleDoubleZip(t *testing.T, prefix string) string {
+	t.Helper()
+	var entries []zipEntry
+	for _, e := range []zipEntry{
+		{name: "Tiny.app/", mode: os.ModeDir | 0o755},
+		{name: "Tiny.app/_CodeSignature/", mode: os.ModeDir | 0o755},
+		{name: "Tiny.app/_CodeSignature/CodeResources", body: "seal"},
+		{name: "Tiny.app/_CodeSignature/._CodeResources", body: "fork"},
+		{name: "Tiny.app/.__CodeSignature", body: "fork"},
+		{name: "Tiny.app/PlugIns/Probe.appex/Info.plist", body: "plist"},
+		{name: "Tiny.app/PlugIns/Probe.appex/Probe", body: "bin", mode: 0o755},
+		{name: "Tiny.app/PlugIns/Probe.appex/._Info.plist", body: "fork"},
+		{name: "Tiny.app/PlugIns/Probe.appex/._Probe", body: "fork"},
+		{name: "Tiny.app/PlugIns/._Probe.appex", body: "fork"},
+		{name: "Tiny.app/._PlugIns", body: "fork"},
+		{name: "Tiny.app/Tiny", body: "bin", mode: 0o755},
+		{name: "Tiny.app/._Tiny", body: "fork"},
+		{name: "Tiny.app/Info.plist", body: "plist"},
+		{name: "Tiny.app/._Info.plist", body: "fork"},
+		{name: "__MACOSX/Tiny.app/._Info.plist", body: "fork"},
+	} {
+		e.name = prefix + e.name
+		entries = append(entries, e)
+	}
+	if prefix != "" {
+		// ditto on a Payload folder writes one beside the bundle too.
+		entries = append(entries, zipEntry{name: prefix + "._Tiny.app", body: "fork"})
+	}
+	return writeZip(t, entries)
+}
+
+func assertNoAppleDouble(t *testing.T, app string) {
+	t.Helper()
+	if _, err := os.Stat(filepath.Join(app, "PlugIns", "Probe.appex", "Probe")); err != nil {
+		t.Errorf("the extension was not unpacked: %v", err)
+	}
+	filepath.WalkDir(filepath.Dir(app), func(p string, d os.DirEntry, err error) error {
+		if err == nil && (strings.HasPrefix(d.Name(), "._") || d.Name() == "__MACOSX") {
+			t.Errorf("unpacked %s", p)
+		}
+		return nil
+	})
+}
+
+func TestUnpackIOSAppSkipsAppleDouble(t *testing.T) {
+	for name, prefix := range map[string]string{"zipped .app": "", "ipa": "Payload/"} {
+		t.Run(name, func(t *testing.T) {
+			app, err := UnpackApp(appleDoubleZip(t, prefix), t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if filepath.Base(app) != "Tiny.app" {
+				t.Fatalf("app = %s", app)
+			}
+			assertNoAppleDouble(t, app)
+		})
+	}
+}
+
+// Both installers unpack through UnpackApp, so neither hands a ._ file to
+// simctl or devicectl.
+func TestInstallAppSkipsAppleDouble(t *testing.T) {
+	defer func(f func(context.Context, string) (string, error)) { appBundleID = f }(appBundleID)
+	appBundleID = func(context.Context, string) (string, error) { return "dev.bmcreations.tiny", nil }
+	defer func(f func(context.Context, string, string) ([]byte, error)) { simctlInstall = f }(simctlInstall)
+	defer func(f func(context.Context, string, string, string) ([]byte, error)) { devicectlInstall = f }(devicectlInstall)
+	defer func(f func(context.Context, string) string) { codesignTeam = f }(codesignTeam)
+	codesignTeam = func(context.Context, string) string { return "" }
+	p := appleDoubleZip(t, "")
+
+	ran := 0
+	simctlInstall = func(_ context.Context, _, app string) ([]byte, error) {
+		ran++
+		assertNoAppleDouble(t, app)
+		return nil, nil
+	}
+	s := &Simulator{info: SimInfo{UDID: "INSTALL-TEST-UDID"}}
+	if _, err := s.InstallApp(context.Background(), p); err != nil {
+		t.Fatal(err)
+	}
+	devicectlInstall = func(_ context.Context, _, app, _ string) ([]byte, error) {
+		ran++
+		assertNoAppleDouble(t, app)
+		return nil, nil
+	}
+	d := &Device{info: DeviceInfo{UDID: "00008140-0004583C22D8801C"}}
+	if _, err := d.InstallApp(context.Background(), p); err != nil {
+		t.Fatal(err)
+	}
+	if ran != 2 {
+		t.Fatalf("%d of 2 installers ran", ran)
+	}
+}
+
+// simctl 27.2's answer to a plain-ditto zip before loupe skipped ._ files.
+const simctlAppleDoubleOut = "An error was encountered processing the command (domain=IXErrorDomain, code=2):\n" +
+	"Simulator device failed to install the application.\nFile not found.\n" +
+	"Underlying error (domain=IXErrorDomain, code=2):\n" +
+	"\tFailed to create app extension placeholder for /var/folders/15/T/loupe-ipa-3265037220/Tiny.app/PlugIns/._Probe.appex\n" +
+	"\tFailed to create promise."
+
+// Should a ._ file still reach a device, the refusal names it and the
+// ditto flags that leave it out, not only the device's words.
+func TestInstallErrorNamesAppleDouble(t *testing.T) {
+	defer func(f func(context.Context, string) (string, error)) { appBundleID = f }(appBundleID)
+	appBundleID = func(context.Context, string) (string, error) { return "dev.bmcreations.tiny", nil }
+	defer func(f func(context.Context, string, string) ([]byte, error)) { simctlInstall = f }(simctlInstall)
+	simctlInstall = func(context.Context, string, string) ([]byte, error) {
+		return []byte(simctlAppleDoubleOut), exec.Command("false").Run()
+	}
+	s := &Simulator{info: SimInfo{UDID: "INSTALL-TEST-UDID"}}
+	_, err := s.InstallApp(context.Background(), writeZip(t, []zipEntry{{name: "Tiny.app/Info.plist", body: "plist"}}))
+	ie, ok := target.IsInstallRefused(err)
+	if !ok || ie.Code != "simctlInstall" {
+		t.Fatalf("err = %v, want a simctlInstall refusal", err)
+	}
+	for _, want := range []string{"Simulator device failed to install the application.", "._", "ditto -c -k --norsrc --noextattr --noqtn --keepParent"} {
+		if !strings.Contains(ie.Reason, want) {
+			t.Errorf("Reason %q lacks %q", ie.Reason, want)
+		}
+	}
+
+	dc, ok := parseDevicectlInstall([]byte(`{"error":{"code":3000,"domain":"com.apple.dt.CoreDeviceError","userInfo":{` +
+		`"NSLocalizedDescription":{"string":"Failed to install the app on the device."},` +
+		`"NSLocalizedFailureReason":{"string":"/tmp/loupe-ipa-1/Tiny.app/PlugIns/._Probe.appex is not a valid bundle."}}}}`))
+	if !ok || !strings.Contains(dc.Reason, "--norsrc --noextattr --noqtn") {
+		t.Errorf("devicectl refusal naming a ._ file: %+v", dc)
+	}
+
+	ie = &target.InstallError{Code: "simctlInstall", Reason: "This app could not be installed at this time.", Output: "domain=IXUserPresentableErrorDomain"}
+	if got := appleDoubleHint(ie); got.Reason != ie.Reason {
+		t.Errorf("hinted at ._ files on an unrelated refusal: %q", got.Reason)
 	}
 }
