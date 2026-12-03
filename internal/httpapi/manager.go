@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net"
 	"slices"
 	"strconv"
 	"strings"
@@ -100,6 +101,8 @@ type Manager struct {
 	// stops listing it. A target adb does not track -- synthetic, an AVD not
 	// yet booted -- has no entry and is always available.
 	presence map[string]string
+	// missingAt is when each adb serial went missing, for the ones that are.
+	missingAt map[string]time.Time
 	// lastErr is why the most recent Acquire of a target failed, cleared by
 	// the next one that succeeds. A browser cannot read the 502 that carries
 	// it: a WebSocket that fails before upgrading reports only that it closed,
@@ -181,17 +184,18 @@ func endedReason(err error) string {
 // NewManager builds an empty manager with the given default stream options.
 func NewManager(opts target.Options) *Manager {
 	return &Manager{
-		opts:     opts,
-		targets:  make(map[string]target.Target),
-		sessions: make(map[string]*session.Session),
-		reapers:  make(map[string]*time.Timer),
-		presence: make(map[string]string),
-		lastErr:  make(map[string]string),
-		shutAt:   make(map[string]endedAt),
-		lifeBusy: make(map[string]bool),
-		gone:     make(map[string]time.Time),
-		goneWhy:  make(map[string]string),
-		overlays: newOverlayStore(),
+		opts:      opts,
+		targets:   make(map[string]target.Target),
+		sessions:  make(map[string]*session.Session),
+		reapers:   make(map[string]*time.Timer),
+		presence:  make(map[string]string),
+		missingAt: make(map[string]time.Time),
+		lastErr:   make(map[string]string),
+		shutAt:    make(map[string]endedAt),
+		lifeBusy:  make(map[string]bool),
+		gone:      make(map[string]time.Time),
+		goneWhy:   make(map[string]string),
+		overlays:  newOverlayStore(),
 	}
 }
 
@@ -272,7 +276,9 @@ func (m *Manager) Register(t target.Target) {
 // model changed is rebuilt, since an android.Device keeps the state it was built
 // with; one adb no longer lists is kept and marked "missing" rather than
 // removed, so the picker can say where it went instead of it silently
-// vanishing from under a viewer that had it selected.
+// vanishing from under a viewer that had it selected. A loopback serial,
+// localhost:<port>, is a tunnel's port rather than a device, and is dropped
+// once it has been missing for lostTunnelFor: see dropLostTunnels.
 //
 // An emulator is the exception. One whose AVD has a target -- devices carry
 // the name once target.AVDResolver has read it -- is that target running,
@@ -316,6 +322,7 @@ func (m *Manager) SyncDevices(devices []android.DeviceInfo, build func(android.D
 			if cur, ok := m.targets[d.Serial]; ok && isADB(cur) {
 				delete(m.targets, d.Serial)
 				delete(m.presence, d.Serial)
+				delete(m.missingAt, d.Serial)
 			}
 			continue
 		}
@@ -523,14 +530,74 @@ func isADB(t target.Target) bool {
 	return ok
 }
 
+// lostTunnelFor is how long a loopback adb serial stays listed as missing
+// before dropLostTunnels forgets it.
+const lostTunnelFor = time.Minute
+
+// isLoopbackSerial reports whether an adb serial is a TCP port on this Mac,
+// localhost:<port> or 127.0.0.1:<port>. A tunnel puts those there: a
+// Firebase device's connect daemon, an ssh forward. A tunnel that comes back
+// comes back on a new port as a new serial, so the old one never returns.
+func isLoopbackSerial(id string) bool {
+	host, port, err := net.SplitHostPort(id)
+	if err != nil {
+		return false
+	}
+	if _, err := strconv.Atoi(port); err != nil {
+		return false
+	}
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+// dropLostTunnels forgets each loopback adb serial missing since before
+// now less lostTunnelFor. Kept as missing forever, every dropped Firebase
+// tunnel would leave a dead row behind, and one loupe never hears of the
+// release of a device another loupe reserved.
+func (m *Manager) dropLostTunnels(now time.Time) {
+	m.mu.Lock()
+	var lost []string
+	for id, at := range m.missingAt {
+		if t, ok := m.targets[id]; ok && isADB(t) && isLoopbackSerial(id) && m.presence[id] == "missing" && now.Sub(at) >= lostTunnelFor {
+			lost = append(lost, id)
+		}
+	}
+	m.mu.Unlock()
+	for _, id := range lost {
+		m.trace.Record(map[string]any{"kind": "target-state", "target": id, "state": "dropped", "was": "missing"})
+		fmt.Printf("target: %s dropped after %s missing\n", id, lostTunnelFor)
+		m.UnregisterAs(id, "deleted")
+	}
+}
+
+// Presence is adb's word for an adb serial: "device", "offline" and the
+// like, "missing" once adb stops listing it, or "" when it is not a target
+// adb tracks.
+func (m *Manager) Presence(id string) string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.presence[id]
+}
+
 // setPresence records a device's state, tracing only a change. Called with mu
-// held.
+// held. A loopback serial going missing arms dropLostTunnels.
 func (m *Manager) setPresence(id, state string) {
 	was, known := m.presence[id]
 	if known && was == state {
 		return
 	}
 	m.presence[id] = state
+	if state == "missing" {
+		m.missingAt[id] = time.Now()
+		if isLoopbackSerial(id) {
+			time.AfterFunc(lostTunnelFor+time.Second, func() { m.dropLostTunnels(time.Now()) })
+		}
+	} else {
+		delete(m.missingAt, id)
+	}
 	fmt.Printf("target: %s is %s\n", id, state)
 	m.trace.Record(map[string]any{
 		"kind": "target-state", "target": id, "state": state, "was": was,
@@ -1476,6 +1543,7 @@ func (m *Manager) UnregisterAs(id, reason string) {
 	m.mu.Lock()
 	delete(m.targets, id)
 	delete(m.presence, id)
+	delete(m.missingAt, id)
 	delete(m.lastErr, id)
 	delete(m.shutAt, id)
 	now := time.Now()
