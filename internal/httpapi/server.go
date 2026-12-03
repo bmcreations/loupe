@@ -354,6 +354,7 @@ var routes = []route{
 	{"/api/avds", []string{http.MethodPost}, (*Server).handleCreateAVD, ""},
 	{"/api/avds/profiles", []string{http.MethodGet}, (*Server).handleAVDProfiles, ""},
 	{"/api/android/cli", []string{http.MethodGet, http.MethodPost}, (*Server).handleAndroidCLI, ""},
+	{"/api/android/cli/upgrade", []string{http.MethodPost}, (*Server).handleAndroidCLIUpgrade, ""},
 	{"/api/remote", []string{http.MethodGet, http.MethodPost, http.MethodDelete}, (*Server).handleRemote, ""},
 	{"/api/remote/extend", []string{http.MethodPost}, (*Server).handleRemoteExtend, ""},
 	{"/api/remote/account", []string{http.MethodGet, http.MethodPost, http.MethodDelete}, (*Server).handleRemoteAccount, ""},

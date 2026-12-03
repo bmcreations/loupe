@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -15,6 +16,15 @@ import (
 // ErrCodeInstalling is the 409 of POST /api/android/cli while an install
 // runs, whichever route started it.
 const ErrCodeInstalling = "installing"
+
+// versionTimeout bounds `android --version` (about 0.5s) and `adb version`. A
+// CLI's first-ever run sets itself up for about 12s, so a probe that long is
+// dropped, and asked again after versionRetry.
+var versionTimeout = 5 * time.Second
+
+// versionRetry is how long a probe that gave no version is left alone, so a
+// CLI that hangs costs one GET versionTimeout, not every poll.
+var versionRetry = 30 * time.Second
 
 // platformToolsTimeout bounds `android sdk install platform-tools`, about
 // 37 MB.
@@ -58,9 +68,17 @@ type AndroidTools struct {
 	// run executes the CLI; tests replace it.
 	run func(ctx context.Context, cli string, args ...string) (stdout, stderr []byte, err error)
 
+	// versions remembers each probed binary's version until the file changes,
+	// so GET does not run the CLI and adb on every poll.
+	vmu      sync.Mutex
+	versions map[versionKey]*versionEntry
+
 	mu sync.Mutex
-	// step is the step running, or "" when no install is.
-	step string
+	// step is the step running, or "" when no install is. upgrading is true
+	// when it is an upgrade's, which /api/remote/account does not call an
+	// install.
+	step      string
+	upgrading bool
 	// cliErr is why the last CLI install failed; err is why the last
 	// install failed at either step.
 	cliErr string
@@ -76,24 +94,37 @@ func NewAndroidTools(cfg AndroidToolsConfig) *AndroidTools {
 // Pass the same one to RemoteDevices.SetAndroidTools.
 func (s *Server) SetAndroidTools(t *AndroidTools) { s.android = t }
 
-// AndroidCLIResponse is GET /api/android/cli and POST's 200 and 202.
+// AndroidCLIResponse is GET /api/android/cli, POST's 200 and 202, and the 202
+// of POST /api/android/cli/upgrade.
 type AndroidCLIResponse struct {
 	// Installed is true when the android CLI is found, at Path.
 	Installed bool   `json:"installed"`
 	Path      string `json:"path,omitempty"`
+	// Version is what `android --version` prints, such as "1.1.16919734".
+	// It is left out when the CLI is not installed, did not answer, or an
+	// install or upgrade is running.
+	Version string `json:"version,omitempty"`
 	// CanInstall is true when POST can install the CLI. It can always
 	// install adb once the CLI is there.
 	CanInstall bool `json:"canInstall"`
-	// Installing is true while an install runs, from this route or POST
-	// /api/remote/cli; Step is "cli" or "platform-tools" then.
+	// CanUpgrade is true when POST /api/android/cli/upgrade can run: the CLI
+	// is installed and this server may change the Android tools, which is
+	// the same server that CanInstall is true for.
+	CanUpgrade bool `json:"canUpgrade"`
+	// Installing is true while an install or an upgrade runs, from these
+	// routes or POST /api/remote/cli; Step is "cli" or "platform-tools" then.
 	Installing bool   `json:"installing"`
 	Step       string `json:"step,omitempty"`
-	// Error is why the last install failed.
+	// Error is why the last install or upgrade failed.
 	Error string `json:"error,omitempty"`
 	// ADBInstalled is true when there is an adb for loupe to run, at
 	// ADBPath: -adb, else adb on PATH.
 	ADBInstalled bool   `json:"adbInstalled"`
 	ADBPath      string `json:"adbPath,omitempty"`
+	// ADBVersion is the platform-tools release of that adb, such as "37.0.1".
+	// It is left out when there is no adb, it did not answer, or an install
+	// or upgrade is running.
+	ADBVersion string `json:"adbVersion,omitempty"`
 }
 
 func (t *AndroidTools) findCLI() string {
@@ -120,7 +151,7 @@ func (t *AndroidTools) cliState() (installing bool, failure string) {
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return t.step == stepCLI, t.cliErr
+	return t.step == stepCLI && !t.upgrading, t.cliErr
 }
 
 func (t *AndroidTools) status() AndroidCLIResponse {
@@ -129,9 +160,106 @@ func (t *AndroidTools) status() AndroidCLIResponse {
 	t.mu.Unlock()
 	resp.Path = t.findCLI()
 	resp.Installed = resp.Path != ""
+	resp.CanUpgrade = resp.CanInstall && resp.Installed
 	resp.ADBPath = t.findADB()
 	resp.ADBInstalled = resp.ADBPath != ""
+	// A binary being replaced is not asked for its version.
+	if !resp.Installing {
+		if resp.Installed {
+			resp.Version = t.probeVersion(resp.Path, parseCLIVersion, "--version")
+		}
+		if resp.ADBInstalled {
+			resp.ADBVersion = t.probeVersion(resp.ADBPath, parseADBVersion, "version")
+		}
+	}
 	return resp
+}
+
+// versionKey identifies one build of a binary: the same path with another
+// size or modification time is asked again.
+type versionKey struct {
+	path string
+	mod  time.Time
+	size int64
+}
+
+// versionEntry is what one build answered. An empty v is a probe that gave
+// nothing, left alone until retry; probing is true while one runs.
+type versionEntry struct {
+	v       string
+	retry   time.Time
+	probing bool
+}
+
+// probeVersion runs bin with args and returns what parse reads from its
+// output, or "" when it cannot. An answer is kept for as long as the file is
+// the same. A probe that failed is not run again for versionRetry, and one
+// already running is not waited for, so a GET never queues behind a hung CLI.
+func (t *AndroidTools) probeVersion(bin string, parse func(out []byte) string, args ...string) string {
+	fi, err := os.Stat(bin)
+	if err != nil {
+		return ""
+	}
+	key := versionKey{bin, fi.ModTime(), fi.Size()}
+	t.vmu.Lock()
+	if t.versions == nil {
+		t.versions = map[versionKey]*versionEntry{}
+	}
+	e := t.versions[key]
+	if e != nil && (e.v != "" || e.probing || time.Now().Before(e.retry)) {
+		v := e.v
+		t.vmu.Unlock()
+		return v
+	}
+	if e == nil {
+		e = &versionEntry{}
+		t.versions[key] = e
+	}
+	e.probing = true
+	t.vmu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), versionTimeout)
+	defer cancel()
+	out, _, _ := t.run(ctx, bin, args...)
+	v := parse(out)
+
+	t.vmu.Lock()
+	e.v, e.probing, e.retry = v, false, time.Now().Add(versionRetry)
+	t.vmu.Unlock()
+	return v
+}
+
+var (
+	cliVersionRE = regexp.MustCompile(`^[0-9]+(\.[0-9]+)+\S*$`)
+	adbBuildRE   = regexp.MustCompile(`^Version ([0-9]+(?:\.[0-9]+)+)(?:-\S+)?$`)
+)
+
+// parseCLIVersion reads `android --version`, which prints the version alone
+// on one line: "1.1.16919734".
+func parseCLIVersion(out []byte) string {
+	for _, line := range strings.Split(string(out), "\n") {
+		if l := strings.TrimSpace(line); l != "" {
+			if cliVersionRE.MatchString(l) {
+				return l
+			}
+			return ""
+		}
+	}
+	return ""
+}
+
+// parseADBVersion reads `adb version`: the platform-tools release is on the
+// "Version 37.0.1-15733141" line, without the build number. The first line,
+// "Android Debug Bridge version 1.0.41", is the adb protocol's version, which
+// stays put across releases, so it is no use for telling an old adb from a
+// new one.
+func parseADBVersion(out []byte) string {
+	for _, line := range strings.Split(string(out), "\n") {
+		if m := adbBuildRE.FindStringSubmatch(strings.TrimSpace(line)); m != nil {
+			return m[1]
+		}
+	}
+	return ""
 }
 
 var errInstalling = errors.New("an install of the Android tools is already running")
@@ -156,7 +284,7 @@ func (t *AndroidTools) setStep(step string) {
 // finish frees the slot and keeps why the install failed, if it did.
 func (t *AndroidTools) finish(step string, err error) {
 	t.mu.Lock()
-	t.step = ""
+	t.step, t.upgrading = "", false
 	if err != nil {
 		t.err = err.Error()
 		if step == stepCLI {
@@ -286,6 +414,165 @@ func (t *AndroidTools) installPlatformTools() error {
 		failure = "the android CLI finished without installing adb"
 	}
 	return errors.New(failure)
+}
+
+var (
+	errNotInstalled  = errors.New("the android CLI is not installed, so there is nothing to upgrade")
+	errCannotUpgrade = errors.New("this server cannot upgrade the Android tools")
+)
+
+// upgradeAll starts upgrading the CLI, then the SDK's platform-tools, and
+// returns at once. The CLI must already be installed: installing what is
+// missing stays with installAll.
+func (t *AndroidTools) upgradeAll() error {
+	if t.cfg.Installer == nil {
+		return errCannotUpgrade
+	}
+	if t.findCLI() == "" {
+		return errNotInstalled
+	}
+	if err := t.begin(stepCLI); err != nil {
+		return err
+	}
+	t.mu.Lock()
+	t.upgrading = true
+	t.mu.Unlock()
+	go func() {
+		err := t.cliUpgradeStep()
+		if err == nil {
+			t.setStep(stepPlatformTools)
+			err = t.platformToolsUpgradeStep()
+		}
+		// Not stepCLI: finish would call a failed upgrade a failed install
+		// in /api/remote/account, and the CLI is installed.
+		t.finish("upgrade", err)
+	}()
+	return nil
+}
+
+// cliUpgradeStep runs `android update`, the CLI's own self-update. Its
+// verdict is an "Error:" line or a non-zero exit, and then the CLI still being
+// where this server looks. A CLI already current is not told apart from one
+// that was just updated.
+func (t *AndroidTools) cliUpgradeStep() error {
+	start := time.Now()
+	err := t.upgradeCLI()
+	rec := map[string]any{"action": "upgrade-cli", "tookMs": time.Since(start).Milliseconds()}
+	if err != nil {
+		rec["error"] = err.Error()
+	}
+	t.record(rec)
+	return err
+}
+
+func (t *AndroidTools) upgradeCLI() error {
+	cli := t.findCLI()
+	if cli == "" {
+		return errNoCLI
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), cliInstallTimeout)
+	defer cancel()
+	out, stderr, runErr := t.run(ctx, cli, "update")
+	if failure := cliErrorLine(out, stderr); failure != "" {
+		return errors.New(failure)
+	}
+	if runErr != nil {
+		failure := strings.TrimSpace(string(stderr))
+		if failure == "" {
+			failure = runErr.Error()
+		}
+		return fmt.Errorf("android update: %s", failure)
+	}
+	if t.findCLI() == "" {
+		return errors.New("the android CLI is missing after its update")
+	}
+	return nil
+}
+
+func (t *AndroidTools) platformToolsUpgradeStep() error {
+	start := time.Now()
+	updated, err := t.upgradePlatformTools()
+	rec := map[string]any{"action": "upgrade-platform-tools", "updated": updated, "tookMs": time.Since(start).Milliseconds()}
+	if err != nil {
+		rec["error"] = err.Error()
+	}
+	t.record(rec)
+	return err
+}
+
+// upgradePlatformTools runs `android sdk update platform-tools` when the SDK
+// has platform-tools. Without them there is nothing to update: the adb loupe
+// runs comes from somewhere else, such as Homebrew's android-platform-tools,
+// and installing platform-tools stays with POST /api/android/cli.
+func (t *AndroidTools) upgradePlatformTools() (updated bool, err error) {
+	cli := t.findCLI()
+	if cli == "" {
+		return false, errNoCLI
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), platformToolsTimeout)
+	defer cancel()
+	out, stderr, runErr := t.run(ctx, cli, append(sdkArgs(t.cfg.SDK), "sdk", "list", "platform-tools")...)
+	if failure := cliErrorLine(out, stderr); failure != "" {
+		return false, errors.New(failure)
+	}
+	if runErr != nil && len(out) == 0 {
+		return false, fmt.Errorf("android sdk list: %w", runErr)
+	}
+	if !sdkHasInstalled(out, "platform-tools") {
+		return false, nil
+	}
+	out, stderr, runErr = t.run(ctx, cli, append(sdkArgs(t.cfg.SDK), "sdk", "update", "--no-downgrade", "platform-tools")...)
+	if failure := cliErrorLine(out, stderr); failure != "" {
+		return true, errors.New(failure)
+	}
+	if runErr != nil {
+		failure := strings.TrimSpace(string(stderr))
+		if failure == "" {
+			failure = runErr.Error()
+		}
+		return true, fmt.Errorf("android sdk update platform-tools: %s", failure)
+	}
+	return true, nil
+}
+
+// sdkHasInstalled reports whether `android sdk list` names pkg under
+// "Installed packages:". A row is "  platform-tools   36.0.0   ->   37.0.3
+// Android SDK Platform-Tools", the arrow showing a newer release.
+func sdkHasInstalled(out []byte, pkg string) bool {
+	in := false
+	for _, line := range strings.Split(string(out), "\n") {
+		l := strings.TrimSpace(line)
+		switch {
+		case l == "":
+		case strings.HasSuffix(l, ":"):
+			in = strings.HasPrefix(l, "Installed packages")
+		case in:
+			if f := strings.Fields(l); len(f) > 0 && f[0] == pkg {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// handleAndroidCLIUpgrade is POST /api/android/cli/upgrade.
+func (s *Server) handleAndroidCLIUpgrade(w http.ResponseWriter, r *http.Request) {
+	t := s.android
+	if t == nil {
+		writeJSON(w, http.StatusNotFound, ErrorResponse{Error: "this server cannot upgrade the Android tools"})
+		return
+	}
+	switch err := t.upgradeAll(); {
+	case errors.Is(err, errInstalling):
+		writeJSON(w, http.StatusConflict, ErrorResponse{Error: err.Error(), Code: ErrCodeInstalling})
+	case errors.Is(err, errNotInstalled):
+		// 503 is what every route that needs the CLI answers without it.
+		writeJSON(w, http.StatusServiceUnavailable, ErrorResponse{Error: err.Error()})
+	case errors.Is(err, errCannotUpgrade):
+		writeJSON(w, http.StatusNotImplemented, ErrorResponse{Error: err.Error()})
+	default:
+		writeJSON(w, http.StatusAccepted, t.status())
+	}
 }
 
 // handleAndroidCLI is GET and POST /api/android/cli. It sits beside

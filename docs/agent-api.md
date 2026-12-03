@@ -52,7 +52,8 @@ Common refusals on routes that change a device:
 | `GET /api/camera/sources` | The Mac cameras an AVD can use as its back camera |
 | `DELETE /api/camera/feed` | Blank Handset Camera's live feed and keep it as the AVD's camera |
 | `POST /api/devices/boot`, `shutdown`, `reset`, `DELETE /api/devices` | Device lifecycle |
-| `GET`, `POST /api/android/cli` | Install the android CLI and adb on a Mac with no SDK ([targets](targets.md#without-an-sdk)) |
+| `GET`, `POST /api/android/cli` | Install the android CLI and adb on a Mac with no SDK, and read their versions ([targets](targets.md#without-an-sdk)) |
+| `POST /api/android/cli/upgrade` | Upgrade the installed android CLI and the SDK's platform-tools |
 | `GET`, `POST`, `DELETE /api/revyl`, `/api/revyl/account`, `GET /api/revyl/targets`, `GET /api/revyl/billing`, `POST /api/revyl/cli` | Revyl cloud devices on the user's account |
 | `GET /api/logcat` | Device log |
 | `GET /api/crashes` | Crash reports |
