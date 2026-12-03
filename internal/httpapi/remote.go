@@ -77,7 +77,9 @@ type RemoteReservation struct {
 	// Reason says how a releasing or ended reservation ended: released,
 	// expired, failed.
 	Reason string `json:"reason,omitempty"`
-	Error  string `json:"error,omitempty"`
+	// Error is why a reserve failed, or on an active row why the last
+	// reconnect of its dropped tunnel failed. A reconnect that works clears it.
+	Error string `json:"error,omitempty"`
 	// ReleaseError is why Google has not confirmed a releasing row's release.
 	ReleaseError string `json:"releaseError,omitempty"`
 	// APIDisabled is true when the failure is the project not having the
@@ -124,6 +126,16 @@ type RemoteDevices struct {
 	// tools installs the CLI on request, sharing one install at a time with
 	// /api/android/cli; nil means it cannot.
 	tools *AndroidTools
+	// present is adb's word for a serial: "device", "offline", "missing"
+	// once adb stops listing it, or "" for an id that is not a target. nil
+	// turns reconnecting off.
+	present func(id string) string
+	// reconnecting holds the keys whose `device remote connect` is in the
+	// CLI now; retryAt is when a key whose reconnect failed may try again,
+	// and retryWait how long the next failure waits.
+	reconnecting map[string]bool
+	retryAt      map[string]time.Time
+	retryWait    map[string]time.Duration
 }
 
 // NewRemoteDevices takes the CLI lookup, not a path: the CLI may be installed
@@ -600,7 +612,7 @@ func (r *RemoteDevices) ExpireDue() {
 	}
 }
 
-// Watch runs ExpireDue until ctx ends.
+// Watch runs ExpireDue and ReconnectLost until ctx ends.
 func (r *RemoteDevices) Watch(ctx context.Context) {
 	t := time.NewTicker(5 * time.Second)
 	defer t.Stop()
@@ -610,8 +622,145 @@ func (r *RemoteDevices) Watch(ctx context.Context) {
 			return
 		case <-t.C:
 			r.ExpireDue()
+			r.ReconnectLost()
 		}
 	}
+}
+
+// SetPresence lets ReconnectLost read whether adb still lists a held
+// device's serial. Without it a lost tunnel is not reconnected.
+func (r *RemoteDevices) SetPresence(present func(id string) string) { r.present = present }
+
+const (
+	// remoteLostGrace is how long an active reservation's serial may be
+	// unknown to the manager before it counts as lost. adb lists a new
+	// tunnel a moment after the CLI prints its port.
+	remoteLostGrace = 30 * time.Second
+	// remoteRetryFirst and remoteRetryMax bound the wait between failed
+	// reconnects of one reservation. It doubles on each failure.
+	remoteRetryFirst = 30 * time.Second
+	remoteRetryMax   = 5 * time.Minute
+)
+
+// ReconnectLost reconnects each active reservation whose tunnel adb no
+// longer lists. The CLI's tunnel can drop while the reservation still
+// stands at Google; `device remote connect` brings it back on a new port,
+// and the reservation moves to the new serial so Holds, decorate and the
+// release follow it. A failed reconnect is retried with backoff and shown
+// on the row's error; it never extends or releases the reservation.
+func (r *RemoteDevices) ReconnectLost() {
+	if r.present == nil {
+		return
+	}
+	r.mu.Lock()
+	if r.closing {
+		r.mu.Unlock()
+		return
+	}
+	now := r.now()
+	var check []RemoteReservation
+	for _, it := range r.items {
+		if it.State != remoteActive || it.Target == "" || it.Reservation == "" || r.reconnecting[it.Key] || r.releasing[it.Key] || now.Before(r.retryAt[it.Key]) {
+			continue
+		}
+		check = append(check, *it)
+	}
+	r.mu.Unlock()
+
+	for _, cp := range check {
+		// Read outside r.mu: the manager has a lock of its own.
+		switch p := r.present(cp.Target); {
+		case p == "missing":
+		case p == "" && now.Sub(cp.ActiveAt) >= remoteLostGrace:
+		default:
+			continue
+		}
+		r.mu.Lock()
+		it := r.findLocked(cp.Key)
+		if it == nil || it.State != remoteActive || it.Target != cp.Target || r.reconnecting[cp.Key] || r.releasing[cp.Key] || r.closing {
+			r.mu.Unlock()
+			continue
+		}
+		if r.reconnecting == nil {
+			r.reconnecting = map[string]bool{}
+		}
+		r.reconnecting[cp.Key] = true
+		r.mu.Unlock()
+		go r.reconnect(cp)
+	}
+}
+
+// reconnect runs `device remote connect` for one reservation whose tunnel
+// dropped, then moves the reservation to the port the CLI printed.
+func (r *RemoteDevices) reconnect(cp RemoteReservation) {
+	defer func() {
+		r.mu.Lock()
+		delete(r.reconnecting, cp.Key)
+		r.mu.Unlock()
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), remoteCallTimeout)
+	defer cancel()
+	start := r.now()
+	out, stderr, runErr := r.exec(ctx, "device", "remote", "connect", "--project="+cp.Project, cp.Reservation)
+	port := firebase.ParseCreate(string(out) + "\n" + string(stderr)).Port
+	rec := map[string]any{"action": "reconnect", "reservation": cp.Reservation, "project": cp.Project, "was": cp.Target, "tookMs": r.now().Sub(start).Milliseconds()}
+
+	r.mu.Lock()
+	it := r.findLocked(cp.Key)
+	if port == 0 {
+		failure := firebase.Failure(string(out), string(stderr), runErr)
+		if failure == "" {
+			failure = "the android CLI printed no port"
+		}
+		if it != nil && it.State == remoteActive && it.Target == cp.Target {
+			it.Error = "Reconnecting failed: " + failure
+			wait := r.retryWait[cp.Key]
+			if wait == 0 {
+				wait = remoteRetryFirst
+			}
+			if r.retryAt == nil {
+				r.retryAt, r.retryWait = map[string]time.Time{}, map[string]time.Duration{}
+			}
+			r.retryAt[cp.Key] = r.now().Add(wait)
+			r.retryWait[cp.Key] = min(2*wait, remoteRetryMax)
+			r.saveLocked()
+		}
+		r.mu.Unlock()
+		rec["error"] = failure
+		r.record(rec)
+		return
+	}
+	target := "localhost:" + strconv.Itoa(port)
+	rec["target"] = target
+	// A release or exit that began while the CLI ran owns the reservation
+	// now. Its disconnect may have run before this connect, so stop the new
+	// tunnel too and keep its serial from showing up as a device.
+	stale := it == nil || it.State != remoteActive || it.Target != cp.Target || r.closing
+	if !stale {
+		it.Target, it.Error = target, ""
+		delete(r.retryAt, cp.Key)
+		delete(r.retryWait, cp.Key)
+		r.saveLocked()
+	}
+	r.mu.Unlock()
+
+	if stale {
+		dctx, dcancel := context.WithTimeout(context.Background(), remoteCallTimeout)
+		_, _, _ = r.exec(dctx, "device", "remote", "disconnect", "--project="+cp.Project, cp.Reservation)
+		dcancel()
+		if r.endTarget != nil && target != cp.Target {
+			r.endTarget(target, "released")
+		}
+		rec["stale"] = true
+		r.record(rec)
+		return
+	}
+	// The old serial is gone for good: its port is closed and the device is
+	// the new row now. A viewer on it is told to pick the device again.
+	if r.endTarget != nil && target != cp.Target {
+		r.endTarget(cp.Target, "deleted")
+	}
+	r.record(rec)
 }
 
 // ReleaseAll releases every reservation this loupe holds, all at once.

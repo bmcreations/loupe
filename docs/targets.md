@@ -250,6 +250,24 @@ three steps:
 
 The restart has only run under unit tests, not against a wedged server.
 
+### Tunnel serials
+
+A Firebase device shows up in adb as `localhost:<port>`, the port of the
+`android` CLI's tunnel to it. That tunnel can drop while the reservation still
+stands, and a new one comes up on a new port. Two things follow:
+
+- When the tunnel of a reservation this loupe holds drops, loupe runs
+  `android device remote connect` for it within about 5 s of adb no longer
+  listing the serial. The device comes back as a new `localhost:<port>` row,
+  and the old row ends as deleted. Viewers, claims and flags on the old id do
+  not move to the new one. A failed reconnect is retried after 30 s, then
+  doubling up to 5 minutes, and `/api/remote` shows why on the reservation's
+  `error`. A reconnect never extends or releases the reservation.
+- A `localhost:<port>` or `127.0.0.1:<port>` serial that adb stops listing is
+  dropped from the picker after a minute missing, whichever loupe or tool
+  opened the tunnel. A USB or Wi-Fi device is still kept as missing, so the
+  picker can say where it went.
+
 ### No devices
 
 With no targets at all, the picker shows New device and How to connect a phone.
