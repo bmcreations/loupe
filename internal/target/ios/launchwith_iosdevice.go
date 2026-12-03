@@ -439,11 +439,65 @@ func (d *Device) LaunchWith(ctx context.Context, bundle, activity string, exts [
 	return res, nil
 }
 
+// CheckLaunchOptions implements target.OptionLauncher: a phone takes args,
+// env and relaunch, but no DYLD_INSERT_LIBRARIES, since dyld there loads
+// only a library signed by the app's team, which reaches the app as a
+// launch extension's file.
+func (d *Device) CheckLaunchOptions(o target.LaunchOptions) error {
+	if err := o.Check(); err != nil {
+		return err
+	}
+	if _, ok := o.Env[target.InsertLibrariesKey]; ok {
+		return fmt.Errorf("%w: env %s is for a launch extension on a physical iPhone, which signs the library with the app's team",
+			target.ErrBadLaunchOptions, target.InsertLibrariesKey)
+	}
+	return nil
+}
+
+// LaunchWithOptions implements target.OptionLauncher. Any option starts a
+// new process with devicectl's --terminate-existing, since a launch of a
+// running app only brings it to the front, and that process never sees
+// the arguments or the environment. The camera shim rides along when an
+// image is staged, as it does for a launch with extensions.
+func (d *Device) LaunchWithOptions(ctx context.Context, bundle, activity string, o target.LaunchOptions) (*target.LaunchResult, bool, error) {
+	if err := d.CheckLaunch(bundle, activity); err != nil {
+		return nil, false, err
+	}
+	if err := d.CheckLaunchOptions(o); err != nil {
+		return nil, false, err
+	}
+	if o.Empty() {
+		res, err := d.Launch(ctx, bundle, activity)
+		return res, false, err
+	}
+	running, _ := d.AppRunning(ctx, bundle)
+	l := phoneLaunch{args: o.Args, env: o.Env}
+	if file := d.stagedCamera(); file != "" {
+		shims, err := phoneShimsFor(ctx)
+		if err != nil {
+			return nil, false, err
+		}
+		l.camera, l.shims = file, shims
+	}
+	r, err := d.appLaunchRetry(ctx, bundle, l)
+	if err != nil {
+		return nil, false, err
+	}
+	if l.camera != "" && !r.shim {
+		return nil, false, fmt.Errorf("%s: %w", bundle, ErrShimNotLoaded)
+	}
+	return &target.LaunchResult{PID: r.pid}, running, nil
+}
+
+var _ target.OptionLauncher = (*Device)(nil)
+
 // phoneLaunch is what one launch of an app on a phone carries.
 type phoneLaunch struct {
 	camera string     // the staged image on this Mac, or "" for none
 	shims  phoneShims // the camera shim's copies, when camera is set
 	exts   []target.LaunchExtension
+	args   []string          // the app's arguments, after its bundle ID
+	env    map[string]string // the request's own env, set as given
 }
 
 // phoneLaunched is what came of it.
@@ -484,9 +538,14 @@ func (d *Device) appLaunchRetry(ctx context.Context, bundle string, l phoneLaunc
 // are read back.
 func (d *Device) appLaunch(ctx context.Context, bundle string, l phoneLaunch) (phoneLaunched, error) {
 	r := phoneLaunched{loaded: make([]*bool, len(l.exts))}
-	home, err := d.appHome(ctx, bundle)
-	if err != nil {
-		return r, err
+	// Finding the container is a launch of its own, so a launch with
+	// nothing to put in it skips it.
+	home := ""
+	if l.camera != "" || len(l.exts) > 0 {
+		var err error
+		if home, err = d.appHome(ctx, bundle); err != nil {
+			return r, err
+		}
 	}
 	var shims []string
 	cameraFile := ""
@@ -518,6 +577,10 @@ func (d *Device) appLaunch(ctx context.Context, bundle string, l phoneLaunch) (p
 		exts[i] = e
 		exts[i].Env = resolveHome(e.Env, home)
 	}
+	// The request's env is the app's as given, with no @home to resolve.
+	if len(l.env) > 0 {
+		exts = append(exts, target.LaunchExtension{Name: "launch", Env: l.env})
+	}
 	env, err := launchEnv("DEVICECTL_CHILD_", shims, cameraFile, exts)
 	if err != nil {
 		return r, err
@@ -540,8 +603,13 @@ func (d *Device) appLaunch(ctx context.Context, bundle string, l phoneLaunch) (p
 	}
 	defer os.RemoveAll(dir)
 	js := filepath.Join(dir, "launch.json")
-	out, err := devicectl(ctx, env, "device", "process", "launch",
-		"--device", d.device(), "--terminate-existing", "-j", js, bundle)
+	args := []string{"device", "process", "launch", "--device", d.device(), "--terminate-existing", "-j", js, bundle}
+	if len(l.args) > 0 {
+		// The first -- ends devicectl's own options, so an argument such
+		// as -j or --device reaches the app rather than devicectl.
+		args = append(append(args, "--"), l.args...)
+	}
+	out, err := devicectl(ctx, env, args...)
 	if err != nil {
 		if devicectlNotInstalled(out) {
 			return r, fmt.Errorf("%w: %s", target.ErrAppNotInstalled, bundle)

@@ -215,7 +215,9 @@ with 9001, "Remote control requires iOS 27.0".
 
 - **Launch** is `/api/input {"action":"launch"}` through devicectl and takes
   under a second. A bundle the device lacks answers 404 `notInstalled`; any
-  other failure is a 502 with devicectl's words.
+  other failure is a 502 with devicectl's words. `args`, `env` and
+  `relaunch` restart a running app with devicectl's `--terminate-existing`,
+  under the simulator's limits; `env` may not set `DYLD_INSERT_LIBRARIES`.
 - **Screenshot** is `/api/screenshot` through devicectl, about 0.5s over a
   cable.
 - **Logs** come through `syslog_relay` (`GET /api/logcat` in

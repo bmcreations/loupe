@@ -45,6 +45,7 @@ type fakePhone struct {
 	homes    int        // DYLD_PRINT_ENV launches
 	probes   [][]string // DYLD_PRINT_LIBRARIES launches' env
 	launches [][]string // real launches' env
+	argvs    [][]string // real launches' devicectl args
 	signed   []string   // identities codesign was run with
 	// onLaunch runs at each real launch, as the app's loader would.
 	onLaunch func(f *fakePhone, n int)
@@ -121,6 +122,10 @@ func (f *fakePhone) run(_ context.Context, env []string, args ...string) ([]byte
 		}
 		return nil, os.WriteFile(flag(args, "-j"), []byte(`{"result":{"runningProcesses":[`+procs+`]}}`), 0o644)
 	case "device process launch":
+		if f.appKind == "missing" {
+			return []byte("ERROR: The requested application " + bundle + " is not installed."), errors.New("exit status 1")
+		}
+		f.argvs = append(f.argvs, args)
 		f.pid++
 		f.running = true
 		f.launches = append(f.launches, env)
@@ -779,5 +784,99 @@ func TestSignedCopyCache(t *testing.T) {
 	}
 	if _, err := os.Stat(b); err != nil {
 		t.Errorf("recent copy dropped: %v", err)
+	}
+}
+
+// A launch with options passes the args after a --, so one that reads as a
+// devicectl option reaches the app, and sets the env as given.
+func TestPhoneLaunchWithOptions(t *testing.T) {
+	d, f := newFakePhone(t)
+	f.running = true
+	o := target.LaunchOptions{
+		Args: []string{"--typing-benchmark", "-j", "/tmp/x", "--"},
+		Env:  map[string]string{"BENCH": "@home/x"},
+	}
+	res, relaunched, err := d.LaunchWithOptions(context.Background(), bundle, "", o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !relaunched || res.PID != f.pid {
+		t.Errorf("res = %+v, relaunched %v", res, relaunched)
+	}
+	if len(f.argvs) != 1 {
+		t.Fatalf("launches %v", f.argvs)
+	}
+	argv := f.argvs[0]
+	if !slices.Contains(argv, "--terminate-existing") {
+		t.Errorf("argv %v lacks --terminate-existing", argv)
+	}
+	i := slices.Index(argv, bundle)
+	if want := append([]string{bundle, "--"}, o.Args...); i < 0 || !slices.Equal(argv[i:], want) {
+		t.Errorf("argv %v, want it to end %v", argv, want)
+	}
+	if !slices.Equal(f.launches[0], []string{"DEVICECTL_CHILD_BENCH=@home/x"}) {
+		t.Errorf("env %v", f.launches[0])
+	}
+	if f.homes != 0 {
+		t.Errorf("%d launches to find the container, want none", f.homes)
+	}
+}
+
+// relaunch alone starts a new process, and an app that was not running
+// was not relaunched.
+func TestPhoneLaunchWithOptionsRelaunchOnly(t *testing.T) {
+	d, f := newFakePhone(t)
+	_, relaunched, err := d.LaunchWithOptions(context.Background(), bundle, "", target.LaunchOptions{Relaunch: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if relaunched || len(f.argvs) != 1 || f.argvs[0][len(f.argvs[0])-1] != bundle ||
+		!slices.Contains(f.argvs[0], "--terminate-existing") {
+		t.Errorf("relaunched %v, argv %v", relaunched, f.argvs)
+	}
+}
+
+func TestPhoneLaunchWithOptionsNotInstalled(t *testing.T) {
+	d, f := newFakePhone(t)
+	f.appKind = "missing"
+	_, _, err := d.LaunchWithOptions(context.Background(), bundle, "", target.LaunchOptions{Args: []string{"-a"}})
+	if !errors.Is(err, target.ErrAppNotInstalled) {
+		t.Fatalf("err = %v, want ErrAppNotInstalled", err)
+	}
+}
+
+// A staged image puts the camera shim in the relaunched app.
+func TestPhoneLaunchWithOptionsCamera(t *testing.T) {
+	d, f := newFakePhone(t)
+	d.noteInstall(bundle, team)
+	img, _ := target.CameraFile(d.cameraName())
+	os.MkdirAll(filepath.Dir(img), 0o755)
+	if err := os.WriteFile(img, []byte("png"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f.onLaunch = writePid(phoneCameraMarker)
+	if _, _, err := d.LaunchWithOptions(context.Background(), bundle, "", target.LaunchOptions{Env: map[string]string{"A": "1"}}); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.launches) != 1 || !slices.Contains(f.launches[0], "DEVICECTL_CHILD_A=1") ||
+		!slices.Contains(f.launches[0], "DEVICECTL_CHILD_"+target.ReservedLaunchEnv+"="+phoneCameraFile) {
+		t.Errorf("launches %v", f.launches)
+	}
+}
+
+func TestPhoneCheckLaunchOptions(t *testing.T) {
+	d, _ := newFakePhone(t)
+	for name, o := range map[string]target.LaunchOptions{
+		"too many args": {Args: make([]string, 65)},
+		"long arg":      {Args: []string{strings.Repeat("a", 1025)}},
+		"lower key":     {Env: map[string]string{"bench": "1"}},
+		"insert":        {Env: map[string]string{target.InsertLibrariesKey: "@home/x.dylib"}},
+	} {
+		if err := d.CheckLaunchOptions(o); !errors.Is(err, target.ErrBadLaunchOptions) {
+			t.Errorf("%s: err = %v, want ErrBadLaunchOptions", name, err)
+		}
+	}
+	if err := d.CheckLaunchOptions(target.LaunchOptions{Args: []string{"--scroll-benchmark"}, Env: map[string]string{"BENCH": "1"}}); err != nil {
+		t.Error(err)
 	}
 }

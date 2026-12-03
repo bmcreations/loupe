@@ -208,7 +208,7 @@ the first of these cases that applies:
 | The launch has `args` or `env` | `launch has args or env` |
 | The app is running and `relaunch` isn't set | `app is running; relaunch to load it` |
 | A physical iPhone app from the App Store or the system, one devicectl lists only with `--include-default-apps` | `<package> is not development-signed` |
-| A physical iPhone, which takes no `relaunch`: the app is running | `app is running; name the extension in with to restart the app with it` |
+| A physical iPhone: the app is running and `relaunch` isn't set | `app is running; name the extension in with to restart the app with it` |
 | Android: `run-as` refuses the app | `app is not debuggable` |
 | A physical iPhone app loupe can't inject into: not development-signed, or no identity on this Mac for its team | the error a launch naming the extension answers 400 with |
 | Loupe couldn't tell whether the app runs or is debuggable, or couldn't read the target's platform, ABI, SDK or team | the error |
