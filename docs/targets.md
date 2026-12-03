@@ -258,7 +258,8 @@ stands, and a new one comes up on a new port. Two things follow:
 
 - When the tunnel of a reservation this loupe holds drops, loupe runs
   `android device remote connect` for it within about 5 s of adb no longer
-  listing the serial. The device comes back as a new `localhost:<port>` row,
+  listing the serial; on a Pixel 10 the new serial was up 6 s after the
+  disconnect. The device comes back as a new `localhost:<port>` row,
   and the old row ends as deleted. Viewers, claims and flags on the old id do
   not move to the new one. A failed reconnect is retried after 30 s, then
   doubling up to 5 minutes, and `/api/remote` shows why on the reservation's
@@ -283,7 +284,8 @@ has the mechanism. The same app with liveswap, seen in December 2026:
 | Device | Reverse served by | What happened |
 | --- | --- | --- |
 | Pixel 10 (`frankel`), Android 16, API 36, on Firebase | Firebase's `ReverseDaemon`, domain `shell` | `adb reverse` succeeded. Every connect from the app was denied `connectto` on `tcontext=u:r:shell:s0`. |
-| The same Pixel 10 on Firebase, reserved through loupe | loupe-relay | The relay ran as `runas_app` at the app's level (`s0:c71,c257,c512,c768`), bound the name after loupe removed Firebase's reverse, and the app's connections reached liveswap with no denial. Launch took 6 s, and the relay was gone within 2 s of loupe stopping. After `android device remote disconnect`, loupe had the reservation on the new serial 6 s later with the old row gone, and the next launch still went through the relay. |
+| The same Pixel 10 on Firebase, reserved through loupe, relay forced on | loupe-relay | The relay ran as `runas_app` at the app's level (`s0:c71,c257,c512,c768`), bound the name after loupe removed Firebase's reverse, and the app's connections reached liveswap with no denial. Launch took 6 s, and the relay was gone within 2 s of loupe stopping. |
+| The same Pixel 10 on Firebase, reserved through loupe, no override | loupe-relay | After `android device remote disconnect`, the reservation was on the new serial 6 s later, and the old row was gone by the next listing. A launch on the new serial started the relay as `runas_app` at the same level, with no `connectto` denial. |
 | Seeker, Android 16, API 36, over USB (`SM02G4061915766`) | adbd | Reported to reach liveswap; not rerun for this table. |
 | Pixel 9 API 37 emulator, Android 17, arm64-v8a (`emulator-5554`) | loupe-relay, forced on for the test | The relay ran as `runas_app` at the app's level (`s0:c233,c256,c512,c768`) and the app's connections reached liveswap with no `connectto` denial. A relaunch replaced the relay in about a second, and stopping loupe ended it within a second. |
 
