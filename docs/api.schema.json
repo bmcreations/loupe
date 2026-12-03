@@ -1643,6 +1643,12 @@
             }
           ]
         },
+        "regionNodes": {
+          "items": {
+            "$ref": "#/$defs/httpapi.FlagNode"
+          },
+          "type": "array"
+        },
         "rev": {
           "type": "integer"
         },
@@ -1852,6 +1858,37 @@
       "required": [
         "listeners",
         "active"
+      ],
+      "type": "object"
+    },
+    "httpapi.FlagNode": {
+      "properties": {
+        "bounds": {
+          "items": {
+            "type": "integer"
+          },
+          "maxItems": 4,
+          "minItems": 4,
+          "type": "array"
+        },
+        "class": {
+          "type": "string"
+        },
+        "desc": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        },
+        "value": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "bounds"
       ],
       "type": "object"
     },

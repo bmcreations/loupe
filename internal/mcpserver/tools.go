@@ -317,6 +317,7 @@ func addTools(s *mcp.Server, c *Client) {
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "ui",
 		Description: "Read the target's view hierarchy, one line per node: its class, text, desc and id, which go into a match verbatim, and its @x,y center in device pixels, which goes straight into tap. Pass interactive: true. Prefer this to a screenshot for finding or checking anything on screen. sequence and scroll already end their answers with this tree, so do not call ui after them.",
+		Meta:        checkMeta(c),
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in uiIn) (*mcp.CallToolResult, any, error) {
 		q := url.Values{"target": {in.Target}}
 		if in.Interactive {
