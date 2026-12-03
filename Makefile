@@ -120,6 +120,7 @@ test:
 	go test ./...
 	node web/run-tests.mjs
 	./scripts/check-private-paths.sh
+	bash scripts/linux-vet.sh --selftest
 
 vet:
 	go vet ./...
@@ -152,11 +153,50 @@ dist:
 clean:
 	rm -rf $(BINARY) dist
 
-# --- launchd ---------------------------------------------------------------
+# --- launchd and systemd ---------------------------------------------------
 # The agent runs loupe-supervisor.sh, which runs a COPY of ./loupe and restarts
 # onto a new build when ./loupe's sha256 changes. So `make build` is the deploy
 # step: build, and the running server swaps itself within a couple of seconds.
+#
+# On macOS the agent is a launchd agent. On Linux it is a systemd user unit,
+# systemd/loupe.service, and the same five targets drive it.
 
+ifeq ($(shell uname -s),Linux)
+UNIT    := loupe.service
+UNITDIR := $(or $(XDG_CONFIG_HOME),$(HOME)/.config)/systemd/user
+
+# systemd reads % in a unit file as a specifier, so the path doubles it.
+#
+# A user unit stops when its user's last session ends and does not start at
+# boot, unless linger is on for that user.
+agent-install: build
+	@mkdir -p "$(UNITDIR)"
+	@sed 's|__ROOT__|$(subst %,%%,$(CURDIR))|g' systemd/$(UNIT) > "$(UNITDIR)/$(UNIT)"
+	@systemctl --user daemon-reload
+	@systemctl --user enable --quiet $(UNIT)
+	@systemctl --user restart $(UNIT)
+	@echo "loaded $(UNIT) -> $(UNITDIR)/$(UNIT)"
+	@[ "$$(loginctl show-user "$$(id -un)" -p Linger --value 2>/dev/null)" = yes ] || \
+		echo "warning: linger is off, so loupe stops when you log out and does not start at boot (sudo loginctl enable-linger $$(id -un))"
+
+agent-uninstall:
+	@systemctl --user disable --now --quiet $(UNIT) 2>/dev/null || true
+	@rm -f "$(UNITDIR)/$(UNIT)"
+	@systemctl --user daemon-reload
+	@echo "removed $(UNIT)"
+
+agent-restart:
+	@systemctl --user restart $(UNIT)
+
+agent-status:
+	@if [ "$$(systemctl --user show $(UNIT) -p LoadState --value 2>/dev/null)" = loaded ]; then \
+		systemctl --user show $(UNIT) -p ActiveState,SubState,MainPID,ExecMainStatus,FragmentPath; \
+	else echo "$(UNIT) is not loaded"; fi
+
+agent-log:
+	@tail -n 40 -f loupe-run.log
+
+else
 #
 # bootout returns before launchd has dropped the old service, and a bootstrap
 # in that window fails with "5: Input/output error", leaving no agent loaded.
@@ -192,3 +232,4 @@ agent-status:
 
 agent-log:
 	@tail -n 40 -f loupe-run.log
+endif

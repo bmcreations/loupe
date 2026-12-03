@@ -33,13 +33,13 @@ the file beats the default.** The file is described under Configuration below.
 | `-synthetic` | `false` | Register the test pattern target |
 | `-no-devices` | `false` | Skip adb device discovery |
 | `-adb` | `adb` on PATH | Path to adb |
-| `-android-sdk` | `ANDROID_HOME`, `ANDROID_SDK_ROOT`, then `~/Library/Android/sdk` | Android SDK root |
+| `-android-sdk` | `ANDROID_HOME`, `ANDROID_SDK_ROOT`, then `~/Library/Android/sdk` (`~/Android/Sdk` on Linux) | Android SDK root |
 | `-emulator` | from the SDK | Path to the emulator binary |
 | `-android-avdmanager` | `cmdline-tools/*/bin` in the SDK | avdmanager, which creates AVDs from installed system images |
 | `-android-cli` | `/usr/local/bin/android`, then `/opt/homebrew/bin/android` | Google's android CLI, which creates AVDs from the picker |
 | `-bundletool` | `bundletool` on PATH, then `/opt/homebrew/bin`, then `/usr/local/bin` | bundletool, a script or `bundletool-all.jar`, which `/api/install` runs to build APKs from an `.aab` |
 | `-avd` | | AVD to boot at startup. Repeatable. Every installed AVD is listed either way |
-| `-gpu` | `host` | Emulator GPU mode. **Only `host` reaches 60fps** |
+| `-gpu` | `host`; `swiftshader_indirect` on Linux with no `DISPLAY` or `WAYLAND_DISPLAY` | Emulator GPU mode. **Only `host` reaches 60fps**, but it fails to start on a Linux host with no display |
 | `-emulator-window` | `false` | Open the emulator's window when booting an AVD; off runs it headless with no audio |
 | `-emulator-pause` | `300` | Seconds a headless emulator goes unused before it is paused; 0 never pauses |
 | `-emulator-shutdown` | `1800` | Seconds a headless emulator goes unused before it is shut down; 0 never shuts one down |

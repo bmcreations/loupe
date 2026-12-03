@@ -8,16 +8,32 @@
 // the Mac sleeps on its own schedule again.
 //
 // It prevents idle sleep only. Closing the lid still sleeps the Mac, and the
-// display is free to turn off, which costs the stream nothing.
+// display is free to turn off, which costs the stream nothing. On Linux the
+// assertion is a logind inhibitor lock (assert_linux.go).
 package awake
 
 import (
+	"errors"
 	"sync"
 	"time"
 )
 
 // Assert takes the power assertion and returns the function that drops it.
 type Assert func() (release func(), err error)
+
+// ErrRefused marks an Assert failure that asking again at once would only
+// repeat. logind refusing an inhibitor through polkit is one. The answer can
+// still change while loupe runs: on a GitHub runner, polkit gave a systemd user
+// unit the lock while its user was logged in on tty1 and refused it before and
+// after, and a rule added later applies without restarting polkit. So the
+// Keeper asks again once retryRefused has passed, and warns once per run of
+// refusals.
+var ErrRefused = errors.New("refused")
+
+// retryRefused is how long the Keeper waits after an ErrRefused before asking
+// again. Without a wait, every agent request would start another
+// systemd-inhibit.
+const retryRefused = time.Minute
 
 // Keeper holds one assertion for as long as anything wants the Mac awake:
 // open holds (viewers) or an unexpired linger (recent agent input).
@@ -31,13 +47,23 @@ type Keeper struct {
 	until   time.Time
 	timer   *time.Timer
 	release func()
+	// refusedAt is when assert last failed with ErrRefused, and zero once it
+	// succeeds. assert is not called again until retry has passed since then;
+	// retryT asks again at that point, so a viewer that stays open gets the
+	// assertion once the answer changes.
+	refusedAt time.Time
+	retry     time.Duration
+	retryT    *time.Timer
+	// warned is set when a refusal is noted and cleared when the assertion is
+	// next taken, so a run of refusals warns once.
+	warned bool
 }
 
 // New returns a Keeper that takes assertions through assert. note, if not
 // nil, is told each time the assertion is taken or dropped, and of a failure
-// to take it.
+// to take it, except a repeat of ErrRefused.
 func New(assert Assert, note func(on bool, err error)) *Keeper {
-	return &Keeper{assert: assert, note: note, now: time.Now}
+	return &Keeper{assert: assert, note: note, now: time.Now, retry: retryRefused}
 }
 
 // Hold keeps the Mac awake until the returned function is called. Calling it
@@ -98,13 +124,26 @@ func (k *Keeper) updateLocked() {
 	want := k.holds > 0 || k.now().Before(k.until)
 	switch {
 	case want && k.release == nil:
+		if !k.refusedAt.IsZero() && k.now().Sub(k.refusedAt) < k.retry {
+			return
+		}
 		rel, err := k.assert()
 		if err != nil {
+			if errors.Is(err, ErrRefused) {
+				k.refusedAt = k.now()
+				k.retryLocked()
+				if k.warned {
+					return
+				}
+				k.warned = true
+			}
 			if k.note != nil {
 				k.note(false, err)
 			}
 			return
 		}
+		k.refusedAt = time.Time{}
+		k.warned = false
 		k.release = rel
 		if k.note != nil {
 			k.note(true, nil)
@@ -116,4 +155,17 @@ func (k *Keeper) updateLocked() {
 			k.note(false, nil)
 		}
 	}
+}
+
+// retryLocked runs updateLocked again once retry has passed. If nothing wants
+// the assertion by then, that does nothing.
+func (k *Keeper) retryLocked() {
+	if k.retryT != nil {
+		k.retryT.Stop()
+	}
+	k.retryT = time.AfterFunc(k.retry, func() {
+		k.mu.Lock()
+		k.updateLocked()
+		k.mu.Unlock()
+	})
 }

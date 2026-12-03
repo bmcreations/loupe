@@ -35,7 +35,7 @@ type AndroidToolsConfig struct {
 	// FindCLI locates the android CLI; "" means not installed.
 	FindCLI func() string
 	// SDK is the SDK root passed as --sdk, the same one AVDCreator passes.
-	// Nil or "" lets the CLI choose, which is ~/Library/Android/sdk.
+	// Nil or "" lets the CLI choose, which is ~/Library/Android/sdk on a Mac.
 	SDK func() string
 	// FindADB is the adb loupe would run, or "" when there is none. It must
 	// resolve adb the way target.ADB does, so "installed" here means adb

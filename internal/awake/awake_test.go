@@ -1,6 +1,8 @@
 package awake
 
 import (
+	"errors"
+	"fmt"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -50,6 +52,88 @@ func TestTouchHoldsUntilItsWindowEnds(t *testing.T) {
 			t.Fatal("assertion still held after the window ended")
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestKeeperWaitsAfterARefusalAndWarnsOnce(t *testing.T) {
+	var asked, refusals, taken atomic.Int32
+	var grant atomic.Bool
+	k := New(func() (func(), error) {
+		asked.Add(1)
+		if grant.Load() {
+			return func() {}, nil
+		}
+		return nil, fmt.Errorf("systemd-inhibit: Access denied (%w)", ErrRefused)
+	}, func(on bool, err error) {
+		switch {
+		case err != nil:
+			refusals.Add(1)
+		case on:
+			taken.Add(1)
+		}
+	})
+	k.retry = time.Hour // only the fake clock moves past it
+	clock := time.Now()
+	k.now = func() time.Time { return clock }
+
+	k.Hold()()
+	k.Touch(time.Second)
+	k.Hold()()
+	if asked.Load() != 1 || refusals.Load() != 1 {
+		t.Fatalf("inside the wait: asked %d times, warned %d, want 1 and 1", asked.Load(), refusals.Load())
+	}
+	clock = clock.Add(time.Hour)
+	k.Hold()()
+	if asked.Load() != 2 || refusals.Load() != 1 {
+		t.Fatalf("after the wait: asked %d times, warned %d, want 2 and still 1", asked.Load(), refusals.Load())
+	}
+	clock = clock.Add(time.Hour)
+	grant.Store(true)
+	done := k.Hold()
+	if !k.Active() || taken.Load() != 1 {
+		t.Fatalf("active %v, taken %d, want the assertion once polkit says yes", k.Active(), taken.Load())
+	}
+	done()
+	grant.Store(false)
+	k.Hold()()
+	if refusals.Load() != 2 {
+		t.Errorf("warned %d times, want a second warning for a refusal after a success", refusals.Load())
+	}
+}
+
+func TestKeeperAsksAgainWhileAViewerStaysOpen(t *testing.T) {
+	var asked atomic.Int32
+	k := New(func() (func(), error) {
+		if asked.Add(1) == 1 {
+			return nil, fmt.Errorf("systemd-inhibit: Access denied (%w)", ErrRefused)
+		}
+		return func() {}, nil
+	}, nil)
+	k.retry = 20 * time.Millisecond
+	done := k.Hold()
+	defer done()
+	deadline := time.Now().Add(2 * time.Second)
+	for !k.Active() {
+		if time.Now().After(deadline) {
+			t.Fatalf("not active 2 s after a refusal with a hold open; asked %d times", asked.Load())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if asked.Load() != 2 {
+		t.Errorf("asked %d times, want 2", asked.Load())
+	}
+}
+
+func TestKeeperRetriesAnOrdinaryFailure(t *testing.T) {
+	var asked atomic.Int32
+	k := New(func() (func(), error) {
+		asked.Add(1)
+		return nil, errors.New("timed out")
+	}, nil)
+	k.Hold()()
+	k.Hold()()
+	if asked.Load() != 2 {
+		t.Errorf("asked %d times, want 2", asked.Load())
 	}
 }
 

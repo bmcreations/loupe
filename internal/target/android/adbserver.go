@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -136,16 +137,72 @@ func (a ADB) RestartServer(ctx context.Context) (int, error) {
 	return killed, nil
 }
 
-// serverListener names the process listening on the adb server port, or
-// returns 0 if nothing is.
-func serverListener(ctx context.Context, port int) (int, string) {
-	lctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	out, err := exec.CommandContext(lctx, "lsof", "-nP", "-iTCP:"+strconv.Itoa(port), "-sTCP:LISTEN", "-Fpc").Output()
+// procListener finds the process listening on TCP port from a /proc laid
+// out as Linux's is: the listening socket's inode from net/tcp and net/tcp6,
+// then the process with a descriptor open on that inode, and its comm. Only
+// processes this user may read are searched, which covers an adb server it
+// started. It returns 0 when nothing it can see listens.
+func procListener(ctx context.Context, root string, port int) (int, string) {
+	inodes := map[string]bool{}
+	for _, table := range []string{"tcp", "tcp6"} {
+		b, err := os.ReadFile(filepath.Join(root, "net", table))
+		if err != nil {
+			continue
+		}
+		for _, ino := range listenInodes(string(b), port) {
+			inodes["socket:["+ino+"]"] = true
+		}
+	}
+	if len(inodes) == 0 {
+		return 0, ""
+	}
+	ents, err := os.ReadDir(root)
 	if err != nil {
 		return 0, ""
 	}
-	return parseLsofListener(string(out))
+	for _, e := range ents {
+		if ctx.Err() != nil {
+			return 0, ""
+		}
+		pid, err := strconv.Atoi(e.Name())
+		if err != nil || pid <= 0 {
+			continue
+		}
+		fdDir := filepath.Join(root, e.Name(), "fd")
+		fds, err := os.ReadDir(fdDir)
+		if err != nil {
+			continue
+		}
+		for _, fd := range fds {
+			if link, err := os.Readlink(filepath.Join(fdDir, fd.Name())); err == nil && inodes[link] {
+				comm, _ := os.ReadFile(filepath.Join(root, e.Name(), "comm"))
+				return pid, strings.TrimSpace(string(comm))
+			}
+		}
+	}
+	return 0, ""
+}
+
+// listenInodes reads a /proc/net/tcp or tcp6 table and returns the inodes of
+// the sockets listening on port. Each row's local_address is hex
+// address:port, st 0A is LISTEN, and the inode is the tenth column.
+func listenInodes(table string, port int) []string {
+	var out []string
+	sc := bufio.NewScanner(strings.NewReader(table))
+	for sc.Scan() {
+		f := strings.Fields(sc.Text())
+		if len(f) < 10 || f[3] != "0A" {
+			continue
+		}
+		i := strings.LastIndexByte(f[1], ':')
+		if i < 0 {
+			continue
+		}
+		if p, err := strconv.ParseUint(f[1][i+1:], 16, 16); err == nil && int(p) == port && f[9] != "0" {
+			out = append(out, f[9])
+		}
+	}
+	return out
 }
 
 // parseLsofListener reads the first process from lsof's -Fpc output: a "p"

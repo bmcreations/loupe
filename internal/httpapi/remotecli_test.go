@@ -37,7 +37,7 @@ func caskFor(t *testing.T, bin []byte) []byte {
 func testInstaller(t *testing.T, record, bin []byte) (*CLIInstaller, *[]string) {
 	t.Helper()
 	var asked []string
-	in := &CLIInstaller{PrivatePath: filepath.Join(t.TempDir(), "bin", "android"), Arch: "arm64"}
+	in := &CLIInstaller{PrivatePath: filepath.Join(t.TempDir(), "bin", "android"), OS: "darwin", Arch: "arm64"}
 	in.fetch = func(_ context.Context, url string) ([]byte, error) {
 		asked = append(asked, url)
 		if url == cliCaskURL {
@@ -54,16 +54,31 @@ func testInstaller(t *testing.T, record, bin []byte) (*CLIInstaller, *[]string) 
 
 func TestCaskDownloadPicksTheMacBuildForTheArch(t *testing.T) {
 	record := remoteFixture(t, "fx-cask.json")
-	url, sum, err := caskDownload(record, "arm64")
+	url, sum, err := caskDownload(record, "darwin", "arm64")
 	if err != nil || !strings.HasSuffix(url, "/darwin_arm64/android") || len(sum) != 64 {
 		t.Fatalf("arm64 = %q %q %v", url, sum, err)
 	}
-	intel, intelSum, err := caskDownload(record, "amd64")
+	intel, intelSum, err := caskDownload(record, "darwin", "amd64")
 	if err != nil || !strings.Contains(intel, "darwin") || strings.Contains(intel, "arm64") || intelSum == sum {
 		t.Fatalf("amd64 = %q %q %v", intel, intelSum, err)
 	}
-	if _, _, err := caskDownload([]byte(`{"url":"https://example.com/android","sha256":"`+sum+`"}`), "arm64"); err == nil {
+	if _, _, err := caskDownload([]byte(`{"url":"https://example.com/android","sha256":"`+sum+`"}`), "darwin", "arm64"); err == nil {
 		t.Error("a download outside dl.google.com was accepted")
+	}
+}
+
+func TestCaskDownloadPicksTheLinuxBuild(t *testing.T) {
+	record := remoteFixture(t, "fx-cask.json")
+	url, sum, err := caskDownload(record, "linux", "amd64")
+	if err != nil || !strings.HasSuffix(url, "/linux_x86_64/android") || len(sum) != 64 {
+		t.Fatalf("linux/amd64 = %q %q %v", url, sum, err)
+	}
+	// The record publishes no checksum for arm64_linux.
+	if url, _, err := caskDownload(record, "linux", "arm64"); err == nil {
+		t.Errorf("linux/arm64 took %q with no checksum", url)
+	}
+	if url, _, err := caskDownload(record, "windows", "amd64"); err == nil {
+		t.Errorf("windows/amd64 took %q", url)
 	}
 }
 

@@ -48,7 +48,7 @@ connection.
 | `internal/peer/`, `internal/dest/`, `internal/t3/` | Other servers this one knows about, flag destinations, T3 Code's CLI |
 | `internal/mcpserver/` | MCP server on stdio over the Agent API |
 | `internal/trace/`, `internal/tspath/` | NDJSON trace writer; how Tailscale carries a viewer (direct, peer relay, DERP) |
-| `internal/awake/` | Holds off the Mac's idle sleep while a viewer or agent is active |
+| `internal/awake/` | Holds off the host's idle sleep while a viewer or agent is active |
 | `web/` | Browser client: vanilla ES modules, no build step. `app.js` is the only importer of client modules |
 | `testdata/client/` | JSON fixtures the `web/*.test.mjs` suites load |
 | `action/` | GitHub Action: install a PR's APK through `/api/install` and comment a viewer link |
@@ -135,6 +135,27 @@ with the server. Each change is traced as `kind:"awake"`.
 
 It prevents idle sleep only. Closing a MacBook's lid still sleeps it, and the
 display may turn off, which costs the stream nothing.
+
+On Linux the assertion is a logind inhibitor lock on sleep and idle, taken
+through `systemd-inhibit` and listed by `systemd-inhibit --list` with loupe as
+its owner. The helper checks every 5 s that loupe is still running, so a
+crash frees the lock within seconds. polkit decides who may take one. On a
+GitHub ubuntu-latest runner (Ubuntu 26.04, polkit 127), the stock policy for
+the sleep lock says `yes` to active and inactive sessions, which polkit(8)
+defines as sessions on a local console, and `auth_admin_keep` to anything
+else. It refused the job's shell, a systemd user unit and a seatless login
+session alike, with "Access denied". While the same user was logged in on
+tty1, a text session on seat0, polkit gave the user unit the lock, and refused
+it again once that login ended; the job's shell was refused throughout. A
+graphical session was not tried. After a refusal loupe warns once, traces it,
+and asks again a minute later if a viewer or agent still wants the lock, so a
+login or a rule that changes polkit's answer does not need a loupe restart.
+With the polkit rule from
+[getting-started.md](getting-started.md#on-linux) on the same runner, the lock
+appeared within a second of a viewer opening and went as the viewer closed,
+both with loupe started from the job's shell and under the user unit. Killed
+with SIGKILL while a viewer held the lock, loupe lost it 4 to 5 s later. A
+host with no systemd, or no `systemd-inhibit`, gets no lock and no warning.
 
 ### Auth
 
