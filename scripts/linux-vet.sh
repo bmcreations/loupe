@@ -820,7 +820,7 @@ pause_check() { # ID NAME
 		p=""
 		for i in $(seq 1 15); do
 			targets
-			[ "$(tfield "$1" paused)" = false ] && {
+			[ "$(tfield "$1" paused)" != true ] && { # omitted once resumed
 				p=$((i * 2))
 				break
 			}

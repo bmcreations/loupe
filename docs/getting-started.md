@@ -283,7 +283,8 @@ AVD with and without a display, the sleep lock, and the machine itself.
 `--unit` also installs the systemd user unit and removes it afterwards,
 `--sleep` idles past the sleep timeout with and without a viewer, `--soak
 HOURS` samples for that long, and `--feel` asks a few questions. It lists
-what it changes and asks before it starts.
+what it changes and asks before it starts. The sleep-lock and idle-sleep
+legs need `ffmpeg` for a test stream and skip without it.
 
 The report keeps only counts, sizes, timings and versions, replaces
 names, addresses and serials, and is refused if anything identifying is
