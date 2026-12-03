@@ -254,6 +254,21 @@ The restart has only run under unit tests, not against a wedged server.
 
 With no targets at all, the picker shows New device and How to connect a phone.
 
+## Extensions on Firebase devices
+
+A Firebase Device Streaming device reaches loupe over adb through the
+`android` CLI's proxy, and that proxy serves `adb reverse` from a daemon an
+app may not connect to. Loupe serves an extension's `reverse` with its own
+relay there instead; [extensions.md](extensions.md#reverse-on-firebase-devices)
+has the mechanism. The same app with liveswap, seen in December 2026:
+
+| Device | Reverse served by | What happened |
+| --- | --- | --- |
+| Pixel 10 (`frankel`), Android 16, API 36, on Firebase | Firebase's `ReverseDaemon`, domain `shell` | `adb reverse` succeeded. Every connect from the app was denied `connectto` on `tcontext=u:r:shell:s0`. |
+| The same Pixel 10 on Firebase, reserved through loupe | loupe-relay, forced on for the test | The relay ran as `runas_app` at the app's level (`s0:c71,c257,c512,c768`), bound the name after loupe removed Firebase's reverse, and the app's connections reached liveswap with no denial. Launch took 6 s, and the relay was gone within 2 s of loupe stopping. |
+| Seeker, Android 16, API 36, over USB (`SM02G4061915766`) | adbd | Reported to reach liveswap; not rerun for this table. |
+| Pixel 9 API 37 emulator, Android 17, arm64-v8a (`emulator-5554`) | loupe-relay, forced on for the test | The relay ran as `runas_app` at the app's level (`s0:c233,c256,c512,c768`) and the app's connections reached liveswap with no `connectto` denial. A relaunch replaced the relay in about a second, and stopping loupe ended it within a second. |
+
 ## Revyl cloud devices
 
 A cloud Android emulator or iOS simulator on the user's own Revyl

@@ -5,7 +5,7 @@ LABEL := dev.bmcreations.loupe
 PLIST := $(HOME)/Library/LaunchAgents/$(LABEL).plist
 GUI   := gui/$(shell id -u)
 
-.PHONY: build composeagent a11ydump simcap camfeed xcrunner test vet windows-check fmt run synthetic clean dist \
+.PHONY: build composeagent a11ydump extrelay simcap camfeed xcrunner test vet windows-check fmt run synthetic clean dist \
 	agent-install agent-uninstall agent-restart agent-status agent-log
 
 # A checkout can add its own targets in private.mk, which is not part of this
@@ -35,6 +35,13 @@ composeagent:
 	cd .build/composeagent/classes && jar cf ../classes.jar .
 	$(D8) --min-api 29 --lib $(ANDROID_JAR) --output .build/composeagent .build/composeagent/classes.jar
 	cp .build/composeagent/classes.dex $(COMPOSE_OUT)/loupe-compose.dex
+
+# The extension relay (internal/extrelay), for reverse on Firebase devices.
+# Committed and pinned like the compose agent; rerun after changing
+# tools/extrelay and repin SHA256 in internal/extrelay/relay.go.
+extrelay:
+	$(NDK_BIN)/aarch64-linux-android29-clang -O2 -Wall -Wextra -s tools/extrelay/relay.c -o internal/extrelay/relay/loupe-relay-arm64-v8a
+	$(NDK_BIN)/x86_64-linux-android29-clang -O2 -Wall -Wextra -s tools/extrelay/relay.c -o internal/extrelay/relay/loupe-relay-x86_64
 
 # The Android tree dump (internal/a11ydump). Committed and pinned like the
 # compose agent; rerun after changing tools/a11ydump and repin SHA256 in

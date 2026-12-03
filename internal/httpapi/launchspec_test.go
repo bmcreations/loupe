@@ -1217,3 +1217,35 @@ func TestDefaultOnAPhoneCollidingAnswersLaunchPlain(t *testing.T) {
 		t.Errorf("launched with %v, plain %v", f.got, f.launched)
 	}
 }
+
+// On a Firebase device this loupe holds, the reverse goes through
+// loupe-relay; on any other device it stays an adb reverse.
+func TestLaunchWithRelaysTheReverseOnAHeldFirebaseDevice(t *testing.T) {
+	rig := remoteServer(t, &fakeRemoteCLI{})
+	rig.reserve(t)
+	waitFor(t, func() bool { return rig.only(t).State == remoteActive })
+
+	for _, tc := range []struct {
+		id    string
+		relay bool
+	}{
+		{"localhost:53523", true}, // the reservation's adb serial
+		{"dev1", false},
+	} {
+		x := newStubExtension(t, http.StatusOK, agentSpec(t))
+		f := androidInject()
+		f.id = tc.id
+		s := newInjectServer(t, f, map[string]*stubExtension{"ext": x}, true)
+		s.SetRemoteDevices(rig.rd)
+		w := serveOn(s, http.MethodPost, "/api/input?target="+tc.id, `{"action":"launch","package":"com.example.app","with":["ext"]}`, nil)
+		if w.Code != http.StatusOK {
+			t.Fatalf("%s: status = %d: %s", tc.id, w.Code, w.Body)
+		}
+		if len(f.got) != 1 || len(f.got[0]) != 1 {
+			t.Fatalf("%s: LaunchWith got %+v", tc.id, f.got)
+		}
+		if e := f.got[0][0]; e.Relay != tc.relay || e.Reverse != "ext-sock" {
+			t.Errorf("%s: Relay = %v, Reverse = %q; want Relay %v", tc.id, e.Relay, e.Reverse, tc.relay)
+		}
+	}
+}

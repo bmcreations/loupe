@@ -694,3 +694,30 @@ func TestAMidReserveRetryWaitsForAReserveInFlight(t *testing.T) {
 		t.Error("release during a reserve = nil, want an error")
 	}
 }
+
+// Holds is true only for the adb serial of a reservation this loupe has
+// active, which is what routes an extension's reverse through loupe-relay.
+func TestHoldsOnlyAnActiveReservationsTarget(t *testing.T) {
+	if (*RemoteDevices)(nil).Holds("localhost:53523") {
+		t.Error("a loupe with no remote devices holds a target")
+	}
+	rig := remoteServer(t, &fakeRemoteCLI{release: make(chan struct{})})
+	key := rig.reserve(t)
+	if rig.rd.Holds("localhost:53523") {
+		t.Error("held while still reserving")
+	}
+	close(rig.cli.release)
+	waitFor(t, func() bool { return rig.only(t).State == remoteActive })
+	if !rig.rd.Holds("localhost:53523") {
+		t.Error("the active reservation's target is not held")
+	}
+	if rig.rd.Holds("localhost:5555") || rig.rd.Holds("remote:"+key) {
+		t.Error("held a target that is not the reservation's adb serial")
+	}
+	if rec := do(rig.s, http.MethodDelete, "/api/remote?key="+key, ""); rec.Code != http.StatusOK {
+		t.Fatalf("release = %d %s", rec.Code, rec.Body)
+	}
+	if rig.rd.Holds("localhost:53523") {
+		t.Error("still held after release")
+	}
+}

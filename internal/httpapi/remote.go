@@ -650,6 +650,22 @@ func (r *RemoteDevices) ReleaseAll(ctx context.Context) {
 	wg.Wait()
 }
 
+// Holds reports whether targetID is a device this server holds on Firebase
+// Device Streaming. nil holds none.
+func (r *RemoteDevices) Holds(targetID string) bool {
+	if r == nil {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, it := range r.items {
+		if it.State == remoteActive && it.Target == targetID {
+			return true
+		}
+	}
+	return false
+}
+
 // List returns the reservations still held, and those that ended in the last
 // ten minutes so a client can say how one ended.
 func (r *RemoteDevices) List() []RemoteReservation {

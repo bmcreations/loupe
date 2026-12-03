@@ -266,6 +266,22 @@ func (a ADB) Reverse(ctx context.Context, serial, remote string, port int) error
 	return nil
 }
 
+// RemoveReverse removes the reverse for remote, as Reverse names it.
+func (a ADB) RemoveReverse(ctx context.Context, serial, remote string) error {
+	out, err := exec.CommandContext(ctx, a.bin(), "-s", serial, "reverse", "--remove", remote).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("adb reverse --remove %s: %w: %s", remote, err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+// ShellStream is a long-running `adb shell -T` of script, unstarted, for a
+// caller that talks to it over its stdin and stdout. exec-out would not do:
+// it never forwards stdin.
+func (a ADB) ShellStream(serial, script string) *exec.Cmd {
+	return exec.Command(a.bin(), "-s", serial, "shell", "-T", script)
+}
+
 // ExecOut runs a command on the device and returns its stdout alone, with no
 // pty translation and with stderr kept separate. Shell uses CombinedOutput,
 // which is right for probing a property and wrong for anything structured: a
