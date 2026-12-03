@@ -45,7 +45,7 @@ jobs:
           [ "$(sha256sum "$cli" | cut -d' ' -f1)" = "$ANDROID_CLI_SHA256" ]
           chmod +x "$cli"
           "$cli" --sdk="$SDK" sdk install emulator platform-tools </dev/null 2>&1 | tr '\r' '\n' | grep -v '%' | tail -n 3
-          "$cli" --sdk="$SDK" emulator create vetsmoke </dev/null 2>&1 | tr '\r' '\n' | grep -v '%' | tail -n 3
+          "$cli" --sdk="$SDK" emulator create medium_phone </dev/null 2>&1 | tr '\r' '\n' | grep -v '%' | tail -n 3
           echo "emulator -list-avds: $("$SDK/emulator/emulator" -list-avds 2>&1 | tr '\n' ' ')"
           ls -la "$HOME/.android/avd" 2>&1 | head -n 8
           echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
