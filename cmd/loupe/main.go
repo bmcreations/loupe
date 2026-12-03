@@ -247,7 +247,7 @@ func main() {
 		avdManager    = flag.String("android-avdmanager", "", "path to avdmanager, which creates AVDs from installed system images (default: cmdline-tools/*/bin in the Android SDK)")
 		androidCLI    = flag.String("android-cli", "", "path to Google's android CLI, which creates AVDs from the picker (default: /usr/local/bin/android, then /opt/homebrew/bin/android)")
 		bundletool    = flag.String("bundletool", "", "path to bundletool, a script or bundletool-all.jar, which /api/install runs to turn an .aab into APKs (default: bundletool on PATH, then /opt/homebrew/bin, then /usr/local/bin)")
-		revylCLI      = flag.String("revyl-cli", "", "path to the revyl CLI, which starts Revyl cloud devices on your own account (default: ~/.revyl/bin/revyl, /opt/homebrew/bin, /usr/local/bin, then loupe's own download)")
+		revylCLI      = flag.String("revyl-cli", "", "path to the revyl CLI, which starts Revyl cloud devices on your own account (default: ~/.revyl/bin/revyl, /opt/homebrew/bin, /usr/local/bin, then a copy an earlier loupe downloaded)")
 		gpu           = flag.String("gpu", "host", "emulator -gpu mode; only 'host' reaches 60fps")
 		synthetic     = flag.Bool("synthetic", false, "register a synthetic 60fps test pattern target")
 		syntheticIdle = flag.Bool("synthetic-fallback", true, "register the synthetic target when no device, emulator or simulator is found; Handset turns this off so a Mac with none shows none")
@@ -784,7 +784,7 @@ func main() {
 	// targets; the ones loupe starts are stopped at exit.
 	revylDevs := httpapi.NewRevylDevices(func() string { return revyl.FindCLI(*revylCLI) }, revyl.WorkDir(),
 		mgr.Register, mgr.UnregisterAs, tracer.Record)
-	revylDevs.SetInstaller(httpapi.NewRevylInstaller(revyl.PrivateCLI()))
+	revylDevs.SetInstaller(httpapi.NewRevylInstaller())
 	revylDevs.SetREST(revyl.NewREST(loupeVersion()))
 	api.SetRevylDevices(revylDevs)
 	go revylDevs.Watch(ctx)

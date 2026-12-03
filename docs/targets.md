@@ -300,17 +300,33 @@ goes over the device-proxy endpoint the CLI itself uses (see
 proxy and a local WHEP server. On 2026-11-18 the device-proxy input,
 `revyl device tap`, and the `workflow_run_id` that `device start` and
 `device info` report were checked against a live account, with revyl-cli
-v0.2.18.
+v0.2.18. The iOS install, launch, tunnel, hierarchy and screenshot commands
+come from revyl-cli v0.2.116 and are tested only against the fake
+CLI.
 
 ### CLI and account
 
 - The CLI is found by `-revyl-cli`, then `~/.revyl/bin/revyl` (where Revyl's
   install script puts it), `/opt/homebrew/bin`, `/usr/local/bin`, PATH, then
-  loupe's own copy at `~/Library/Application Support/loupe/bin/revyl`. It is
-  looked up on every request, so one installed later needs no restart.
-- With none, `POST /api/revyl/cli` downloads the v0.2.27 release binary for
-  the Mac's architecture into loupe's path and checks its SHA-256 against
-  the value pinned in loupe. No Homebrew and no admin.
+  `~/Library/Application Support/loupe/bin/revyl`, where earlier loupe builds
+  downloaded their own copy. It is looked up on every request, so one
+  installed later needs no restart.
+- loupe needs revyl-cli 0.2.94 or newer. `GET /api/revyl/account` reports
+  the version found (`revyl version`), and `cliTooOld` with an upgrade path
+  when it is older.
+- With none, or one too old, `POST /api/revyl/cli` downloads Revyl's install
+  script from `https://revyl.com/install.sh` and runs it with
+  `REVYL_INSTALL_DIR=~/.revyl/bin` and `REVYL_NO_MODIFY_PATH=1`, so it leaves
+  the shell's rc files alone. The script, run by hand into `~/.revyl/bin`,
+  installed v0.2.116; this route has not run it against revyl.com. The
+  script fetches the latest GitHub release and checks it against the release's `checksums.txt`,
+  but skips the check when that file or the binary's entry in it is missing.
+  loupe pins no version or hash of its own, so it trusts revyl.com and
+  GitHub over HTTPS.
+  `~/.revyl/bin` comes first in the search after `-revyl-cli`, so the new
+  binary wins over an older one elsewhere, unless `-revyl-cli` names the
+  older one. loupe then checks the installed version against the minimum.
+  No Homebrew and no admin.
 - Sign-in is the user's: `revyl auth login` stores `~/.revyl/credentials.json`,
   or `REVYL_API_KEY` is in loupe's environment. `POST /api/revyl/account`
   runs the login and answers with its approval URL and code once the CLI
@@ -548,7 +564,6 @@ open the device in a viewer.
   viewer's touches: pixels on Android, points on iOS. The target reports the
   stream's size as its screen size, so the event log, the agent cursor,
   overlays and flags place a Revyl point, and a flag records the size.
-  `/api/screenshot` still answers 501.
 - `tap` sets where `text` types next, as a viewer's tap does. `text` before
   any tap answers 409. An agent's text is its own call: it does not join a
   viewer's typing, and a viewer's typing does not join it.
@@ -566,17 +581,61 @@ open the device in a viewer.
   it closes while the gesture is in flight, the 409 says the gesture may have
   landed. A gesture still waiting when the 10 s request timeout runs out is
   taken off the queue, so it does not land after the agent was told it failed.
-- Tap or wait by `match`, `scroll`, `pinch`, `rotate`, `reclaim`,
-  `hardwareKeyboard`, `launch` and `openURL` answer 501. The first three need
-  the UI tree, which a Revyl target cannot read.
+- Tap or wait by `match`, `expect` and `scroll` read the UI tree with
+  `revyl device hierarchy`, one CLI round trip per read. None of the three
+  has been tested on a Revyl target yet. `pinch`, `rotate`,
+  `reclaim`, `hardwareKeyboard` and `openURL` answer 501, and so does
+  `launch` on Android.
 
+### UI tree and screenshots
+
+- `/api/ui` reads `revyl device hierarchy --json`, which wraps the worker's
+  own dump in a string: uiautomator XML on Android, and on iOS a format Revyl
+  does not document. On a live iOS session (revyl-cli v0.2.116, December
+  2026) it was a JSON list of elements with `type`, `AXLabel`, `AXUniqueId`
+  (the accessibility identifier, loupe's `id`), `AXValue`, `enabled` and a
+  `frame` in points. loupe also reads XCUITest's XML page source and
+  WebDriverAgent's field names (`label`, `name`, `rawIdentifier`, `rect`), in
+  case a worker serves those.
+- Bounds are stream pixels while the session is open, the space taps take.
+  With none they are Revyl's device units, points on iOS, and no tap can use
+  them until a viewer opens the device. The live iOS session measured
+  440×956 points, the `screen_width` and `screen_height` Revyl reports.
+- `/api/screenshot` runs `revyl device screenshot --out` and answers PNG,
+  re-encoding the worker's image when it is another format. The image is in
+  screen pixels, not the tree's units: 1320×2868 on that 440×956 session.
+
+### iOS: install and launch
+
+- `/api/install` on a Revyl iOS simulator takes a simulator `.app`, zipped
+  as for a local simulator. loupe reads its bundle ID, finds the account's
+  iOS app of that name with `revyl app list` or makes one with
+  `revyl app create`, uploads the build with `revyl build upload`, and
+  installs that build with `revyl device install`. Each install is a new
+  build on the account. The answer's `output` is the install command's
+  JSON without its `app_url`, a download link for the build that stays
+  valid for 7 days.
+- `launch` runs `revyl device launch <bundle> --session-id <id>`, with each
+  launch argument as its own `--launch-arg=<arg>`. A bundle that is not
+  installed answers 404 `notInstalled`. `relaunch` answers 400, and the
+  answer never says `relaunched`: loupe cannot tell whether the app was
+  running.
+- A launch extension can hand the launch arguments and ask for a tunnel from
+  the device back to this Mac. See
+  [extensions.md](extensions.md#on-a-revyl-ios-simulator). The tunnel is a
+  `revyl device tunnel` process, one per session, and loupe stops it with
+  the device or when no registered extension names its port.
+
+Install, launch with an extension's arguments and a tunnel, `/api/ui`,
+`/api/screenshot`, adopting the session after a restart and `DELETE
+/api/revyl` ran against a live Revyl iOS simulator with revyl-cli v0.2.116.
 Agent input is tested against the fake device proxy and CLI, not yet against
 a live device.
 
 ### What it does not do
 
-`/api/ui`, `/api/screenshot`, `/api/install`, logcat, crashes, settings and
-the clipboard answer 501. The lifecycle routes under
+`/api/install` on Android, logcat, crashes, settings and the clipboard
+answer 501. The lifecycle routes under
 `/api/devices` answer 422 `notSupported`; stop a device with `DELETE
 /api/revyl`.
 

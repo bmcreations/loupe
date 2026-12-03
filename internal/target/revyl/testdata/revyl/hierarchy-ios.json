@@ -1,0 +1,4 @@
+{
+  "bytes": 777,
+  "hierarchy": "[{\"AXFrame\":\"{{0, 0}, {440, 956}}\",\"AXUniqueId\":null,\"traits\":[\"None\"],\"frame\":{\"y\":0,\"x\":0,\"width\":440,\"height\":956},\"role_description\":\"application\",\"AXLabel\":\"LaunchProbe\",\"content_required\":false,\"type\":\"Application\",\"title\":null,\"help\":null,\"custom_actions\":[],\"enabled\":true,\"AXValue\":null,\"role\":\"AXApplication\",\"children\":[{\"AXFrame\":\"{{20, 120}, {400, 716}}\",\"AXUniqueId\":\"probe-status\",\"traits\":[\"Scrollable\",\"StaticText\"],\"frame\":{\"y\":120,\"x\":20,\"width\":400,\"height\":716},\"role_description\":\"text\",\"AXLabel\":\"args launch=live-1 reply=200 hello-from-mac \",\"content_required\":false,\"type\":\"StaticText\",\"title\":null,\"help\":null,\"custom_actions\":[],\"enabled\":true,\"AXValue\":null,\"role\":\"AXStaticText\",\"children\":[],\"subrole\":null,\"pid\":2532}],\"subrole\":null,\"pid\":2532}]"
+}

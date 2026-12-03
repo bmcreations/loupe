@@ -127,9 +127,17 @@ type RevylAccountResponse struct {
 	CanInstallCLI   bool   `json:"canInstallCLI,omitempty"`
 	CLIInstalling   bool   `json:"cliInstalling,omitempty"`
 	CLIInstallError string `json:"cliInstallError,omitempty"`
-	SignedIn        bool   `json:"signedIn"`
-	Email           string `json:"email,omitempty"`
-	Org             string `json:"org,omitempty"`
+	// CLIVersion is the installed CLI's version. CLITooOld is true when it
+	// is older than MinCLIVersion, which a launch with extensions needs
+	// (`device launch --launch-arg`, `device tunnel`); CLIUpgrade then says
+	// how to upgrade it.
+	CLIVersion    string `json:"cliVersion,omitempty"`
+	CLITooOld     bool   `json:"cliTooOld,omitempty"`
+	MinCLIVersion string `json:"minCLIVersion"`
+	CLIUpgrade    string `json:"cliUpgrade,omitempty"`
+	SignedIn      bool   `json:"signedIn"`
+	Email         string `json:"email,omitempty"`
+	Org           string `json:"org,omitempty"`
 	// AuthMethod is the CLI's word for how it is signed in, such as a login
 	// or REVYL_API_KEY in loupe's environment.
 	AuthMethod string `json:"authMethod,omitempty"`
@@ -234,6 +242,14 @@ type RevylDevices struct {
 	// to the CLI. Set before Watch, read by newTarget.
 	rest *revyl.REST
 
+	// tunnels are the `revyl device tunnel` processes launches with a
+	// tunneling extension started. A session's goes when the device stops
+	// or ends, and all of them at shutdown.
+	tunnels *revyl.Tunnels
+	// sweep runs on every Watch tick, so an extension whose registration
+	// lapsed has its tunnel stopped without waiting for another request.
+	sweep func()
+
 	// billing is the last billing status read, at billingAt, which answers
 	// for billingTTL (revylBillingTTL; tests shorten it). billingGen counts
 	// what drops it, so a read that began before a stop is not kept.
@@ -256,14 +272,26 @@ func NewRevylDevices(find func() string, dir string, register func(target.Target
 	r := &RevylDevices{find: find, dir: dir, register: register, unregister: unregister, trace: trace,
 		listGrace: revylListGrace, startGrace: revylStartGrace, billingTTL: revylBillingTTL,
 		stopped: map[string]time.Time{}}
+	r.tunnels = revyl.NewTunnels(r.record)
 	r.newTarget = func(cli revyl.CLI, s revyl.Session, model, os string) target.Target {
-		return &revyl.Target{CLI: cli, Session: s, Model: model, OSVersion: os, REST: r.rest, Trace: r.record}
+		return revyl.NewTarget(&revyl.Target{CLI: cli, Session: s, Model: model, OSVersion: os, REST: r.rest, Trace: r.record}, r.tunnels)
 	}
 	return r
 }
 
 // SetRevylDevices enables /api/revyl*. Without it those routes answer 404.
-func (s *Server) SetRevylDevices(r *RevylDevices) { s.revyl = r }
+// An extension that registered a tunnelUrl and then deregistered, lapsed
+// or moved its tunnel to another port has its tunnels stopped.
+func (s *Server) SetRevylDevices(r *RevylDevices) {
+	s.revyl = r
+	if r == nil {
+		return
+	}
+	if s.exts != nil {
+		s.exts.setTunnelDropped(func(port int) { go r.tunnels.StopPort(port) })
+		r.sweep = s.exts.sweep
+	}
+}
 
 // SetInstaller lets POST /api/revyl/cli download the CLI.
 func (r *RevylDevices) SetInstaller(in *RevylInstaller) { r.installer = in }
@@ -485,6 +513,9 @@ func (r *RevylDevices) Stop(ctx context.Context, key string) error {
 		r.dropBillingLocked()
 	}
 	r.mu.Unlock()
+	if err == nil {
+		r.tunnels.StopSession(sessionID)
+	}
 	if err == nil && r.unregister != nil {
 		r.unregister(tid, "stopped")
 	}
@@ -589,6 +620,7 @@ func (r *RevylDevices) sync(ctx context.Context) error {
 	}
 	r.mu.Unlock()
 	for _, it := range ended {
+		r.tunnels.StopSession(it.SessionID)
 		if r.unregister != nil {
 			r.unregister(it.Target, "ended")
 		}
@@ -619,6 +651,9 @@ func (r *RevylDevices) Watch(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-tick.C:
+			if r.sweep != nil {
+				r.sweep()
+			}
 			if r.holding(false) {
 				c, cancel := context.WithTimeout(ctx, revylCallTimeout)
 				r.Sync(c)
@@ -684,6 +719,9 @@ func (r *RevylDevices) StopAll(ctx context.Context) {
 		}
 	}
 	wg.Wait()
+	// Adopted devices keep running, but nothing is left to carry their
+	// tunnels.
+	r.tunnels.StopAll()
 }
 
 // decorate adds a row for each device still starting, so the picker shows
@@ -715,7 +753,7 @@ func (r *RevylDevices) decorate(rows []TargetInfo) []TargetInfo {
 func (r *RevylDevices) account(ctx context.Context) RevylAccountResponse {
 	r.mu.Lock()
 	acct := RevylAccountResponse{CanInstallCLI: r.installer != nil, CLIInstalling: r.installing,
-		CLIInstallError: r.installErr, LoginError: r.lastLoginErr}
+		CLIInstallError: r.installErr, LoginError: r.lastLoginErr, MinCLIVersion: revyl.MinCLIVersion}
 	if l := r.login; l != nil {
 		acct.SigningIn, acct.LoginURL, acct.LoginCode = true, l.url, l.code
 	}
@@ -723,6 +761,12 @@ func (r *RevylDevices) account(ctx context.Context) RevylAccountResponse {
 	cli, ok := r.cli()
 	if acct.CLIInstalled = ok; !ok {
 		return acct
+	}
+	if v, err := cli.Version(ctx); err == nil {
+		acct.CLIVersion = v.String()
+		if acct.CLITooOld = v.Less(revyl.MinVersion()); acct.CLITooOld {
+			acct.CLIUpgrade = revylUpgradeHint(r.installer != nil)
+		}
 	}
 	a, err := cli.AuthStatus(ctx)
 	if err != nil {
@@ -830,6 +874,26 @@ func (r *RevylDevices) cancelLogin() {
 	}
 }
 
+// revylUpgradeHint says how to upgrade a CLI that is too old.
+func revylUpgradeHint(canInstall bool) string {
+	sh := "curl -fsSL " + revylInstallScript + " | sh"
+	if canInstall {
+		return "POST /api/revyl/cli, or run: " + sh
+	}
+	return "run: " + sh
+}
+
+// cliTooOld reports whether the CLI is installed and older than
+// revyl.MinCLIVersion. A version it cannot read is not too old.
+func (r *RevylDevices) cliTooOld(ctx context.Context) bool {
+	cli, ok := r.cli()
+	if !ok {
+		return false
+	}
+	v, err := cli.Version(ctx)
+	return err == nil && v.Less(revyl.MinVersion())
+}
+
 // installCLI starts a download and returns at once; GET /api/revyl/account
 // reports cliInstalling and, after a failure, cliInstallError.
 func (r *RevylDevices) installCLI() {
@@ -844,7 +908,7 @@ func (r *RevylDevices) installCLI() {
 		ctx, cancel := context.WithTimeout(context.Background(), cliInstallTimeout)
 		defer cancel()
 		err := r.installer.Install(ctx)
-		rec := map[string]any{"action": "install-cli", "version": revylCLIVersion}
+		rec := map[string]any{"action": "install-cli", "min": revyl.MinCLIVersion}
 		r.mu.Lock()
 		r.installing = false
 		if err != nil {
@@ -971,11 +1035,12 @@ func (s *Server) handleRevylCLI(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "this server cannot install the revyl CLI", http.StatusNotImplemented)
 		return
 	}
-	if _, ok := rv.cli(); !ok {
-		rv.installCLI()
-	}
 	ctx, cancel := context.WithTimeout(r.Context(), revylCallTimeout)
 	defer cancel()
+	// A CLI that is too old is upgraded the same way it is installed.
+	if _, ok := rv.cli(); !ok || rv.cliTooOld(ctx) {
+		rv.installCLI()
+	}
 	writeJSON(w, http.StatusAccepted, rv.account(ctx))
 }
 

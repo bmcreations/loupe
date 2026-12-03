@@ -16,6 +16,7 @@ import (
 	"github.com/bmcreations/loupe/internal/target"
 	"github.com/bmcreations/loupe/internal/target/android"
 	"github.com/bmcreations/loupe/internal/target/ios"
+	"github.com/bmcreations/loupe/internal/target/revyl"
 )
 
 // A launch carries extensions that registered with "launch": true. With no
@@ -62,7 +63,7 @@ type launchSpecRequest struct {
 
 // launchSpecResponse is an extension's answer: env for an iOS simulator,
 // env, files and marker for a physical iPhone, agent and reverse for
-// Android.
+// Android, args and tunnel for a Revyl iOS simulator.
 type launchSpecResponse struct {
 	Env   map[string]string `json:"env"`
 	Files []struct {
@@ -76,6 +77,10 @@ type launchSpecResponse struct {
 		Options map[string]string `json:"options"`
 	} `json:"agent"`
 	Reverse string `json:"reverse"`
+	// Args are launch arguments, key and value pairs. Tunnel asks for a
+	// tunnel from the session to the extension's registered tunnelUrl.
+	Args   []string `json:"args"`
+	Tunnel bool     `json:"tunnel"`
 }
 
 // launchWithError is a launch with extensions refused with status. plain
@@ -239,6 +244,15 @@ func launchSpec(ctx context.Context, e *registeredExtension, body []byte, platfo
 		// at something else on this Mac.
 		le.ReversePort = extensionPort(e)
 	}
+	le.Args = spec.Args
+	if spec.Tunnel {
+		// The same rule as reverse: the tunnel goes to the port the
+		// extension registered, never one it answers with.
+		if e.tunnel == nil {
+			return target.LaunchExtension{}, errors.New("tunnel: true needs a tunnelUrl at registration")
+		}
+		le.Tunnel, le.TunnelPort = true, tunnelPort(e)
+	}
 	if err := le.Validate(platform); err != nil {
 		return target.LaunchExtension{}, err
 	}
@@ -307,6 +321,13 @@ func extensionPort(e *registeredExtension) int {
 		return 443
 	}
 	return 80
+}
+
+// tunnelPort is the port of e's registered tunnelUrl, which registration
+// requires to name one.
+func tunnelPort(e *registeredExtension) int {
+	p, _ := strconv.Atoi(e.tunnel.Port())
+	return p
 }
 
 // oneLine is b with control characters as spaces, trimmed, and cut to at
@@ -551,6 +572,10 @@ func launchTargetError(pkg string, err error) *launchWithError {
 		// plain, so it stays the 400 docs/agent-api.md gives it rather than
 		// the plain launch's noCameraShim.
 		return &launchWithError{status: http.StatusBadRequest, err: err, plain: true}
+	case errors.Is(err, revyl.ErrTunnel):
+		// plain, so a launch that named no extension goes ahead without
+		// them rather than not at all.
+		return &launchWithError{status: http.StatusBadGateway, err: err, plain: true}
 	}
 	return &launchWithError{status: http.StatusBadGateway, err: err}
 }

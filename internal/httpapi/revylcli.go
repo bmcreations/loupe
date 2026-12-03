@@ -1,77 +1,146 @@
 package httpapi
 
 import (
+	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
+
+	"github.com/bmcreations/loupe/internal/target/revyl"
 )
 
-// The revyl CLI loupe downloads when none is installed. Revyl publishes no
-// Homebrew cask, so the version and checksums are pinned here rather than
-// read from a cask record as the android CLI's are (remotecli.go). The
-// asset names come from revyl-cli's scripts/build-all.sh:63 and
-// scripts/install.sh:255 at v0.2.27; the sums are that release's
-// checksums.txt.
+// revylInstallScript is Revyl's installer. It puts the latest release in
+// $REVYL_INSTALL_DIR, checks it against the release's checksums, and with
+// REVYL_NO_MODIFY_PATH=1 leaves the shell's rc files alone. Running it is
+// also how an older CLI is upgraded: ~/.revyl/bin is the first place
+// revyl.FindCLI looks, so the new binary wins over one elsewhere.
 const (
-	revylCLIVersion = "v0.2.27"
-	revylCLIBase    = "https://github.com/RevylAI/revyl-cli/releases/download/" + revylCLIVersion + "/"
-	// revylCLIMaxBytes is above the 46.8 MB arm64 and 49.5 MB amd64
-	// binaries with room for a few releases, and below anything a
-	// misdirected download should be allowed to fill memory with.
-	revylCLIMaxBytes = 128 << 20
+	revylInstallScript = "https://revyl.com/install.sh"
+	// revylScriptMaxBytes bounds the script, a few KB of sh.
+	revylScriptMaxBytes = 1 << 20
 )
 
-var revylCLISums = map[string]string{
-	"arm64": "96e20b13e1ec8efc231c1ffea08d7c19d62cc49b9820775744169aa25c399369",
-	"amd64": "92f8e2b9cb2feea12cbf3d1563821c35a68ce13b0830fe7191b66ec4c342b0f7",
-}
-
-// RevylInstaller downloads the pinned revyl CLI into loupe's own bin
-// directory. It needs no admin rights and no Homebrew.
+// RevylInstaller installs or upgrades the revyl CLI into ~/.revyl/bin with
+// Revyl's install script. It needs no admin rights and no Homebrew.
 type RevylInstaller struct {
-	// PrivatePath is where the binary goes (revyl.PrivateCLI).
-	PrivatePath string
-	// OS and Arch pick the asset; only darwin is published for here.
-	OS, Arch string
+	// Home holds .revyl/bin. Tests set it to a temporary directory.
+	Home string
 
-	fetch func(ctx context.Context, url string, max int64) ([]byte, error)
+	fetch   func(ctx context.Context, url string, max int64) ([]byte, error)
+	run     func(ctx context.Context, script string, env []string) error
+	version func(ctx context.Context, path string) (revyl.Version, error)
 }
 
-// NewRevylInstaller installs to privatePath for this machine.
-func NewRevylInstaller(privatePath string) *RevylInstaller {
-	return &RevylInstaller{PrivatePath: privatePath, OS: runtime.GOOS, Arch: runtime.GOARCH, fetch: fetchLimited}
+// NewRevylInstaller installs under the user's home directory.
+func NewRevylInstaller() *RevylInstaller {
+	home, _ := os.UserHomeDir()
+	return &RevylInstaller{Home: home}
 }
 
-// Install downloads the binary, checks it against the pinned sum, and
-// puts it in place.
+// Path is where the installed binary lands.
+func (in *RevylInstaller) Path() string {
+	if in.Home == "" {
+		return ""
+	}
+	return filepath.Join(in.Home, ".revyl", "bin", "revyl")
+}
+
+// Install runs the install script, then checks the binary it left is at
+// least revyl.MinCLIVersion.
 func (in *RevylInstaller) Install(ctx context.Context) error {
-	if in.PrivatePath == "" {
-		return errors.New("no place to put the revyl CLI")
+	path := in.Path()
+	if path == "" {
+		return errors.New("no home directory to put the revyl CLI in")
 	}
-	want, ok := revylCLISums[in.Arch]
-	if in.OS != "darwin" || !ok {
-		return fmt.Errorf("loupe downloads the revyl CLI for macOS on arm64 or amd64, not %s/%s", in.OS, in.Arch)
+	fetch := in.fetch
+	if fetch == nil {
+		fetch = fetchLimited
 	}
-	bin, err := in.fetch(ctx, revylCLIBase+"revyl-darwin-"+in.Arch, revylCLIMaxBytes)
+	script, err := fetch(ctx, revylInstallScript, revylScriptMaxBytes)
 	if err != nil {
-		return fmt.Errorf("download the revyl CLI: %w", err)
+		return fmt.Errorf("download Revyl's install script: %w", err)
 	}
-	if got := sha256.Sum256(bin); !strings.EqualFold(hex.EncodeToString(got[:]), want) {
-		return errors.New("the downloaded revyl CLI does not match its published checksum")
+	if !bytes.HasPrefix(script, []byte("#!")) {
+		return errors.New("Revyl's install script is not a shell script")
 	}
-	return writeExecutable(in.PrivatePath, bin)
+	dir, err := os.MkdirTemp("", "loupe-revyl-install-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(dir)
+	file := filepath.Join(dir, "install.sh")
+	if err := os.WriteFile(file, script, 0o600); err != nil {
+		return err
+	}
+	run := in.run
+	if run == nil {
+		run = runScript
+	}
+	if err := run(ctx, file, in.env()); err != nil {
+		return fmt.Errorf("Revyl's install script: %w", err)
+	}
+	if _, err := os.Stat(path); err != nil {
+		return fmt.Errorf("Revyl's install script left no revyl at %s", path)
+	}
+	version := in.version
+	if version == nil {
+		version = func(ctx context.Context, p string) (revyl.Version, error) {
+			return revyl.CLI{Path: p}.Version(ctx)
+		}
+	}
+	v, err := version(ctx, path)
+	if err != nil {
+		return err
+	}
+	if v.Less(revyl.MinVersion()) {
+		return fmt.Errorf("Revyl's install script installed revyl %s; loupe needs %s or newer", v, revyl.MinCLIVersion)
+	}
+	return nil
 }
 
-// fetchLimited is httpFetch with its own size cap: the revyl binary is too
-// close to cliMaxBytes to share it.
+// env is the script's environment: HOME and the install directory, no
+// rc-file edits, and the CLI's own telemetry and update check off.
+func (in *RevylInstaller) env() []string {
+	var env []string
+	for _, kv := range os.Environ() {
+		if !strings.HasPrefix(kv, "HOME=") {
+			env = append(env, kv)
+		}
+	}
+	return append(env,
+		"HOME="+in.Home,
+		"REVYL_INSTALL_DIR="+filepath.Dir(in.Path()),
+		"REVYL_NO_MODIFY_PATH=1",
+		"REVYL_TELEMETRY_DISABLED=1",
+		"REVYL_NO_UPDATE_NOTIFIER=1",
+		"NO_COLOR=1",
+	)
+}
+
+// runScript runs an install script with sh, and returns its last line of
+// output when it fails.
+func runScript(ctx context.Context, script string, env []string) error {
+	cmd := exec.CommandContext(ctx, "/bin/sh", script)
+	cmd.Env = env
+	cmd.Dir = filepath.Dir(script)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		lines := strings.Split(strings.TrimSpace(string(out)), "\n")
+		if last := strings.TrimSpace(lines[len(lines)-1]); last != "" {
+			return fmt.Errorf("%w: %s", err, last)
+		}
+		return err
+	}
+	return nil
+}
+
+// fetchLimited reads url, refusing a body over max bytes.
 func fetchLimited(ctx context.Context, url string, max int64) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
@@ -90,20 +159,7 @@ func fetchLimited(ctx context.Context, url string, max int64) ([]byte, error) {
 		return nil, err
 	}
 	if int64(len(b)) > max {
-		return nil, fmt.Errorf("%s is larger than %d MB", url, max>>20)
+		return nil, fmt.Errorf("%s is larger than %d KB", url, max>>10)
 	}
 	return b, nil
-}
-
-// writeExecutable writes bin to path through a .part file, so a reader
-// never runs half a binary.
-func writeExecutable(path string, bin []byte) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return err
-	}
-	tmp := path + ".part"
-	if err := os.WriteFile(tmp, bin, 0o755); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
 }

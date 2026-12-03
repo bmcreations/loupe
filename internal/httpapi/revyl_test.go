@@ -2,15 +2,13 @@ package httpapi
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -18,6 +16,7 @@ import (
 	"time"
 
 	"github.com/bmcreations/loupe/internal/target"
+	"github.com/bmcreations/loupe/internal/target/revyl"
 )
 
 // fakeRevylScript stands in for the revyl CLI. It logs argv, prints
@@ -31,6 +30,9 @@ import (
 // interrupted.log. Then it exits 1, or with "finish" in the file prints
 // its JSON and exits 0, as a start interrupted just after it finished
 // does. With "ignore" it carries on as if nothing happened.
+//
+// `device tunnel` prints the CLI's "Tunnel active" line and keeps running
+// until it is signalled, as the real one does.
 const fakeRevylScript = `#!/bin/sh
 dir="$(dirname "$0")"
 # Before argv.log, so a test that waits for argv knows the trap is set.
@@ -44,6 +46,10 @@ fi
 printf '%s\037' "$@" >> "$dir/argv.log"
 printf '\n' >> "$dir/argv.log"
 while [ -f "$dir/$1-$2.hold" ]; do sleep 0.02; done
+if [ "$1 $2" = "device tunnel" ] && [ ! -f "$dir/device-tunnel.fail" ]; then
+  echo "Tunnel active" >&2
+  exec sleep 60
+fi
 if [ "$1 $2" = "auth login" ]; then
   echo "Open this URL to approve, then confirm the code below:" >&2
   echo "" >&2
@@ -76,7 +82,9 @@ func revylServer(t *testing.T) *revylRig {
 		t.Fatal(err)
 	}
 	rig := &revylRig{t: t, dir: dir}
-	s := &Server{mgr: NewManager(target.Options{})}
+	// The registry, as NewServer makes one, so SetRevylDevices wires
+	// extension expiry to the tunnels.
+	s := &Server{mgr: NewManager(target.Options{}), exts: newExtensionRegistry()}
 	// The work directory does not exist yet, as on a first run.
 	work := filepath.Join(dir, "work")
 	rig.rv = NewRevylDevices(func() string { return bin }, work, s.mgr.Register, s.mgr.UnregisterAs, func(rec map[string]any) {
@@ -559,42 +567,105 @@ func TestRevylDeleteFinishesTheStopWhenTheClientHangsUp(t *testing.T) {
 	}
 }
 
-func TestRevylInstallerDownloadsThePinnedBinaryAndChecksIt(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "bin", "revyl")
+func TestRevylInstallerRunsTheInstallScript(t *testing.T) {
+	home := t.TempDir()
+	bin := filepath.Join(home, ".revyl", "bin", "revyl")
 	var asked []string
-	body := []byte("#!/bin/sh\necho revyl\n")
-	in := &RevylInstaller{PrivatePath: path, OS: "darwin", Arch: "arm64", fetch: func(_ context.Context, url string, max int64) ([]byte, error) {
-		asked = append(asked, url)
-		if max < 50<<20 {
-			return nil, errors.New("cap below the published binaries")
-		}
-		return body, nil
-	}}
-	if err := in.Install(context.Background()); err == nil || !strings.Contains(err.Error(), "checksum") {
-		t.Errorf("mismatched sum = %v", err)
+	var env []string
+	ran := 0
+	installed := revyl.Version{0, 2, 116}
+	in := &RevylInstaller{
+		Home: home,
+		fetch: func(_ context.Context, url string, max int64) ([]byte, error) {
+			asked = append(asked, url)
+			return []byte("#!/bin/sh\necho install\n"), nil
+		},
+		run: func(_ context.Context, script string, e []string) error {
+			ran++
+			if b, err := os.ReadFile(script); err != nil || !strings.HasPrefix(string(b), "#!/bin/sh") {
+				t.Errorf("script = %q, %v", b, err)
+			}
+			env = e
+			if err := os.MkdirAll(filepath.Dir(bin), 0o755); err != nil {
+				return err
+			}
+			return os.WriteFile(bin, []byte("x"), 0o755)
+		},
+		version: func(_ context.Context, path string) (revyl.Version, error) {
+			if path != bin {
+				t.Errorf("version of %s", path)
+			}
+			return installed, nil
+		},
 	}
-	if _, err := os.Stat(path); err == nil {
-		t.Error("a binary that failed its checksum was installed")
-	}
-	if want := "https://github.com/RevylAI/revyl-cli/releases/download/v0.2.27/revyl-darwin-arm64"; len(asked) != 1 || asked[0] != want {
-		t.Errorf("fetched %q", asked)
-	}
-
-	sum := sha256.Sum256(body)
-	old := revylCLISums["arm64"]
-	revylCLISums["arm64"] = hex.EncodeToString(sum[:])
-	defer func() { revylCLISums["arm64"] = old }()
 	if err := in.Install(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if fi, err := os.Stat(path); err != nil || fi.Mode()&0o111 == 0 {
-		t.Errorf("installed = %v %v", fi, err)
+	if len(asked) != 1 || asked[0] != "https://revyl.com/install.sh" {
+		t.Errorf("fetched %q", asked)
+	}
+	homes := 0
+	for _, kv := range env {
+		if strings.HasPrefix(kv, "HOME=") {
+			homes++
+		}
+	}
+	for _, want := range []string{"HOME=" + home, "REVYL_INSTALL_DIR=" + filepath.Dir(bin), "REVYL_NO_MODIFY_PATH=1",
+		"REVYL_TELEMETRY_DISABLED=1", "REVYL_NO_UPDATE_NOTIFIER=1"} {
+		if !slices.Contains(env, want) {
+			t.Errorf("env lacks %s", want)
+		}
+	}
+	if homes != 1 {
+		t.Errorf("%d HOME= entries", homes)
 	}
 
-	in.OS = "linux"
-	if err := in.Install(context.Background()); err == nil {
-		t.Error("installed a darwin binary on linux")
+	// A script that leaves a CLI older than loupe needs has failed.
+	installed = revyl.Version{0, 2, 93}
+	if err := in.Install(context.Background()); err == nil || !strings.Contains(err.Error(), revyl.MinCLIVersion) {
+		t.Errorf("too old = %v", err)
+	}
+
+	// Something other than a script is never run.
+	in.fetch = func(context.Context, string, int64) ([]byte, error) { return []byte("<html>"), nil }
+	ran = 0
+	if err := in.Install(context.Background()); err == nil || ran != 0 {
+		t.Errorf("html = %v, ran %d", err, ran)
+	}
+
+	if err := (&RevylInstaller{}).Install(context.Background()); err == nil {
+		t.Error("installed with no home")
+	}
+}
+
+func TestRevylAccountReportsATooOldCLI(t *testing.T) {
+	rig := revylServer(t)
+	rig.rv.SetInstaller(&RevylInstaller{Home: t.TempDir()})
+	rig.file("auth-status.json", `{"authenticated":true,"email":"a@b.test"}`)
+	rig.file("version-.json", "revyl version v0.2.93\n")
+	var acct RevylAccountResponse
+	if err := json.Unmarshal(do(rig.s, http.MethodGet, "/api/revyl/account", "").Body.Bytes(), &acct); err != nil {
+		t.Fatal(err)
+	}
+	if acct.CLIVersion != "0.2.93" || !acct.CLITooOld || acct.MinCLIVersion != "0.2.94" ||
+		!strings.Contains(acct.CLIUpgrade, "POST /api/revyl/cli") || !strings.Contains(acct.CLIUpgrade, "install.sh") {
+		t.Errorf("account = %+v", acct)
+	}
+	if !rig.rv.cliTooOld(context.Background()) {
+		t.Error("cliTooOld = false")
+	}
+}
+
+func TestRevylAccountTakesACurrentCLI(t *testing.T) {
+	rig := revylServer(t)
+	rig.file("auth-status.json", `{"authenticated":true,"email":"a@b.test"}`)
+	rig.file("version-.json", "revyl version v0.2.116\n")
+	var acct RevylAccountResponse
+	if err := json.Unmarshal(do(rig.s, http.MethodGet, "/api/revyl/account", "").Body.Bytes(), &acct); err != nil {
+		t.Fatal(err)
+	}
+	if acct.CLIVersion != "0.2.116" || acct.CLITooOld || acct.CLIUpgrade != "" {
+		t.Errorf("account = %+v", acct)
 	}
 }
 
@@ -612,8 +683,6 @@ func TestRevylTargetIsRefusedByLocalOnlyRoutes(t *testing.T) {
 	})
 	id := rig.list()[0].Target
 	for _, c := range []struct{ method, path string }{
-		{http.MethodGet, "/api/ui?target=" + id},
-		{http.MethodGet, "/api/screenshot?target=" + id},
 		{http.MethodGet, "/api/logcat?target=" + id},
 		{http.MethodGet, "/api/crashes?target=" + id},
 		{http.MethodGet, "/api/settings?target=" + id},
@@ -627,6 +696,31 @@ func TestRevylTargetIsRefusedByLocalOnlyRoutes(t *testing.T) {
 		if rec.Code < 400 || rec.Code >= 500 && rec.Code != http.StatusNotImplemented {
 			t.Errorf("%s %s = %d, want a refusal", c.method, c.path, rec.Code)
 		}
+	}
+}
+
+// /api/ui reads `revyl device hierarchy --json`. With no stream open the
+// bounds stay in Revyl's device units.
+func TestRevylUIReadsTheHierarchy(t *testing.T) {
+	rig := revylServer(t)
+	rig.file("device-start.json", revylStartJSON)
+	if rec := do(rig.s, http.MethodPost, "/api/revyl", `{"platform":"android"}`); rec.Code != http.StatusAccepted {
+		t.Fatalf("start = %d %s", rec.Code, rec.Body)
+	}
+	rig.waitFor("the device to start", func() bool {
+		l := rig.list()
+		return len(l) == 1 && l[0].State == revylActive
+	})
+	id := rig.list()[0].Target
+	xmlDump := `<hierarchy rotation="0"><node class="android.widget.FrameLayout" bounds="[0,0][1080,2400]"><node class="android.widget.Button" text="Go" clickable="true" bounds="[100,200][300,260]"/></node></hierarchy>`
+	b, _ := json.Marshal(map[string]any{"hierarchy": xmlDump, "bytes": len(xmlDump)})
+	rig.file("device-hierarchy.json", string(b))
+	rec := do(rig.s, http.MethodGet, "/api/ui?interactive=1&target="+id, "")
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"text":"Go"`) {
+		t.Fatalf("ui = %d %s", rec.Code, rec.Body)
+	}
+	if a := rig.ran("device", "hierarchy"); !slices.Contains(a, "--json") || !slices.Contains(a, "--session-id") {
+		t.Errorf("argv = %q", a)
 	}
 }
 
@@ -1221,5 +1315,49 @@ func TestRevylBillingIsDroppedAfterAStartsLeftoverStop(t *testing.T) {
 	rig.getBilling("", http.StatusOK)
 	if n := len(rig.argvMatching("billing", "status")); n != 2 {
 		t.Errorf("%d reads, want 2: the read from before the stop was kept", n)
+	}
+}
+
+// A tunnel stops when the last registration naming its port goes, and
+// every tunnel of a session stops with the device.
+func TestRevylTunnelsEndWithTheirExtensionAndTheirDevice(t *testing.T) {
+	rig := revylServer(t)
+	rig.file("device-start.json", revylStartJSON)
+	if rec := do(rig.s, http.MethodPost, "/api/revyl", `{"platform":"ios"}`); rec.Code != http.StatusAccepted {
+		t.Fatalf("start = %d %s", rec.Code, rec.Body)
+	}
+	rig.waitFor("the device to start", func() bool {
+		l := rig.list()
+		return len(l) == 1 && l[0].State == revylActive
+	})
+	const session = "6f1c2a8e-3b4d-4e5f-9a0b-1c2d3e4f5a6b"
+	for name, port := range map[string]int{"a": 8123, "b": 9000} {
+		u := "http://127.0.0.1:" + strconv.Itoa(port)
+		if _, err := rig.s.exts.register(ExtensionRequest{Name: name, URL: u, Launch: true, TunnelURL: u}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cli := revyl.CLI{Path: filepath.Join(rig.dir, "revyl")}
+	ts := rig.rv.tunnels
+	for _, port := range []int{8123, 9000} {
+		if err := ts.Ensure(context.Background(), cli, session, port); err != nil {
+			t.Fatalf("tunnel %d: %v", port, err)
+		}
+	}
+	if got := ts.Ports(session); !slices.Equal(got, []int{8123, 9000}) {
+		t.Fatalf("ports = %v", got)
+	}
+
+	if !rig.s.exts.remove("a") {
+		t.Fatal("a was not registered")
+	}
+	rig.waitFor("8123 to stop", func() bool { return slices.Equal(ts.Ports(session), []int{9000}) })
+
+	rig.file("device-stop.json", `{"stopped":true}`)
+	if rec := do(rig.s, http.MethodDelete, "/api/revyl?target=revyl:"+session, ""); rec.Code != http.StatusOK {
+		t.Fatalf("stop = %d %s", rec.Code, rec.Body)
+	}
+	if got := ts.Ports(session); len(got) != 0 {
+		t.Fatalf("ports after the device stopped = %v", got)
 	}
 }

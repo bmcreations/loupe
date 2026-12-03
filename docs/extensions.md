@@ -48,6 +48,7 @@ POST /api/extensions
 | `label` | Optional. A name to show people. Defaults to `name`. |
 | `page` | Optional. A path under `url` that the web client opens as the extension's page, such as `/`. It must start with `/`, be at most 200 characters, and contain no `..`, `?`, `#`, backslash or control character, percent-encoded or not. |
 | `launch` | Optional. `true` makes it a launch extension: every launch that leaves out `with` carries it, and a launch can name it in `with`. See [Launch-time injection](#launch-time-injection). |
+| `tunnelUrl` | Optional. `http://` on `127.0.0.1`, `::1` or `localhost` with an explicit port, and no path, user info, query or fragment. A launch extension that answers `"tunnel": true` on a Revyl iOS simulator gets a tunnel from the device to this port. See [On a Revyl iOS simulator](#on-a-revyl-ios-simulator). |
 | `proxySecret` | Optional. 32 to 128 characters of `A-Z`, `a-z`, `0-9`, `_` or `-`. Loupe sends it as `X-Loupe-Proxy-Secret` on every request it passes through to the extension. See [Telling proxied requests apart](#telling-proxied-requests-apart). |
 
 The response is the registered entry:
@@ -310,6 +311,56 @@ pid. `false` doesn't fail the launch:
 A phone launch with extensions can take up to 4 minutes over Wi-Fi: the first
 one finds the container, copies loupe's shims and each file, and launches.
 
+### On a Revyl iOS simulator
+
+A Revyl simulator runs in Revyl's cloud, so nothing on this Mac reaches its
+file system or its environment. An extension hands over launch arguments
+instead, and can ask for a tunnel back to this Mac:
+
+```
+POST <url>/launch-spec
+{"target": "revyl:<sessionId>", "platform": "revyl-ios", "package": "com.example.app",
+ "iosVersion": "18.5"}
+
+{"args": ["-MyExtServer", "http://127.0.0.1:18500", "-MyExtEnabled", "YES"],
+ "tunnel": true}
+```
+
+`iosVersion` is the OS version the device was started with. It is empty when
+the start named none, and for a session loupe adopted. `args` are key and value pairs, which the app
+reads from `NSUserDefaults` or `ProcessInfo.arguments`. Loupe passes each
+element as its own `--launch-arg=<element>` to `revyl device launch`, every
+extension's pairs in `with` order.
+
+`"tunnel": true` needs a `tunnelUrl` at registration. Before the launch, loupe
+runs `revyl device tunnel <port> --session-id <sessionId>`, where the port is
+the one in the registered `tunnelUrl`, and waits up to 60 seconds for the CLI
+to print `Tunnel active`. A second `revyl device tunnel` on a session replaces
+the first (revyl-cli v0.2.116 `cmd/revyl/tunnel.go`), so one process carries
+every port the session's extensions asked for, and a launch that adds a port
+restarts it with all of them. The tunnel stays up across launches until
+the device stops or every extension whose `tunnelUrl` names the port
+deregisters or expires, and one that died is started again on the next launch
+that asks for it. A tunnel left running by a loupe that was killed doesn't
+block the next one: the new tunnel replaces it, and the old process exits
+with "another tunnel replaced this one".
+
+A tunnel that doesn't come up stops the launch before the app starts. When
+`with` names the extension, the launch fails with 502. When `with` is left
+out, loupe then launches the app without any extension, and lists each one
+with the error as `skipped`.
+
+This ran against a live Revyl iOS simulator with revyl-cli v0.2.116: the app
+read the arguments, fetched a page from the extension's server on this Mac
+through the tunnel, and the tunnel stopped when the registration expired.
+Several ports on one tunnel, and a tunnel replacing one a killed loupe left,
+come from the CLI's source and the fake CLI, not a live run.
+
+A Revyl launch never relaunches: `relaunch` answers 400, and the answer has
+no `relaunched`. Loupe doesn't know whether `revyl device launch` restarts
+a running app, so an extension can't count on its arguments reaching an app
+that was already running.
+
 On Android:
 
 ```
@@ -410,7 +461,9 @@ extension, with that error as `skipped`.
 
 | Field | Rule |
 | --- | --- |
-| The answer | At most 64 KiB. A simulator takes `env`; a physical iPhone takes `env`, with `files` and `marker` optional; Android takes `agent`, `reverse` or both. An answer with nothing for the platform is an error, and so are `files` or `marker` anywhere but a phone. |
+| The answer | At most 64 KiB. A simulator takes `env`; a physical iPhone takes `env`, with `files` and `marker` optional; Android takes `agent`, `reverse` or both. A Revyl iOS simulator takes `args`, with `tunnel` optional, and nothing else. An answer with nothing for the platform is an error, and so are `files` or `marker` anywhere but a phone, and `args` or `tunnel` anywhere but Revyl. |
+| `args` | Key and value pairs, so an even count, at most 16 pairs and 4096 bytes in all. Each key matches `^-[A-Za-z][A-Za-z0-9]*$` and is at most 64 bytes; each value is at most 1024 bytes with no control character. |
+| `tunnel` | `true` only from an extension that registered a `tunnelUrl`. |
 | `env` keys | `^[A-Z][A-Z0-9_]{0,63}$`, at most 16. `LOUPE_CAMERA_FILE` is loupe's own. Two extensions in one launch can't set the same key, except `DYLD_INSERT_LIBRARIES`. |
 | `env` values | At most 1024 bytes, with no NUL or newline. |
 | `DYLD_INSERT_LIBRARIES` | Each `:`-separated part is an absolute path to a regular file on this Mac. On a phone, each part is `@home/<dst>` of one of `files`. |
@@ -421,11 +474,11 @@ extension, with that error as `skipped`.
 | `agent.options` values | `^[A-Za-z0-9._:/@-]{1,200}$`: no comma, `=`, quote, space or `;`. |
 | `reverse` | `^[a-z][a-z0-9-]{0,31}$`. Two extensions in one launch can't ask for the same name. |
 
-The device paths and the reverse's port come from loupe, never from the
-answer, and loupe builds the options string itself.
+The device paths, the reverse's port and the tunnel's port come from loupe,
+never from the answer, and loupe builds the options string itself.
 
-An iOS simulator, a physical iPhone and an Android device or emulator on
-this Mac launch with extensions. A peer's target answers 501.
+An iOS simulator, a physical iPhone, an Android device or emulator on this
+Mac, and a Revyl iOS simulator launch with extensions. A peer's target answers 501.
 
 ## Security model
 

@@ -69,7 +69,7 @@ func (c CLI) Run(ctx context.Context, extra []string, args ...string) ([]byte, e
 func (c CLI) run(cmd *exec.Cmd, args []string) ([]byte, error) {
 	stdout, stderr, err := capture(cmd)
 	if err != nil {
-		msg := lastLine(stderr)
+		msg := cliMessage(stderr)
 		if msg == "" {
 			msg = lastLine(string(stdout))
 		}
@@ -84,6 +84,21 @@ func capture(cmd *exec.Cmd) ([]byte, string, error) {
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	err := cmd.Run()
 	return stdout.Bytes(), stderr.String(), err
+}
+
+// cliMessage is what the CLI's stderr says went wrong: the last line Cobra
+// prints as "Error: <msg>", without the prefix, or else the last line. The
+// CLI prints its agent hints (cmd/revyl/feedback_hint.go:149) after that
+// line, such as v0.2.116's request to file a Revyl bug report, and those
+// say nothing about the failure.
+func cliMessage(stderr string) string {
+	lines := strings.Split(strings.TrimSpace(stderr), "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		if m, ok := strings.CutPrefix(strings.TrimSpace(lines[i]), "Error: "); ok && strings.TrimSpace(m) != "" {
+			return strings.TrimSpace(m)
+		}
+	}
+	return lastLine(stderr)
 }
 
 // revylError names a failed command and what the CLI said, or err when it
@@ -347,14 +362,10 @@ var (
 
 	revylUnknownCommand = regexp.MustCompile(`unknown command "`)
 	revylNoAuth         = regexp.MustCompile(`(?i)\bnot authenticated\b`)
-	revylErrorLine      = regexp.MustCompile(`(?m)^Error: (.+)$`)
 )
 
 // BillingStatus reads the plan, free minutes and rates, from `revyl
-// billing status --json` (cmd/revyl/billing.go:33). A failure is read from
-// the whole of stderr rather than its last line: the CLI prints its agent
-// hints (cmd/revyl/feedback_hint.go:149) after cobra's "Error:" line. The
-// output, the signed-out stderr and the form of cobra's unknown-command
+// billing status --json` (cmd/revyl/billing.go:33). The output, the signed-out stderr and the form of cobra's unknown-command
 // stderr were checked against a live account on 2026-11-19, with v0.2.18.
 func (c CLI) BillingStatus(ctx context.Context) (Billing, error) {
 	if c.Path == "" {
@@ -369,11 +380,7 @@ func (c CLI) BillingStatus(ctx context.Context) (Billing, error) {
 		case revylNoAuth.MatchString(stderr):
 			return Billing{}, ErrSignedOut
 		}
-		msg := lastLine(stderr)
-		if m := revylErrorLine.FindAllStringSubmatch(stderr, -1); m != nil {
-			msg = strings.TrimSpace(m[len(m)-1][1])
-		}
-		return Billing{}, revylError(args, msg, err)
+		return Billing{}, revylError(args, cliMessage(stderr), err)
 	}
 	var b Billing
 	if err := json.Unmarshal(out, &b); err != nil {

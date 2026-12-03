@@ -966,16 +966,22 @@ answers 404; with no CLI found, the routes that run it answer 503, except
 | `GET /api/revyl/account` | Whether the CLI is installed and signed in, and how. | 200 `RevylAccountResponse` |
 | `POST /api/revyl/account` | Runs `revyl auth login` and answers once it prints the approval URL and code (at most 15 s). Open `loginURL`, check `loginCode`, then poll `GET` until `signedIn`. The login waits up to 15 minutes. | 202 with `signingIn`, `loginURL`, `loginCode`, or `loginError` when the CLI exited first; 200 when already signed in; 502 when it could not run |
 | `DELETE /api/revyl/account` | Cancels a login, then runs `revyl auth logout`. | 200; 409 while a device loupe started is running or starting |
-| `POST /api/revyl/cli` | Downloads the pinned CLI when none is found. | 202 `RevylAccountResponse` with `cliInstalling`; 501 when the server cannot install |
+| `POST /api/revyl/cli` | Runs Revyl's install script (`https://revyl.com/install.sh`) into `~/.revyl/bin` when no CLI is found or the one found is older than `minCLIVersion`, then checks the version it left. Does nothing when the CLI is current. | 202 `RevylAccountResponse` with `cliInstalling`; 501 when the server cannot install |
 
 `RevylDevice` has `key`, `sessionId` and `target` once started, `platform`,
 `model`, `osVersion`, `state` (`starting`, `active`, `stopping`, `failed`),
 `error`, `stopError` (why the last stop failed; still billing),
 `adopted` (found on the account; left running at exit), `startedAt` and
 `idleTimeoutSec`. `RevylAccountResponse` has `cliInstalled`, `canInstallCLI`,
-`cliInstalling`, `cliInstallError`, `signedIn`, `email`, `org`, `authMethod`,
+`cliInstalling`, `cliInstallError`, `cliVersion`, `cliTooOld`,
+`minCLIVersion`, `cliUpgrade`, `signedIn`, `email`, `org`, `authMethod`,
 `signingIn`, `loginURL`, `loginCode` and `loginError`. Neither carries the API
 key or the session's WHEP URL.
+
+`minCLIVersion` is the oldest CLI loupe drives, 0.2.94. `cliVersion` is what
+`revyl version` printed. `cliTooOld` is true when it is older, and then
+`cliUpgrade` says how to upgrade: `POST /api/revyl/cli` when this server can
+install, or the install script's command line.
 
 `RevylBillingResponse` has `plan` (such as `free`), `planName`, `periodEnd`
 (RFC 3339, when the free minutes reset), `freeMinutes`
@@ -996,8 +1002,10 @@ A Revyl target takes `/api/input` and `/api/sequence` while it has an open
 session, and answers 409 without one. `tap`, `swipe` (without its `ms`),
 `text` after a tap, `key` 3, 4, 66 and 67, `button` `home` and `back`, `move`
 and `wait` with `ms` work; `back` only on Android. Other keycodes, the
-`recents` and `lock` buttons, the other actions and anything by `match` answer
-501, as do `/api/ui` and `/api/screenshot`. See
+`recents` and `lock` buttons and the other actions answer 501. `/api/ui`
+reads `revyl device hierarchy`, and `match` and `expect` resolve against it;
+its bounds are stream pixels while the session is open, the space `tap` takes.
+`/api/screenshot` reads `revyl device screenshot` and answers PNG. See
 [targets.md](targets.md#agent-input).
 
 ## Logs and crashes
