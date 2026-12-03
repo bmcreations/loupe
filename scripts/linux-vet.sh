@@ -826,7 +826,7 @@ pause_check() { # ID NAME
 			}
 			sleep 2
 		done
-		row U2 "a UI read resumes it" "$([ -n "$p" ] && echo OK || echo FAIL)" "${p:+resumed within $p s}${p:-still paused after 30 s}"
+		row U2 "a UI read resumes it" "$([ -n "$p" ] && echo OK || echo FAIL)" "$([ -n "$p" ] && echo "resumed within $p s" || echo "still paused after 30 s")"
 	else
 		row U2 "pause when idle (emulatorPauseSec 30)" FAIL "not paused 120 s after the claim was released"
 	fi
