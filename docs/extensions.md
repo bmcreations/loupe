@@ -337,7 +337,9 @@ to a new process, and answers `"relaunched": true`. Then, for each extension:
   the port is the one in the extension's registered `url`. It runs on every
   launch, because an adb restart or a reboot drops it. A reverse belongs to
   the device, not the extension: a later launch with another extension that
-  asks for the same name points the socket at that extension instead.
+  asks for the same name points the socket at that extension instead. On a
+  Firebase device this loupe has reserved, loupe serves the name with its own
+  relay instead, below.
 - **`agent`** needs a debuggable app, checked above. Loupe pushes the files to
   `/data/local/tmp/loupe-ext/<name>.so` and `<name>.dex`, deletes the app's
   old copies, copies them into the app's `code_cache/loupe-ext/`, and makes the
@@ -359,6 +361,43 @@ included:
 {"ok": true, "with": [{"name": "myext", "pid": 4321, "attached": true},
                       {"name": "other", "skipped": "declined"}]}
 ```
+
+### Reverse on Firebase devices
+
+On a Firebase Device Streaming device, `adb reverse` succeeds and the app
+still can't connect. Firebase's adb proxy doesn't hand reverse to adbd: it
+starts its own `ReverseDaemon` on the device through `app_process` as the
+shell user, so the socket belongs to SELinux domain `shell`. Android lets an
+app connect to adbd's sockets but not to shell's, and every connect fails:
+
+```
+avc:  denied  { connectto } for  path=006C697665737761702D646576
+  scontext=u:r:untrusted_app:s0:c71,c257,c512,c768 tcontext=u:r:shell:s0
+  tclass=unix_stream_socket permissive=0 app=run.handset.porchlight
+```
+
+So when this loupe holds the device as an active `/api/remote` reservation,
+it serves each `reverse` with loupe-relay (`tools/extrelay/relay.c`, built by
+`make extrelay` for arm64-v8a and x86_64) in place of `adb reverse`:
+
+- Loupe pushes the relay into the app's `code_cache/loupe-ext/` and starts it
+  with `adb shell -T run-as <package> ...`. Under `run-as` it runs in domain
+  `runas_app` at the app's own MLS level, and Android lets an app connect to
+  that domain.
+- It first removes any `adb reverse` of the same name, then the relay listens
+  on `@<reverse>`. The app dials the same name as anywhere else, so the
+  extension changes nothing.
+- Each connection the app opens travels over the adb shell's stdin and
+  stdout, and loupe opens a connection to the extension's port for each one.
+- A relay runs until the next launch with that name replaces it, the device
+  goes, or loupe exits. Stopping loupe ends it within a second.
+
+The relay needs `run-as`, which the launch already checks. A relay that
+isn't listening within 8 seconds fails the launch with
+`extension <name>: reverse through loupe's relay: ...` and what `run-as` or
+the relay said. USB and Wi-Fi devices and emulators keep `adb reverse`, which
+adbd serves itself. What each device showed is in
+[targets.md](targets.md#extensions-on-firebase-devices).
 
 ### What loupe checks
 

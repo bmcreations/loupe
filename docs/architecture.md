@@ -37,6 +37,7 @@ connection.
 | `internal/target/android/` | Android targets: `Device` for a phone or emulator over adb, `Emulator`, AVD lifecycle and snapshots, and the adb side of every interface in `target` |
 | `internal/target/revyl/` | Revyl cloud devices: the revyl CLI and REST clients, the target, and the WHEP receiver its video arrives on. `target.KindRevyl` stays in `target` |
 | `internal/target/firebase/` | Firebase Device Streaming: reading what `android device remote ...` prints, and the project and codename checks. Running the CLI and the reservations themselves are `httpapi.RemoteDevices` (`remote.go`) |
+| `internal/extrelay/`, `tools/extrelay/` | loupe-relay, which serves an extension's `reverse` from inside the app's sandbox on Firebase devices (embedded binary per ABI), and the host side of its stdio framing; `make extrelay` rebuilds it |
 | `internal/composetree/`, `tools/composeagent/` | Compose inspector agent (embedded `.so` per ABI and dex) and its decoder; `make composeagent` rebuilds it |
 | `tools/xcrunner/`, `internal/usbmux/` | XCUITest runner for iPhones below iOS 27, reached over usbmuxd |
 | simcap | Swift helper, cloned and built by `make simcap`: simulator and iPhone capture to H.264, HID input, accessibility tree |

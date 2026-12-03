@@ -776,6 +776,7 @@ func main() {
 		fmt.Fprintf(os.Stderr, "warning: remote device reservations unreadable, starting with none: %v\n", err)
 	}
 	remoteDevs.SetAndroidTools(androidTools)
+	remoteDevs.SetPresence(mgr.Presence)
 	api.SetRemoteDevices(remoteDevs)
 	go remoteDevs.Watch(ctx)
 	// Revyl cloud devices, through the user's own revyl CLI and account. The

@@ -67,10 +67,13 @@ func (l *attachLog) note(ext, pkg string, pid int) {
 // launchInjector is LaunchWith over fields, so it can be tested without a
 // device, the same shape as composeDevice.
 type launchInjector struct {
-	sh       shellFunc
-	launch   func(ctx context.Context, pkg, activity string) (*target.LaunchResult, error)
-	push     func(ctx context.Context, local, remote string) error
-	reverse  func(ctx context.Context, remote string, port int) error
+	sh      shellFunc
+	launch  func(ctx context.Context, pkg, activity string) (*target.LaunchResult, error)
+	push    func(ctx context.Context, local, remote string) error
+	reverse func(ctx context.Context, remote string, port int) error
+	// relay serves the abstract socket name in pkg with loupe-relay, for an
+	// extension whose Relay is set. See relay.go.
+	relay    func(ctx context.Context, pkg, name string, port int) error
 	attached *attachLog
 	// poll, pidWait and loadWait default to launchPoll, launchPidWait and
 	// launchLoadWait.
@@ -123,6 +126,7 @@ func (t *Device) LaunchWith(ctx context.Context, pkg, activity string, exts []ta
 		reverse: func(ctx context.Context, remote string, port int) error {
 			return t.adb.Reverse(ctx, serial, remote, port)
 		},
+		relay:    t.startRelay,
 		attached: &t.launchAgents,
 	}
 	return d.launchWith(ctx, pkg, activity, exts)
@@ -202,7 +206,8 @@ func (d *launchInjector) launchWith(ctx context.Context, pkg, activity string, e
 			return nil, fmt.Errorf("extension %s: %w: reverse %s is already asked for by extension %s", e.Name, target.ErrBadLaunchSpec, e.Reverse, by)
 		}
 		reverses[e.Reverse] = e.Name
-		agents = agents || e.Agent != nil
+		// The relay runs under run-as too.
+		agents = agents || e.Agent != nil || e.Relay && e.Reverse != ""
 	}
 	if agents {
 		// Before am start, so an app run-as refuses is not left running
@@ -223,8 +228,14 @@ func (d *launchInjector) launchWith(ctx context.Context, pkg, activity string, e
 	for _, e := range exts {
 		le := target.LaunchedExtension{Name: e.Name, PID: pid}
 		// Every launch: an emulator's reverses go with an adb restart or a
-		// reboot, and nothing else would put this one back.
-		if e.Reverse != "" {
+		// reboot, and nothing else would put this one back. Before the
+		// attach, so the socket is there when the agent first dials it.
+		switch {
+		case e.Reverse != "" && e.Relay:
+			if err := d.relay(ctx, pkg, e.Reverse, e.ReversePort); err != nil {
+				return nil, fmt.Errorf("extension %s: reverse through loupe's relay: %w", e.Name, err)
+			}
+		case e.Reverse != "":
 			if err := d.reverse(ctx, "localabstract:"+e.Reverse, e.ReversePort); err != nil {
 				return nil, fmt.Errorf("extension %s: %w", e.Name, err)
 			}

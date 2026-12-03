@@ -79,6 +79,10 @@ type LaunchExtension struct {
 	// extension's registered URL, never one the extension answered with.
 	Reverse     string
 	ReversePort int
+	// Relay serves Reverse with loupe's relay under run-as in place of adb
+	// reverse, which an app cannot connect to on Firebase Device Streaming.
+	// loupe sets it, never the extension.
+	Relay bool
 	// Files are copied into a physical iPhone app's data container before
 	// the launch. Env values name the container as "@home".
 	Files []LaunchFile

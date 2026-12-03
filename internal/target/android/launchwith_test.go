@@ -26,7 +26,9 @@ type fakeLaunchDevice struct {
 	mapped map[int]bool
 	// refusal is what run-as prints for an app that is not debuggable.
 	refusal string
-	log     []string
+	// relayErr is what starting loupe-relay returns.
+	relayErr error
+	log      []string
 }
 
 func (f *fakeLaunchDevice) injector(attached *attachLog) *launchInjector {
@@ -72,6 +74,10 @@ func (f *fakeLaunchDevice) injector(attached *attachLog) *launchInjector {
 		reverse: func(_ context.Context, remote string, port int) error {
 			f.log = append(f.log, fmt.Sprintf("reverse %s tcp:%d", remote, port))
 			return nil
+		},
+		relay: func(_ context.Context, pkg, name string, port int) error {
+			f.log = append(f.log, fmt.Sprintf("relay %s %s tcp:%d", pkg, name, port))
+			return f.relayErr
 		},
 		attached: attached,
 		poll:     time.Millisecond,
@@ -298,6 +304,51 @@ func TestLaunchWithReverseOnly(t *testing.T) {
 	}
 	if res.With[0].Attached != nil {
 		t.Errorf("attached = %v, want nil", res.With[0].Attached)
+	}
+}
+
+// Relay set, the reverse goes through loupe-relay in place of adb reverse,
+// and run-as is checked before the launch since the relay needs it.
+func TestLaunchWithRelayInPlaceOfReverse(t *testing.T) {
+	f := &fakeLaunchDevice{pid: 1234, debuggable: true}
+	ext := target.LaunchExtension{Name: "ext", Reverse: "ext-sock", ReversePort: 9, Relay: true}
+	if _, err := f.injector(&attachLog{}).launchWith(context.Background(), "com.example.app", "", []target.LaunchExtension{ext}); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		"sh run-as 'com.example.app' sh -c 'true'",
+		"launch com.example.app ",
+		"sh pidof 'com.example.app'",
+		"relay com.example.app ext-sock tcp:9",
+	}
+	if !reflect.DeepEqual(f.log, want) {
+		t.Errorf("log:\n got %q\nwant %q", f.log, want)
+	}
+}
+
+// The relay runs under run-as, so an app that is not debuggable fails
+// before anything starts, even with no agent.
+func TestLaunchWithRelayNotDebuggableStartsNothing(t *testing.T) {
+	f := &fakeLaunchDevice{pid: 1234, debuggable: false}
+	ext := target.LaunchExtension{Name: "ext", Reverse: "ext-sock", ReversePort: 9, Relay: true}
+	if _, err := f.injector(&attachLog{}).launchWith(context.Background(), "com.example.app", "", []target.LaunchExtension{ext}); err == nil {
+		t.Fatal("launched an app the relay cannot run in")
+	}
+	for _, l := range f.log {
+		if strings.HasPrefix(l, "launch ") || strings.HasPrefix(l, "relay ") {
+			t.Errorf("started something: %q", f.log)
+		}
+	}
+}
+
+// A relay that does not start fails the launch, saying so, rather than
+// leaving the app with no route to the extension.
+func TestLaunchWithRelayFailureNamesTheRelay(t *testing.T) {
+	f := &fakeLaunchDevice{pid: 1234, debuggable: true, relayErr: errors.New("the relay was not listening within 8s")}
+	ext := target.LaunchExtension{Name: "ext", Reverse: "ext-sock", ReversePort: 9, Relay: true}
+	_, err := f.injector(&attachLog{}).launchWith(context.Background(), "com.example.app", "", []target.LaunchExtension{ext})
+	if err == nil || !strings.Contains(err.Error(), "extension ext: reverse through loupe's relay: the relay was not listening") {
+		t.Fatalf("err = %v", err)
 	}
 }
 

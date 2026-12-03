@@ -40,6 +40,10 @@ type fakeRemoteCLI struct {
 	// removeHold, when set, holds `device remote remove` until it is
 	// closed or the call's context ends.
 	removeHold chan struct{}
+	// connectHold, when set, holds `device remote connect` until closed;
+	// connected is closed once one has started.
+	connectHold chan struct{}
+	connected   chan struct{}
 
 	mu    sync.Mutex
 	calls []string
@@ -63,6 +67,15 @@ func (f *fakeRemoteCLI) run(ctx context.Context, args ...string) ([]byte, []byte
 		case <-ctx.Done():
 			return nil, []byte("signal: killed\n"), ctx.Err()
 		}
+	case strings.HasPrefix(line, "device remote connect"):
+		if f.connected != nil {
+			close(f.connected)
+		}
+		if f.connectHold != nil {
+			<-f.connectHold
+		}
+		// What CLI 1.1 printed reconnecting a dropped tunnel on 3 Dec 2026.
+		return []byte("Connecting to device...\nDevice connected on port 54648\n"), nil, nil
 	case strings.HasPrefix(line, "device remote create"):
 		if f.release != nil {
 			<-f.release
@@ -104,6 +117,9 @@ type remoteRig struct {
 	cli   *fakeRemoteCLI
 	clock *time.Time
 	ended *[]string
+	// endMu guards ended, which a reconnect appends to off the test's
+	// goroutine.
+	endMu *sync.Mutex
 }
 
 func remoteServer(t *testing.T, cli *fakeRemoteCLI) remoteRig {
@@ -125,7 +141,7 @@ func remoteServer(t *testing.T, cli *fakeRemoteCLI) remoteRig {
 	}
 	s := &Server{mgr: NewManager(target.Options{})}
 	s.SetRemoteDevices(rd)
-	return remoteRig{s: s, rd: rd, cli: cli, clock: &clock, ended: &ended}
+	return remoteRig{s: s, rd: rd, cli: cli, clock: &clock, ended: &ended, endMu: &mu}
 }
 
 func (r remoteRig) reserve(t *testing.T) string {
@@ -692,5 +708,177 @@ func TestAMidReserveRetryWaitsForAReserveInFlight(t *testing.T) {
 	}
 	if err == nil {
 		t.Error("release during a reserve = nil, want an error")
+	}
+}
+
+// Holds is true only for the adb serial of a reservation this loupe has
+// active, which is what routes an extension's reverse through loupe-relay.
+func TestHoldsOnlyAnActiveReservationsTarget(t *testing.T) {
+	if (*RemoteDevices)(nil).Holds("localhost:53523") {
+		t.Error("a loupe with no remote devices holds a target")
+	}
+	rig := remoteServer(t, &fakeRemoteCLI{release: make(chan struct{})})
+	key := rig.reserve(t)
+	if rig.rd.Holds("localhost:53523") {
+		t.Error("held while still reserving")
+	}
+	close(rig.cli.release)
+	waitFor(t, func() bool { return rig.only(t).State == remoteActive })
+	if !rig.rd.Holds("localhost:53523") {
+		t.Error("the active reservation's target is not held")
+	}
+	if rig.rd.Holds("localhost:5555") || rig.rd.Holds("remote:"+key) {
+		t.Error("held a target that is not the reservation's adb serial")
+	}
+	if rec := do(rig.s, http.MethodDelete, "/api/remote?key="+key, ""); rec.Code != http.StatusOK {
+		t.Fatalf("release = %d %s", rec.Code, rec.Body)
+	}
+	if rig.rd.Holds("localhost:53523") {
+		t.Error("still held after release")
+	}
+}
+
+// presenceMap stands in for the manager's adb presence in reconnect tests.
+type presenceMap struct {
+	mu sync.Mutex
+	m  map[string]string
+}
+
+func (p *presenceMap) get(id string) string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.m[id]
+}
+
+func (p *presenceMap) set(id, state string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.m[id] = state
+}
+
+func activeWithPresence(t *testing.T, cli *fakeRemoteCLI) (remoteRig, string, *presenceMap) {
+	t.Helper()
+	rig := remoteServer(t, cli)
+	p := &presenceMap{m: map[string]string{}}
+	rig.rd.SetPresence(p.get)
+	key := rig.reserve(t)
+	waitFor(t, func() bool { return rig.only(t).State == remoteActive })
+	p.set("localhost:53523", "device")
+	return rig, key, p
+}
+
+func (r remoteRig) endedTargets() []string {
+	r.endMu.Lock()
+	defer r.endMu.Unlock()
+	return append([]string(nil), *r.ended...)
+}
+
+const connectCall = "device remote connect --project=demo-project 21kulawh96ut3"
+
+// What happened on 2026-12-03: the Firebase tunnel for localhost:53900 dropped
+// 29 s after it came up. The reservation still stood, but its row pointed at
+// a serial adb no longer listed, so Holds was false and an extension's
+// reverse went to Firebase's proxy instead of loupe-relay.
+func TestADroppedTunnelIsReconnectedAndTheReservationFollowsIt(t *testing.T) {
+	rig, key, p := activeWithPresence(t, &fakeRemoteCLI{})
+
+	rig.rd.ReconnectLost()
+	if n := rig.cli.count(connectCall); n != 0 {
+		t.Fatalf("reconnected a tunnel adb still lists (%d)", n)
+	}
+
+	p.set("localhost:53523", "missing")
+	rig.rd.ReconnectLost()
+	waitFor(t, func() bool { return rig.only(t).Target == "localhost:54648" })
+	if !rig.rd.Holds("localhost:54648") || rig.rd.Holds("localhost:53523") {
+		t.Error("Holds did not follow the reservation to its new serial")
+	}
+	if e := rig.endedTargets(); len(e) != 1 || e[0] != "localhost:53523 deleted" {
+		t.Errorf("ended targets = %v, want the old serial deleted", e)
+	}
+	if got := onDisk(t, rig.rd.path, key); got.Target != "localhost:54648" {
+		t.Errorf("saved target = %q", got.Target)
+	}
+	for _, l := range rig.cli.ran() {
+		if strings.HasPrefix(l, "device remote extend") || strings.HasPrefix(l, "device remote remove") {
+			t.Errorf("a reconnect ran %q", l)
+		}
+	}
+
+	if rec := do(rig.s, http.MethodDelete, "/api/remote?key="+key, ""); rec.Code != http.StatusOK {
+		t.Fatalf("release = %d %s", rec.Code, rec.Body)
+	}
+	if e := rig.endedTargets(); len(e) != 2 || e[1] != "localhost:54648 released" {
+		t.Errorf("ended targets = %v, want the new serial released", e)
+	}
+}
+
+// A serial the manager has not heard of yet is a tunnel adb has not listed
+// yet, until remoteLostGrace has passed since the reservation went active.
+func TestAnUnlistedSerialIsLostOnlyAfterTheGrace(t *testing.T) {
+	rig, _, p := activeWithPresence(t, &fakeRemoteCLI{})
+	p.set("localhost:53523", "")
+	rig.rd.ReconnectLost()
+	if n := rig.cli.count(connectCall); n != 0 {
+		t.Fatalf("reconnected inside the grace (%d)", n)
+	}
+	*rig.clock = rig.clock.Add(remoteLostGrace)
+	rig.rd.ReconnectLost()
+	waitFor(t, func() bool { return rig.only(t).Target == "localhost:54648" })
+}
+
+// A reconnect that fails says why on the row and waits before trying again,
+// longer each time; the reservation stays active and is never extended.
+func TestAFailedReconnectBacksOffAndSaysWhy(t *testing.T) {
+	cli := &fakeRemoteCLI{fail: map[string]string{"device remote connect": "Error: UNAVAILABLE: connection reset"}}
+	rig, _, p := activeWithPresence(t, cli)
+	p.set("localhost:53523", "missing")
+
+	rig.rd.ReconnectLost()
+	waitFor(t, func() bool { return rig.only(t).Error != "" })
+	got := rig.only(t)
+	if got.State != remoteActive || got.Target != "localhost:53523" || !strings.Contains(got.Error, "UNAVAILABLE") {
+		t.Fatalf("after a failed reconnect = %+v", got)
+	}
+	waitFor(t, func() bool { rig.rd.mu.Lock(); defer rig.rd.mu.Unlock(); return !rig.rd.reconnecting[got.Key] })
+	rig.rd.ReconnectLost()
+	if n := cli.count(connectCall); n != 1 {
+		t.Fatalf("retried before the backoff (%d connects)", n)
+	}
+
+	*rig.clock = rig.clock.Add(remoteRetryFirst)
+	cli.setFail(nil)
+	rig.rd.ReconnectLost()
+	waitFor(t, func() bool { return rig.only(t).Target == "localhost:54648" })
+	if got := rig.only(t); got.Error != "" {
+		t.Errorf("error %q outlived a reconnect that worked", got.Error)
+	}
+	if n := cli.count("device remote extend"); n != 0 {
+		t.Errorf("extended %d times", n)
+	}
+}
+
+// A release that lands while the CLI is reconnecting owns the reservation:
+// the new tunnel is disconnected and its serial ended, and the row does not
+// move to it.
+func TestAReleaseDuringAReconnectStopsTheNewTunnel(t *testing.T) {
+	cli := &fakeRemoteCLI{connectHold: make(chan struct{}), connected: make(chan struct{})}
+	rig, key, p := activeWithPresence(t, cli)
+	p.set("localhost:53523", "missing")
+
+	rig.rd.ReconnectLost()
+	<-cli.connected
+	if rec := do(rig.s, http.MethodDelete, "/api/remote?key="+key, ""); rec.Code != http.StatusOK {
+		t.Fatalf("release = %d %s", rec.Code, rec.Body)
+	}
+	close(cli.connectHold)
+	disconnect := "device remote disconnect --project=demo-project 21kulawh96ut3"
+	waitFor(t, func() bool { return cli.count(disconnect) == 2 })
+	waitFor(t, func() bool { return len(rig.endedTargets()) == 2 })
+	if e := rig.endedTargets(); e[0] != "localhost:53523 released" || e[1] != "localhost:54648 released" {
+		t.Errorf("ended targets = %v", e)
+	}
+	if got := rig.only(t); got.State != remoteEnded || got.Target != "localhost:53523" {
+		t.Errorf("row after release = %+v", got)
 	}
 }

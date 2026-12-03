@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/bmcreations/loupe/internal/target/android"
 
@@ -58,6 +59,72 @@ func TestADeviceAdbStopsListingIsKeptAndSaysWhy(t *testing.T) {
 	m.SyncDevices([]android.DeviceInfo{acmeReady, emulator}, buildADB)
 	if !infoFor(t, m, acmeReady.Serial).Available {
 		t.Error("plugging the device back in did not make it available")
+	}
+}
+
+// What happened on 2026-12-03: two Firebase tunnels, localhost:53900 and
+// localhost:54648, dropped or were released by another loupe, and stayed in
+// this one's picker as "not connected" until it restarted. A tunnel that
+// comes back takes a new port, so a missing loopback serial is dropped after
+// lostTunnelFor; a USB or Wi-Fi serial is still kept.
+func TestAMissingTunnelSerialIsDroppedAfterAMinute(t *testing.T) {
+	tunnel := android.DeviceInfo{Serial: "localhost:53900", State: "device", Model: "Pixel 10"}
+	wifi := android.DeviceInfo{Serial: "192.168.1.20:5555", State: "device", Model: "Acme One"}
+	m := NewManager(target.Options{})
+	m.SyncDevices([]android.DeviceInfo{acmeReady, tunnel, wifi}, buildADB)
+	m.SyncDevices(nil, buildADB)
+	for _, id := range []string{acmeReady.Serial, tunnel.Serial, wifi.Serial} {
+		if got := m.Presence(id); got != "missing" {
+			t.Fatalf("%s presence = %q, want missing", id, got)
+		}
+	}
+
+	m.dropLostTunnels(time.Now().Add(lostTunnelFor - time.Second))
+	if _, ok := m.Target(tunnel.Serial); !ok {
+		t.Fatal("the tunnel serial was dropped before lostTunnelFor")
+	}
+	m.dropLostTunnels(time.Now().Add(lostTunnelFor + time.Second))
+	if _, ok := m.Target(tunnel.Serial); ok {
+		t.Error("the tunnel serial is still a target after lostTunnelFor missing")
+	}
+	if got := m.Presence(tunnel.Serial); got != "" {
+		t.Errorf("dropped serial presence = %q, want none", got)
+	}
+	for _, id := range []string{acmeReady.Serial, wifi.Serial} {
+		if _, ok := m.Target(id); !ok {
+			t.Errorf("%s was dropped; only loopback serials should be", id)
+		}
+	}
+}
+
+// A tunnel serial that adb lists again before the minute is up is a device
+// again, and is not dropped by the check its going missing armed.
+func TestATunnelSerialThatComesBackIsKept(t *testing.T) {
+	tunnel := android.DeviceInfo{Serial: "127.0.0.1:54648", State: "device", Model: "Pixel 10"}
+	m := NewManager(target.Options{})
+	m.SyncDevices([]android.DeviceInfo{tunnel}, buildADB)
+	m.SyncDevices(nil, buildADB)
+	m.SyncDevices([]android.DeviceInfo{tunnel}, buildADB)
+	m.dropLostTunnels(time.Now().Add(2 * lostTunnelFor))
+	if !infoFor(t, m, tunnel.Serial).Available {
+		t.Error("a tunnel serial adb lists again was dropped or left unavailable")
+	}
+}
+
+func TestLoopbackSerials(t *testing.T) {
+	for id, want := range map[string]bool{
+		"localhost:53900":               true,
+		"127.0.0.1:5555":                true,
+		"[::1]:5555":                    true,
+		"192.168.1.20:5555":             false,
+		"emulator-5554":                 false,
+		"SM02G4061915766":               false,
+		"localhost:adb":                 false,
+		"adb-ABC._adb-tls-connect._tcp": false,
+	} {
+		if got := isLoopbackSerial(id); got != want {
+			t.Errorf("isLoopbackSerial(%q) = %v, want %v", id, got, want)
+		}
 	}
 }
 

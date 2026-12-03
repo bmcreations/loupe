@@ -250,9 +250,44 @@ three steps:
 
 The restart has only run under unit tests, not against a wedged server.
 
+### Tunnel serials
+
+A Firebase device shows up in adb as `localhost:<port>`, the port of the
+`android` CLI's tunnel to it. That tunnel can drop while the reservation still
+stands, and a new one comes up on a new port. Two things follow:
+
+- When the tunnel of a reservation this loupe holds drops, loupe runs
+  `android device remote connect` for it within about 5 s of adb no longer
+  listing the serial; on a Pixel 10 the new serial was up 6 s after the
+  disconnect. The device comes back as a new `localhost:<port>` row,
+  and the old row ends as deleted. Viewers, claims and flags on the old id do
+  not move to the new one. A failed reconnect is retried after 30 s, then
+  doubling up to 5 minutes, and `/api/remote` shows why on the reservation's
+  `error`. A reconnect never extends or releases the reservation.
+- A `localhost:<port>` or `127.0.0.1:<port>` serial that adb stops listing is
+  dropped from the picker after a minute missing, whichever loupe or tool
+  opened the tunnel. A USB or Wi-Fi device is still kept as missing, so the
+  picker can say where it went.
+
 ### No devices
 
 With no targets at all, the picker shows New device and How to connect a phone.
+
+## Extensions on Firebase devices
+
+A Firebase Device Streaming device reaches loupe over adb through the
+`android` CLI's proxy, and that proxy serves `adb reverse` from a daemon an
+app may not connect to. Loupe serves an extension's `reverse` with its own
+relay there instead; [extensions.md](extensions.md#reverse-on-firebase-devices)
+has the mechanism. The same app with liveswap, seen in December 2026:
+
+| Device | Reverse served by | What happened |
+| --- | --- | --- |
+| Pixel 10 (`frankel`), Android 16, API 36, on Firebase | Firebase's `ReverseDaemon`, domain `shell` | `adb reverse` succeeded. Every connect from the app was denied `connectto` on `tcontext=u:r:shell:s0`. |
+| The same Pixel 10 on Firebase, reserved through loupe, relay forced on | loupe-relay | The relay ran as `runas_app` at the app's level (`s0:c71,c257,c512,c768`), bound the name after loupe removed Firebase's reverse, and the app's connections reached liveswap with no denial. Launch took 6 s, and the relay was gone within 2 s of loupe stopping. |
+| The same Pixel 10 on Firebase, reserved through loupe, no override | loupe-relay | After `android device remote disconnect`, the reservation was on the new serial 6 s later, and the old row was gone by the next listing. A launch on the new serial started the relay as `runas_app` at the same level, with no `connectto` denial, and the app's liveswap runtime posted its `attach` report through it 7 s later. |
+| Seeker, Android 16, API 36, over USB (`SM02G4061915766`) | adbd | Reported to reach liveswap; not rerun for this table. |
+| Pixel 9 API 37 emulator, Android 17, arm64-v8a (`emulator-5554`) | loupe-relay, forced on for the test | The relay ran as `runas_app` at the app's level (`s0:c233,c256,c512,c768`) and the app's connections reached liveswap with no `connectto` denial. A relaunch replaced the relay in about a second, and stopping loupe ended it within a second. |
 
 ## Revyl cloud devices
 
