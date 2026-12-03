@@ -872,6 +872,9 @@ func main() {
 		// the header read is bounded.
 		ReadHeaderTimeout: 10 * time.Second,
 	}
+	// A claim wait can run for an hour, and Shutdown waits for running
+	// requests, so they end first, with a 503 that says to wait again.
+	srv.RegisterOnShutdown(api.EndClaimWaits)
 
 	// WebTransport runs over HTTP/3, which is QUIC over UDP, so it needs its
 	// own listener on the same port number and a real certificate. It cannot

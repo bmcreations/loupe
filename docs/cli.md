@@ -49,7 +49,7 @@ claim before input, and requests. Routes, parameters and errors are in
 | `uninstall` | `uninstall` | target package |
 | `camera` | `camera` | target path |
 | `drop` | `drop` | target x y path |
-| `boot`, `release` | `boot`, `release` | target |
+| `boot`, `claim`, `release` | `boot`, `claim`, `release` | target |
 | `boot-status` | `boot_status` | target |
 | `preset` | `apply_preset` | target name |
 | `flags` | `flags` | |
@@ -196,3 +196,17 @@ otherwise. With neither `-session` nor `LOUPE_SESSION`, every CLI command
 under the same agent name is one holder. Two scripts or two agents sharing
 a machine should each set `LOUPE_SESSION` (or `-agent`) so one cannot drive
 a device the other claimed.
+
+`loupe claim <target>` claims a target, or renews your claim, without driving
+it. With `--wait`, it waits in line while another agent holds the target and
+exits 0 with the claim once that agent's claim ends:
+
+```sh
+LOUPE_SESSION=build-42 loupe claim ios:00008140-001A45020C81401C --wait 30m
+```
+
+`--wait` takes a duration or seconds, up to `60m`, and needs a session,
+which keeps your place in line. A wait that runs out exits 1 with
+`claimedBy`, the holder and how many wait; run it again within 10 seconds to
+keep your place. Run it in the background to do other work while it waits.
+See Waiting for a claim in [agent-api.md](agent-api.md).

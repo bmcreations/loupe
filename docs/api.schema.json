@@ -951,6 +951,12 @@
         },
         "target": {
           "type": "string"
+        },
+        "waiters": {
+          "items": {
+            "$ref": "#/$defs/httpapi.WaitingInfo"
+          },
+          "type": "array"
         }
       },
       "required": [

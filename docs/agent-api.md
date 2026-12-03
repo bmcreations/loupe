@@ -27,7 +27,7 @@ Common refusals on routes that change a device:
 | Status | `code` | Meaning |
 |---|---|---|
 | 409 | `humanHeld` | A person is touching the target. Has `retryAfterMs` and a `Retry-After` header. |
-| 409 | `claimedBy` | Another agent holds a claim. The holder is in `claim`. |
+| 409 | `claimedBy` | Another agent holds a claim. The holder is in `claim`, and agents waiting for it in `claim.waiters`. |
 | 409 | `claimLapsed` | The caller's own claim ran out (no call for 10 minutes) and nobody has claimed since. Claim again. |
 | 409 | `handsOff` | The target is marked off limits. No retry time. |
 | 409 | `interrupted` | A person sent an interrupt flag the agent has not read ([flags.md](flags.md)). |
@@ -1540,7 +1540,7 @@ agent sessions off one device. It is a lease:
 
 | Route | Effect |
 |---|---|
-| `POST /api/claims?target=` | Claims the target for the caller (`X-Loupe-Agent`, `X-Loupe-Session`). A body `{"agent","session","link"}` may say the same. `link` is an https URL of at most 512 bytes. |
+| `POST /api/claims?target=` | Claims the target for the caller (`X-Loupe-Agent`, `X-Loupe-Session`). A body `{"agent","session","link"}` may say the same. `link` is an https URL of at most 512 bytes. With `&wait=`, waits in line while another agent holds it (see Waiting for a claim). |
 | `DELETE /api/claims?target=` | Releases it. Someone else's needs `?force=1`, which is what the picker's Release sends. Works on a target that is no longer listed; `DELETE /api/devices` releases the device's claim itself. |
 | `GET /api/claims` | Lists claims. |
 
@@ -1611,6 +1611,47 @@ with what it last read, and the next claim, release or lapse replaces the file
 with that server's copy: a claim the file held that this server had not read
 yet is lost, and its device is free to any agent.
 
+### Waiting for a claim
+
+`POST /api/claims?target=&wait=<duration>` waits while another agent holds the
+target, and answers 200 with the claim the moment that agent's claim ends: a
+release, the picker's Release, or a lapse. `wait` is a Go duration (`90s`,
+`10m`) or seconds, at most `60m`, and the call needs `X-Loupe-Session`, which
+keeps the caller's place in line. A free target is claimed at once, as without
+`wait`.
+
+The claim is handed over inside the same lock that ended the old one, so
+nothing else can claim the target in between, a plain `POST /api/claims` that
+notices a lapse first included. Waiters on one server are served in the order
+they came. Waiters on different servers are not ordered against each other: a
+release through another server reaches a waiter here when it next reads
+`claims.json`, about once a second.
+
+A wait that runs out, or whose client hangs up, keeps its place for 10
+seconds, so a caller can wait again without losing its turn; a place being
+kept that way is passed over when the target frees up. A second wait from the
+same session takes the first one's place, and the first answers 409
+`claimedBy`.
+
+| Answer | When |
+|---|---|
+| 200, the claim | The target was free, or the holder's claim ended. |
+| 409 `claimedBy` | The wait ran out, or a newer wait from the session replaced it. `claim` is the holder, with `claim.waiters`. |
+| 409 `handsOff` | The target is marked hands off, before or during the wait. |
+| 404 | The device was deleted or shut down during the wait. |
+| 503, `Retry-After` | The server is shutting down. Wait again once it is back. |
+| 400 | No session, a bad `wait`, or a target on another loupe server: claim that through its own server. |
+
+While anyone waits, a claim as `GET /api/claims`, `/api/targets` and a
+`claimedBy` 409 show it carries `waiters [{agent, session, since}]`, oldest
+first, so the holder can see that a long hold keeps someone out. The trace
+records `claimWait`, `claimGranted` (with `waitedMs` and `after`: `release`,
+`forced`, `lapse` or `elsewhere`) and `claimWaitEnded`, and every
+`POST /api/claims` refused with `claimedBy`.
+
+A session blocked in a wait makes no other calls, so a claim it holds on
+another target can lapse meanwhile.
+
 A flag names a holder (`claimedBy`, and `held_by_you` in `loupe mcp`) only on
 the server the holder last claimed through, where its flag listener runs. A
 flag raised on another server names nobody, and that server picks who gets it
@@ -1635,7 +1676,8 @@ agent's claim, then the human hold. None of them refuses a person: a live
 
 `/api/targets` carries `claim`, `handsOff` and `drivenBy` (the agent whose
 input went through in the last 10 seconds, with or without an open session;
-releasing that agent's claim clears it at once).
+releasing that agent's claim clears it at once). The picker adds the number
+of `claim.waiters` to the row: "Claimed by claude · 2 waiting".
 Two more fields come from refusals, also with or without an open session:
 
 - `waiting {agent, session, since}`: an agent a person's hold is refusing.

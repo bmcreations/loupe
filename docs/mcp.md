@@ -53,7 +53,7 @@ Any other MCP client takes the same command, `~/.local/bin/loupe mcp`, with
 `logcat`, `crashes`, `crash`, `install`, `uninstall`, `camera`, `drop`, `boot`, `boot_status`,
 `shutdown`, `clipboard`, `settings`, `presets`, `add_media`, `camera_sources`,
 `record_start`, `record_stop`, `record_save`, `recordings`, `record_frames`, `record_delete`,
-`release`, `flags`, `flag`, `submit_feedback`, `list_extensions` and `call_extension`. `logcat` takes `tag` and
+`claim`, `release`, `flags`, `flag`, `submit_feedback`, `list_extensions` and `call_extension`. `logcat` takes `tag` and
 `text` as `/api/logcat` does
 ([agent-api.md](agent-api.md#get-apilogcattargetid)): in Expo Go, where
 `package` narrows only to Expo Go, `tag: "ReactNativeJS"` narrows to the
@@ -191,6 +191,14 @@ host instead.
   up. SIGKILL leaves a claim behind until its lease lapses 10 minutes after
   the last call, and so does a release that times out while another server
   holds the claim lock. A claim you did not make is never forced.
+- `claim` claims a target, or renews this session's claim, without driving
+  it. With `wait` (a duration or seconds, at most `1m` here) it waits in line
+  while another agent holds the target and returns the claim the moment that
+  agent's claim ends. A wait that runs out fails with `claimedBy`, the holder
+  and how many wait; calling again within 10 seconds keeps your place. For a
+  longer wait, run `loupe claim <target> --wait 30m` with the same
+  `LOUPE_SESSION`, which waits up to an hour. A claim the tool took is
+  released on exit like any other.
 - It never sends `X-Loupe-Viewer`, so its input is never a person's and does
   not bypass the human hold.
 - A refusal comes back as a tool error with the status, `code`,

@@ -59,6 +59,9 @@ func (c inputCaller) annotate(rec map[string]any) {
 	if c.agent != "" {
 		rec["agent"] = c.agent
 	}
+	if c.session != "" {
+		rec["session"] = c.session
+	}
 }
 
 // inputCaller reads the headers. A viewer id that is missing, malformed or
