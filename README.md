@@ -140,9 +140,9 @@ the tools, and [docs/agent-api.md](docs/agent-api.md) every HTTP route.
   the composable that drew it, with its source line.
 - `camera` points an AVD's, simulator's or iPhone's back camera at an
   image, so a scanner can be tested without holding a phone up to a screen.
-- `pull` copies a test's output to the Mac without `adb pull`, read-only. On
-  Android that's Macrobenchmark traces and JSON in the package's
-  `Android/media` folder, and on iOS a development app's container
+- `pull` copies a file or folder to the Mac, read-only, such as a
+  Macrobenchmark run's traces and JSON. On Android it reads what `adb pull`
+  reads, and on iOS a development app's container
   (`GET /api/files`, [agent-api.md](docs/agent-api.md)).
 - Claims, the human hold and flags let you share a device with an agent. See
   [Work on the same device as your agent](#work-on-the-same-device-as-your-agent).

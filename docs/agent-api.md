@@ -42,7 +42,7 @@ Common refusals on routes that change a device:
 | `POST /api/input` | Tap, swipe, text, keys, buttons, launch, open URL, wait |
 | `GET /api/app` | The foreground app, or a named app's process ID |
 | `PUT`, `GET /api/app-file` | Write or read one file in a physical iPhone app's data container |
-| `GET /api/files` | Read a test's output off the device: Android media folder or iOS app container |
+| `GET /api/files` | Read a file or folder off the device: what `adb pull` reads on Android, an app container on iOS |
 | `POST /api/sequence` | Several input steps in one request |
 | `POST /api/drop` | Paste an image into a simulator text field |
 | `POST /api/install` | Install an APK, a split set or an App Bundle (`.aab`), or an iOS app |
@@ -589,15 +589,16 @@ the path that was read, after links are resolved.
 
 Where a pull may read depends on the target:
 
-- **Android**: only `/storage/emulated/0/Android/media/<package>/` and below,
-  also written `/sdcard/Android/media/<package>/`. That is where Macrobenchmark
-  and the AndroidX test runner's `additionalTestOutputDir` write. The package
-  must have an instrumentation (`pm list instrumentation`) or be debuggable.
-  App-private data (`/data/data`, `run-as`), `Android/data`, other users'
-  storage and the rest of shared storage are refused. Before anything is read,
-  loupe resolves the path on the device with `readlink -f`. A path that
-  resolves outside the package's media folder is refused. `package`, when
-  given, must name that folder's package.
+- **Android**: what `adb pull` reads. Any absolute path the adb shell user
+  can read: all of shared storage (`/sdcard`, `/storage/emulated/<user>`,
+  `Android/data` and `Android/media` included), `/data/local/tmp` and the
+  rest. Macrobenchmark and the AndroidX test runner's
+  `additionalTestOutputDir` write to `/sdcard/Android/media/<package>/`. loupe
+  never runs `run-as`, so an app's private data under `/data/data` is out of
+  reach, as it is for `adb pull`. The path is resolved on the device with
+  `readlink -f`, and the resolved path is what is read. A folder's files the
+  shell user can't read are missing from the tar. `package` is refused: an
+  Android pull is named by its path.
 - **iOS simulator and physical iPhone**: a development app's data container,
   named by `package` (the bundle ID). `path` is relative to the container,
   such as `Documents/run.json`. Each part of it is letters, digits, `.`,
@@ -615,9 +616,8 @@ GET /api/files?target=<serial>&path=/sdcard/Android/media/com.example.benchmark/
 <tar: com.example.benchmark/, com.example.benchmark/Startup_iter000.perfetto-trace, ...>
 ```
 
-Path checks don't stop at `..`. A path with a `.` or `..` segment, a quote,
-`$` or another character outside the allowed set is refused before anything
-reaches the device. Unlike the other reads, a pull is refused on a target
+A path with a `.` or `..` segment, a quote, `$` or another character outside
+the allowed set is refused before anything reaches the device. Unlike the other reads, a pull is refused on a target
 marked hands off or claimed by another agent, since it reaches into the
 device's storage, not only its screen. A person at the phone doesn't hold it
 off. The trace records `pull` with the package, path, bytes, entries left out
@@ -626,7 +626,7 @@ and time.
 | Status | Meaning |
 |---|---|
 | 400 | `path` is missing or fails its check. |
-| 403 | The path resolves outside where the target allows pulls, the package has no instrumentation and isn't debuggable, or it is neither a file nor a folder. |
+| 403 | The path resolves outside where the target allows pulls (an iOS container), or to something that is neither a file nor a folder. |
 | 404 | The path or the app isn't there. |
 | 409 | `handsOff`, or `claimedBy` another agent. |
 | 501 | The target can't pull files (a peer server's target). |

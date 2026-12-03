@@ -27,19 +27,18 @@ func TestCheckDevicePath(t *testing.T) {
 		{"media folder, trailing slash", "", benchDir + "/", true},
 		{"file in it", "", benchDir + "/run_iter000.perfetto-trace", true},
 		{"sdcard form", "", "/sdcard/Android/media/com.example.benchmark/additional_test_output", true},
-		{"package matches", "com.example.benchmark", benchDir, true},
-		{"package differs", "com.example.other", benchDir, false},
+		{"Android/data", "", "/storage/emulated/0/Android/data/com.example.benchmark", true},
+		{"DCIM", "", "/storage/emulated/0/DCIM", true},
+		{"another user", "", "/storage/emulated/10/Download", true},
+		{"local tmp", "", "/data/local/tmp/out.json", true},
+		{"root", "", "/", true},
+		{"a space", "", benchDir + "/a b", true},
+		{"package given", "com.example.benchmark", benchDir, false},
 		{"dot dot", "", benchDir + "/../com.whatsapp", false},
 		{"dot dot at the end", "", benchDir + "/..", false},
 		{"dot", "", benchDir + "/./x", false},
-		{"app data", "", "/data/data/com.example.benchmark/files", false},
-		{"Android/data", "", "/storage/emulated/0/Android/data/com.example.benchmark", false},
-		{"DCIM", "", "/storage/emulated/0/DCIM", false},
-		{"media root", "", "/storage/emulated/0/Android/media", false},
-		{"media root slash", "", "/storage/emulated/0/Android/media/", false},
 		{"relative", "", "Android/media/com.example.benchmark", false},
-		{"another user", "", "/storage/emulated/10/Android/media/com.example.benchmark", false},
-		{"not a package", "", "/storage/emulated/0/Android/media/benchmark", false},
+		{"empty", "", "", false},
 		{"quote", "", benchDir + "/a'b", false},
 		{"dollar", "", benchDir + "/$(reboot)", false},
 		{"newline", "", benchDir + "/a\nb", false},
@@ -77,11 +76,9 @@ esac
 	return NewDevice(ADB{Path: adb}, DeviceInfo{Serial: "s", State: "device"}, "", ""), argv
 }
 
-const instrumented = "instrumentation:com.example.benchmark/androidx.test.runner.AndroidJUnitRunner (target=com.example.benchmark)\n"
-
 func TestOpenDeviceFileReadsAFile(t *testing.T) {
 	p := benchDir + "/data.json"
-	d, argv := pullADB(t, instrumented+"LOUPE_REAL="+p+"\nLOUPE_STAT=regular file|5\n", []byte("hello"))
+	d, argv := pullADB(t, "LOUPE_REAL="+p+"\nLOUPE_STAT=regular file|5\n", []byte("hello"))
 	f, err := d.OpenDeviceFile(context.Background(), "", p)
 	if err != nil {
 		t.Fatalf("OpenDeviceFile: %v", err)
@@ -103,7 +100,7 @@ func TestOpenDeviceFileReadsAFile(t *testing.T) {
 // exec-out ends cleanly when cat fails, so a short read is the error.
 func TestOpenDeviceFileFailsAShortRead(t *testing.T) {
 	p := benchDir + "/data.json"
-	d, _ := pullADB(t, instrumented+"LOUPE_REAL="+p+"\nLOUPE_STAT=regular file|50\n", nil)
+	d, _ := pullADB(t, "LOUPE_REAL="+p+"\nLOUPE_STAT=regular file|50\n", nil)
 	f, err := d.OpenDeviceFile(context.Background(), "", p)
 	if err != nil {
 		t.Fatalf("OpenDeviceFile: %v", err)
@@ -121,7 +118,7 @@ func TestOpenDeviceFileTarsAFolder(t *testing.T) {
 	tw.WriteHeader(&tar.Header{Name: "./a.perfetto-trace", Typeflag: tar.TypeReg, Mode: 0o644, Size: 3})
 	tw.Write([]byte("abc"))
 	tw.Close()
-	d, argv := pullADB(t, instrumented+"LOUPE_REAL="+benchDir+"\nLOUPE_STAT=directory|3452\n", buf.Bytes())
+	d, argv := pullADB(t, "LOUPE_REAL="+benchDir+"\nLOUPE_STAT=directory|3452\n", buf.Bytes())
 
 	f, err := d.OpenDeviceFile(context.Background(), "", "/sdcard/Android/media/com.example.benchmark/")
 	if err != nil {
@@ -151,38 +148,21 @@ func TestOpenDeviceFileRefuses(t *testing.T) {
 		want              error
 	}{
 		{
-			"symlink out of the media folder", instrumented +
-				"LOUPE_REAL=/storage/emulated/0/DCIM/Camera/IMG_0001.jpg\nLOUPE_STAT=regular file|10\n",
-			benchDir + "/photo.jpg", target.ErrPathOutOfScope,
-		},
-		{
-			"symlink into another app's media", instrumented +
-				"LOUPE_REAL=/storage/emulated/0/Android/media/com.whatsapp/WhatsApp\nLOUPE_STAT=directory|10\n",
-			benchDir + "/wa", target.ErrPathOutOfScope,
-		},
-		{
-			"symlink to app-private data", instrumented +
-				"LOUPE_REAL=/data/data/com.example.benchmark/files\nLOUPE_STAT=directory|10\n",
-			benchDir + "/private", target.ErrPathOutOfScope,
-		},
-		{
-			"package not instrumented or debuggable",
-			"instrumentation:com.other.test/androidx.test.runner.AndroidJUnitRunner (target=com.other)\n" +
-				"    pkgFlags=[ HAS_CODE ALLOW_CLEAR_USER_DATA ALLOW_BACKUP ]\n" +
-				"LOUPE_REAL=" + benchDir + "\nLOUPE_STAT=directory|10\n",
-			benchDir, target.ErrPathOutOfScope,
+			"symlink to a name the pattern refuses",
+			"LOUPE_REAL=/storage/emulated/0/a$b\nLOUPE_STAT=regular file|10\n",
+			benchDir + "/link", target.ErrPathOutOfScope,
 		},
 		{
 			"resolved name with a newline",
-			instrumented + "LOUPE_REAL=" + benchDir + "/a\nLOUPE_REAL=" + benchDir + "/b\nLOUPE_STAT=regular file|1\n",
+			"LOUPE_REAL=" + benchDir + "/a\nLOUPE_REAL=" + benchDir + "/b\nLOUPE_STAT=regular file|1\n",
 			benchDir + "/a", target.ErrPathOutOfScope,
 		},
 		{
-			"not there", instrumented + "LOUPE_REAL=" + benchDir + "/gone\n",
+			"not there", "LOUPE_REAL=" + benchDir + "/gone\n",
 			benchDir + "/gone", fs.ErrNotExist,
 		},
 		{
-			"a fifo", instrumented + "LOUPE_REAL=" + benchDir + "/p\nLOUPE_STAT=fifo|0\n",
+			"a fifo", "LOUPE_REAL=" + benchDir + "/p\nLOUPE_STAT=fifo|0\n",
 			benchDir + "/p", target.ErrPathOutOfScope,
 		},
 	} {
@@ -202,21 +182,44 @@ func TestOpenDeviceFileRefuses(t *testing.T) {
 	}
 }
 
-// A debuggable build with no instrumentation is test output too.
-func TestOpenDeviceFileAllowsADebuggableBuild(t *testing.T) {
-	p := benchDir + "/x"
-	d, _ := pullADB(t, "    pkgFlags=[ DEBUGGABLE HAS_CODE ALLOW_CLEAR_USER_DATA ALLOW_BACKUP ]\n"+
-		"LOUPE_REAL="+p+"\nLOUPE_STAT=regular file|2\n", []byte("ok"))
-	f, err := d.OpenDeviceFile(context.Background(), "", p)
+// A symlink is followed wherever it leads, as adb pull follows it, and the
+// resolved path is what is read.
+func TestOpenDeviceFileFollowsASymlink(t *testing.T) {
+	real := "/storage/emulated/0/Download/run.json"
+	d, argv := pullADB(t, "LOUPE_REAL="+real+"\nLOUPE_STAT=regular file|2\n", []byte("ok"))
+	f, err := d.OpenDeviceFile(context.Background(), "", benchDir+"/link")
 	if err != nil {
 		t.Fatalf("OpenDeviceFile: %v", err)
 	}
+	if b, err := io.ReadAll(f.Body); err != nil || string(b) != "ok" {
+		t.Fatalf("body = %q, %v", b, err)
+	}
 	f.Body.Close()
+	if f.Path != real {
+		t.Errorf("path = %q; want %q", f.Path, real)
+	}
+	if calls := readArgv(t, argv); len(calls) != 2 || !strings.Contains(calls[1], "cat -- '"+real+"'") {
+		t.Errorf("adb calls = %q", calls)
+	}
+}
+
+// No pull runs run-as: the probe and the read are the shell user's own.
+func TestPullNeverRunsRunAs(t *testing.T) {
+	p := "/data/data/com.example.benchmark/files/x"
+	d, argv := pullADB(t, "", nil)
+	if _, err := d.OpenDeviceFile(context.Background(), "", p); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("OpenDeviceFile = %v; want not exist, as the shell user sees it", err)
+	}
+	for _, c := range readArgv(t, argv) {
+		if strings.Contains(c, "run-as") {
+			t.Errorf("adb call ran run-as: %q", c)
+		}
+	}
 }
 
 func TestPullProbeQuotesThePath(t *testing.T) {
-	got := pullProbe(benchDir+"/a b", "com.example.benchmark")
-	if !strings.Contains(got, "readlink -f -- '"+benchDir+"/a b'") || !strings.Contains(got, "dumpsys package 'com.example.benchmark'") {
+	got := pullProbe(benchDir + "/a b")
+	if !strings.Contains(got, "readlink -f -- '"+benchDir+"/a b'") {
 		t.Errorf("probe = %q", got)
 	}
 }

@@ -21,8 +21,8 @@ import (
 
 type pullIn struct {
 	Targeted
-	Path    string `json:"path,omitempty" jsonschema:"the file or folder to pull. Android: a path under /sdcard/Android/media/<package>/ (or /storage/emulated/0/...), where Macrobenchmark and the AndroidX test runner write their output. iOS: a path relative to the app's data container, such as Documents/run.json; leave it out for the whole container"`
-	Package string `json:"package,omitempty" jsonschema:"iOS: the app's bundle ID, required. Android: optional, and when given it must be the package the path's media folder belongs to"`
+	Path    string `json:"path,omitempty" jsonschema:"the file or folder to pull. Android: an absolute path the adb shell user can read, as with adb pull; Macrobenchmark and the AndroidX test runner write to /sdcard/Android/media/<package>/. iOS: a path relative to the app's data container, such as Documents/run.json; leave it out for the whole container"`
+	Package string `json:"package,omitempty" jsonschema:"iOS: the app's bundle ID, required. Android: leave it out; the path names what to pull"`
 	Dest    string `json:"dest" jsonschema:"a folder on the Mac running loupe mcp to save into, made if missing. A file lands at dest/<its name>, a folder at dest/<its name>/...; files already there with the same names are replaced, as adb pull does"`
 }
 
@@ -45,8 +45,8 @@ func addPullTool(s *mcp.Server, c *Client) {
 	mcp.AddTool(s, &mcp.Tool{
 		Name: "pull",
 		Description: "Copy a file or folder a test left on the device to a folder on this Mac, read-only, and answer the local paths with their sizes. " +
-			"Android reads only an instrumentation or debuggable package's /sdcard/Android/media/<package>/ (Macrobenchmark traces and JSON, additionalTestOutputDir); " +
-			"iOS reads a development app's data container, named by package. Symlinks that leave those folders are refused, and links inside a folder are left out. " +
+			"Android reads what adb pull reads, as the adb shell user and never through run-as (Macrobenchmark traces and JSON are under /sdcard/Android/media/<package>/); " +
+			"iOS reads a development app's data container, named by package, and refuses a symlink that leaves it. Links inside a pulled folder are left out. " +
 			"Claims the target, so it is refused (409) on a target marked hands off or claimed by another agent; a person at the phone does not hold it off.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in pullIn) (*mcp.CallToolResult, any, error) {
 		if in.Dest == "" {
