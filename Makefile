@@ -113,6 +113,7 @@ test:
 	go test ./...
 	node web/run-tests.mjs
 	./scripts/check-private-paths.sh
+	bash scripts/linux-vet.sh --selftest
 
 vet:
 	go vet ./...
