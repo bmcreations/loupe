@@ -34,7 +34,7 @@ func (s *Simulator) InstallApp(ctx context.Context, archive string) (*target.App
 			return nil, fmt.Errorf("simctl install: %w", ctx.Err())
 		}
 		if _, isExit := err.(*exec.ExitError); isExit {
-			return nil, &target.InstallError{Code: "simctlInstall", Reason: simctlReason(text), Output: text}
+			return nil, appleDoubleHint(&target.InstallError{Code: "simctlInstall", Reason: simctlReason(text), Output: text})
 		}
 		return nil, fmt.Errorf("simctl install: %w", err)
 	}

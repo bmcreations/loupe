@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	"github.com/bmcreations/loupe/internal/target"
@@ -24,8 +25,8 @@ const maxAppEntries = 200_000
 
 // UnpackApp extracts the one .app bundle in archive into dir and returns
 // its path. The bundle is either Payload/Name.app, as in an .ipa, or a
-// Name.app at the top, as Finder zips one. Entries outside the bundle are
-// skipped; an entry that would land outside dir, or a symlink that points
+// Name.app at the top, as Finder zips one. Entries outside the bundle, and
+// macOS's own (macMetadata), are skipped; an entry that would land outside dir, or a symlink that points
 // out of the bundle, fails the whole unpack.
 func UnpackApp(archive, dir string) (string, error) {
 	zr, err := zip.OpenReader(archive)
@@ -55,7 +56,7 @@ func UnpackApp(archive, dir string) (string, error) {
 	root := filepath.Join(dir, filepath.Base(bundle))
 	for _, f := range zr.File {
 		name := filepath.ToSlash(f.Name)
-		if name != bundle+"/" && !strings.HasPrefix(name, bundle+"/") {
+		if name != bundle+"/" && !strings.HasPrefix(name, bundle+"/") || macMetadata(name) {
 			continue
 		}
 		rel := strings.TrimPrefix(strings.TrimPrefix(name, bundle), "/")
@@ -73,15 +74,28 @@ func UnpackApp(archive, dir string) (string, error) {
 	return root, nil
 }
 
+// macMetadata is an entry macOS adds when it zips, which is no part of the
+// app: anything under __MACOSX/, and the AppleDouble ._X file that plain
+// `ditto -c -k` writes beside each file or folder X with extended
+// attributes. One beside a nested bundle, such as PlugIns/._Share.appex,
+// is read as a bundle of its own, and simctl refuses the app with "Failed
+// to create app extension placeholder".
+func macMetadata(name string) bool {
+	for _, p := range strings.Split(filepath.ToSlash(name), "/") {
+		if p == "__MACOSX" || strings.HasPrefix(p, "._") {
+			return true
+		}
+	}
+	return false
+}
+
 // appRoot is the bundle an entry belongs to: "Payload/Name.app" or
-// "Name.app". macOS's zip adds __MACOSX/ copies of resource forks, which
-// belong to nothing.
+// "Name.app". macOS's own entries belong to nothing.
 func appRoot(name string) (string, bool) {
-	name = filepath.ToSlash(name)
-	if strings.HasPrefix(name, "__MACOSX/") {
+	if macMetadata(name) {
 		return "", false
 	}
-	parts := strings.Split(name, "/")
+	parts := strings.Split(filepath.ToSlash(name), "/")
 	switch {
 	case len(parts) >= 2 && parts[0] == "Payload" && strings.HasSuffix(parts[1], ".app"):
 		return parts[0] + "/" + parts[1], true
@@ -207,9 +221,25 @@ func parseDevicectlInstall(b []byte) (*target.InstallError, bool) {
 		}
 		e = e.UserInfo.Underlying.Error
 	}
-	return &target.InstallError{
+	return appleDoubleHint(&target.InstallError{
 		Code:   fmt.Sprintf("%s %d", inner.Domain, inner.Code),
 		Reason: strings.Join(parts, " "),
 		Output: string(b),
-	}, true
+	}), true
+}
+
+// appleDoubleRe finds a ._ or __MACOSX path component in a device's
+// answer.
+var appleDoubleRe = regexp.MustCompile(`(^|[/\s"'])(\._[^/\s"']+|__MACOSX)([/\s"']|$)`)
+
+// appleDoubleHint adds the cause to a refusal that names one of macOS's ._
+// files. UnpackApp skips them, so this is for one that gets past it: the
+// device's own words, such as simctl's "File not found", do not say it.
+func appleDoubleHint(ie *target.InstallError) *target.InstallError {
+	if !appleDoubleRe.MatchString(ie.Output) {
+		return ie
+	}
+	ie.Reason = strings.TrimSpace(ie.Reason + " The app holds macOS AppleDouble (._) files from the zip;" +
+		" zip it with ditto -c -k --norsrc --noextattr --noqtn --keepParent Name.app Name.zip.")
+	return ie
 }
