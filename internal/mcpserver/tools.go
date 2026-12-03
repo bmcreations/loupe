@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/bmcreations/loupe/internal/target/android"
 
@@ -60,6 +61,7 @@ var toolRoutes = []toolRoute{
 	{"boot", http.MethodPost, "/api/devices/boot"},
 	{"boot_status", http.MethodGet, "/api/devices/boot"},
 	{"apply_preset", http.MethodPost, "/api/presets/apply"},
+	{"claim", http.MethodPost, "/api/claims"},
 	{"release", http.MethodDelete, "/api/claims"},
 	{"flags", http.MethodGet, "/api/flags"},
 	{"flag", http.MethodGet, "/api/flags"},
@@ -233,6 +235,11 @@ type urlIn struct {
 type bootIn struct {
 	Targeted
 	Wait string `json:"wait,omitempty" jsonschema:"how long to wait for the device to come up: a duration (90s, 10m) or seconds, at most 15m; the server defaults to 4m. 0 starts the boot and returns at once, to poll with boot_status"`
+}
+
+type claimIn struct {
+	Targeted
+	Wait string `json:"wait,omitempty" jsonschema:"how long to wait in line while another agent holds the target: a duration (90s, 10m) or seconds, at most 1m here (loupe claim waits up to 60m). Without it, a held target is refused at once"`
 }
 
 type logcatIn struct {
@@ -588,6 +595,21 @@ func addTools(s *mcp.Server, c *Client) {
 	})
 
 	mcp.AddTool(s, &mcp.Tool{
+		Name:        "claim",
+		Description: "Claim a target before driving it, or renew this session's claim, and return the claim. Driving tools claim on their own; use this to wait for a target another agent holds. With wait, it waits in line and is given the target the moment that agent's claim ends, ahead of agents that came later; the refusal when the wait runs out names the holder and who else waits. Waiting again within 10 seconds keeps your place.",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in claimIn) (*mcp.CallToolResult, any, error) {
+		var wait time.Duration
+		if in.Wait != "" {
+			d, err := parseWait(in.Wait)
+			if err != nil {
+				return errResult(err), nil, nil
+			}
+			wait = d
+		}
+		return jsonResult(c.takeClaim(ctx, in.Target, wait, true))
+	})
+
+	mcp.AddTool(s, &mcp.Tool{
 		Name:        "release",
 		Description: "Give back this session's claim on a target, so another agent can drive it. Claims are also released when loupe mcp exits, and lapse after 10 idle minutes.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in Targeted) (*mcp.CallToolResult, any, error) {
@@ -716,6 +738,23 @@ func (c *Client) appendScreen(ctx context.Context, target string, res *mcp.CallT
 // jsonResult hands the server's JSON back as the tool's text. An HTTP error
 // is a tool error, not a protocol one, so the model reads the server's code
 // (humanHeld, claimedBy, handsOff) and its retry time and can act on them.
+// parseWait reads a wait as the server does: a Go duration ("90s", "10m")
+// or a bare number of seconds.
+func parseWait(v string) (time.Duration, error) {
+	d, err := time.ParseDuration(v)
+	if err != nil {
+		secs, serr := strconv.ParseFloat(v, 64)
+		if serr != nil {
+			return 0, fmt.Errorf("wait must be a duration (90s, 10m) or seconds, not %q", v)
+		}
+		d = time.Duration(secs * float64(time.Second))
+	}
+	if d < 0 {
+		return 0, fmt.Errorf("wait must not be negative, not %q", v)
+	}
+	return d, nil
+}
+
 func jsonResult(b json.RawMessage, err error) (*mcp.CallToolResult, any, error) {
 	if err != nil {
 		return errResult(err), nil, nil

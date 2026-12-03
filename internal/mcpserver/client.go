@@ -47,6 +47,8 @@ type Client struct {
 	// shared is set by SetSharedSession: the session is the agent's own, so it
 	// may already hold a claim this process did not take.
 	shared bool
+	// claimWaitMax caps the claim tool's wait (SetClaimWaitMax).
+	claimWaitMax time.Duration
 
 	mu sync.Mutex
 	// claims has every target this process holds a claim on, and whether it
@@ -81,9 +83,15 @@ func NewClient(rawURL, token, agent string) (*Client, error) {
 		noFollow: &http.Client{Transport: tr, CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		}},
-		claims: map[string]bool{},
+		claims:       map[string]bool{},
+		claimWaitMax: time.Minute,
 	}, nil
 }
+
+// SetClaimWaitMax sets the longest the claim tool waits in line. It is a
+// minute by default, for an MCP client that gives up on a slow tool call; the
+// CLI, which has no such limit, raises it to the server's hour.
+func (c *Client) SetClaimWaitMax(d time.Duration) { c.claimWaitMax = d }
 
 // PlainHTTPAnswered reports whether err is a plain-HTTP server answering an
 // https:// request to a loopback host. The clients default to
@@ -158,6 +166,9 @@ func (e *APIError) Error() string {
 		}
 		if c := e.Body.Claim; c != nil {
 			fmt.Fprintf(&b, ", held by %s", c.Agent)
+			if n := len(c.Waiters); n > 0 {
+				fmt.Fprintf(&b, ", %d waiting", n)
+			}
 		}
 		b.WriteString(")")
 	}
@@ -318,43 +329,65 @@ func (c *Client) sessionHolds(ctx context.Context, target string) (held, ok bool
 // that cannot be read keeps what was remembered; with nothing remembered the
 // claim counts as this process's and goes back on exit.
 func (c *Client) claim(ctx context.Context, target string) error {
+	_, err := c.takeClaim(ctx, target, 0, false)
+	return err
+}
+
+// takeClaim claims target, waiting up to wait in line while another agent
+// holds it. asked is a claim the agent asked for with the claim tool: it is
+// sent even when this process holds the claim, which renews it, and it
+// answers with the claim. Otherwise a claim this process holds is not sent
+// again, and the answer is nil.
+func (c *Client) takeClaim(ctx context.Context, target string, wait time.Duration, asked bool) (json.RawMessage, error) {
+	if wait > 0 && c.session == "" {
+		return nil, errors.New("waiting for a claim needs a session, which keeps your place in line: set LOUPE_SESSION or -session")
+	}
+	if wait > c.claimWaitMax {
+		return nil, fmt.Errorf("wait is at most %s here", c.claimWaitMax)
+	}
 	c.mu.Lock()
 	_, held := c.claims[target]
 	closing := c.closing
 	c.mu.Unlock()
 	if closing {
-		return errClosing
+		return nil, errClosing
 	}
-	agents := false
+	// renewing is a claim this process already took and still holds, sent
+	// again because the agent asked for it: it stays as it was taken.
+	agents, renewing := false, held
 	if c.shared {
 		holds, ok := c.sessionHolds(ctx, target)
-		if held && (holds || !ok) {
-			return nil
-		}
+		renewing = held && (holds || !ok)
 		agents = holds
-	} else if held {
-		return nil
 	}
-	if _, err := c.postJSON(ctx, "/api/claims", url.Values{"target": {target}}, nil); err != nil {
-		return err
+	if renewing && !asked {
+		return nil, nil
+	}
+	q := url.Values{"target": {target}}
+	if wait > 0 {
+		q.Set("wait", wait.String())
+	}
+	b, err := c.postJSON(ctx, "/api/claims", q, nil)
+	if err != nil {
+		return nil, err
 	}
 	c.mu.Lock()
 	closing = c.closing
-	if !closing {
+	if !closing && !renewing {
 		c.claims[target] = !agents
 	}
 	c.mu.Unlock()
 	if closing && agents {
-		return errClosing
+		return nil, errClosing
 	}
 	if closing {
 		// ReleaseAll ran while the claim was in flight and could not see it.
 		rctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
 		_ = c.release(rctx, target)
-		return errClosing
+		return nil, errClosing
 	}
-	return nil
+	return b, nil
 }
 
 // errClosing is a driving call that came in after ReleaseAll.

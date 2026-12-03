@@ -16,6 +16,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/bmcreations/loupe/internal/mcpserver"
+	"time"
 )
 
 // cliCommand is one `loupe <name>` command. Each is an MCP tool from
@@ -59,6 +60,7 @@ var cliCommands = []cliCommand{
 	{"boot", "boot", []string{"target"}},
 	{"boot-status", "boot_status", []string{"target"}},
 	{"preset", "apply_preset", []string{"target", "name"}},
+	{"claim", "claim", []string{"target"}},
 	{"release", "release", []string{"target"}},
 	{"flags", "flags", nil},
 	{"flag", "flag", []string{"id"}},
@@ -207,6 +209,8 @@ func cliSession(ctx context.Context, cmd cliCommand, g *cliGlobals, argv []strin
 		return nil, nil, nil, err
 	}
 	c.SetSession(g.session)
+	// A shell command can wait as long as the server lets it.
+	c.SetClaimWaitMax(time.Hour)
 	if cmd.tool == "call_extension" {
 		if wd, err := os.Getwd(); err == nil {
 			c.SetCwd(wd)

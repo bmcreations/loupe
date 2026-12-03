@@ -233,6 +233,12 @@ test('agentLine: a claim whose holder is driving says driving', () => {
 test('agentLine: a claim with only a session names the session', () => {
   assert.equal(agentLine({ id: 'avd:a', claim: { ...claim, agent: '' } }).agent, 'Claimed by local_1');
 });
+test('agentLine: agents in line for the claim are counted', () => {
+  const waiters = [{ agent: 'claude', session: 's2', since: '2026-12-03T12:00:00Z' }, { agent: 'codex', since: '2026-12-03T12:01:00Z' }];
+  assert.equal(agentLine({ id: 'avd:a', claim: { ...claim, waiters } }).agent, 'Claimed by loupe: xctest touch · 2 waiting');
+  assert.equal(agentLine({ id: 'avd:a', claim: { ...claim, waiters }, drivenBy: 'loupe: xctest touch' }).agent, 'loupe: xctest touch is driving · 2 waiting');
+  assert.equal(agentLine({ id: 'avd:a', claim: { ...claim, waiters: 'x' } }).agent, 'Claimed by loupe: xctest touch');
+});
 test('agentLine: an https link is kept, anything else dropped', () => {
   assert.equal(agentLine({ id: 'avd:a', claim: { ...claim, link: 'https://claude.ai/x' } }).agentLink, 'https://claude.ai/x');
   assert.equal(agentLine({ id: 'avd:a', claim: { ...claim, link: 'javascript:alert(1)' } }).agentLink, '');

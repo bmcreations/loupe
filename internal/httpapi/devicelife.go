@@ -296,11 +296,17 @@ const bootTimeout = 4 * time.Minute
 // wait=0 starts.
 const bootWaitMax = 15 * time.Minute
 
-// parseBootWait reads ?wait= as a Go duration ("90s", "10m") or a bare number
-// of seconds. Absent is bootTimeout. Zero means do not wait.
+// parseBootWait reads a boot's ?wait=. Absent is bootTimeout. Zero means do
+// not wait.
 func parseBootWait(v string) (time.Duration, error) {
+	return parseWait(v, bootTimeout, bootWaitMax)
+}
+
+// parseWait reads ?wait= as a Go duration ("90s", "10m") or a bare number of
+// seconds, from 0 to max. Absent is def.
+func parseWait(v string, def, max time.Duration) (time.Duration, error) {
 	if v == "" {
-		return bootTimeout, nil
+		return def, nil
 	}
 	d, err := time.ParseDuration(v)
 	if err != nil {
@@ -310,8 +316,8 @@ func parseBootWait(v string) (time.Duration, error) {
 		}
 		d = time.Duration(secs * float64(time.Second))
 	}
-	if d < 0 || d > bootWaitMax {
-		return 0, fmt.Errorf("?wait= must be between 0 and %s", bootWaitMax)
+	if d < 0 || d > max {
+		return 0, fmt.Errorf("?wait= must be between 0 and %s", max)
 	}
 	return d, nil
 }

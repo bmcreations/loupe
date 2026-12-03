@@ -96,6 +96,10 @@ type ClaimInfo struct {
 	// the device open, or nobody has touched it since it was opened, because
 	// only an open session sees a person's input.
 	RecentHumanInputMs *int64 `json:"recentHumanInputMs,omitempty"`
+	// Waiters are the agents waiting in line for the claim on this server
+	// (POST /api/claims?wait=), first in line first. A claim taken through
+	// another server lists only the waiters on that one.
+	Waiters []WaitingInfo `json:"waiters,omitempty"`
 }
 
 // WaitingInfo is an agent refused because a person holds the target, from
@@ -118,6 +122,20 @@ type RefusedInfo struct {
 // dies mid-boot keeps the device from other agents no longer than the boot
 // could have run. A boot is the only request that holds a claim.
 const claimHoldMax = bootWaitMax
+
+// claimWaitMax caps ?wait= on a claim. The longest claim-retry loop agents
+// wrote by hand before there was a wait ran for an hour.
+const claimWaitMax = time.Hour
+
+// claimWaitGrace is how long a waiter that hung up or ran out its wait keeps
+// its place in line, so the same caller waiting again keeps its turn. A
+// waiter in it is passed over when the claim ends.
+const claimWaitGrace = 10 * time.Second
+
+// claimWaitTick is how often a wait looks for a claim that ended where
+// this server's lock does not see it: through another server, or by lapsing
+// with nothing else reading the book. A var so tests can shorten it.
+var claimWaitTick = time.Second
 
 type claim struct {
 	agent, session, link string
@@ -177,6 +195,40 @@ type waiter struct {
 	since, last    time.Time
 }
 
+// queued is a caller waiting in line for a target's claim, in a POST
+// /api/claims?wait= that is still running, or within claimWaitGrace after it
+// ended without the claim.
+type queued struct {
+	agent, session, link string
+	since                time.Time
+	// gone is when the wait ended without the claim; zero while it runs.
+	gone time.Time
+	// ctx is the waiting request's, so a caller that hung up is passed over
+	// even before its wait notices.
+	ctx context.Context
+	// done gets the wait's end, once. Buffered, since it is sent with mu held.
+	done chan waitEnd
+}
+
+func (q *queued) key() string { return callerKey(q.agent, q.session) }
+
+// waitEnd is how a wait ended from the book's side: got is the claim it was
+// granted, or reason says why it ended without one.
+type waitEnd struct {
+	got    *ClaimInfo
+	reason string
+}
+
+// Why a wait ends without the claim.
+const (
+	waitDropped  = "dropped"  // the target was deleted
+	waitHandsOff = "handsOff" // the person marked the target hands off
+	waitReplaced = "replaced" // the same caller started another wait
+	waitClosing  = "closing"  // the server is shutting down
+	waitTimeout  = "timeout"
+	waitHungUp   = "hungUp"
+)
+
 // lapseKey is a target and the callerKey that held it.
 type lapseKey struct{ target, caller string }
 
@@ -217,6 +269,16 @@ type claimBook struct {
 	// records as its via. Two servers running at once cannot share one, and
 	// a restart with the same flags keeps it.
 	self string
+	// queues holds each target's waiters, first in line first. Only this
+	// server's: waiters are requests running here, so they are not in the
+	// file.
+	queues map[string][]*queued
+	// closing is set once EndClaimWaits has run, so a wait that starts
+	// after it cannot hold up the server's shutdown.
+	closing bool
+	// freed says how each target's last claim ended (release, forced, lapse,
+	// elsewhere) until a waiter is granted it, for the claimGranted record.
+	freed map[string]string
 	// ended, when set, is called with mu held for each claim that lapses,
 	// whose target is dropped, or that another server's write ended. A release
 	// through this server does not call it. It must not block or call back
@@ -233,6 +295,8 @@ func newClaimBook(record func(map[string]any)) *claimBook {
 		driving:  map[string]driver{},
 		waiting:  map[string]waiter{},
 		refused:  map[string]refusalNote{},
+		queues:   map[string][]*queued{},
+		freed:    map[string]string{},
 	}
 }
 
@@ -347,6 +411,9 @@ func (b *claimBook) fold(f *claimFile, d claimData) {
 		inFile[sc.Target] = true
 		c := b.claims[sc.Target]
 		if c == nil || c.key() != key || !c.since.Equal(sc.Since) {
+			if c != nil {
+				b.freed[sc.Target] = "elsewhere"
+			}
 			if c != nil && b.ended != nil {
 				b.ended(sc.Target)
 			}
@@ -361,6 +428,7 @@ func (b *claimBook) fold(f *claimFile, d claimData) {
 	for id := range b.claims {
 		if b.fileFor(id) == f && !inFile[id] {
 			delete(b.claims, id)
+			b.freed[id] = "elsewhere"
 			if b.ended != nil {
 				b.ended(id)
 			}
@@ -457,7 +525,15 @@ func (b *claimBook) update(wait time.Duration, fn func() bool) error {
 	}
 	b.sync()
 	lapsed := b.expire()
-	if fn() || lapsed {
+	// A claim that ended before fn goes to the first waiter before fn runs,
+	// so a plain claim cannot step in ahead of the line; one fn ends goes to
+	// it after.
+	granted := b.grantWaiters()
+	changed := fn()
+	if b.grantWaiters() {
+		granted = true
+	}
+	if changed || lapsed || granted {
 		b.write()
 	}
 	return nil
@@ -473,6 +549,7 @@ func (b *claimBook) expire() bool {
 			continue
 		}
 		delete(b.claims, id)
+		b.freed[id] = "lapse"
 		b.noteLapse(id, c.key())
 		b.trace(map[string]any{"action": "claimExpired", "target": id, "agent": c.agent, "session": c.session, "idleMs": now.Sub(c.seen).Milliseconds()})
 		if b.ended != nil {
@@ -622,6 +699,7 @@ func (b *claimBook) info(id string, c *claim) *ClaimInfo {
 	return &ClaimInfo{
 		Target: id, Agent: c.agent, Session: c.session, Link: c.link,
 		Since: c.since, IdleMs: idle.Milliseconds(), LeaseExpiresAt: expires,
+		Waiters: b.waiters(id),
 	}
 }
 
@@ -664,6 +742,11 @@ func (b *claimBook) take(id, agent, session, link string) (got, holder *ClaimInf
 		c := &claim{agent: agent, session: session, link: link, since: now, seen: now, via: b.self}
 		b.claims[id] = c
 		delete(b.lapsed, lapseKey{id, key})
+		// A caller whose wait ran out takes its place in line with it.
+		b.queues[id] = slices.DeleteFunc(b.queues[id], func(q *queued) bool { return q.key() == key && !q.gone.IsZero() })
+		if len(b.queues[id]) == 0 {
+			delete(b.queues, id)
+		}
 		b.trace(map[string]any{"action": "claim", "target": id, "agent": agent, "session": session})
 		got = b.info(id, c)
 		return true
@@ -693,7 +776,12 @@ func (b *claimBook) release(id, agent, session string, force bool) (holder *Clai
 		if d, ok := b.driving[id]; ok && d.agent == cmpOr(c.agent, "agent") {
 			delete(b.driving, id)
 		}
-		b.trace(map[string]any{"action": "release", "target": id, "agent": c.agent, "session": c.session, "forced": force && c.key() != callerKey(agent, session)})
+		forced := force && c.key() != callerKey(agent, session)
+		b.freed[id] = "release"
+		if forced {
+			b.freed[id] = "forced"
+		}
+		b.trace(map[string]any{"action": "release", "target": id, "agent": c.agent, "session": c.session, "forced": forced})
 		gone, released = c.agent, true
 		return true
 	})
@@ -708,21 +796,25 @@ func (b *claimBook) has(id string) bool {
 	return b.held(id)
 }
 
-// drop removes id's claim, whoever holds it, because the target is gone. When
-// another server holds the lock the claim stays until it lapses, which refuses
-// nobody a device that no longer exists.
+// drop removes id's claim, whoever holds it, because the target is gone, and
+// ends every wait for it. When another server holds the lock the claim stays
+// until it lapses, which refuses nobody a device that no longer exists.
 func (b *claimBook) drop(id, reason string) {
 	if b == nil {
 		return
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	// A device that is gone goes to no waiter, so their waits end first,
+	// even when the lock is busy and the claim stays.
+	b.endWaits(id, waitDropped)
 	_ = b.update(claimLockWait, func() bool {
 		c := b.claims[id]
 		if c == nil {
 			return false
 		}
 		delete(b.claims, id)
+		delete(b.freed, id)
 		b.trace(map[string]any{"action": "release", "target": id, "agent": c.agent, "session": c.session, "reason": reason})
 		if b.ended != nil {
 			b.ended(id)
@@ -925,6 +1017,7 @@ func (b *claimBook) setHandsOff(id string, on bool) error {
 	}
 	if on {
 		b.handsOff[id] = true
+		b.endWaits(id, waitHandsOff)
 	} else {
 		delete(b.handsOff, id)
 	}
@@ -1055,7 +1148,8 @@ type ClaimRequest struct {
 }
 
 // handleClaims serves /api/claims: GET lists every claim, POST ?target=
-// claims or renews one, DELETE ?target= releases one.
+// claims or renews one, and with ?wait= waits in line for one another agent
+// holds, DELETE ?target= releases one.
 func (s *Server) handleClaims(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet {
 		writeJSON(w, http.StatusOK, s.claims.list())
@@ -1077,7 +1171,19 @@ func (s *Server) handleClaims(w http.ResponseWriter, r *http.Request) {
 	}
 	id := t.ID()
 	agent, session := agentName(r.Header.Get(HeaderAgent)), agentName(r.Header.Get(HeaderSession))
+	wait, err := parseWait(r.URL.Query().Get("wait"), 0, claimWaitMax)
+	if err != nil && r.Method == http.MethodPost {
+		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: err.Error()})
+		return
+	}
 	if pt, ok := t.(*target.PeerTarget); ok {
+		if wait > 0 && r.Method == http.MethodPost {
+			// The owner would hold the forwarded call past agentTimeout.
+			writeJSON(w, http.StatusBadRequest, ErrorResponse{
+				Error: fmt.Sprintf("?wait= is not supported for %s, a target on another loupe server; claim it through that server", id),
+			})
+			return
+		}
 		s.forwardToOwner(w, r, pt, "/api/claims", agent, session)
 		return
 	}
@@ -1108,17 +1214,83 @@ func (s *Server) handleClaims(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: "link must be an absolute https URL of at most 512 bytes"})
 		return
 	}
+	if wait > 0 {
+		s.waitForClaim(w, r, id, agent, session, req.Link, wait)
+		return
+	}
 	got, holder, err := s.claims.take(id, agent, session, req.Link)
 	if lockBusy(w, err) {
 		return
 	}
 	if holder != nil {
-		writeJSON(w, http.StatusConflict, ErrorResponse{
-			Error: fmt.Sprintf("%s is already claimed by %s%s", id, cmpOr(holder.Agent, "another agent"), otherSessionHint(holder, agent, session)),
-			Code:  ErrCodeClaimed, Claim: holder,
+		s.claimRefused(w, r, id, agent, session, holder, "")
+		return
+	}
+	s.claimTaken(w, r, id, got)
+}
+
+// waitForClaim is POST /api/claims?wait=: the claim now, or once its holder's
+// ends, or a refusal when the wait ends without it.
+func (s *Server) waitForClaim(w http.ResponseWriter, r *http.Request, id, agent, session, link string, wait time.Duration) {
+	if session == "" {
+		writeJSON(w, http.StatusBadRequest, ErrorResponse{
+			Error: "waiting for a claim needs a session, which keeps your place in line: send X-Loupe-Session (loupe claim: LOUPE_SESSION or -session)",
 		})
 		return
 	}
+	got, holder, reason, err := s.claims.wait(r.Context(), id, agent, session, link, wait)
+	if lockBusy(w, err) {
+		return
+	}
+	if got != nil {
+		s.claimTaken(w, r, id, got)
+		return
+	}
+	switch reason {
+	case waitHungUp:
+		return
+	case waitHandsOff:
+		s.trace.Record(map[string]any{"kind": "agent", "target": id, "action": "claim", "refused": ErrCodeHandsOff, "agent": agent, "session": session, "ua": r.UserAgent()})
+		writeJSON(w, http.StatusConflict, ErrorResponse{
+			Error: fmt.Sprintf("%s is marked hands off; only a person at a viewer may drive it", id),
+			Code:  ErrCodeHandsOff,
+		})
+	case waitDropped:
+		writeJSON(w, http.StatusNotFound, ErrorResponse{Error: fmt.Sprintf("%s was deleted while you waited for it", id)})
+	case waitClosing:
+		w.Header().Set("Retry-After", "5")
+		writeJSON(w, http.StatusServiceUnavailable, ErrorResponse{Error: "loupe is restarting, which ends every wait; wait again once it is back"})
+	case waitReplaced:
+		s.claimRefused(w, r, id, agent, session, holder, "; a newer wait from this session took this one's place in line")
+	default:
+		s.claimRefused(w, r, id, agent, session, holder, fmt.Sprintf("; waited %s, and your place in line is kept for %s if you wait again", wait, claimWaitGrace))
+	}
+}
+
+// claimRefused answers a claim another agent holds with 409 claimedBy, and
+// traces it. note ends the error.
+func (s *Server) claimRefused(w http.ResponseWriter, r *http.Request, id, agent, session string, holder *ClaimInfo, note string) {
+	rec := map[string]any{"kind": "agent", "target": id, "action": "claim", "refused": ErrCodeClaimed, "agent": agent, "session": session, "ua": r.UserAgent()}
+	if holder != nil {
+		rec["claimedBy"] = holder.Agent
+	}
+	s.trace.Record(rec)
+	if holder == nil {
+		// The claim ended as the wait did; nothing holds it now.
+		writeJSON(w, http.StatusConflict, ErrorResponse{
+			Error: fmt.Sprintf("%s was not granted to you%s; claim it again", id, note),
+			Code:  ErrCodeClaimed,
+		})
+		return
+	}
+	writeJSON(w, http.StatusConflict, ErrorResponse{
+		Error: fmt.Sprintf("%s is already claimed by %s%s%s", id, cmpOr(holder.Agent, "another agent"), otherSessionHint(holder, agent, session), note),
+		Code:  ErrCodeClaimed, Claim: holder,
+	})
+}
+
+// claimTaken answers a claim taken or renewed with its 200.
+func (s *Server) claimTaken(w http.ResponseWriter, r *http.Request, id string, got *ClaimInfo) {
 	// A claim keeps the emulator out of the idle pause (see pauseIdle), so one
 	// the clock paused before the claim is resumed now: raw `adb install` on
 	// a paused VM hangs. Best effort; the pause pass never starts on a claimed
