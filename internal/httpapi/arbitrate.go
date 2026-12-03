@@ -106,9 +106,11 @@ func arbitrated(action string) bool {
 // and shows its agent driving. A move only draws the agent's cursor, so a
 // person at the phone sees where the agent is pointing without the agent
 // being refused or the banner claiming it drove; another agent's claim
-// still refuses it, so no one points at a device someone else holds.
+// still refuses it, so no one points at a device someone else holds. A
+// pull reads files and touches nothing on the screen, so hands-off and a
+// claim refuse it and the person at the phone does not.
 func held(action string) bool {
-	return arbitrated(action) && action != "move"
+	return arbitrated(action) && action != "move" && action != "pull"
 }
 
 // arbitrate records the caller with the target's arbiter and reports whether

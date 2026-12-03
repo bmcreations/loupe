@@ -54,6 +54,7 @@ var cliCommands = []cliCommand{
 	{"install", "install", []string{"target", "paths..."}},
 	{"uninstall", "uninstall", []string{"target", "package"}},
 	{"camera", "camera", []string{"target", "path"}},
+	{"pull", "pull", []string{"target", "path", "dest"}},
 	{"drop", "drop", []string{"target", "x", "y", "path"}},
 	{"boot", "boot", []string{"target"}},
 	{"boot-status", "boot_status", []string{"target"}},

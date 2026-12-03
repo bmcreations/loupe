@@ -48,6 +48,7 @@ claim before input, and requests. Routes, parameters and errors are in
 | `install` | `install` | target path... |
 | `uninstall` | `uninstall` | target package |
 | `camera` | `camera` | target path |
+| `pull` | `pull` | target path dest |
 | `drop` | `drop` | target x y path |
 | `boot`, `release` | `boot`, `release` | target |
 | `boot-status` | `boot_status` | target |

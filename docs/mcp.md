@@ -50,7 +50,7 @@ Any other MCP client takes the same command, `~/.local/bin/loupe mcp`, with
 `targets`, `ui`, `screenshot` (returns an image, not JSON), `point`, `tap`,
 `long_press`, `swipe`, `scroll`, `type_text`, `key`, `button`, `launch`, `terminate`,
 `app_pid`, `open_url`, `sequence`,
-`logcat`, `crashes`, `crash`, `install`, `uninstall`, `camera`, `drop`, `boot`, `boot_status`,
+`logcat`, `crashes`, `crash`, `install`, `uninstall`, `camera`, `pull`, `drop`, `boot`, `boot_status`,
 `shutdown`, `clipboard`, `settings`, `presets`, `add_media`, `camera_sources`,
 `record_start`, `record_stop`, `record_save`, `recordings`, `record_frames`, `record_delete`,
 `release`, `flags`, `flag`, `submit_feedback`, `list_extensions` and `call_extension`. `logcat` takes `tag` and
@@ -106,6 +106,17 @@ Recording is a read, so none of them claims the device.
 input tools. `settings` without `changes`, `clipboard`, `add_media` (a file
 path on the Mac running `loupe mcp`) and `camera_sources` claim nothing.
 `presets` lists the saved presets that `apply_preset` takes.
+
+`pull` wraps `GET /api/files`
+([agent-api.md](agent-api.md#get-apifilestargetidpathpathpackageapp)). It
+takes `path`, `package` and `dest`, a folder on the Mac running `loupe mcp`
+that it makes if it's missing. A file lands at `dest/<name>` and a folder at
+`dest/<name>/...`, replacing files with the same names, as `adb pull` does.
+Each file is written to a `.part` file first. Tar entries that name a symlink,
+`..` or an absolute path are skipped, and a folder in `dest` that resolves
+outside it stops the pull. The answer lists each local path with its size,
+the total bytes, and any entries skipped. `pull` claims the target, so it gets
+a 409 on a target that is hands off or claimed by another agent.
 
 ## Feedback
 
@@ -178,7 +189,7 @@ host instead.
   released by the agent over HTTP or by a person at a viewer, is taken again
   before that call drives, and is released on exit. A release that lands
   between the read and the input still lets that one input through unclaimed.
-- The first driving call on a target claims it, `uninstall` included. `install` claims only with `launch`. Reads claim nothing. If
+- The first driving call on a target claims it, `uninstall` included. `install` claims only with `launch`. Reads claim nothing, except `pull`. If
   another agent holds the claim, the call fails with `claimedBy`, and the next
   call tries again. A claim that lapsed after 10 idle minutes fails the next
   driving call with `claimLapsed`, and the call after claims the target again,

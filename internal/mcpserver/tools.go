@@ -78,6 +78,7 @@ var toolRoutes = []toolRoute{
 	{"presets", http.MethodGet, "/api/presets"},
 	{"add_media", http.MethodPost, "/api/media"},
 	{"camera_sources", http.MethodGet, "/api/camera/sources"},
+	{"pull", http.MethodGet, "/api/files"},
 }
 
 // Targeted is the one field every device tool takes.
@@ -612,6 +613,7 @@ func addTools(s *mcp.Server, c *Client) {
 	addExtensionTools(s, c)
 	addRecordTools(s, c)
 	addDeviceTools(s, c)
+	addPullTool(s, c)
 }
 
 type feedbackIn struct {
