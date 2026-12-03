@@ -42,6 +42,7 @@ Common refusals on routes that change a device:
 | `POST /api/input` | Tap, swipe, text, keys, buttons, launch, open URL, wait |
 | `GET /api/app` | The foreground app, or a named app's process ID |
 | `PUT`, `GET /api/app-file` | Write or read one file in a physical iPhone app's data container |
+| `GET /api/files` | Read a test's output off the device: Android media folder or iOS app container |
 | `POST /api/sequence` | Several input steps in one request |
 | `POST /api/drop` | Paste an image into a simulator text field |
 | `POST /api/install` | Install an APK, a split set or an App Bundle (`.aab`), or an iOS app |
@@ -575,6 +576,61 @@ anything.
 | 404 | The app isn't installed, or a GET's file isn't there. |
 | 413 | The body is over 64 MiB. |
 | 502 | devicectl failed. |
+
+### `GET /api/files?target=<id>&path=<path>[&package=<app>]`
+
+Reads a file or folder a test left on the device, so an agent can fetch
+Macrobenchmark traces without `adb pull`. It never writes to the device. A
+file comes back as its bytes (`application/octet-stream`, with
+`Content-Length`). A folder comes back as a tar (`application/x-tar`) of the
+folders and regular files in it, each named under the folder's own name.
+Symlinks, hard links and anything else are left out. `X-Loupe-Path` names
+the path that was read, after links are resolved.
+
+Where a pull may read depends on the target:
+
+- **Android**: only `/storage/emulated/0/Android/media/<package>/` and below,
+  also written `/sdcard/Android/media/<package>/`. That is where Macrobenchmark
+  and the AndroidX test runner's `additionalTestOutputDir` write. The package
+  must have an instrumentation (`pm list instrumentation`) or be debuggable.
+  App-private data (`/data/data`, `run-as`), `Android/data`, other users'
+  storage and the rest of shared storage are refused. Before anything is read,
+  loupe resolves the path on the device with `readlink -f`. A path that
+  resolves outside the package's media folder is refused. `package`, when
+  given, must name that folder's package.
+- **iOS simulator and physical iPhone**: a development app's data container,
+  named by `package` (the bundle ID). `path` is relative to the container,
+  such as `Documents/run.json`. Each part of it is letters, digits, `.`,
+  `_` and `-`, so a folder with a space in its name is pulled as part of
+  its parent. Unlike `/api/app-file`, loupe's own camera files can be read.
+  Leave `path` out to pull the whole container, which holds everything the
+  app keeps, an account's data included. A simulator
+  is read from its folder on the Mac, and a symlink that resolves outside the
+  container is refused. A physical iPhone is copied to the Mac with
+  `devicectl device copy from` first.
+
+```
+GET /api/files?target=<serial>&path=/sdcard/Android/media/com.example.benchmark/
+
+<tar: com.example.benchmark/, com.example.benchmark/Startup_iter000.perfetto-trace, ...>
+```
+
+Path checks don't stop at `..`. A path with a `.` or `..` segment, a quote,
+`$` or another character outside the allowed set is refused before anything
+reaches the device. Unlike the other reads, a pull is refused on a target
+marked hands off or claimed by another agent, since it reaches into the
+device's storage, not only its screen. A person at the phone doesn't hold it
+off. The trace records `pull` with the package, path, bytes, entries left out
+and time.
+
+| Status | Meaning |
+|---|---|
+| 400 | `path` is missing or fails its check. |
+| 403 | The path resolves outside where the target allows pulls, the package has no instrumentation and isn't debuggable, or it is neither a file nor a folder. |
+| 404 | The path or the app isn't there. |
+| 409 | `handsOff`, or `claimedBy` another agent. |
+| 501 | The target can't pull files (a peer server's target). |
+| 502 | The device failed before the first byte. Once bytes have gone out, a failure cuts the connection, so a short body never looks whole. |
 
 ### `POST /api/install?target=<id>`
 
@@ -1615,7 +1671,8 @@ survives a restart. Unlike a claim it is that server's own: another loupe
 server on the Mac does not see it.
 
 The shutdown, delete, uninstall and install `?launch=1` routes go through the same check
-as `/api/input`. Reads are never refused.
+as `/api/input`. `GET /api/files` is refused on hands off and on another
+agent's claim, but not by the human hold. Other reads are never refused.
 
 When more than one applies, an agent is told hands off first, then another
 agent's claim, then the human hold. None of them refuses a person: a live
