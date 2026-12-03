@@ -183,8 +183,8 @@ loupe launch sim:<udid> run.handset.porchlight -with none   # doesn't
 ```
 
 A launch that leaves out `-with` loads liveswap only when it starts the app.
-A physical iPhone takes no `relaunch`, so there a launch of a running app
-brings it to the front without liveswap, and naming liveswap restarts the
+On a physical iPhone a launch of a running app without `relaunch` brings it
+to the front without liveswap; `relaunch`, or naming liveswap, restarts the
 app with it. liveswap's
 [limits](https://github.com/bmcreations/liveswap/blob/main/docs/limits.md)
 list what else differs on a phone.

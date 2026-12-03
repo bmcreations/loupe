@@ -211,10 +211,10 @@ type buttonIn struct {
 
 type launchIn struct {
 	Targeted
-	Package  string            `json:"package" jsonschema:"Android package name, or an iOS simulator's bundle ID"`
+	Package  string            `json:"package" jsonschema:"Android package name, or an iOS bundle ID"`
 	Activity string            `json:"activity,omitempty" jsonschema:"Android only: an activity, qualified or starting with '.'; empty opens the launcher activity"`
-	Args     []string          `json:"args,omitempty" jsonschema:"iOS simulator only: the app's process arguments, each its own argv entry; implies relaunch"`
-	Env      map[string]string `json:"env,omitempty" jsonschema:"iOS simulator only: environment for the app, keys in capitals; implies relaunch"`
+	Args     []string          `json:"args,omitempty" jsonschema:"iOS only: the app's process arguments, each its own argv entry; implies relaunch"`
+	Env      map[string]string `json:"env,omitempty" jsonschema:"iOS only: environment for the app, keys in capitals; implies relaunch"`
 	Relaunch bool              `json:"relaunch,omitempty" jsonschema:"stop the app first if it is running, so the launch starts a new process"`
 	With     []string          `json:"with,omitempty" jsonschema:"launch extensions to load: left out, every one that can serve this launch, the rest listed as skipped; [] or [\"none\"], none; names, exactly those, and the launch fails if one cannot load"`
 }

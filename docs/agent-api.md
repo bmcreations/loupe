@@ -380,8 +380,7 @@ POST /api/input?target=avd:Pixel_8
 ```
 
 Left out, a launch skips every extension when the target can't load them,
-when it has `args` or `env`, when the app is running and `relaunch` isn't set
-(on a physical iPhone, which takes no `relaunch`, when the app is running),
+when it has `args` or `env`, when the app is running and `relaunch` isn't set,
 when an Android app isn't debuggable, or when a physical iPhone app is one
 loupe can't inject into, the 400 below. It skips one extension whose answer is
 204, fails or fails a check. Each skip is an entry with `skipped`, the reason:
@@ -426,13 +425,18 @@ POST /api/input?target=sim:<udid>
 ```
 
 - `relaunch: true` stops the app first if it is running. On a simulator that
-  is `simctl launch --terminate-running-process`, on Android `am start -S`.
+  is `simctl launch --terminate-running-process`, on a physical iPhone
+  `devicectl device process launch --terminate-existing`, on Android
+  `am start -S`.
 - `args` are the app's process arguments, each its own argv entry, at most 64
-  of 1 KiB each. Simulator only.
+  of 1 KiB each. iOS only. On a phone they follow a `--`, so an argument such
+  as `-j` reaches the app, not devicectl.
 - `env` is set in the app's environment by the rules an extension's env
   follows (Launch-time injection in [extensions.md](extensions.md)): keys in
-  capitals, no `LOUPE_CAMERA_FILE`, and `DYLD_INSERT_LIBRARIES` joins the
-  camera shim's. Simulator only.
+  capitals and no `LOUPE_CAMERA_FILE`. On a simulator `DYLD_INSERT_LIBRARIES`
+  joins the camera shim's; a physical iPhone refuses it, since dyld there
+  loads only a library signed by the app's team, which a launch extension
+  carries. iOS only.
 
 Either of `args` and `env` implies `relaunch`, since a running process never
 sees them. `"relaunched": true` says a running process was stopped.
@@ -440,7 +444,7 @@ sees them. `"relaunched": true` says a running process was stopped.
 | Status | Meaning |
 |---|---|
 | 400 | `args` or `env` on Android, an arg or env key that fails its check, or `args` or `env` with names in `with`. Checked before arbitration. |
-| 501 | The target cannot launch with them, such as a physical iPhone. |
+| 501 | The target cannot launch with them, such as a peer's. |
 
 The trace record adds `args` (the count), `envKeys`, `relaunch` and
 `relaunched`, never an arg or an env value.

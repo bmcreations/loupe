@@ -372,10 +372,10 @@ type InputRequest struct {
 	// "Launch-time injection".
 	With *[]string `json:"with,omitempty"`
 	// Args are the launch action's process arguments for the app, each
-	// its own argv entry. iOS simulator only.
+	// its own argv entry. iOS only.
 	Args []string `json:"args,omitempty"`
 	// Env is the launch action's environment for the app, checked by the
-	// rules an extension's env follows. iOS simulator only.
+	// rules an extension's env follows. iOS only.
 	Env map[string]string `json:"env,omitempty"`
 	// Relaunch makes the launch action stop a running app first, so it
 	// starts a new process. Args or env imply it.
