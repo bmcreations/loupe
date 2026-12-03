@@ -246,9 +246,14 @@ session's agent name is `claude`.
   interrupt's end gets the `state=ended` message. A session pushed the start
   hears `state=released` when the person sends it to another session.
 - Flags already on the server when `loupe mcp` starts are not sent.
+- A flag is pushed as soon as the server has stored it, before its screen is
+  captured ([flags.md](flags.md#routes)). The capture landing revises the flag
+  but is not pushed again.
 - Without channels the same flags are available through the `flags` tool
   (`wait_seconds` to wait) and `flag`, which returns the record and both
-  screenshots.
+  screenshots. `flag` waits up to 5 seconds for a start screen still being
+  captured, and says so when it is still not in. `flags` with `wait_seconds`
+  can answer a flag twice: once stored, once its screen lands.
 
 How a session turns channels on depends on how Claude Code runs.
 

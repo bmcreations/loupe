@@ -42,6 +42,11 @@ human hold gate them, and reading one claims nothing.
   ([agent-api.md](agent-api.md#claims)).
   A failed capture is recorded
   on the flag (`screenshotError`, `uiError`) rather than failing it.
+- The flag is stored, and long-polls answer, as soon as the post is checked.
+  The screenshot and tree are captured after that, which takes seconds on a
+  slow device. Until they land, `start.pending` is true and the post's own
+  answer carries no screenshot. Their landing is a new revision of the flag,
+  which `loupe mcp` does not push again.
 - `to` picks the destination:
 
   | `to` | Goes to |
@@ -83,7 +88,16 @@ Reading:
 
 - `GET /api/flags` lists flags without UI trees. `?after=<rev>&waitMs=`
   long-polls for the next change; `?id=` reads one in full. The server keeps 32.
-- `GET /api/flags/shot?id=&which=start|end` is the PNG.
+  A list never waits for a capture, so a flag can appear first with
+  `start.pending` and again once its screen lands.
+- `?id=` waits up to 5 seconds for the start capture, then answers with what
+  it has: `start.pending` still true when the capture is running, or
+  `screenshotError` and `uiError` when it failed. A read carrying
+  `X-Loupe-Viewer` does not wait.
+- `GET /api/flags/shot?id=&which=start|end` is the PNG. `start` waits for its
+  capture the same way, and answers 404 saying it is pending when it is not in
+  yet.
+- Ending a watch or an interrupt waits for its start capture first.
 
 Clearing: `DELETE /api/flags?id=` removes one flag and `DELETE /api/flags?target=`
 every flag on a target ([agent-api.md](agent-api.md)). An interrupt the agent it
@@ -226,7 +240,9 @@ one on a ⇧⌘-drag, or from "Stop agent & flag" on the driving banner.
   then runs out over the usual window.
 - From the post until the holder reads the ended flag (`GET /api/flags?id=` with
   its headers, or the `flag` tool), its input answers 409 `code: "interrupted"`
-  with the flag's `id`. Pointing (`move`) is not refused.
+  with the flag's `id`. Pointing (`move`) is not refused. The stop begins
+  before the start screen is captured, and a read lifts it only once the end
+  screen is in.
 - When nobody held the target, every agent is refused until one reads it. A
   holder that claimed through another loupe server counts as nobody here, as
   for `claimedBy`.

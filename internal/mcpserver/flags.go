@@ -243,6 +243,10 @@ func addFlagTools(s *mcp.Server, c *Client) {
 			return errResult(err), nil, nil
 		}
 		res := textResult(string(b))
+		if f.Start.Pending {
+			// The server waited a while for the screen and gave up.
+			res.Content = append(res.Content, &mcp.TextContent{Text: "The screen at the flag is still being captured; read the flag again shortly for its screenshot and UI tree."})
+		}
 		for _, shot := range []struct {
 			which string
 			have  bool

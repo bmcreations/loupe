@@ -1933,6 +1933,9 @@
     },
     "httpapi.FlagSnapshot": {
       "properties": {
+        "pending": {
+          "type": "boolean"
+        },
         "screenshot": {
           "type": "string"
         },

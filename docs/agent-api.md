@@ -1478,7 +1478,7 @@ stop with nobody having read it. For `?target=`, one unread interrupt among the
 target's flags refuses the whole call, and the other flags stay too. Read the
 flag first with `GET /api/flags?id=`, as the agent it stops
 ([flags.md](flags.md#interrupts)); the read lifts it only once the interrupt
-has ended. The delete then goes through.
+has ended and its end screen is in. The delete then goes through.
 
 The body is `{"deleted": <count>}`. A watch still open is dropped without
 capturing its end screen.
