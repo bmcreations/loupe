@@ -17,7 +17,8 @@ import (
 // prints testdata/revyl/<cmd>-<sub>.json. The JSON is shaped from revyl-cli
 // v0.2.27's structs (see revyl.go for the file paths), not recorded from a
 // live account. A <cmd>-<sub>.json.first file is printed once, before the
-// plain one, so a test can show a session changing between two reads.
+// plain one, so a test can show a session changing between two reads. A
+// <cmd>-<sub>.sh is sourced first, for a command that keeps running.
 type fakeRevyl struct {
 	t   *testing.T
 	dir string
@@ -28,10 +29,16 @@ const fakeRevylScript = `#!/bin/sh
 dir="$(dirname "$0")"
 # Everything else is written before argv.log, which tests poll.
 env | grep -E '^(REVYL_|NO_COLOR)' | sort > "$dir/env.log"
+# Every child, the tunnel included, runs with telemetry and the update check off.
+if [ "${REVYL_TELEMETRY_DISABLED-}" != 1 ] || [ "${REVYL_NO_UPDATE_NOTIFIER-}" != 1 ]; then
+	echo "revyl run without REVYL_TELEMETRY_DISABLED=1 and REVYL_NO_UPDATE_NOTIFIER=1" >&2; exit 97
+fi
 if [ -n "${LOUPE_REVYL_TEXT-}" ]; then printf '%s\n' "$LOUPE_REVYL_TEXT" >> "$dir/text.log"; fi
 printf '%s\037' "$@" >> "$dir/argv.log"
 printf '\n' >> "$dir/argv.log"
 [ -f "$dir/slow" ] && [ "$1 $2" = "device tap" ] && sleep "$(cat "$dir/slow")"
+# A <cmd>-<sub>.sh is sourced, so a test can script a long-running command.
+[ -f "$dir/$1-$2.sh" ] && . "$dir/$1-$2.sh"
 f="$dir/$1-$2.json"
 if [ -f "$dir/$1-$2.fail" ]; then cat "$dir/$1-$2.fail" >&2; exit 1; fi
 if [ -f "$f.first" ]; then cat "$f.first"; rm "$f.first"; exit 0; fi
@@ -178,7 +185,7 @@ func TestRevylCLIReadsTheSourcesJSONShapes(t *testing.T) {
 		t.Fatal(err)
 	}
 	err = f.cli.Stop(ctx, testSession)
-	if err == nil || err.Error() != "revyl device stop: Error: session not found" {
+	if err == nil || err.Error() != "revyl device stop: session not found" {
 		t.Fatalf("Stop error = %v", err)
 	}
 }

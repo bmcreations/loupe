@@ -1425,6 +1425,9 @@
         "proxySecret": {
           "type": "string"
         },
+        "tunnelUrl": {
+          "type": "string"
+        },
         "url": {
           "type": "string"
         }
@@ -5727,6 +5730,15 @@
         "cliInstalling": {
           "type": "boolean"
         },
+        "cliTooOld": {
+          "type": "boolean"
+        },
+        "cliUpgrade": {
+          "type": "string"
+        },
+        "cliVersion": {
+          "type": "string"
+        },
         "email": {
           "type": "string"
         },
@@ -5737,6 +5749,9 @@
           "type": "string"
         },
         "loginURL": {
+          "type": "string"
+        },
+        "minCLIVersion": {
           "type": "string"
         },
         "org": {
@@ -5751,6 +5766,7 @@
       },
       "required": [
         "cliInstalled",
+        "minCLIVersion",
         "signedIn"
       ],
       "type": "object"

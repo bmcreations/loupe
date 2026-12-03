@@ -160,6 +160,10 @@ func unpackEntry(f *zip.File, root, dst string) error {
 	return out.Close()
 }
 
+// AppBundleID reads CFBundleIdentifier out of an unpacked bundle, for a
+// target in another package that installs an .app archive.
+func AppBundleID(ctx context.Context, app string) (string, error) { return appBundleID(ctx, app) }
+
 // appBundleID reads CFBundleIdentifier out of an unpacked bundle. plutil
 // reads both the XML and binary forms an Info.plist ships in. A var so
 // tests off macOS do not need it.

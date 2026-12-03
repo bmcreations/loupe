@@ -45,11 +45,15 @@ const (
 	LaunchIOSSimulator = "ios-simulator"
 	LaunchIOSDevice    = "ios-device"
 	LaunchAndroid      = "android"
+	// LaunchRevylIOS is an iOS simulator in Revyl's cloud. It takes launch
+	// arguments and a tunnel back to this Mac, not an environment.
+	LaunchRevylIOS = "revyl-ios"
 )
 
 // LaunchFacts describes a target to an extension. UDID and IOSVersion are
 // set for an iOS simulator and a physical iPhone, Team for a physical
-// iPhone, and ABI and SDK for Android.
+// iPhone, and ABI and SDK for Android. A Revyl iOS simulator sets
+// IOSVersion only.
 type LaunchFacts struct {
 	Platform   string
 	UDID       string
@@ -90,6 +94,14 @@ type LaunchExtension struct {
 	// before the launch and reads back after it: the extension's code
 	// writes the pid it loaded into there. A physical iPhone only.
 	Marker string
+	// Args are launch arguments for a Revyl iOS app, in "-Key value" pairs,
+	// each element passed as one --launch-arg in order.
+	Args []string
+	// Tunnel asks for a tunnel from the Revyl device to TunnelPort on this
+	// Mac before the launch. TunnelPort is the port of the extension's
+	// registered tunnelUrl, never one the extension answered with.
+	Tunnel     bool
+	TunnelPort int
 }
 
 // LaunchFile is one file a launch copies into a physical iPhone app's data
@@ -187,7 +199,21 @@ func (e LaunchExtension) Validate(platform string) error {
 	if platform != LaunchIOSDevice && (len(e.Files) != 0 || e.Marker != "") {
 		return fmt.Errorf("%w: files and marker are for a physical iPhone only", ErrBadLaunchSpec)
 	}
+	if platform != LaunchRevylIOS && (len(e.Args) != 0 || e.Tunnel) {
+		return fmt.Errorf("%w: args and tunnel are for a Revyl iOS simulator only", ErrBadLaunchSpec)
+	}
 	switch platform {
+	case LaunchRevylIOS:
+		if len(e.Env) != 0 || e.Agent != nil || e.Reverse != "" {
+			return fmt.Errorf("%w: a Revyl iOS simulator takes args and a tunnel, not env, an agent or a reverse", ErrBadLaunchSpec)
+		}
+		if len(e.Args) == 0 {
+			return fmt.Errorf("%w: no args for a Revyl iOS simulator", ErrBadLaunchSpec)
+		}
+		if e.Tunnel && (e.TunnelPort < 1 || e.TunnelPort > 65535) {
+			return fmt.Errorf("%w: tunnel port %d", ErrBadLaunchSpec, e.TunnelPort)
+		}
+		return CheckLaunchArgPairs(e.Args)
 	case LaunchIOSDevice:
 		if e.Agent != nil || e.Reverse != "" {
 			return fmt.Errorf("%w: an iOS device takes env and files, not an agent or a reverse", ErrBadLaunchSpec)
@@ -230,6 +256,51 @@ func (e LaunchExtension) Validate(platform string) error {
 		return nil
 	}
 	return fmt.Errorf("%w: unknown platform %q", ErrBadLaunchSpec, platform)
+}
+
+// Bounds on one extension's launch arguments. Each element is one
+// --launch-arg on the revyl command line, so the total stays well inside
+// what a command line can carry.
+const (
+	MaxLaunchArgPairs    = 16
+	MaxLaunchArgBytes    = 4096
+	maxLaunchArgKeyLen   = 64
+	maxLaunchArgValueLen = 1024
+)
+
+var launchArgKeyRE = regexp.MustCompile(`^-[A-Za-z][A-Za-z0-9]*$`)
+
+// CheckLaunchArgPairs checks launch arguments as "-Key value" pairs: an even
+// count, at most MaxLaunchArgPairs pairs and MaxLaunchArgBytes in all, each
+// key matching ^-[A-Za-z][A-Za-z0-9]*$ and each value free of control
+// characters. Errors wrap ErrBadLaunchSpec.
+func CheckLaunchArgPairs(args []string) error {
+	if len(args)%2 != 0 {
+		return fmt.Errorf("%w: %d args, which must come in -Key value pairs", ErrBadLaunchSpec, len(args))
+	}
+	if len(args)/2 > MaxLaunchArgPairs {
+		return fmt.Errorf("%w: %d arg pairs, at most %d", ErrBadLaunchSpec, len(args)/2, MaxLaunchArgPairs)
+	}
+	total := 0
+	for i := 0; i < len(args); i += 2 {
+		k, v := args[i], args[i+1]
+		if len(k) > maxLaunchArgKeyLen || !launchArgKeyRE.MatchString(k) {
+			return fmt.Errorf("%w: arg key %q must match %s, at most %d bytes", ErrBadLaunchSpec, k, launchArgKeyRE, maxLaunchArgKeyLen)
+		}
+		if len(v) > maxLaunchArgValueLen {
+			return fmt.Errorf("%w: arg %s's value is %d bytes, at most %d", ErrBadLaunchSpec, k, len(v), maxLaunchArgValueLen)
+		}
+		for _, r := range v {
+			if r < 0x20 || r == 0x7f || (r >= 0x80 && r < 0xa0) {
+				return fmt.Errorf("%w: arg %s's value holds a control character", ErrBadLaunchSpec, k)
+			}
+		}
+		total += len(k) + len(v)
+	}
+	if total > MaxLaunchArgBytes {
+		return fmt.Errorf("%w: args total %d bytes, at most %d", ErrBadLaunchSpec, total, MaxLaunchArgBytes)
+	}
+	return nil
 }
 
 // checkLaunchEnv checks env. On a phone each DYLD_INSERT_LIBRARIES part must

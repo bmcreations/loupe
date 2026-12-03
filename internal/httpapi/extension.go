@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -73,6 +74,11 @@ type ExtensionRequest struct {
 	// up; loupe never answers with it. Each registration replaces it, so a
 	// renewal without one stops it being sent.
 	ProxySecret string `json:"proxySecret,omitempty"`
+	// TunnelURL, when set, is the server a cloud device's app reaches
+	// through a tunnel, when the extension's launch spec asks for one:
+	// "http://127.0.0.1:<port>". Only its port is used. See
+	// docs/extensions.md, "Tunnels".
+	TunnelURL string `json:"tunnelUrl,omitempty"`
 }
 
 // Extension is one registered extension.
@@ -98,7 +104,9 @@ type ExtensionsResponse struct {
 
 type registeredExtension struct {
 	Extension
-	target  *url.URL
+	target *url.URL
+	// tunnel is the registered tunnelUrl, nil without one.
+	tunnel  *url.URL
 	secret  string
 	expires time.Time
 	proxy   *httputil.ReverseProxy
@@ -108,6 +116,62 @@ type extensionRegistry struct {
 	mu  sync.Mutex
 	all map[string]*registeredExtension
 	now func() time.Time
+	// tunnelDropped is told a tunnel port no registration names any more,
+	// under mu, so it must not block.
+	tunnelDropped func(port int)
+}
+
+// setTunnelDropped sets what is told when no registration names a tunnel
+// port any more.
+func (x *extensionRegistry) setTunnelDropped(f func(port int)) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	x.tunnelDropped = f
+}
+
+// sweep drops lapsed registrations, which otherwise go only when the
+// registry is next read.
+func (x *extensionRegistry) sweep() {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	x.expireLocked()
+}
+
+// droppedLocked tells tunnelDropped about old's tunnel port when old has
+// gone or was replaced, and no registration still names that port.
+func (x *extensionRegistry) droppedLocked(old *registeredExtension) {
+	if old == nil || old.tunnel == nil || x.tunnelDropped == nil {
+		return
+	}
+	port := old.tunnel.Port()
+	for _, e := range x.all {
+		if e.tunnel != nil && e.tunnel.Port() == port {
+			return
+		}
+	}
+	p, _ := strconv.Atoi(port)
+	x.tunnelDropped(p)
+}
+
+// tunnelURL parses an extension's tunnelUrl: plain http on this machine,
+// with a port and nothing after it. A cloud device's app reaches it
+// through a tunnel to that port alone.
+func tunnelURL(raw string) (*url.URL, error) {
+	u, err := loopbackURL(raw)
+	if err != nil {
+		return nil, errors.New("tunnelUrl: " + strings.TrimPrefix(err.Error(), "url "))
+	}
+	if u.Scheme != "http" {
+		return nil, errors.New("tunnelUrl must be http")
+	}
+	p, err := strconv.Atoi(u.Port())
+	if err != nil || p <= 0 || p > 65535 {
+		return nil, errors.New("tunnelUrl must name a port")
+	}
+	if u.Path != "" && u.Path != "/" {
+		return nil, errors.New("tunnelUrl must have no path")
+	}
+	return u, nil
 }
 
 func newExtensionRegistry() *extensionRegistry {
@@ -183,6 +247,12 @@ func (x *extensionRegistry) register(req ExtensionRequest) (Extension, error) {
 	if req.ProxySecret != "" && !proxySecretPattern.MatchString(req.ProxySecret) {
 		return Extension{}, errors.New("proxySecret must be 32 to 128 characters of A-Z, a-z, 0-9, _ or -")
 	}
+	var tunnel *url.URL
+	if req.TunnelURL != "" {
+		if tunnel, err = tunnelURL(req.TunnelURL); err != nil {
+			return Extension{}, err
+		}
+	}
 	label := req.Label
 	if label == "" {
 		label = req.Name
@@ -200,20 +270,29 @@ func (x *extensionRegistry) register(req ExtensionRequest) (Extension, error) {
 	e := &registeredExtension{
 		Extension: ext,
 		target:    u,
+		tunnel:    tunnel,
 		secret:    req.ProxySecret,
 		expires:   x.now().Add(extensionTTL),
 	}
 	e.proxy = x.newProxy(e)
+	old := x.all[req.Name]
 	x.all[req.Name] = e
+	// A renewal with the same port keeps its tunnels.
+	x.droppedLocked(old)
 	return e.Extension, nil
 }
 
 func (x *extensionRegistry) expireLocked() {
 	now := x.now()
+	var gone []*registeredExtension
 	for name, e := range x.all {
 		if now.After(e.expires) {
 			delete(x.all, name)
+			gone = append(gone, e)
 		}
+	}
+	for _, e := range gone {
+		x.droppedLocked(e)
 	}
 }
 
@@ -259,8 +338,9 @@ func (x *extensionRegistry) get(name string) *registeredExtension {
 func (x *extensionRegistry) remove(name string) bool {
 	x.mu.Lock()
 	defer x.mu.Unlock()
-	_, ok := x.all[name]
+	e, ok := x.all[name]
 	delete(x.all, name)
+	x.droppedLocked(e)
 	return ok
 }
 
@@ -271,6 +351,7 @@ func (x *extensionRegistry) dropIf(name string, e *registeredExtension) {
 	defer x.mu.Unlock()
 	if x.all[name] == e {
 		delete(x.all, name)
+		x.droppedLocked(e)
 	}
 }
 
@@ -307,7 +388,7 @@ func (x *extensionRegistry) newProxy(e *registeredExtension) *httputil.ReversePr
 // handleExtensions lists, registers or removes extensions.
 //
 //	GET    /api/extensions
-//	POST   /api/extensions  {"name", "url", "label", "page", "launch", "proxySecret"}
+//	POST   /api/extensions  {"name", "url", "label", "page", "launch", "proxySecret", "tunnelUrl"}
 //	DELETE /api/extensions?name=
 func (s *Server) handleExtensions(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
