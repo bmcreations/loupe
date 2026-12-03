@@ -42,7 +42,7 @@ Common refusals on routes that change a device:
 | `POST /api/input` | Tap, swipe, text, keys, buttons, launch, open URL, wait |
 | `GET /api/app` | The foreground app, or a named app's process ID |
 | `PUT`, `GET /api/app-file` | Write or read one file in a physical iPhone app's data container |
-| `GET /api/files` | Read a file or folder off the device: what `adb pull` reads on Android, an app container on iOS |
+| `GET /api/files` | Read a file or folder off the device: what `adb pull` reads on Android plus a debuggable app's private data, an app container on iOS |
 | `POST /api/sequence` | Several input steps in one request |
 | `POST /api/drop` | Paste an image into a simulator text field |
 | `POST /api/install` | Install an APK, a split set or an App Bundle (`.aab`), or an iOS app |
@@ -593,9 +593,12 @@ Where a pull may read depends on the target:
   can read: all of shared storage (`/sdcard`, `/storage/emulated/<user>`,
   `Android/data` and `Android/media` included), `/data/local/tmp` and the
   rest. Macrobenchmark and the AndroidX test runner's
-  `additionalTestOutputDir` write to `/sdcard/Android/media/<package>/`. loupe
-  never runs `run-as`, so an app's private data under `/data/data` is out of
-  reach, as it is for `adb pull`. The path is resolved on the device with
+  `additionalTestOutputDir` write to `/sdcard/Android/media/<package>/`. An
+  app's private data, `/data/data/<package>/` or `/data/user/<n>/<package>/`
+  (`user_de` too), is read as the app through `run-as`, which Android allows
+  only for a debuggable build: a release build's data answers 403. Pull an
+  app's `databases` folder rather than one `.db` file to get its `-wal` and
+  `-shm` files with it. The path is resolved on the device with
   `readlink -f`, and the resolved path is what is read. A folder's files the
   shell user can't read are missing from the tar. `package` is refused: an
   Android pull is named by its path.
@@ -626,7 +629,7 @@ and time.
 | Status | Meaning |
 |---|---|
 | 400 | `path` is missing or fails its check. |
-| 403 | The path resolves outside where the target allows pulls (an iOS container), or to something that is neither a file nor a folder. |
+| 403 | The path resolves outside where the target allows pulls (an iOS container), names an Android app's private data and the app isn't debuggable, or resolves to something that is neither a file nor a folder. |
 | 404 | The path or the app isn't there. |
 | 409 | `handsOff`, or `claimedBy` another agent. |
 | 501 | The target can't pull files (a peer server's target). |

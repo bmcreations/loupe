@@ -24,8 +24,8 @@ const pullTimeout = 10 * time.Minute
 // its bytes; a folder as a tar of the folders and regular files in it,
 // each under the folder's own name, with links and anything else left
 // out. Where a target may be read is the target's own rule
-// (target.DeviceFiler): on Android what adb pull reads, on iOS a
-// development app's container.
+// (target.DeviceFiler): on Android what adb pull reads plus a debuggable
+// app's data, on iOS a development app's container.
 //
 // Unlike the other reads, it is refused on a target marked hands off or
 // claimed by another agent: it reaches into the device's storage, not

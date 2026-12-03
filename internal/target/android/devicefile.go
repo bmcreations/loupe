@@ -2,6 +2,7 @@ package android
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -13,8 +14,10 @@ import (
 )
 
 // A pull reads what adb pull would: any file or folder the adb shell user
-// can read, as that user. It never runs run-as, so an app's private data
-// under /data/data stays out of reach, as it does for adb pull.
+// can read, as that user. An app's private data, /data/data/<package>/ and
+// /data/user/<n>/<package>/ (user_de too), is read through run-as as the
+// app, which Android allows only for a debuggable build: that is how an
+// agent pulls a debug app's databases.
 
 // devicePathPartRE is what each part of a pulled path may hold. Letters,
 // digits, spaces and a few separators; anything else (quotes, "$",
@@ -43,6 +46,33 @@ func devicePath(app, p string) (string, error) {
 		}
 	}
 	return full, nil
+}
+
+// appDataRE matches a path in an app's private data and captures the user
+// (empty for /data/data) and the package.
+var appDataRE = regexp.MustCompile(`^/data/(?:data|user(?:_de)?/([0-9]{1,6}))/([^/]+)(?:/|$)`)
+
+// runAsFor is the package and user a pull of full runs as, or "" for a
+// path the shell user reads itself.
+func runAsFor(full string) (pkg, user string) {
+	m := appDataRE.FindStringSubmatch(full)
+	if m == nil || !ValidPackageName(m[2]) {
+		return "", ""
+	}
+	return m[2], m[1]
+}
+
+// asApp wraps cmd to run as pkg when pkg is set. pkg has passed
+// ValidPackageName and user is digits, and both are quoted besides.
+func asApp(pkg, user, cmd string) string {
+	if pkg == "" {
+		return cmd
+	}
+	u := ""
+	if user != "" && user != "0" {
+		u = "--user " + shellQuote(user) + " "
+	}
+	return "run-as " + u + shellQuote(pkg) + " sh -c " + shellQuote(cmd)
 }
 
 // CheckDevicePath checks p with no I/O.
@@ -108,14 +138,28 @@ func parseProbe(out string) (probeResult, error) {
 // OpenDeviceFile checks p, resolves its symlinks, checks the resolved name
 // passes the same pattern, then streams it: a file through cat, a folder
 // through tar, which stores any symlink inside as a link and never follows
-// it. What the shell user cannot read comes back short (a file) or missing
-// from the tar (a folder).
+// it. App-private data is probed and read as the app. What the reader
+// cannot read comes back short (a file) or missing from the tar (a folder).
 func (d *Device) OpenDeviceFile(ctx context.Context, app, p string) (*target.DeviceFile, error) {
 	full, err := devicePath(app, p)
 	if err != nil {
 		return nil, err
 	}
-	out, err := d.adb.Shell(ctx, d.info.Serial, pullProbe(full))
+	pkg, user := runAsFor(full)
+	if pkg != "" {
+		sh := func(ctx context.Context, args ...string) (string, error) {
+			return d.adb.Shell(ctx, d.info.Serial, args...)
+		}
+		if user == "" || user == "0" {
+			if err := runAsCheck(ctx, sh, pkg); err != nil {
+				if errors.Is(err, ErrNotDebuggable) {
+					return nil, fmt.Errorf("%w: %s is app-private data, which run-as reads only for a debuggable build: %w", target.ErrPathOutOfScope, full, err)
+				}
+				return nil, err
+			}
+		}
+	}
+	out, err := d.adb.Shell(ctx, d.info.Serial, asApp(pkg, user, pullProbe(full)))
 	// The probe's last command fails on a missing path; its output still
 	// says so, so an exit status alone is not the error.
 	if err != nil && ctx.Err() != nil {
@@ -137,7 +181,7 @@ func (d *Device) OpenDeviceFile(ctx context.Context, app, p string) (*target.Dev
 		// in its place since the probe fails the check and reads nothing.
 		q := shellQuote(r.real)
 		body, err := d.adb.ExecOutStream(ctx, d.info.Serial,
-			"[ \"$(readlink -f -- "+q+")\" = "+q+" ] && cat -- "+q+" 2>/dev/null")
+			asApp(pkg, user, "[ \"$(readlink -f -- "+q+")\" = "+q+" ] && cat -- "+q+" 2>/dev/null"))
 		if err != nil {
 			return nil, err
 		}
@@ -147,7 +191,7 @@ func (d *Device) OpenDeviceFile(ctx context.Context, app, p string) (*target.Dev
 		// probe, the shell is somewhere else and tar never runs.
 		q := shellQuote(r.real)
 		body, err := d.adb.ExecOutStream(ctx, d.info.Serial,
-			"cd -- "+q+" 2>/dev/null && [ \"$(pwd -P)\" = "+q+" ] && tar -cf - . 2>/dev/null")
+			asApp(pkg, user, "cd -- "+q+" 2>/dev/null && [ \"$(pwd -P)\" = "+q+" ] && tar -cf - . 2>/dev/null"))
 		if err != nil {
 			return nil, err
 		}

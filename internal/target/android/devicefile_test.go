@@ -203,16 +203,59 @@ func TestOpenDeviceFileFollowsASymlink(t *testing.T) {
 	}
 }
 
-// No pull runs run-as: the probe and the read are the shell user's own.
-func TestPullNeverRunsRunAs(t *testing.T) {
-	p := "/data/data/com.example.benchmark/files/x"
-	d, argv := pullADB(t, "", nil)
-	if _, err := d.OpenDeviceFile(context.Background(), "", p); !errors.Is(err, fs.ErrNotExist) {
-		t.Fatalf("OpenDeviceFile = %v; want not exist, as the shell user sees it", err)
+// App-private data is probed and read as the app, through run-as.
+func TestOpenDeviceFileReadsAppDataAsTheApp(t *testing.T) {
+	p := "/data/data/com.example.debug/databases/app.db"
+	real := "/data/user/0/com.example.debug/databases/app.db"
+	d, argv := pullADB(t, "LOUPE_REAL="+real+"\nLOUPE_STAT=regular file|4\n", []byte("SQLi"))
+	f, err := d.OpenDeviceFile(context.Background(), "", p)
+	if err != nil {
+		t.Fatalf("OpenDeviceFile: %v", err)
+	}
+	if b, err := io.ReadAll(f.Body); err != nil || string(b) != "SQLi" {
+		t.Fatalf("body = %q, %v", b, err)
+	}
+	f.Body.Close()
+	calls := readArgv(t, argv)
+	if len(calls) != 3 {
+		t.Fatalf("adb calls = %q; want the run-as check, the probe and the read", calls)
+	}
+	for _, c := range calls {
+		if !strings.Contains(c, "run-as 'com.example.debug' sh -c") {
+			t.Errorf("adb call not run as the app: %q", c)
+		}
+	}
+	if !strings.Contains(calls[2], "exec-out") || !strings.Contains(calls[2], "cat -- ") {
+		t.Errorf("read = %q", calls[2])
+	}
+}
+
+// A user other than 0 is passed to run-as with --user.
+func TestAsAppPassesTheUser(t *testing.T) {
+	pkg, user := runAsFor("/data/user/10/com.example.debug/files")
+	got := asApp(pkg, user, "true")
+	if got != "run-as --user '10' 'com.example.debug' sh -c 'true'" {
+		t.Errorf("asApp = %q", got)
+	}
+	if pkg, _ := runAsFor("/data/local/tmp/x"); pkg != "" {
+		t.Errorf("runAsFor(/data/local/tmp) = %q; want none", pkg)
+	}
+}
+
+// run-as refuses a build that isn't debuggable; nothing is read.
+func TestOpenDeviceFileRefusesAppDataOfAReleaseBuild(t *testing.T) {
+	adb, argv := fakeADB(t, `case "$*" in
+*run-as*) echo "run-as: package not debuggable: com.example.release"; exit 1 ;;
+esac
+`)
+	d := NewDevice(ADB{Path: adb}, DeviceInfo{Serial: "s", State: "device"}, "", "")
+	_, err := d.OpenDeviceFile(context.Background(), "", "/data/data/com.example.release/databases")
+	if !errors.Is(err, target.ErrPathOutOfScope) || !errors.Is(err, ErrNotDebuggable) {
+		t.Fatalf("OpenDeviceFile = %v; want out of scope, not debuggable", err)
 	}
 	for _, c := range readArgv(t, argv) {
-		if strings.Contains(c, "run-as") {
-			t.Errorf("adb call ran run-as: %q", c)
+		if strings.Contains(c, "exec-out") {
+			t.Errorf("read ran: %q", c)
 		}
 	}
 }
