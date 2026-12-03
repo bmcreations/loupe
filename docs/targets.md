@@ -283,7 +283,7 @@ has the mechanism. The same app with liveswap, seen in December 2026:
 | Device | Reverse served by | What happened |
 | --- | --- | --- |
 | Pixel 10 (`frankel`), Android 16, API 36, on Firebase | Firebase's `ReverseDaemon`, domain `shell` | `adb reverse` succeeded. Every connect from the app was denied `connectto` on `tcontext=u:r:shell:s0`. |
-| The same Pixel 10 on Firebase, reserved through loupe | loupe-relay, forced on for the test | The relay ran as `runas_app` at the app's level (`s0:c71,c257,c512,c768`), bound the name after loupe removed Firebase's reverse, and the app's connections reached liveswap with no denial. Launch took 6 s, and the relay was gone within 2 s of loupe stopping. |
+| The same Pixel 10 on Firebase, reserved through loupe | loupe-relay | The relay ran as `runas_app` at the app's level (`s0:c71,c257,c512,c768`), bound the name after loupe removed Firebase's reverse, and the app's connections reached liveswap with no denial. Launch took 6 s, and the relay was gone within 2 s of loupe stopping. After `android device remote disconnect`, loupe had the reservation on the new serial 6 s later with the old row gone, and the next launch still went through the relay. |
 | Seeker, Android 16, API 36, over USB (`SM02G4061915766`) | adbd | Reported to reach liveswap; not rerun for this table. |
 | Pixel 9 API 37 emulator, Android 17, arm64-v8a (`emulator-5554`) | loupe-relay, forced on for the test | The relay ran as `runas_app` at the app's level (`s0:c233,c256,c512,c768`) and the app's connections reached liveswap with no `connectto` denial. A relaunch replaced the relay in about a second, and stopping loupe ended it within a second. |
 
