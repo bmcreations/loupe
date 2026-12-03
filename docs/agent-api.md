@@ -159,8 +159,8 @@ Shift held, which a chat composer reads as a line break where plain Return
 sends. An unknown modifier name is 400, and `modifiers` on any other action
 is 400. A target that cannot hold a modifier answers 501 rather than pressing
 the plain key. iOS holds all four. Android sets the key event's meta state on
-a live session; without one it runs `input keycombination`, which needs
-Android 14 or later. A named button (`home`, `lock`) takes no modifiers on iOS.
+a live session; without one it runs `input keycombination`; a device whose
+`input` lacks that command answers an error. A named button (`home`, `lock`) takes no modifiers on iOS.
 A Revyl device takes none.
 
 #### Cursor

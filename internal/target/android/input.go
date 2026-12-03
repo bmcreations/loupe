@@ -112,8 +112,8 @@ var modifierKeycodes = [...]struct {
 
 // PressKeyMods implements target.ModKeyPresser. A live stream carries the
 // modifiers as the key event's meta state. Without one the key goes through
-// `input keycombination`, which Android 14 added; an older device answers
-// that it does not know the command, and the error says so.
+// `input keycombination`; a device whose `input` lacks the command answers
+// that it does not know it, and the error says so.
 func (t *Device) PressKeyMods(ctx context.Context, keycode int, mods target.Mods) error {
 	if mods == 0 {
 		return t.PressKey(ctx, keycode)
