@@ -1178,6 +1178,9 @@ func (in *revylInput) goLive(p *revylPress, m target.Meta) {
 // (internal/mcp/device_web_actions.go:15 ParseDeviceKey, the same names
 // on Android and iOS), and back is Android's.
 func (in *revylInput) key(k target.Key) error {
+	if k.Mods != 0 {
+		return fmt.Errorf("revyl: %w", target.ErrModsUnsupported)
+	}
 	if k.Action != target.KeyDown {
 		return nil
 	}

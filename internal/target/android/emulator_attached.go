@@ -128,6 +128,16 @@ func (e *Emulator) PressKey(ctx context.Context, keycode int) error {
 	return in.PressKey(ctx, keycode)
 }
 
+// PressKeyMods implements target.ModKeyPresser.
+func (e *Emulator) PressKeyMods(ctx context.Context, keycode int, mods target.Mods) error {
+	in, done, err := e.running()
+	if err != nil {
+		return err
+	}
+	defer done()
+	return in.PressKeyMods(ctx, keycode, mods)
+}
+
 func (e *Emulator) Rotate(ctx context.Context, to int) error {
 	in, done, err := e.running()
 	if err != nil {

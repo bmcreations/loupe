@@ -132,7 +132,7 @@ Body: `{"action": "...", ...}`. Field shapes are in `docs/api.schema.json`.
 | `longPress` | `x`, `y` or `match`, `ms?` | See Long press. |
 | `scroll` | `direction`, `until?`, `find?`, `x?`, `y?`, `max?`, `ms?` | See Scroll. |
 | `text` | `text` | |
-| `key` | `keycode` | |
+| `key` | `keycode`, `modifiers?` | `modifiers` is a list of `shift`, `ctrl`, `alt`, `meta` (aliases `control`, `option`, `cmd`, `command`). See Keys with modifiers. |
 | `button` | `button` | `back`, `home`, `lock` or `recents`. |
 | `pinch`, `rotate`, `reclaim`, `hardwareKeyboard` | see schema | |
 | `launch` | `package`, `activity?`, `with?`, `relaunch?`, `args?`, `env?` | See Launch. |
@@ -152,6 +152,17 @@ way.
 A `key` or `button` the target has no way to press, such as `recents` on a
 Revyl device, answers 501 with the reason, as an action the target lacks
 entirely does.
+
+#### Keys with modifiers
+
+`{"action":"key","keycode":66,"modifiers":["shift"]}` presses Return with
+Shift held, which a chat composer reads as a line break where plain Return
+sends. An unknown modifier name is 400, and `modifiers` on any other action
+is 400. A target that cannot hold a modifier answers 501 rather than pressing
+the plain key. iOS holds all four. Android sets the key event's meta state on
+a live session; without one it runs `input keycombination`; a device whose
+`input` lacks that command answers an error. A named button (`home`, `lock`) takes no modifiers on iOS.
+A Revyl device takes none.
 
 #### Cursor
 

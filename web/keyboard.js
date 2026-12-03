@@ -30,6 +30,34 @@ import { showToast } from './toast.js';
 export const KEYCODE_ENTER = 66;
 export const KEYCODE_DEL = 67;
 
+// The modifier bits a key message's optional last byte carries, the same
+// bitmask as internal/target/mods.go and docs/protocol.md.
+export const MOD_BITS = { shift: 1, ctrl: 2, alt: 4, meta: 8 };
+
+// modBits(names) -> the bitmask for a list of modifier names.
+export function modBits(names) {
+  let bits = 0;
+  for (const n of names || []) bits |= MOD_BITS[n] || 0;
+  return bits;
+}
+
+// keydownToAction(ev, composing) -> the key action for an Enter pressed with
+// a modifier held, or null. The textarea turns Shift+Enter into the same
+// insertLineBreak as a plain Enter, so beforeinput cannot tell them apart:
+// the keydown before it is where the modifier is still visible. Only Enter
+// is taken here. Plain Enter and every other key stay on the beforeinput
+// path, so a Cmd+V still arrives as the insertFromPaste it is.
+export function keydownToAction(ev, composing) {
+  if (ev.key !== 'Enter' || ev.isComposing || composing) return null;
+  const modifiers = [];
+  if (ev.shiftKey) modifiers.push('shift');
+  if (ev.ctrlKey) modifiers.push('ctrl');
+  if (ev.altKey) modifiers.push('alt');
+  if (ev.metaKey) modifiers.push('meta');
+  if (!modifiers.length) return null;
+  return { action: 'key', keycode: KEYCODE_ENTER, modifiers };
+}
+
 // The key strip: a row above the phone's keyboard with the keys it lacks.
 // Off by default, a Viewer setting for whoever needs Esc or Tab. Each entry
 // is a keycode, except Paste, which goes through clipboard.js, and Done,
@@ -197,8 +225,9 @@ export function createSender(post, onError) {
 //   hasControl() -- whether the session accepts input.
 //   postInput(body) -- POST /api/input for the current target; rejects on a
 //     non-2xx. Carries only the hardwareKeyboard switch.
-//   send(body) -- a typing action from inputToActions, sent over the
-//     session; throws or rejects when it cannot be.
+//   send(body) -- a typing action from inputToActions or keydownToAction
+//     (a key may carry modifiers: names), sent over the session; throws or
+//     rejects when it cannot be.
 //   toast -- the shared #toast element, shown through toast.js the way
 //     corners.js and inspect.js do (app.js must not import toast.js, trap 45).
 //   report(obj) -- client telemetry.
@@ -268,6 +297,12 @@ export function mount(deps) {
     });
   }
 
+  field.addEventListener('keydown', (ev) => {
+    const body = keydownToAction(ev, composing);
+    if (!body) return;
+    ev.preventDefault();
+    sender.push(body);
+  });
   field.addEventListener('beforeinput', (ev) => {
     noteInput('beforeinput', ev);
     // A composition (a CJK or a dictation keyboard) edits its own text

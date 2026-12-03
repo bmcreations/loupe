@@ -36,7 +36,7 @@ claim before input, and requests. Routes, parameters and errors are in
 | `swipe` | `swipe` | target x y x2 y2 |
 | `scroll` | `scroll` | target direction |
 | `type` | `type_text` | target text |
-| `key` | `key` | target keycode |
+| `key` | `key` | target keycode, `-modifiers` optional |
 | `button` | `button` | target button |
 | `launch` | `launch` | target package |
 | `terminate` | `terminate` | target package |

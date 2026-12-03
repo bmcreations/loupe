@@ -216,6 +216,9 @@ type Scroll struct {
 type Key struct {
 	Action  KeyAction
 	Keycode int32
+	// Mods are the modifiers held with the key. A stream that cannot hold
+	// them returns ErrModsUnsupported rather than pressing the plain key.
+	Mods Mods
 }
 
 // Stream is one live capture session against a target. All methods are safe for

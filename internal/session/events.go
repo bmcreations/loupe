@@ -85,8 +85,10 @@ type Event struct {
 	// Scale is a pinch's zoom: above 1 spreads, below 1 closes.
 	Scale   float64 `json:"scale,omitempty"`
 	Keycode int     `json:"keycode,omitempty"`
-	Button  string  `json:"button,omitempty"`
-	Text    string  `json:"text,omitempty"`
+	// Modifiers are the names held with a key event (target.Mods.Names).
+	Modifiers []string `json:"modifiers,omitempty"`
+	Button    string   `json:"button,omitempty"`
+	Text      string   `json:"text,omitempty"`
 	// Rotation is a pointer because 0 (back to portrait) is a real, distinct
 	// value from "this event carries no rotation" -- a plain int with
 	// omitempty cannot tell those two apart, and a rotate event landing back

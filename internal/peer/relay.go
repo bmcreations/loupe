@@ -500,6 +500,9 @@ func (s *relayStream) Touch(t target.Touch) error {
 func (s *relayStream) Key(k target.Key) error {
 	b := []byte{session.MsgKey, byte(k.Action)}
 	b = binary.BigEndian.AppendUint32(b, uint32(k.Keycode))
+	if k.Mods != 0 {
+		b = append(b, byte(k.Mods))
+	}
 	return s.send(b)
 }
 

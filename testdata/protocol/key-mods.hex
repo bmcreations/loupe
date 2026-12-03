@@ -1,0 +1,11 @@
+# MsgKey with the optional modifier byte, type byte included in the numbering below.
+# byte 0      type      11          MsgKey
+# byte 1      action    01          up (1)
+11
+01
+# bytes 2-5   keycode   7e020304    same keycode as key.hex
+7e020304
+# byte 6      mods      09          shift (1) | meta (8) -- two bits, so a read of
+#                                   only the low bit or a swap with another bit
+#                                   changes the value
+09

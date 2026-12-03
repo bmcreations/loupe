@@ -114,7 +114,7 @@ function whatFor(ev) {
     case 'scroll':
       return ev.scroll ? `Scroll ${fixed(ev.scroll[0])}, ${fixed(ev.scroll[1])}` : 'Scroll (delta unknown)';
     case 'key':
-      return `Key ${keyName(ev.keycode)}`;
+      return `Key ${[...(ev.modifiers || []).map(titleCase), keyName(ev.keycode)].join('+')}`;
     case 'button':
       return `Button ${titleCase(ev.button)}`;
     case 'text':

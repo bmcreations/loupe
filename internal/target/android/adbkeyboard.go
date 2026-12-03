@@ -211,10 +211,11 @@ func (s *adbStream) typeText(text string) error {
 	return nil
 }
 
-// pressKey sends a down and an up for keycode.
-func (s *adbStream) pressKey(keycode int) error {
-	if err := s.Key(target.Key{Action: target.KeyDown, Keycode: int32(keycode)}); err != nil {
+// pressKey sends a down and an up for keycode, with mods held in the meta
+// state of both.
+func (s *adbStream) pressKey(keycode int, mods target.Mods) error {
+	if err := s.Key(target.Key{Action: target.KeyDown, Keycode: int32(keycode), Mods: mods}); err != nil {
 		return err
 	}
-	return s.Key(target.Key{Action: target.KeyUp, Keycode: int32(keycode)})
+	return s.Key(target.Key{Action: target.KeyUp, Keycode: int32(keycode), Mods: mods})
 }

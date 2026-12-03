@@ -2144,6 +2144,12 @@
             "max": {
               "type": "integer"
             },
+            "modifiers": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
             "ms": {
               "type": "integer"
             },
@@ -2290,6 +2296,12 @@
             "max": {
               "type": "integer"
             },
+            "modifiers": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
             "ms": {
               "type": "integer"
             },
@@ -2434,6 +2446,12 @@
             },
             "max": {
               "type": "integer"
+            },
+            "modifiers": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
             },
             "ms": {
               "type": "integer"
@@ -2583,6 +2601,12 @@
             "max": {
               "type": "integer"
             },
+            "modifiers": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
             "ms": {
               "type": "integer"
             },
@@ -2730,6 +2754,12 @@
             "max": {
               "type": "integer"
             },
+            "modifiers": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
             "ms": {
               "type": "integer"
             },
@@ -2876,6 +2906,12 @@
             "max": {
               "type": "integer"
             },
+            "modifiers": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
             "ms": {
               "type": "integer"
             },
@@ -3020,6 +3056,12 @@
             },
             "max": {
               "type": "integer"
+            },
+            "modifiers": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
             },
             "ms": {
               "type": "integer"
@@ -3166,6 +3208,12 @@
             "max": {
               "type": "integer"
             },
+            "modifiers": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
             "ms": {
               "type": "integer"
             },
@@ -3310,6 +3358,12 @@
             },
             "max": {
               "type": "integer"
+            },
+            "modifiers": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
             },
             "ms": {
               "type": "integer"
@@ -3456,6 +3510,12 @@
             "max": {
               "type": "integer"
             },
+            "modifiers": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
             "ms": {
               "type": "integer"
             },
@@ -3600,6 +3660,12 @@
             "max": {
               "type": "integer"
             },
+            "modifiers": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
             "ms": {
               "type": "integer"
             },
@@ -3743,6 +3809,12 @@
             },
             "max": {
               "type": "integer"
+            },
+            "modifiers": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
             },
             "ms": {
               "type": "integer"
@@ -3889,6 +3961,12 @@
             "max": {
               "type": "integer"
             },
+            "modifiers": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
             "ms": {
               "type": "integer"
             },
@@ -4033,6 +4111,12 @@
             },
             "max": {
               "type": "integer"
+            },
+            "modifiers": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
             },
             "ms": {
               "type": "integer"
@@ -4179,6 +4263,12 @@
             "max": {
               "type": "integer"
             },
+            "modifiers": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
             "ms": {
               "type": "integer"
             },
@@ -4323,6 +4413,12 @@
             },
             "max": {
               "type": "integer"
+            },
+            "modifiers": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
             },
             "ms": {
               "type": "integer"
@@ -4470,6 +4566,12 @@
             "max": {
               "type": "integer"
             },
+            "modifiers": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
             "ms": {
               "type": "integer"
             },
@@ -4615,6 +4717,12 @@
             "max": {
               "type": "integer"
             },
+            "modifiers": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
             "ms": {
               "type": "integer"
             },
@@ -4759,6 +4867,12 @@
             },
             "max": {
               "type": "integer"
+            },
+            "modifiers": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
             },
             "ms": {
               "type": "integer"
@@ -6761,6 +6875,12 @@
         },
         "kind": {
           "type": "string"
+        },
+        "modifiers": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         },
         "ms": {
           "type": "integer"

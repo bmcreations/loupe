@@ -38,7 +38,7 @@ import { mount as mountInspect } from './inspect.js';
 import { mount as mountEventLog, mountLogPage, decodeEvent } from './eventlog.js';
 import { mount as mountImmersive, centreFit } from './immersive.js';
 import { mount as mountDoubleTap } from './doubletap.js';
-import { mount as mountKeyboard, chunkText, readStripPref } from './keyboard.js';
+import { mount as mountKeyboard, chunkText, readStripPref, modBits } from './keyboard.js';
 import { mount as mountClipboard } from './clipboard.js';
 import { mount as mountDrop } from './drop.js';
 import { mount as mountRecord } from './record.js';
@@ -1345,14 +1345,17 @@ function layoutScreen(p, cell) {
 // The canvas's pointer and wheel listeners are the pane's (pane.js). Keys are
 // the page's: the nav row and the phone keyboard send them.
 
-function sendKey(action, keycode) {
+// mods is the modifier bitmask held with the key; it goes as an optional last
+// byte, left off when none, so a plain key is the same six bytes as ever.
+function sendKey(action, keycode, mods = 0) {
   const p = focused();
   if (!p.open) return;
-  const buf = new ArrayBuffer(6);
+  const buf = new ArrayBuffer(mods ? 7 : 6);
   const dv = new DataView(buf);
   dv.setUint8(0, MSG_KEY);
   dv.setUint8(1, action);
   dv.setInt32(2, keycode);
+  if (mods) dv.setUint8(6, mods);
   p.send(buf);
 }
 
@@ -2136,8 +2139,9 @@ const keyboard = mountKeyboard({
         p.send(buf.buffer);
       }
     } else if (body.action === 'key') {
-      sendKey(KEY_DOWN, body.keycode);
-      sendKey(KEY_UP, body.keycode);
+      const mods = modBits(body.modifiers);
+      sendKey(KEY_DOWN, body.keycode, mods);
+      sendKey(KEY_UP, body.keycode, mods);
     }
     // Typing is the likeliest thing to change what is on screen next.
     appCard.notifyActivity();

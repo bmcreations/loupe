@@ -16,6 +16,8 @@ import (
 	"strconv"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/bmcreations/loupe/internal/target"
 )
 
 // ProtocolVersion is the newest session protocol this server speaks, and
@@ -274,18 +276,30 @@ func DecodeTouch(b []byte) (TouchEvent, error) {
 type KeyEvent struct {
 	Action  uint8
 	Keycode int32
+	// Mods is target.Mods' bits. A client that holds none sends the five
+	// bytes it always did, and so does an older one.
+	Mods uint8
 }
 
-// DecodeKey parses a MsgKey payload, excluding the leading type byte.
+// DecodeKey parses a MsgKey payload, excluding the leading type byte. A
+// sixth byte, when there is one, is the modifiers held; a bit no modifier
+// owns is malformed, not dropped, since dropping it presses a different key.
 func DecodeKey(b []byte) (KeyEvent, error) {
 	const want = 5
 	if len(b) < want {
 		return KeyEvent{}, ErrMalformed
 	}
-	return KeyEvent{
+	e := KeyEvent{
 		Action:  b[0],
 		Keycode: int32(binary.BigEndian.Uint32(b[1:])),
-	}, nil
+	}
+	if len(b) > want {
+		if !target.Mods(b[want]).Valid() {
+			return KeyEvent{}, ErrMalformed
+		}
+		e.Mods = b[want]
+	}
+	return e, nil
 }
 
 // DecodeText parses a MsgText payload, excluding the leading type byte.

@@ -133,6 +133,21 @@ func TestKeyGolden(t *testing.T) {
 	}
 }
 
+func TestKeyModsGolden(t *testing.T) {
+	raw := goldenBytes(t, "key-mods.hex")
+	if raw[0] != MsgKey {
+		t.Fatalf("key-mods.hex type byte = 0x%02x, want MsgKey (0x%02x)", raw[0], MsgKey)
+	}
+	got, err := DecodeKey(raw[1:])
+	if err != nil {
+		t.Fatalf("DecodeKey: %v", err)
+	}
+	want := KeyEvent{Action: 1, Keycode: 0x7e020304, Mods: 0x09}
+	if got != want {
+		t.Errorf("key-mods.hex decoded = %+v, want %+v", got, want)
+	}
+}
+
 func TestScrollGolden(t *testing.T) {
 	raw := goldenBytes(t, "scroll.hex")
 	if raw[0] != MsgScroll {
@@ -281,7 +296,7 @@ func TestEventJSONTagsAreExplicit(t *testing.T) {
 	want := []string{
 		"seq", "t", "source", "viewer,omitempty", "agent,omitempty", "kind", "action,omitempty", "from,omitempty",
 		"to,omitempty", "ms,omitempty", "pointers,omitempty",
-		"scale,omitempty", "keycode,omitempty", "button,omitempty", "text,omitempty",
+		"scale,omitempty", "keycode,omitempty", "modifiers,omitempty", "button,omitempty", "text,omitempty",
 		"rotation,omitempty", "scroll,omitempty", "redacted,omitempty",
 		"textLen,omitempty", "err,omitempty",
 	}

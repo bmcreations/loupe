@@ -329,7 +329,7 @@ func (s *adbStream) Key(k target.Key) error {
 		s.waitForText()
 	}
 	var buf [scrcpy.KeycodeMessageLen]byte
-	n, err := scrcpy.EncodeKeycode(buf[:], action, k.Keycode, 0, 0)
+	n, err := scrcpy.EncodeKeycode(buf[:], action, k.Keycode, 0, k.Mods.AndroidMeta())
 	if err != nil {
 		return err
 	}

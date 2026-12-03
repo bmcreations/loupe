@@ -342,6 +342,10 @@ type InputRequest struct {
 	Ms      int    `json:"ms,omitempty"`
 	Text    string `json:"text,omitempty"`
 	Keycode int    `json:"keycode,omitempty"`
+	// Modifiers are held while a key action's keycode is pressed: shift,
+	// ctrl, alt and meta (also control, option, cmd). A target that cannot
+	// hold them answers 501 rather than pressing the plain key.
+	Modifiers []string `json:"modifiers,omitempty"`
 	// To is the rotate action's target, 0..3 quarter turns. Nil means "the
 	// next one": handleInput reads the current rotation and adds one, mod 4,
 	// which is what a rotate button with no state of its own needs to cycle
@@ -463,6 +467,9 @@ func validateInputRequest(body []byte, action string) error {
 			}
 		}
 		required = alt
+	}
+	if present("modifiers") && action != "key" {
+		return fmt.Errorf("action %q takes no modifiers", action)
 	}
 	if present("expect") {
 		if action != "tap" {
@@ -772,7 +779,23 @@ func (s *Server) handleInput(w http.ResponseWriter, r *http.Request) {
 			}
 			err = act.TypeText(ctx, req.Text)
 		case "key":
-			err = act.PressKey(ctx, req.Keycode)
+			mods, merr := target.ParseMods(req.Modifiers)
+			if merr != nil {
+				writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: merr.Error()})
+				return
+			}
+			if mods == 0 {
+				err = act.PressKey(ctx, req.Keycode)
+				break
+			}
+			mp, ok := t.(target.ModKeyPresser)
+			if !ok {
+				writeJSON(w, http.StatusNotImplemented, ErrorResponse{
+					Error: fmt.Sprintf("target %q cannot press a key with modifiers", t.ID()),
+				})
+				return
+			}
+			err = mp.PressKeyMods(ctx, req.Keycode, mods)
 		case "button":
 			// A target with its own buttons names them itself: an iOS
 			// simulator's home is a HID button, not keycode 3.
@@ -973,7 +996,7 @@ func (s *Server) handleInput(w http.ResponseWriter, r *http.Request) {
 		// A key or button the target has no way to press is a missing
 		// capability, the same 501 as a target with no input at all, not
 		// a device failure.
-		if errors.Is(err, target.ErrNoControl) {
+		if errors.Is(err, target.ErrNoControl) || errors.Is(err, target.ErrModsUnsupported) {
 			writeJSON(w, http.StatusNotImplemented, ErrorResponse{Error: safeErr.Error()})
 			return
 		}
@@ -1489,6 +1512,9 @@ func (s *Server) publishAgentEvent(ctx context.Context, t target.Target, req Inp
 			e.Button = name
 		} else {
 			e.Keycode = req.Keycode
+			if m, err := target.ParseMods(req.Modifiers); err == nil {
+				e.Modifiers = m.Names()
+			}
 		}
 	case "button":
 		e.Button = req.Button

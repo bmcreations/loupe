@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   takesKeyboard, chunkText, normalizeText, inputToActions, leftoverActions, createSender,
+  keydownToAction, modBits, MOD_BITS,
   SENTINEL,
   KEYCODE_ENTER, KEYCODE_DEL,
   STRIP_KEYS, readStripPref, writeStripPref,
@@ -68,6 +69,46 @@ test('return and every kind of backspace become keys', () => {
   for (const t of ['deleteContentBackward', 'deleteWordBackward', 'deleteSoftLineBackward']) {
     assert.deepEqual(inputToActions(t, null), [{ action: 'key', keycode: KEYCODE_DEL }], t);
   }
+});
+
+test('Enter with a modifier held is a key carrying the modifiers', () => {
+  const enter = (mods) => ({ key: 'Enter', isComposing: false, ...mods });
+  assert.deepEqual(keydownToAction(enter({ shiftKey: true }), false),
+    { action: 'key', keycode: KEYCODE_ENTER, modifiers: ['shift'] });
+  assert.deepEqual(keydownToAction(enter({ metaKey: true, shiftKey: true }), false),
+    { action: 'key', keycode: KEYCODE_ENTER, modifiers: ['shift', 'meta'] });
+  assert.deepEqual(keydownToAction(enter({ ctrlKey: true, altKey: true }), false),
+    { action: 'key', keycode: KEYCODE_ENTER, modifiers: ['ctrl', 'alt'] });
+});
+
+test('a plain Enter, other keys and a composition stay on the beforeinput path', () => {
+  assert.equal(keydownToAction({ key: 'Enter' }, false), null);
+  // Cmd+V must still reach beforeinput as the paste it is.
+  assert.equal(keydownToAction({ key: 'v', metaKey: true }, false), null);
+  assert.equal(keydownToAction({ key: 'a', shiftKey: true }, false), null);
+  assert.equal(keydownToAction({ key: 'Enter', shiftKey: true, isComposing: true }, false), null);
+  assert.equal(keydownToAction({ key: 'Enter', shiftKey: true }, true), null);
+  // The plain mapping is unchanged: no modifiers field on a plain Enter.
+  assert.deepEqual(inputToActions('insertLineBreak', null), [{ action: 'key', keycode: KEYCODE_ENTER }]);
+});
+
+test('modifier names become the wire bitmask', () => {
+  assert.deepEqual(MOD_BITS, { shift: 1, ctrl: 2, alt: 4, meta: 8 });
+  assert.equal(modBits(undefined), 0);
+  assert.equal(modBits([]), 0);
+  assert.equal(modBits(['shift']), 1);
+  assert.equal(modBits(['shift', 'meta']), 9);
+  assert.equal(modBits(['ctrl', 'alt']), 6);
+  assert.equal(modBits(['nope']), 0);
+});
+
+test('a key carrying modifiers is not merged away by the sender', async () => {
+  const sent = [];
+  const s = createSender(async (b) => { sent.push(b); }, () => {});
+  s.push({ action: 'text', text: 'a' });
+  s.push({ action: 'key', keycode: KEYCODE_ENTER, modifiers: ['shift'] });
+  await new Promise((r) => setTimeout(r, 0));
+  assert.deepEqual(sent.at(-1), { action: 'key', keycode: KEYCODE_ENTER, modifiers: ['shift'] });
 });
 
 test('anything unlisted sends nothing', () => {

@@ -1064,6 +1064,7 @@ func (s *Session) Key(e KeyEvent) error {
 	return s.currentStream().Key(target.Key{
 		Action:  target.KeyAction(e.Action),
 		Keycode: e.Keycode,
+		Mods:    target.Mods(e.Mods),
 	})
 }
 
@@ -1148,6 +1149,7 @@ func (s *Session) ViewerKey(viewerID uint64, e KeyEvent) error {
 		} else {
 			ev.Kind = "key"
 			ev.Keycode = int(e.Keycode)
+			ev.Modifiers = target.Mods(e.Mods).Names()
 		}
 		if err != nil {
 			ev.Err = err.Error()
