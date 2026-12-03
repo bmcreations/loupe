@@ -274,6 +274,23 @@ hold, with these differences:
   `sudo sysctl -w net.core.rmem_max=7500000 net.core.wmem_max=7500000`;
   put the same two settings in a file under `/etc/sysctl.d/` to keep them.
 
+### Checking a Linux machine
+
+CI has no USB phone, GPU, desktop session, tailnet or idle sleep, so those
+are untested. `scripts/linux-vet.sh` runs loupe from your checkout on
+127.0.0.1:18997 with its own token and config, and reports on a phone, an
+AVD with and without a display, the sleep lock, and the machine itself.
+`--unit` also installs the systemd user unit and removes it afterwards,
+`--sleep` idles past the sleep timeout with and without a viewer, `--soak
+HOURS` samples for that long, and `--feel` asks a few questions. It lists
+what it changes and asks before it starts.
+
+The report keeps only counts, sizes, timings and versions, replaces
+names, addresses and serials, and is refused if anything identifying is
+left. It prints the `gh pr comment` command to post it and never posts
+without asking. `scripts/linux-vet.sh --selftest` checks the redaction
+without a device.
+
 ## Next
 
 - [running.md](running.md): every flag, the settings file, and how to read
