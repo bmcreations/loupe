@@ -1863,6 +1863,11 @@ installed or not running, is a version without `/status` (404), times out
 (1 s), or answers anything else. It never fails or delays a transaction past
 that wait.
 
+When the value changes while a transaction is open, a long-poll that is
+waiting returns with the new one (see Waiting). That wait is what asks
+liveswap again, about once per 3 seconds, so a flip shows within about 4. With
+no transaction, a closed one, or no poll waiting, loupe does not ask.
+
 **Lease.** `ttlMs` defaults to 90 000 when absent or 0 or less, and is cut to
 120 000. A `POST` from the same caller refreshes it: `expiresAt` moves to now
 plus the lease, `text` and `files` change when given, and `id` and `openedAt`
@@ -1885,6 +1890,13 @@ answers at once. With `after`, it answers at once when `after` is not the
 current `seq`, and otherwise holds until `seq` moves or `wait` runs out
 (default 30 s; a longer `wait` is cut to 30 s), then answers the current state.
 Read with no `after`, then pass each answer's `seq` as the next `after`.
+
+A change in `inAppPill` while the transaction is open counts as a change too:
+`seq` advances and waiting readers wake, and a reader that holds the old `seq`
+gets the new value at once. The `transaction` is otherwise the same, and its
+`seq` is the new one. A reader that then waits on that `seq` waits as usual.
+An `inAppPill` that went false because liveswap did not answer is such a
+change as well.
 
 **Restarts.** The store is in memory, one per server, and a restart forgets
 every transaction. So that `seq` does not go backwards across one, each change

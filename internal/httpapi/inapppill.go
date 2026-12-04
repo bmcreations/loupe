@@ -24,6 +24,12 @@ import (
 // the app. It is cached per target for pillTTL, failures included, so a
 // long-poll does not ask on every return.
 //
+// A flip is noticed while a long-poll waits: with a transaction open, the
+// wait looks the answer up again every quarter of pillTTL, which asks
+// liveswap once per pillTTL, and a changed answer advances the target's seq
+// (txnStore.pillSeen) so the poll returns with the new value. Nothing asks
+// when no poll is waiting or no transaction is open (readTransaction).
+//
 // Any failure is false: no liveswap, one that predates /status (404), a slow
 // or broken one, an answer that is not the shape above. None of them fails or
 // holds a transaction past pillWait. A failed /status does not drop the
@@ -34,9 +40,11 @@ import (
 // liveswapExtension is the name liveswap registers under.
 const liveswapExtension = "liveswap"
 
-// pillTTL is how long an answer for a target is reused.
+// pillTTL is how long an answer for a target is reused. A var so tests can
+// shorten it.
+var pillTTL = 3 * time.Second
+
 const (
-	pillTTL = 3 * time.Second
 	// pillTimeout bounds one ask. It runs on past a caller that stopped
 	// waiting, so the answer is cached for the next one.
 	pillTimeout = time.Second
@@ -79,27 +87,35 @@ type pillStatus struct {
 // inAppPill reports whether liveswap's in-app pill is showing on target id.
 // It is false without liveswap, without the cache, and on any failure.
 func (s *Server) inAppPill(ctx context.Context, id string) bool {
+	v, _ := s.lookupPill(ctx, id)
+	return v
+}
+
+// lookupPill is inAppPill that also says whether v is an answer: false when
+// the caller gave up on a cold ask, and v is then the fail-closed false, not
+// what liveswap said. Without liveswap or the cache, false is the answer.
+func (s *Server) lookupPill(ctx context.Context, id string) (v, answered bool) {
 	if s.pills == nil || s.exts == nil {
-		return false
+		return false, true
 	}
 	e := s.exts.get(liveswapExtension)
 	if e == nil {
-		return false
+		return false, true
 	}
 	return s.pills.get(ctx, id, func(ctx context.Context) bool { return askPill(ctx, e, id) })
 }
 
 // get returns id's answer: the cached one inside pillTTL, else the result of
 // ask, which a caller waits for at most pillWait. One ask runs per target at
-// a time, and a caller that gives up on it gets false.
-func (c *pillCache) get(ctx context.Context, id string, ask func(context.Context) bool) bool {
+// a time, and a caller that gives up on it gets false with answered false.
+func (c *pillCache) get(ctx context.Context, id string, ask func(context.Context) bool) (v, answered bool) {
 	c.mu.Lock()
 	now := c.now()
 	e := c.m[id]
 	if e != nil && e.done == nil && now.Sub(e.at) < pillTTL {
 		v := e.val
 		c.mu.Unlock()
-		return v
+		return v, true
 	}
 	if e == nil || e.done == nil {
 		c.prune(now)
@@ -115,13 +131,13 @@ func (c *pillCache) get(ctx context.Context, id string, ask func(context.Context
 	select {
 	case <-done:
 	case <-t.C:
-		return false
+		return false, false
 	case <-ctx.Done():
-		return false
+		return false, false
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return e.val
+	return e.val, true
 }
 
 // fetch runs ask for e, which is id's entry, and records what it said.
