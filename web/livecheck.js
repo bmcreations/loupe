@@ -78,7 +78,7 @@ export function collect(doc) {
       stage: rectOf(byId('stage')),
       topbar: rectOf(byId('topbar')),
       handle: rectOf(byId('immersiveHandle')),
-      control: rectOf(byClass('controlBanner')),
+      control: rectOf(byClass('agentPill')),
       clip: rectOf(byClass('clipOffer')),
       rec: rectOf(byClass('recBanner')),
       inspect: rectOf(byId('inspectSheet')),
@@ -104,12 +104,23 @@ export function collect(doc) {
   };
 }
 
+// How far the pill's Take over tap area reaches past the pill (style.css:
+// .agentPillTakeOver::before is 44px on a 28px button, and the pill's padding
+// is 8px).
+const HIT_PAD = 4;
+
 const fmt = (r) => `${r.x},${r.y} ${r.w}x${r.h}`;
 
 function intersects(a, b) {
   const w = Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x);
   const h = Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y);
   return w > EPS && h > EPS;
+}
+
+// within is whether a lies inside b, to a rounding error.
+function within(a, b) {
+  return a.x >= b.x - EPS && a.y >= b.y - EPS
+    && a.x + a.w <= b.x + b.w + EPS && a.y + a.h <= b.y + b.h + EPS;
 }
 
 // check(snapshot) -> failure strings; an empty array is a pass.
@@ -158,10 +169,26 @@ export function check(snap) {
   // The stage kept a slot above the device for them until that slot was
   // found to cost the device 5% of its width.
   const { topbar, handle, control, clip, rec } = snap.rects;
-  for (const [name, r] of [['control', control], ['clip', clip], ['rec', rec]]) {
+  for (const [name, r] of [['clip', clip], ['rec', rec]]) {
     if (!r) continue;
     if (topbar && intersects(r, topbar)) out.push(`${name}: ${fmt(r)} overlaps topbar ${fmt(topbar)}`);
     if (handle && intersects(r, handle)) out.push(`${name}: ${fmt(r)} overlaps handle ${fmt(handle)}`);
+  }
+
+  // The agent pill sits at the top of the device, inside its frame, under the
+  // island or status bar, and is the only thing there that takes taps besides
+  // the device itself: it must stay inside the stage, clear of the corners and
+  // the inspect sheet, and its Take over button's tap area (HIT_PAD past the
+  // pill) clear of the top bar, the immersive handle and the top banners.
+  if (control) {
+    if (stage && !within(control, stage)) out.push(`control: ${fmt(control)} is outside stage ${fmt(stage)}`);
+    const hit = { x: control.x, y: control.y - HIT_PAD, w: control.w, h: control.h + 2 * HIT_PAD };
+    for (const [name, r] of [['topbar', topbar], ['handle', handle], ['clip', clip], ['rec', rec]]) {
+      if (r && intersects(hit, r)) out.push(`control: tap area ${fmt(hit)} overlaps ${name} ${fmt(r)}`);
+    }
+    for (const [name, r] of [['nav', nav], ['more', more], ['inspect', sheet]]) {
+      if (r && intersects(control, r)) out.push(`control: ${fmt(control)} overlaps ${name} ${fmt(r)}`);
+    }
   }
 
   // Immersive mode is the screen alone, as large as the stage allows: no

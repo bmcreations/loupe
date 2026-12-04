@@ -15,7 +15,7 @@ a device between agents and a person. Request and response shapes are in
 - Coordinates are device pixels, as `/api/ui` reports them.
 - An agent names itself with `X-Loupe-Agent: <name>` (64 printable bytes at
   most) and, to tell two sessions of one agent apart, `X-Loupe-Session: <id>`.
-  Both show in the trace and on the viewer's banner. The viewer sends
+  Both show in the trace and on the viewer's agent pill. The viewer sends
   `X-Loupe-Viewer`; agents never should (see Claims and the human hold).
 - A target that cannot do something answers 501. A target that is shut down
   answers 502 "open it in the viewer to boot it" to routes that need it
@@ -171,7 +171,7 @@ A Revyl device takes none.
 `move` (`{"x": ..., "y": ...}`) sends the agent's cursor to a point on every
 viewer, so a person sees where the agent is about to act. It is live only: not
 in the event log or `/api/events`, it passes the human hold and leaves the
-banner alone. Another agent's claim still refuses it. `loupe mcp`'s `tap` and
+viewer's pill alone. Another agent's claim still refuses it. `loupe mcp`'s `tap` and
 `swipe` send one first. After 2.5 seconds without input the cursor dims and
 pulses where it last acted for 20 seconds more, then fades.
 
@@ -1627,10 +1627,18 @@ The shared token cannot tell callers apart, so they say who they are. The
 viewer sends `X-Loupe-Viewer` with its viewer id from init; a live id makes the
 request the person's, and anything else is an agent's.
 
-Viewers show a banner: "claude is driving" while an agent's input landed in the
+Viewers show a pill at the top of the device, under the island or status bar: "claude is driving" while an agent's input landed in the
 last 10 seconds and its claim, if it had one, is not released, and "claude is
 waiting for you" while one was refused and no
-action of its has settled since.
+action of its has settled since. A viewer whose server has
+`GET /api/transactions` also reads the target's agent transaction: the pill
+reads "claude is editing" while one is open, then "Updated" for 1.5 s or
+"Edit failed" for 3 s once it ends. Waiting outranks all three. A server
+without that route answers a plain-text `404 page not found`, and the viewer
+then stays on driving and waiting. On Android Chrome the viewer vibrates on
+updated, failed and a new waiting, and on a Take over tap; the motion
+and its durations are in
+[the pill motion spec](superpowers/specs/2026-12-04-agent-pill-motion.md).
 
 A viewer done with the target can hand it back without waiting out the hold:
 `POST /api/control/release?target=<id>` with its `X-Loupe-Viewer` frees the

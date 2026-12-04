@@ -27,8 +27,8 @@
   --radius: 12px;
   --sheet-radius: 14px;
   --bar-h: 46px;
-  /* The top banners (control, clipboard and record) share one height, and
-     sit this far below the top bar, over the top of the device. */
+  /* The top banners (clipboard and record) share one height, and sit this far
+     below the top bar, over the top of the device. */
   --banner-h: 30px;
   --banner-gap: 7px;
   /* Agent cursors sit on video, so they do not theme. */
@@ -83,6 +83,13 @@
   --tracking-body: -.43px;
 
   --device-screen: #000;
+  /* The agent pill is dark in both themes, like the device it sits on. */
+  --agent-pill-bg: #24231f;
+  --agent-pill-edge: #33312b;
+  --agent-pill-text: #f2f0eb;
+  --agent-pill-amber: #ff9f0a;
+  --agent-pill-green: #30d158;
+  --agent-pill-red: #ff453a;
   --device-bezel: #0a0a0c;
   --device-bezel-hi: #3c3c41;
   --device-bezel-lo: #232326;
@@ -382,7 +389,7 @@ button, input, select, textarea { letter-spacing: inherit; }
   min-height: 0;
   min-width: 0;
   overflow: hidden;
-  /* No slot for the banners (see .controlBanner): they float over the top
+  /* No slot for the banners (.clipOffer, .recBanner): they float over the top
      of the device, as they do in immersive. Keeping 44px free for a banner
      that is usually absent cost the device 5% of its width. */
   padding: 10px;
@@ -456,9 +463,6 @@ html.multi .pane.focused {
   opacity: .7;
 }
 .paneClose:hover { opacity: 1; background: color-mix(in srgb, currentColor 10%, transparent); }
-
-/* Under the header, not over it, while several are open. */
-html.multi .pane .controlBanner { top: calc(var(--pane-header-h) + 8px); }
 
 /* Sized in pixels by fitScreen(). It used to carry max-width/max-height: 100%,
    which silently did nothing: a percentage max-height resolves against the
@@ -2579,7 +2583,8 @@ html.multi .pane .overlay .card { max-width: 100%; }
      clears both regardless of which corner raised the toast. */
   bottom: calc(var(--corner-h) + var(--corner-gap) + env(safe-area-inset-bottom) + 12px);
   transform: translateX(-50%);
-  /* Above the control banner (35), which a pane's own toast can sit beside. */
+  /* Above the floating banners and the agent pill, which a toast can sit over
+     when the device reaches down to the corners. */
   z-index: 36;
   background: var(--background-secondary);
   border: 1px solid var(--separator);
@@ -2778,8 +2783,7 @@ html.immersive #stage { padding: 0; }
 /* With the top bar gone, the banners move up to sit just under the handle,
    so the clipboard offer, a button, does not take the handle's hold. */
 html.immersive .clipOffer,
-html.immersive .recBanner,
-html.immersive .controlBanner { top: calc(env(safe-area-inset-top) + 28px + 8px); }
+html.immersive .recBanner { top: calc(env(safe-area-inset-top) + 28px + 8px); }
 .immersiveHandle span {
   width: 40px;
   height: 5px;
@@ -2807,69 +2811,146 @@ html.immersive .controlBanner { top: calc(env(safe-area-inset-top) + 28px + 8px)
   caret-color: transparent;
   pointer-events: none;
 }
-/* control.js: who is driving. Top centre like .clipOffer, one layer below
-   it so a clipboard offer the person can act on stays tappable. It takes no
-   taps itself -- touching the screen is how control is taken. */
-.controlBanner {
-  position: fixed;
-  left: 50%;
-  top: calc(env(safe-area-inset-top) + var(--bar-h) + var(--banner-gap));
+/* control.js: who is driving. A capsule inside the device's frame box, at the
+   top under the island or status bar: app.js sets --pill-top on the slot (12px
+   with no frame) and moves it below a top banner that would cover it. It is always the dark look, in both themes, so its
+   colours are its own and do not follow the page's. It takes no taps itself
+   -- touching the screen is how control is taken -- only the button does. */
+.agentPillSlot {
+  position: absolute;
+  inset: 0;
+  z-index: 6;
   box-sizing: border-box;
-  height: var(--banner-h);
-  line-height: calc(var(--banner-h) - 2px);
-  transform: translateX(-50%);
-  z-index: 35;
+  display: flex;
+  justify-content: center;
+  align-items: flex-start;
+  padding-top: var(--pill-top, 12px);
   pointer-events: none;
-  max-width: calc(100vw - 32px);
+}
+.agentPill {
+  /* control.js sets --agent-pill-morph, how long a glow takes to change. */
+  --agent-pill-morph: 320ms;
+  position: relative;
+  isolation: isolate;
+  box-sizing: border-box;
+  max-width: calc(100% - 32px);
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
+  padding: 8px 14px;
   white-space: nowrap;
-  background: var(--material-chrome);
-  -webkit-backdrop-filter: blur(20px);
-  backdrop-filter: blur(20px);
-  border: 1px solid var(--separator);
+  pointer-events: none;
+  background: var(--agent-pill-bg);
+  border: 1px solid var(--agent-pill-edge);
   border-radius: 999px;
-  padding: 0 12px;
-  font-size: var(--text-caption1); line-height: var(--leading-caption1); letter-spacing: var(--tracking-caption1);
+  color: var(--agent-pill-text);
+  font-weight: 600;
+  font-size: var(--text-subhead); line-height: var(--leading-subhead); letter-spacing: var(--tracking-subhead);
 }
-.controlBanner[hidden] { display: none; }
-.controlText {
+.agentPill[hidden] { display: none; }
+.agentPill:has(.agentPillTakeOver:not([hidden])) { padding-right: 6px; }
+.agentPillText {
   min-width: 0;
+  /* Not overflow:hidden on the capsule: that would clip the glow. */
   overflow: hidden;
   text-overflow: ellipsis;
 }
-/* The banner lets taps through to the device under it; only this takes one. */
-.controlTakeOver {
+.agentPillMark { flex: none; }
+/* Driving and editing: a ring with a 28% arc, turning. */
+.agentPill[data-agent="driving"] .agentPillMark,
+.agentPill[data-agent="editing"] .agentPillMark {
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: conic-gradient(var(--tint) 0 28%, var(--agent-pill-edge) 0);
+  -webkit-mask: radial-gradient(farthest-side, transparent calc(100% - 2px), CanvasText calc(100% - 2px));
+  mask: radial-gradient(farthest-side, transparent calc(100% - 2px), CanvasText calc(100% - 2px));
+  animation: agentPillSpin 1s linear infinite;
+}
+@keyframes agentPillSpin { to { transform: rotate(1turn); } }
+@media (prefers-reduced-motion: reduce) {
+  .agentPill[data-agent="driving"] .agentPillMark,
+  .agentPill[data-agent="editing"] .agentPillMark { animation: none; }
+}
+/* Waiting: an amber dot. */
+.agentPill[data-agent="waiting"] .agentPillMark {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--agent-pill-amber);
+}
+/* Updated and failed: a check or a cross, drawn by control.js's svg. */
+.agentPill[data-agent="updated"] .agentPillMark,
+.agentPill[data-agent="failed"] .agentPillMark {
+  width: 16px;
+  height: 16px;
+}
+.agentPillMark svg {
+  display: block;
+  width: 16px;
+  height: 16px;
+  fill: none;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.agentPillMark path { stroke-dasharray: 1; stroke-dashoffset: 0; }
+.agentPill[data-agent="updated"] .agentPillMark svg { stroke: var(--agent-pill-green); }
+.agentPill[data-agent="failed"] .agentPillMark svg { stroke: var(--agent-pill-red); }
+/* The glow is two layers, blue and amber, that cross-fade, since a
+   box-shadow cannot be animated without repainting. Only opacity moves. */
+.agentPill::before,
+.agentPill::after {
+  content: '';
+  position: absolute;
+  inset: -1px;
+  z-index: -1;
+  border-radius: inherit;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity var(--agent-pill-morph) ease-out;
+}
+.agentPill::before { box-shadow: 0 0 14px color-mix(in srgb, var(--tint) 45%, transparent); }
+.agentPill::after { box-shadow: 0 0 14px color-mix(in srgb, var(--agent-pill-amber) 40%, transparent); }
+.agentPill:not([data-agent="waiting"])::before { opacity: 1; }
+.agentPill[data-agent="waiting"]::after { opacity: 1; }
+/* The pill lets taps through to the device under it; only this takes one. */
+.agentPillTakeOver {
+  position: relative;
   flex: none;
   pointer-events: auto;
-  background: transparent;
+  padding: 5px 12px;
+  /* 28px tall against a 20px line: the negative margin keeps the pill the
+     same height with and without it. */
+  margin: -4px 0;
   border: none;
-  /* A taller hit area than the 30px banner draws, without growing it. */
-  padding: 8px 6px;
-  margin: -8px -6px;
-  color: var(--tint);
+  border-radius: 999px;
+  background: var(--agent-pill-text);
+  color: var(--agent-pill-bg);
+  font: inherit;
   font-weight: 600;
-  font-size: var(--text-caption1); line-height: var(--leading-caption1); letter-spacing: var(--tracking-caption1);
-  line-height: inherit;
+  font-size: var(--text-footnote); line-height: var(--leading-footnote); letter-spacing: var(--tracking-footnote);
   -webkit-tap-highlight-color: transparent;
   touch-action: manipulation;
+  cursor: pointer;
 }
-.controlTakeOver[hidden] { display: none; }
-.controlBanner[data-agent="waiting"] {
-  border-color: var(--status-human-held);
-  box-shadow: 0 0 10px color-mix(in srgb, var(--status-human-held) 45%, transparent);
+/* The drawn button is 28px tall; this makes the tap target 44px. */
+.agentPillTakeOver::before {
+  content: '';
+  position: absolute;
+  inset: -8px -4px;
 }
+.agentPillTakeOver:focus-visible {
+  outline: 2px solid var(--tint);
+  outline-offset: 2px;
+}
+.agentPillTakeOver[hidden] { display: none; }
 
-/* While an agent is driving, the banner and the device glow, so a glance at
+/* While an agent is driving, the pill and the device glow, so a glance at
    the phone says the screen is not the person's right now. control.js sets
    data-agent on its host, the pane's root. The ring is a pseudo-element
    over the screen rather than a filter on it: a filter would re-rasterise
    with every video frame. */
-.controlBanner[data-agent="driving"] {
-  border-color: var(--tint);
-  box-shadow: 0 0 12px color-mix(in srgb, var(--tint) 55%, transparent);
-}
 .screenWrap::after {
   content: '';
   position: absolute;

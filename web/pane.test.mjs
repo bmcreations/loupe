@@ -451,11 +451,11 @@ await test('each pane mounts its own modules into its own host', async () => {
   const h = harness();
   const p1 = h.make('p1', 'emulator-5554');
   const p2 = h.make('p2', 'sim:A');
-  const banner = (p) => p.els.root.querySelector('.controlBanner');
-  assert.ok(banner(p1), 'p1 has a control banner under its root');
-  assert.ok(banner(p2), 'p2 has a control banner under its root');
-  assert.notEqual(banner(p1), banner(p2));
-  assert.equal(fakeDocument.body.querySelector('.controlBanner'), null, 'none under body');
+  const pill = (p) => p.els.root.querySelector('.agentPill');
+  assert.ok(pill(p1), 'p1 has an agent pill under its root');
+  assert.ok(pill(p2), 'p2 has an agent pill under its root');
+  assert.notEqual(pill(p1), pill(p2));
+  assert.equal(fakeDocument.body.querySelector('.agentPill'), null, 'none under body');
   const log = [];
   const p3 = h.make('p3', 'sim:B', { modules: fakeModules(log) });
   assert.equal(p3.mods.record.deps.host, p3.els.root, 'record mounts into the pane root');

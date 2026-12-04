@@ -61,7 +61,7 @@ four side by side on docked desktop), `drawer.js` and `targets.js` (device
 picker), `sheet.js` (Tools sheet), `states.js` (Connecting, Reconnecting,
 Can't reach, Can't stream, No devices), `keyboard.js`, `clipboard.js`,
 `record.js`, `inspect.js`, `drop.js` (drop a photo, video or `.apk` on the
-viewer), `control.js` (the "driving" banner). Every new module must be listed
+viewer), `control.js` (the agent pill). Every new module must be listed
 in `clientModules` (trap 43).
 
 ### Transports

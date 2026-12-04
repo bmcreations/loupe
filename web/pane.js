@@ -356,7 +356,7 @@ export function createPane(deps) {
     if (why && !ended) { ended = why; endedVia = 'close'; }
     setStatus('error');
     teardownDecoder();
-    // The banner described that session; the next one sends its own. The nav
+    // The pill described that session; the next one sends its own. The nav
     // row did too, and the page clears it (client Task 7 leftover).
     mods.control.clear();
     onClosed(pane, info);
@@ -1143,14 +1143,26 @@ export function createPane(deps) {
     // What an extension put over the screen; the server resends it after
     // every init, so a reconnect redraws it.
     overlays: mount.overlays(el.extLayer, { canvas: el.canvas, storage: mdeps.storage }),
-    // The banner goes in the pane's root, which also carries the data-agent
-    // that glows the device (style.css).
+    // The pill goes in the slot over the device's frame box, to sit at its
+    // bottom edge. The pane's root carries the data-agent that glows the
+    // device (style.css).
     control: mount.control({
       doc: mdeps.doc,
       host: el.root,
+      anchor: el.pillSlot,
       report,
       takeOver: () => mdeps.takeOver(pane),
       onHeldByOther: (on) => { if (mdeps.onHeldByOther) mdeps.onHeldByOther(pane, on); },
+      // The motion, the transactions reader and the haptics are on only when
+      // the page hands in these; a test that leaves them out gets the pill
+      // without them.
+      setTimeout: mdeps.setTimeout,
+      clearTimeout: mdeps.clearTimeout,
+      now: mdeps.now,
+      matchMedia: mdeps.matchMedia,
+      vibrate: mdeps.vibrate,
+      fetch: mdeps.fetch,
+      targetId: () => pane.targetId,
     }),
     inspect: mount.inspect(el.inspectLayer, {
       targetId: () => pane.targetId,
