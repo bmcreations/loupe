@@ -41,6 +41,8 @@ type Server struct {
 	lifeViewers lifeViewers
 	// claims holds agents' claims and the hands-off set (claims.go).
 	claims *claimBook
+	// txns holds agents' transactions, in memory (transactions.go).
+	txns *txnStore
 	// restores holds what claim-scoped settings were before a claim changed
 	// them, so the claim's end can put them back (settingsrestore.go).
 	restores settingsLedger
@@ -186,6 +188,7 @@ func NewServer(mgr *Manager, web fs.FS, tracer *trace.Writer) *Server {
 	s := &Server{mgr: mgr, web: web, trace: tracer}
 	s.claims = newClaimBook(tracer.Record)
 	s.claims.ended = s.settleSettingsLater
+	s.txns = newTxnStore(tracer.Record)
 	s.presets = &presetStore{}
 	s.exts = newExtensionRegistry()
 	s.flags = newFlagStore()
@@ -372,6 +375,7 @@ var routes = []route{
 	{"/api/devices", []string{http.MethodPost, http.MethodDelete}, (*Server).handleDevices, ""},
 	{"/api/devices/handsoff", []string{http.MethodPost}, (*Server).handleHandsOff, ""},
 	{"/api/claims", []string{http.MethodGet, http.MethodPost, http.MethodDelete}, (*Server).handleClaims, ""},
+	{"/api/transactions", []string{http.MethodGet, http.MethodPost, http.MethodDelete}, (*Server).handleTransactions, ""},
 	{"/api/auth", []string{http.MethodGet}, (*Server).handleAuth, ""},
 	{"/api/version", []string{http.MethodGet}, (*Server).handleVersion, ""},
 	{"/api/pair", []string{http.MethodPost}, (*Server).handlePair, ""},

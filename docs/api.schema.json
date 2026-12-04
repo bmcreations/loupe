@@ -72,6 +72,9 @@
     "DELETE /api/sessions/ 404": {
       "$ref": "#/$defs/httpapi.ErrorResponse"
     },
+    "DELETE /api/transactions 200": {
+      "$ref": "#/$defs/httpapi.Transaction"
+    },
     "ErrorResponse": {
       "$ref": "#/$defs/httpapi.ErrorResponse"
     },
@@ -224,6 +227,9 @@
         "$ref": "#/$defs/httpapi.TargetInfo"
       },
       "type": "array"
+    },
+    "GET /api/transactions": {
+      "$ref": "#/$defs/httpapi.TransactionsResponse"
     },
     "GET /api/ui": {
       "$ref": "#/$defs/httpapi.UIResponse"
@@ -473,6 +479,15 @@
     },
     "POST /api/servers request": {
       "$ref": "#/$defs/httpapi.ServerAddRequest"
+    },
+    "POST /api/transactions 200": {
+      "$ref": "#/$defs/httpapi.Transaction"
+    },
+    "POST /api/transactions 409": {
+      "$ref": "#/$defs/httpapi.ErrorResponse"
+    },
+    "POST /api/transactions request": {
+      "$ref": "#/$defs/httpapi.TransactionRequest"
     },
     "PUT /api/app-file": {
       "$ref": "#/$defs/httpapi.AppFileResponse"
@@ -6573,6 +6588,114 @@
         "label",
         "active",
         "available"
+      ],
+      "type": "object"
+    },
+    "httpapi.Transaction": {
+      "properties": {
+        "agent": {
+          "type": "string"
+        },
+        "detail": {
+          "type": "string"
+        },
+        "expiresAt": {
+          "type": "integer"
+        },
+        "files": {
+          "type": "integer"
+        },
+        "id": {
+          "type": "string"
+        },
+        "openedAt": {
+          "type": "integer"
+        },
+        "seq": {
+          "type": "integer"
+        },
+        "session": {
+          "type": "string"
+        },
+        "state": {
+          "type": "string"
+        },
+        "target": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "target",
+        "agent",
+        "session",
+        "state",
+        "text",
+        "files",
+        "detail",
+        "openedAt",
+        "expiresAt",
+        "seq"
+      ],
+      "type": "object"
+    },
+    "httpapi.TransactionRequest": {
+      "properties": {
+        "files": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "text": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "ttlMs": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "httpapi.TransactionsResponse": {
+      "properties": {
+        "seq": {
+          "type": "integer"
+        },
+        "transaction": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/httpapi.Transaction"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "transaction",
+        "seq"
       ],
       "type": "object"
     },

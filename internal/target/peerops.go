@@ -153,8 +153,8 @@ func (p *PeerTarget) Forward(ctx context.Context, method, route string, q url.Va
 }
 
 // HubID rewrites the owner's id for this target in an owner response body to
-// the hub's: the "target" field, and the one inside a "claim". Anything else
-// passes through untouched.
+// the hub's: the "target" field, and the one inside a "claim" or a
+// "transaction". Anything else passes through untouched.
 func (p *PeerTarget) HubID(body []byte) []byte {
 	var m map[string]json.RawMessage
 	if json.Unmarshal(body, &m) != nil {
@@ -169,10 +169,14 @@ func (p *PeerTarget) HubID(body []byte) []byte {
 		return true
 	}
 	changed := fix(m)
-	if raw, ok := m["claim"]; ok {
+	for _, k := range []string{"claim", "transaction"} {
+		raw, ok := m[k]
+		if !ok {
+			continue
+		}
 		var c map[string]json.RawMessage
 		if json.Unmarshal(raw, &c) == nil && fix(c) {
-			m["claim"], _ = json.Marshal(c)
+			m[k], _ = json.Marshal(c)
 			changed = true
 		}
 	}
