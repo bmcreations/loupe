@@ -162,7 +162,7 @@ func startQUICOwner(t *testing.T, serve func(*Server, *quic.Conn)) *quicOwner {
 	rec := &recTarget{}
 	m := NewManager(target.Options{})
 	m.Register(rec)
-	o := &quicOwner{Server: &Server{mgr: m, claims: newClaimBook(nil), token: "tok"}, rec: rec}
+	o := &quicOwner{Server: &Server{mgr: m, claims: newClaimBook(nil), txns: newTxnStore(nil), token: "tok"}, rec: rec}
 
 	ts := httptest.NewUnstartedServer(o.Handler())
 	ts.Listener.Close()

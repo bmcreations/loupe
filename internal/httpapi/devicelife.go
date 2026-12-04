@@ -169,6 +169,7 @@ func (s *Server) deviceLife(w http.ResponseWriter, r *http.Request, action strin
 		} else if err = d.Delete(ctx); err == nil {
 			s.mgr.Unregister(id)
 			s.claims.drop(id, "deleted")
+			s.txns.drop(id)
 		}
 	} else if st, ok := t.(target.Stopper); !ok {
 		err = fmt.Errorf("%s cannot be shut down", id)

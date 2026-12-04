@@ -244,6 +244,15 @@ var endpoints = []endpoint{
 	// 409 with code "claimedBy": another agent holds it, `claim` says who.
 	{"POST /api/claims 409", dirResponse, httpapi.ErrorResponse{}},
 	{"DELETE /api/claims 409", dirResponse, httpapi.ErrorResponse{}},
+	// ?target=&after=<seq>&wait=: with after, held until seq moves past it
+	// or wait (at most 30 s) ends. transaction is null when there is none.
+	{"GET /api/transactions", dirResponse, httpapi.TransactionsResponse{}},
+	{"POST /api/transactions request", dirRequest, httpapi.TransactionRequest{}},
+	{"POST /api/transactions 200", dirResponse, httpapi.Transaction{}},
+	// 409 with code "claimedBy": another agent holds the target's claim.
+	{"POST /api/transactions 409", dirResponse, httpapi.ErrorResponse{}},
+	// ?target=&outcome=done|error&detail=; 404 when the caller has none open.
+	{"DELETE /api/transactions 200", dirResponse, httpapi.Transaction{}},
 	{"GET /api/crashes", dirResponse, httpapi.CrashList{}},
 	{"GET /api/extensions", dirResponse, httpapi.ExtensionsResponse{}},
 	{"POST /api/extensions request", dirRequest, httpapi.ExtensionRequest{}},

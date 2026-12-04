@@ -71,6 +71,7 @@ Common refusals on routes that change a device:
 | `GET`, `POST /api/extensions` | Extension registry and proxy |
 | `POST`, `DELETE /api/extensions/managed` | Add or remove an extension loupe runs itself |
 | `GET`, `POST`, `DELETE /api/claims` | Claims |
+| `GET`, `POST`, `DELETE /api/transactions` | Say what an agent is in the middle of on a target, and wait for it to change ([transactions](#agent-transactions)) |
 | `POST /api/devices/handsoff` | Hands-off marker |
 | `POST /api/control/release` | A viewer hands the target back before its hold runs out |
 
@@ -1777,6 +1778,74 @@ it was opened, because only an open session sees a person's input.
 The picker shows them under the row's detail (hands off outranks a claim, a
 claim outranks driving) and draws the claim's `link` as Open session when it
 is https.
+
+## Agent transactions
+
+A watcher can't tell from the screen whether an agent is halfway through a
+multi-step change, such as installing a build and relaunching the app, or has
+finished. A transaction says so: the agent opens one before it starts and
+closes it when it is done, and readers wait on the target's `seq` to see each
+change. liveswap's watcher reads it this way.
+
+All three routes take `?target=` and need the token. The caller is
+`X-Loupe-Agent` and `X-Loupe-Session`, as for claims; `POST` and `DELETE`
+answer 400 without either.
+
+| Route | Does |
+|---|---|
+| `POST /api/transactions?target=` | Open one for the caller, or refresh the caller's open one. Body (optional): `{"text"?, "files"?, "ttlMs"?}`. 200 returns the transaction. |
+| `DELETE /api/transactions?target=&outcome=done\|error&detail=` | Close the caller's open one. `outcome` defaults to `done`. 200 returns the transaction, 404 when the caller has none open. |
+| `GET /api/transactions?target=&after=<seq>&wait=<duration>` | `{"transaction": <transaction or null>, "seq": <int>}` |
+
+A transaction:
+
+```json
+{"id": "tx_3f9c0a1b2c3d4e5f", "target": "emulator-5554", "agent": "claude",
+ "session": "s1", "state": "open", "text": "installing build 412", "files": 3,
+ "detail": "", "openedAt": 1796400000000, "expiresAt": 1796400090000,
+ "seq": 1796400000000}
+```
+
+`state` is `open`, `done`, `error` or `expired`. `cancelled` is reserved and
+nothing sets it yet. Times are Unix milliseconds.
+
+**Lease.** `ttlMs` defaults to 90 000 when absent or 0 or less, and is cut to
+120 000. A `POST` from the same caller refreshes it: `expiresAt` moves to now
+plus the lease, `text` and `files` change when given, and `id` and `openedAt`
+stay. When the lease runs out with no refresh, the state becomes `expired`.
+
+**Closing.** `detail` is at most 120 bytes, `text` at most 200; longer is a
+400, not cut. `files` below 0 and an `outcome` other than `done` or `error`
+are 400s too. A closed or expired transaction stays readable for 5 seconds so
+a waiting reader sees how it ended, then `GET` answers `null`.
+
+**Who may open one.** Only a claim held by another agent refuses a `POST`,
+with 409 `claimedBy` and the claim in `claim`, as for input. The human hold
+and hands off don't: a transaction is state, not input. On a target nobody
+has claimed, a different caller's `POST` replaces the open transaction with a
+new `id`, and the first caller's `DELETE` then answers 404.
+
+**Waiting.** Every change advances the target's `seq`: open, refresh, close,
+expiry, and the drop to `null` when the 5 seconds end. `GET` without `after`
+answers at once. With `after`, it answers at once when `after` is not the
+current `seq`, and otherwise holds until `seq` moves or `wait` runs out
+(default 30 s; a longer `wait` is cut to 30 s), then answers the current state.
+Read with no `after`, then pass each answer's `seq` as the next `after`.
+
+**Restarts.** The store is in memory, one per server, and a restart forgets
+every transaction. So that `seq` does not go backwards across one, each change
+sets it to the larger of the previous `seq` plus 1 and the time in Unix ms,
+and a target with no transaction since the server started reports the
+server's start time. A reader holding a `seq` from before the restart gets an
+answer at once, since its `after` no longer matches.
+
+**Other targets.** A target on another loupe server is forwarded to its owner,
+which holds the transaction. A forwarded `GET` waits at most 8 seconds there,
+so the forward finishes inside its 10-second limit. A deleted target's
+transaction is dropped, which advances `seq` and wakes readers with `null`.
+
+`GET` on a target loupe doesn't list answers 404 `{"error":"no target \"<id>\""}`,
+the same as every other agent route.
 
 ## See also
 
