@@ -420,6 +420,27 @@ test('a morph animates the width between the two contents and swaps the text bet
   assert.equal(r.pill.style.width, '');
 });
 
+test('the morph counts the 28px Take over circle: driving to waiting drops it from the width', async () => {
+  const r = rig();
+  // The circle, its 8px gap and the 10px the padding gives back are 26px.
+  const CIRCLE = 26;
+  r.pill.getBoundingClientRect = () => ({ width: 40 + r.label.textContent.length * 8 + (r.button.hidden ? 0 : CIRCLE) });
+  r.c.onInit({ viewer: 3, control: true });
+  r.c.handleMessage(enc(driving));
+  await r.settle();
+  r.anims.length = 0;
+  r.c.handleMessage(enc(waiting));
+  await r.ck.advance(0);
+  const w = r.anims.find((x) => x.el === r.pill && x.frames[0].width);
+  assert.ok(w, 'a width animation');
+  assert.deepEqual(w.frames, [
+    { width: `${40 + 'claude is driving'.length * 8 + CIRCLE}px` },
+    { width: `${40 + 'claude is waiting for you'.length * 8}px` },
+  ]);
+  // The button fades out on its own while the width moves.
+  assert.ok(r.anims.some((x) => x.el === r.button && x.frames[1].opacity === 0), 'the circle fades');
+});
+
 test('the text that left holds nothing once the new text is in', async () => {
   // A fill:forwards out-animation that outlived the swap left the label at
   // opacity 0 for good.

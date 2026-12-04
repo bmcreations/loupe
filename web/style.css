@@ -2848,7 +2848,9 @@ html.immersive .recBanner { top: calc(env(safe-area-inset-top) + 28px + 8px); }
   font-size: var(--text-subhead); line-height: var(--leading-subhead); letter-spacing: var(--tracking-subhead);
 }
 .agentPill[hidden] { display: none; }
-.agentPill:has(.agentPillTakeOver:not([hidden])) { padding-right: 6px; }
+/* The 28px circle sits 5px from the top, bottom and right edge, as the pill's
+   1px border plus this 4px gives. */
+.agentPill:has(.agentPillTakeOver:not([hidden])) { padding-right: 4px; }
 .agentPillText {
   min-width: 0;
   /* Not overflow:hidden on the capsule: that would clip the glow. */
@@ -2919,26 +2921,38 @@ html.immersive .recBanner { top: calc(env(safe-area-inset-top) + 28px + 8px); }
   position: relative;
   flex: none;
   pointer-events: auto;
-  padding: 5px 12px;
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
   /* 28px tall against a 20px line: the negative margin keeps the pill the
      same height with and without it. */
   margin: -4px 0;
   border: none;
-  border-radius: 999px;
+  border-radius: 50%;
   background: var(--agent-pill-text);
   color: var(--agent-pill-bg);
-  font: inherit;
-  font-weight: 600;
-  font-size: var(--text-footnote); line-height: var(--leading-footnote); letter-spacing: var(--tracking-footnote);
   -webkit-tap-highlight-color: transparent;
   touch-action: manipulation;
   cursor: pointer;
 }
-/* The drawn button is 28px tall; this makes the tap target 44px. */
+.agentPillTakeOver svg {
+  display: block;
+  width: 16px;
+  height: 16px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  pointer-events: none;
+}
+/* The drawn circle is 28px; this makes the tap target 44px square. */
 .agentPillTakeOver::before {
   content: '';
   position: absolute;
-  inset: -8px -4px;
+  inset: -8px;
 }
 .agentPillTakeOver:focus-visible {
   outline: 2px solid var(--tint);

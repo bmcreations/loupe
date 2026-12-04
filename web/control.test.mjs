@@ -74,7 +74,12 @@ test('Take over is offered only while an agent drives, and sends once per tap', 
   c.onInit({ viewer: 3 });
   c.handleMessage(enc({ held: false, agent: 'driving', agentName: 'claude' }));
   assert.equal(button.hidden, false);
-  assert.equal(button.textContent, 'Take over');
+  // An icon button: named for assistive tech, with no visible word.
+  assert.equal(button.getAttribute('aria-label'), 'Take over');
+  assert.equal(button.title, 'Take over');
+  assert.equal(button.textContent || '', '');
+  assert.equal(button.children.length, 1, 'one svg');
+  assert.equal(button.children[0].children[0].getAttribute('d').startsWith('M'), true, 'the hand is drawn');
   button.dispatch('click');
   assert.equal(sent, 1);
   assert.equal(reports.at(-1).event, 'control-takeover');

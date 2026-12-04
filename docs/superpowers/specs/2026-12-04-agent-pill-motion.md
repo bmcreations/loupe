@@ -60,7 +60,7 @@ island or status bar. The frame API has no safe-area field, so `web/control.js`
 
 The clipboard offer and the record banner sit over the top of the device, under
 the top bar. When one is shown, the pill moves below it plus 8 px
-(`pillBelow`), and goes back when it hides. The Take over button's 44 px tap area
+(`pillBelow`), and goes back when it hides. The Take over icon's 44 px tap area
 reaches 4 px past the pill, and `web/livecheck.js` fails a layout where that area
 touches the top bar, the immersive handle or either banner.
 
@@ -76,9 +76,11 @@ touches the top bar, the immersive handle or either banner.
 - Content: current text runs `textOut` while the width starts moving, the new text
   runs `textIn`. The icon runs `iconSwap` at the same time as `textIn`. The two never
   show at once, so there is no overlap to read as a glitch.
-- Expanded Take over button (viewer): it slides in from the right inside the same
-  width animation, opacity 0 to 1 over 140 ms, and leaves the same way. It never
-  moves the label.
+- Take over icon (viewer): an icon-only 28 px circle with a 16 px hand, named by
+  `aria-label` and `title`, not by a word. It fades in at the right of the label
+  inside the same width animation, opacity 0 to 1 over 140 ms, and leaves the
+  same way. The pill's measured width includes it, so the morph ends where the
+  layout does. It never moves the label.
 - Clamp the width to the frame width minus 32 px. Past that, the text truncates
   with an ellipsis, never wraps.
 - A state change that lands mid-animation retargets from the current values. It does
@@ -151,7 +153,7 @@ dismissal. At most one haptic per second per pill.
 - Every transition above is exercised in a test or a recorded run, light and dark.
 - A burst of states inside 120 ms ends on the last one with no stuck intermediate.
 - Reduced motion shows the static ring and snaps width.
-- On a phone-width viewer, the widest label ("Updated in 0.3 s" with Take over) fits
+- On a phone-width viewer, the widest label ("Updated in 0.3 s" with the Take over icon) fits
   within the frame minus 32 px or truncates cleanly.
 - A frame-time trace of the morph shows no layout thrash in the stream's host page:
   animate `transform` and `opacity` for pop, nudge and appear, and width only for the

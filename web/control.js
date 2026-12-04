@@ -7,7 +7,7 @@
 // or status bar: "<agent> is
 // driving" while an agent's input is landing, "<agent> is waiting for you"
 // while one is being refused because this phone is holding the target. While
-// an agent drives it offers Take over, which sends MsgTakeOver (0x17): the
+// an agent drives it offers Take over, an icon button (a hand) that sends MsgTakeOver (0x17): the
 // server holds the target for this viewer and sends nothing to the device.
 // Touching the screen also takes control, but acts on the device as it does.
 // Only the button takes taps; the pill sits over the device and must not eat
@@ -140,6 +140,8 @@ const ICONS = {
   updated: 'M3.5 8.5l3 3 6-7',
   failed: 'M4.5 4.5l7 7M11.5 4.5l-7 7',
 };
+// The hand on the Take over button: three fingers and a thumb, one stroke.
+const HAND = 'M5.5 8V3.5a1 1 0 0 1 2 0V7M7.5 7V2.5a1 1 0 0 1 2 0V7M9.5 7V3.5a1 1 0 0 1 2 0V9.5a4.5 4.5 0 0 1-4.5 4.5h-.3a3.5 3.5 0 0 1-2.6-1.2L2.6 10.4a1 1 0 0 1 1.5-1.3L5.5 10.6';
 
 // What the mark is drawn as; a change of group swaps the icon.
 function markGroup(kind) {
@@ -247,7 +249,16 @@ export function mount(deps) {
   const button = doc.createElement('button');
   button.className = 'agentPillTakeOver';
   button.type = 'button';
-  button.textContent = 'Take over';
+  // An icon, not a word: the name is for assistive tech and the long-press tip.
+  button.setAttribute('aria-label', 'Take over');
+  button.title = 'Take over';
+  const hand = doc.createElementNS(SVG_NS, 'svg');
+  hand.setAttribute('viewBox', '0 0 16 16');
+  hand.setAttribute('aria-hidden', 'true');
+  const handPath = doc.createElementNS(SVG_NS, 'path');
+  handPath.setAttribute('d', HAND);
+  hand.appendChild(handPath);
+  button.appendChild(hand);
   button.hidden = true;
   pill.appendChild(button);
   (deps.anchor || host).appendChild(pill);
