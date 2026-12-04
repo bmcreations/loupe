@@ -408,16 +408,21 @@ export function mount(deps) {
       a.onfinish = () => { if (my === gen) pill.style.width = ''; };
     }
     const out = TOKENS.textOut;
-    go(label, [{ opacity: 1, transform: 'translateY(0)' }, { opacity: 0, transform: `translateY(${out.y}px)` }],
-      { duration: out.ms, easing: out.easing, fill: 'forwards' });
+    // These hold their end frame until the swap, which then lets go of them.
+    const leaving = [go(label, [{ opacity: 1, transform: 'translateY(0)' }, { opacity: 0, transform: `translateY(${out.y}px)` }],
+      { duration: out.ms, easing: out.easing, fill: 'forwards' })];
     if (prev.takeOver && !next.takeOver) {
-      go(button, [{ opacity: 1 }, { opacity: 0 }], { duration: TOKENS.button.ms, easing: 'linear', fill: 'forwards' });
+      leaving.push(go(button, [{ opacity: 1 }, { opacity: 0 }], { duration: TOKENS.button.ms, easing: 'linear', fill: 'forwards' }));
     }
     const my = gen;
     swapView = next;
     swapTimer = deps.setTimeout(() => {
       swapTimer = null;
       if (my !== gen) return;
+      for (const a of leaving) {
+        try { a.cancel(); } catch (_) { /* already gone */ }
+      }
+      running = running.filter((a) => !leaving.includes(a));
       paint(next);
       const t = TOKENS.textIn;
       go(label, [{ opacity: 0, transform: `translateY(${t.y}px)` }, { opacity: 1, transform: 'translateY(0)' }],

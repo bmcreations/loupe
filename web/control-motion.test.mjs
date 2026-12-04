@@ -403,6 +403,23 @@ test('a morph animates the width between the two contents and swaps the text bet
   assert.equal(r.pill.style.width, '');
 });
 
+test('the text that left holds nothing once the new text is in', async () => {
+  // A fill:forwards out-animation that outlived the swap left the label at
+  // opacity 0 for good.
+  const r = rig();
+  r.c.onInit({ viewer: 3, control: true });
+  r.c.handleMessage(enc(driving));
+  await r.settle();
+  r.anims.length = 0;
+  r.c.handleMessage(enc(waiting));
+  await r.ck.advance(0);
+  const out = r.anims.find((x) => x.el === r.label && x.opts.fill === 'forwards');
+  assert.ok(out, 'the text goes out holding its end frame');
+  assert.equal(out.cancelled, false);
+  await r.ck.advance(TOKENS.textOut.ms);
+  assert.equal(out.cancelled, true, 'released at the swap');
+});
+
 test('the mark swaps with a pop only when its kind of mark changes', async () => {
   const r = rig({ responses: [{ transaction: null, seq: 0 }, { transaction: tx('a', 'open'), seq: 1 }] });
   r.c.onInit({ viewer: 3, control: true });
