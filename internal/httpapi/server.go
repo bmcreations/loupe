@@ -43,6 +43,9 @@ type Server struct {
 	claims *claimBook
 	// txns holds agents' transactions, in memory (transactions.go).
 	txns *txnStore
+	// pills caches whether liveswap's in-app pill shows on a target, for
+	// Transaction.InAppPill (inapppill.go).
+	pills *pillCache
 	// restores holds what claim-scoped settings were before a claim changed
 	// them, so the claim's end can put them back (settingsrestore.go).
 	restores settingsLedger
@@ -189,6 +192,7 @@ func NewServer(mgr *Manager, web fs.FS, tracer *trace.Writer) *Server {
 	s.claims = newClaimBook(tracer.Record)
 	s.claims.ended = s.settleSettingsLater
 	s.txns = newTxnStore(tracer.Record)
+	s.pills = newPillCache()
 	s.presets = &presetStore{}
 	s.exts = newExtensionRegistry()
 	s.flags = newFlagStore()

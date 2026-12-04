@@ -56,6 +56,11 @@ type Transaction struct {
 	ExpiresAt int64 `json:"expiresAt"`
 	// Seq is the target's seq when this state was set.
 	Seq int64 `json:"seq"`
+	// InAppPill is true when liveswap's own pill is showing on the target,
+	// so a watcher with a pill of its own can hide it. It is asked of
+	// liveswap each time a transaction is returned, never stored, and is
+	// false whenever liveswap is absent or does not say (inapppill.go).
+	InAppPill bool `json:"inAppPill"`
 }
 
 // TransactionRequest is the optional body of POST /api/transactions.
@@ -415,7 +420,9 @@ func (s *Server) handleTransactions(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	writeJSON(w, http.StatusOK, s.txns.open(id, agent, session, req.Text, req.Files, txnLease(req.TtlMs)))
+	opened := s.txns.open(id, agent, session, req.Text, req.Files, txnLease(req.TtlMs))
+	opened.InAppPill = s.inAppPill(r.Context(), id)
+	writeJSON(w, http.StatusOK, opened)
 }
 
 func (s *Server) closeTransaction(w http.ResponseWriter, r *http.Request, id, agent, session string) {
@@ -435,6 +442,7 @@ func (s *Server) closeTransaction(w http.ResponseWriter, r *http.Request, id, ag
 		writeJSON(w, http.StatusNotFound, ErrorResponse{Error: fmt.Sprintf("you have no open transaction on %s", id)})
 		return
 	}
+	t.InAppPill = s.inAppPill(r.Context(), id)
 	writeJSON(w, http.StatusOK, t)
 }
 
@@ -450,6 +458,9 @@ func (s *Server) readTransaction(w http.ResponseWriter, r *http.Request, id stri
 	for {
 		t, seq, changed := s.txns.read(id)
 		if !waiting || seq != after {
+			if t != nil {
+				t.InAppPill = s.inAppPill(r.Context(), id)
+			}
 			writeJSON(w, http.StatusOK, TransactionsResponse{Transaction: t, Seq: seq})
 			return
 		}

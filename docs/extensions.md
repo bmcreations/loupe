@@ -43,7 +43,11 @@ rules are in [agent-api.md](agent-api.md).
 To draw an agent the way the viewer does, ask `GET /api/agents?agent=<id>` for
 its display name and cursor colour rather than copying the palette
 ([agent-api.md](agent-api.md#get-apiagentsagentid)). A transaction carries the
-same colour as `accent`.
+same colour as `accent`, and `inAppPill`, which is true while liveswap's own
+pill shows on the target, so a watcher can hide its pill. loupe reads that from
+liveswap's `GET /status?target=<id>`, which answers
+`{"ok":true,"attached":bool,"pill":bool}`
+([agent-api.md](agent-api.md#agent-transactions)).
 
 ## Registering
 

@@ -1842,12 +1842,26 @@ A transaction:
 {"id": "tx_3f9c0a1b2c3d4e5f", "target": "emulator-5554", "agent": "claude",
  "session": "s1", "state": "open", "text": "installing build 412", "files": 3,
  "detail": "", "openedAt": 1796400000000, "expiresAt": 1796400090000,
- "seq": 1796400000000, "accent": "#EC4899"}
+ "seq": 1796400000000, "accent": "#EC4899", "inAppPill": false}
 ```
 
 `accent` is the agent's cursor colour, the one `GET /api/agents` gives it.
 `state` is `open`, `done`, `error` or `expired`. `cancelled` is reserved and
 nothing sets it yet. Times are Unix milliseconds.
+
+**`inAppPill`.** True when [liveswap](extensions.md)'s own pill is showing in
+the app on this target, so a watcher that draws an agent pill of its own can
+hide it and leave the app one pill. It is on every transaction `POST`, `DELETE`
+and `GET` returns, and is read each time one is returned, not stored on it, so
+it follows the app rather than the transaction. loupe asks the registered
+liveswap extension, `GET /status?target=<id>`, which answers
+`{"ok":true,"attached":bool,"pill":bool}`; `pill` is true only when the loader
+on that target runs the in-app pill. The answer is cached per target for 3
+seconds, failures included, so a long-poll does not wait on it. A response
+waits at most 150 ms for a cold ask. It is `false` when liveswap is not
+installed or not running, is a version without `/status` (404), times out
+(1 s), or answers anything else. It never fails or delays a transaction past
+that wait.
 
 **Lease.** `ttlMs` defaults to 90 000 when absent or 0 or less, and is cut to
 120 000. A `POST` from the same caller refreshes it: `expiresAt` moves to now
