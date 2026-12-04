@@ -88,6 +88,8 @@
   --agent-pill-edge: #33312b;
   --agent-pill-text: #f2f0eb;
   --agent-pill-amber: #ff9f0a;
+  --agent-pill-green: #30d158;
+  --agent-pill-red: #ff453a;
   --device-bezel: #0a0a0c;
   --device-bezel-hi: #3c3c41;
   --device-bezel-lo: #232326;
@@ -2825,6 +2827,10 @@ html.immersive .recBanner { top: calc(env(safe-area-inset-top) + 28px + 8px); }
   pointer-events: none;
 }
 .agentPill {
+  /* control.js sets --agent-pill-morph, how long a glow takes to change. */
+  --agent-pill-morph: 320ms;
+  position: relative;
+  isolation: isolate;
   box-sizing: border-box;
   max-width: calc(100% - 32px);
   display: flex;
@@ -2844,12 +2850,14 @@ html.immersive .recBanner { top: calc(env(safe-area-inset-top) + 28px + 8px); }
 .agentPill:has(.agentPillTakeOver:not([hidden])) { padding-right: 6px; }
 .agentPillText {
   min-width: 0;
+  /* Not overflow:hidden on the capsule: that would clip the glow. */
   overflow: hidden;
   text-overflow: ellipsis;
 }
 .agentPillMark { flex: none; }
-/* Driving: a ring with a 28% arc, turning. */
-.agentPill[data-agent="driving"] .agentPillMark {
+/* Driving and editing: a ring with a 28% arc, turning. */
+.agentPill[data-agent="driving"] .agentPillMark,
+.agentPill[data-agent="editing"] .agentPillMark {
   width: 16px;
   height: 16px;
   border-radius: 50%;
@@ -2860,7 +2868,8 @@ html.immersive .recBanner { top: calc(env(safe-area-inset-top) + 28px + 8px); }
 }
 @keyframes agentPillSpin { to { transform: rotate(1turn); } }
 @media (prefers-reduced-motion: reduce) {
-  .agentPill[data-agent="driving"] .agentPillMark { animation: none; }
+  .agentPill[data-agent="driving"] .agentPillMark,
+  .agentPill[data-agent="editing"] .agentPillMark { animation: none; }
 }
 /* Waiting: an amber dot. */
 .agentPill[data-agent="waiting"] .agentPillMark {
@@ -2869,12 +2878,41 @@ html.immersive .recBanner { top: calc(env(safe-area-inset-top) + 28px + 8px); }
   border-radius: 50%;
   background: var(--agent-pill-amber);
 }
-.agentPill[data-agent="driving"] {
-  box-shadow: 0 0 14px color-mix(in srgb, var(--tint) 45%, transparent);
+/* Updated and failed: a check or a cross, drawn by control.js's svg. */
+.agentPill[data-agent="updated"] .agentPillMark,
+.agentPill[data-agent="failed"] .agentPillMark {
+  width: 16px;
+  height: 16px;
 }
-.agentPill[data-agent="waiting"] {
-  box-shadow: 0 0 14px color-mix(in srgb, var(--agent-pill-amber) 40%, transparent);
+.agentPillMark svg {
+  display: block;
+  width: 16px;
+  height: 16px;
+  fill: none;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
 }
+.agentPillMark path { stroke-dasharray: 1; stroke-dashoffset: 0; }
+.agentPill[data-agent="updated"] .agentPillMark svg { stroke: var(--agent-pill-green); }
+.agentPill[data-agent="failed"] .agentPillMark svg { stroke: var(--agent-pill-red); }
+/* The glow is two layers, blue and amber, that cross-fade, since a
+   box-shadow cannot be animated without repainting. Only opacity moves. */
+.agentPill::before,
+.agentPill::after {
+  content: '';
+  position: absolute;
+  inset: -1px;
+  z-index: -1;
+  border-radius: inherit;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity var(--agent-pill-morph) ease-out;
+}
+.agentPill::before { box-shadow: 0 0 14px color-mix(in srgb, var(--tint) 45%, transparent); }
+.agentPill::after { box-shadow: 0 0 14px color-mix(in srgb, var(--agent-pill-amber) 40%, transparent); }
+.agentPill:not([data-agent="waiting"])::before { opacity: 1; }
+.agentPill[data-agent="waiting"]::after { opacity: 1; }
 /* The pill lets taps through to the device under it; only this takes one. */
 .agentPillTakeOver {
   position: relative;

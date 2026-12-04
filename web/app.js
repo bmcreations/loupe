@@ -232,6 +232,12 @@ function createPaneFor(targetId, id) {
     moduleDeps: {
       doc: document,
       fetch: (url, init) => fetch(url, init),
+      // The agent pill's motion, its transactions reader and its haptics.
+      setTimeout: (fn, ms) => setTimeout(fn, ms),
+      clearTimeout: (t) => clearTimeout(t),
+      now: () => Date.now(),
+      matchMedia: (q) => window.matchMedia(q),
+      vibrate: navigator.vibrate ? (pattern) => navigator.vibrate(pattern) : undefined,
       toast: el.toast,
       storage: safeStorage(),
       // Inspect's sheet sits under the device, and html.inspecting gives the

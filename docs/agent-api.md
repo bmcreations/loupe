@@ -1630,7 +1630,15 @@ request the person's, and anything else is an agent's.
 Viewers show a pill at the bottom of the device: "claude is driving" while an agent's input landed in the
 last 10 seconds and its claim, if it had one, is not released, and "claude is
 waiting for you" while one was refused and no
-action of its has settled since.
+action of its has settled since. A viewer whose server has
+`GET /api/transactions` also reads the target's agent transaction: the pill
+reads "claude is editing" while one is open, then "Updated" for 1.5 s or
+"Edit failed" for 3 s once it ends. Waiting outranks all three. A server
+without that route answers a plain-text `404 page not found`, and the viewer
+then stays on driving and waiting. On Android Chrome the viewer vibrates on
+updated, failed and a new waiting, and on a Take over tap; the motion
+and its durations are in
+[the pill motion spec](superpowers/specs/2026-12-04-agent-pill-motion.md).
 
 A viewer done with the target can hand it back without waiting out the hold:
 `POST /api/control/release?target=<id>` with its `X-Loupe-Viewer` frees the
