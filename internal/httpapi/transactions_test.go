@@ -441,3 +441,14 @@ func TestPeerTransactionsLandOnTheOwner(t *testing.T) {
 		t.Fatalf("second DELETE = %d %s", w.Code, w.Body)
 	}
 }
+
+func TestTransactionCarriesTheAgentsAccent(t *testing.T) {
+	s := txnServer(t)
+	tx := txnOf(t, txnReq(t.Context(), s, http.MethodPost, "target=dev1", "", map[string]string{HeaderAgent: "gemini"}))
+	if tx.Accent != "#8B5CF6" {
+		t.Errorf("accent = %q, want #8B5CF6 (gemini)", tx.Accent)
+	}
+	if got := txnGet(t, s, "target=dev1").Transaction; got == nil || got.Accent != tx.Accent {
+		t.Errorf("read back = %+v", got)
+	}
+}

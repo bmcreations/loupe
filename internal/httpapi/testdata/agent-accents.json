@@ -1,0 +1,77 @@
+[
+  {
+    "id": "",
+    "name": "agent",
+    "accent": "#FFB020"
+  },
+  {
+    "id": "claude",
+    "name": "claude",
+    "accent": "#EC4899"
+  },
+  {
+    "id": "codex",
+    "name": "codex",
+    "accent": "#3B82F6"
+  },
+  {
+    "id": "gemini",
+    "name": "gemini",
+    "accent": "#8B5CF6"
+  },
+  {
+    "id": "agent",
+    "name": "agent",
+    "accent": "#8B5CF6"
+  },
+  {
+    "id": "antigravity",
+    "name": "antigravity",
+    "accent": "#FFB020"
+  },
+  {
+    "id": "cursor",
+    "name": "cursor",
+    "accent": "#EC4899"
+  },
+  {
+    "id": "copilot",
+    "name": "copilot",
+    "accent": "#FFB020"
+  },
+  {
+    "id": "opencode",
+    "name": "opencode",
+    "accent": "#3B82F6"
+  },
+  {
+    "id": "Claude",
+    "name": "Claude",
+    "accent": "#EC4899"
+  },
+  {
+    "id": "claude-code",
+    "name": "claude-code",
+    "accent": "#FFB020"
+  },
+  {
+    "id": "a-name-that-is-longer-than-twenty-four-characters",
+    "name": "a-name-that-is-longer-t…",
+    "accent": "#FFB020"
+  },
+  {
+    "id": "exactly-24-characters-ok",
+    "name": "exactly-24-characters-ok",
+    "accent": "#8B5CF6"
+  },
+  {
+    "id": "exactly-25-characters-ok!",
+    "name": "exactly-25-characters-o…",
+    "accent": "#3B82F6"
+  },
+  {
+    "id": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+    "name": "xxxxxxxxxxxxxxxxxxxxxxx…",
+    "accent": "#FFB020"
+  }
+]

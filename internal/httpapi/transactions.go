@@ -42,6 +42,9 @@ type Transaction struct {
 	Target  string `json:"target"`
 	Agent   string `json:"agent"`
 	Session string `json:"session"`
+	// Accent is the agent's cursor colour as #RRGGBB, the one GET /api/agents
+	// gives it.
+	Accent string `json:"accent"`
 	// State is open, done, error, expired or cancelled.
 	State string `json:"state"`
 	Text  string `json:"text"`
@@ -203,7 +206,7 @@ func (st *txnStore) open(id, agent, session string, text *string, files *int, tt
 	} else {
 		action = "transactionOpen"
 		t = &Transaction{
-			ID: newTxnID(), Target: id, Agent: agent, Session: session,
+			ID: newTxnID(), Target: id, Agent: agent, Session: session, Accent: agentAccent(agent),
 			State: TxnOpen, OpenedAt: now.UnixMilli(),
 		}
 		if sl.cur != nil && sl.cur.State == TxnOpen {

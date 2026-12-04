@@ -78,6 +78,9 @@
     "ErrorResponse": {
       "$ref": "#/$defs/httpapi.ErrorResponse"
     },
+    "GET /api/agents": {
+      "$ref": "#/$defs/httpapi.AgentsResponse"
+    },
     "GET /api/android/cli": {
       "$ref": "#/$defs/httpapi.AndroidCLIResponse"
     },
@@ -777,6 +780,50 @@
       },
       "required": [
         "profiles"
+      ],
+      "type": "object"
+    },
+    "httpapi.AgentInfo": {
+      "properties": {
+        "accent": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "accent"
+      ],
+      "type": "object"
+    },
+    "httpapi.AgentsResponse": {
+      "properties": {
+        "agents": {
+          "items": {
+            "$ref": "#/$defs/httpapi.AgentInfo"
+          },
+          "type": "array"
+        },
+        "fallback": {
+          "$ref": "#/$defs/httpapi.AgentInfo"
+        },
+        "palette": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "agents",
+        "fallback",
+        "palette"
       ],
       "type": "object"
     },
@@ -6593,6 +6640,9 @@
     },
     "httpapi.Transaction": {
       "properties": {
+        "accent": {
+          "type": "string"
+        },
         "agent": {
           "type": "string"
         },
@@ -6632,6 +6682,7 @@
         "target",
         "agent",
         "session",
+        "accent",
         "state",
         "text",
         "files",
