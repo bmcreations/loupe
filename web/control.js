@@ -123,7 +123,7 @@ export function viewFor(ctl, tx, self) {
     const who = tx.open.agent || ctl.agentName || 'An agent';
     return { kind: 'editing', text: `${who} is editing`, takeOver };
   }
-  if (tx.dwell) return { kind: tx.dwell.kind, text: tx.dwell.text, takeOver };
+  if (tx.dwell) return { kind: tx.dwell.kind, text: tx.dwell.text, takeOver, tx: tx.dwell.id };
   if (ctl.agent === 'driving') return { kind: 'driving', text: pillText(ctl, self), takeOver };
   return null;
 }
@@ -444,6 +444,7 @@ export function mount(deps) {
   // capsule, never its layout.
   function emphasis(prev, next, delay) {
     if (prev.kind === next.kind) return;
+    if (next.tx !== undefined && next.tx === celebrated) return;
     if (next.kind === 'editing' && prev.kind === 'driving') pop(delay);
     else if (next.kind === 'updated') pop(delay + TOKENS.textIn.delay);
     else if (next.kind === 'failed' || next.kind === 'waiting') nudge(delay);
@@ -451,8 +452,15 @@ export function mount(deps) {
 
   // cheer is the haptic for a change, when it has one. Never for an appear.
   function cheer(prev, next) {
+    if (next && next.tx !== undefined && !prev) celebrated = next.tx;
     if (!prev || prev.kind === next.kind) return;
     const h = TOKENS.haptics;
+    // A closed transaction is cheered once. Waiting can cut into its dwell,
+    // and the pill falls back to it when waiting ends.
+    if (next.tx !== undefined) {
+      if (next.tx === celebrated) return;
+      celebrated = next.tx;
+    }
     if (next.kind === 'updated') buzz(h.success);
     else if (next.kind === 'failed') buzz(h.failure);
     else if (next.kind === 'waiting' && prev.kind === 'driving') buzz(h.waiting);
@@ -461,6 +469,7 @@ export function mount(deps) {
   // --- applying a change ---------------------------------------------------
 
   let cur = null; // what the pill is showing, or heading to
+  let celebrated = null; // the closed transaction that already got its pop and haptic
   let want = null; // what the state says it should show
   let appliedAt = -Infinity;
   let coalesceTimer = null;

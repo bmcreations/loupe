@@ -523,6 +523,23 @@ test('haptics: updated, failed and a new waiting buzz; an appear does not', asyn
   assert.deepEqual(w.buzzes, [TOKENS.haptics.waiting]);
 });
 
+test('haptics: waiting that cuts into a dwell does not cheer the same transaction twice', async () => {
+  const r = rig({ responses: [{ transaction: null, seq: 0 }] });
+  r.c.onInit({ viewer: 3, control: true });
+  r.c.handleMessage(enc(driving));
+  await r.settle();
+  await edit(r, 'error');
+  assert.deepEqual(r.buzzes, [TOKENS.haptics.failure]);
+  // waiting takes the pill inside the dwell, then ends: back to "Edit failed"
+  await r.ck.advance(TOKENS.haptics.gap + 100);
+  r.c.handleMessage(enc(waiting));
+  await r.settle();
+  r.c.handleMessage(enc(driving));
+  await r.settle();
+  assert.equal(r.label.textContent, 'Edit failed', 'the dwell resumes');
+  assert.equal(r.buzzes.filter((b) => b === TOKENS.haptics.failure).length, 1, 'failure buzzed once');
+});
+
 test('haptics: waiting that appears on its own is silent, and so is a dwell ending', async () => {
   const r = rig();
   r.c.onInit({ viewer: 3, control: true });
