@@ -56,6 +56,11 @@ type Transaction struct {
 	ExpiresAt int64 `json:"expiresAt"`
 	// Seq is the target's seq when this state was set.
 	Seq int64 `json:"seq"`
+	// InAppPill is true when liveswap's own pill is showing on the target,
+	// so a watcher with a pill of its own can hide it. It is asked of
+	// liveswap each time a transaction is returned, never stored, and is
+	// false whenever liveswap is absent or does not say (inapppill.go).
+	InAppPill bool `json:"inAppPill"`
 }
 
 // TransactionRequest is the optional body of POST /api/transactions.
@@ -105,6 +110,11 @@ type txnSlot struct {
 	gen     uint64
 	changed chan struct{}
 	timer   *time.Timer
+	// pill is the in-app pill value a waiting reader last compared on this
+	// slot, and pillFor the id of the transaction it was set for; see
+	// pillSeen.
+	pill    bool
+	pillFor string
 }
 
 type txnStore struct {
@@ -243,6 +253,48 @@ func (st *txnStore) close(id, agent, session, state, detail string) (Transaction
 	st.arm(id, sl, st.readable)
 	st.trace(t, "transactionClose")
 	return *t, true
+}
+
+// establishPill records v as the in-app pill value a reader of transaction
+// txID has been given, unless one is recorded for it already: the
+// transaction's own POST gives it, before any reader waits.
+func (st *txnStore) establishPill(id, txID string, v bool) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	sl := st.slots[id]
+	if sl == nil || sl.cur == nil || sl.cur.ID != txID || sl.pillFor == txID {
+		return
+	}
+	sl.pill, sl.pillFor = v, txID
+}
+
+// pillSeen is what a waiting reader calls with the in-app pill value it just
+// looked up for id. While a transaction is open and v differs from the last
+// value compared for it, the change is a change like any other: seq advances
+// and every waiter wakes, so a reader that already has the old seq sees the
+// new value at once, and one that waits on the new seq waits for the next
+// change. It reports whether it advanced seq. A transaction with no value
+// recorded takes v as its first and does not advance.
+func (st *txnStore) pillSeen(id string, v bool) bool {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	sl := st.slots[id]
+	if sl == nil || sl.cur == nil || sl.cur.State != TxnOpen {
+		return false
+	}
+	if sl.pillFor != sl.cur.ID {
+		sl.pill, sl.pillFor = v, sl.cur.ID
+		return false
+	}
+	if sl.pill == v {
+		return false
+	}
+	sl.pill = v
+	// bump stops the lease timer, so set it again for what is left.
+	st.bump(sl)
+	st.arm(id, sl, time.UnixMilli(sl.cur.ExpiresAt).Sub(st.now()))
+	st.trace(sl.cur, "transactionPill")
+	return true
 }
 
 // read returns id's transaction (nil when none), its seq, and a channel
@@ -415,7 +467,10 @@ func (s *Server) handleTransactions(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	writeJSON(w, http.StatusOK, s.txns.open(id, agent, session, req.Text, req.Files, txnLease(req.TtlMs)))
+	opened := s.txns.open(id, agent, session, req.Text, req.Files, txnLease(req.TtlMs))
+	opened.InAppPill = s.inAppPill(r.Context(), id)
+	s.txns.establishPill(id, opened.ID, opened.InAppPill)
+	writeJSON(w, http.StatusOK, opened)
 }
 
 func (s *Server) closeTransaction(w http.ResponseWriter, r *http.Request, id, agent, session string) {
@@ -435,11 +490,19 @@ func (s *Server) closeTransaction(w http.ResponseWriter, r *http.Request, id, ag
 		writeJSON(w, http.StatusNotFound, ErrorResponse{Error: fmt.Sprintf("you have no open transaction on %s", id)})
 		return
 	}
+	t.InAppPill = s.inAppPill(r.Context(), id)
 	writeJSON(w, http.StatusOK, t)
 }
 
 // readTransaction answers GET: at once, unless waiting is set and after is
 // the current seq, in which case it holds until seq moves or wait ends.
+//
+// While the transaction is open, the wait also looks up inAppPill four times
+// per pillTTL, which asks liveswap once per pillTTL, and a changed value
+// advances seq (txnStore.pillSeen), so the poll ends within about a pillTTL of
+// liveswap's pill flipping and carries the new value. The poll that follows,
+// with that seq, waits as before. With no transaction, or one that has
+// closed, a wait looks nothing up.
 func (s *Server) readTransaction(w http.ResponseWriter, r *http.Request, id string, waiting bool, after int64, wait time.Duration) {
 	var timeout <-chan time.Time
 	if waiting {
@@ -450,15 +513,36 @@ func (s *Server) readTransaction(w http.ResponseWriter, r *http.Request, id stri
 	for {
 		t, seq, changed := s.txns.read(id)
 		if !waiting || seq != after {
+			if t != nil {
+				t.InAppPill = s.inAppPill(r.Context(), id)
+			}
 			writeJSON(w, http.StatusOK, TransactionsResponse{Transaction: t, Seq: seq})
 			return
 		}
+		var tick *time.Timer
+		var tickC <-chan time.Time
+		if t != nil && t.State == TxnOpen {
+			// A lookup that timed out is not an answer: it says false whatever
+			// liveswap would have said.
+			if v, ok := s.lookupPill(r.Context(), id); ok && s.txns.pillSeen(id, v) {
+				continue
+			}
+			tick = time.NewTimer(pillTTL / 4)
+			tickC = tick.C
+		}
 		select {
 		case <-changed:
+		case <-tickC:
 		case <-timeout:
 			waiting = false
 		case <-r.Context().Done():
+			if tick != nil {
+				tick.Stop()
+			}
 			return
+		}
+		if tick != nil {
+			tick.Stop()
 		}
 	}
 }

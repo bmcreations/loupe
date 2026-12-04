@@ -6658,6 +6658,9 @@
         "id": {
           "type": "string"
         },
+        "inAppPill": {
+          "type": "boolean"
+        },
         "openedAt": {
           "type": "integer"
         },
@@ -6689,7 +6692,8 @@
         "detail",
         "openedAt",
         "expiresAt",
-        "seq"
+        "seq",
+        "inAppPill"
       ],
       "type": "object"
     },
