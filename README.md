@@ -148,6 +148,19 @@ the tools, and [docs/agent-api.md](docs/agent-api.md) every HTTP route.
   [Work on the same device as your agent](#work-on-the-same-device-as-your-agent).
 - **Recording** writes the encoder's output to an MP4, with no re-encode.
 
+**Runs extensions**
+
+- `loupe ext add <name>` takes an extension from loupe's index, fetches it
+  at the commit the index pins, builds it and runs it, and starts it again
+  each time loupe starts.
+- [liveswap](https://github.com/bmcreations/liveswap) swaps a code edit into
+  a debug app on a simulator, an emulator, a physical iPhone or an Android
+  phone without a relaunch, and answers with a screenshot and the UI tree.
+  See [docs/getting-started.md](docs/getting-started.md#6-add-liveswap).
+- An extension is a separate program that loupe proxies under `/api/ext`,
+  and it can draw overlays on a device.
+  [docs/extensions.md](docs/extensions.md) covers writing one.
+
 **Fits into your workflow**
 
 - A GitHub Action installs a pull request's APK on a target and comments on
@@ -155,9 +168,6 @@ the tools, and [docs/agent-api.md](docs/agent-api.md) every HTTP route.
 - Another starts loupe and an Android emulator or iOS simulator on a
   GitHub-hosted runner, for tests and agents in CI. See
   [docs/ci.md](docs/ci.md).
-- Extensions are separate programs that loupe proxies under `/api/ext`, and
-  they can draw overlays on a device. See
-  [docs/extensions.md](docs/extensions.md).
 - `loupe pair` gives a device its own session, which you can revoke without
   re-keying every other device.
 

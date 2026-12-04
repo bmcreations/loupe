@@ -1,5 +1,11 @@
 # Writing a loupe extension
 
+To use an extension rather than write one, run `loupe ext add <name>`, and
+loupe fetches, builds and runs it. [Managed extensions](#managed-extensions)
+has what loupe does with it from then on, and
+[getting-started.md](getting-started.md#6-add-liveswap) walks through adding
+liveswap.
+
 **Version 0.** This contract may still change, and isn't stable yet.
 
 An extension is a separate program that works with devices through loupe's
