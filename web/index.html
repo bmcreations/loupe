@@ -120,6 +120,10 @@
         <!-- Flag for agent (flag.js): takes the drag that boxes what is off. -->
         <div class="flagLayer" data-r="flagLayer" hidden></div>
       </div>
+      <!-- control.js's pill (who is driving). Sized to the same box as
+           .screenWrap by layoutScreen, but not inside it: a zoom scales the
+           wrap, and a fold fades it, and the pill follows neither. -->
+      <div class="agentPillSlot" data-r="pillSlot"></div>
 
       <!-- Stats HUD, toggled by "Stats overlay" in the Tools sheet. -->
       <div class="statsOverlay hud" data-r="hud" hidden>

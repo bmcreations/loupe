@@ -189,6 +189,7 @@ function makePaneEls() {
     root,
     header: r('header'),
     wrap: r('wrap'),
+    pillSlot: r('pillSlot'),
     canvas: r('canvas'),
     frameArt: r('frameArt'),
     frameMask: r('frameMask'),
@@ -571,7 +572,7 @@ function onPickTarget(id) {
   // arrived yet, and dotFor's NaN-receivedAt branch is what reads that as
   // idle instead of stale-with-a-stale-verdict. It also stops this page's
   // recording on the old target, closes the old connection, tears down its
-  // decoder, resets the pane's inspect, markers, cursors and control banner,
+  // decoder, resets the pane's inspect, markers, cursors and control pill,
   // and connects again on a timer.
   pane.switchTarget(id);
   // Explicit rather than relying solely on the close event the switch
@@ -1269,6 +1270,8 @@ function layoutScreen(p, cell) {
   e.wrap.style.top = Math.round(padTop + y) + 'px';
   e.wrap.style.width = width + 'px';
   e.wrap.style.height = height + 'px';
+  // The pill's slot is the wrap's layout box, whatever a zoom does to the wrap.
+  for (const k of ['left', 'top', 'width', 'height']) e.pillSlot.style[k] = e.wrap.style[k];
 
   if (!frame) {
     for (const node of [e.canvas, e.frameCutout, e.frameArt, e.frameMask]) {
@@ -1833,7 +1836,7 @@ const logLink = sheetHandle.addLink('more', 'Event log', 'log');
 el.connDetail = sheetHandle.addLink('more', 'Connection', 'connection');
 // Hardware and Control (Mac InspectorView.swift:44-90). Hardware is Android
 // only. Control shows while another viewer holds the focused pane's device,
-// and its Take Over is the banner's action. Both start hidden.
+// and its Take Over is the pill's action. Both start hidden.
 sheetHandle.hideSection('hardware');
 sheetHandle.hideSection('control');
 for (const k of HARDWARE_KEYS) {
@@ -2209,7 +2212,7 @@ function paintDeviceSwitches() {
   deviceSwitches.touches.setAttribute('aria-checked', touches.pref() ? 'true' : 'false');
 }
 
-// The control banner (control.js) and screen recording (record.js) are the
+// The control pill (control.js) and screen recording (record.js) are the
 // pane's: pane.viewerHeaders() marks this viewer's own /api/input calls as
 // the person's, so they pass while an agent is refused.
 

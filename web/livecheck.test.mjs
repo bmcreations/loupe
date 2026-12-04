@@ -282,34 +282,50 @@ test('immersive: a top-aligned screen fails', () => {
   only(check(snap), /is not centred/);
 });
 
-// The top banners (control.js's "driving", clipboard.js's offer) sit under
-// the top bar, not on it: over the pill they hid the target's name, and the
-// offer, a button, took the pill's taps.
-test('a banner below the top bar passes', () => {
+// The top banner (clipboard.js's offer) sits under the top bar, not on it:
+// over the pill it hid the target's name and took the pill's taps.
+test('a clipboard offer below the top bar passes', () => {
   const s = base();
-  s.rects.topbar = { x: 0, y: 0, w: 390, h: 60 };
   s.rects.topbar = { x: 0, y: 0, w: 390, h: 46 };
-  s.rects.control = { x: 110, y: 51, w: 170, h: 28 };
   s.rects.clip = { x: 100, y: 51, w: 190, h: 28 };
   assert.deepEqual(check(s), []);
 });
 
-test('a banner over the top bar fails', () => {
+test('a clipboard offer over the top bar fails', () => {
   const s = base();
   s.rects.topbar = { x: 0, y: 0, w: 390, h: 60 };
-  s.rects.control = { x: 110, y: 12, w: 170, h: 30 };
-  only(check(s), /control: .* overlaps topbar/);
+  s.rects.clip = { x: 100, y: 12, w: 190, h: 30 };
+  only(check(s), /clip: .* overlaps topbar/);
 });
 
-test('a banner over the device screen passes', () => {
+// control.js's agent pill sits at the bottom of the device instead.
+test('the agent pill at the bottom of the device passes', () => {
   const s = base();
-  s.rects.control = { x: 110, y: 70, w: 170, h: 30 };
+  s.rects.control = { x: 110, y: 640, w: 170, h: 38 };
   assert.deepEqual(check(s), []);
 });
 
-test('immersive: a banner over the video is expected', () => {
+test('the agent pill running off the stage fails', () => {
+  const s = base();
+  s.rects.control = { x: 110, y: 830, w: 170, h: 38 };
+  only(check(s), /control: .* is outside stage/);
+});
+
+test('the agent pill over the nav stack fails', () => {
+  const s = base();
+  s.rects.control = { x: 20, y: 690, w: 170, h: 38 };
+  only(check(s), /control: .* overlaps nav/);
+});
+
+test('the agent pill over the overflow button fails', () => {
+  const s = base();
+  s.rects.control = { x: 220, y: 780, w: 170, h: 38 };
+  only(check(s), /control: .* overlaps more/);
+});
+
+test('immersive: the agent pill over the video is expected', () => {
   const s = immersed();
-  s.rects.control = { x: 110, y: 83, w: 170, h: 30 };
+  s.rects.control = { x: 110, y: 760, w: 170, h: 38 };
   assert.deepEqual(check(s), []);
 });
 
@@ -334,7 +350,7 @@ test('collect reads the top bar, the handle and the banners by class', () => {
   const r = { x: 1, y: 2, w: 3, h: 4 };
   const got = collect(fakeDoc({
     topbar: fakeNode(r), immersiveHandle: fakeNode(r),
-    controlBanner: fakeNode(r), clipOffer: fakeNode(r, { hidden: true }), recBanner: fakeNode(r),
+    agentPill: fakeNode(r), clipOffer: fakeNode(r, { hidden: true }), recBanner: fakeNode(r),
   }));
   assert.deepEqual(got.rects.topbar, r);
   assert.deepEqual(got.rects.handle, r);

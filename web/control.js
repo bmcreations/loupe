@@ -3,15 +3,15 @@
 // sends every viewer MsgControl (0x08) whenever that or the agent's state
 // changes: a type byte, then JSON {held, holder, agent, agentName}.
 //
-// This module shows it as a banner: "<agent> is driving" while an agent's
-// input is landing, "<agent> is waiting for you" while one is being refused
-// because this phone is holding the target. While an agent drives it offers
-// Take over, which sends MsgTakeOver (0x17): the server holds the target for
-// this viewer and sends nothing to the device. Touching the screen also takes
-// control, but acts on the device as it does. Only the button takes taps;
-// the banner overlaps the top of the device and must not eat taps meant for
-// it. It is shown regardless of "Show touches", which is a separate choice
-// about drawing gestures.
+// This module shows it as a pill at the bottom of the device: "<agent> is
+// driving" while an agent's input is landing, "<agent> is waiting for you"
+// while one is being refused because this phone is holding the target. While
+// an agent drives it offers Take over, which sends MsgTakeOver (0x17): the
+// server holds the target for this viewer and sends nothing to the device.
+// Touching the screen also takes control, but acts on the device as it does.
+// Only the button takes taps; the pill sits over the device and must not eat
+// taps meant for it. It is shown regardless of "Show touches", which is a
+// separate choice about drawing gestures.
 //
 // It also builds the X-Loupe-Viewer header this viewer's own /api/input
 // calls carry, so the server counts an iOS button or a rotation as the
@@ -22,7 +22,7 @@ export const MSG_TAKE_OVER = 0x17;
 
 // decodeControl parses a MsgControl body (without its type byte). A body
 // that does not parse reads as free and idle rather than throwing: a stale
-// banner is worse than a missing one.
+// pill is worse than a missing one.
 export function decodeControl(body) {
   try {
     const st = JSON.parse(new TextDecoder().decode(body));
@@ -37,11 +37,11 @@ export function decodeControl(body) {
   }
 }
 
-// bannerText is what the banner says for a state, or '' for none. self is
+// pillText is what the pill says for a state, or '' for none. self is
 // init's viewer id, 0 when the server sent none. "waiting for you" is said
 // only to the viewer holding the target; another viewer is told the agent is
 // waiting, without the "you".
-export function bannerText(st, self) {
+export function pillText(st, self) {
   const who = st.agentName || 'An agent';
   if (st.agent === 'driving') return `${who} is driving`;
   if (st.agent === 'waiting') {
@@ -63,32 +63,39 @@ export function viewerHeaders(self) {
   return self ? { 'X-Loupe-Viewer': String(self) } : {};
 }
 
-// mount(deps) builds the banner.
+// mount(deps) builds the pill.
 //
 // deps:
 //   doc -- the document.
-//   host -- the element the banner goes in, and whose data-agent style.css
-//     reads; doc.body by default.
+//   host -- the element whose data-agent style.css reads; doc.body by default.
+//   anchor -- the element the pill goes in, a box over the device's frame
+//     box so the pill sits at its bottom edge; host by default.
 //   report(obj) -- client telemetry.
 //   takeOver() -- sends MsgTakeOver on the session; throws when it cannot.
 //   onHeldByOther(on) -- optional; called when whether another viewer holds
 //     the device changes (the Tools sheet's Control section follows it).
 export function mount(deps) {
-  const banner = deps.doc.createElement('div');
-  banner.className = 'controlBanner';
-  banner.setAttribute('role', 'status');
-  banner.hidden = true;
+  const host = deps.host || deps.doc.body;
+  const pill = deps.doc.createElement('div');
+  pill.className = 'agentPill';
+  pill.setAttribute('role', 'status');
+  pill.hidden = true;
+  // The ring while driving, the dot while waiting: style.css picks by
+  // data-agent. It says nothing a screen reader needs beyond the label.
+  const mark = deps.doc.createElement('span');
+  mark.className = 'agentPillMark';
+  mark.setAttribute('aria-hidden', 'true');
+  pill.appendChild(mark);
   const label = deps.doc.createElement('span');
-  label.className = 'controlText';
-  banner.appendChild(label);
+  label.className = 'agentPillText';
+  pill.appendChild(label);
   const button = deps.doc.createElement('button');
-  button.className = 'controlTakeOver';
+  button.className = 'agentPillTakeOver';
   button.type = 'button';
   button.textContent = 'Take over';
   button.hidden = true;
-  banner.appendChild(button);
-  const host = deps.host || deps.doc.body;
-  host.appendChild(banner);
+  pill.appendChild(button);
+  (deps.anchor || host).appendChild(pill);
 
   button.addEventListener('click', () => {
     const rec = { event: 'control-takeover', agent: last.agentName };
@@ -116,13 +123,13 @@ export function mount(deps) {
   function show(st) {
     last = st;
     setOther(heldByOther(st, self));
-    const text = bannerText(st, self);
+    const text = pillText(st, self);
     if (text === shown) return;
     shown = text;
     label.textContent = text;
     button.hidden = st.agent !== 'driving';
-    banner.dataset.agent = st.agent;
-    banner.hidden = !text;
+    pill.dataset.agent = st.agent;
+    pill.hidden = !text;
     // style.css glows the device off this while an agent is driving.
     if (text) host.dataset.agent = st.agent;
     else delete host.dataset.agent;

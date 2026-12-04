@@ -162,7 +162,7 @@ other people's agents run, prefer a webhook to a thread.
 |---|---|---|
 | `-url` | `https://localhost:18456` | The loupe server. |
 | `-token` | `LOUPE_TOKEN`, then the server's token file | `loupe mcp` never writes one. |
-| `-agent` | `claude` | Name shown in the trace and on the banner. |
+| `-agent` | `claude` | Name shown in the trace and on the viewer's pill. |
 | `-target` | `LOUPE_TARGET` | The target a device tool drives when its call leaves `target` out. Unset, a call without one drives the only device that is up; with several up it fails and lists them. `targets`, `flags`, `flag`, `boot`, `boot_status`, `submit_feedback`, `edit_source`, `list_extensions`, `call_extension`, `presets` and the `record_*` tools other than `record_start` never get a default. |
 | `-edit` | off | Adds the `edit_source` tool, which changes files under `loupe mcp`'s working directory; see [Editing source](#editing-source). |
 | `-session` | `LOUPE_SESSION`, then `CLAUDE_CODE_SESSION_ID`, else a new UUID | The `X-Loupe-Session` every request carries. Set it to the session the agent sends in its own HTTP calls, and the tools act under the claim those calls hold; see [Claims and refusals](#claims-and-refusals). Claude Code sets `CLAUDE_CODE_SESSION_ID` in its MCP servers' environment. |
