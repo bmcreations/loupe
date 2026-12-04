@@ -13,6 +13,8 @@ The top-level `README.md` says what loupe does. Start with
 | [ios.md](ios.md) | iOS simulators through simcap, and physical iPhones and iPads |
 | [security.md](security.md) | What the token protects and what it doesn't, pairing a device, sessions and revoking them |
 | [ci.md](ci.md) | loupe and a device on a GitHub-hosted runner: which device runs where, the limits, measured boot times |
+| [../action/README.md](../action/README.md) | The GitHub Action that installs a PR's APK and links the PR to the device |
+| [../action/setup/README.md](../action/setup/README.md) | The GitHub Action that starts loupe and a device on a hosted runner |
 
 ## Agents
 
@@ -27,11 +29,20 @@ The top-level `README.md` says what loupe does. Start with
 
 ## Extensions
 
+### Using one
+
+| Doc | What's in it |
+| --- | --- |
+| [getting-started.md](getting-started.md#6-add-liveswap) | Adding liveswap with `loupe ext add`, launching an app with and without it, and calling `apply` after an edit |
+| [extensions.md](extensions.md#managed-extensions) | What `ext add` does: the repo shape loupe builds, which commit it runs, where it keeps the copy, restarts, and who may add one |
+| [cli.md](cli.md#adding-an-extension) | `loupe ext add` and `ext remove`, what they print, and the master token they need |
+| [mcp.md](mcp.md#tools) | The `list_extensions` and `call_extension` tools, which the CLI runs as `ext list` and `ext call` |
+
+### Writing one
+
 | Doc | What's in it |
 | --- | --- |
 | [extensions.md](extensions.md) | The v0 contract: registering, the `/api/ext` proxy, launch-time injection, the security model |
-| [../action/README.md](../action/README.md) | The GitHub Action that installs a PR's APK and links the PR to the device |
-| [../action/setup/README.md](../action/setup/README.md) | The GitHub Action that starts loupe and a device on a hosted runner |
 
 ## How it works
 

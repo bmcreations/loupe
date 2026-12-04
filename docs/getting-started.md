@@ -175,7 +175,7 @@ launchd's environment ([extensions.md](extensions.md#managed-extensions)).
 
 From then on, every launch through loupe loads liveswap into the app, with
 nothing extra on the launch, and the answer lists it under `with`. To launch
-one app without it, add `-with none`:
+one app without it, add `-with none`, and the answer has no `with`:
 
 ```sh
 loupe launch sim:<udid> run.handset.porchlight              # loads liveswap
@@ -183,9 +183,9 @@ loupe launch sim:<udid> run.handset.porchlight -with none   # doesn't
 ```
 
 A launch that leaves out `-with` loads liveswap only when it starts the app.
-On a physical iPhone a launch of a running app without `relaunch` brings it
-to the front without liveswap; `relaunch`, or naming liveswap, restarts the
-app with it. liveswap's
+On a physical iPhone a launch of a running app without `-relaunch` brings it
+to the front without liveswap; `-relaunch`, or `-with liveswap`, restarts
+the app with it. liveswap's
 [limits](https://github.com/bmcreations/liveswap/blob/main/docs/limits.md)
 list what else differs on a phone.
 
