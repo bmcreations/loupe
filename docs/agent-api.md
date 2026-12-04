@@ -1627,7 +1627,7 @@ The shared token cannot tell callers apart, so they say who they are. The
 viewer sends `X-Loupe-Viewer` with its viewer id from init; a live id makes the
 request the person's, and anything else is an agent's.
 
-Viewers show a pill at the bottom of the device: "claude is driving" while an agent's input landed in the
+Viewers show a pill at the top of the device, under the island or status bar: "claude is driving" while an agent's input landed in the
 last 10 seconds and its claim, if it had one, is not released, and "claude is
 waiting for you" while one was refused and no
 action of its has settled since. A viewer whose server has

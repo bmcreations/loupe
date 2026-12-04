@@ -21,7 +21,7 @@ In-app pill states: `working`, `done`, `error`, hidden (unchanged).
 | waiting | driving | agent acts again |
 
 `editing` reads "Claude is editing" in the viewer (shorter than the in-app text so
-the pill stays narrow at the bottom of a phone-width frame); `updated` reads
+the pill stays narrow at the top of a phone-width frame); `updated` reads
 "Updated in 0.3 s" (the transaction's `detail`); `failed` reads "Edit failed".
 The viewer reads transactions through `GET /api/transactions` (PR #207), so this
 state needs that route. On a loupe without it, the viewer pill stays on
@@ -33,8 +33,8 @@ Keep these in one block per renderer, beside the colour tokens.
 
 | Token | Value |
 |---|---|
-| `appear` | 280 ms spring, from y +8 px, scale 0.92, opacity 0 |
-| `disappear` | 160 ms ease-in, to scale 0.96, opacity 0, y +4 px |
+| `appear` | 280 ms spring, from y -8 px (down into place), scale 0.92, opacity 0 |
+| `disappear` | 160 ms ease-in, to scale 0.96, opacity 0, y -4 px (up and out) |
 | `morph` | 320 ms spring, response 0.32, damping 0.82 (CSS: `cubic-bezier(0.34, 1.3, 0.64, 1)`) |
 | `textOut` | 90 ms ease-in, opacity 1 to 0, y 0 to -3 px |
 | `textIn` | 140 ms ease-out, starts 60 ms after `textOut`, opacity 0 to 1, y +3 px to 0 |
@@ -43,6 +43,26 @@ Keep these in one block per renderer, beside the colour tokens.
 | `nudge` | 260 ms, y 0, -3 px, 0, then 0, -1.5 px, 0 (two small bounces) |
 | `dwellUpdated` | 1500 ms |
 | `dwellFailed` | 3000 ms |
+
+### Position in the viewer
+
+The viewer pill is centred at the top of the device's frame box, under the
+island or status bar. The frame API has no safe-area field, so `web/control.js`
+(`pillTop`) derives the offset from the frame's top edge:
+
+- A frameless, zoomed or turned view: 12 px.
+- A framed, upright device with a declared cutout (the derived Android frame):
+  the cutout path's bottom edge, plus 8 px.
+- A framed, upright device without one (a skin, an iPhone simulator): a share
+  of the display's width, 36/411 on Android (status bar and punch hole of a Pixel
+  7a) and 59/393 on iOS (an iPhone 15 Pro's safe area), plus 8 px. These are
+  chosen figures; check them against a device.
+
+The clipboard offer and the record banner sit over the top of the device, under
+the top bar. When one is shown, the pill moves below it plus 8 px
+(`pillBelow`), and goes back when it hides. The Take over button's 44 px tap area
+reaches 4 px past the pill, and `web/livecheck.js` fails a layout where that area
+touches the top bar, the immersive handle or either banner.
 
 ## Size changes
 

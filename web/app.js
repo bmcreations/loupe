@@ -47,7 +47,7 @@ import { mount as mountTouches } from './touches.js';
 import { mount as mountCursors } from './cursor.js';
 import { mount as mountExtOverlays } from './extoverlay.js';
 import { mount as mountStreamConfig } from './streamconfig.js';
-import { mount as mountControl, MSG_CONTROL, MSG_TAKE_OVER } from './control.js';
+import { mount as mountControl, MSG_CONTROL, MSG_TAKE_OVER, pillTop, pillBelow } from './control.js';
 import { mount as mountPip } from './pip.js';
 import { mount as mountPeek } from './peek.js';
 import { mount as mountZoom } from './zoom.js';
@@ -1200,6 +1200,48 @@ for (const side of ['left', 'right']) {
 // as it always has, beside or above the corners. With a cell (side by side)
 // the pane's root takes the cell, its header the top of it, and the device is
 // contain-fit in the rest.
+// The pill sits under the island or status bar. A target id starting sim: or
+// ios: is an iPhone; anything else is Android.
+const targetKind = (id) => (/^(sim|ios):/.test(String(id || '')) ? 'ios' : 'android');
+
+// The bottom of the frame's declared cutout, in display pixels, or 0. Only
+// the derived Android frame declares one; a skin's hole is in its art.
+function cutoutBottom(p, frame) {
+  if (!frame || !frame.cutout) return 0;
+  try {
+    const b = p.els.frameCutoutPath.getBBox();
+    return (b.y + b.height) * frame.cutout.scale;
+  } catch (_) {
+    return 0;
+  }
+}
+
+// placePill seats the pill's top edge: pillBase, moved under whichever top
+// banner (clipboard offer, record banner) is on screen. The banners belong to
+// the page, so this runs again when one is shown or hidden.
+function placePill(p) {
+  const slot = p.els.pillSlot;
+  if (p.pillBase == null) return;
+  const slotTop = slot.getBoundingClientRect().top;
+  const bottoms = [...document.querySelectorAll('.clipOffer:not([hidden]), .recBanner:not([hidden])')]
+    .map((b) => b.getBoundingClientRect().bottom);
+  slot.style.setProperty('--pill-top', pillBelow(p.pillBase, slotTop, bottoms) + 'px');
+}
+const placePills = () => { for (const p of panes.list()) placePill(p); };
+
+// The banners are made by clipboard.js and record.js and shown by their
+// `hidden` attribute, so this watches for that and re-seats the pill once per
+// frame.
+{
+  let queued = false;
+  const isBanner = (n) => n.nodeType === 1 && n.matches && n.matches('.clipOffer, .recBanner');
+  new MutationObserver((records) => {
+    if (queued || !records.some((r) => isBanner(r.target))) return;
+    queued = true;
+    requestAnimationFrame(() => { queued = false; placePills(); });
+  }).observe(document.body, { subtree: true, attributes: true, attributeFilter: ['hidden'] });
+}
+
 function layoutScreen(p, cell) {
   const e = p.els;
   const cw = e.canvas.width, ch = e.canvas.height;
@@ -1278,6 +1320,8 @@ function layoutScreen(p, cell) {
   e.wrap.style.height = height + 'px';
   // The pill's slot is the wrap's layout box, whatever a zoom does to the wrap.
   for (const k of ['left', 'top', 'width', 'height']) e.pillSlot.style[k] = e.wrap.style[k];
+  p.pillBase = pillTop({ frame, scale, kind: targetKind(p.targetId), cutoutBottom: cutoutBottom(p, frame) });
+  placePill(p);
 
   if (!frame) {
     for (const node of [e.canvas, e.frameCutout, e.frameArt, e.frameMask]) {

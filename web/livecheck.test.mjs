@@ -298,11 +298,37 @@ test('a clipboard offer over the top bar fails', () => {
   only(check(s), /clip: .* overlaps topbar/);
 });
 
-// control.js's agent pill sits at the bottom of the device instead.
-test('the agent pill at the bottom of the device passes', () => {
+// control.js's agent pill sits at the top of the device, under the island.
+test('the agent pill at the top of the device passes', () => {
   const s = base();
-  s.rects.control = { x: 110, y: 640, w: 170, h: 38 };
+  s.rects.topbar = { x: 0, y: 0, w: 390, h: 46 };
+  s.rects.control = { x: 110, y: 100, w: 170, h: 38 };
   assert.deepEqual(check(s), []);
+});
+
+test('the agent pill under a clipboard offer passes, and over it fails', () => {
+  const s = base();
+  s.rects.topbar = { x: 0, y: 0, w: 390, h: 46 };
+  s.rects.clip = { x: 100, y: 53, w: 190, h: 30 };
+  s.rects.control = { x: 110, y: 91, w: 170, h: 38 };
+  assert.deepEqual(check(s), []);
+  s.rects.control = { x: 110, y: 70, w: 170, h: 38 };
+  only(check(s), /control: tap area .* overlaps clip/);
+});
+
+test('the agent pill under a record banner fails when its tap area touches it', () => {
+  const s = base();
+  s.rects.rec = { x: 100, y: 53, w: 190, h: 30 };
+  s.rects.control = { x: 110, y: 85, w: 170, h: 38 };
+  only(check(s), /control: tap area .* overlaps rec/);
+});
+
+test('the agent pill over the top bar fails', () => {
+  const s = base();
+  s.rects.topbar = { x: 0, y: 0, w: 390, h: 60 };
+  s.rects.stage = { x: 0, y: 0, w: 390, h: 844 };
+  s.rects.control = { x: 110, y: 58, w: 170, h: 38 };
+  only(check(s), /control: tap area .* overlaps topbar/);
 });
 
 test('the agent pill running off the stage fails', () => {

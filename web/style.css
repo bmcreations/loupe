@@ -2811,8 +2811,9 @@ html.immersive .recBanner { top: calc(env(safe-area-inset-top) + 28px + 8px); }
   caret-color: transparent;
   pointer-events: none;
 }
-/* control.js: who is driving. A capsule inside the device's frame box, 16px
-   above its bottom edge. It is always the dark look, in both themes, so its
+/* control.js: who is driving. A capsule inside the device's frame box, at the
+   top under the island or status bar: app.js sets --pill-top on the slot (12px
+   with no frame) and moves it below a top banner that would cover it. It is always the dark look, in both themes, so its
    colours are its own and do not follow the page's. It takes no taps itself
    -- touching the screen is how control is taken -- only the button does. */
 .agentPillSlot {
@@ -2822,8 +2823,8 @@ html.immersive .recBanner { top: calc(env(safe-area-inset-top) + 28px + 8px); }
   box-sizing: border-box;
   display: flex;
   justify-content: center;
-  align-items: flex-end;
-  padding-bottom: 16px;
+  align-items: flex-start;
+  padding-top: var(--pill-top, 12px);
   pointer-events: none;
 }
 .agentPill {

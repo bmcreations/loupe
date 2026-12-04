@@ -3,7 +3,7 @@
 // timers, fetch, animate and vibrate are all fakes the test drives.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { TOKENS, viewFor, txTracker, routeMissing, mount } from './control.js';
+import { TOKENS, viewFor, txTracker, routeMissing, mount, pillTop, pillBelow, PILL_FRAMELESS_TOP, PILL_GAP } from './control.js';
 import { fakeDocument, FakeElement } from './fakedom.js';
 
 const enc = (o) => new TextEncoder().encode(JSON.stringify(o));
@@ -378,6 +378,23 @@ test('appear springs the capsule in, and disappear takes it out before hiding it
   assert.equal(r.pill.hidden, true);
 });
 
+// The pill is at the top of the device: it comes down into place and leaves
+// upward, the mirror of the bottom version's +8 and +4.
+test('appear starts above its place and disappear leaves upward', async () => {
+  assert.equal(TOKENS.appear.y, -8);
+  assert.equal(TOKENS.disappear.y, -4);
+  const r = rig();
+  r.c.onInit({ viewer: 3, control: true });
+  r.c.handleMessage(enc(driving));
+  const a = r.anims.find((x) => x.el === r.pill);
+  assert.match(a.frames[0].transform, /^translateY\(-8px\)/);
+  assert.equal(a.frames[1].transform, 'none');
+  await r.settle();
+  r.c.handleMessage(enc(idle));
+  const out = r.anims.at(-1);
+  assert.match(out.frames[1].transform, /^translateY\(-4px\)/);
+});
+
 test('a morph animates the width between the two contents and swaps the text between', async () => {
   const r = rig();
   r.pill.getBoundingClientRect = () => ({ width: 40 + r.label.textContent.length * 8 });
@@ -604,4 +621,40 @@ test('without vibrate, nothing throws', async () => {
   await ck.advance(500);
   host.querySelector('.agentPillTakeOver').dispatch('click');
   c.clear();
+});
+
+// --- placement -------------------------------------------------------------
+
+const upright = { display: { x: 30, y: 40, width: 1080, height: 2400 } };
+
+test('pillTop: no frame, a zoomed or a turned view sits 12px in', () => {
+  assert.equal(pillTop({ frame: null, scale: 0.3, kind: 'android' }), PILL_FRAMELESS_TOP);
+  assert.equal(PILL_FRAMELESS_TOP, 12);
+  assert.equal(pillTop({ frame: { ...upright, rotation: 1 }, scale: 0.3, kind: 'android' }), 12);
+  assert.equal(pillTop({ frame: { ...upright, displayRotation: 1 }, scale: 0.3, kind: 'android' }), 12);
+  assert.equal(pillTop({ frame: { ...upright, contentRotation: 1 }, scale: 0.3, kind: 'ios' }), 12);
+  assert.equal(pillTop({ frame: { display: { x: 30, y: 40, width: 2400, height: 1080 } }, scale: 0.3, kind: 'android' }), 12);
+});
+
+test('pillTop: a cutout puts the pill under its bottom edge plus the gap', () => {
+  // The bezel (40) and the cutout's bottom (120) in display px, at 0.25.
+  assert.equal(pillTop({ frame: upright, scale: 0.25, kind: 'android', cutoutBottom: 120 }), Math.round(160 * 0.25 + PILL_GAP));
+});
+
+test('pillTop: with no cutout the clearance is a share of the display width, deeper on an iPhone', () => {
+  const android = pillTop({ frame: upright, scale: 0.25, kind: 'android' });
+  const ios = pillTop({ frame: upright, scale: 0.25, kind: 'ios' });
+  assert.equal(android, Math.round((40 + 1080 * 36 / 411) * 0.25 + PILL_GAP));
+  assert.equal(ios, Math.round((40 + 1080 * 59 / 393) * 0.25 + PILL_GAP));
+  assert.ok(ios > android);
+});
+
+test('pillBelow keeps the pill under a banner and a gap, and leaves it when none is in the way', () => {
+  assert.equal(pillBelow(30, 100, []), 30);
+  // A banner ending 20px into the slot, so the pill goes to 28.
+  assert.equal(pillBelow(10, 100, [120]), 20 + PILL_GAP);
+  // A banner already above the pill's row.
+  assert.equal(pillBelow(60, 100, [120]), 60);
+  // Two banners: under the lower.
+  assert.equal(pillBelow(10, 100, [120, 150]), 50 + PILL_GAP);
 });

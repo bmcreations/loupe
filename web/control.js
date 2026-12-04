@@ -3,7 +3,8 @@
 // sends every viewer MsgControl (0x08) whenever that or the agent's state
 // changes: a type byte, then JSON {held, holder, agent, agentName}.
 //
-// This module shows it as a pill at the bottom of the device: "<agent> is
+// This module shows it as a pill at the top of the device, under the island
+// or status bar: "<agent> is
 // driving" while an agent's input is landing, "<agent> is waiting for you"
 // while one is being refused because this phone is holding the target. While
 // an agent drives it offers Take over, which sends MsgTakeOver (0x17): the
@@ -72,9 +73,46 @@ export function viewerHeaders(self) {
 // tokens). Durations are milliseconds. The spring is the spec's CSS form of
 // response 0.32, damping 0.82.
 const SPRING = 'cubic-bezier(0.34, 1.3, 0.64, 1)';
+// Where the pill's top edge sits in its slot, in the slot's own pixels. The
+// frame API carries no safe-area field, so this is read off what it does
+// carry: a cutout path's bottom edge, else a share of the display's width
+// that clears the island or status bar. The shares are chosen figures, not
+// measured ones: a 59 pt safe area on a 393 pt wide iPhone 15 Pro, and 36 dp
+// (status bar plus punch hole) on a 411 dp wide Pixel 7a.
+export const PILL_FRAMELESS_TOP = 12;
+export const PILL_GAP = 8;
+const SAFE_TOP_SHARE = { ios: 59 / 393, android: 36 / 411 };
+
+// pillTop is the clearance for a framed, upright device: `scale` is the
+// frame-to-screen scale, `kind` is 'ios' or 'android', `cutoutBottom` is the
+// bottom of the cutout in display pixels when the frame declares one. A
+// frameless view, a turned or zoomed one has no island under the pill's row,
+// so it is 12 px from the slot's edge.
+export function pillTop({ frame, scale, kind, cutoutBottom }) {
+  if (!frame || !(scale > 0)) return PILL_FRAMELESS_TOP;
+  const d = frame.display;
+  if (!d || d.height < d.width || frame.rotation || frame.displayRotation || frame.contentRotation) {
+    return PILL_FRAMELESS_TOP;
+  }
+  const clear = cutoutBottom > 0 ? cutoutBottom : d.width * (SAFE_TOP_SHARE[kind] || SAFE_TOP_SHARE.android);
+  return Math.round((d.y + clear) * scale + PILL_GAP);
+}
+
+// pillBelow keeps the pill off the top banners (the clipboard offer, the
+// record banner), which sit over the device under the top bar. `top` is the
+// pill's top in the slot, `slotTop` the slot's top in the viewport, and
+// `bannerBottoms` the viewport bottoms of the banners now shown. The pill goes
+// under the lowest one and a gap, and stays put when none is in its way.
+export function pillBelow(top, slotTop, bannerBottoms) {
+  let out = top;
+  for (const b of bannerBottoms) out = Math.max(out, Math.ceil(b - slotTop + PILL_GAP));
+  return out;
+}
+
 export const TOKENS = {
-  appear: { ms: 280, easing: SPRING, y: 8, scale: 0.92 },
-  disappear: { ms: 160, easing: 'ease-in', y: 4, scale: 0.96 },
+  // The pill is at the top, so it comes down into place and leaves upward.
+  appear: { ms: 280, easing: SPRING, y: -8, scale: 0.92 },
+  disappear: { ms: 160, easing: 'ease-in', y: -4, scale: 0.96 },
   morph: { ms: 320, easing: SPRING },
   textOut: { ms: 90, easing: 'ease-in', y: -3 },
   textIn: { ms: 140, easing: 'ease-out', delay: 60, y: 3 },
@@ -175,7 +213,7 @@ export function routeMissing(body) {
 //   doc -- the document.
 //   host -- the element whose data-agent style.css reads; doc.body by default.
 //   anchor -- the element the pill goes in, a box over the device's frame
-//     box so the pill sits at its bottom edge; host by default.
+//     box; style.css seats the pill under --pill-top; host by default.
 //   report(obj) -- client telemetry.
 //   takeOver() -- sends MsgTakeOver on the session; throws when it cannot.
 //   onHeldByOther(on) -- optional; called when whether another viewer holds
