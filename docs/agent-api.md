@@ -65,6 +65,7 @@ Common refusals on routes that change a device:
 | `GET /api/handoff` | Link that moves a session to another browser |
 | `GET /api/lan` | Addresses on the local network, and the key to check there |
 | `GET /api/version` | The running server's version |
+| `GET /api/agents` | How loupe draws an agent: the name its cursor shows and its colour |
 | `GET`, `POST /api/feedback` | An agent's report on loupe itself |
 | `DELETE /api/flags` | Delete one flag by `?id=`, or every flag on a `?target=` |
 | `GET`, `POST`, `DELETE /api/overlays` | Images and boxes over the video |
@@ -1433,6 +1434,36 @@ for a plain `go build`. A supervisor that ships loupe beside itself compares it
 with the binary it bundles, to tell an old server still running after an update
 from the new one.
 
+### `GET /api/agents[?agent=<id>...]`
+
+How the viewer draws an agent, for a process that draws it too, such as an
+extension's pill on the device. Loupe has no list of agents: `X-Loupe-Agent` is
+any name, and the viewer's cursor shows it as it is and colours it by hashing
+it into a four-colour palette. This route answers with that same result, so a
+caller does not keep a copy of the palette or the hash.
+
+```json
+GET /api/agents?agent=claude&agent=gemini
+{"agents": [{"id": "claude", "name": "claude", "accent": "#EC4899"},
+            {"id": "gemini", "name": "gemini", "accent": "#8B5CF6"}],
+ "fallback": {"id": "", "name": "agent", "accent": "#FFB020"},
+ "palette": ["#FFB020", "#8B5CF6", "#EC4899", "#3B82F6"]}
+```
+
+- `agents` has one entry per `?agent=`, in the order asked. With none, it lists
+  the agents that hold or wait for a claim on this server now, sorted by `id`.
+- `id` is the `X-Loupe-Agent` value. `name` is what the cursor's pill says: `id`,
+  cut to 23 characters and an ellipsis when it is longer than 24. `accent` is the
+  cursor colour as `#RRGGBB`.
+- `fallback` is the entry for a caller that sent no `X-Loupe-Agent`.
+- `palette` is every colour the hash can give. Two names can share one: today
+  `gemini` and `agent` are both `#8B5CF6`, and so are `claude` and `cursor`
+  (`#EC4899`) and `codex` and `opencode` (`#3B82F6`).
+- A `?agent=` that `X-Loupe-Agent` would not accept (empty, over 64 bytes, not
+  printable ASCII, or with spaces at either end) answers 400.
+
+An extension calls it with loupe's token like any route ([extensions.md](extensions.md#calling-loupe)).
+
 ### `POST /api/feedback`, `GET /api/feedback`
 
 An agent reports a problem with loupe itself here, not with the app it is
@@ -1803,9 +1834,10 @@ A transaction:
 {"id": "tx_3f9c0a1b2c3d4e5f", "target": "emulator-5554", "agent": "claude",
  "session": "s1", "state": "open", "text": "installing build 412", "files": 3,
  "detail": "", "openedAt": 1796400000000, "expiresAt": 1796400090000,
- "seq": 1796400000000}
+ "seq": 1796400000000, "accent": "#EC4899"}
 ```
 
+`accent` is the agent's cursor colour, the one `GET /api/agents` gives it.
 `state` is `open`, `done`, `error` or `expired`. `cancelled` is reserved and
 nothing sets it yet. Times are Unix milliseconds.
 

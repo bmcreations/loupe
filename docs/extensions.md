@@ -40,6 +40,11 @@ checks the device claim against them, so the claim stays with the agent
 that made it. An extension does not hold claims of its own. The claim
 rules are in [agent-api.md](agent-api.md).
 
+To draw an agent the way the viewer does, ask `GET /api/agents?agent=<id>` for
+its display name and cursor colour rather than copying the palette
+([agent-api.md](agent-api.md#get-apiagentsagentid)). A transaction carries the
+same colour as `accent`.
+
 ## Registering
 
 ```

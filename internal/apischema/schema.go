@@ -238,6 +238,9 @@ var endpoints = []endpoint{
 	{"POST /api/devices/handsoff 200", dirResponse, httpapi.HandsOffResponse{}},
 	// Also the body of MsgControl on the stream.
 	{"POST /api/control/release 200", dirResponse, session.ControlState{}},
+	// ?agent=<id> repeated: those names as loupe draws them; with none, the
+	// agents holding or waiting for a claim.
+	{"GET /api/agents", dirResponse, httpapi.AgentsResponse{}},
 	{"GET /api/claims", dirResponse, []httpapi.ClaimInfo{}},
 	{"POST /api/claims request", dirRequest, httpapi.ClaimRequest{}},
 	{"POST /api/claims 200", dirResponse, httpapi.ClaimInfo{}},

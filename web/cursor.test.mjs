@@ -1,5 +1,6 @@
 // Tests for agent cursors' pure parts. Run: node web/cursor.test.mjs
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 
 const { cursorMove, agentColor, agentLabel, PALETTE, glideMs, easeInOut, arcPoint, GLIDE_MIN_MS, GLIDE_MAX_MS, IDLE_MS, PARK_MS, FADE_MS, mount } = await import('./cursor.js');
 
@@ -179,6 +180,17 @@ test('an action wakes a parked cursor where it is', () => {
   assert.ok(r.cursor().classes.has('parked'));
   r.m.onEvent({ source: 'agent', agent: 'a', kind: 'move', from: [0.2, 0.2] });
   assert.ok(!r.cursor().classes.has('parked'), 'lit again');
+});
+
+// internal/httpapi/agents_test.go checks the same file against GET /api/agents's Go port.
+test('agentColor and agentLabel give the vectors the server serves', () => {
+  const vectors = JSON.parse(readFileSync(new URL('../internal/httpapi/testdata/agent-accents.json', import.meta.url), 'utf8'));
+  const hex = (rgb) => '#' + rgb.split(',').map((n) => Number(n).toString(16).padStart(2, '0')).join('').toUpperCase();
+  assert.ok(vectors.length > 0);
+  for (const v of vectors) {
+    assert.equal(hex(agentColor(v.id)), v.accent, `accent of "${v.id}"`);
+    assert.equal(agentLabel(v.id), v.name, `label of "${v.id}"`);
+  }
 });
 
 if (failures) { console.log(`\n${failures} failing`); process.exit(1); }
