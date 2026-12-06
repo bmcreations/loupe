@@ -2,6 +2,9 @@ package android
 
 import (
 	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -83,7 +86,10 @@ func TestAppLanguageWritesAndRestoresTheFrontApp(t *testing.T) {
 	if err := restore(ctx, f.sh); err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"com.example.app --locales ar-XB", "com.example.app --locales fr-FR"}
+	want := []string{
+		shellQuote("com.example.app") + " --locales " + shellQuote("ar-XB"),
+		shellQuote("com.example.app") + " --locales " + shellQuote("fr-FR"),
+	}
 	if strings.Join(f.sets, "|") != strings.Join(want, "|") {
 		t.Fatalf("sets %q, want %q", f.sets, want)
 	}
@@ -91,8 +97,30 @@ func TestAppLanguageWritesAndRestoresTheFrontApp(t *testing.T) {
 	if err := field.write(ctx, f.sh, ""); err != nil {
 		t.Fatal(err)
 	}
-	if last := f.sets[len(f.sets)-1]; last != "com.example.app" {
+	if last := f.sets[len(f.sets)-1]; last != shellQuote("com.example.app") {
 		t.Fatalf("follow-system write was %q", last)
+	}
+}
+
+func TestSetAppLanguageQuotesTheLocale(t *testing.T) {
+	dir := t.TempDir()
+	cases := []struct{ lang, marker string }{
+		{"fr-FR; touch " + filepath.Join(dir, "a"), filepath.Join(dir, "a")},
+		{"fr'; touch " + filepath.Join(dir, "b") + "; echo '", filepath.Join(dir, "b")},
+	}
+	for _, c := range cases {
+		var got string
+		sh := func(_ context.Context, args ...string) (string, error) {
+			got = joinArgs(args)
+			return "", nil
+		}
+		if err := setAppLanguage(context.Background(), sh, "com.example.app", c.lang); err != nil {
+			t.Fatal(err)
+		}
+		_ = exec.Command("sh", "-c", got).Run()
+		if _, err := os.Stat(c.marker); err == nil {
+			t.Fatalf("setAppLanguage passed %q to the device shell unquoted (%s). shellQuote it, the way the other settings writes do", c.lang, got)
+		}
 	}
 }
 

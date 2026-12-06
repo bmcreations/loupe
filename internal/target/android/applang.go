@@ -140,11 +140,11 @@ func setAppLanguage(ctx context.Context, sh shellFunc, pkg, lang string) error {
 	if !packageNameRe.MatchString(pkg) {
 		return fmt.Errorf("no app in front")
 	}
-	cmd := "cmd locale set-app-locales " + pkg
+	args := []string{"cmd", "locale", "set-app-locales", shellQuote(pkg)}
 	if lang != "" {
-		cmd += " --locales " + lang
+		args = append(args, "--locales", shellQuote(lang))
 	}
-	out, err := sh(ctx, cmd)
+	out, err := sh(ctx, args...)
 	if err != nil {
 		return fmt.Errorf("set-app-locales: %w", err)
 	}
