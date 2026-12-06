@@ -2,11 +2,15 @@ package httpapi
 
 import (
 	"io/fs"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"testing"
 
+	"github.com/bmcreations/loupe/internal/target"
 	"github.com/bmcreations/loupe/web"
 )
 
@@ -65,25 +69,8 @@ func importsOf(t *testing.T, name string) []string {
 	return out
 }
 
-// This checks one half of trap 7: that clientModules lists every module
-// reachable from app.js by import, at any depth, not that stampIndex
-// actually rewrites the specifier in the file that imports it. It does not
-// -- see the stamping-gap comment on clientModules in server.go -- so a
-// module missing from this list is stronger evidence of trouble than a
-// module present in it is evidence of safety.
-//
-// Reading only app.js's own imports missed this once already: toast.js
-// stopped being imported directly by app.js when corners.js, appcard.js,
-// devicesettings.js and inspect.js each started importing it instead
-// (review round 3's shared-toast fix), and the single-file scan had nothing
-// left to catch its absence from clientModules -- a mutation that dropped
-// toast.js from the list passed clean. So this walks the import graph
-// transitively from app.js across every web/*.js file, not just the entry
-// point, skipping *.test.mjs (which import modules under test but are never
-// shipped -- see TestTestFilesAreNotEmbedded).
-//
-// It reads from disk rather than the embedded FS so it fails on the source
-// the author just edited.
+// TestEveryClientModuleIsStamped reads from disk rather than the embedded
+// FS so it fails on the source the author just edited.
 func TestEveryClientModuleIsStamped(t *testing.T) {
 	stamped := map[string]bool{}
 	for _, m := range clientModules {
@@ -127,6 +114,55 @@ func TestEveryClientModuleIsEmbedded(t *testing.T) {
 			t.Errorf("%s is not embedded, so the server answers 404 for it: %v", name, err)
 		}
 	}
+}
+
+func TestServedModulesStampEveryImport(t *testing.T) {
+	s := NewServer(NewManager(target.Options{}), web.FS, nil)
+	page := served(t, s, "/")
+	m := regexp.MustCompile(`src="/app\.js\?b=([0-9a-f]+)"`).FindStringSubmatch(page)
+	if m == nil {
+		t.Fatalf("the page's script URL has no build id:\n%s", page)
+	}
+	build := m[1]
+
+	seen := map[string]bool{"app.js": true}
+	queue := []string{"app.js"}
+	checked := 0
+	for len(queue) > 0 {
+		name := queue[0]
+		queue = queue[1:]
+		body := served(t, s, "/"+name)
+		for _, imp := range importsOf(t, name) {
+			checked++
+			if !seen[imp] {
+				seen[imp] = true
+				queue = append(queue, imp)
+			}
+			stamped := "./" + imp + "?b=" + build
+			bare := false
+			for _, q := range []string{`"`, `'`} {
+				if strings.Contains(body, "./"+imp+q) {
+					bare = true
+				}
+			}
+			if bare || !strings.Contains(body, stamped) {
+				t.Errorf("GET /%s serves an unstamped import of %s; stampIndex must rewrite that specifier and handleRoot must serve the rewritten file, or a cached %s outlives build %s", name, imp, imp, build)
+			}
+		}
+	}
+	if checked == 0 {
+		t.Fatal("no relative imports reachable from app.js, so this test is checking nothing")
+	}
+}
+
+func served(t *testing.T, s *Server, path string) string {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	s.handleRoot(rec, httptest.NewRequest(http.MethodGet, path, nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET %s = %d, want 200", path, rec.Code)
+	}
+	return rec.Body.String()
 }
 
 // The embed patterns are globs, so a test harness dropped next to the client
