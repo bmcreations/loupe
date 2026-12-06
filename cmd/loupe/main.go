@@ -182,8 +182,6 @@ func (a *avdList) Set(v string) error { *a = append(*a, v); return nil }
 // build says dev.
 var version = "dev"
 
-// loupeVersion is version, for main, where the scrcpy server's version
-// takes the name.
 func loupeVersion() string { return version }
 
 func main() {
@@ -415,10 +413,10 @@ func main() {
 	adb := android.ADB{Path: *adbPath}
 
 	needScrcpy := !*noDevices
-	jar, version := *serverJar, *serverVersion
+	jar, scrcpyVersion := *serverJar, *serverVersion
 	if needScrcpy {
 		var err error
-		jar, version, err = resolveScrcpy(jar, version)
+		jar, scrcpyVersion, err = resolveScrcpy(jar, scrcpyVersion)
 		if err != nil {
 			// Not fatal: the synthetic target still works, and that is enough to
 			// validate the client half. Say so plainly rather than exiting.
@@ -426,7 +424,7 @@ func main() {
 			fmt.Fprintf(os.Stderr, "         device and emulator targets are disabled; run with -synthetic to test the client\n")
 			needScrcpy = false
 		} else {
-			fmt.Printf("scrcpy-server %s at %s\n", version, jar)
+			fmt.Printf("scrcpy-server %s at %s\n", scrcpyVersion, jar)
 		}
 	}
 
@@ -498,7 +496,7 @@ func main() {
 					Trace:        tracer.Record,
 					Window:       emuWindow.Load,
 					KeepState:    emuKeep.Load,
-				}, jar, version)
+				}, jar, scrcpyVersion)
 				if !mgr.RegisterScanned(e, scannedAt) {
 					continue
 				}
@@ -529,7 +527,7 @@ func main() {
 					Trace:     tracer.Record,
 					Window:    emuWindow.Load,
 					KeepState: emuKeep.Load,
-				}, jar, version)
+				}, jar, scrcpyVersion)
 				mgr.Register(e)
 				registered++
 			}
@@ -547,7 +545,7 @@ func main() {
 	// accept the prompt.
 	if needScrcpy && !*noDevices {
 		build := func(d android.DeviceInfo) target.Target {
-			return android.NewDevice(adb, d, jar, version)
+			return android.NewDevice(adb, d, jar, scrcpyVersion)
 		}
 		avds, models := android.NewAVDResolver(adb), android.NewModelResolver(adb)
 		// names fills in what adb's listing leaves out: an emulator's AVD,

@@ -39,3 +39,31 @@ func TestAPIReportsLoupesVersionNotScrcpys(t *testing.T) {
 		t.Fatal("no SetVersion call in main.go")
 	}
 }
+
+func TestMainDoesNotShortDeclareVersion(t *testing.T) {
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, "main.go", nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ast.Inspect(f, func(n ast.Node) bool {
+		fn, ok := n.(*ast.FuncDecl)
+		if !ok || fn.Name.Name != "main" || fn.Body == nil {
+			return true
+		}
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			as, ok := n.(*ast.AssignStmt)
+			if !ok || as.Tok != token.DEFINE {
+				return true
+			}
+			for _, lhs := range as.Lhs {
+				id, ok := lhs.(*ast.Ident)
+				if ok && id.Name == "version" {
+					t.Errorf("%s: main short-declares version, which shadows the loupe version. Name the scrcpy one scrcpyVersion", fset.Position(id.Pos()))
+				}
+			}
+			return true
+		})
+		return true
+	})
+}
