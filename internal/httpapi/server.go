@@ -82,7 +82,7 @@ type Server struct {
 	// indexHTML is the client page with its script reference stamped with a
 	// content hash, and build is that hash.
 	indexHTML []byte
-	appJS     []byte
+	js        map[string][]byte
 	build     string
 
 	// token is the shared secret every request must present. Empty disables
@@ -198,42 +198,19 @@ func NewServer(mgr *Manager, web fs.FS, tracer *trace.Writer) *Server {
 	s.flags = newFlagStore()
 	mgr.SetTrace(tracer)
 	mgr.SetClaimed(s.claims.held)
-	s.build, s.indexHTML, s.appJS = stampIndex(web)
+	s.build, s.indexHTML, s.js = stampIndex(web)
 	return s
 }
 
-// stampIndex computes a content hash over the client assets and rewrites the
-// page's script reference to include it.
-//
-// no-store alone only protects future loads: a browser that already cached
-// /app.js under that exact URL will keep serving it, and on iOS there is no
-// convenient way to force otherwise. Making the URL change whenever the content
-// changes means a stale copy can never be the one that loads, because the URL
-// the new page asks for was never cached under the old build.
-// clientModules is every module app.js imports. It is one list because it is
-// read twice -- once into the build hash, once to stamp the import specifiers
-// -- and a module missing from either is reachable at an unversioned URL,
-// which is trap 7. TestEveryClientModuleIsStamped keeps it honest against
-// app.js itself.
-//
-// Stamping gap (review round 5, finding 5): the rewrite loop below only
-// touches app.js's own body. toast.js is not imported by app.js at all --
-// corners.js, appcard.js, devicesettings.js and inspect.js each import it
-// directly, and so do keyboard.js, clipboard.js, streamconfig.js, record.js, drop.js and flag.js -- so its specifier inside THOSE files is never rewritten, and a
-// browser fetches it at the bare, unversioned /toast.js. That is only safe
-// because toast.js is stateless and it is the only module in this shape
-// today. If app.js ever adds `import './toast.js'` of its own, this loop
-// rewrites that one specifier to a stamped URL while the other four files
-// keep asking for the unstamped one, and the two URLs resolve to two
-// separate module instances in the same page. Fixing that means rewriting
-// every embedded module's own imports, not just app.js's -- out of scope
-// here; TestEveryClientModuleIsStamped only checks that this list is
-// complete, not that every file naming a listed module gets stamped.
 var clientModules = []string{"jitter.js", "transport.js", "pane.js", "panes.js", "paneheader.js", "orientation.js", "layout.js", "sheet.js", "handedness.js", "appearance.js", "health.js", "pill.js", "drawer.js", "targets.js", "corners.js", "fold.js", "appcard.js", "devicesettings.js", "inspect.js", "toast.js", "eventlog.js", "livecheck.js", "immersive.js", "doubletap.js", "keyboard.js", "clipboard.js", "touches.js", "control.js", "streamconfig.js", "connstats.js", "states.js", "newdevice.js", "helpsheets.js", "record.js", "pip.js", "peek.js", "drop.js", "rotate.js", "panels.js", "cursor.js", "servers.js", "extpage.js", "extoverlay.js", "zoom.js", "flag.js", "camera.js"}
 
-func stampIndex(web fs.FS) (build string, page, app []byte) {
+// no-store does not evict a URL a browser already cached, and iOS will not
+// drop it, so a URL that does not change with the content keeps serving the
+// old file.
+func stampIndex(web fs.FS) (build string, page []byte, js map[string][]byte) {
 	h := sha256.New()
-	for _, name := range append([]string{"app.js", "style.css"}, clientModules...) {
+	names := append([]string{"app.js", "style.css"}, clientModules...)
+	for _, name := range names {
 		b, err := fs.ReadFile(web, name)
 		if err != nil {
 			continue
@@ -249,19 +226,22 @@ func stampIndex(web fs.FS) (build string, page, app []byte) {
 	page = bytes.ReplaceAll(page, []byte(`src="/app.js"`), []byte(`src="/app.js?b=`+build+`"`))
 	page = bytes.ReplaceAll(page, []byte(`href="/style.css"`), []byte(`href="/style.css?b=`+build+`"`))
 
-	// The module's own imports need stamping too. Stamping only the entry
-	// point leaves its dependencies reachable at an unversioned URL, which is
-	// exactly how a stale copy gets loaded alongside a fresh one.
-	app, err = fs.ReadFile(web, "app.js")
-	if err != nil {
-		return build, page, nil
+	js = map[string][]byte{}
+	for _, name := range append([]string{"app.js"}, clientModules...) {
+		b, err := fs.ReadFile(web, name)
+		if err != nil {
+			continue
+		}
+		for _, dep := range clientModules {
+			for _, q := range []string{`'`, `"`} {
+				b = bytes.ReplaceAll(b,
+					[]byte(q+`./`+dep+q),
+					[]byte(q+`./`+dep+`?b=`+build+q))
+			}
+		}
+		js[name] = b
 	}
-	for _, dep := range clientModules {
-		app = bytes.ReplaceAll(app,
-			[]byte(`'./`+dep+`'`),
-			[]byte(`'./`+dep+`?b=`+build+`'`))
-	}
-	return build, page, app
+	return build, page, js
 }
 
 // route is one entry in the table Handler registers from. Keeping the table
@@ -496,9 +476,9 @@ func (s *Server) handleRoot(w http.ResponseWriter, r *http.Request) {
 		_, _ = rec.Write(s.indexHTML)
 	case r.URL.Path == manifestPath:
 		s.handleManifest(rec, r)
-	case s.appJS != nil && r.URL.Path == "/app.js":
+	case len(r.URL.Path) > 1 && s.js[r.URL.Path[1:]] != nil:
 		rec.Header().Set("Content-Type", "text/javascript; charset=utf-8")
-		_, _ = rec.Write(s.appJS)
+		_, _ = rec.Write(s.js[r.URL.Path[1:]])
 	default:
 		http.FileServer(http.FS(s.web)).ServeHTTP(rec, r)
 	}
