@@ -17,13 +17,13 @@ import (
 )
 
 type recordIDIn struct {
-	ID string `json:"id" jsonschema:"a recording id, from record_start or recordings"`
+	ID string `json:"id" jsonschema:"recording id"`
 }
 
 type recordStartIn struct {
 	Targeted
-	Duration string `json:"duration,omitempty" jsonschema:"record for this long, then stop and answer as record_stop does: a Go duration (30s, 1m30s) or seconds, at most 10m. Leave out to answer {id} at once and stop later with record_stop"`
-	Path     string `json:"path,omitempty" jsonschema:"with duration: also save the MP4 here, a file on the Mac running loupe mcp; a directory gets <id>.mp4 inside it"`
+	Duration string `json:"duration,omitempty" jsonschema:"fixed duration (e.g. 30s, max 10m); stops and returns metadata"`
+	Path     string `json:"path,omitempty" jsonschema:"with duration: save MP4 here (dir gets <id>.mp4)"`
 }
 
 // maxRecordDuration is the server's own cap on a recording (reason limit).
@@ -47,24 +47,24 @@ func parseRecordDuration(s string) (time.Duration, error) {
 }
 
 type recordStopIn struct {
-	ID   string `json:"id" jsonschema:"the id record_start answered"`
-	Path string `json:"path,omitempty" jsonschema:"also save the MP4 here, a file on the Mac running loupe mcp; a directory gets <id>.mp4 inside it"`
+	ID   string `json:"id" jsonschema:"recording id"`
+	Path string `json:"path,omitempty" jsonschema:"save MP4 here (dir gets <id>.mp4)"`
 }
 
 type recordSaveIn struct {
-	ID   string `json:"id" jsonschema:"a finished recording's id"`
-	Path string `json:"path" jsonschema:"where to write the MP4 on the Mac running loupe mcp; a directory gets <id>.mp4 inside it"`
+	ID   string `json:"id" jsonschema:"finished recording id"`
+	Path string `json:"path" jsonschema:"destination MP4 path (dir gets <id>.mp4)"`
 }
 
 type recordingsIn struct {
-	ID string `json:"id,omitempty" jsonschema:"one recording's metadata; leave out to list every recording, newest first"`
+	ID string `json:"id,omitempty" jsonschema:"recording id; omit to list all"`
 }
 
 type recordFramesIn struct {
-	ID   string  `json:"id" jsonschema:"a recording id"`
-	From string  `json:"from,omitempty" jsonschema:"start of the range: a Go duration (1.5s) or seconds; default the start"`
-	To   string  `json:"to,omitempty" jsonschema:"end of the range, at most 10s after from; default 10s after from"`
-	FPS  float64 `json:"fps,omitempty" jsonschema:"thin the samples to this rate, above 0 and at most 240; default every frame. At most 60 tiles are kept"`
+	ID   string  `json:"id" jsonschema:"recording id"`
+	From string  `json:"from,omitempty" jsonschema:"start time (e.g. 1.5s or seconds); default 0"`
+	To   string  `json:"to,omitempty" jsonschema:"end time (max 10s after from)"`
+	FPS  float64 `json:"fps,omitempty" jsonschema:"sample rate (0..240, max 60 tiles)"`
 }
 
 // stopRecording stops id and answers its metadata, with the MP4 saved to
@@ -98,7 +98,7 @@ func recordPath(id, suffix string) string {
 func addRecordTools(s *mcp.Server, c *Client) {
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "record_start",
-		Description: "Start recording the target's screen to an MP4 on the loupe server: the encoder's H.264 unchanged, at the session's size and bitrate, timed by the device's clock. It needs no viewer and claims nothing; a person driving does not refuse it, and a shut-down AVD boots for it. Answers {id}. One recording per target: a second is 409 code recording with the running one's id. A recording ends on its own at 10 minutes or 1 GiB (reason limit), on a rotation (resized: an MP4 has one picture size), or when the session closes; recordings reports the reason. Stop it with record_stop, or pass duration to record for a fixed time in this one call: it then answers as record_stop does, and with path saves the MP4 too. A call cancelled during the wait still stops the recording.",
+		Description: "Start recording screen to MP4 (max 10m/1 GiB; one per target, 409 if active; ends on rotation). Returns {id}, or stops and returns metadata (and saves to path) when duration is set. No claim.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in recordStartIn) (*mcp.CallToolResult, any, error) {
 		var d time.Duration
 		if in.Duration != "" {
@@ -136,7 +136,7 @@ func addRecordTools(s *mcp.Server, c *Client) {
 
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "record_stop",
-		Description: "Stop a recording and answer its metadata once the file is closed: frames, bytes, durationMs, width, height, reason, bitrateChanges. Stopping one that already ended answers its metadata again. With path, the MP4 is also saved to this Mac and the answer adds savedTo and savedBytes.",
+		Description: "Stop a recording and return its metadata (frames, bytes, durationMs, width, height, reason). With path, also saves MP4 locally (adds savedTo, savedBytes).",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in recordStopIn) (*mcp.CallToolResult, any, error) {
 		if in.ID == "" {
 			return errResult(fmt.Errorf("id: the recording to stop")), nil, nil
@@ -146,7 +146,7 @@ func addRecordTools(s *mcp.Server, c *Client) {
 
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "record_save",
-		Description: "Copy a finished recording's MP4 from the loupe server to a file on the Mac running loupe mcp, and answer {savedTo, savedBytes}. One still in progress is refused by the server; stop it first.",
+		Description: "Download a finished recording's MP4 locally; returns {savedTo, savedBytes}.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in recordSaveIn) (*mcp.CallToolResult, any, error) {
 		if in.ID == "" || in.Path == "" {
 			return errResult(fmt.Errorf("id and path: the recording and where to write it")), nil, nil
@@ -160,7 +160,7 @@ func addRecordTools(s *mcp.Server, c *Client) {
 
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "recordings",
-		Description: "Every recording on the loupe server, newest first, in progress or not, as metadata: id, target, started, ended, reason, frames, bytes, durationMs, firstKeyMs, width, height, bitrateChanges, inProgress, and error after a failed write. With id, that one recording. Finished recordings are kept 7 days, and the oldest go first past 1 GiB.",
+		Description: "List recordings (newest first) or get one recording's metadata by id. Kept 7 days / 1 GiB.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in recordingsIn) (*mcp.CallToolResult, any, error) {
 		if in.ID != "" {
 			return jsonResult(c.getJSON(ctx, recordPath(in.ID, ""), nil))
@@ -170,7 +170,7 @@ func addRecordTools(s *mcp.Server, c *Client) {
 
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "record_frames",
-		Description: "A JPEG contact sheet of a recording between from and to (at most 10s), tiled 8 across, to see what happened without downloading the video. The text names each tile's presentation time in ms, in tile order. Needs ffmpeg on the loupe server: without it the answer is 501 noFFmpeg. A range with no frames is 422.",
+		Description: "JPEG contact sheet (8 across, <=10s) of a recording with tile pts in ms. Needs ffmpeg (501 noFFmpeg).",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in recordFramesIn) (*mcp.CallToolResult, any, error) {
 		if in.ID == "" {
 			return errResult(fmt.Errorf("id: the recording")), nil, nil
@@ -202,7 +202,7 @@ func addRecordTools(s *mcp.Server, c *Client) {
 
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "record_delete",
-		Description: "Delete a finished recording's MP4 and metadata from the loupe server. One in progress is 409 code recording; stop it first.",
+		Description: "Delete a finished recording (409 if in progress).",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in recordIDIn) (*mcp.CallToolResult, any, error) {
 		if in.ID == "" {
 			return errResult(fmt.Errorf("id: the recording to delete")), nil, nil

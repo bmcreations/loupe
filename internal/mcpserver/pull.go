@@ -21,9 +21,9 @@ import (
 
 type pullIn struct {
 	Targeted
-	Path    string `json:"path,omitempty" jsonschema:"the file or folder to pull. Android: an absolute path the adb shell user can read, as with adb pull, or a debuggable app's private data under /data/data/<package>/; Macrobenchmark and the AndroidX test runner write to /sdcard/Android/media/<package>/. iOS: a path relative to the app's data container, such as Documents/run.json; leave it out for the whole container"`
-	Package string `json:"package,omitempty" jsonschema:"iOS: the app's bundle ID, required. Android: leave it out; the path names what to pull"`
-	Dest    string `json:"dest" jsonschema:"a folder on the Mac running loupe mcp to save into, made if missing. A file lands at dest/<its name>, a folder at dest/<its name>/...; files already there with the same names are replaced, as adb pull does"`
+	Path    string `json:"path,omitempty" jsonschema:"Android: absolute path (or /data/data/<pkg>/ for debuggable). iOS: relative to app container (omit for whole container)"`
+	Package string `json:"package,omitempty" jsonschema:"iOS bundle ID (required on iOS; omit on Android)"`
+	Dest    string `json:"dest" jsonschema:"local destination directory (created if missing)"`
 }
 
 // PulledFile is one file a pull wrote on this Mac.
@@ -44,10 +44,7 @@ type PullResult struct {
 func addPullTool(s *mcp.Server, c *Client) {
 	mcp.AddTool(s, &mcp.Tool{
 		Name: "pull",
-		Description: "Copy a file or folder a test left on the device to a folder on this Mac, read-only, and answer the local paths with their sizes. " +
-			"Android reads what adb pull reads, as the adb shell user (Macrobenchmark traces and JSON are under /sdcard/Android/media/<package>/), and a debuggable app's private data under /data/data/<package>/ through run-as, such as its databases folder; " +
-			"iOS reads a development app's data container, named by package, and refuses a symlink that leaves it. Links inside a pulled folder are left out. " +
-			"Claims the target, so it is refused (409) on a target marked hands off or claimed by another agent; a person at the phone does not hold it off.",
+		Description: "Copy a file or folder from the device to a local folder (read-only; symlinks skipped). Android: adb-readable or debuggable /data/data/<pkg>/. iOS: dev app container by package. Claims target.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in pullIn) (*mcp.CallToolResult, any, error) {
 		if in.Dest == "" {
 			return errResult(errors.New("dest: the folder on this Mac to save into")), nil, nil

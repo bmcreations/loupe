@@ -26,14 +26,14 @@ import (
 const editMaxBytes = 4 << 20
 
 type editIn struct {
-	Edits []editOne `json:"edits" jsonschema:"the changes, applied in order; a later edit to the same file sees the earlier ones"`
+	Edits []editOne `json:"edits" jsonschema:"ordered edits (all-or-none)"`
 }
 
 type editOne struct {
-	Path string `json:"path" jsonschema:"file path, relative to the project directory or absolute inside it"`
-	Old  string `json:"old" jsonschema:"the exact text to replace, any number of lines, with its indentation; it must occur once unless line or all is set"`
-	New  string `json:"new" jsonschema:"the text to put in its place; empty deletes old"`
-	Line int    `json:"line,omitempty" jsonschema:"when old occurs more than once, replace the occurrence that starts nearest this 1-based line, numbered as the file was before this call"`
+	Path string `json:"path" jsonschema:"project-relative or absolute path inside project"`
+	Old  string `json:"old" jsonschema:"exact text to replace (must be unique unless line/all set)"`
+	New  string `json:"new" jsonschema:"replacement text (empty deletes)"`
+	Line int    `json:"line,omitempty" jsonschema:"1-based pre-edit line to disambiguate duplicate old"`
 	All  bool   `json:"all,omitempty" jsonschema:"replace every occurrence of old"`
 }
 
@@ -42,7 +42,7 @@ func (c *Client) SetEditRoot(dir string) { c.editRoot = dir }
 
 const editInstructions = `
 
-edit_source changes your project's files in one call, with no Read first: give each change's path, its exact old text and the new text. When a flag message names a likely source and quotes its lines, edit them with edit_source straight away instead of reading the file. Several changes, in one file or many, go in one call; they apply all or none. If old does not match, the answer shows the file's actual lines there, so retry from those without reading.`
+edit_source edits project files in one all-or-none call without reading first (path, exact old, new). Use it directly when a flag quotes likely source lines; on a miss it returns actual lines so you can retry.`
 
 // checkMeta keeps ui loaded alongside edit_source: a session acting on a flag
 // edits, then reads ui once to check, and a deferred ui costs a tool search
@@ -60,7 +60,7 @@ func addEditTool(s *mcp.Server, c *Client) {
 	}
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "edit_source",
-		Description: "Change text in your project's source files in one call, without reading them first. Each edit replaces old, which must match the file exactly (any number of lines, indentation included), with new. Pass several edits for changes in many places or files: they apply in order, all or none. When old occurs more than once, pass line (as numbered before the call) to pick the occurrence nearest it, or all to replace each. The answer shows every edited region with line numbers, so there is no need to read the file after. On a miss it shows the file's actual lines where old was expected.",
+		Description: "Edit project source files in one all-or-none call without reading first. Replaces exact old with new (use line or all if old repeats). Returns edited regions with line numbers, or actual lines on a miss.",
 		// Keep it out of Claude Code's tool search: a search first is the
 		// round trip this tool exists to save.
 		Meta: mcp.Meta{"anthropic/alwaysLoad": true},

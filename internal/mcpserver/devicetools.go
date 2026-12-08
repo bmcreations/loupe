@@ -17,23 +17,23 @@ import (
 
 type shutdownIn struct {
 	Targeted
-	Save bool `json:"save,omitempty" jsonschema:"AVD only: first save its state as loupe-warm, so every later boot starts from it"`
+	Save bool `json:"save,omitempty" jsonschema:"AVD only: save state as loupe-warm first"`
 }
 
 type clipboardIn struct {
 	Targeted
-	Text  *string `json:"text,omitempty" jsonschema:"set the device clipboard to this, at most 64 KiB; leave out to read it"`
-	Paste bool    `json:"paste,omitempty" jsonschema:"with text: also put it into whatever field has focus"`
+	Text  *string `json:"text,omitempty" jsonschema:"text to set (max 64 KiB); omit to read"`
+	Paste bool    `json:"paste,omitempty" jsonschema:"with text: also paste into focused field"`
 }
 
 type settingsIn struct {
 	Targeted
-	Changes map[string]any `json:"changes,omitempty" jsonschema:"setting id to new value, as the rows' id and type say (e.g. {\"darkMode\": true, \"fontScale\": 1.3}); leave out to read the settings"`
+	Changes map[string]any `json:"changes,omitempty" jsonschema:"setting id->value map (e.g. {\"darkMode\":true}); omit to read"`
 }
 
 type mediaIn struct {
 	Targeted
-	Path string `json:"path" jsonschema:"a PNG, JPEG, GIF, WebP, HEIC, MP4 or MOV on the Mac running loupe mcp"`
+	Path string `json:"path" jsonschema:"local path (PNG/JPEG/GIF/WebP/HEIC/MP4/MOV)"`
 }
 
 // addDeviceTools registers the tools for the device routes besides input:
@@ -42,7 +42,7 @@ type mediaIn struct {
 func addDeviceTools(s *mcp.Server, c *Client) {
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "shutdown",
-		Description: "Stop a running AVD or iOS simulator and answer its row. save (AVD only) first saves its state over loupe-warm, so every later boot starts from it. A target recording is 409 code recording: stop the recording first. Boot it again with boot. Claimed and arbitrated like the input tools.",
+		Description: "Stop a running AVD or iOS simulator. save (AVD) saves loupe-warm first. Refused (409 recording) while recording. Claims target.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in shutdownIn) (*mcp.CallToolResult, any, error) {
 		q := url.Values{"target": {in.Target}}
 		if in.Save {
@@ -55,7 +55,7 @@ func addDeviceTools(s *mcp.Server, c *Client) {
 
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "clipboard",
-		Description: "Read the device clipboard, or set it with text; paste also puts the text into the focused field. Android needs an open session (a viewer or a recording), else 409; an iOS simulator must be booted; a physical iPhone is 501. Claims nothing and is not refused while a person is driving.",
+		Description: "Read or set device clipboard (and optionally paste). Android needs an open session (409 otherwise); iPhone is 501. No claim.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in clipboardIn) (*mcp.CallToolResult, any, error) {
 		q := url.Values{"target": {in.Target}}
 		if in.Text == nil {
@@ -69,7 +69,7 @@ func addDeviceTools(s *mcp.Server, c *Client) {
 
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "settings",
-		Description: "Read the target's device settings, one row each with id, type (bool, range, enum, point), value, supported, and min/max/step or options; or change some with changes and get the rows back as read after the write. Dark mode, text size, reduce motion, posture, hinge angle, the front app's language, an emulator's location, a simulator's status bar. A bad value is 400 and nothing changes; a write the device refuses is 409 with failed and notRestored, and the writes before it are put back. Changing claims the target like the input tools; reading does not.",
+		Description: "Read device settings (darkMode, fontScale, reduceMotion, posture, language, location, status bar) or write changes (reverts on 409). Writing claims target; reading does not.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in settingsIn) (*mcp.CallToolResult, any, error) {
 		q := url.Values{"target": {in.Target}}
 		if len(in.Changes) == 0 {
@@ -87,14 +87,14 @@ func addDeviceTools(s *mcp.Server, c *Client) {
 
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "presets",
-		Description: "The saved presets of device settings, by name, each with its settings object, for apply_preset. Presets belong to the server, not a device. Claims nothing.",
+		Description: "List saved device setting presets for apply_preset. No claim.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, any, error) {
 		return jsonResult(c.getJSON(ctx, "/api/presets", nil))
 	})
 
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "add_media",
-		Description: "Add a photo or video read from this Mac's disk to the device's library, so it shows in Photos or Google Photos for a picker to choose. The type comes from the file's bytes: PNG, JPEG, GIF, WebP, HEIC, MP4 or MOV, at most 1 GiB. Android and booted iOS simulators; a physical iPhone is 501. Claims nothing. To paste a picture into a simulator text field, use drop.",
+		Description: "Add a local photo or video (max 1 GiB) to the device library (Android/simulator; iPhone 501). No claim. Use drop to paste into a simulator field.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in mediaIn) (*mcp.CallToolResult, any, error) {
 		if in.Path == "" {
 			return errResult(fmt.Errorf("path: a photo or video")), nil, nil
@@ -118,7 +118,7 @@ func addDeviceTools(s *mcp.Server, c *Client) {
 
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "camera_sources",
-		Description: "AVD only: the Mac cameras the emulator can use as its back camera, each with the name camera's hostCamera takes. Other targets are 501. Claims nothing.",
+		Description: "AVD only: list Mac cameras usable as camera.hostCamera (501 elsewhere). No claim.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in Targeted) (*mcp.CallToolResult, any, error) {
 		return jsonResult(c.getJSON(ctx, "/api/camera/sources", url.Values{"target": {in.Target}}))
 	})

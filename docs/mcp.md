@@ -167,13 +167,18 @@ other people's agents run, prefer a webhook to a thread.
 | `-edit` | off | Adds the `edit_source` tool, which changes files under `loupe mcp`'s working directory; see [Editing source](#editing-source). |
 | `-session` | `LOUPE_SESSION`, then `CLAUDE_CODE_SESSION_ID`, else a new UUID | The `X-Loupe-Session` every request carries. Set it to the session the agent sends in its own HTTP calls, and the tools act under the claim those calls hold; see [Claims and refusals](#claims-and-refusals). Claude Code sets `CLAUDE_CODE_SESSION_ID` in its MCP servers' environment. |
 
-`ui`, and the screen that `sequence` and `scroll` end with, come as one line
-per node: class, text, `desc=`, `value=`, `id=`, the `@x,y` center and flags.
-Layout containers that carry only an id are left out, and ids in the app's own
-package are printed without it. `ui` with `json: true` returns `/api/ui`'s JSON.
-`ui` with `compose: true` asks `/api/ui` for `compose=1` and adds
-`compose=Name(File.kt:line)` to each node a composable drew; see
-[agent-api.md](agent-api.md) for what it needs.
+`ui`, and the screen that `sequence` and `scroll` end with, come as a header
+(`WxH [rot=N] [pkg=P]`) followed by one line per node: short role, `"text"`,
+`d="desc"`, `="value"`, `#id`, `@x,y` (on interactive nodes) and flags.
+Layout containers that carry only an id (and the root `Application` wrapper)
+are left out, the on-screen keyboard collapses to one `Keyboard` line, and ids
+in the app's own package are printed without `pkg:id/`.
+`ui` with `json: true` returns `/api/ui`'s JSON. `ui` with `compose: true` asks
+`/api/ui` for `compose=1` and adds `compose=Name(File.kt:line)` to each node a
+composable drew; see [agent-api.md](agent-api.md) for what it needs. Input
+tools other than `launch` answer with a terse acknowledgment (`ok`, `ok #id`,
+or `ok swipes=N`), and a successful `sequence` answers directly with the
+compact screen (or `ok` with `noScreen: true`).
 
 TLS is verified except for a loopback host, whose certificate names the ts.net
 host instead.

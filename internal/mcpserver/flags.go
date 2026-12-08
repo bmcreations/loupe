@@ -345,9 +345,9 @@ func flagMeta(f httpapi.Flag, mine bool) map[string]string {
 }
 
 type flagsIn struct {
-	Target      string `json:"target,omitempty" jsonschema:"only this target's flags"`
-	WaitSeconds int    `json:"wait_seconds,omitempty" jsonschema:"wait up to this many seconds (at most 60) for a new flag or a change to one, instead of answering at once"`
-	After       uint64 `json:"after,omitempty" jsonschema:"only flags changed after this rev, from an earlier answer"`
+	Target      string `json:"target,omitempty" jsonschema:"filter by target"`
+	WaitSeconds int    `json:"wait_seconds,omitempty" jsonschema:"long-poll up to 60s for new/changed flags"`
+	After       uint64 `json:"after,omitempty" jsonschema:"only flags changed after this rev"`
 }
 
 type flagIn struct {
@@ -357,7 +357,7 @@ type flagIn struct {
 func addFlagTools(s *mcp.Server, c *Client) {
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "flags",
-		Description: "List what people flagged as off on a device's screen, newest last, with their notes and boxed regions. Pass wait_seconds to wait for the next one. Read one in full with the flag tool.",
+		Description: "List user-raised flags (newest last). Pass wait_seconds to wait; call flag for full details.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in flagsIn) (*mcp.CallToolResult, any, error) {
 		q := url.Values{}
 		if in.Target != "" {
@@ -374,7 +374,7 @@ func addFlagTools(s *mcp.Server, c *Client) {
 
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "flag",
-		Description: "Read one flag in full: the person's note, the boxed region in device pixels, the interactive UI tree and a screenshot as the screen was when they flagged it (region outlined in red), and, if they reproduced it, their inputs since and the screen when they stopped. Reading claims nothing.",
+		Description: "Read one flag in full: note, boxed region, UI tree, screenshot(s), and any reproduced inputs. No claim.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in flagIn) (*mcp.CallToolResult, any, error) {
 		id := strconv.FormatUint(in.ID, 10)
 		b, err := c.getJSON(ctx, "/api/flags", url.Values{"id": {id}})
