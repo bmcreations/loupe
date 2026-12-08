@@ -29,10 +29,10 @@ var extensionMethods = map[string]bool{
 const maxExtensionBody = 64 << 10
 
 type callExtensionIn struct {
-	Name   string `json:"name" jsonschema:"the extension's name, from list_extensions"`
-	Method string `json:"method,omitempty" jsonschema:"GET (default), POST, PUT or DELETE"`
-	Path   string `json:"path,omitempty" jsonschema:"path under /api/ext/{name}/, relative, with an optional query, e.g. builds?limit=5; empty is the extension's root"`
-	Body   string `json:"body,omitempty" jsonschema:"request body as text, sent as application/json when it parses as JSON and text/plain otherwise"`
+	Name   string `json:"name" jsonschema:"extension name from list_extensions"`
+	Method string `json:"method,omitempty" jsonschema:"GET (default), POST, PUT, DELETE"`
+	Path   string `json:"path,omitempty" jsonschema:"relative path under /api/ext/{name}/ (optional ?query)"`
+	Body   string `json:"body,omitempty" jsonschema:"body text (JSON if valid, else text/plain)"`
 }
 
 // extensionPath returns the path and query to request under /api/ext/{name}/,
@@ -73,16 +73,14 @@ func extensionPath(p string) (string, url.Values, error) {
 func addExtensionTools(s *mcp.Server, c *Client) {
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "list_extensions",
-		Description: "List the extensions registered with loupe: name, label, path (their base path under /api/ext/) and page when they have one. Pass a name and path to call_extension to use one. Reads only; it claims nothing.",
+		Description: "List registered loupe extensions (name, label, path, page) for call_extension. No claim.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, any, error) {
 		return jsonResult(c.getJSON(ctx, "/api/extensions", nil))
 	})
 
 	mcp.AddTool(s, &mcp.Tool{
 		Name: "call_extension",
-		Description: "Call a registered extension through loupe, at /api/ext/{name}/{path}, with this session's token (the extension never sees it). " +
-			"The answer is the extension's status, content type and body as text, whatever the status: a 404 or 500 from the extension comes back with its body, not as a tool error. A redirect is not followed; it comes back with its location. Bodies over 64 KiB are cut and say so. " +
-			"Find names and base paths with list_extensions. Claims nothing.",
+		Description: "Call /api/ext/{name}/{path} through loupe. Returns status, content-type, and body (up to 64 KiB; redirects not followed; 4xx/5xx are not tool errors). No claim.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in callExtensionIn) (*mcp.CallToolResult, any, error) {
 		if !extensionNamePattern.MatchString(in.Name) {
 			return errResult(fmt.Errorf("bad extension name %q: lowercase letters, digits and dashes, 1-32 characters", in.Name)), nil, nil
