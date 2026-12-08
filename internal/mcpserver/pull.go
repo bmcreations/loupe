@@ -43,7 +43,7 @@ type PullResult struct {
 
 func addPullTool(s *mcp.Server, c *Client) {
 	mcp.AddTool(s, &mcp.Tool{
-		Name: "pull",
+		Name:        "pull",
 		Description: "Copy a file or folder from the device to a local folder (read-only; symlinks skipped). Android: adb-readable or debuggable /data/data/<pkg>/. iOS: dev app container by package. Claims target.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in pullIn) (*mcp.CallToolResult, any, error) {
 		if in.Dest == "" {

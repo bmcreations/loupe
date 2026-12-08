@@ -639,7 +639,7 @@ func addTools(s *mcp.Server, c *Client) {
 	})
 
 	mcp.AddTool(s, &mcp.Tool{
-		Name: "submit_feedback",
+		Name:        "submit_feedback",
 		Description: "Report a bug in loupe itself (not the app under test), once per problem after working around or giving up. Omit tokens, passwords, personal data, and screen contents (may become a public GitHub issue). If answer has notSent, tell the user it stayed local. No claim.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in feedbackIn) (*mcp.CallToolResult, any, error) {
 		return jsonResult(c.postJSON(ctx, "/api/feedback", nil, httpapi.FeedbackRequest{
