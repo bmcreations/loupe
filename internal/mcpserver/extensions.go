@@ -79,7 +79,7 @@ func addExtensionTools(s *mcp.Server, c *Client) {
 	})
 
 	mcp.AddTool(s, &mcp.Tool{
-		Name: "call_extension",
+		Name:        "call_extension",
 		Description: "Call /api/ext/{name}/{path} through loupe. Returns status, content-type, and body (up to 64 KiB; redirects not followed; 4xx/5xx are not tool errors). No claim.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in callExtensionIn) (*mcp.CallToolResult, any, error) {
 		if !extensionNamePattern.MatchString(in.Name) {
