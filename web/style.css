@@ -449,6 +449,21 @@ html.multi .pane.focused {
 .paneHeader.focused .paneBadge { background: var(--tint); color: var(--label-on-tint); opacity: 1; }
 .paneDot { flex: none; }
 .paneName { font-weight: 600; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+/* Synced input: the "sync" / "synced" badge, or a sibling's result chip.
+   Warning tone for a coordinate fallback, a skip or a failure. */
+.paneSync {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 14em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: var(--text-caption2); line-height: var(--leading-caption2); letter-spacing: var(--tracking-caption2);
+  padding: 3px 6px;
+  border-radius: 5px;
+  background: color-mix(in srgb, currentColor 10%, transparent);
+}
+.paneSync.ok { color: var(--status-success); background: color-mix(in srgb, var(--status-success) 14%, transparent); }
+.paneSync.warn { color: var(--status-warning); background: color-mix(in srgb, var(--status-warning) 16%, transparent); }
 .paneDetail { opacity: .6; overflow: hidden; text-overflow: ellipsis; min-width: 0; flex: 1; }
 .paneClose {
   flex: none;

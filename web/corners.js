@@ -187,6 +187,8 @@ function svgIcon(name) {
 //     mode.
 //   touches -- optional {pref(), setPref(on)}, from touches.js. A "Show
 //     touches" switch on every target, its label re-read each open.
+//   sync -- optional {on(), set(on), available()}, from sync.js. A "Sync
+//     input" switch, shown only while available() (two or more panes).
 //   toast -- the shared #toast element. Shown through toast.js's showToast,
 //     which owns the one timer on that element -- see toast.js's own
 //     comment for why a per-module timer here raced app.js's and
@@ -500,14 +502,32 @@ export function mount(nav, more, deps) {
     });
     touchesSwitch.setAttribute('role', 'menuitemcheckbox');
   }
+  // Shown only while two or more panes are open side by side.
+  let syncSwitch = null;
+  if (deps.sync) {
+    syncSwitch = addMenuItem(views, 'link', 'Sync input', () => {
+      try { deps.sync.set(!deps.sync.on()); } catch (err) { fail(err, 'more', 'sync-error'); }
+    });
+    syncSwitch.setAttribute('role', 'menuitemcheckbox');
+  }
 
   // A checkmark on one item indents every label, as UIMenu does, so the
   // labels stay in one column whether or not an item is checked.
   function refreshTouchesItem() {
-    if (!touchesSwitch) return;
-    const on = deps.touches.pref();
-    touchesSwitch.setAttribute('aria-checked', on ? 'true' : 'false');
-    menu.classList.toggle('checked', on);
+    let any = false;
+    if (touchesSwitch) {
+      const on = !!deps.touches.pref();
+      touchesSwitch.setAttribute('aria-checked', on ? 'true' : 'false');
+      any = any || on;
+    }
+    if (syncSwitch) {
+      const offered = !!deps.sync.available();
+      const on = offered && !!deps.sync.on();
+      syncSwitch.hidden = !offered;
+      syncSwitch.setAttribute('aria-checked', on ? 'true' : 'false');
+      any = any || on;
+    }
+    menu.classList.toggle('checked', any);
   }
 
   const clipGroup = addGroup();

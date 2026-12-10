@@ -22,6 +22,8 @@
 //     postInput(pane, body)           one /api/input as this pane's viewer (inspect)
 //     takeOver(pane)                  sends MsgTakeOver on the pane (control); throws when it cannot
 //     onHeldByOther(pane, on)         optional; another viewer started or stopped holding the pane's device
+//     onAgent(pane, state, name)      optional; an agent's state on the pane's target changed
+//                                     ('driving' | 'waiting' | 'idle'), for synced input's gate
 //     onInspectToggle(pane, on)       inspect turned on or off
 //     beforeFlag(pane), focusFlagNote()  flag mode: leave zoom first; whether to focus the note
 //     logIsOpen()                     whether the event log's page is the one shown
@@ -40,6 +42,9 @@
 //   onConnectFailed(pane, targetId)   a failed connect or close; app.js asks why
 //   onControlMessage(pane, type, body) every control message the pane does not handle
 //   onTouchEnd(pane)                  a press on the canvas was released
+//   onPointer(pane, action, nx, ny, t)  optional; a MSG_TOUCH this pane just sent, at a
+//                                     [0,1] point of the stream (synced input, sync.js)
+//   onWheel(pane, nx, ny, h, v)       optional; a MSG_SCROLL this pane just sent
 
 // Protocol. Must stay in lockstep with internal/session/protocol.go.
 const MSG_INIT = 0x01;
@@ -51,6 +56,36 @@ const MSG_CLIENT_STATS = 0x14;
 const MSG_TOUCH = 0x10;
 const MSG_SCROLL = 0x12;
 const ACTION_DOWN = 0, ACTION_UP = 1, ACTION_MOVE = 2, ACTION_CANCEL = 3;
+// The pointer id synced input injects with. pointerIdFor never hands it out,
+// so a mirrored touch can never be mistaken for one of this pane's fingers.
+export const SYNC_POINTER_ID = 0x7fffffff;
+
+// touchPacket -> the 16-byte MSG_TOUCH: action, pointer id, x, y in stream
+// pixels, pressure in [0,1] as u16.
+export function touchPacket(action, pid, x, y, pressure) {
+  const buf = new ArrayBuffer(16);
+  const dv = new DataView(buf);
+  dv.setUint8(0, MSG_TOUCH);
+  dv.setUint8(1, action);
+  dv.setUint32(2, pid);
+  dv.setInt32(6, x);
+  dv.setInt32(10, y);
+  dv.setUint16(14, Math.round(Math.min(pressure, 1) * 0xffff));
+  return buf;
+}
+
+// scrollPacket -> the 17-byte MSG_SCROLL: x, y in stream pixels, then the
+// horizontal and vertical notches as f32.
+export function scrollPacket(x, y, h, v) {
+  const buf = new ArrayBuffer(17);
+  const dv = new DataView(buf);
+  dv.setUint8(0, MSG_SCROLL);
+  dv.setInt32(1, x);
+  dv.setInt32(5, y);
+  dv.setFloat32(9, h);
+  dv.setFloat32(13, v);
+  return buf;
+}
 
 // ROTATE_GRACE_MS is how long a standby has to promote after the connection
 // it was replacing is closed under it, before a plain reconnect.
@@ -79,6 +114,8 @@ export function createPane(deps) {
   const onConnectFailed = deps.onConnectFailed || noop;
   const onControlMessage = deps.onControlMessage || noop;
   const onTouchEnd = deps.onTouchEnd || noop;
+  const onPointer = deps.onPointer || noop;
+  const onWheel = deps.onWheel || noop;
   const { connectTransport, closedExhausted, MSG_ROTATE, secondRtt, reconnectingState, shutDownState,
     connectingState, afterClose, afterResume, endedFromClose } = lib;
 
@@ -936,7 +973,10 @@ export function createPane(deps) {
   let nextPointerId = 1;
 
   function pointerIdFor(ev) {
-    if (!pointerIds.has(ev.pointerId)) pointerIds.set(ev.pointerId, nextPointerId++);
+    if (!pointerIds.has(ev.pointerId)) {
+      if (nextPointerId === SYNC_POINTER_ID) nextPointerId++;
+      pointerIds.set(ev.pointerId, nextPointerId++);
+    }
     return pointerIds.get(ev.pointerId);
   }
 
@@ -959,20 +999,41 @@ export function createPane(deps) {
     const { x, y } = toStreamCoords(ev);
     const pid = pointerIdFor(ev);
     const pressure = ev.pressure > 0 ? ev.pressure : 1;
-
-    const buf = new ArrayBuffer(16);
-    const dv = new DataView(buf);
-    dv.setUint8(0, MSG_TOUCH);
-    dv.setUint8(1, action);
-    dv.setUint32(2, pid);
-    dv.setInt32(6, x);
-    dv.setInt32(10, y);
-    dv.setUint16(14, Math.round(Math.min(pressure, 1) * 0xffff));
-    send(buf);
+    const sent = send(touchPacket(action, pid, x, y, pressure));
 
     if (action === ACTION_UP || action === ACTION_CANCEL) {
       pointerIds.delete(ev.pointerId);
     }
+    // After the send, and only when it went out: sync observes, it never
+    // stands between the person and their own device.
+    if (sent && el.canvas.width && el.canvas.height) {
+      onPointer(pane, action, x / el.canvas.width, y / el.canvas.height, now());
+    }
+  }
+
+  // inputSize -> the stream size injected input is scaled to, or null with no
+  // control: the same gate sendTouch and the wheel use.
+  function injectSize() {
+    if (!ws || !ws.open) return null;
+    if (!info || !info.control || !info.codedWidth || !info.codedHeight) return null;
+    return { w: info.codedWidth, h: info.codedHeight };
+  }
+  const clamp01 = (v) => Math.min(Math.max(Number(v) || 0, 0), 1);
+
+  // sendTouchNorm / sendScrollNorm put input from another pane (synced input)
+  // at a relative point of this one, in its own stream coordinates. They never
+  // call onPointer / onWheel, so mirrored input is never mirrored again.
+  function sendTouchNorm(action, nx, ny) {
+    const size = injectSize();
+    if (!size) return false;
+    const x = Math.round(clamp01(nx) * size.w);
+    const y = Math.round(clamp01(ny) * size.h);
+    return send(touchPacket(action, SYNC_POINTER_ID, x, y, 1));
+  }
+  function sendScrollNorm(nx, ny, h, v) {
+    const size = injectSize();
+    if (!size) return false;
+    return send(scrollPacket(Math.round(clamp01(nx) * size.w), Math.round(clamp01(ny) * size.h), h, v));
   }
 
   el.canvas.addEventListener('pointerdown', (ev) => {
@@ -1026,14 +1087,11 @@ export function createPane(deps) {
     if (info && !info.control) return;
     ev.preventDefault();
     const { x, y } = toStreamCoords(ev);
-    const buf = new ArrayBuffer(17);
-    const dv = new DataView(buf);
-    dv.setUint8(0, MSG_SCROLL);
-    dv.setInt32(1, x);
-    dv.setInt32(5, y);
-    dv.setFloat32(9, -ev.deltaX / 120);
-    dv.setFloat32(13, -ev.deltaY / 120);
-    send(buf);
+    const h = -ev.deltaX / 120;
+    const v = -ev.deltaY / 120;
+    if (send(scrollPacket(x, y, h, v)) && el.canvas.width && el.canvas.height) {
+      onWheel(pane, x / el.canvas.width, y / el.canvas.height, h, v);
+    }
   }, { passive: false });
 
   function send(bytes) {
@@ -1114,6 +1172,8 @@ export function createPane(deps) {
       reconnect(true);
     },
     send,
+    sendTouchNorm,
+    sendScrollNorm,
     // Whether the current session takes input, and the headers that mark this
     // pane's own /api calls as its viewer's: both from this connection's init.
     hasControl: () => mods.control.hasControl(),
@@ -1153,6 +1213,7 @@ export function createPane(deps) {
       report,
       takeOver: () => mdeps.takeOver(pane),
       onHeldByOther: (on) => { if (mdeps.onHeldByOther) mdeps.onHeldByOther(pane, on); },
+      onAgent: (state, name) => { if (mdeps.onAgent) mdeps.onAgent(pane, state, name); },
       // The motion, the transactions reader and the haptics are on only when
       // the page hands in these; a test that leaves them out gets the pill
       // without them.

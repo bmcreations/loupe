@@ -1640,6 +1640,15 @@ updated, failed and a new waiting, and on a Take over tap; the motion
 and its durations are in
 [the pill motion spec](superpowers/specs/2026-12-04-agent-pill-motion.md).
 
+Sync input on docked desktop mirrors the focused pane's input onto the other
+panes ([architecture.md](architecture.md#layout)). Each mirrored call carries
+that pane's own `X-Loupe-Viewer`, so it is the person's input and holds that
+target as any viewer input does. The viewer skips a target before sending
+anything to it when another viewer holds it, an agent is driving or waiting,
+an agent holds a claim on it, or it is marked hands off. Elsewhere a claim or
+hands off never refuses a person; here the viewer holds back on its own,
+because the person acted on a different device.
+
 A viewer done with the target can hand it back without waiting out the hold:
 `POST /api/control/release?target=<id>` with its `X-Loupe-Viewer` frees the
 target at once, an interrupt's pin included, and answers the control state. A
