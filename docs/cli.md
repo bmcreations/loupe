@@ -92,7 +92,7 @@ without `y` is still an error.
 zips it before the upload, or an `.ipa`:
 
 ```sh
-loupe install sim:<udid> build/Demo.app -launch
+loupe install "sim:<udid>" build/Demo.app -launch
 ```
 
 A flag whose field is a node match, `--expect` on `tap` and `--find` on
