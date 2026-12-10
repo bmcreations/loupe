@@ -215,10 +215,11 @@ with 9001, "Remote control requires iOS 27.0".
 
 - **Launch** is `/api/input {"action":"launch"}` through devicectl and takes
   under a second. A bundle the device lacks answers 404 `notInstalled`; any
-  other failure is a 502 with devicectl's words. devicectl sometimes answers
-  the first launch after loupe starts with CoreDeviceError 10004 ("The
-  process identifier of the launched application could not be determined"),
-  about 0.2s in; loupe launches once more with the same arguments and
+  other failure is a 502 with devicectl's words. On a launch with `args`, `env`,
+  extensions or a staged camera image, devicectl sometimes answered the
+  first launch after loupe started with CoreDeviceError 10004 ("The process
+  identifier of the launched application could not be determined"), about
+  0.2s in; loupe launches once more with the same arguments and
   environment, and a second 10004 is the 502, since an app that quits as it
   starts gets the same answer (`/api/crashes`). `args`, `env` and
   `relaunch` restart a running app with devicectl's `--terminate-existing`,
@@ -253,8 +254,11 @@ with 9001, "Remote control requires iOS 27.0".
   keeps running, with no `noCameraShim`. Nothing devicectl reports says which
   team signed an app (`devicectl device info apps` has no signing field), so
   an app signed by a team none of this Mac's identities belongs to is found
-  out by launching it: the shim does not load, loupe launches once more
-  after finding the container again, and the answer is `noCameraShim` with
+  out by launching it, unless loupe installed the app or probed it before
+  and so knows the team, which is refused before anything restarts the
+  app. Otherwise the shim does not load, loupe finds the container again
+  and launches once more (the app is restarted four times in all: two
+  container lookups, two launches), and the answer is `noCameraShim` with
   the app running without the shim. The shim looks for a phone app's bundle
   under `/private/var/containers/`, in lower case, as well as a simulator's
   `Containers/`.

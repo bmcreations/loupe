@@ -1127,20 +1127,53 @@ func TestPhoneLaunchDoesNotRetryOtherErrors(t *testing.T) {
 	}
 }
 
-// An app whose team matches none of the shim's copies launches, loads
-// nothing, and leaves an empty marker. The answer is ErrShimNotLoaded after
-// the app was started, with its arguments, twice (the second after finding
-// the container again): it is left running, not stopped.
+// An app whose install told loupe a team that none of the Mac's identities
+// belongs to is refused before anything launches: a launch would stop a
+// running app, and nothing it did could load the shim. The team is then
+// forgotten, so a reinstall under another team is found on the next call.
+func TestPhoneCameraKnownTeamMismatchLaunchesNothing(t *testing.T) {
+	d, f := newFakePhone(t)
+	d.noteInstall(bundle, "OTHER00000")
+	stageImage(t, d)
+	f.running = true
+	for name, run := range map[string]func() error{
+		"options": func() error {
+			_, _, err := d.LaunchWithOptions(context.Background(), bundle, "", target.LaunchOptions{Args: []string{"--a"}})
+			return err
+		},
+		"plain": func() error {
+			_, err := d.Launch(context.Background(), bundle, "")
+			return err
+		},
+	} {
+		d.noteInstall(bundle, "OTHER00000")
+		err := run()
+		if !errors.Is(err, ErrNoTeam) {
+			t.Fatalf("%s: err = %v, want ErrNoTeam", name, err)
+		}
+		if len(f.argvs) != 0 || f.homes != 0 || len(f.probes) != 0 || len(f.copies) != 0 || !f.running {
+			t.Errorf("%s: launched or copied: argvs %v homes %d probes %d copies %v running %v",
+				name, f.argvs, f.homes, len(f.probes), f.copies, f.running)
+		}
+		if got := d.cam(bundle).team; got != "" {
+			t.Errorf("%s: team %q kept after the refusal", name, got)
+		}
+	}
+}
+
+// An app whose team matches none of the shim's copies, when loupe does not
+// know the team yet, can only be found out by launching it: the shim does not
+// load, the app is launched again once the container is found again, and the
+// answer is ErrShimNotLoaded with the app launched, never stopped.
 func TestPhoneCameraMissLeavesTheAppLaunched(t *testing.T) {
 	d, f := newFakePhone(t)
-	d.noteInstall(bundle, team)
 	stageImage(t, d)
 	_, _, err := d.LaunchWithOptions(context.Background(), bundle, "", target.LaunchOptions{Args: []string{"--a"}})
 	if !errors.Is(err, ErrShimNotLoaded) {
 		t.Fatalf("err = %v, want ErrShimNotLoaded", err)
 	}
-	if len(f.argvs) != 2 {
-		t.Fatalf("%d launches, want 2: %v", len(f.argvs), f.argvs)
+	if len(f.argvs) != 2 || f.homes != 2 {
+		t.Fatalf("%d launches and %d container lookups, want 2 and 2: %v", len(f.argvs), f.homes, f.argvs)
 	}
 	for _, a := range f.argvs {
 		if !slices.Contains(a, "--a") || slices.Contains(a, "--console") {

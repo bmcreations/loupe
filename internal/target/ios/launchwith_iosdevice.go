@@ -556,6 +556,24 @@ func (d *Device) copyCamera(ctx context.Context, bundle string, l phoneLaunch) e
 	return err
 }
 
+// checkKnownTeam refuses, before anything stops the app, a camera launch of
+// an app whose team loupe already knows (from its own install or an earlier
+// probe) and has no signed shim copy for. devicectl cannot name an app's
+// team, so an app loupe knows nothing about is found out by launching it. The
+// team is dropped with the refusal, so an install from Xcode under another
+// team is found again on the next call.
+func (d *Device) checkKnownTeam(bundle string, shims phoneShims) error {
+	c := d.cam(bundle)
+	d.camMu.Lock()
+	team := c.team
+	d.camMu.Unlock()
+	if team == "" || shims.teams[team] != "" {
+		return nil
+	}
+	d.forgetApp(bundle)
+	return fmt.Errorf("%s: %w (team %s, copies for %s)", bundle, ErrNoTeam, team, strings.Join(shims.sortedTeams(), ", "))
+}
+
 // appLaunch is one launch of bundle with l: the camera shim's copies and
 // image go into the container, then each extension's files, the markers are
 // emptied, the app is (re)launched with the environment, and the markers are
@@ -569,6 +587,9 @@ func (d *Device) copyCamera(ctx context.Context, bundle string, l phoneLaunch) e
 func (d *Device) appLaunch(ctx context.Context, bundle string, l phoneLaunch) (phoneLaunched, error) {
 	r := phoneLaunched{loaded: make([]*bool, len(l.exts))}
 	if l.camera != "" {
+		if err := d.checkKnownTeam(bundle, l.shims); err != nil {
+			return r, err
+		}
 		if err := d.copyCamera(ctx, bundle, l); err != nil {
 			return r, err
 		}
