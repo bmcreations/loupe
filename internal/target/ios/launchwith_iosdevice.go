@@ -639,6 +639,15 @@ func (d *Device) appLaunch(ctx context.Context, bundle string, l phoneLaunch) (p
 		args = append(append(args, "--"), l.args...)
 	}
 	out, err := devicectl(ctx, env, args...)
+	if err != nil && launchRaced(out) {
+		// Same arguments and environment: nothing about the launch changed.
+		time.Sleep(launchRaceRetry)
+		out, err = devicectl(ctx, env, args...)
+		if err != nil && launchRaced(out) {
+			return r, fmt.Errorf("devicectl launch %s: %w: %s (the app may be quitting as it starts: see /api/crashes)",
+				bundle, err, strings.TrimSpace(string(out)))
+		}
+	}
 	if err != nil {
 		if devicectlNotInstalled(out) {
 			return r, fmt.Errorf("%w: %s", target.ErrAppNotInstalled, bundle)
@@ -664,6 +673,20 @@ func (d *Device) appLaunch(ctx context.Context, bundle string, l phoneLaunch) (p
 		}
 	}
 	return r, nil
+}
+
+// launchRaceRetry is how long appLaunch waits before launching again after
+// devicectl answered CoreDeviceError 10004. A var so tests do not wait.
+var launchRaceRetry = 500 * time.Millisecond
+
+// launchRaced reports whether out is devicectl's CoreDeviceError 10004, "The
+// process identifier of the launched application could not be determined. It
+// may have already terminated." On a phone it was the answer to the first
+// launch after loupe found the app's container with a console launch it then
+// killed: the launch failed about 0.2s in, and the same launch a moment later
+// went through. An app that quits as it starts gets the same answer.
+func launchRaced(out []byte) bool {
+	return bytes.Contains(out, []byte("CoreDeviceError error 10004"))
 }
 
 // markerRetry is how long markerHolds waits before reading an empty marker
