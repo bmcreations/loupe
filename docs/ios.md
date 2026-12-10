@@ -256,10 +256,19 @@ with 9001, "Remote control requires iOS 27.0".
   an app signed by a team none of this Mac's identities belongs to is found
   out by launching it, unless loupe installed the app or probed it before
   and so knows the team, which is refused before anything restarts the
-  app. Otherwise the shim does not load, loupe finds the container again
-  and launches once more (the app is restarted four times in all: two
-  container lookups, two launches), and the answer is `noCameraShim` with
-  the app running without the shim. The shim looks for a phone app's bundle
+  app. That refusal repeats on every call until the app changes: each
+  call reads the phone's app list (which starts nothing), and a bundle URL
+  that moved since the last refusal is a reinstall, so loupe forgets the
+  team and finds it again. An app no longer in the list answers
+  `notInstalled` (404), not `noCameraShim`, and loupe forgets its team.
+  The first refusal after an install through loupe has no URL to compare
+  yet and records one, so an Xcode install between the two goes unseen;
+  install again through loupe. Otherwise the shim does not load, loupe
+  finds the container again and launches once more (the app is restarted up
+  to four times in all: two container lookups, two launches, fewer when the
+  container is already known, more when a launch answers 10004 and is
+  retried), and the answer is `noCameraShim` with the app running without
+  the shim. The shim looks for a phone app's bundle
   under `/private/var/containers/`, in lower case, as well as a simulator's
   `Containers/`.
 - **Launch extensions** load into a development-signed app as they do on a

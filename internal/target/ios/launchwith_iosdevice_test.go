@@ -37,7 +37,11 @@ type fakePhone struct {
 	// appKind is how devicectl lists the app: "" a developer app,
 	// "default" only with --include-default-apps, "missing" not at all.
 	appKind string
-	shims   phoneShims
+	// appURL is the bundle URL the app list reports, "" for fakeApp: a
+	// reinstall moves it. onList runs at each app list, before it answers.
+	appURL string
+	onList func()
+	shims  phoneShims
 
 	appLists [][]string // `device info apps` calls' args
 	procList int        // `device info processes` calls
@@ -133,7 +137,14 @@ func (f *fakePhone) run(_ context.Context, env []string, args ...string) ([]byte
 		return nil, os.WriteFile(flag(args, "--destination"), b, 0o644)
 	case "device info apps":
 		f.appLists = append(f.appLists, args)
-		apps := `{"bundleIdentifier":"` + bundle + `","url":"` + strings.TrimSuffix(fakeApp, "/") + `"}`
+		if f.onList != nil {
+			f.onList()
+		}
+		url := f.appURL
+		if url == "" {
+			url = fakeApp
+		}
+		apps := `{"bundleIdentifier":"` + bundle + `","url":"` + strings.TrimSuffix(url, "/") + `"}`
 		switch {
 		case f.appKind == "missing", f.appKind == "default" && !slices.Contains(args, "--include-default-apps"):
 			apps = ""
@@ -1129,11 +1140,11 @@ func TestPhoneLaunchDoesNotRetryOtherErrors(t *testing.T) {
 
 // An app whose install told loupe a team that none of the Mac's identities
 // belongs to is refused before anything launches: a launch would stop a
-// running app, and nothing it did could load the shim. The team is then
-// forgotten, so a reinstall under another team is found on the next call.
+// running app, and nothing it did could load the shim. The refusal holds on
+// every call until the app is reinstalled, since a second call that found the
+// team again would launch it.
 func TestPhoneCameraKnownTeamMismatchLaunchesNothing(t *testing.T) {
 	d, f := newFakePhone(t)
-	d.noteInstall(bundle, "OTHER00000")
 	stageImage(t, d)
 	f.running = true
 	for name, run := range map[string]func() error{
@@ -1147,18 +1158,101 @@ func TestPhoneCameraKnownTeamMismatchLaunchesNothing(t *testing.T) {
 		},
 	} {
 		d.noteInstall(bundle, "OTHER00000")
-		err := run()
-		if !errors.Is(err, ErrNoTeam) {
-			t.Fatalf("%s: err = %v, want ErrNoTeam", name, err)
-		}
-		if len(f.argvs) != 0 || f.homes != 0 || len(f.probes) != 0 || len(f.copies) != 0 || !f.running {
-			t.Errorf("%s: launched or copied: argvs %v homes %d probes %d copies %v running %v",
-				name, f.argvs, f.homes, len(f.probes), f.copies, f.running)
-		}
-		if got := d.cam(bundle).team; got != "" {
-			t.Errorf("%s: team %q kept after the refusal", name, got)
+		for call := 1; call <= 3; call++ {
+			err := run()
+			if !errors.Is(err, ErrNoTeam) {
+				t.Fatalf("%s call %d: err = %v, want ErrNoTeam", name, call, err)
+			}
+			if len(f.argvs) != 0 || f.homes != 0 || len(f.probes) != 0 || len(f.copies) != 0 || !f.running {
+				t.Errorf("%s call %d: launched or copied: argvs %v homes %d probes %d copies %v running %v",
+					name, call, f.argvs, f.homes, len(f.probes), f.copies, f.running)
+			}
+			if got := d.cam(bundle).team; got != "OTHER00000" {
+				t.Errorf("%s call %d: team %q, want it kept", name, call, got)
+			}
 		}
 	}
+}
+
+// An install from Xcode moves the app's bundle URL. The next call sees the
+// new URL in the app list and drops the team it knew, so the launch goes
+// ahead and the team is found again when something asks for it.
+func TestPhoneCameraKnownTeamForgottenOnReinstall(t *testing.T) {
+	d, f := newFakePhone(t)
+	d.noteInstall(bundle, "OTHER00000")
+	stageImage(t, d)
+	f.running = true
+	if _, err := d.Launch(context.Background(), bundle, ""); !errors.Is(err, ErrNoTeam) {
+		t.Fatalf("err = %v, want ErrNoTeam", err)
+	}
+	f.appURL = "file:///private/var/containers/Bundle/Application/7B2D/Porchlight.app/"
+	f.onLaunch = writePid(phoneCameraMarker)
+	if _, err := d.Launch(context.Background(), bundle, ""); err != nil {
+		t.Fatalf("after the reinstall: err = %v", err)
+	}
+	if len(f.argvs) != 1 || f.homes != 1 {
+		t.Errorf("%d launches and %d container lookups, want 1 and 1", len(f.argvs), f.homes)
+	}
+	if got := d.cam(bundle).team; got != "" {
+		t.Errorf("team %q kept across the reinstall", got)
+	}
+}
+
+// An app uninstalled outside loupe is not installed, whatever team loupe
+// remembers for it, and the remembered team goes with it so a reinstall under
+// another team is found again.
+func TestPhoneCameraKnownTeamUninstalledIsNotInstalled(t *testing.T) {
+	d, f := newFakePhone(t)
+	d.noteInstall(bundle, "OTHER00000")
+	stageImage(t, d)
+	f.appKind = "missing"
+	_, err := d.Launch(context.Background(), bundle, "")
+	if !errors.Is(err, target.ErrAppNotInstalled) || errors.Is(err, ErrNoTeam) {
+		t.Fatalf("err = %v, want ErrAppNotInstalled", err)
+	}
+	if len(f.argvs) != 0 || f.homes != 0 || len(f.copies) != 0 {
+		t.Errorf("launched or copied: argvs %v homes %d copies %v", f.argvs, f.homes, f.copies)
+	}
+	if got := d.cam(bundle).team; got != "" {
+		t.Errorf("team %q kept for an app that is not installed", got)
+	}
+}
+
+// A team an install through loupe records while the check is asking the phone
+// what is installed is the one the check goes on with, not one it wipes.
+func TestCheckKnownTeamKeepsAConcurrentInstall(t *testing.T) {
+	d, f := newFakePhone(t)
+	d.noteInstall(bundle, "OTHER00000")
+	f.onList = func() { d.noteInstall(bundle, team) }
+	if err := d.checkKnownTeam(context.Background(), bundle, f.shims); err != nil {
+		t.Fatalf("err = %v, want the new team's check to pass", err)
+	}
+	if got := d.cam(bundle).team; got != team {
+		t.Errorf("team %q, want %q kept", got, team)
+	}
+}
+
+// Checks and installs on different goroutines, for go test -race.
+func TestCheckKnownTeamRace(t *testing.T) {
+	d, f := newFakePhone(t)
+	d.noteInstall(bundle, "OTHER00000")
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 20; j++ {
+				d.checkKnownTeam(context.Background(), bundle, f.shims)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 20; j++ {
+				d.noteInstall(bundle, "OTHER00000")
+			}
+		}()
+	}
+	wg.Wait()
 }
 
 // An app whose team matches none of the shim's copies, when loupe does not

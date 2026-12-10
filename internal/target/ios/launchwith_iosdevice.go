@@ -284,7 +284,8 @@ func (d *Device) probeTeam(ctx context.Context, bundle, home string, shims phone
 		}
 		if strings.Contains(l, "Waiting for the application to terminate") {
 			waited = true
-			go func() { time.Sleep(consoleGrace); cancel() }()
+			grace := consoleGrace
+			go func() { time.Sleep(grace); cancel() }()
 		}
 		return true
 	}, "device", "process", "launch", "--device", d.device(), "--terminate-existing", "--console", bundle)
@@ -316,6 +317,20 @@ func (d *Device) appURL(ctx context.Context, bundle string) (string, error) {
 	if u != "" {
 		return u, nil
 	}
+	u, err := d.findAppURL(ctx, bundle)
+	if err != nil {
+		return "", err
+	}
+	d.camMu.Lock()
+	c.url = u
+	d.camMu.Unlock()
+	return u, nil
+}
+
+// findAppURL is bundle's URL from the phone's app list, asked every time:
+// ErrNotDevSigned for an app only the default list has, and ErrAppNotInstalled
+// for one in neither. It starts and stops nothing.
+func (d *Device) findAppURL(ctx context.Context, bundle string) (string, error) {
 	u, err := d.listedAppURL(ctx, bundle)
 	if err != nil {
 		return "", err
@@ -330,9 +345,6 @@ func (d *Device) appURL(ctx context.Context, bundle string) (string, error) {
 		}
 		return "", fmt.Errorf("%w: %s", target.ErrAppNotInstalled, bundle)
 	}
-	d.camMu.Lock()
-	c.url = u
-	d.camMu.Unlock()
 	return u, nil
 }
 
@@ -559,19 +571,51 @@ func (d *Device) copyCamera(ctx context.Context, bundle string, l phoneLaunch) e
 // checkKnownTeam refuses, before anything stops the app, a camera launch of
 // an app whose team loupe already knows (from its own install or an earlier
 // probe) and has no signed shim copy for. devicectl cannot name an app's
-// team, so an app loupe knows nothing about is found out by launching it. The
-// team is dropped with the refusal, so an install from Xcode under another
-// team is found again on the next call.
-func (d *Device) checkKnownTeam(bundle string, shims phoneShims) error {
+// team, so an app loupe knows nothing about is found out by launching it.
+//
+// The refusal repeats until the app changes, since the next call that found
+// the team again would launch the app. What says it changed is the phone's app
+// list, which reads without launching: a bundle URL that moved since the last
+// refusal is a reinstall, so the team is dropped and found again; an app no
+// longer listed is ErrAppNotInstalled (or ErrNotDevSigned), and its team is
+// dropped too. The first refusal after loupe's own install has no URL to
+// compare yet and records one, so an Xcode install between loupe's and that
+// refusal is not seen: install again through loupe.
+func (d *Device) checkKnownTeam(ctx context.Context, bundle string, shims phoneShims) error {
 	c := d.cam(bundle)
-	d.camMu.Lock()
-	team := c.team
-	d.camMu.Unlock()
-	if team == "" || shims.teams[team] != "" {
-		return nil
+	for {
+		d.camMu.Lock()
+		team := c.team
+		d.camMu.Unlock()
+		if team == "" || shims.teams[team] != "" {
+			return nil
+		}
+		url, lerr := d.findAppURL(ctx, bundle)
+		// Read, decide and clear under one lock, against the team that was
+		// checked: an install through loupe that landed during the listing
+		// recorded a newer team, which is checked in its turn rather than
+		// wiped.
+		d.camMu.Lock()
+		if c.team != team {
+			d.camMu.Unlock()
+			continue
+		}
+		switch {
+		case lerr != nil:
+			if errors.Is(lerr, target.ErrAppNotInstalled) || errors.Is(lerr, ErrNotDevSigned) {
+				c.team, c.home, c.libs, c.url = "", "", "", ""
+			}
+			d.camMu.Unlock()
+			return lerr
+		case c.url != "" && c.url != url:
+			c.team, c.home, c.libs, c.url = "", "", "", url
+			d.camMu.Unlock()
+			return nil
+		}
+		c.url = url
+		d.camMu.Unlock()
+		return fmt.Errorf("%s: %w (team %s, copies for %s)", bundle, ErrNoTeam, team, strings.Join(shims.sortedTeams(), ", "))
 	}
-	d.forgetApp(bundle)
-	return fmt.Errorf("%s: %w (team %s, copies for %s)", bundle, ErrNoTeam, team, strings.Join(shims.sortedTeams(), ", "))
 }
 
 // appLaunch is one launch of bundle with l: the camera shim's copies and
@@ -587,7 +631,7 @@ func (d *Device) checkKnownTeam(bundle string, shims phoneShims) error {
 func (d *Device) appLaunch(ctx context.Context, bundle string, l phoneLaunch) (phoneLaunched, error) {
 	r := phoneLaunched{loaded: make([]*bool, len(l.exts))}
 	if l.camera != "" {
-		if err := d.checkKnownTeam(bundle, l.shims); err != nil {
+		if err := d.checkKnownTeam(ctx, bundle, l.shims); err != nil {
 			return r, err
 		}
 		if err := d.copyCamera(ctx, bundle, l); err != nil {

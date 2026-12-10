@@ -299,7 +299,8 @@ func (d *Device) phoneHome(ctx context.Context, bundle string) (string, error) {
 		}
 		// The app is up and dyld has had its say without HOME.
 		if strings.Contains(l, "Waiting for the application to terminate") {
-			go func() { time.Sleep(consoleGrace); cancel() }()
+			grace := consoleGrace
+			go func() { time.Sleep(grace); cancel() }()
 		}
 		return true
 	}, "device", "process", "launch", "--device", d.device(), "--terminate-existing", "--console", bundle)
