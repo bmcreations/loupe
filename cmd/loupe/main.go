@@ -595,21 +595,10 @@ func main() {
 			fmt.Fprintf(os.Stderr, "warning: simcap path: %v\n", err)
 		} else if _, err := os.Stat(bin); err != nil {
 			fmt.Printf("simulators: not listed, %s is not built (make simcap)\n", bin)
-		} else if err := ios.CheckSimcap(ctx, bin); err != nil {
-			fmt.Printf("simulators: not listed, %v (make simcap)\n", err)
-		} else if sims, err := ios.ListSimulators(ctx); err != nil {
-			fmt.Fprintf(os.Stderr, "warning: iOS simulator discovery failed: %v\n", err)
 		} else {
-			mgr.SyncSimulators(sims, bin)
-			for _, sim := range sims {
-				fmt.Printf("target: %s (%s, iOS %s, %s)\n", ios.SimulatorID(sim.UDID), sim.Name, sim.OSVersion, sim.State)
-			}
-			registered += len(sims)
-			simcapBin = bin
-			// A lookup of a sim: id not listed yet lists simctl once, so
-			// `simctl create` then `boot sim:<udid>` does not wait on the poll.
-			mgr.SetSimulatorRescan(func() { syncSimulators(ctx, mgr, bin, ios.ListSimulators) })
-			go watchSimulators(ctx, mgr, bin)
+			var n int
+			simcapBin, n = startSimulators(ctx, mgr, bin, ios.CheckSimcap, ios.ListSimulators, simulatorPoll)
+			registered += n
 		}
 	}
 
@@ -1144,11 +1133,38 @@ func settle(fs *flag.FlagSet, path string) (string, config.Config, map[string]bo
 // simctl; a listing costs about 0.24s with 19 simulators installed.
 const simulatorPoll = 5 * time.Second
 
+// startSimulators registers what simctl lists now and starts the poll and
+// the lookup rescan. It returns bin once simcap runs and how many simulators
+// it registered.
+func startSimulators(ctx context.Context, mgr *httpapi.Manager, bin string,
+	check func(context.Context, string) error,
+	list func(context.Context) ([]ios.SimInfo, error),
+	every time.Duration) (simcap string, registered int) {
+	if err := check(ctx, bin); err != nil {
+		fmt.Printf("simulators: not listed, %v (make simcap)\n", err)
+		return "", 0
+	}
+	sims, err := list(ctx)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "warning: iOS simulator discovery failed: %v\n", err)
+		return "", 0
+	}
+	mgr.SyncSimulators(sims, bin)
+	for _, sim := range sims {
+		fmt.Printf("target: %s (%s, iOS %s, %s)\n", ios.SimulatorID(sim.UDID), sim.Name, sim.OSVersion, sim.State)
+	}
+	// A lookup of a sim: id not listed yet lists simctl once, so
+	// `simctl create` then `boot sim:<udid>` does not wait on the poll.
+	mgr.SetSimulatorRescan(func() { syncSimulators(ctx, mgr, bin, list) })
+	go watchSimulators(ctx, mgr, bin, list, every)
+	return bin, len(sims)
+}
+
 // watchSimulators keeps the simulators in the target list in step with
 // simctl, so one created, deleted, booted or shut down in Xcode shows up
 // without a restart.
-func watchSimulators(ctx context.Context, mgr *httpapi.Manager, simcap string) {
-	tick := time.NewTicker(simulatorPoll)
+func watchSimulators(ctx context.Context, mgr *httpapi.Manager, simcap string, list func(context.Context) ([]ios.SimInfo, error), every time.Duration) {
+	tick := time.NewTicker(every)
 	defer tick.Stop()
 	for {
 		select {
@@ -1156,7 +1172,7 @@ func watchSimulators(ctx context.Context, mgr *httpapi.Manager, simcap string) {
 			return
 		case <-tick.C:
 		}
-		syncSimulators(ctx, mgr, simcap, ios.ListSimulators)
+		syncSimulators(ctx, mgr, simcap, list)
 	}
 }
 
