@@ -889,7 +889,7 @@ const hubFlag = "com.apple.coredevice.dtuhidd.active"
 var ErrHubHoldsInput = errors.New("Device Hub holds this simulator's buttons and keyboard")
 
 func (s *Simulator) hubActive(ctx context.Context) (bool, error) {
-	out, err := exec.CommandContext(ctx, "xcrun", "simctl", "spawn", s.UDID(), "notifyutil", "-g", hubFlag).CombinedOutput()
+	out, err := simctl(ctx, "spawn", s.UDID(), "notifyutil", "-g", hubFlag)
 	if err != nil {
 		return false, fmt.Errorf("read %s: %v: %s", hubFlag, err, strings.TrimSpace(string(out)))
 	}

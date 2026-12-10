@@ -41,6 +41,10 @@ and simcap has only been run against iPhones.
   without restarting loupe. A simulator that still has no framebuffer answers
   502 with a message saying to retry in a few seconds, or to shut it down and
   boot it again through loupe.
+  Boot and Open do not wait for that refresh: each re-reads the simulator's
+  state first (one `simctl list`, about 0.1s), so a boot right after an
+  outside shutdown boots it. During `Shutting Down` the boot waits for the
+  shutdown to finish, up to 10s. `ui` and input still follow the 5s refresh.
 - **Shut Down and Delete** in the picker stop a simulator and remove it. A
   stopped simulator refuses a reopen while the stop runs and for 10s after
   it. A deleted simulator is

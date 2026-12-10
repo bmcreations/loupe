@@ -3,7 +3,9 @@ package ios
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -91,5 +93,302 @@ func TestSimulatorBootedHereDropsTheOldInputHelper(t *testing.T) {
 	}
 	if n := launchCount(t, launches); n != 2 {
 		t.Fatalf("launches = %d, want 2", n)
+	}
+}
+
+// fakeBoot stands in for simctl in the boot tests. `list` answers the next
+// state in states (the last one repeats), `spawn` answers the Device Hub flag
+// as clear, and everything else succeeds. onBoot runs when `boot` is called.
+type fakeBoot struct {
+	mu     sync.Mutex
+	calls  []string
+	states []string
+	nlist  int
+	onBoot func()
+	// listOut overrides the JSON around a state; listErr fails every list.
+	listOut func(state string) string
+	listErr error
+}
+
+func listJSON(state string) string {
+	return `{"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-27-0":[` +
+		`{"udid":"U0","state":"Shutdown"},{"udid":"U1","state":"` + state + `"}]}}`
+}
+
+func installFakeBoot(t *testing.T, states ...string) *fakeBoot {
+	t.Helper()
+	f := &fakeBoot{states: states}
+	simctl = func(_ context.Context, args ...string) ([]byte, error) {
+		f.mu.Lock()
+		f.calls = append(f.calls, strings.Join(args, " "))
+		defer f.mu.Unlock()
+		switch args[0] {
+		case "list":
+			if f.listErr != nil {
+				return nil, f.listErr
+			}
+			state := f.states[min(f.nlist, len(f.states)-1)]
+			f.nlist++
+			if f.listOut != nil {
+				return []byte(f.listOut(state)), nil
+			}
+			return []byte(listJSON(state)), nil
+		case "boot":
+			if f.onBoot != nil {
+				f.mu.Unlock()
+				f.onBoot()
+				f.mu.Lock()
+			}
+		case "spawn":
+			return []byte(hubFlag + " 0\n"), nil
+		}
+		return nil, nil
+	}
+	t.Cleanup(func() { simctl = defaultSimctl })
+	return f
+}
+
+func (f *fakeBoot) all() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.calls)
+}
+
+// verbs is the first word of each call, without the reclaim's `spawn`.
+func (f *fakeBoot) verbs() []string {
+	var v []string
+	for _, c := range f.all() {
+		if w, _, _ := strings.Cut(c, " "); w != "spawn" {
+			v = append(v, w)
+		}
+	}
+	return v
+}
+
+func (f *fakeBoot) count(verb string) int {
+	return strings.Count(strings.Join(f.verbs(), " ")+" ", verb+" ")
+}
+
+func helperRunning(in *simInput) *simInputProc {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	return in.proc
+}
+
+// bootedWithHelper is a simulator the cache calls booted, with a live input
+// helper started from a fake simcap.
+func bootedWithHelper(t *testing.T) (*Simulator, *simInput, string) {
+	t.Helper()
+	bin, _, launches := fakeSimcapStale(t, 0)
+	s := NewSimulator(SimInfo{UDID: "U1", Name: "iPhone", State: "Booted"}, bin)
+	in := s.input()
+	t.Cleanup(in.close)
+	if _, err := in.do(t.Context(), 0, "button home"); err != nil {
+		t.Fatal(err)
+	}
+	return s, in, launches
+}
+
+func TestBootAfterOutsideShutdownBoots(t *testing.T) {
+	s, in, _ := bootedWithHelper(t)
+	f := installFakeBoot(t, "Shutdown")
+	var helperAtBoot *simInputProc
+	f.onBoot = func() { helperAtBoot = helperRunning(in) }
+
+	if err := s.Boot(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(f.verbs(), ","); got != "list,boot,bootstatus" {
+		t.Errorf("calls = %q, want list,boot,bootstatus", got)
+	}
+	if helperAtBoot != nil {
+		t.Error("the stale input helper was still running when simctl boot ran")
+	}
+	if s.BootsOnOpen() {
+		t.Error("BootsOnOpen after a boot")
+	}
+}
+
+func TestBootWhileBootedProbesOnceAndLeavesTheHelper(t *testing.T) {
+	s, in, launches := bootedWithHelper(t)
+	f := installFakeBoot(t, "Booted")
+	f.listOut = func(state string) string { return "warning: noise\n" + listJSON(state) + "\ntrailing noise\n" }
+	proc := helperRunning(in)
+	before := launchCount(t, launches)
+
+	if err := s.Boot(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.all(); len(got) != 1 || got[0] != "list -j devices U1" {
+		t.Errorf("calls = %q, want exactly one list -j devices U1", got)
+	}
+	if helperRunning(in) != proc || proc == nil {
+		t.Error("a boot of a booted simulator replaced the input helper")
+	}
+	if n := launchCount(t, launches); n != before {
+		t.Errorf("launches = %d, want %d", n, before)
+	}
+}
+
+func TestRefreshStateThenBootSharesOneProbe(t *testing.T) {
+	s, _, _ := bootedWithHelper(t)
+	f := installFakeBoot(t, "Booted")
+	old := simProbeReuse
+	simProbeReuse = time.Minute
+	t.Cleanup(func() { simProbeReuse = old })
+
+	s.RefreshState(t.Context())
+	if err := s.Boot(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if n := f.count("list"); n != 1 {
+		t.Fatalf("lists after RefreshState + Boot = %d, want 1", n)
+	}
+	if err := s.Boot(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if n := f.count("list"); n != 2 {
+		t.Fatalf("lists after a second Boot = %d, want 2", n)
+	}
+	s.RefreshState(t.Context())
+	s.RefreshState(t.Context())
+	if n := f.count("list"); n != 4 {
+		t.Fatalf("lists after two RefreshStates = %d, want 4", n)
+	}
+}
+
+func TestRefreshStateDemotesButNeverPromotes(t *testing.T) {
+	s, in, _ := bootedWithHelper(t)
+	f := installFakeBoot(t, "Shutdown")
+
+	s.RefreshState(t.Context())
+	if !s.BootsOnOpen() {
+		t.Error("a Shutdown probe left the simulator booted")
+	}
+	if helperRunning(in) != nil {
+		t.Error("the input helper survived the demotion")
+	}
+	if n := f.count("boot"); n != 0 {
+		t.Errorf("RefreshState ran simctl boot %d times", n)
+	}
+
+	f.states, f.nlist = []string{"Booted"}, 0
+	s.RefreshState(t.Context())
+	if !s.BootsOnOpen() {
+		t.Error("a Booted probe promoted a simulator the cache calls down")
+	}
+}
+
+func TestBootWaitsOutShuttingDown(t *testing.T) {
+	s, _, _ := bootedWithHelper(t)
+	f := installFakeBoot(t, "Shutting Down", "Shutting Down", "Shutdown")
+	f.onBoot = func() {
+		if n := f.nlistNow(); n != 3 {
+			t.Errorf("boot ran after %d lists, want 3", n)
+		}
+	}
+	if err := s.Boot(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(f.verbs(), ","); got != "list,list,list,boot,bootstatus" {
+		t.Errorf("calls = %q", got)
+	}
+
+	s2, _, _ := bootedWithHelper(t)
+	f2 := installFakeBoot(t, "Shutting Down")
+	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+	defer cancel()
+	err := s2.Boot(ctx)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("err = %v, want one wrapping DeadlineExceeded", err)
+	}
+	if n := f2.count("boot"); n != 0 {
+		t.Errorf("boot ran %d times while the simulator was still shutting down", n)
+	}
+	if !s2.BootsOnOpen() {
+		t.Error("BootsOnOpen is false after a probe saw Shutting Down")
+	}
+}
+
+func (f *fakeBoot) nlistNow() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.nlist
+}
+
+func TestBootFallsBackToTheCacheWhenTheProbeFails(t *testing.T) {
+	cases := map[string]func(*fakeBoot){
+		"hook error": func(f *fakeBoot) { f.listErr = errExit },
+		"empty list": func(f *fakeBoot) { f.listOut = func(string) string { return `{"devices":{}}` } },
+		"not json":   func(f *fakeBoot) { f.listOut = func(string) string { return "simctl: something broke" } },
+	}
+	for name, fail := range cases {
+		t.Run(name+"/cached booted", func(t *testing.T) {
+			s, in, launches := bootedWithHelper(t)
+			f := installFakeBoot(t, "Booted")
+			fail(f)
+			var recs []map[string]any
+			s.SetBootHooks(nil, func(r map[string]any) { recs = append(recs, r) })
+			proc, before := helperRunning(in), launchCount(t, launches)
+
+			if err := s.Boot(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if got := f.verbs(); len(got) != 1 || got[0] != "list" {
+				t.Errorf("calls = %q, want one list", got)
+			}
+			if helperRunning(in) != proc || launchCount(t, launches) != before {
+				t.Error("the input helper was touched")
+			}
+			if len(recs) != 1 || recs[0]["action"] != "probe" || recs[0]["error"] == nil {
+				t.Errorf("trace = %v, want one probe record with an error", recs)
+			}
+		})
+		t.Run(name+"/cached down", func(t *testing.T) {
+			s := NewSimulator(SimInfo{UDID: "U1", Name: "iPhone", State: "Shutdown"}, "")
+			f := installFakeBoot(t, "Shutdown")
+			fail(f)
+			if err := s.Boot(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if got := strings.Join(f.verbs(), ","); got != "list,boot,bootstatus" {
+				t.Errorf("calls = %q, want list,boot,bootstatus", got)
+			}
+		})
+	}
+}
+
+func TestBootOfABootingSimulatorSkipsSimctlBoot(t *testing.T) {
+	s := NewSimulator(SimInfo{UDID: "U1", Name: "iPhone", State: "Shutdown"}, "")
+	f := installFakeBoot(t, "Booting")
+	if err := s.Boot(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(f.verbs(), ","); got != "list,bootstatus" {
+		t.Errorf("calls = %q, want list,bootstatus", got)
+	}
+}
+
+func TestSimStateFrom(t *testing.T) {
+	const rt = `"com.apple.CoreSimulator.SimRuntime.iOS-27-0"`
+	dev := func(udid, state string) string { return `{"udid":"` + udid + `","state":"` + state + `"}` }
+	tests := []struct {
+		name, out, want string
+		wantErr         bool
+	}{
+		{"booted", `{"devices":{` + rt + `:[` + dev("U1", "Booted") + `]}}`, "Booted", false},
+		{"shutdown", `{"devices":{` + rt + `:[` + dev("U0", "Booted") + `,` + dev("U1", "Shutdown") + `]}}`, "Shutdown", false},
+		{"shutting down", `{"devices":{` + rt + `:[` + dev("U1", "Shutting Down") + `]}}`, "Shutting Down", false},
+		{"other udid only", `{"devices":{` + rt + `:[` + dev("U0", "Booted") + `]}}`, "", true},
+		{"empty lists", `{"devices":{}}`, "", true},
+		{"no state", `{"devices":{` + rt + `:[{"udid":"U1"}]}}`, "", true},
+		{"noise without braces", "warning\n" + `{"devices":{` + rt + `:[` + dev("U1", "Booted") + `]}}` + "\ntrailing", "Booted", false},
+		{"no json", "boom", "", true},
+	}
+	for _, tt := range tests {
+		got, err := simStateFrom([]byte(tt.out), "U1")
+		if (err != nil) != tt.wantErr || got != tt.want {
+			t.Errorf("%s: got %q, %v; want %q, err=%v", tt.name, got, err, tt.want, tt.wantErr)
+		}
 	}
 }

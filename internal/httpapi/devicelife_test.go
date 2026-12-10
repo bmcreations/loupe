@@ -50,9 +50,22 @@ type lifeTarget struct {
 	entered              chan struct{}
 	// holdBoot, when set, makes Boot signal bootEntered and wait for it.
 	holdBoot, bootEntered chan struct{}
+	// refreshes counts RefreshState calls. refreshDown makes one report the
+	// target as not running, as a listing that was stale does, and bootUp makes
+	// Boot report it running again.
+	refreshes           atomic.Int32
+	refreshDown, bootUp bool
 }
 
 func (l *lifeTarget) BootsOnOpen() bool { return l.boots }
+
+// RefreshState makes lifeTarget a target.StateRefresher.
+func (l *lifeTarget) RefreshState(context.Context) {
+	l.refreshes.Add(1)
+	if l.refreshDown {
+		l.boots = true
+	}
+}
 
 // stuckBootTarget is a lifeTarget whose emulator process is alive but never
 // attached, as a boot adb still calls offline.
@@ -81,6 +94,9 @@ func (l *lifeTarget) ResetState(context.Context) error {
 
 func (l *lifeTarget) Boot(ctx context.Context) error {
 	l.bootCalls.Add(1)
+	if l.bootUp {
+		l.boots = false
+	}
 	if l.holdBoot != nil {
 		l.bootEntered <- struct{}{}
 		<-l.holdBoot
@@ -972,5 +988,66 @@ func TestBootAfterAPersonsShutdownIsThePersonsDespiteAClaim(t *testing.T) {
 	// Any other unattached id is still an agent without a claim.
 	if w := doRecord(s, http.MethodPost, "/api/devices/boot?target=avd:a", map[string]string{HeaderViewer: itoa(vid + 99)}); w.Code != http.StatusConflict {
 		t.Fatalf("stranger's boot = %d %s; want 409", w.Code, w.Body.String())
+	}
+}
+
+// A simulator the 5s listing still calls running, but which was shut down
+// outside loupe, reports as down once the handler refreshes it, so the boot
+// runs in the background for wait=0 and the trace says it was not running.
+func TestBootRefreshesAStaleRunningSimulator(t *testing.T) {
+	t.Run("wait=0", func(t *testing.T) {
+		s, lt := newLifeServer(t, "sim:abc", nil)
+		lt.refreshDown = true // boots is false: the listing says running
+		w := doRecord(s, http.MethodPost, "/api/devices/boot?target=sim:abc&wait=0", nil)
+		if w.Code != http.StatusAccepted {
+			t.Fatalf("boot wait=0 = %d %s; want 202", w.Code, w.Body.String())
+		}
+		deadline := time.Now().Add(2 * time.Second)
+		for lt.bootCalls.Load() == 0 && time.Now().Before(deadline) {
+			time.Sleep(5 * time.Millisecond)
+		}
+		if lt.bootCalls.Load() != 1 || lt.refreshes.Load() != 1 {
+			t.Fatalf("Boot called %d times, RefreshState %d; want 1 and 1", lt.bootCalls.Load(), lt.refreshes.Load())
+		}
+	})
+	t.Run("default wait", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "trace.jsonl")
+		tw, err := trace.Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tw.Close()
+		s, lt := newLifeServer(t, "sim:abc", tw)
+		lt.refreshDown, lt.bootUp = true, true
+		w := doRecord(s, http.MethodPost, "/api/devices/boot?target=sim:abc", nil)
+		if w.Code != http.StatusOK {
+			t.Fatalf("boot = %d %s; want 200", w.Code, w.Body.String())
+		}
+		if lt.bootCalls.Load() != 1 {
+			t.Errorf("Boot called %d times, want 1", lt.bootCalls.Load())
+		}
+		var ti TargetInfo
+		if err := json.Unmarshal(w.Body.Bytes(), &ti); err != nil || ti.BootsOnOpen {
+			t.Errorf("body %s (%v); want bootsOnOpen false", w.Body.String(), err)
+		}
+		rec := lastTraceRecordWithAction(readTraceRecords(t, path), "boot")
+		if rec == nil || rec["wasRunning"] != false {
+			t.Errorf("boot trace = %v; want wasRunning false", rec)
+		}
+	})
+}
+
+// A boot another session's claim refuses costs no probe.
+func TestRefusedBootDoesNotRefresh(t *testing.T) {
+	s, lt := newLifeServer(t, "sim:abc", nil)
+	s.claims = newClaimBook(nil)
+	s.claims.take("sim:abc", "a", "s1", "")
+	b := map[string]string{HeaderAgent: "b", HeaderSession: "s2"}
+	w := doRecord(s, http.MethodPost, "/api/devices/boot?target=sim:abc", b)
+	if w.Code != http.StatusConflict {
+		t.Fatalf("boot = %d %s; want 409", w.Code, w.Body.String())
+	}
+	if lt.refreshes.Load() != 0 || lt.bootCalls.Load() != 0 {
+		t.Errorf("refreshes = %d, boots = %d; want 0 and 0", lt.refreshes.Load(), lt.bootCalls.Load())
 	}
 }

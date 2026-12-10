@@ -127,6 +127,10 @@ type Simulator struct {
 	// Both are guarded by bootMu.
 	slim  func() bool
 	trace func(map[string]any)
+	// probedState is the state RefreshState last read and probedAt when, for
+	// the Boot that follows it (simstate.go). Guarded by bootMu.
+	probedState string
+	probedAt    time.Time
 
 	// panels is the device type's built-in panel count once simcap has
 	// answered it, and 0 before. Two makes it foldable (simposture.go).
@@ -316,20 +320,34 @@ func (s *Simulator) Boot(ctx context.Context) error { return s.ensureBooted(ctx)
 func (s *Simulator) ensureBooted(ctx context.Context) error {
 	s.bootMu.Lock()
 	defer s.bootMu.Unlock()
-	if s.booted.Load() {
+	// The cached flag is up to 5s old, so one probe decides (simstate.go). It
+	// is read first because the probe can demote it.
+	was := s.booted.Load()
+	state := s.liveState(ctx)
+	if was && (state == "Booted" || state == "") {
 		return nil
 	}
+	if state == "Shutting Down" {
+		var err error
+		if state, err = s.settleShutdown(ctx); err != nil {
+			return err
+		}
+	}
 	udid := s.UDID()
-	wanted, slimRec := s.prepareSlim()
-	// "Unable to boot device in current state: Booted" is the listing being
-	// stale, not a failure; bootstatus below settles it either way.
-	if out, err := exec.CommandContext(ctx, "xcrun", "simctl", "boot", udid).CombinedOutput(); err != nil &&
-		!strings.Contains(string(out), "current state: Booted") {
-		return fmt.Errorf("boot %s: %v: %s", s.Label(), err, strings.TrimSpace(string(out)))
+	var wanted []string
+	var slimRec map[string]any
+	if state != "Booted" && state != "Booting" {
+		wanted, slimRec = s.prepareSlim()
+		// "Unable to boot device in current state: Booted" is the listing being
+		// stale, not a failure; bootstatus below settles it either way.
+		if out, err := simctl(ctx, "boot", udid); err != nil &&
+			!strings.Contains(string(out), "current state: Booted") {
+			return fmt.Errorf("boot %s: %v: %s", s.Label(), err, strings.TrimSpace(string(out)))
+		}
 	}
 	// -b boots it if needed and returns once SpringBoard is up, which is
 	// when the framebuffer shows the home screen rather than a boot logo.
-	if out, err := exec.CommandContext(ctx, "xcrun", "simctl", "bootstatus", udid, "-b").CombinedOutput(); err != nil {
+	if out, err := simctl(ctx, "bootstatus", udid, "-b"); err != nil {
 		return fmt.Errorf("wait for %s to boot: %v: %s", s.Label(), err, strings.TrimSpace(string(out)))
 	}
 	s.bootedHere()
