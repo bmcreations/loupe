@@ -1074,7 +1074,7 @@ func (s *Server) endFlag(ctx context.Context, r *http.Request, id uint64) (*Flag
 	var shot []byte
 	var events []FlagEvent
 	truncated := false
-	if t, ok := s.mgr.Target(targetID); ok {
+	if t, ok := s.mgr.TargetContext(ctx, targetID); ok {
 		if r != nil {
 			ctx = s.peerReadCtx(ctx, r, t)
 		}
