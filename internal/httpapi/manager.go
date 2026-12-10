@@ -74,6 +74,10 @@ type Manager struct {
 	rescanSims      func()
 	simRescanAt     time.Time
 	simListRescanAt time.Time
+	// simScanDone is open while a lookup's simctl listing runs and closes
+	// when it ends, so a lookup arriving meanwhile waits for that listing
+	// rather than answering 404 on the stamped throttle.
+	simScanDone chan struct{}
 	// emulatorShutdown is how long one goes unused before it is shut down,
 	// or 0 for never.
 	emulatorShutdown time.Duration
@@ -1764,14 +1768,43 @@ func (m *Manager) SetSimulatorRescan(f func()) {
 }
 
 // RescanSimulators lists simctl for simulators made since the last poll, at
-// most once per simRescanEvery. It reports whether it listed.
+// most once per simRescanEvery. A lookup made while another's listing runs
+// waits for that listing. It reports whether it listed or waited on one.
 func (m *Manager) RescanSimulators() bool {
-	f := m.takeSimRescan(&m.simRescanAt)
-	if f == nil {
+	done := m.joinSimRescan(&m.simRescanAt)
+	if done == nil {
 		return false
 	}
-	f()
+	<-done
 	return true
+}
+
+// joinSimRescan returns the channel that closes when the simctl listing in
+// flight ends, starting one when none is and *at is at least simRescanEvery
+// ago. It returns nil when there is no rescan or *at is too recent. m.mu is
+// not held while simctl runs.
+func (m *Manager) joinSimRescan(at *time.Time) <-chan struct{} {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.simScanDone != nil {
+		return m.simScanDone
+	}
+	if m.rescanSims == nil || time.Since(*at) < simRescanEvery {
+		return nil
+	}
+	*at = time.Now()
+	f, done := m.rescanSims, make(chan struct{})
+	m.simScanDone = done
+	go func() {
+		defer func() {
+			m.mu.Lock()
+			m.simScanDone = nil
+			m.mu.Unlock()
+			close(done)
+		}()
+		f()
+	}()
+	return done
 }
 
 // RescanSimulatorsForList is RescanSimulators for GET /api/targets, on its
