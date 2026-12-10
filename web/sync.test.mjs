@@ -1039,5 +1039,68 @@ await test('no echo: a sibling acting on mirrored input asks sync for nothing', 
   assert.ok(h.mirrors().every((m) => m.pane === 2));
 });
 
+await test('retargeting the source pane starts a fresh tree read, and the old read is dropped', async () => {
+  const hung = deferred();
+  let n = 0;
+  const ui = (target) => (n++ === 0 ? hung.promise : res(200, screen(target)));
+  const h = harness(2, { ui });
+  await ready(h);
+  assert.equal(h.uiFetches, 1);
+  // The drawer retargets the focused pane without a panes change event:
+  // the pointer coming over the canvas is what sync sees next.
+  h.panes[0].targetId = 'emulator-9999';
+  h.sync.hover(h.panes[0], true);
+  await flush();
+  assert.equal(h.uiFetches, 2, 'the new target reads its tree without waiting for the hung one');
+  assert.equal(h.sync._tree().target, 'emulator-9999');
+  hung.resolve(res(200, screen('emulator-5554')));
+  await flush();
+  assert.equal(h.sync._tree().target, 'emulator-9999', 'the old target\'s late answer does not fill the cache');
+});
+
+await test('a button\'s wait for the source press runs from the press, not from the queue head', async () => {
+  // A tap whose call hangs holds the sibling's queue for one call timeout;
+  // the source's press goes through just after the deadline counted from
+  // the press, so the sibling gets no button.
+  const answers = (target, body) => (body.action === 'tap' ? new Promise(() => {}) : res(200, { ok: true }));
+  const h = harness(2, { answers });
+  await ready(h);
+  await tap(h, h.panes[0], 200, 200);
+  const pressed = deferred();
+  h.sync.button(h.panes[0], 'home', pressed.promise);
+  await h.advance(DEFAULTS.callTimeoutMs + 500);
+  pressed.resolve(true);
+  await flush();
+  await h.advance(DEFAULTS.callTimeoutMs * 2);
+  assert.deepEqual(h.inputs().filter((c) => c.body.action === 'button'), []);
+});
+
+await test('a sibling retargeted mid-gesture gets no touch-up on its new target', async () => {
+  const h = harness(2, { answers: () => res(501, {}) });
+  await ready(h);
+  await tap(h, h.panes[0], 200, 200, 900);
+  await flush();
+  assert.deepEqual(h.panes[1].touches.map((x) => x[0]), [ACTION_DOWN]);
+  h.panes[1].targetId = 'emulator-9999';
+  h.sync.panesChanged();
+  await h.advance(1000);
+  assert.deepEqual(h.panes[1].touches.map((x) => x[0]), [ACTION_DOWN], 'long press');
+
+  const g = harness(2);
+  await ready(g);
+  const src = g.panes[0];
+  g.sync.pointer(src, ACTION_DOWN, 0.5, 0.8, g.now);
+  await g.advance(100);
+  g.sync.pointer(src, ACTION_MOVE, 0.5, 0.6, g.now);
+  await g.advance(100);
+  g.sync.pointer(src, ACTION_UP, 0.5, 0.3, g.now);
+  await flush();
+  await g.advance(50);
+  g.panes[1].targetId = 'emulator-9999';
+  g.sync.panesChanged();
+  await g.advance(1000);
+  assert.ok(!g.panes[1].touches.some((x) => x[0] === ACTION_UP), 'swipe');
+});
+
 console.log(failures ? `\n${failures} failing` : '\nall passing');
 process.exit(failures ? 1 : 0);

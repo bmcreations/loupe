@@ -303,7 +303,10 @@ export function mount(deps) {
   const targetFor = (id) => { try { return (deps.targetFor && deps.targetFor(id)) || null; } catch (_) { return null; } };
 
   let on = false;
-  let sourceId = null; // the focused pane when sync last looked
+  // The focused pane and its target when sync last looked: a pane that
+  // changes target is a new source too.
+  let sourceId = null;
+  let sourceTarget = null;
   // The warm source tree: {tree, target, startedAt, doneAt}.
   let entry = null;
   // The source generation: bumped when the source changes, so a read for an
@@ -333,8 +336,27 @@ export function mount(deps) {
     entry = null;
   }
 
+  // checkSource() -> true when the focused pane, or its target, changed
+  // since sync last looked. The drawer retargets the focused pane without a
+  // panes change, so fetchTree checks too.
+  function checkSource() {
+    const f = focused();
+    const fid = f ? f.id : null;
+    const ftarget = f ? f.targetId : null;
+    if (fid === sourceId && ftarget === sourceTarget) return false;
+    sourceId = fid;
+    sourceTarget = ftarget;
+    const s = fid != null ? sibs.get(fid) : null;
+    if (s) { s.q.clear(); sibs.delete(fid); }
+    gesture = null;
+    depth = 0;
+    newSource();
+    return true;
+  }
+
   function fetchTree() {
     if (!on) return;
+    checkSource();
     if (inflight === treeGen) { again = true; return; }
     const p = focused();
     if (!p || !p.targetId) return;
@@ -477,16 +499,18 @@ export function mount(deps) {
     });
   }
 
-  async function tapByPoint(p, a, alive) {
+  // Both lift the finger even when the queue was cleared mid-gesture (a
+  // stuck finger on the sibling is worse than a short press), but only on the
+  // target the gesture started on: after a retarget the pane's connection is
+  // another device's, which never saw the down.
+  async function tapByPoint(p, a, alive, sameTarget) {
     if (!p.sendTouchNorm(ACTION_DOWN, a.nx, a.ny)) return false;
     if (a.kind === 'longPress') await wait(a.ms, alive);
-    // Always release, even when the queue was cleared mid-hold: a stuck
-    // finger on the sibling is worse than a short press.
-    p.sendTouchNorm(ACTION_UP, a.nx, a.ny);
+    if (sameTarget()) p.sendTouchNorm(ACTION_UP, a.nx, a.ny);
     return true;
   }
 
-  async function replay(p, a, alive) {
+  async function replay(p, a, alive, sameTarget) {
     const pts = a.points;
     if (!p.sendTouchNorm(ACTION_DOWN, pts[0].nx, pts[0].ny)) return false;
     let last = pts[0];
@@ -498,7 +522,7 @@ export function mount(deps) {
     }
     const end = alive() ? pts[pts.length - 1] : last;
     if (alive() && pts.length > 1) await wait(end.t - last.t, alive);
-    p.sendTouchNorm(ACTION_UP, end.nx, end.ny);
+    if (sameTarget()) p.sendTouchNorm(ACTION_UP, end.nx, end.ny);
     return true;
   }
 
@@ -508,13 +532,15 @@ export function mount(deps) {
   });
 
   async function runAction(p, s, a, alive) {
-    // A button waits for the source's own press, in its place in the queue,
-    // for one call timeout at most; one the source never pressed is dropped.
-    if (a.pressed && !(await sourcePressed(a.pressed))) return;
+    // A button waits for the source's own press, in its place in the queue;
+    // one the source never pressed is dropped. a.pressed is already bounded
+    // from the press (see button).
+    if (a.pressed && !(await a.pressed)) return;
     // Bound to the target this queue was built for: a pane that changes
     // target gets nothing more from it, under either target or viewer id.
     const targetId = s.targetId;
-    const live = () => on && alive() && p.targetId === targetId;
+    const sameTarget = () => p.targetId === targetId;
+    const live = () => on && alive() && sameTarget();
     if (!live()) return;
     const why = gate(p, targetFor(targetId));
     if (why) { skip(p, s, a, why); return; }
@@ -547,13 +573,13 @@ export function mount(deps) {
           // The gate is read again: the ladder may have taken seconds.
           const again = gate(p, targetFor(targetId));
           if (again) { skip(p, s, a, again); return; }
-          if (!(await tapByPoint(p, a, live))) { noControl(); return; }
+          if (!(await tapByPoint(p, a, live, sameTarget))) { noControl(); return; }
         }
         done(p, s, a, r.via, r.reason);
         return;
       }
       case 'swipe':
-        if (!(await replay(p, a, live))) { noControl(); return; }
+        if (!(await replay(p, a, live, sameTarget))) { noControl(); return; }
         done(p, s, a, 'coords', '');
         return;
       case 'wheel':
@@ -684,11 +710,13 @@ export function mount(deps) {
   // button(src, name, pressed): called at the press, so the button keeps its
   // place among the source's input. pressed, when given, resolves true once
   // the source's own press went through; siblings send nothing before, and
-  // nothing at all when it resolves false.
+  // nothing at all when it resolves false. The one-call-timeout cutoff runs
+  // from the press and is shared by every sibling, so a queue held by an
+  // earlier action cannot extend it.
   const button = guard((src, name, pressed) => {
     if (!on || !src) return;
     sourceInput();
-    enqueue(src, { kind: 'button', at: now(), button: name, pressed });
+    enqueue(src, { kind: 'button', at: now(), button: name, pressed: pressed ? sourcePressed(pressed) : undefined });
   });
 
   function copy(bytes) {
@@ -729,6 +757,7 @@ export function mount(deps) {
     const count = list().length;
     if (on) {
       sourceId = focused() ? focused().id : null;
+      sourceTarget = focused() ? focused().targetId : null;
       newSource();
       report({ event: 'sync-on', count });
       fetchTree();
@@ -752,17 +781,7 @@ export function mount(deps) {
         sibs.delete(id);
       }
     }
-    const f = focused();
-    const fid = f ? f.id : null;
-    if (fid !== sourceId) {
-      sourceId = fid;
-      const s = fid != null ? sibs.get(fid) : null;
-      if (s) { s.q.clear(); sibs.delete(fid); }
-      gesture = null;
-      depth = 0;
-      newSource();
-      fetchTree();
-    }
+    if (checkSource()) fetchTree();
   }
 
   // stateFor(paneId) -> {state, text, tone, title} for the header, or null
