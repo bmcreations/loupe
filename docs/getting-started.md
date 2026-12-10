@@ -139,7 +139,7 @@ Code thread needs to receive flags.
 
 The agent then has tools to list targets, read the UI tree, take
 screenshots, tap, swipe, type, launch apps, read logs and crashes, and
-install APKs. It claims a device before it drives one, and a person's input
+install APKs and iOS builds. It claims a device before it drives one, and a person's input
 on the same device holds the agent off for five seconds. Without MCP, the
 same routes are plain HTTP:
 

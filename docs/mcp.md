@@ -58,8 +58,10 @@ Any other MCP client takes the same command, `~/.local/bin/loupe mcp`, with
 `text` as `/api/logcat` does
 ([agent-api.md](agent-api.md#get-apilogcattargetid)): in Expo Go, where
 `package` narrows only to Expo Go, `tag: "ReactNativeJS"` narrows to the
-app. `install` takes `downgrade` as
-`/api/install` does, and `uninstall` takes `package`; both are Android only. `boot` takes `wait` as `/api/devices/boot` does
+app. `install` takes Android APKs or an `.aab`, and on a `sim:` or `ios:`
+target one `.app` directory (the tool zips it), an `.ipa` or a zipped `.app`,
+and returns the bundle ID as `package`. Its `downgrade`, as `/api/install`
+takes it, and `uninstall`, which takes `package`, are Android only. `boot` takes `wait` as `/api/devices/boot` does
 (`10m`, or `0` to return at once), and `boot_status` reports on a boot still
 running; it reads only and claims nothing.
 
