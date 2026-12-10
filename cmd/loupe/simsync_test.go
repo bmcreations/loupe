@@ -41,3 +41,16 @@ func TestSyncSimulatorsKeepsTheListWhenTheListingFails(t *testing.T) {
 		t.Fatalf("presence %q after a failed listing", p)
 	}
 }
+
+func TestSyncSimulatorsReturnsTheListingError(t *testing.T) {
+	mgr := httpapi.NewManager(target.Options{})
+	boom := errors.New("simctl: timed out")
+	failing := func(context.Context) ([]ios.SimInfo, error) { return nil, boom }
+	if err := syncSimulators(context.Background(), mgr, "simcap", failing); !errors.Is(err, boom) {
+		t.Fatalf("err = %v, want %v", err, boom)
+	}
+	ok := func(context.Context) ([]ios.SimInfo, error) { return []ios.SimInfo{simA}, nil }
+	if err := syncSimulators(context.Background(), mgr, "simcap", ok); err != nil {
+		t.Fatalf("err = %v, want nil", err)
+	}
+}

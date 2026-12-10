@@ -587,8 +587,9 @@ func main() {
 	// Simulators are listed only when simcap is built. A simulator in the
 	// picker that fails every open with "simcap is not built" is a target
 	// the viewer can see and cannot watch, which is worse than its absence.
-	// simcapBin is set only once simctl lists simulators and simcap runs; a
-	// simulator created without both would never reach the picker.
+	// simcapBin is set once simcap runs, whether or not the first simctl
+	// listing worked: the poll registers the simulators when simctl answers,
+	// and a simulator created without simcapBin would never reach the picker.
 	var simcapBin string
 	if !*noSimulators && runtime.GOOS == "darwin" {
 		if bin, err := filepath.Abs(*simcapPath); err != nil {
@@ -1134,8 +1135,9 @@ func settle(fs *flag.FlagSet, path string) (string, config.Config, map[string]bo
 const simulatorPoll = 5 * time.Second
 
 // startSimulators registers what simctl lists now and starts the poll and
-// the lookup rescan. It returns bin once simcap runs and how many simulators
-// it registered.
+// the lookup rescan. It returns bin once simcap runs, whether or not the
+// first listing worked, and how many simulators it registered. A first
+// listing that fails leaves the poll to register them when simctl answers.
 func startSimulators(ctx context.Context, mgr *httpapi.Manager, bin string,
 	check func(context.Context, string) error,
 	list func(context.Context) ([]ios.SimInfo, error),
@@ -1144,26 +1146,59 @@ func startSimulators(ctx context.Context, mgr *httpapi.Manager, bin string,
 		fmt.Printf("simulators: not listed, %v (make simcap)\n", err)
 		return "", 0
 	}
-	sims, err := list(ctx)
+	log := &simListLog{every: every}
+	lctx, cancel := context.WithTimeout(ctx, every)
+	listedAt := time.Now()
+	sims, err := list(lctx)
+	cancel()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "warning: iOS simulator discovery failed: %v\n", err)
-		return "", 0
-	}
-	mgr.SyncSimulators(sims, bin)
-	for _, sim := range sims {
-		fmt.Printf("target: %s (%s, iOS %s, %s)\n", ios.SimulatorID(sim.UDID), sim.Name, sim.OSVersion, sim.State)
+		fmt.Fprintf(os.Stderr, "warning: iOS simulator discovery failed: %v; retrying every %s\n", err, every)
+		log.failing, log.since, log.failed = true, listedAt, 1
+	} else {
+		mgr.SyncSimulatorsAt(listedAt, sims, bin)
+		for _, sim := range sims {
+			fmt.Printf("target: %s (%s, iOS %s, %s)\n", ios.SimulatorID(sim.UDID), sim.Name, sim.OSVersion, sim.State)
+		}
+		registered = len(sims)
 	}
 	// A lookup of a sim: id not listed yet lists simctl once, so
 	// `simctl create` then `boot sim:<udid>` does not wait on the poll.
-	mgr.SetSimulatorRescan(func() { syncSimulators(ctx, mgr, bin, list) })
-	go watchSimulators(ctx, mgr, bin, list, every)
-	return bin, len(sims)
+	mgr.SetSimulatorRescan(func() { _ = syncSimulators(ctx, mgr, bin, list) })
+	go watchSimulators(ctx, mgr, bin, list, every, log)
+	return bin, registered
+}
+
+// simListLog turns a run of listing results into the two lines worth
+// printing: the first failure and the recovery. The poll goroutine owns it;
+// nothing else calls note, so it takes no lock.
+type simListLog struct {
+	every   time.Duration
+	failing bool
+	since   time.Time
+	failed  int
+}
+
+// note takes one listing's result and returns the line to print, or "".
+func (l *simListLog) note(err error, now time.Time) string {
+	switch {
+	case err != nil && !l.failing:
+		l.failing, l.since, l.failed = true, now, 1
+		return fmt.Sprintf("warning: iOS simulator listing failed: %v; retrying every %s", err, l.every)
+	case err != nil:
+		l.failed++
+	case l.failing:
+		n, d := l.failed, now.Sub(l.since).Round(time.Second)
+		l.failing, l.failed = false, 0
+		return fmt.Sprintf("simulators: simctl lists again after %d failed listings (%s)", n, d)
+	}
+	return ""
 }
 
 // watchSimulators keeps the simulators in the target list in step with
 // simctl, so one created, deleted, booted or shut down in Xcode shows up
-// without a restart.
-func watchSimulators(ctx context.Context, mgr *httpapi.Manager, simcap string, list func(context.Context) ([]ios.SimInfo, error), every time.Duration) {
+// without a restart. It prints a line when listings start failing and one
+// when they work again, and none for the failures between.
+func watchSimulators(ctx context.Context, mgr *httpapi.Manager, simcap string, list func(context.Context) ([]ios.SimInfo, error), every time.Duration, log *simListLog) {
 	tick := time.NewTicker(every)
 	defer tick.Stop()
 	for {
@@ -1172,15 +1207,22 @@ func watchSimulators(ctx context.Context, mgr *httpapi.Manager, simcap string, l
 			return
 		case <-tick.C:
 		}
-		syncSimulators(ctx, mgr, simcap, list)
+		err := syncSimulators(ctx, mgr, simcap, list)
+		if ctx.Err() != nil {
+			// A listing cut short by shutdown is not a failure.
+			return
+		}
+		if line := log.note(err, time.Now()); line != "" {
+			fmt.Fprintln(os.Stderr, line)
+		}
 	}
 }
 
 // syncSimulators lists simctl once and applies the listing, for the poll and
 // for a lookup's rescan alike. listedAt is taken before simctl runs, so
 // SyncSimulatorsAt drops a listing older than one already applied and skips a
-// simulator unregistered while it ran.
-func syncSimulators(ctx context.Context, mgr *httpapi.Manager, simcap string, list func(context.Context) ([]ios.SimInfo, error)) {
+// simulator unregistered while it ran. It returns the listing's error.
+func syncSimulators(ctx context.Context, mgr *httpapi.Manager, simcap string, list func(context.Context) ([]ios.SimInfo, error)) error {
 	lctx, cancel := context.WithTimeout(ctx, simulatorPoll)
 	defer cancel()
 	listedAt := time.Now()
@@ -1188,9 +1230,10 @@ func syncSimulators(ctx context.Context, mgr *httpapi.Manager, simcap string, li
 	if err != nil {
 		// A failed listing is not every simulator deleted. Keep the last
 		// one rather than marking them all missing.
-		return
+		return err
 	}
 	mgr.SyncSimulatorsAt(listedAt, sims, simcap)
+	return nil
 }
 
 // iosDevicePoll is how often devicectl is listed. Like simctl it has no

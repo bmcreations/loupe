@@ -124,8 +124,8 @@ type DeviceCreatorConfig struct {
 	// began (Manager.RegisterScanned).
 	RegisterAVDs func(scannedAt time.Time, installed []android.AVD)
 	// Simcap is the built simcap helper. iOS is offered when it is set, which
-	// the caller does only once simctl lists simulators and simcap runs: a new
-	// simulator would not reach the picker otherwise.
+	// the caller does once simcap runs, whether or not simctl has listed
+	// simulators yet: the poll registers them when it answers.
 	Simcap string
 	Trace  func(map[string]any)
 }

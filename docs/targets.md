@@ -133,8 +133,8 @@ installed. Nothing is downloaded.
 - Android is offered when `avdmanager` is found at startup
   (`-android-avdmanager`, then `cmdline-tools/*/bin` in the SDK) and runs.
   Startup runs `avdmanager list device -c` once to check, since avdmanager
-  is a script that starts Java. iOS is offered when `simctl` lists
-  simulators and simcap runs.
+  is a script that starts Java. iOS is offered when simcap runs at
+  startup; while `simctl` is failing it is listed with `os: []`.
 - `/api/avds` and `/api/devices` share one slot. A create on either answers 409
   `creating` while the other runs, and 409 `avdExists` when a device of that
   name exists on that platform.
