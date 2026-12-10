@@ -33,7 +33,7 @@ func (m *Manager) SetClaimed(f func(id string) bool) {
 // WakeEmulator resumes the emulator behind id if it is paused and restarts
 // its idle clock. It does nothing for any other target.
 func (m *Manager) WakeEmulator(ctx context.Context, id string) {
-	t, ok := m.Target(id)
+	t, ok := m.TargetContext(ctx, id)
 	if !ok {
 		return
 	}

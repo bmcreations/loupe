@@ -1159,7 +1159,7 @@ func (s *Server) handleClaims(w http.ResponseWriter, r *http.Request) {
 		// A claim outlives its target when the device goes away under it, so
 		// it can be released without one.
 		if id := r.URL.Query().Get("target"); id != "" {
-			if _, listed := s.mgr.Target(id); !listed {
+			if _, listed := s.mgr.TargetContext(r.Context(), id); !listed {
 				s.releaseClaim(w, r, id)
 				return
 			}
@@ -1311,7 +1311,7 @@ func (s *Server) claimTaken(w http.ResponseWriter, r *http.Request, id string, g
 // and has no claim is 404, as any other call naming it is.
 func (s *Server) releaseClaim(w http.ResponseWriter, r *http.Request, id string) {
 	agent, session := agentName(r.Header.Get(HeaderAgent)), agentName(r.Header.Get(HeaderSession))
-	if _, listed := s.mgr.Target(id); !listed && !s.claims.has(id) {
+	if _, listed := s.mgr.TargetContext(r.Context(), id); !listed && !s.claims.has(id) {
 		writeJSON(w, http.StatusNotFound, ErrorResponse{Error: fmt.Sprintf("no target %q", id)})
 		return
 	}
