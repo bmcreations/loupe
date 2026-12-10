@@ -111,15 +111,19 @@ func (s *Simulator) probeAndApply(ctx context.Context) (string, uint64) {
 // It writes down, never up: Booted from a probe changes nothing. The check and
 // the write share s.mu with Update, so a probe cannot overwrite a newer listing.
 func (s *Simulator) applyState(state string, gen uint64, tookMs int64) bool {
+	in := s.input() // before s.mu: the first call reads the UDID under it
 	s.mu.Lock()
 	if s.gen != gen {
 		s.mu.Unlock()
 		return false
 	}
 	demote := state != "Booted" && s.booted.Load()
+	var stale uint64
 	if demote {
 		s.info.State = state
 		s.booted.Store(false)
+		// Under s.mu, so a booted listing and a helper after this one are newer.
+		stale = in.invalidate()
 	} else if state == "Shutdown" && !s.booted.Load() {
 		// prepareSlim only runs on Shutdown, and a cached Shutting Down would skip it.
 		s.info.State = "Shutdown"
@@ -128,8 +132,8 @@ func (s *Simulator) applyState(state string, gen uint64, tookMs int64) bool {
 	if demote {
 		s.hingeSent.reset()
 		// Async: a swipe in flight holds the helper's lock for seconds, and the
-		// shutdown is already known. A helper started later is spared.
-		s.input().closeAsync()
+		// shutdown is already known. A helper started after the demotion is spared.
+		in.closeBefore(stale)
 		s.emit(map[string]any{
 			"kind": "simulator", "action": "probe", "target": s.ID(),
 			"from": "Booted", "to": state, "tookMs": tookMs,

@@ -3,6 +3,8 @@ package ios
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -543,5 +545,105 @@ func TestAsyncCloseSparesAHelperStartedAfterIt(t *testing.T) {
 	time.Sleep(200 * time.Millisecond)
 	if helperRunning(in) != fresh || fresh == nil {
 		t.Error("the queued close stopped the helper started after the demotion")
+	}
+}
+
+// A booted listing can start a fresh helper after a demotion decided and before
+// its cleanup runs. The cleanup is for the helpers that existed at the decision.
+func TestDemotionCleanupSparesAHelperStartedInTheGap(t *testing.T) {
+	s, in, _ := bootedWithHelper(t)
+	installFakeBoot(t, "Shutdown")
+	in.close() // the old helper is already gone, as after an idle stop
+
+	s.hingeSent.mu.Lock() // holds the demotion between releasing s.mu and its cleanup
+	unlocked := false
+	unlock := func() {
+		if !unlocked {
+			unlocked = true
+			s.hingeSent.mu.Unlock()
+		}
+	}
+	defer unlock()
+	done := make(chan struct{})
+	go func() { s.RefreshState(context.Background()); close(done) }()
+	for end := time.Now().Add(5 * time.Second); s.booted.Load(); time.Sleep(time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatal("the probe never demoted the simulator")
+		}
+	}
+	if _, err := in.do(t.Context(), 0, "button home"); err != nil {
+		t.Fatal(err)
+	}
+	fresh := helperRunning(in)
+	unlock()
+	<-done
+
+	time.Sleep(200 * time.Millisecond)
+	if helperRunning(in) != fresh || fresh == nil {
+		t.Error("the demotion's cleanup stopped a helper started after it decided")
+	}
+}
+
+// A shutdown seen while a helper is still starting reaches that helper: the
+// epoch it is tagged with is the one from before the process started.
+func TestInvalidationDuringHelperStartupReachesTheNewHelper(t *testing.T) {
+	dir := t.TempDir()
+	gate, launches := filepath.Join(dir, "gate"), filepath.Join(dir, "launches")
+	bin := filepath.Join(dir, "simcap")
+	script := "#!/bin/sh\necho x >> \"" + launches + "\"\n" +
+		"while read -r line; do\n" +
+		"  if [ \"$line\" = route ]; then while [ ! -e \"" + gate + "\" ]; do sleep 0.01; done; echo 'ok legacy'; continue; fi\n" +
+		"  echo ok\ndone\n"
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	in := &simInput{bin: bin, udid: "U1"}
+	t.Cleanup(in.close)
+
+	did := make(chan error, 1)
+	go func() { _, err := in.do(context.Background(), 0, "button home"); did <- err }()
+	for end := time.Now().Add(5 * time.Second); launchCount(t, launches) == 0; time.Sleep(time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatal("the helper never started")
+		}
+	}
+	in.closeAsync() // the demotion lands while the helper is still routing
+	if err := os.WriteFile(gate, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-did; err != nil {
+		t.Fatal(err)
+	}
+	waitHelperGone(t, in)
+}
+
+// A booted listing that lands during the probe means the cached flag read
+// before it was stale: Boot must leave the healthy simulator and its helper alone.
+func TestBootSparesAHelperWhenABootedListingLandsDuringTheProbe(t *testing.T) {
+	bin, _, _ := fakeSimcapStale(t, 0)
+	s := NewSimulator(SimInfo{UDID: "U1", Name: "iPhone", State: "Shutdown"}, bin)
+	in := s.input()
+	t.Cleanup(in.close)
+	f := installFakeBoot(t, "Booted")
+	var once sync.Once
+	f.hook = func(verb string) {
+		if verb != "list" {
+			return
+		}
+		once.Do(func() {
+			s.Update(SimInfo{UDID: "U1", Name: "iPhone", State: "Booted"})
+			if _, err := in.do(context.Background(), 0, "button home"); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	if err := s.Boot(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if helperRunning(in) == nil {
+		t.Error("Boot closed the helper of a simulator a newer listing saw booted")
+	}
+	if got := strings.Join(f.verbs(), ","); got != "list,list" {
+		t.Errorf("calls = %q, want list,list (a second probe, no boot)", got)
 	}
 }

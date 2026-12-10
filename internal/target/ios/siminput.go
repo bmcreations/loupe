@@ -47,8 +47,9 @@ type simInput struct {
 	idle *time.Timer
 	// started is when proc was started, for the stale-helper restart bound.
 	started time.Time
-	// epoch counts closeAsync calls. procEpoch is its value when proc started,
-	// guarded by mu, so a queued close spares a helper started after it.
+	// epoch counts invalidations. procEpoch is its value read before proc was
+	// started, guarded by mu, so a queued close stops a helper that began before
+	// the invalidation and spares one that began after it.
 	epoch     atomic.Uint64
 	procEpoch uint64
 
@@ -379,6 +380,9 @@ func (in *simInput) send(ctx context.Context, budget time.Duration, line string)
 				}
 			}
 		}
+		// Read before the process starts: an invalidation during startup must
+		// still reach this helper.
+		epoch := in.epoch.Load()
 		p, err := in.start()
 		if err != nil {
 			return "", err
@@ -396,7 +400,7 @@ func (in *simInput) send(ctx context.Context, budget time.Duration, line string)
 		default:
 			in.viaHub.Store(false)
 		}
-		in.proc, in.started, in.procEpoch = p, time.Now(), in.epoch.Load()
+		in.proc, in.started, in.procEpoch = p, time.Now(), epoch
 	}
 	if in.idle != nil {
 		in.idle.Stop()
@@ -455,11 +459,16 @@ func (in *simInput) close() {
 	}
 }
 
-// closeAsync stops the helper running now without waiting for a command in
-// flight to give up the lock. A helper started after the call is left alone,
-// so a close queued behind a swipe cannot stop the one a boot starts next.
-func (in *simInput) closeAsync() {
-	e := in.epoch.Add(1)
+// invalidate marks every helper started so far as stale and returns the epoch
+// closeBefore takes. A caller that decides a shutdown under its own lock calls
+// this there, so a helper a newer listing starts afterwards is not stale.
+func (in *simInput) invalidate() uint64 { return in.epoch.Add(1) }
+
+// closeBefore stops the helper running now if it began before epoch e, without
+// waiting for a command in flight to give up the lock. A helper started after
+// the invalidation is left alone, so a close queued behind a swipe cannot stop
+// the one a boot starts next.
+func (in *simInput) closeBefore(e uint64) {
 	go func() {
 		in.mu.Lock()
 		defer in.mu.Unlock()
@@ -469,6 +478,9 @@ func (in *simInput) closeAsync() {
 		}
 	}()
 }
+
+// closeAsync invalidates and stops the helper running now.
+func (in *simInput) closeAsync() { in.closeBefore(in.invalidate()) }
 
 // CheckSimcap confirms the simcap at bin has input mode. A build from before
 // it reads -input as nothing and streams video into the reply pipe, and every

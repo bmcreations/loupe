@@ -214,28 +214,49 @@ func (s *Simulator) Info() SimInfo {
 // Update records a fresh listing, so the drawer's "Boots on open" follows a
 // simulator booted or shut down from Xcode.
 func (s *Simulator) Update(info SimInfo) {
+	in := s.input() // before s.mu: the first call reads the UDID under it
+	b := info.Booted()
 	s.mu.Lock()
 	s.info = info
 	s.gen++
+	// The flag moves with the listing count, so a probe cannot apply between
+	// them and be overwritten by an older listing.
+	was := s.booted.Swap(b)
+	var stale uint64
+	if was && !b {
+		stale = in.invalidate()
+	}
 	s.mu.Unlock()
-	s.setBooted(info.Booted())
+	if was != b {
+		s.bootedChanged(b, in, stale)
+	}
 }
 
-// setBooted records whether the simulator is up. A boot or a shutdown
-// leaves the hinge wherever the next boot puts it, so the last angle sent
-// no longer says anything.
+// setBooted records whether the simulator is up.
 func (s *Simulator) setBooted(b bool) {
 	if s.booted.Swap(b) != b {
-		s.hingeSent.reset()
-		if b {
-			s.syncCameraEnvSoon()
-		} else {
-			// simcap's input helper looks up the framebuffer once, so one
-			// that outlives a shutdown reads none after the next boot.
-			// Async because Update holds the manager's lock and close waits
-			// out a command in flight.
-			s.input().closeAsync()
+		in := s.input()
+		var stale uint64
+		if !b {
+			stale = in.invalidate()
 		}
+		s.bootedChanged(b, in, stale)
+	}
+}
+
+// bootedChanged runs after the flag moved. A boot or a shutdown leaves the
+// hinge wherever the next boot puts it, so the last angle sent no longer says
+// anything. stale is the invalidate epoch taken when the flag went down.
+func (s *Simulator) bootedChanged(b bool, in *simInput, stale uint64) {
+	s.hingeSent.reset()
+	if b {
+		s.syncCameraEnvSoon()
+	} else {
+		// simcap's input helper looks up the framebuffer once, so one
+		// that outlives a shutdown reads none after the next boot.
+		// Async because Update holds the manager's lock and close waits
+		// out a command in flight.
+		in.closeBefore(stale)
 	}
 }
 
@@ -328,11 +349,11 @@ func (s *Simulator) Boot(ctx context.Context) error { return s.ensureBooted(ctx)
 func (s *Simulator) ensureBooted(ctx context.Context) error {
 	s.bootMu.Lock()
 	defer s.bootMu.Unlock()
-	// The cached flag is up to 5s old, so one probe decides (simstate.go). It
-	// is read first because the probe can demote it.
-	was := s.booted.Load()
+	// The cached flag is up to 5s old, so one probe decides (simstate.go).
 	state := s.liveState(ctx)
-	if was && (state == "Booted" || state == "") {
+	// Read after the probe: a booted listing that landed during it is newer than
+	// a flag read before, and must not send a healthy simulator down the boot path.
+	if s.booted.Load() && (state == "Booted" || state == "") {
 		return nil
 	}
 	if state == "Shutting Down" {
