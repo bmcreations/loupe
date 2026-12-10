@@ -7,7 +7,8 @@
 // through deps.lib, as app.js hands them over.
 import assert from 'node:assert/strict';
 
-const { createPane } = await import('./pane.js');
+const { createPane, touchPacket, scrollPacket, SYNC_POINTER_ID } = await import('./pane.js');
+const { mount: mountSync } = await import('./sync.js');
 const { installFakeDom, FakeElement, tick } = await import('./fakedom.js');
 const { JitterBuffer, ArrivalJitter } = await import('./jitter.js');
 const { createRotator, closedExhausted, MSG_ROTATE } = await import('./rotate.js');
@@ -112,8 +113,9 @@ function harness({ transportName = 'websocket' } = {}) {
   // make builds a pane. Its control module is control.js's real mount unless
   // modules says otherwise; the rest are fakes logging into moduleCalls.
   const moduleCalls = [];
-  function make(id, targetId, { modules, label } = {}) {
+  function make(id, targetId, { modules, label, hooks = {}, mdeps = {} } = {}) {
     return createPane({
+      ...hooks,
       id, targetId, els: els(), lib, label,
       modules: modules || fakeModules(moduleCalls, { control: mountControl }),
       moduleDeps: {
@@ -127,6 +129,7 @@ function harness({ transportName = 'websocket' } = {}) {
         storage: null,
         onInspectToggle: () => {},
         logIsOpen: () => false,
+        ...mdeps,
       },
       createDecoder: (init) => {
         const d = {
@@ -461,6 +464,102 @@ await test('each pane mounts its own modules into its own host', async () => {
   assert.equal(p3.mods.record.deps.host, p3.els.root, 'record mounts into the pane root');
   assert.equal(p3.mods.record.deps.targetId(), 'sim:B');
   assert.equal(p3.mods.touches.deps.canvas, p3.els.canvas);
+});
+
+// ---- synced input (sync.js) -------------------------------------------------
+
+const bytes = (b) => Array.from(new Uint8Array(b));
+
+await test('touchPacket and scrollPacket are MSG_TOUCH and MSG_SCROLL byte for byte', () => {
+  assert.deepEqual(bytes(touchPacket(2, 0x7fffffff, 540, 1200, 1)), [
+    0x10, 2, 0x7f, 0xff, 0xff, 0xff, 0, 0, 0x02, 0x1c, 0, 0, 0x04, 0xb0, 0xff, 0xff,
+  ]);
+  assert.deepEqual(bytes(touchPacket(0, 3, -1, 7, 0.5)), [
+    0x10, 0, 0, 0, 0, 3, 0xff, 0xff, 0xff, 0xff, 0, 0, 0, 7, 0x80, 0x00,
+  ]);
+  const sc = scrollPacket(10, 20, 0, -1);
+  assert.equal(sc.byteLength, 17);
+  const dv = new DataView(sc);
+  assert.deepEqual([dv.getUint8(0), dv.getInt32(1), dv.getInt32(5), dv.getFloat32(9), dv.getFloat32(13)], [0x12, 10, 20, 0, -1]);
+});
+
+// sized gives the canvas the stream's size and a 108x240 box on the page.
+function sized(pane) {
+  pane.els.canvas.width = 1080;
+  pane.els.canvas.height = 2400;
+  pane.els.canvas._rect = { left: 0, top: 0, width: 108, height: 240 };
+}
+
+await test('sendTouchNorm puts a touch at a relative point under the reserved pointer id', async () => {
+  const h = harness();
+  const seen = [];
+  const pane = h.make('p1', 'emulator-5554', { hooks: { onPointer: (...a) => seen.push(a), onWheel: (...a) => seen.push(a) } });
+  assert.equal(pane.sendTouchNorm(0, 0.5, 0.5), false, 'nothing before a session');
+  const { conn } = await live(h, pane);
+  assert.equal(pane.sendTouchNorm(0, 0.5, 0.25), true);
+  assert.deepEqual(bytes(conn.sent.at(-1)), bytes(touchPacket(0, SYNC_POINTER_ID, 540, 600, 1)));
+  assert.equal(pane.sendTouchNorm(1, 1.5, -1), true, 'clamped to the stream');
+  assert.deepEqual(bytes(conn.sent.at(-1)), bytes(touchPacket(1, SYNC_POINTER_ID, 1080, 0, 1)));
+  assert.equal(pane.sendScrollNorm(0.1, 0.2, 0, 2), true);
+  assert.deepEqual(bytes(conn.sent.at(-1)), bytes(scrollPacket(108, 480, 0, 2)));
+  assert.deepEqual(seen, [], 'injected input calls no hook, so it is never mirrored again');
+});
+
+await test('sendTouchNorm and sendScrollNorm send nothing without control', async () => {
+  const h = harness();
+  const pane = h.make('p1', 'emulator-5554');
+  pane.connect();
+  await tick();
+  h.calls[0].opts.onControl(control(MSG_INIT, { ...INIT, control: false }));
+  assert.equal(pane.sendTouchNorm(0, 0.5, 0.5), false);
+  assert.equal(pane.sendScrollNorm(0.5, 0.5, 0, 1), false);
+  assert.equal(h.calls[0].conn.sent.filter((b) => [0x10, 0x12].includes(new Uint8Array(b)[0])).length, 0);
+});
+
+await test('onPointer and onWheel fire after the send, at a relative point', async () => {
+  const h = harness();
+  const seen = [];
+  let conn = null;
+  const pane = h.make('p1', 'emulator-5554', { hooks: {
+    onPointer: (p, action, nx, ny) => seen.push(['p', action, nx, ny, conn.sent.length]),
+    onWheel: (p, nx, ny, hh, v) => seen.push(['w', nx, ny, hh, v, conn.sent.length]),
+  } });
+  ({ conn } = await live(h, pane));
+  sized(pane);
+  const before = conn.sent.length;
+  touch(pane);
+  pane.els.canvas.dispatch('wheel', { clientX: 54, clientY: 60, deltaX: 0, deltaY: 120, preventDefault() {} });
+  assert.deepEqual(seen, [
+    ['p', 0, 100 / 1080, 200 / 2400, before + 1],
+    ['p', 1, 100 / 1080, 200 / 2400, before + 2],
+    ['w', 0.5, 0.25, -0, -1, before + 3],
+  ]);
+});
+
+await test('source latency: with sync on and every fetch hanging, each MSG_TOUCH goes out in the pointer event', async () => {
+  const h = harness();
+  const never = () => new Promise(() => {});
+  const panes = [];
+  const sync = mountSync({
+    panes: { list: () => panes, focused: () => panes[0] },
+    fetchImpl: never,
+    pickTarget: () => null,
+    treeIsStale: () => false,
+  });
+  const a = h.make('p1', 'emulator-5554', { hooks: { onPointer: (...x) => sync.pointer(...x), onWheel: (...x) => sync.wheel(...x) } });
+  const b = h.make('p2', 'emulator-5556');
+  panes.push(a, b);
+  const { conn } = await live(h, a, 0);
+  await live(h, b, 1);
+  sized(a);
+  assert.equal(sync.setOn(true), true);
+  const canvas = a.els.canvas;
+  canvas.dispatch('pointerdown', { pointerId: 1, clientX: 10, clientY: 20, pressure: 1 });
+  assert.equal(touchesSent(conn), 1, 'down sent in the same task');
+  canvas.dispatch('pointermove', { pointerId: 1, clientX: 30, clientY: 20, pressure: 1, buttons: 1 });
+  assert.equal(touchesSent(conn), 2, 'move sent in the same task');
+  canvas.dispatch('pointerup', { pointerId: 1, clientX: 30, clientY: 20, pressure: 1 });
+  assert.equal(touchesSent(conn), 3, 'up sent in the same task');
 });
 
 if (failures) {

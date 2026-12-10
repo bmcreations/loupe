@@ -218,6 +218,9 @@ export function routeMissing(body) {
 //   takeOver() -- sends MsgTakeOver on the session; throws when it cannot.
 //   onHeldByOther(on) -- optional; called when whether another viewer holds
 //     the device changes (the Tools sheet's Control section follows it).
+//   onAgent(state, name) -- optional; called when the agent's state on the
+//     session ('driving', 'waiting' or 'idle') or its name changes. Synced
+//     input reads it to skip a sibling an agent is using.
 //
 // Optional, and each one off when absent, which is how the tests leave them:
 //   setTimeout, clearTimeout, now -- with them, changes within TOKENS.coalesce
@@ -274,6 +277,15 @@ export function mount(deps) {
     if (on === otherHolds) return;
     otherHolds = on;
     if (deps.onHeldByOther) deps.onHeldByOther(on);
+  }
+
+  // The agent state last told to onAgent, so it fires on a change only.
+  let agentSeen = 'idle\u0000';
+  function setAgent(state, name) {
+    const key = state + '\u0000' + name;
+    if (key === agentSeen) return;
+    agentSeen = key;
+    if (deps.onAgent) deps.onAgent(state, name);
   }
 
   // --- haptics -------------------------------------------------------------
@@ -575,6 +587,7 @@ export function mount(deps) {
   function show(st) {
     last = st;
     setOther(heldByOther(st, self));
+    setAgent(st.agent || 'idle', st.agentName || '');
     refresh();
   }
 
@@ -695,6 +708,7 @@ export function mount(deps) {
       coalesceTimer = null;
       appliedAt = -Infinity;
       setOther(false);
+      setAgent('idle', '');
       want = null;
       if (cur) {
         flush();

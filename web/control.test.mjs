@@ -155,3 +155,17 @@ test('onHeldByOther fires when the answer changes, and drops on clear', () => {
   c.clear();
   assert.deepEqual(seen, [true, false, true, false]);
 });
+
+test('onAgent fires when the agent state or name changes, and goes idle on clear', () => {
+  const seen = [];
+  const c = mount({ doc: fakeDocument, takeOver() {}, onAgent: (state, name) => seen.push(`${state}:${name}`) });
+  c.onInit({ viewer: 3, control: true });
+  c.handleMessage(enc({ held: false, holder: 0, agent: 'idle' }));
+  c.handleMessage(enc({ held: false, holder: 0, agent: 'driving', agentName: 'codex' }));
+  c.handleMessage(enc({ held: true, holder: 4, agent: 'driving', agentName: 'codex' }));
+  c.handleMessage(enc({ held: false, holder: 0, agent: 'waiting', agentName: 'codex' }));
+  c.handleMessage(enc({ held: false, holder: 0, agent: 'waiting', agentName: 'claude' }));
+  c.clear();
+  c.clear();
+  assert.deepEqual(seen, ['driving:codex', 'waiting:codex', 'waiting:claude', 'idle:']);
+});
