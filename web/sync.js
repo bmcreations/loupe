@@ -36,6 +36,10 @@ export const DEFAULTS = {
   settleRefetchMs: 500,
   hoverRefetchMs: 2000,
   maxTreeAgeMs: 5000,
+  // A source tree read that has not answered by then is given up, so the
+  // next read can start. Past the server's own 10 s device deadline
+  // (agentTimeout), so only a connection that never answers hits it.
+  treeTimeoutMs: 11000,
   // One /api/input call; a long press adds its hold.
   callTimeoutMs: 8000,
   queueDepth: 32,
@@ -153,12 +157,15 @@ export function outcome(a) {
 // answer. Rungs: {id}, then {id, text} when the id was ambiguous, then
 // {text}. via 'coords' means the caller sends the relative point; 'failed'
 // means it must send nothing, since the server may already have tapped.
+// post answers null when the caller stopped the action: via 'stopped'.
 export async function ladder(key, post) {
+  const stopped = { via: 'stopped', code: '', reason: '' };
   const failed = (a) => ({ via: 'failed', code: a.code || (a.status ? String(a.status) : 'network'), reason: '' });
   const coords = (reason) => ({ via: 'coords', code: '', reason });
   const label = has(key.label) ? key.label : '';
   if (key.id) {
     const a = await post({ id: key.id });
+    if (!a) return stopped;
     const o = outcome(a);
     if (o === 'ok') return { via: 'id', code: '', reason: '' };
     if (o === 'stop') return failed(a);
@@ -166,6 +173,7 @@ export async function ladder(key, post) {
     if (o === 'ambiguous') {
       if (!label) return coords('ambiguous');
       const b = await post({ id: key.id, text: label });
+      if (!b) return stopped;
       const ob = outcome(b);
       if (ob === 'ok') return { via: 'id+text', code: '', reason: '' };
       if (ob === 'stop') return failed(b);
@@ -176,6 +184,7 @@ export async function ladder(key, post) {
   }
   if (label) {
     const a = await post({ text: label });
+    if (!a) return stopped;
     const o = outcome(a);
     if (o === 'ok') return { via: 'text', code: '', reason: '' };
     if (o === 'stop') return failed(a);
@@ -255,8 +264,10 @@ export function createQueue(depth, run, onDrop) {
         p = Promise.resolve();
       }
       p.catch(() => {}).then(() => {
-        running = false;
+        // Cleared under it: clear() already let a newer action start, and
+        // that one owns running now.
         if (my !== gen) return;
+        running = false;
         if (!items.length) dropped = 0;
         q.pump();
       });
@@ -295,7 +306,10 @@ export function mount(deps) {
   let sourceId = null; // the focused pane when sync last looked
   // The warm source tree: {tree, target, startedAt, doneAt}.
   let entry = null;
-  let inflight = false;
+  // The source generation: bumped when the source changes, so a read for an
+  // old source neither blocks nor lands for the new one.
+  let treeGen = 0;
+  let inflight = -1; // the generation whose read is out, or -1
   let again = false;
   let lastFetchAt = -Infinity;
   let lastInputAt = null;
@@ -313,27 +327,39 @@ export function mount(deps) {
 
   // ---- source tree ----------------------------------------------------------
 
+  function newSource() {
+    treeGen++;
+    again = false;
+    entry = null;
+  }
+
   function fetchTree() {
     if (!on) return;
-    if (inflight) { again = true; return; }
+    if (inflight === treeGen) { again = true; return; }
     const p = focused();
     if (!p || !p.targetId) return;
     const target = p.targetId;
     const startedAt = now();
+    const my = treeGen;
     lastFetchAt = startedAt;
-    inflight = true;
+    inflight = my;
+    const ctl = typeof AbortController === 'function' ? new AbortController() : null;
+    let settled = false;
+    const finish = (tree) => {
+      if (settled) return;
+      settled = true;
+      clearT(timer);
+      if (my !== treeGen) return; // the source changed: this read is not its tree
+      // 501 no inspector, 409 busy (trap 46), a timeout: taps go by coords.
+      entry = tree && tree.nodes ? { tree, target, startedAt, doneAt: now() } : null;
+      inflight = -1;
+      if (again) { again = false; fetchTree(); }
+    };
+    const timer = setT(() => { if (ctl) ctl.abort(); finish(null); }, opts.treeTimeoutMs);
     Promise.resolve()
-      .then(() => deps.fetchImpl(`/api/ui?target=${encodeURIComponent(target)}`))
+      .then(() => deps.fetchImpl(`/api/ui?target=${encodeURIComponent(target)}`, ctl ? { signal: ctl.signal } : undefined))
       .then((r) => (r.ok ? r.json() : null))
-      .then((tree) => {
-        if (tree && tree.nodes) entry = { tree, target, startedAt, doneAt: now() };
-        else entry = null; // 501 no inspector, 409 busy (trap 46): taps go by coords
-      })
-      .catch(() => { entry = null; })
-      .then(() => {
-        inflight = false;
-        if (again) { again = false; fetchTree(); }
-      });
+      .then(finish, () => finish(null));
   }
 
   function sourceInput(t) {
@@ -426,17 +452,18 @@ export function mount(deps) {
     setT(resolve, ms);
   });
 
-  // post(p, body, timeout) -> {status, code}; status 0 for a timeout or a
-  // network error. Each call carries this sibling's own viewer headers.
-  function post(p, body, timeout) {
+  // post(targetId, headers, body, timeout) -> {status, code}; status 0 for a
+  // timeout or a network error. headers are the sibling's own viewer headers,
+  // read when its action started.
+  function post(targetId, headers, body, timeout) {
     return new Promise((resolve) => {
       let settled = false;
       const end = (a) => { if (!settled) { settled = true; resolve(a); } };
       const timer = setT(() => end({ status: 0, code: 'timeout' }), timeout);
       Promise.resolve()
-        .then(() => deps.fetchImpl(`/api/input?target=${encodeURIComponent(p.targetId || '')}`, {
+        .then(() => deps.fetchImpl(`/api/input?target=${encodeURIComponent(targetId || '')}`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json', ...p.viewerHeaders() },
+          headers: { 'Content-Type': 'application/json', ...headers },
           body: JSON.stringify(body),
         }))
         .then(async (r) => {
@@ -475,10 +502,33 @@ export function mount(deps) {
     return true;
   }
 
+  const sourcePressed = (pressed) => new Promise((resolve) => {
+    const timer = setT(() => resolve(false), opts.callTimeoutMs);
+    Promise.resolve(pressed).then((v) => { clearT(timer); resolve(!!v); }, () => { clearT(timer); resolve(false); });
+  });
+
   async function runAction(p, s, a, alive) {
-    if (!on || !alive()) return;
-    const why = gate(p, targetFor(p.targetId));
+    // A button waits for the source's own press, in its place in the queue,
+    // for one call timeout at most; one the source never pressed is dropped.
+    if (a.pressed && !(await sourcePressed(a.pressed))) return;
+    // Bound to the target this queue was built for: a pane that changes
+    // target gets nothing more from it, under either target or viewer id.
+    const targetId = s.targetId;
+    const live = () => on && alive() && p.targetId === targetId;
+    if (!live()) return;
+    const why = gate(p, targetFor(targetId));
     if (why) { skip(p, s, a, why); return; }
+    let headers = {};
+    try { headers = p.viewerHeaders(); } catch (_) {}
+    // call(body, timeout) -> the answer, or null when the action was stopped
+    // or the sibling's gate closed before this call; stop holds the gate.
+    let stop = '';
+    const call = (body, timeout) => {
+      if (!live()) return Promise.resolve(null);
+      const g = gate(p, targetFor(targetId));
+      if (g) { stop = g; return Promise.resolve(null); }
+      return post(targetId, headers, body, timeout);
+    };
     const noControl = () => skip(p, s, a, 'no control');
     switch (a.kind) {
       case 'tap':
@@ -486,23 +536,24 @@ export function mount(deps) {
         let r = { via: 'coords', code: '', reason: a.reason || 'noTree' };
         if (!a.reason) {
           const timeout = opts.callTimeoutMs + (a.kind === 'longPress' ? a.ms : 0);
-          r = await ladder(a.key, (match) => post(p, a.kind === 'longPress'
+          r = await ladder(a.key, (match) => call(a.kind === 'longPress'
             ? { action: 'longPress', match, ms: a.ms }
             : { action: 'tap', match }, timeout));
-          if (!alive()) return;
+          if (!live()) return;
+          if (r.via === 'stopped') { if (stop) skip(p, s, a, stop); return; }
         }
         if (r.via === 'failed') { fail(p, s, a, r.code); return; }
         if (r.via === 'coords') {
           // The gate is read again: the ladder may have taken seconds.
-          const again = gate(p, targetFor(p.targetId));
+          const again = gate(p, targetFor(targetId));
           if (again) { skip(p, s, a, again); return; }
-          if (!(await tapByPoint(p, a, alive))) { noControl(); return; }
+          if (!(await tapByPoint(p, a, live))) { noControl(); return; }
         }
         done(p, s, a, r.via, r.reason);
         return;
       }
       case 'swipe':
-        if (!(await replay(p, a, alive))) { noControl(); return; }
+        if (!(await replay(p, a, live))) { noControl(); return; }
         done(p, s, a, 'coords', '');
         return;
       case 'wheel':
@@ -515,7 +566,7 @@ export function mount(deps) {
         done(p, s, a, 'socket', '');
         return;
       case 'button': {
-        const tgt = targetFor(p.targetId);
+        const tgt = targetFor(targetId);
         const os = (tgt && tgt.os) || '';
         const name = mapButton(a.button, os);
         if (!name) {
@@ -524,8 +575,9 @@ export function mount(deps) {
           setResult(p, s, { text: `no ${label} on ${os === 'ios' ? 'iOS' : os || 'this device'}`, tone: 'warn', title: `This device has no ${label} button` });
           return;
         }
-        const ans = await post(p, { action: 'button', button: name }, opts.callTimeoutMs);
-        if (!alive()) return;
+        const ans = await call({ action: 'button', button: name }, opts.callTimeoutMs);
+        if (!live()) return;
+        if (!ans) { if (stop) skip(p, s, a, stop); return; }
         if (ans.status !== 200) { fail(p, s, a, ans.code || (ans.status ? String(ans.status) : 'network')); return; }
         done(p, s, a, 'button', '');
         return;
@@ -629,10 +681,14 @@ export function mount(deps) {
     enqueue(src, { kind: 'text', at: now(), bytes: copy(bytes) });
   });
 
-  const button = guard((src, name) => {
+  // button(src, name, pressed): called at the press, so the button keeps its
+  // place among the source's input. pressed, when given, resolves true once
+  // the source's own press went through; siblings send nothing before, and
+  // nothing at all when it resolves false.
+  const button = guard((src, name, pressed) => {
     if (!on || !src) return;
     sourceInput();
-    enqueue(src, { kind: 'button', at: now(), button: name });
+    enqueue(src, { kind: 'button', at: now(), button: name, pressed });
   });
 
   function copy(bytes) {
@@ -661,7 +717,7 @@ export function mount(deps) {
     sibs.clear();
     gesture = null;
     depth = 0;
-    entry = null;
+    newSource();
     if (settleTimer != null) { clearT(settleTimer); settleTimer = null; }
   }
 
@@ -673,6 +729,7 @@ export function mount(deps) {
     const count = list().length;
     if (on) {
       sourceId = focused() ? focused().id : null;
+      newSource();
       report({ event: 'sync-on', count });
       fetchTree();
     } else {
@@ -703,7 +760,7 @@ export function mount(deps) {
       if (s) { s.q.clear(); sibs.delete(fid); }
       gesture = null;
       depth = 0;
-      entry = null;
+      newSource();
       fetchTree();
     }
   }

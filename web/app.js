@@ -2135,29 +2135,38 @@ async function pressAndroidKey(keycode) {
 // was in front, and from then on takes a hold back without asking.
 async function pressIOSButton(name) {
   const p = focused();
-  const post = (body) => fetch(`/api/input?target=${encodeURIComponent(p.targetId || '')}`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...p.viewerHeaders() },
-    body: JSON.stringify(body),
-  });
-  let res = await post({ action: 'button', button: name });
-  if (res.status === 409) {
-    const body = await res.clone().json().catch(() => ({}));
-    if (body.code === 'hubHeld') {
-      const ok = await ask({
-        title: 'Xcode\u2019s Device Hub is holding this simulator\u2019s buttons',
-        message: 'Taking them back restarts SpringBoard. The app in front reopens; its other apps close.',
-        actions: [{ id: 'reclaim', label: 'Take back buttons', destructive: true }],
-      }) === 'reclaim';
-      report({ event: 'hub-reclaim', button: name, asked: true, agreed: ok });
-      if (!ok) return;
-      const rc = await post({ action: 'reclaim' });
-      if (!rc.ok) throw new Error(`reclaim: ${rc.status} ${(await rc.text()).trim().slice(0, 120)}`);
-      res = await post({ action: 'button', button: name });
+  // Synced input queues the button now, in its place among this pane's
+  // input, and sends it to the other panes once this press went through.
+  let pressed = () => {};
+  if (sync) sync.button(p, name, new Promise((resolve) => { pressed = resolve; }));
+  let done = false;
+  try {
+    const post = (body) => fetch(`/api/input?target=${encodeURIComponent(p.targetId || '')}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...p.viewerHeaders() },
+      body: JSON.stringify(body),
+    });
+    let res = await post({ action: 'button', button: name });
+    if (res.status === 409) {
+      const body = await res.clone().json().catch(() => ({}));
+      if (body.code === 'hubHeld') {
+        const ok = await ask({
+          title: 'Xcode\u2019s Device Hub is holding this simulator\u2019s buttons',
+          message: 'Taking them back restarts SpringBoard. The app in front reopens; its other apps close.',
+          actions: [{ id: 'reclaim', label: 'Take back buttons', destructive: true }],
+        }) === 'reclaim';
+        report({ event: 'hub-reclaim', button: name, asked: true, agreed: ok });
+        if (!ok) return;
+        const rc = await post({ action: 'reclaim' });
+        if (!rc.ok) throw new Error(`reclaim: ${rc.status} ${(await rc.text()).trim().slice(0, 120)}`);
+        res = await post({ action: 'button', button: name });
+      }
     }
+    if (!res.ok) throw new Error(`button: ${res.status} ${(await res.text()).trim().slice(0, 120)}`);
+    done = true;
+  } finally {
+    pressed(done);
   }
-  if (!res.ok) throw new Error(`button: ${res.status} ${(await res.text()).trim().slice(0, 120)}`);
-  if (sync) sync.button(p, name);
 }
 
 // Tools sheet panels, client Task 9. Each is mounted regardless of whether

@@ -562,6 +562,58 @@ await test('source latency: with sync on and every fetch hanging, each MSG_TOUCH
   assert.equal(touchesSent(conn), 3, 'up sent in the same task');
 });
 
+await test('source latency: with a sibling /api/input and the source /api/ui both hanging, down, move and up still go out in the event', async () => {
+  const h = harness();
+  const { pickTarget, treeIsStale } = await import('./inspect.js');
+  const tree = {
+    target: 'emulator-5554', width: 1080, height: 2400,
+    nodes: [{ id: 'com.a:id/row', clickable: true, bounds: [0, 0, 1080, 2400], children: [{ text: 'Settings', bounds: [0, 0, 1080, 400] }] }],
+  };
+  const fetches = [];
+  let uiReads = 0;
+  const panes = [];
+  const sync = mountSync({
+    panes: { list: () => panes, focused: () => panes[0] },
+    // The first tree read answers so a tap goes by element; every read and
+    // every sibling call after it never does.
+    fetchImpl: (url) => {
+      fetches.push(url);
+      if (url.startsWith('/api/ui') && uiReads++ === 0) return Promise.resolve({ ok: true, status: 200, json: async () => tree });
+      return new Promise(() => {});
+    },
+    pickTarget,
+    treeIsStale,
+    now: () => 0,
+    setTimeout: () => 0,
+    clearTimeout: () => {},
+  });
+  const a = h.make('p1', 'emulator-5554', { hooks: { onPointer: (...x) => sync.pointer(...x), onWheel: (...x) => sync.wheel(...x) } });
+  const b = h.make('p2', 'emulator-5556');
+  panes.push(a, b);
+  const { conn } = await live(h, a, 0);
+  await live(h, b, 1);
+  sized(a);
+  assert.equal(sync.setOn(true), true);
+  await tick();
+  const canvas = a.els.canvas;
+  // A tap: the sibling's /api/input goes out and hangs.
+  canvas.dispatch('pointerdown', { pointerId: 1, clientX: 10, clientY: 20, pressure: 1 });
+  canvas.dispatch('pointerup', { pointerId: 1, clientX: 10, clientY: 20, pressure: 1 });
+  await tick();
+  assert.equal(fetches.filter((u) => u.startsWith('/api/input')).length, 1, 'the sibling call is out');
+  // A tree read that hangs too.
+  sync.hover(a, true);
+  await tick();
+  assert.equal(fetches.filter((u) => u.startsWith('/api/ui')).length, 2, 'the source tree read is out');
+  const before = touchesSent(conn);
+  canvas.dispatch('pointerdown', { pointerId: 1, clientX: 10, clientY: 20, pressure: 1 });
+  assert.equal(touchesSent(conn), before + 1, 'down sent in the same task');
+  canvas.dispatch('pointermove', { pointerId: 1, clientX: 30, clientY: 20, pressure: 1, buttons: 1 });
+  assert.equal(touchesSent(conn), before + 2, 'move sent in the same task');
+  canvas.dispatch('pointerup', { pointerId: 1, clientX: 30, clientY: 20, pressure: 1 });
+  assert.equal(touchesSent(conn), before + 3, 'up sent in the same task');
+});
+
 if (failures) {
   console.log(`\n${failures} failed`);
   process.exit(1);

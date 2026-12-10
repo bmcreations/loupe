@@ -381,6 +381,28 @@ await test('queue: clear stops what is queued and tells the running action', asy
   assert.deepEqual(ran, ['first']);
 });
 
+await test('queue: an action cleared mid-run does not end the one that follows it', async () => {
+  const first = deferred();
+  const second = deferred();
+  const ran = [];
+  const q = createQueue(8, (a) => {
+    ran.push(a.kind);
+    return a.kind === 'first' ? first.promise : a.kind === 'second' ? second.promise : null;
+  });
+  q.push({ kind: 'first' });
+  q.clear();
+  q.push({ kind: 'second' });
+  first.resolve();
+  await flush();
+  assert.equal(q.running, true, 'second still runs');
+  q.push({ kind: 'third' });
+  await flush();
+  assert.deepEqual(ran, ['first', 'second'], 'third waits for second');
+  second.resolve();
+  await flush();
+  assert.deepEqual(ran, ['first', 'second', 'third']);
+});
+
 // ---- mount ----------------------------------------------------------------------
 
 await test('off by default; on needs two panes', async () => {
@@ -682,6 +704,39 @@ await test('a sibling that becomes held while an action waits is skipped', async
   assert.deepEqual(h.mirrors().map((m) => [m.input, m.via]), [['tap', 'id'], ['text', 'skipped']]);
 });
 
+await test('a ladder stopped mid-way sends no further rung', async () => {
+  // Each case: the first rung (by id) is pending, something changes, and
+  // the answer is noMatch, which would otherwise send the label next.
+  for (const change of ['off', 'replace', 'retarget', 'held', 'focus']) {
+    const pending = deferred();
+    const h = harness(3, { answers: () => pending.promise });
+    await ready(h);
+    await tap(h, h.panes[0], 200, 200);
+    // Queued behind the tap: it must not reach a retargeted pane either.
+    h.sync.text(h.panes[0], new Uint8Array([0x16, 0, 0, 0, 1, 97]));
+    await flush();
+    const b = h.panes[1];
+    assert.equal(h.inputs().filter((c) => c.init.headers['X-Loupe-Viewer'] === 'viewer-2').length, 1, change);
+    if (change === 'off') h.sync.setOn(false);
+    if (change === 'replace') { b.targetId = 'emulator-9999'; b.viewerHeaders = () => ({ 'X-Loupe-Viewer': 'viewer-new' }); h.sync.panesChanged(); }
+    // The pane changed target and panesChanged has not run yet.
+    if (change === 'retarget') { b.targetId = 'emulator-9999'; b.viewerHeaders = () => ({ 'X-Loupe-Viewer': 'viewer-new' }); }
+    if (change === 'held') b.heldByOther = true;
+    if (change === 'focus') { h.focus(b); h.sync.panesChanged(); }
+    const before = h.inputs().length;
+    pending.resolve(res(404, { code: 'noMatch' }));
+    await flush();
+    const after = h.inputs().slice(before);
+    assert.equal(after.filter((c) => c.url.includes('emulator-9999') || c.init.headers['X-Loupe-Viewer'] !== 'viewer-3').length, 0, `${change}: ${JSON.stringify(after.map((c) => [c.url, c.body]))}`);
+    assert.equal(b.touches.length, 0, change);
+    if (change !== 'held') assert.equal(b.sent.length, 0, `${change}: queued text`);
+    if (change === 'held') {
+      const m = h.mirrors().find((x) => x.pane === 2);
+      assert.deepEqual([m.via, m.reason], ['skipped', 'held by another viewer']);
+    }
+  }
+});
+
 await test('the gate is read again before a fallback touch', async () => {
   const pending = deferred();
   const h = harness(2, { answers: () => pending.promise });
@@ -865,6 +920,83 @@ await test('input while off does nothing', async () => {
   await flush();
   assert.equal(h.calls.length, 0);
   assert.equal(h.panes[1].sent.length + h.panes[1].touches.length + h.panes[1].scrolls.length, 0);
+});
+
+await test('a hung source tree read does not block the next source, and times out', async () => {
+  // The first /api/ui never answers; every later one does.
+  let n = 0;
+  const ui = (target) => (n++ === 0 ? new Promise(() => {}) : res(200, screen(target)));
+  const h = harness(2, { ui, opts: { treeTimeoutMs: 3000 } });
+  await ready(h);
+  h.focus(h.panes[1]);
+  h.sync.panesChanged();
+  await flush();
+  assert.equal(h.uiFetches, 2, 'the new source reads its own tree at once');
+  assert.equal(h.sync._tree().target, 'emulator-5556');
+
+  // Same source: the hung read ends at the timeout, and the hover that came
+  // in meanwhile reads again.
+  n = 0;
+  const g = harness(2, { ui, opts: { treeTimeoutMs: 3000 } });
+  await ready(g);
+  g.sync.hover(g.panes[0], true);
+  assert.equal(g.uiFetches, 1, 'one read at a time');
+  await g.advance(3001);
+  assert.equal(g.uiFetches, 2);
+  await tap(g, g.panes[0], 200, 200);
+  await flush();
+  assert.equal(g.mirrors()[0].via, 'id');
+});
+
+await test('a button is queued at the press and waits for the source\'s own press', async () => {
+  const TEXT = new Uint8Array([0x16, 0, 0, 0, 1, 97]);
+  const h = harness(3);
+  await ready(h);
+  const pressed = deferred();
+  h.sync.button(h.panes[0], 'home', pressed.promise);
+  h.sync.text(h.panes[0], TEXT);
+  await flush();
+  assert.equal(h.inputs().length, 0, 'no button before the source pressed');
+  assert.equal(h.panes[1].sent.length, 0, 'text waits behind the button');
+  pressed.resolve(true);
+  await flush();
+  assert.deepEqual(h.mirrors().filter((m) => m.pane === 2).map((m) => m.input), ['button', 'text']);
+  assert.equal(h.inputs().length, 2);
+
+  // The source's press failed or was declined: siblings get no button.
+  const d = harness(2);
+  await ready(d);
+  const declined = deferred();
+  d.sync.button(d.panes[0], 'home', declined.promise);
+  d.sync.text(d.panes[0], TEXT);
+  declined.resolve(false);
+  await flush();
+  assert.equal(d.inputs().length, 0);
+  assert.equal(d.panes[1].sent.length, 1);
+
+  // Focus moves to a sibling while the source's call is out: the new
+  // source never gets the old button.
+  const f = harness(3);
+  await ready(f);
+  const slow = deferred();
+  f.sync.button(f.panes[0], 'home', slow.promise);
+  f.focus(f.panes[1]);
+  f.sync.panesChanged();
+  slow.resolve(true);
+  await flush();
+  assert.deepEqual(f.inputs().map((c) => c.init.headers['X-Loupe-Viewer']), ['viewer-3']);
+
+  // A source press that never answers holds the siblings for one call
+  // timeout at most, then the button is dropped and later input goes on.
+  const g = harness(2);
+  await ready(g);
+  g.sync.button(g.panes[0], 'home', new Promise(() => {}));
+  g.sync.text(g.panes[0], TEXT);
+  await g.advance(DEFAULTS.callTimeoutMs - 1);
+  assert.equal(g.panes[1].sent.length, 0);
+  await g.advance(2);
+  assert.equal(g.inputs().length, 0);
+  assert.equal(g.panes[1].sent.length, 1);
 });
 
 await test('source independence: hooks return at once with every fetch hanging, and never throw', async () => {
