@@ -139,3 +139,38 @@ func TestAHungSimctlDoesNotHoldTheTargetList(t *testing.T) {
 		t.Fatalf("GET /api/targets took %v with simctl hung, want about %v", took, simListRescanWait)
 	}
 }
+
+// Two lookups of a just-made simulator at once: the second arrives while the
+// first's listing runs. It waits for that listing rather than answering 404
+// because the throttle was stamped when the listing started.
+func TestASecondLookupWaitsForTheListingInFlight(t *testing.T) {
+	m := NewManager(target.Options{})
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var scans atomic.Int32
+	m.SetSimulatorRescan(func() {
+		if scans.Add(1) == 1 {
+			close(started)
+		}
+		<-release
+		m.SyncSimulatorsAt(time.Now(), []ios.SimInfo{{UDID: "NEW", Name: "New", OSVersion: "27.0", State: "Shutdown"}}, "simcap")
+	})
+	found := make(chan bool, 2)
+	lookup := func() {
+		_, ok := m.Target("sim:NEW")
+		found <- ok
+	}
+	go lookup()
+	<-started
+	go lookup()
+	time.Sleep(100 * time.Millisecond)
+	close(release)
+	for i := 0; i < 2; i++ {
+		if ok := <-found; !ok {
+			t.Fatalf("lookup %d: not found, want both lookups to find sim:NEW", i+1)
+		}
+	}
+	if n := scans.Load(); n != 1 {
+		t.Fatalf("scans %d, want the two lookups to share one listing", n)
+	}
+}
