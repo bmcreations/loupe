@@ -161,13 +161,14 @@ func addZipEntry(zw *zip.Writer, path, name string, fi fs.FileInfo) error {
 		if err != nil {
 			return err
 		}
-		f, err := os.Open(path)
+		f, err := openWalked(path)
 		if err != nil {
 			return err
 		}
 		defer f.Close()
 		// The walk saw a regular file; a build replacing it (or a parent)
-		// with a link since then must not pull in bytes from outside.
+		// with a link or a FIFO since then must not pull in bytes from
+		// outside or block.
 		if ofi, err := f.Stat(); err != nil || !ofi.Mode().IsRegular() || !os.SameFile(fi, ofi) {
 			return fmt.Errorf("%s changed while zipping", path)
 		}
