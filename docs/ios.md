@@ -215,7 +215,12 @@ with 9001, "Remote control requires iOS 27.0".
 
 - **Launch** is `/api/input {"action":"launch"}` through devicectl and takes
   under a second. A bundle the device lacks answers 404 `notInstalled`; any
-  other failure is a 502 with devicectl's words. `args`, `env` and
+  other failure is a 502 with devicectl's words. devicectl sometimes answers
+  the first launch after loupe starts with CoreDeviceError 10004 ("The
+  process identifier of the launched application could not be determined"),
+  about 0.2s in; loupe launches once more with the same arguments and
+  environment, and a second 10004 is the 502, since an app that quits as it
+  starts gets the same answer (`/api/crashes`). `args`, `env` and
   `relaunch` restart a running app with devicectl's `--terminate-existing`,
   under the simulator's limits; `env` may not set `DYLD_INSERT_LIBRARIES`.
 - **Screenshot** is `/api/screenshot` through devicectl, about 0.5s over a
@@ -245,7 +250,14 @@ with 9001, "Remote control requires iOS 27.0".
   app as it was. Signed copies that are gone from the Mac's cache are signed
   again on the next camera call or launch. If the first copy into an ad hoc
   or enterprise build fails, the launch returns the copy's error and the app
-  keeps running, with no `noCameraShim`.
+  keeps running, with no `noCameraShim`. Nothing devicectl reports says which
+  team signed an app (`devicectl device info apps` has no signing field), so
+  an app signed by a team none of this Mac's identities belongs to is found
+  out by launching it: the shim does not load, loupe launches once more
+  after finding the container again, and the answer is `noCameraShim` with
+  the app running without the shim. The shim looks for a phone app's bundle
+  under `/private/var/containers/`, in lower case, as well as a simulator's
+  `Containers/`.
 - **Launch extensions** load into a development-signed app as they do on a
   simulator, with their files copied into the app's container and libraries
   signed for the app's team. Loupe takes the team from its own install of
