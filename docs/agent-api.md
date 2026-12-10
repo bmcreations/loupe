@@ -1984,7 +1984,9 @@ transaction is dropped, which advances `seq` and wakes readers with `null`.
 `GET` on a target loupe doesn't list answers 404 `{"error":"no target \"<id>\""}`,
 the same as every other agent route. On every route, a `sim:` id loupe has
 not listed yet lists simctl once first (at most every 2s), so a simulator
-just made with `simctl create` is found.
+just made with `simctl create` is found. `GET /api/targets` lists simctl
+too, at most every 2s and waiting on it at most 1s, so the new simulator is
+in the list.
 
 ## See also
 
