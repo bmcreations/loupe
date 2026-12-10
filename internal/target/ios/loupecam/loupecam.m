@@ -1158,7 +1158,9 @@ static void LCTick(uint64_t n) {
 // a stale environment must not hand apps a pre-authorized black camera.
 static BOOL LCWanted(void) {
 	NSString *bundle = [[NSBundle mainBundle] bundlePath];
-	if (![bundle hasSuffix:@".app"] || [bundle rangeOfString:@"/Containers/Bundle/Application/"].location == NSNotFound) {
+	// A simulator's apps live under .../Data/Containers/..., a phone's under
+	// /private/var/containers/...: the case differs.
+	if (![bundle hasSuffix:@".app"] || [bundle rangeOfString:@"/Containers/Bundle/Application/" options:NSCaseInsensitiveSearch].location == NSNotFound) {
 		return NO;
 	}
 	// A phone passes the file relative to the app's home, so check it where
