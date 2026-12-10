@@ -367,7 +367,7 @@ the launcher activity is used. On a simulator `package` is the bundle ID and
 | 404 | `notInstalled` | The package is not on the device. |
 | 422 | `noLaunchActivity` | Installed, with no launcher activity. |
 | 404 | `noSuchActivity` | The named activity does not exist. |
-| 422 | `noCameraShim` | A camera image is staged and the app could not load the camera shim (see Camera). On a physical iPhone this includes a Mac with no Apple Development identity for the app's team, or none at all. |
+| 422 | `noCameraShim` | A camera image is staged and the app could not load the camera shim (see Camera). On a physical iPhone this includes a Mac with no Apple Development identity for the app's team, or none at all, and an App Store or other build that is not development-signed. A failed copy of the shim or image into a development-signed app answers with the copy's error instead, and the app keeps running. |
 | 502 | | Any other failure. A shim that could not be built, or that codesign refused to sign, has an error starting "camera shim:". |
 
 A 200 carries `pid`, the app's process ID on the target, when the target can
