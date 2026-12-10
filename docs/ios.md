@@ -98,10 +98,11 @@ second on a busy screen, and 1-4.6s the first time after the input process
 starts. The input process stops after two minutes idle and restarts on the
 next command.
 
-**A Flutter `Semantics` that sets only `identifier` has no id on a
-simulator.** Around an `IconButton` it gives Android a `View` with the id
-(#134), but a simulator's `/api/ui` shows the Button with no id, and `tap id=`
-answers `noMatch`. Flutter's iOS embedding does not make a semantics node an
+**A Flutter `Semantics` that sets only `identifier`, wrapped around a button,
+had no id on a simulator in the build checked (Flutter 3.50.0, debug).**
+Around an `IconButton` it gives Android a `View` with the id (#134), but a
+simulator's `/api/ui` shows the Button with no id, and `tap id=` answers
+`noMatch`. Flutter's iOS embedding does not make a semantics node an
 accessibility element when it carries only an identifier (`SemanticsObject.mm`
 in Flutter 3.50.0), and the simulator's accessibility translator hands simcap
 elements only. On an iPhone 17 simulator with iOS 27.2, simcap's reads did not

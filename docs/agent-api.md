@@ -203,7 +203,7 @@ no id, and `tap id=send` answers `noMatch`. `tap id=` works when the same
 `Semantics` also sets `label` and `button: true` and its child's semantics are
 excluded, when it wraps a `TextField`, or when `MergeSemantics` wraps it.
 `text=Send` finds the button without an id.
-The layouts that were checked are in `docs/ios.md`.
+The layouts that were checked are in [ios.md](ios.md).
 
 The fallback is decided on each dump, which matters to the calls that dump
 more than once:
