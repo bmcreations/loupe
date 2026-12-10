@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"encoding/json"
 	"net/http"
 	"sync/atomic"
 	"testing"
@@ -416,5 +417,136 @@ func TestASecondLookupWaitsForTheListingInFlight(t *testing.T) {
 	}
 	if n := scans.Load(); n != 1 {
 		t.Fatalf("scans %d, want the two lookups to share one listing", n)
+	}
+}
+
+// listsSim reports whether GET /api/targets lists id. Unlike targetRow it
+// may run off the test goroutine.
+func listsSim(s *Server, id string) bool {
+	var list []TargetInfo
+	if json.Unmarshal(do(s, http.MethodGet, "/api/targets", "").Body.Bytes(), &list) != nil {
+		return false
+	}
+	for _, ti := range list {
+		if ti.ID == id {
+			return true
+		}
+	}
+	return false
+}
+
+// Two GET /api/targets at once: the second arrives while the first's listing
+// runs. It waits for that listing, within simListRescanWait, rather than
+// answering without the simulator because the throttle was stamped.
+func TestASecondListingWaitsForTheListingInFlight(t *testing.T) {
+	m := NewManager(target.Options{})
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var scans atomic.Int32
+	m.SetSimulatorRescan(func() {
+		if scans.Add(1) == 1 {
+			close(started)
+		}
+		<-release
+		m.SyncSimulatorsAt(time.Now(), []ios.SimInfo{{UDID: "NEW", Name: "New", OSVersion: "27.0", State: "Shutdown"}}, "simcap")
+	})
+	s := &Server{mgr: m}
+	found := make(chan bool, 2)
+	go func() { found <- listsSim(s, "sim:NEW") }()
+	<-started
+	go func() { found <- listsSim(s, "sim:NEW") }()
+	time.Sleep(100 * time.Millisecond)
+	close(release)
+	for i := 0; i < 2; i++ {
+		if !<-found {
+			t.Fatalf("listing %d: sim:NEW missing, want both listings to show it", i+1)
+		}
+	}
+	if n := scans.Load(); n != 1 {
+		t.Fatalf("scans %d, want the two listings to share one", n)
+	}
+}
+
+// A listing and a lookup never run simctl at once: GET /api/targets during a
+// lookup's listing waits for it, then takes its own turn.
+func TestOneSimctlListingRunsAtATime(t *testing.T) {
+	m := NewManager(target.Options{})
+	started := make(chan struct{}, 2)
+	release := make(chan struct{})
+	var running, most, scans atomic.Int32
+	m.SetSimulatorRescan(func() {
+		n := running.Add(1)
+		defer running.Add(-1)
+		for {
+			if old := most.Load(); n <= old || most.CompareAndSwap(old, n) {
+				break
+			}
+		}
+		scans.Add(1)
+		started <- struct{}{}
+		<-release
+	})
+	s := &Server{mgr: m}
+	lookedUp := make(chan struct{})
+	go func() {
+		defer close(lookedUp)
+		m.Target("sim:NEW")
+	}()
+	<-started
+	listed := make(chan struct{})
+	go func() {
+		defer close(listed)
+		listsSim(s, "sim:NEW")
+	}()
+	time.Sleep(100 * time.Millisecond)
+	if n := most.Load(); n != 1 {
+		t.Fatalf("%d simctl listings ran at once, want 1", n)
+	}
+	close(release)
+	<-lookedUp
+	<-listed
+	if n := scans.Load(); n != 2 {
+		t.Fatalf("scans %d, want the listing to take its own turn after the lookup's", n)
+	}
+	if n := most.Load(); n != 1 {
+		t.Fatalf("%d simctl listings ran at once, want 1", n)
+	}
+}
+
+// A lookup that arrives during the picker's listing waits for it, and when
+// that listing began before the simulator was made, takes its own turn
+// rather than answering 404.
+func TestALookupDuringAListingTakesItsOwnTurn(t *testing.T) {
+	m := NewManager(target.Options{})
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var scans atomic.Int32
+	m.SetSimulatorRescan(func() {
+		sims := []ios.SimInfo{{UDID: "OLD", Name: "Old", OSVersion: "27.0", State: "Shutdown"}}
+		if scans.Add(1) == 1 {
+			close(started)
+			<-release
+		} else {
+			sims = append(sims, ios.SimInfo{UDID: "LATER", Name: "Later", OSVersion: "27.0", State: "Shutdown"})
+		}
+		m.SyncSimulatorsAt(time.Now(), sims, "simcap")
+	})
+	s := &Server{mgr: m}
+	listed := make(chan struct{})
+	go func() {
+		defer close(listed)
+		listsSim(s, "sim:OLD")
+	}()
+	<-started
+	found := make(chan bool, 1)
+	go func() {
+		_, ok := m.Target("sim:LATER")
+		found <- ok
+	}()
+	time.Sleep(100 * time.Millisecond)
+	close(release)
+	<-listed
+	if ok := <-found; !ok || scans.Load() != 2 {
+		t.Fatalf("lookup during a listing: found %v scans %d, want found after its own scan", ok, scans.Load())
 	}
 }
