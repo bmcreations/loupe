@@ -61,8 +61,26 @@ four side by side on docked desktop), `drawer.js` and `targets.js` (device
 picker), `sheet.js` (Tools sheet), `states.js` (Connecting, Reconnecting,
 Can't reach, Can't stream, No devices), `keyboard.js`, `clipboard.js`,
 `record.js`, `inspect.js`, `drop.js` (drop a photo, video or `.apk` on the
-viewer), `control.js` (the agent pill). Every new module must be listed
-in `clientModules` (trap 43).
+viewer), `control.js` (the agent pill), `sync.js` (synced input across
+panes). Every new module must be listed in `clientModules` (trap 43).
+
+**Synced input.** With two or more panes open, Sync input in the overflow
+menu mirrors what happens in the focused pane onto every other pane. The
+focused pane sends as it always does and never waits on its siblings. A tap
+or long press reaches each sibling through `POST /api/input` with a match
+taken from the focused pane's UI tree: the element's id, then id and label,
+then the label alone. It falls back to the relative point, and the sibling's
+header shows "coords", when nothing matches, the label is ambiguous, or the
+tree is more than 5 seconds old or older than the last input. The tree is
+fetched when the pointer enters the pane and again 500 ms after input
+settles. Swipes, wheel scrolls, keys and text go over the sibling's own
+socket. Home, Back, Recents and Lock are one `/api/input` button call by
+name; Recents becomes the App Switcher on iOS, and an iOS sibling gets
+nothing for Back. Each sibling call carries that pane's own `X-Loupe-Viewer`,
+so the human hold applies per device. A sibling that another viewer holds,
+that an agent drives or claims, or that is marked hands off is skipped, and
+its header chip says why. Sync turns itself off when one pane is left, and
+it is not stored across page loads.
 
 ### Transports
 
@@ -327,6 +345,7 @@ on the same timeline.
 | `overlay`, `overlay-action` | Every dead-end or Connecting state shown (`title`, `state`), and a tap on one of its buttons |
 | `ended` | The server ended a target: `target`, `reason` (`shutDown` or `deleted`), `via` (`msg` or `close`) |
 | `pane-open`, `pane-close`, `pane-focus` | Panes on docked desktop; records from a pane carry `pane` and `target` |
+| `sync-on`, `sync-off`, `sync-mirror` | Sync input turned on or off, with `count` panes. One `sync-mirror` per sibling per mirrored action: `input` (`tap`, `longPress`, `swipe`, `wheel`, `key`, `text`, `button`), `via` (`id`, `id+text`, `text`, `coords`, `socket`, `button`, `skipped`, `failed`), `code` and `reason` for a fallback, skip or failure, `ms` from the source input to the sibling's answer, and `treeAgeMs`. The action is `input`, not `kind`, because `/api/log` sets `kind:"client"` |
 | `decode-error` | The decoder's message and whether a config was held, at most once a second. One with `beforeSuspendMs` is the page leaving, not the stream |
 | `sheet-*`, `config-put`, `settings-put`, `inspect-*`, `keyboard-*`, `clipboard-*`, `record-*`, `pip-*`, `newdevice-*` | UI actions, so a tap sits on the same timeline as the frames. Clipboard records carry text length, never the text |
 
