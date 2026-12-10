@@ -70,8 +70,9 @@ focused pane sends as it always does and never waits on its siblings. A tap
 or long press reaches each sibling through `POST /api/input` with a match
 taken from the focused pane's UI tree: the element's id, then id and label,
 then the label alone. It falls back to the relative point, and the sibling's
-header shows "coords", when nothing matches, the label is ambiguous, or the
-tree is more than 5 seconds old or older than the last input. The tree is
+header shows "coords", when nothing matches or the tree is more than 5
+seconds old or older than the last input. An ambiguous label also goes by
+point, and the chip reads "coords (ambiguous)". The tree is
 fetched when the pointer enters the pane and again 500 ms after input
 settles. Swipes, wheel scrolls, keys and text go over the sibling's own
 socket. Home, Back, Recents and Lock are one `/api/input` button call by
