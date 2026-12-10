@@ -153,3 +153,22 @@ func TestWatchSimulatorsLogsOncePerChange(t *testing.T) {
 		t.Fatalf("%d lines, want 2 (none for the cancelled listing):\n%s", n, out)
 	}
 }
+
+// The startup line carries the check's own reason. A timeout is not fixed by
+// rebuilding simcap, so no `(make simcap)` hint follows it.
+func TestStartSimulatorsPrintsTheCheckFailureWithoutARebuildHint(t *testing.T) {
+	ctx := cancelOnCleanup(t)
+	mgr := httpapi.NewManager(target.Options{})
+	check := func(context.Context, string) error {
+		return errors.New("simcap timed out during the startup check (5s)")
+	}
+	var calls atomic.Int32
+	_, out := captureStdout(t, func() int {
+		startSimulators(ctx, mgr, "simcap", check, failFirst(0, &calls), time.Hour)
+		return 0
+	})
+	want := "simulators: not listed, simcap timed out during the startup check (5s)\n"
+	if out != want {
+		t.Fatalf("stdout = %q, want %q", out, want)
+	}
+}

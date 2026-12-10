@@ -1143,7 +1143,7 @@ func startSimulators(ctx context.Context, mgr *httpapi.Manager, bin string,
 	list func(context.Context) ([]ios.SimInfo, error),
 	every time.Duration) (simcap string, registered int) {
 	if err := check(ctx, bin); err != nil {
-		fmt.Printf("simulators: not listed, %v (make simcap)\n", err)
+		fmt.Printf("simulators: not listed, %v\n", err)
 		return "", 0
 	}
 	log := &simListLog{every: every}
