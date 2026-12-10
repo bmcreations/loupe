@@ -165,7 +165,7 @@ func TestASecondLookupWaitsForTheListingInFlight(t *testing.T) {
 	go lookup()
 	<-started
 	go lookup()
-	time.Sleep(100 * time.Millisecond)
+	waitSimScanWaiters(t, m, 2)
 	close(release)
 	for i := 0; i < 2; i++ {
 		if ok := <-found; !ok {
@@ -212,7 +212,7 @@ func TestASecondListingWaitsForTheListingInFlight(t *testing.T) {
 	go func() { found <- listsSim(s, "sim:NEW") }()
 	<-started
 	go func() { found <- listsSim(s, "sim:NEW") }()
-	time.Sleep(100 * time.Millisecond)
+	waitSimScanWaiters(t, m, 2)
 	close(release)
 	for i := 0; i < 2; i++ {
 		if !<-found {
@@ -255,7 +255,7 @@ func TestOneSimctlListingRunsAtATime(t *testing.T) {
 		defer close(listed)
 		listsSim(s, "sim:NEW")
 	}()
-	time.Sleep(100 * time.Millisecond)
+	waitSimScanWaiters(t, m, 2)
 	if n := most.Load(); n != 1 {
 		t.Fatalf("%d simctl listings ran at once, want 1", n)
 	}
@@ -300,7 +300,7 @@ func TestALookupDuringAListingTakesItsOwnTurn(t *testing.T) {
 		_, ok := m.Target("sim:LATER")
 		found <- ok
 	}()
-	time.Sleep(100 * time.Millisecond)
+	waitSimScanWaiters(t, m, 2)
 	close(release)
 	<-listed
 	if ok := <-found; !ok || scans.Load() != 2 {
