@@ -181,7 +181,7 @@ pulses where it last acted for 20 seconds more, then fades.
 
 | `match` field | Meaning |
 |---|---|
-| `id` | Resource id on Android, accessibility identifier on iOS. A bare Android name (`send`) matches any package's `:id/send`. On a simulator, a Flutter id needs more than `identifier` on its `Semantics` (see below). |
+| `id` | Resource id on Android, accessibility identifier on iOS. A bare Android name (`send`) matches any package's `:id/send`. On a simulator, a Flutter id on a `Semantics` around a button needs more than `identifier` (see below). |
 | `text` | The node's text, or the label of a node that has no text (see below). On a simulator a button's label is its `text`. |
 | `desc` | The content description. |
 | `contains` | `true` makes `text` and `desc` case-insensitive substring matches. Otherwise they match exactly. |
