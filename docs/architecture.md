@@ -243,9 +243,11 @@ How it decides:
 
 **A simulator also steps down in size as the rate falls**, because a low rate
 over a large picture comes out as blocks. After each live rate change the size
-is picked from a ladder (native, then 1080, 900, 720, 540) so each pixel gets at
-least 0.07 bits; 540 is the floor. A step up needs 1.5 times the target, and
-the native size returns only at the rate the session opened with. A recording
+is picked from a ladder (`-maxsize` or native, then 1080, 900, 720, 540) so
+each pixel gets at least 0.07 bits; 540 is the floor. A step up needs 1.5 times
+the target. The top rung is held, and regained, at the rate the session opened
+with, whatever the ladder says: `-maxsize 1440` at 4 Mbps is 0.0697 bits a
+pixel, which the ladder alone would step down and never back. A recording
 holds the size, since the MP4 writer ends on a size change. Only simcap
 advertises `resize`, so Android and synthetic are unaffected.
 
