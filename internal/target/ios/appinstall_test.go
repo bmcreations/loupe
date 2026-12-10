@@ -2,8 +2,11 @@ package ios
 
 import (
 	"archive/zip"
+	"bytes"
 	"context"
 	"errors"
+	"hash/crc32"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -330,5 +333,326 @@ func TestInstallErrorNamesAppleDouble(t *testing.T) {
 	ie = &target.InstallError{Code: "simctlInstall", Reason: "This app could not be installed at this time.", Output: "domain=IXUserPresentableErrorDomain"}
 	if got := appleDoubleHint(ie); got.Reason != ie.Reason {
 		t.Errorf("hinted at ._ files on an unrelated refusal: %q", got.Reason)
+	}
+}
+
+// link is a symlink entry: the body is the target.
+func link(name, to string) zipEntry {
+	return zipEntry{name: name, body: to, mode: os.ModeSymlink | 0o777}
+}
+
+func dir(name string) zipEntry { return zipEntry{name: name + "/", mode: os.ModeDir | 0o755} }
+
+// unpackNested unpacks into outer/work, so an escape one or two levels up
+// lands in outer, which the test owns, and not in the shared temp root.
+func unpackNested(t *testing.T, entries []zipEntry) (outer string, err error) {
+	t.Helper()
+	outer = t.TempDir()
+	work := filepath.Join(outer, "work")
+	if err := os.Mkdir(work, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_, err = UnpackApp(writeZip(t, entries), work)
+	return outer, err
+}
+
+func assertOnlyWork(t *testing.T, outer string) {
+	t.Helper()
+	ents, err := os.ReadDir(outer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range ents {
+		if e.Name() != "work" {
+			t.Errorf("%s was written outside the bundle", filepath.Join(outer, e.Name()))
+		}
+	}
+}
+
+// longTarget is a relative link target of n bytes whose every component is
+// short, so it resolves to ENOENT, not ENAMETOOLONG.
+func longTarget(n int) string {
+	return strings.Repeat("a/", n/2) + strings.Repeat("a", n%2)
+}
+
+func setMaxAppBytes(t *testing.T, n int64) {
+	t.Helper()
+	old := maxAppBytes
+	maxAppBytes = n
+	t.Cleanup(func() { maxAppBytes = old })
+}
+
+// diskBytes is the size of every regular file under dir.
+func diskBytes(t *testing.T, dir string) int64 {
+	t.Helper()
+	var n int64
+	filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+		if err == nil && d.Type().IsRegular() {
+			if fi, err := d.Info(); err == nil {
+				n += fi.Size()
+			}
+		}
+		return nil
+	})
+	return n
+}
+
+func TestUnpackIOSAppLinkEscapes(t *testing.T) {
+	plist := zipEntry{name: "Payload/A.app/Info.plist", body: "plist"}
+	cases := map[string]struct {
+		entries []zipEntry
+		want    string
+	}{
+		// a/a is the bundle, so a/a/b is lexically inside it and on disk
+		// is A.app/b -> ../.., which is above the temp dir.
+		"chain through a link to the bundle": {[]zipEntry{
+			plist,
+			link("Payload/A.app/a", "."),
+			link("Payload/A.app/a/a/b", "../.."),
+			{name: "Payload/A.app/b/pwn", body: "owned"},
+		}, "under a link"},
+		// up/../.. is d1 by name and the bundle's parent on disk.
+		"chain through links": {[]zipEntry{
+			plist,
+			dir("Payload/A.app/d1"), dir("Payload/A.app/d1/d2"),
+			link("Payload/A.app/d1/d2/up", ".."),
+			link("Payload/A.app/x", "d1/d2/up/../.."),
+		}, "points out of the bundle"},
+		"file under a link": {[]zipEntry{
+			plist,
+			dir("Payload/A.app/Frameworks"),
+			link("Payload/A.app/d", "Frameworks"),
+			{name: "Payload/A.app/d/x", body: "x"},
+		}, "under a link"},
+		"file over a link": {[]zipEntry{
+			plist,
+			{name: "Payload/A.app/real", body: "orig"},
+			link("Payload/A.app/n", "real"),
+			{name: "Payload/A.app/n", body: "evil"},
+		}, "collides"},
+		"link over a file": {[]zipEntry{
+			plist,
+			{name: "Payload/A.app/n", body: "x"},
+			link("Payload/A.app/n", "elsewhere"),
+		}, "collides"},
+		"link target over 1023 bytes": {[]zipEntry{
+			plist,
+			link("Payload/A.app/l", longTarget(maxLinkTarget+1)),
+		}, "over 1023 bytes"},
+		// The chain from the issue brief: refused at b already.
+		"brief's chain": {[]zipEntry{
+			plist,
+			link("Payload/A.app/a", "b"),
+			link("Payload/A.app/b", "../../escape"),
+			{name: "Payload/A.app/a/pwn", body: "owned"},
+		}, "points out of the bundle"},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			outer, err := unpackNested(t, c.entries)
+			assertOnlyWork(t, outer)
+			if !errors.Is(err, ErrNotIOSApp) || !strings.Contains(err.Error(), c.want) {
+				t.Fatalf("err = %v, want ErrNotIOSApp with %q", err, c.want)
+			}
+		})
+	}
+}
+
+// A file named after a link must not be written through it.
+func TestUnpackIOSAppFileOverLinkLeavesTarget(t *testing.T) {
+	outer, err := unpackNested(t, []zipEntry{
+		{name: "Payload/A.app/Info.plist", body: "plist"},
+		{name: "Payload/A.app/real", body: "orig"},
+		link("Payload/A.app/n", "real"),
+		{name: "Payload/A.app/n", body: "evil"},
+	})
+	if !errors.Is(err, ErrNotIOSApp) {
+		t.Fatalf("err = %v", err)
+	}
+	b, rerr := os.ReadFile(filepath.Join(outer, "work", "A.app", "real"))
+	if rerr != nil || string(b) != "orig" {
+		t.Fatalf("real = %q, %v; want it untouched", b, rerr)
+	}
+}
+
+func TestUnpackIOSAppLongestLink(t *testing.T) {
+	to := longTarget(maxLinkTarget)
+	if len(to) != 1023 {
+		t.Fatalf("fixture is %d bytes", len(to))
+	}
+	app, err := UnpackApp(writeZip(t, []zipEntry{
+		{name: "Payload/A.app/Info.plist", body: "plist"},
+		link("Payload/A.app/l", to),
+	}), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.Readlink(filepath.Join(app, "l")); err != nil || got != to {
+		t.Fatalf("Readlink = %d bytes, %v", len(got), err)
+	}
+}
+
+// A framework's links point at siblings listed later, and one climbs to a
+// folder that holds none of them: all inside the bundle, none refused.
+func TestUnpackIOSAppInternalLinks(t *testing.T) {
+	const fw = "Payload/A.app/Frameworks/Foo.framework/"
+	app, err := UnpackApp(writeZip(t, []zipEntry{
+		{name: "Payload/A.app/Info.plist", body: "plist"},
+		link(fw+"Foo", "Versions/Current/Foo"),
+		link(fw+"Versions/Current", "A"),
+		link(fw+"Resources", "Versions/Current/Resources"),
+		link("Payload/A.app/PlugIns/Share.appex/Shared", "../../Frameworks"),
+		{name: fw + "Versions/A/Foo", body: "binary", mode: 0o755},
+	}), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for l, want := range map[string]string{
+		"Frameworks/Foo.framework/Foo":              "Versions/Current/Foo",
+		"Frameworks/Foo.framework/Versions/Current": "A",
+		"Frameworks/Foo.framework/Resources":        "Versions/Current/Resources",
+		"PlugIns/Share.appex/Shared":                "../../Frameworks",
+	} {
+		if got, err := os.Readlink(filepath.Join(app, l)); err != nil || got != want {
+			t.Errorf("Readlink(%s) = %q, %v; want %q", l, got, err, want)
+		}
+	}
+	through := filepath.Join(app, "Frameworks", "Foo.framework", "Foo")
+	if b, err := os.ReadFile(through); err != nil || string(b) != "binary" {
+		t.Errorf("read through the link = %q, %v", b, err)
+	}
+	if st, err := os.Stat(through); err != nil || st.Mode()&0o111 == 0 {
+		t.Errorf("binary lost its executable bit: %v %v", st, err)
+	}
+}
+
+func TestUnpackIOSAppDanglingLinkAndRepeatedFile(t *testing.T) {
+	app, err := UnpackApp(writeZip(t, []zipEntry{
+		{name: "Payload/A.app/Info.plist", body: "one"},
+		link("Payload/A.app/Gone", "Missing/x"),
+		{name: "Payload/A.app/Info.plist", body: "two"},
+	}), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b, err := os.ReadFile(filepath.Join(app, "Info.plist")); err != nil || string(b) != "two" {
+		t.Fatalf("Info.plist = %q, %v; want the last one", b, err)
+	}
+	if _, err := os.Lstat(filepath.Join(app, "Gone")); err != nil {
+		t.Fatalf("dangling link not kept: %v", err)
+	}
+}
+
+func TestUnpackIOSAppSizeCap(t *testing.T) {
+	setMaxAppBytes(t, 1024)
+	plist := zipEntry{name: "Payload/A.app/Info.plist"}
+	cases := map[string][]zipEntry{
+		"one entry": {plist, {name: "Payload/A.app/big", body: strings.Repeat("x", 4096)}},
+		"two entries": {plist,
+			{name: "Payload/A.app/a", body: strings.Repeat("x", 600)},
+			{name: "Payload/A.app/b", body: strings.Repeat("x", 600)}},
+	}
+	for name, entries := range cases {
+		t.Run(name, func(t *testing.T) {
+			d := t.TempDir()
+			_, err := UnpackApp(writeZip(t, entries), d)
+			if !errors.Is(err, ErrAppTooLarge) || errors.Is(err, ErrNotIOSApp) {
+				t.Fatalf("err = %v, want ErrAppTooLarge alone", err)
+			}
+			if n := diskBytes(t, d); n > 1025 {
+				t.Errorf("%d bytes on disk", n)
+			}
+		})
+	}
+}
+
+// writeLyingZip is a zip whose entries declare 1<<63 bytes and hold n real
+// ones: Go opens it, and its sizes sum to 0 in a uint64.
+func writeLyingZip(t *testing.T, names []string, n int) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "lying.zip")
+	f, err := os.Create(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zw := zip.NewWriter(f)
+	body := bytes.Repeat([]byte("x"), n)
+	for _, name := range names {
+		w, err := zw.CreateRaw(&zip.FileHeader{
+			Name: name, Method: zip.Store, CRC32: crc32.ChecksumIEEE(body),
+			CompressedSize64: uint64(n), UncompressedSize64: 1 << 63,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write(body); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	return p
+}
+
+func TestUnpackIOSAppSizeCapLyingHeaders(t *testing.T) {
+	setMaxAppBytes(t, 1024)
+	d := t.TempDir()
+	_, err := UnpackApp(writeLyingZip(t, []string{"Payload/A.app/Info.plist", "Payload/A.app/big"}, 2048), d)
+	if !errors.Is(err, ErrAppTooLarge) {
+		t.Fatalf("err = %v, want ErrAppTooLarge", err)
+	}
+	if n := diskBytes(t, d); n > 1025 {
+		t.Errorf("%d bytes on disk", n)
+	}
+}
+
+func TestCopyCapped(t *testing.T) {
+	left := int64(1024)
+	var out bytes.Buffer
+	err := copyCapped(&out, bytes.NewReader(make([]byte, 2000)), &left)
+	if !errors.Is(err, ErrAppTooLarge) || out.Len() != 1025 {
+		t.Fatalf("err = %v, wrote %d; want ErrAppTooLarge after 1025", err, out.Len())
+	}
+	out.Reset()
+	if err := copyCapped(&out, bytes.NewReader(make([]byte, 10)), &left); !errors.Is(err, ErrAppTooLarge) {
+		t.Fatalf("on a spent budget: err = %v, wrote %d", err, out.Len())
+	}
+
+	left = 1024
+	out.Reset()
+	if err := copyCapped(&out, bytes.NewReader(make([]byte, 1024)), &left); err != nil || left != 0 {
+		t.Fatalf("exactly the budget: err = %v, left %d", err, left)
+	}
+}
+
+// The cap is on the bundle: a big file outside it is skipped, not counted.
+func TestUnpackIOSAppSizeCapCountsTheBundle(t *testing.T) {
+	setMaxAppBytes(t, 1024)
+	_, err := UnpackApp(writeZip(t, []zipEntry{
+		{name: "Payload/A.app/Info.plist", body: strings.Repeat("p", 24)},
+		{name: "Payload/A.app/A", body: strings.Repeat("x", 1000), mode: 0o755},
+		{name: "Symbols/x", body: strings.Repeat("x", 4096)},
+	}), t.TempDir())
+	if err != nil {
+		t.Fatalf("exactly the cap: %v", err)
+	}
+}
+
+func TestInstallAppRefusesOverCap(t *testing.T) {
+	setMaxAppBytes(t, 1024)
+	defer func(f func(context.Context, string) (string, error)) { appBundleID = f }(appBundleID)
+	appBundleID = func(context.Context, string) (string, error) { return "dev.bmcreations.tiny", nil }
+	defer func(f func(context.Context, string, string) ([]byte, error)) { simctlInstall = f }(simctlInstall)
+	ran := false
+	simctlInstall = func(context.Context, string, string) ([]byte, error) { ran = true; return nil, nil }
+	s := &Simulator{info: SimInfo{UDID: "INSTALL-TEST-UDID"}}
+	_, err := s.InstallApp(context.Background(), writeZip(t, []zipEntry{
+		{name: "Tiny.app/Info.plist", body: "plist"},
+		{name: "Tiny.app/Tiny", body: strings.Repeat("x", 4096), mode: 0o755},
+	}))
+	if !errors.Is(err, ErrAppTooLarge) || ran {
+		t.Fatalf("err = %v, simctl ran = %v", err, ran)
 	}
 }

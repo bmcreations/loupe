@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -23,11 +25,33 @@ var ErrNotIOSApp = errors.New("not an iOS app")
 // thousand; this only stops a zip bomb of empty entries.
 const maxAppEntries = 200_000
 
+// ErrAppTooLarge is an app that unpacks to more than maxAppBytes. It is not
+// an ErrNotIOSApp: the archive may well be an app.
+var ErrAppTooLarge = fmt.Errorf("app is too large: unpacks to over %d bytes", int64(appBytesCap))
+
+// appBytesCap is the most one unpack writes. A real debug simulator build
+// is 0.5 GB; at the 3.65:1 such a build zips to, a full maxInstallBytes
+// upload unpacks to 3.65 GiB, so this refuses nothing that fits the upload.
+const appBytesCap = 4 << 30
+
+// maxAppBytes is the bytes one unpack may write in all. A var so a test can
+// shrink it.
+var maxAppBytes int64 = appBytesCap
+
+// maxLinkTarget is the longest link target symlink(2) takes.
+const maxLinkTarget = 1023
+
 // UnpackApp extracts the one .app bundle in archive into dir and returns
 // its path. The bundle is either Payload/Name.app, as in an .ipa, or a
 // Name.app at the top, as Finder zips one. Entries outside the bundle, and
-// macOS's own (macMetadata), are skipped; an entry that would land outside dir, or a symlink that points
-// out of the bundle, fails the whole unpack.
+// macOS's own (macMetadata), are skipped.
+//
+// Every write goes through an os.Root on the bundle, so no entry, whatever
+// links came before it, writes outside it. Past that, the unpack fails with
+// ErrNotIOSApp for an entry that lands outside the bundle, is stored under
+// a link or collides with another, and for a link that resolves out of the
+// bundle once all entries are in; and with ErrAppTooLarge for an archive
+// that writes more than maxAppBytes.
 func UnpackApp(archive, dir string) (string, error) {
 	zr, err := zip.OpenReader(archive)
 	if err != nil {
@@ -39,6 +63,7 @@ func UnpackApp(archive, dir string) (string, error) {
 	}
 
 	bundle := ""
+	var declared uint64
 	for _, f := range zr.File {
 		b, ok := appRoot(f.Name)
 		if !ok {
@@ -48,12 +73,31 @@ func UnpackApp(archive, dir string) (string, error) {
 			return "", fmt.Errorf("%w: more than one app (%s and %s)", ErrNotIOSApp, bundle, b)
 		}
 		bundle = b
+		// Saturating: two entries declaring 1<<63 sum to 0 in a uint64.
+		if declared += f.UncompressedSize64; declared < f.UncompressedSize64 {
+			declared = math.MaxUint64
+		}
 	}
 	if bundle == "" {
 		return "", fmt.Errorf("%w: no .app in the archive", ErrNotIOSApp)
 	}
+	// An early exit, so an honest oversized app touches no disk. A header
+	// can lie low, so the limit is the bytes written, in copyCapped.
+	if declared > uint64(maxAppBytes) {
+		return "", ErrAppTooLarge
+	}
 
 	root := filepath.Join(dir, filepath.Base(bundle))
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		return "", err
+	}
+	rt, err := os.OpenRoot(root)
+	if err != nil {
+		return "", err
+	}
+	defer rt.Close()
+
+	left := maxAppBytes
 	for _, f := range zr.File {
 		name := filepath.ToSlash(f.Name)
 		if name != bundle+"/" && !strings.HasPrefix(name, bundle+"/") || macMetadata(name) {
@@ -64,11 +108,19 @@ func UnpackApp(archive, dir string) (string, error) {
 		if !within(root, dst) {
 			return "", fmt.Errorf("%w: %s lands outside the bundle", ErrNotIOSApp, f.Name)
 		}
-		if err := unpackEntry(f, root, dst); err != nil {
+		// The cleaned name, so an "x/../y" is the "y" it was before.
+		rel, _ = filepath.Rel(root, dst)
+		if rel == "." {
+			continue
+		}
+		if err := unpackEntry(rt, f, root, rel, &left); err != nil {
 			return "", err
 		}
 	}
-	if _, err := os.Stat(filepath.Join(root, "Info.plist")); err != nil {
+	if err := checkLinks(rt); err != nil {
+		return "", err
+	}
+	if _, err := rt.Stat("Info.plist"); err != nil {
 		return "", fmt.Errorf("%w: %s has no Info.plist", ErrNotIOSApp, filepath.Base(bundle))
 	}
 	return root, nil
@@ -110,34 +162,66 @@ func within(root, p string) bool {
 	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
-// unpackEntry writes one entry, keeping its executable bit: a bundle's main
-// binary is refused without it. A symlink is kept as one, since frameworks
-// may carry them, as long as it resolves inside the bundle.
-func unpackEntry(f *zip.File, root, dst string) error {
+// unpackEntry writes one entry at rel, a cleaned path under root, keeping
+// its executable bit: a bundle's main binary is refused without it. A
+// symlink is kept as one, since frameworks may carry them, as long as it
+// resolves inside the bundle.
+//
+// Every path goes through rt, which refuses one that leaves the bundle, but
+// not by an error loupe can tell from a failed write. So the parents are
+// checked first, and each must be a directory this unpack made: an entry
+// stored under a link is refused, however the link ends up resolving.
+func unpackEntry(rt *os.Root, f *zip.File, root, rel string, left *int64) error {
 	mode := f.Mode()
+	parts := strings.Split(filepath.ToSlash(rel), "/")
+	last := len(parts) - 1
+	if mode.IsDir() {
+		last = len(parts)
+	}
+	for i := 1; i <= last; i++ {
+		if err := ensureDir(rt, filepath.Join(parts[:i]...), f.Name); err != nil {
+			return err
+		}
+	}
 	switch {
 	case mode.IsDir():
-		return os.MkdirAll(dst, 0o755)
+		return nil
 	case mode&os.ModeSymlink != 0:
 		rc, err := f.Open()
 		if err != nil {
 			return err
 		}
-		linkTo, err := io.ReadAll(io.LimitReader(rc, 4096))
+		linkTo, err := io.ReadAll(io.LimitReader(rc, maxLinkTarget+1))
 		rc.Close()
 		if err != nil {
 			return err
 		}
+		if len(linkTo) > maxLinkTarget {
+			return fmt.Errorf("%w: link %s has a target over %d bytes", ErrNotIOSApp, f.Name, maxLinkTarget)
+		}
 		link := string(linkTo)
-		if filepath.IsAbs(link) || !within(root, filepath.Join(filepath.Dir(dst), link)) {
+		if filepath.IsAbs(link) || !within(root, filepath.Join(filepath.Dir(filepath.Join(root, rel)), link)) {
 			return fmt.Errorf("%w: link %s points out of the bundle", ErrNotIOSApp, f.Name)
 		}
-		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		if err := rt.Symlink(link, rel); err != nil {
+			if errors.Is(err, fs.ErrExist) {
+				return fmt.Errorf("%w: %s collides with another entry", ErrNotIOSApp, f.Name)
+			}
 			return err
 		}
-		return os.Symlink(link, dst)
+		return nil
 	}
-	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+	// A regular file earlier in the archive under this name is replaced, as
+	// it was when this truncated it. A link or a directory is not: writing
+	// would follow the link, or fail.
+	switch fi, err := rt.Lstat(rel); {
+	case err == nil && fi.Mode().IsRegular():
+		if err := rt.Remove(rel); err != nil {
+			return err
+		}
+	case err == nil:
+		return fmt.Errorf("%w: %s collides with another entry", ErrNotIOSApp, f.Name)
+	case !errors.Is(err, fs.ErrNotExist):
 		return err
 	}
 	rc, err := f.Open()
@@ -149,15 +233,72 @@ func unpackEntry(f *zip.File, root, dst string) error {
 	if mode&0o111 != 0 {
 		perm = 0o755
 	}
-	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, perm)
+	// O_EXCL, so the last element is never followed either.
+	out, err := rt.OpenFile(rel, os.O_CREATE|os.O_WRONLY|os.O_EXCL, perm)
 	if err != nil {
 		return err
 	}
-	if _, err := io.Copy(out, rc); err != nil {
+	if err := copyCapped(out, rc, left); err != nil {
 		out.Close()
 		return err
 	}
 	return out.Close()
+}
+
+// ensureDir makes the directory p under rt, or checks it is one. A link in
+// its place is refused whatever it points at: it is why an entry that
+// follows would write through it.
+func ensureDir(rt *os.Root, p, entry string) error {
+	fi, err := rt.Lstat(p)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return rt.Mkdir(p, 0o755)
+	case err != nil:
+		return err
+	case fi.Mode()&fs.ModeSymlink != 0:
+		return fmt.Errorf("%w: %s is under a link", ErrNotIOSApp, entry)
+	case !fi.IsDir():
+		return fmt.Errorf("%w: %s collides with another entry", ErrNotIOSApp, entry)
+	}
+	return nil
+}
+
+// checkLinks resolves every link in the unpacked tree through rt. The name
+// check on each link cannot see one that climbs back through other links
+// (d/up -> .., then x -> d/up/../..), so this does, once all are in. A link
+// to something the archive did not hold is fine: frameworks list a link
+// before its target, and a build may carry one that dangles. One that
+// escapes, or loops, is not.
+func checkLinks(rt *os.Root) error {
+	return fs.WalkDir(rt.FS(), ".", func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.Type()&fs.ModeSymlink == 0 {
+			return nil
+		}
+		if _, err := rt.Stat(filepath.FromSlash(p)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("%w: link %s points out of the bundle", ErrNotIOSApp, p)
+		}
+		return nil
+	})
+}
+
+// copyCapped copies src to dst out of the budget *left, which it spends:
+// one budget covers a whole unpack, so many small entries add up. It reads
+// one byte past the budget, which is how it tells a source that is over
+// from one that is exactly on it, and returns ErrAppTooLarge once the
+// budget is below zero.
+func copyCapped(dst io.Writer, src io.Reader, left *int64) error {
+	n, err := io.Copy(dst, io.LimitReader(src, *left+1))
+	*left -= n
+	if err != nil {
+		return err
+	}
+	if *left < 0 {
+		return ErrAppTooLarge
+	}
+	return nil
 }
 
 // AppBundleID reads CFBundleIdentifier out of an unpacked bundle, for a

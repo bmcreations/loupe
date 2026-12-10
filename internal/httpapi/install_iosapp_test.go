@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/bmcreations/loupe/internal/target"
+	"github.com/bmcreations/loupe/internal/target/ios"
 )
 
 // iosTarget is an AppInstaller with canned answers, standing in for a
@@ -60,7 +61,8 @@ func TestInstallIOSRefusals(t *testing.T) {
 		code string
 	}{
 		"not a zip":   {body: "hello", want: http.StatusBadRequest},
-		"not an app":  {body: ipa, err: fmt.Errorf("%w: no .app in the archive", target.ErrNotIOSApp), want: http.StatusBadRequest},
+		"not an app":  {body: ipa, err: fmt.Errorf("%w: no .app in the archive", ios.ErrNotIOSApp), want: http.StatusBadRequest},
+		"too large":   {body: ipa, err: fmt.Errorf("unpack: %w", ios.ErrAppTooLarge), want: http.StatusRequestEntityTooLarge},
 		"refused":     {body: ipa, err: &target.InstallError{Code: "com.apple.dt.CoreDeviceError 3000", Reason: "not a valid bundle"}, want: http.StatusUnprocessableEntity, code: "com.apple.dt.CoreDeviceError 3000"},
 		"never asked": {body: ipa, err: fmt.Errorf("devicectl install: exit status 72"), want: http.StatusBadGateway},
 	}
