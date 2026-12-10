@@ -128,7 +128,9 @@ func (s *Server) claimHolderKey(id string) (string, bool) {
 func (s *Server) restoreSettings(id string, e *settingsEntry) {
 	rec := map[string]any{"action": "settingsRestore", "target": id, "holder": e.holder}
 	defer func() { s.trace.Record(rec) }()
-	t, listed := s.mgr.Target(id)
+	// Not Target: id's ledger lock is held, and a sim: id that is gone would
+	// list simctl, up to 5s, before answering.
+	t, listed := s.mgr.RegisteredTarget(id)
 	ds, ok := t.(target.DeviceSettings)
 	if !listed || !ok {
 		rec["err"] = "the target is gone"

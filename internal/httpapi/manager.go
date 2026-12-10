@@ -1615,10 +1615,7 @@ func (m *Manager) Info(ctx context.Context, id string) (TargetInfo, bool) {
 // rather than returning a nil interface, because a nil target.Target inside a
 // non-nil interface value is not nil and the caller's check would pass.
 func (m *Manager) Target(id string) (target.Target, bool) {
-	m.mu.Lock()
-	t, ok := m.targets[m.canonical(id)]
-	m.mu.Unlock()
-	if ok {
+	if t, ok := m.RegisteredTarget(id); ok {
 		return t, true
 	}
 	rescanned := false
@@ -1628,12 +1625,10 @@ func (m *Manager) Target(id string) (target.Target, bool) {
 	case strings.HasPrefix(id, "sim:"):
 		rescanned = m.RescanSimulators()
 	}
-	if rescanned {
-		m.mu.Lock()
-		defer m.mu.Unlock()
-		t, ok = m.targets[m.canonical(id)]
+	if !rescanned {
+		return nil, false
 	}
-	return t, ok
+	return m.RegisteredTarget(id)
 }
 
 // Registered reports whether id is a registered target. Unlike Target it
@@ -1643,6 +1638,15 @@ func (m *Manager) Registered(id string) bool {
 	defer m.mu.Unlock()
 	_, ok := m.targets[m.canonical(id)]
 	return ok
+}
+
+// RegisteredTarget is Target without the rescan: it never reads the AVD
+// directory or lists simctl, so a caller holding a lock may call it.
+func (m *Manager) RegisteredTarget(id string) (target.Target, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	t, ok := m.targets[m.canonical(id)]
+	return t, ok
 }
 
 // avdRescanEvery bounds how often an unknown avd: id or a listing triggers a
