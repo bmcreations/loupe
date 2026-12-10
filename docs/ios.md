@@ -51,7 +51,8 @@ and simcap has only been run against iPhones.
   and on a throttle of its own, and waits on it at most 1s, so the new
   simulator is in the list as well. One of these listings runs at a time,
   apart from the 5s poll: a call or list that arrives while one runs waits for
-  it.
+  it. A call waits on simctl at most 3s in all, that listing and its own
+  together, then answers 404; a hung simctl runs on in the background.
 - **Shut Down and Delete** in the picker stop a simulator and remove it. A
   stopped simulator refuses a reopen while the stop runs and for 10s after
   it. A deleted simulator is

@@ -501,7 +501,7 @@ func (s *Server) handleTargets(w http.ResponseWriter, r *http.Request) {
 	s.mgr.RescanAVDsForList()
 	// A simulator made by `simctl create` is listed now, not on the next 5s
 	// poll.
-	s.mgr.RescanSimulatorsForList()
+	s.mgr.RescanSimulatorsForList(r.Context())
 	rows := s.mgr.Targets
 	if r.URL.Query().Get("local") == "1" {
 		rows = s.mgr.LocalTargets

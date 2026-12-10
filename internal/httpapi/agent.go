@@ -1604,7 +1604,7 @@ func (s *Server) agentTarget(w http.ResponseWriter, r *http.Request) (target.Tar
 		})
 		return nil, false
 	}
-	t, ok := s.mgr.Target(id)
+	t, ok := s.mgr.TargetContext(r.Context(), id)
 	if !ok {
 		writeJSON(w, http.StatusNotFound, ErrorResponse{
 			Error: fmt.Sprintf("no target %q", id),

@@ -1987,7 +1987,9 @@ not listed yet lists simctl once first (at most every 2s), so a simulator
 just made with `simctl create` is found. `GET /api/targets` lists simctl
 too, at most every 2s and waiting on it at most 1s, so the new simulator is
 in the list. One of these listings runs at a time, apart from the 5s poll,
-and a request that arrives while one runs waits for it.
+and a request that arrives while one runs waits for it. A route waits on
+simctl at most 3s in all, that listing and its own together, so a call a
+peer forwards answers inside the peer's 5s timeout.
 
 ## See also
 

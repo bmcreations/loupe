@@ -18,7 +18,7 @@ func (s *Server) handleControlRelease(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: "missing ?target=; GET /api/targets lists them"})
 		return
 	}
-	if _, ok := s.mgr.Target(id); !ok {
+	if _, ok := s.mgr.TargetContext(r.Context(), id); !ok {
 		writeJSON(w, http.StatusNotFound, ErrorResponse{Error: fmt.Sprintf("no target %q", id)})
 		return
 	}
