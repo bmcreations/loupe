@@ -111,6 +111,9 @@ type Simulator struct {
 
 	mu   sync.Mutex
 	info SimInfo
+	// gen counts the listings Update has applied, guarded by mu. A probe is
+	// applied only if none has landed since it started (simstate.go).
+	gen uint64
 
 	// framePanels is the screen IDs that have a bezel, read once. The
 	// rasterised bezels themselves are shared per device type (frameArt).
@@ -127,10 +130,14 @@ type Simulator struct {
 	// Both are guarded by bootMu.
 	slim  func() bool
 	trace func(map[string]any)
-	// probedState is the state RefreshState last read and probedAt when, for
-	// the Boot that follows it (simstate.go). Guarded by bootMu.
+	// probeMu serializes probes, so RefreshState waits out one already running
+	// instead of returning on a flag it is about to correct. probedState is the
+	// state RefreshState last read, probedAt when and probedGen the listing
+	// count then, for the Boot that follows it (simstate.go). Guarded by probeMu.
+	probeMu     sync.Mutex
 	probedState string
 	probedAt    time.Time
+	probedGen   uint64
 
 	// panels is the device type's built-in panel count once simcap has
 	// answered it, and 0 before. Two makes it foldable (simposture.go).
@@ -209,6 +216,7 @@ func (s *Simulator) Info() SimInfo {
 func (s *Simulator) Update(info SimInfo) {
 	s.mu.Lock()
 	s.info = info
+	s.gen++
 	s.mu.Unlock()
 	s.setBooted(info.Booted())
 }
@@ -226,7 +234,7 @@ func (s *Simulator) setBooted(b bool) {
 			// that outlives a shutdown reads none after the next boot.
 			// Async because Update holds the manager's lock and close waits
 			// out a command in flight.
-			go s.input().close()
+			s.input().closeAsync()
 		}
 	}
 }

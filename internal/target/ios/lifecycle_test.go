@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -108,6 +109,9 @@ type fakeBoot struct {
 	// listOut overrides the JSON around a state; listErr fails every list.
 	listOut func(state string) string
 	listErr error
+	// hook runs before each call is recorded, without the lock held, so a test
+	// can block a call or change the simulator while it is in flight.
+	hook func(verb string)
 }
 
 func listJSON(state string) string {
@@ -119,6 +123,9 @@ func installFakeBoot(t *testing.T, states ...string) *fakeBoot {
 	t.Helper()
 	f := &fakeBoot{states: states}
 	simctl = func(_ context.Context, args ...string) ([]byte, error) {
+		if f.hook != nil {
+			f.hook(args[0])
+		}
 		f.mu.Lock()
 		f.calls = append(f.calls, strings.Join(args, " "))
 		defer f.mu.Unlock()
@@ -190,19 +197,14 @@ func bootedWithHelper(t *testing.T) (*Simulator, *simInput, string) {
 }
 
 func TestBootAfterOutsideShutdownBoots(t *testing.T) {
-	s, in, _ := bootedWithHelper(t)
+	s, _, _ := bootedWithHelper(t)
 	f := installFakeBoot(t, "Shutdown")
-	var helperAtBoot *simInputProc
-	f.onBoot = func() { helperAtBoot = helperRunning(in) }
 
 	if err := s.Boot(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	if got := strings.Join(f.verbs(), ","); got != "list,boot,bootstatus" {
 		t.Errorf("calls = %q, want list,boot,bootstatus", got)
-	}
-	if helperAtBoot != nil {
-		t.Error("the stale input helper was still running when simctl boot ran")
 	}
 	if s.BootsOnOpen() {
 		t.Error("BootsOnOpen after a boot")
@@ -265,9 +267,7 @@ func TestRefreshStateDemotesButNeverPromotes(t *testing.T) {
 	if !s.BootsOnOpen() {
 		t.Error("a Shutdown probe left the simulator booted")
 	}
-	if helperRunning(in) != nil {
-		t.Error("the input helper survived the demotion")
-	}
+	waitHelperGone(t, in)
 	if n := f.count("boot"); n != 0 {
 		t.Errorf("RefreshState ran simctl boot %d times", n)
 	}
@@ -390,5 +390,158 @@ func TestSimStateFrom(t *testing.T) {
 		if (err != nil) != tt.wantErr || got != tt.want {
 			t.Errorf("%s: got %q, %v; want %q, err=%v", tt.name, got, err, tt.want, tt.wantErr)
 		}
+	}
+}
+
+func waitHelperGone(t *testing.T, in *simInput) {
+	t.Helper()
+	for end := time.Now().Add(5 * time.Second); helperRunning(in) != nil; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatal("the input helper survived the demotion")
+		}
+	}
+}
+
+// A listing that lands after RefreshState took its probe is newer than it, so
+// the Boot that follows must not demote from the old answer.
+func TestBootIgnoresAProbeASupersedingListingOvertook(t *testing.T) {
+	s, in, _ := bootedWithHelper(t)
+	f := installFakeBoot(t, "Shutdown", "Booted")
+	old := simProbeReuse
+	simProbeReuse = time.Minute
+	t.Cleanup(func() { simProbeReuse = old })
+
+	s.RefreshState(t.Context()) // Shutdown: demotes and keeps the answer for Boot
+	waitHelperGone(t, in)
+	s.Update(SimInfo{UDID: "U1", Name: "iPhone", State: "Booted"})
+	if _, err := in.do(t.Context(), 0, "button home"); err != nil {
+		t.Fatal(err)
+	}
+	started := helperRunning(in)
+
+	if err := s.Boot(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(f.verbs(), ","); got != "list,list" {
+		t.Errorf("calls = %q, want list,list (a second probe, no boot)", got)
+	}
+	if s.BootsOnOpen() {
+		t.Error("the superseded Shutdown probe demoted the booted simulator")
+	}
+	if helperRunning(in) != started || started == nil {
+		t.Error("the helper of the simulator the listing saw booted was closed")
+	}
+}
+
+// A listing applied while the probe is still running supersedes its answer too.
+func TestBootIgnoresAProbeALiveListingOvertakesInFlight(t *testing.T) {
+	s, _, _ := bootedWithHelper(t)
+	f := installFakeBoot(t, "Shutdown", "Booted")
+	var once sync.Once
+	f.hook = func(verb string) {
+		if verb == "list" {
+			once.Do(func() { s.Update(SimInfo{UDID: "U1", Name: "iPhone", State: "Booted"}) })
+		}
+	}
+	if err := s.Boot(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if n := f.count("boot"); n != 0 {
+		t.Errorf("simctl boot ran %d times for a simulator the listing says is booted", n)
+	}
+	if s.BootsOnOpen() {
+		t.Error("the stale Shutdown probe demoted a simulator a newer listing saw booted")
+	}
+}
+
+// RefreshState must not return, leaving the flag stale, while another request
+// is probing: that request's probe is about to correct the flag.
+func TestRefreshStateWaitsForAProbeInFlight(t *testing.T) {
+	s, _, _ := bootedWithHelper(t)
+	f := installFakeBoot(t, "Shutdown")
+	inList, releaseList, releaseBoot := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	var nlist atomic.Int32
+	f.hook = func(verb string) {
+		switch verb {
+		case "list":
+			if nlist.Add(1) == 1 {
+				close(inList)
+				<-releaseList
+			}
+		case "bootstatus":
+			<-releaseBoot
+		}
+	}
+	booted := make(chan error, 1)
+	go func() { booted <- s.Boot(context.Background()) }()
+	<-inList
+
+	refreshed := make(chan struct{})
+	go func() { s.RefreshState(context.Background()); close(refreshed) }()
+	select {
+	case <-refreshed:
+		t.Fatal("RefreshState returned while the flag was still stale")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(releaseList)
+	select {
+	case <-refreshed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("RefreshState never returned")
+	}
+	if !s.BootsOnOpen() {
+		t.Error("the flag still says booted after RefreshState returned")
+	}
+	close(releaseBoot)
+	if err := <-booted; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A swipe holding the input lock must not hold up a demotion.
+func TestDemotionDoesNotWaitForAnInputCommandInFlight(t *testing.T) {
+	s, in, _ := bootedWithHelper(t)
+	installFakeBoot(t, "Shutdown")
+	in.mu.Lock() // a command in flight
+	unlocked := false
+	unlock := func() {
+		if !unlocked {
+			unlocked = true
+			in.mu.Unlock()
+		}
+	}
+	defer unlock()
+
+	done := make(chan struct{})
+	go func() { s.RefreshState(context.Background()); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("RefreshState waited for the input command in flight")
+	}
+	if !s.BootsOnOpen() {
+		t.Error("a Shutdown probe left the simulator booted")
+	}
+	unlock()
+	waitHelperGone(t, in)
+}
+
+// The close a demotion queues must not stop a helper started after it.
+func TestAsyncCloseSparesAHelperStartedAfterIt(t *testing.T) {
+	_, in, _ := bootedWithHelper(t)
+	in.mu.Lock()
+	in.closeAsync() // queued behind the lock
+	in.gone = in.proc.stop(simInputStopGrace)
+	in.proc = nil
+	if _, err := in.send(t.Context(), 0, "button home"); err != nil {
+		in.mu.Unlock()
+		t.Fatal(err)
+	}
+	fresh := in.proc
+	in.mu.Unlock()
+
+	time.Sleep(200 * time.Millisecond)
+	if helperRunning(in) != fresh || fresh == nil {
+		t.Error("the queued close stopped the helper started after the demotion")
 	}
 }

@@ -76,80 +76,93 @@ func (s *Simulator) emit(rec map[string]any) {
 	}
 }
 
-// freshState probes and applies the answer. A failed probe leaves a trace
-// record and returns "", and callers go on with the cached flag. Callers hold
-// bootMu.
-func (s *Simulator) freshState(ctx context.Context) string {
-	began := time.Now()
-	state, err := s.probeState(ctx)
-	took := time.Since(began).Milliseconds()
-	if err != nil {
-		s.emit(map[string]any{"kind": "simulator", "action": "probe", "target": s.ID(), "error": err.Error(), "tookMs": took})
-		return ""
-	}
-	s.applyState(state, took)
-	return state
+// generation is how many listings Update has applied.
+func (s *Simulator) generation() uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.gen
 }
 
-// applyState folds a probed state into what this target believes. It writes
-// down, never up: Booted from a probe changes nothing. Callers hold bootMu.
-func (s *Simulator) applyState(state string, tookMs int64) {
-	if state != "Booted" && s.booted.Load() {
-		s.markDown(state)
+// probeAndApply probes and applies the answer, and returns "" when the probe
+// failed (a trace record says so) or a listing landed during it twice running;
+// callers go on with the cached flag. A listing that lands mid-probe is newer
+// than the answer, so it wins and the probe is repeated once. It also returns
+// the listing count the answer was read at. Callers hold probeMu, so probes
+// are serialized.
+func (s *Simulator) probeAndApply(ctx context.Context) (string, uint64) {
+	for range 2 {
+		gen := s.generation()
+		began := time.Now()
+		state, err := s.probeState(ctx)
+		took := time.Since(began).Milliseconds()
+		if err != nil {
+			s.emit(map[string]any{"kind": "simulator", "action": "probe", "target": s.ID(), "error": err.Error(), "tookMs": took})
+			return "", 0
+		}
+		if s.applyState(state, gen, took) {
+			return state, gen
+		}
+	}
+	return "", 0
+}
+
+// applyState folds a probed state, read when the listing count was gen, into
+// what this target believes, and reports false if a listing has landed since.
+// It writes down, never up: Booted from a probe changes nothing. The check and
+// the write share s.mu with Update, so a probe cannot overwrite a newer listing.
+func (s *Simulator) applyState(state string, gen uint64, tookMs int64) bool {
+	s.mu.Lock()
+	if s.gen != gen {
+		s.mu.Unlock()
+		return false
+	}
+	demote := state != "Booted" && s.booted.Load()
+	if demote {
+		s.info.State = state
+		s.booted.Store(false)
+	} else if state == "Shutdown" && !s.booted.Load() {
+		// prepareSlim only runs on Shutdown, and a cached Shutting Down would skip it.
+		s.info.State = "Shutdown"
+	}
+	s.mu.Unlock()
+	if demote {
+		s.hingeSent.reset()
+		// Async: a swipe in flight holds the helper's lock for seconds, and the
+		// shutdown is already known. A helper started later is spared.
+		s.input().closeAsync()
 		s.emit(map[string]any{
 			"kind": "simulator", "action": "probe", "target": s.ID(),
 			"from": "Booted", "to": state, "tookMs": tookMs,
 		})
 	}
-	// prepareSlim only runs on Shutdown, and a cached Shutting Down would skip it.
-	if state == "Shutdown" && !s.booted.Load() {
-		s.setState("Shutdown")
-	}
+	return true
 }
 
 // liveState is the state ensureBooted decides on: the probe RefreshState just
-// took if it is younger than simProbeReuse, else a new one. A stored probe
-// serves one boot. Callers hold bootMu.
+// took if it is younger than simProbeReuse and no listing has landed since,
+// else a new one. A stored probe serves one boot. Callers hold bootMu.
 func (s *Simulator) liveState(ctx context.Context) string {
-	if s.probedState != "" && time.Since(s.probedAt) < simProbeReuse {
-		state := s.probedState
-		s.probedState = ""
-		// A listing may have been applied since the probe was taken.
-		s.applyState(state, 0)
+	s.probeMu.Lock()
+	defer s.probeMu.Unlock()
+	state, at, gen := s.probedState, s.probedAt, s.probedGen
+	s.probedState = ""
+	if state != "" && time.Since(at) < simProbeReuse && gen == s.generation() {
 		return state
 	}
-	s.probedState = ""
-	return s.freshState(ctx)
-}
-
-// markDown records that the simulator is no longer up and stops its input
-// helper before returning. Unlike setBooted(false) the close is synchronous:
-// this runs outside the manager's lock, and a close left running could kill
-// the helper the boot starts next.
-func (s *Simulator) markDown(state string) {
-	s.setState(state)
-	if s.booted.Swap(false) {
-		s.hingeSent.reset()
-		s.input().close()
-	}
-}
-
-func (s *Simulator) setState(state string) {
-	s.mu.Lock()
-	s.info.State = state
-	s.mu.Unlock()
+	state, _ = s.probeAndApply(ctx)
+	return state
 }
 
 // RefreshState implements target.StateRefresher: it re-reads the state once, so
-// the boot handler answers from a live flag. A boot already running has just
-// probed, so it is left alone.
+// the boot handler answers from a live flag. It waits for a probe already
+// running and then probes again, since that one's answer is already applied
+// and a boot in flight can leave the flag down for seconds. It never takes
+// bootMu, so it does not wait out a boot.
 func (s *Simulator) RefreshState(ctx context.Context) {
-	if !s.bootMu.TryLock() {
-		return
-	}
-	defer s.bootMu.Unlock()
-	s.probedState = s.freshState(ctx)
-	s.probedAt = time.Now()
+	s.probeMu.Lock()
+	defer s.probeMu.Unlock()
+	state, gen := s.probeAndApply(ctx)
+	s.probedState, s.probedAt, s.probedGen = state, time.Now(), gen
 }
 
 // settleShutdown waits out a Shutting Down simulator, which simctl will not
@@ -158,6 +171,7 @@ func (s *Simulator) RefreshState(ctx context.Context) {
 // finds. Callers hold bootMu.
 func (s *Simulator) settleShutdown(ctx context.Context) (string, error) {
 	began := time.Now()
+	gen := s.generation()
 	state := "Shutting Down"
 	for state == "Shutting Down" {
 		if time.Since(began) >= simSettleMax {
@@ -179,7 +193,12 @@ func (s *Simulator) settleShutdown(ctx context.Context) (string, error) {
 		}
 		state = next
 	}
-	s.setState(state)
+	// A listing that landed meanwhile is newer than this.
+	s.mu.Lock()
+	if s.gen == gen {
+		s.info.State = state
+	}
+	s.mu.Unlock()
 	s.emit(map[string]any{
 		"kind": "simulator", "action": "settle", "target": s.ID(),
 		"waitedMs": time.Since(began).Milliseconds(), "state": state,

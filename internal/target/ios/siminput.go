@@ -47,6 +47,10 @@ type simInput struct {
 	idle *time.Timer
 	// started is when proc was started, for the stale-helper restart bound.
 	started time.Time
+	// epoch counts closeAsync calls. procEpoch is its value when proc started,
+	// guarded by mu, so a queued close spares a helper started after it.
+	epoch     atomic.Uint64
+	procEpoch uint64
 
 	// viaHub is set once simcap has opened CoreDevice's HID capabilities,
 	// the path Device Hub itself uses. Input sent that way reaches the
@@ -392,7 +396,7 @@ func (in *simInput) send(ctx context.Context, budget time.Duration, line string)
 		default:
 			in.viaHub.Store(false)
 		}
-		in.proc, in.started = p, time.Now()
+		in.proc, in.started, in.procEpoch = p, time.Now(), in.epoch.Load()
 	}
 	if in.idle != nil {
 		in.idle.Stop()
@@ -449,6 +453,21 @@ func (in *simInput) close() {
 		in.gone = in.proc.stop(simInputStopGrace)
 		in.proc = nil
 	}
+}
+
+// closeAsync stops the helper running now without waiting for a command in
+// flight to give up the lock. A helper started after the call is left alone,
+// so a close queued behind a swipe cannot stop the one a boot starts next.
+func (in *simInput) closeAsync() {
+	e := in.epoch.Add(1)
+	go func() {
+		in.mu.Lock()
+		defer in.mu.Unlock()
+		if in.proc != nil && in.procEpoch < e {
+			in.gone = in.proc.stop(simInputStopGrace)
+			in.proc = nil
+		}
+	}()
 }
 
 // CheckSimcap confirms the simcap at bin has input mode. A build from before
