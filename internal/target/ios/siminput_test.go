@@ -384,3 +384,45 @@ func TestTheKeyStripKeysReachASimulator(t *testing.T) {
 		}
 	}
 }
+
+// writeScript writes an executable shell script and returns its path.
+func writeScript(t *testing.T, body string) string {
+	t.Helper()
+	bin := filepath.Join(t.TempDir(), "simcap")
+	if err := os.WriteFile(bin, []byte("#!/bin/sh\n"+body+"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return bin
+}
+
+// The startup check says why simcap was not accepted: an old build, a start
+// that failed, a run that took too long, or a build without input mode.
+func TestCheckSimcapSaysWhyItFailed(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "no-such-simcap")
+	cases := []struct {
+		name    string
+		bin     string
+		timeout time.Duration
+		want    string // empty: the check passes
+	}{
+		{"input mode", writeScript(t, `echo "video input"`), time.Second, ""},
+		{"exits nonzero", writeScript(t, `exit 1`), time.Second, "predates input mode"},
+		{"no input in caps", writeScript(t, `echo video`), time.Second, "has no input mode"},
+		{"does not start", missing, time.Second, "failed to start"},
+		{"too slow", writeScript(t, `exec sleep 5`), 100 * time.Millisecond, "timed out"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			err := checkSimcap(context.Background(), c.bin, c.timeout)
+			if c.want == "" {
+				if err != nil {
+					t.Fatalf("err = %v, want nil", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Fatalf("err = %v, want it to say %q", err, c.want)
+			}
+		})
+	}
+}

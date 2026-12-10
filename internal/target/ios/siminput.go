@@ -395,13 +395,28 @@ func (in *simInput) close() {
 // CheckSimcap confirms the simcap at bin has input mode. A build from before
 // it reads -input as nothing and streams video into the reply pipe, and every
 // touch would then fail as a garbled reply. Such a build also fails -caps
-// outright, taking it for a UDID, which is the answer this relies on.
+// outright, taking it for a UDID, which is the answer this relies on. A
+// timeout and a failure to start are reported as themselves, not as an old
+// build.
 func CheckSimcap(ctx context.Context, bin string) error {
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	return checkSimcap(ctx, bin, simcapCheckTimeout)
+}
+
+const simcapCheckTimeout = 5 * time.Second
+
+func checkSimcap(ctx context.Context, bin string, timeout time.Duration) error {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	out, err := exec.CommandContext(ctx, bin, "-caps").Output()
-	if err != nil {
+	var exit *exec.ExitError
+	switch {
+	case err == nil:
+	case errors.Is(ctx.Err(), context.DeadlineExceeded):
+		return fmt.Errorf("%s timed out during the startup check (%s)", bin, timeout)
+	case errors.As(err, &exit):
 		return fmt.Errorf("%s predates input mode", bin)
+	default:
+		return fmt.Errorf("%s failed to start: %v", bin, err)
 	}
 	for _, c := range strings.Fields(string(out)) {
 		if c == "input" {
