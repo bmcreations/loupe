@@ -34,6 +34,19 @@ export function createPanes({ create, destroy, max = 4 }) {
     return p;
   }
 
+  // replace points a pane at another target and fires onChange. A target
+  // already open in another pane is focused there instead, and that pane is
+  // returned. A switchTarget called around it is a retarget no listener sees.
+  function replace(id, targetId) {
+    const p = find(id);
+    if (!p) return null;
+    const open = byTarget(targetId);
+    if (open && open !== p) return focus(open.id);
+    p.switchTarget(targetId);
+    changed('replace');
+    return p;
+  }
+
   return {
     // open returns the new pane, the pane already showing targetId, or null
     // when the list is full.
@@ -58,16 +71,15 @@ export function createPanes({ create, destroy, max = 4 }) {
       destroy(p);
       changed('close');
     },
-    // replace points a pane at another target. A target already open in
-    // another pane is focused there instead, and that pane is returned.
-    replace(id, targetId) {
-      const p = find(id);
-      if (!p) return null;
-      const open = byTarget(targetId);
-      if (open && open !== p) return focus(open.id);
-      p.switchTarget(targetId);
-      changed('replace');
-      return p;
+    replace,
+    // pick points the focused pane at targetId, as a drawer pick does, and
+    // returns the pane that shows it, or null when nothing changed. The
+    // focused pane's own target is a no-op unless `again` (the ended screen,
+    // where a deleted AVD can come back under the same name).
+    pick(targetId, { again = false } = {}) {
+      const p = find(focusedId);
+      if (!p || (targetId === p.targetId && !again)) return null;
+      return replace(p.id, targetId);
     },
     focus,
     // focusIndex is 1-based, as the ⌃1-⌃4 shortcuts and the header badges.

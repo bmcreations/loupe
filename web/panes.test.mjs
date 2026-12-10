@@ -130,6 +130,44 @@ test('onChange fires once per change with its kind', () => {
   assert.deepEqual(changes, ['open', 'open', 'focus', 'close']);
 });
 
+test('a drawer pick retargets the focused pane and fires onChange', () => {
+  // Listeners subscribed only to onChange (sync, the layout row, the URL)
+  // must see a drawer pick: it used to call switchTarget directly.
+  const { reg, changes } = fixture();
+  const a = reg.open('a');
+  const b = reg.open('b');
+  reg.focus(a.id);
+  changes.length = 0;
+  let seen = null;
+  reg.onChange(() => { seen = reg.focused().targetId; });
+  assert.equal(reg.pick('c'), a);
+  assert.equal(a.targetId, 'c');
+  assert.deepEqual(changes, ['replace']);
+  assert.equal(seen, 'c', 'a listener reads the new target');
+
+  // The focused pane's own target: nothing, unless picked again from the
+  // ended screen (a deleted AVD recreated under the same name).
+  changes.length = 0;
+  assert.equal(reg.pick('c'), null);
+  assert.deepEqual(changes, []);
+  let switched = 0;
+  a.switchTarget = function (t) { switched++; this.targetId = t; };
+  assert.equal(reg.pick('c', { again: true }), a);
+  assert.equal(switched, 1);
+  assert.deepEqual(changes, ['replace']);
+
+  // A target open in another pane is focused there; the focused pane keeps
+  // its own.
+  changes.length = 0;
+  assert.equal(reg.pick('b'), b);
+  assert.equal(a.targetId, 'c');
+  assert.equal(reg.focused(), b);
+  assert.deepEqual(changes, ['focus']);
+
+  // No panes: nothing to pick into.
+  assert.equal(fixture().reg.pick('a'), null);
+});
+
 test('each visits every pane once, in order', () => {
   const { reg } = fixture();
   reg.open('a'); reg.open('b'); reg.open('c');

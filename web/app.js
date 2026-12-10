@@ -607,24 +607,22 @@ function syncUrl() {
 // pane is focused there instead: two viewers on one target garble both.
 function onPickTarget(id) {
   const pane = focused();
-  // A pick of the current target is a no-op, except from the ended screen: a
-  // deleted AVD can be recreated under the same name and picked again.
-  if (id === pane.targetId && !pane.ended) return;
-  const other = panes.byTarget(id);
-  if (other && other !== pane) {
-    panes.focus(other.id);
-    return;
-  }
-  report({ event: 'drawer-pick', pane: pane.id, from: pane.targetId, to: id });
+  const from = pane.targetId;
+  // panes.pick switches the pane and fires panes.onChange, which sync and
+  // the URL listen to. A pick of the current target is a no-op, except from
+  // the ended screen: a deleted AVD can be recreated under the same name and
+  // picked again. A target open in another pane is focused there instead.
+  //
+  // The switch clears the outgoing target's verdict rather than carrying it
+  // forward: trap 38's shape one layer up. Nothing about the new target's
+  // health has arrived yet, and dotFor's NaN-receivedAt branch is what reads
+  // that as idle instead of stale-with-a-stale-verdict. It also stops this
+  // page's recording on the old target, closes the old connection, tears
+  // down its decoder, resets the pane's inspect, markers, cursors and
+  // control pill, and connects again on a timer.
+  if (panes.pick(id, { again: !!pane.ended }) !== pane) return;
+  report({ event: 'drawer-pick', pane: pane.id, from, to: id });
   const t = lastTargets.find((x) => x.id === id);
-  // Clears the outgoing target's verdict rather than carrying it forward:
-  // trap 38's shape one layer up. Nothing about the new target's health has
-  // arrived yet, and dotFor's NaN-receivedAt branch is what reads that as
-  // idle instead of stale-with-a-stale-verdict. It also stops this page's
-  // recording on the old target, closes the old connection, tears down its
-  // decoder, resets the pane's inspect, markers, cursors and control pill,
-  // and connects again on a timer.
-  pane.switchTarget(id);
   // Explicit rather than relying solely on the close event the switch
   // triggers: the nav row should not wait on an async close to disappear for
   // a target it no longer belongs to.
@@ -2137,8 +2135,9 @@ async function pressIOSButton(name) {
   const p = focused();
   // Synced input queues the button now, in its place among this pane's
   // input, and sends it to the other panes once this press went through.
+  // The prompt below pauses its wait, so a slow answer does not drop it.
   let pressed = () => {};
-  if (sync) sync.button(p, name, new Promise((resolve) => { pressed = resolve; }));
+  const press = sync ? sync.button(p, name, new Promise((resolve) => { pressed = resolve; })) : null;
   let done = false;
   try {
     const post = (body) => fetch(`/api/input?target=${encodeURIComponent(p.targetId || '')}`, {
@@ -2150,11 +2149,13 @@ async function pressIOSButton(name) {
     if (res.status === 409) {
       const body = await res.clone().json().catch(() => ({}));
       if (body.code === 'hubHeld') {
+        if (press) press.asking();
         const ok = await ask({
           title: 'Xcode\u2019s Device Hub is holding this simulator\u2019s buttons',
           message: 'Taking them back restarts SpringBoard. The app in front reopens; its other apps close.',
           actions: [{ id: 'reclaim', label: 'Take back buttons', destructive: true }],
         }) === 'reclaim';
+        if (press) press.answered();
         report({ event: 'hub-reclaim', button: name, asked: true, agreed: ok });
         if (!ok) return;
         const rc = await post({ action: 'reclaim' });

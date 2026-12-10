@@ -42,6 +42,9 @@ export const DEFAULTS = {
   treeTimeoutMs: 11000,
   // One /api/input call; a long press adds its hold.
   callTimeoutMs: 8000,
+  // A hubHeld reclaim restarts SpringBoard; the server gives it 30 s
+  // (reclaimBudget, internal/target/ios/siminput.go).
+  reclaimMs: 30000,
   queueDepth: 32,
   maxGestureMs: 10000,
   maxGesturePoints: 600,
@@ -323,6 +326,10 @@ export function mount(deps) {
   // Per sibling: {q, targetId, result}. result is the last chip-worthy
   // outcome: {kind, text, tone, title, at, sticky}.
   const sibs = new Map();
+  // The settle functions of source button presses whose clock is stopped
+  // while the page asks the person something (see sourcePressed). A new
+  // source settles them false.
+  const paused = new Set();
 
   const list = () => deps.panes.list();
   const focused = () => deps.panes.focused();
@@ -334,11 +341,16 @@ export function mount(deps) {
     treeGen++;
     again = false;
     entry = null;
+    // A button whose press waits on a prompt (hubHeld can stay open for
+    // minutes) is dropped for every sibling, so the new source's input does
+    // not queue behind it.
+    for (const settle of [...paused]) settle(false);
   }
 
   // checkSource() -> true when the focused pane, or its target, changed
-  // since sync last looked. The drawer retargets the focused pane without a
-  // panes change, so fetchTree checks too.
+  // since sync last looked. A drawer pick fires panes.onChange, but the
+  // target list's fallback (pollTargets in app.js) switches a pane without
+  // one, so fetchTree checks too.
   function checkSource() {
     const f = focused();
     const fid = f ? f.id : null;
@@ -526,10 +538,46 @@ export function mount(deps) {
     return true;
   }
 
-  const sourcePressed = (pressed) => new Promise((resolve) => {
-    const timer = setT(() => resolve(false), opts.callTimeoutMs);
-    Promise.resolve(pressed).then((v) => { clearT(timer); resolve(!!v); }, () => { clearT(timer); resolve(false); });
-  });
+  // sourcePressed(pressed) -> {done, asking, answered}. done resolves true
+  // once the source's own press went through, and false when it failed, was
+  // declined, or did not answer within one call of the press. asking() stops
+  // that clock while the page asks the person something (hubHeld), since
+  // their time is not a call's; answered() starts it again with room for the
+  // server's reclaim and one more press. With the clock stopped, the source
+  // changing settles it false (newSource), and so does asking() after the
+  // source already changed; answered() then does nothing.
+  function sourcePressed(pressed) {
+    const gen = treeGen;
+    let timer = null;
+    let settled = false;
+    let resolveDone;
+    const done = new Promise((r) => { resolveDone = r; });
+    const stopClock = () => { if (timer != null) clearT(timer); timer = null; };
+    const settle = (v) => {
+      if (settled) return;
+      settled = true;
+      paused.delete(settle);
+      stopClock();
+      resolveDone(v);
+    };
+    const arm = (ms) => {
+      stopClock();
+      if (!settled) timer = setT(() => settle(false), ms);
+    };
+    const asking = () => {
+      if (settled) return;
+      if (gen !== treeGen) { settle(false); return; }
+      stopClock();
+      paused.add(settle);
+    };
+    const answered = () => {
+      paused.delete(settle);
+      arm(opts.reclaimMs + opts.callTimeoutMs);
+    };
+    arm(opts.callTimeoutMs);
+    Promise.resolve(pressed).then((v) => settle(!!v), () => settle(false));
+    return { done, asking, answered };
+  }
 
   async function runAction(p, s, a, alive) {
     // A button waits for the source's own press, in its place in the queue;
@@ -621,6 +669,8 @@ export function mount(deps) {
 
   // A hook must never throw into the caller's event handler.
   const guard = (fn) => (...args) => { try { return fn(...args); } catch (e) { return undefined; } };
+  // What button answers when there is no source press to wait on.
+  const NO_PRESS = { asking() {}, answered() {} };
 
   const pointer = guard((src, action, nx, ny, t) => {
     if (!on || !src) return;
@@ -707,16 +757,20 @@ export function mount(deps) {
     enqueue(src, { kind: 'text', at: now(), bytes: copy(bytes) });
   });
 
-  // button(src, name, pressed): called at the press, so the button keeps its
-  // place among the source's input. pressed, when given, resolves true once
-  // the source's own press went through; siblings send nothing before, and
-  // nothing at all when it resolves false. The one-call-timeout cutoff runs
-  // from the press and is shared by every sibling, so a queue held by an
-  // earlier action cannot extend it.
+  // button(src, name, pressed) -> {asking, answered}: called at the press, so
+  // the button keeps its place among the source's input. pressed, when given,
+  // resolves true once the source's own press went through; siblings send
+  // nothing before, and nothing at all when it resolves false. The
+  // one-call-timeout cutoff runs from the press and is shared by every
+  // sibling, so a queue held by an earlier action cannot extend it. The
+  // caller calls asking() before a prompt (hubHeld) and answered() after it,
+  // so the time the person takes does not count against that cutoff.
   const button = guard((src, name, pressed) => {
-    if (!on || !src) return;
+    if (!on || !src) return NO_PRESS;
     sourceInput();
-    enqueue(src, { kind: 'button', at: now(), button: name, pressed: pressed ? sourcePressed(pressed) : undefined });
+    const wait = pressed ? sourcePressed(pressed) : null;
+    enqueue(src, { kind: 'button', at: now(), button: name, pressed: wait ? wait.done : undefined });
+    return wait ? { asking: wait.asking, answered: wait.answered } : NO_PRESS;
   });
 
   function copy(bytes) {

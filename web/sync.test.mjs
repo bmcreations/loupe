@@ -1046,8 +1046,8 @@ await test('retargeting the source pane starts a fresh tree read, and the old re
   const h = harness(2, { ui });
   await ready(h);
   assert.equal(h.uiFetches, 1);
-  // The drawer retargets the focused pane without a panes change event:
-  // the pointer coming over the canvas is what sync sees next.
+  // A pane retargeted without a panes change event (the target list's
+  // fallback): the pointer coming over the canvas is what sync sees next.
   h.panes[0].targetId = 'emulator-9999';
   h.sync.hover(h.panes[0], true);
   await flush();
@@ -1056,6 +1056,106 @@ await test('retargeting the source pane starts a fresh tree read, and the old re
   hung.resolve(res(200, screen('emulator-5554')));
   await flush();
   assert.equal(h.sync._tree().target, 'emulator-9999', 'the old target\'s late answer does not fill the cache');
+});
+
+await test('a button\'s wait for the source press does not count a prompt the person is answering', async () => {
+  // iOS answers hubHeld; the page asks before reclaiming. The person takes
+  // 20 s to agree, the reclaim restarts SpringBoard for 12 s, and then the
+  // press goes through: siblings still get the button.
+  const TEXT = new Uint8Array([0x16, 0, 0, 0, 1, 97]);
+  const h = harness(2);
+  await ready(h);
+  const pressed = deferred();
+  const press = h.sync.button(h.panes[0], 'home', pressed.promise);
+  h.sync.text(h.panes[0], TEXT);
+  await h.advance(1000);
+  press.asking();
+  await h.advance(20000);
+  press.answered();
+  await h.advance(12000);
+  assert.equal(h.inputs().length, 0, 'nothing before the source pressed');
+  pressed.resolve(true);
+  await flush();
+  assert.deepEqual(h.mirrors().map((m) => m.input), ['button', 'text']);
+
+  // Declined at the prompt: the source resolves false, siblings get nothing
+  // and later input goes on.
+  const d = harness(2);
+  await ready(d);
+  const declined = deferred();
+  const dp = d.sync.button(d.panes[0], 'home', declined.promise);
+  d.sync.text(d.panes[0], TEXT);
+  dp.asking();
+  await d.advance(30000);
+  declined.resolve(false);
+  await flush();
+  assert.equal(d.inputs().length, 0);
+  assert.equal(d.panes[1].sent.length, 1);
+
+  // After the answer the wait is bounded again: a reclaim and press that
+  // never answer release the queue once the server's reclaim budget and one
+  // call have passed, and the button is dropped.
+  const g = harness(2);
+  await ready(g);
+  const gp = g.sync.button(g.panes[0], 'home', new Promise(() => {}));
+  g.sync.text(g.panes[0], TEXT);
+  gp.asking();
+  await g.advance(60000);
+  gp.answered();
+  await g.advance(DEFAULTS.reclaimMs + DEFAULTS.callTimeoutMs - 1);
+  assert.equal(g.panes[1].sent.length, 0);
+  await g.advance(2);
+  assert.equal(g.inputs().length, 0);
+  assert.equal(g.panes[1].sent.length, 1);
+
+  // With sync off there is nothing to hold, and the handle still answers.
+  const off = harness(2);
+  const op = off.sync.button(off.panes[0], 'home', Promise.resolve(true));
+  assert.doesNotThrow(() => { op.asking(); op.answered(); });
+});
+
+await test('focus moving while a button\'s prompt is open drops that button for every sibling', async () => {
+  // Three panes. A's press meets the hubHeld prompt; the person moves focus
+  // to B and types there before answering. C must get B's text without
+  // waiting on the prompt, and agreeing afterwards sends C no button.
+  const TEXT = new Uint8Array([0x16, 0, 0, 0, 1, 97]);
+  const h = harness(3);
+  await ready(h);
+  const [a, b, c] = h.panes;
+  const pressed = deferred();
+  const press = h.sync.button(a, 'home', pressed.promise);
+  await h.advance(500);
+  press.asking();
+  h.focus(b);
+  h.sync.panesChanged();
+  h.sync.text(b, TEXT);
+  await flush();
+  assert.equal(c.sent.length, 1, 'C got B\'s text while the prompt was open');
+  assert.equal(a.sent.length, 1, 'A, now a sibling, got B\'s text');
+  await h.advance(60000);
+  press.answered();
+  pressed.resolve(true);
+  await h.advance(DEFAULTS.reclaimMs + DEFAULTS.callTimeoutMs);
+  assert.deepEqual(h.inputs().filter((x) => x.body.action === 'button'), [], 'no sibling got the old source\'s button');
+
+  // Focus moved while the source's call was out, and the prompt opened
+  // after: the button is dropped as the prompt opens.
+  const g = harness(3);
+  await ready(g);
+  const gPressed = deferred();
+  const gp = g.sync.button(g.panes[0], 'home', gPressed.promise);
+  g.focus(g.panes[1]);
+  g.sync.panesChanged();
+  g.sync.text(g.panes[1], TEXT);
+  await flush();
+  assert.equal(g.panes[2].sent.length, 0, 'held for at most one call while the press is out');
+  gp.asking();
+  await flush();
+  assert.equal(g.panes[2].sent.length, 1, 'released once the prompt opens');
+  gp.answered();
+  gPressed.resolve(true);
+  await g.advance(DEFAULTS.reclaimMs + DEFAULTS.callTimeoutMs);
+  assert.deepEqual(g.inputs().filter((x) => x.body.action === 'button'), []);
 });
 
 await test('a button\'s wait for the source press runs from the press, not from the queue head', async () => {
