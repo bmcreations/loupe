@@ -764,6 +764,8 @@ stays the install's**: the APK is on the device whatever the launch says.
 parts are a 400. `package` is the bundle ID from the app's `Info.plist`, so
 `launch=1` works the same way; `allowTest` and `package=` do nothing, and
 `downgrade=1` is a 400 `code: "unsupported"`, answered before the body is read.
+The MCP `install` tool and `loupe install` take the `.app` directory and zip
+it themselves ([mcp.md](mcp.md)).
 
 ```sh
 curl --data-binary @Name.ipa "$URL/api/install?target=ios:$UDID&launch=1"

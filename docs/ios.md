@@ -70,7 +70,7 @@ and simcap has only been run against iPhones.
 | Open URL | `https` links open in the app that claims them (below). |
 | Drop | A picture dropped on a text field is pasted (below). |
 | Rotate | `/api/input {"action":"rotate"}` turns a booted simulator through CoreDevice's orientation control (Device Hub's rotate buttons). `to` is 0..3 counter-clockwise quarter turns, 1 landscapeLeft; with no `to` it steps one. The framebuffer keeps its size and the content is drawn turned inside it. Needs a simcap with `orient`. |
-| Install | `/api/install` with a simulator build, as a zipped `.app` or an `.ipa` (`docs/agent-api.md`). |
+| Install | `/api/install` with a simulator build, as a zipped `.app` or an `.ipa` (`docs/agent-api.md`). The MCP `install` tool and `loupe install` also take the `.app` directory and zip it; an HTTP caller still zips it. |
 
 **`occluded` catches only part of what is covered.** With Settings' search
 open, the root list is still in the tree under the results, and tapping a
@@ -269,7 +269,9 @@ with 9001, "Remote control requires iOS 27.0".
 - **Logs** come through `syslog_relay` (`GET /api/logcat` in
   `docs/agent-api.md`).
 - **Install** is `/api/install` with an `.ipa` or a zipped `.app`, through
-  devicectl, about 8s for a 22 MB build (`docs/agent-api.md`).
+  devicectl, about 8s for a 22 MB build (`docs/agent-api.md`). The MCP
+  `install` tool and `loupe install` also take the `.app` directory and zip
+  it; an HTTP caller still zips it.
 - **Open URL** opens http and https in Safari, about 1.4s; other schemes
   are a 400, and a universal link does not reach its app
   (`docs/agent-api.md`).
