@@ -57,9 +57,11 @@ type Manager struct {
 	rescanAt   time.Time
 	// rescanSims lists simctl and syncs the simulators, so one made by
 	// `simctl create` is found before the next poll. Nil means no rescan.
-	// simRescanAt throttles it.
-	rescanSims  func()
-	simRescanAt time.Time
+	// simRescanAt throttles a lookup's rescan and simListRescanAt a
+	// listing's, apart, so the picker's poll never spends a lookup's turn.
+	rescanSims      func()
+	simRescanAt     time.Time
+	simListRescanAt time.Time
 	// emulatorShutdown is how long one goes unused before it is shut down,
 	// or 0 for never.
 	emulatorShutdown time.Duration
@@ -1677,8 +1679,13 @@ func (m *Manager) RescanAVDs() bool {
 }
 
 // simRescanEvery bounds how often an unknown sim: id triggers a simctl
-// listing.
+// listing, and apart from it how often GET /api/targets does.
 const simRescanEvery = 2 * time.Second
+
+// simListRescanWait is how long GET /api/targets waits on its simctl
+// listing. One takes about 0.24s. A hung simctl runs out its 5s timeout in
+// the background, and the list answers without it.
+const simListRescanWait = time.Second
 
 // SetSimulatorRescan sets the function that lists simctl and syncs the
 // simulators. It must take m.mu itself (SyncSimulatorsAt does): Target calls
@@ -1692,16 +1699,45 @@ func (m *Manager) SetSimulatorRescan(f func()) {
 // RescanSimulators lists simctl for simulators made since the last poll, at
 // most once per simRescanEvery. It reports whether it listed.
 func (m *Manager) RescanSimulators() bool {
-	m.mu.Lock()
-	f := m.rescanSims
-	if f == nil || time.Since(m.simRescanAt) < simRescanEvery {
-		m.mu.Unlock()
+	f := m.takeSimRescan(&m.simRescanAt)
+	if f == nil {
 		return false
 	}
-	m.simRescanAt = time.Now()
-	m.mu.Unlock()
 	f()
 	return true
+}
+
+// RescanSimulatorsForList is RescanSimulators for GET /api/targets, on its
+// own throttle so the picker's poll leaves a lookup's rescan alone. It waits
+// for the listing at most simListRescanWait.
+func (m *Manager) RescanSimulatorsForList() {
+	f := m.takeSimRescan(&m.simListRescanAt)
+	if f == nil {
+		return
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		f()
+	}()
+	wait := time.NewTimer(simListRescanWait)
+	defer wait.Stop()
+	select {
+	case <-done:
+	case <-wait.C:
+	}
+}
+
+// takeSimRescan returns the rescan and stamps *at, or nil when there is no
+// rescan or *at is less than simRescanEvery ago.
+func (m *Manager) takeSimRescan(at *time.Time) func() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.rescanSims == nil || time.Since(*at) < simRescanEvery {
+		return nil
+	}
+	*at = time.Now()
+	return m.rescanSims
 }
 
 // Session looks up the running session for a target, if one exists. Unlike

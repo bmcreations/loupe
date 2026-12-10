@@ -1,6 +1,8 @@
 package httpapi
 
 import (
+	"net/http"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -79,5 +81,61 @@ func TestAnUnknownSimIDDoesNotRescanAVDs(t *testing.T) {
 	m.Target("avd:x")
 	if avds != 1 || sims != 1 {
 		t.Fatalf("avd:x: avd scans %d sim scans %d, want 1 and 1", avds, sims)
+	}
+}
+
+// GET /api/targets lists simctl too, throttled, so `simctl create` then
+// `targets` shows the new simulator before the 5s poll does.
+func TestTargetsListsASimulatorMadeSinceThePoll(t *testing.T) {
+	m := NewManager(target.Options{})
+	var scans atomic.Int32
+	m.SetSimulatorRescan(func() {
+		scans.Add(1)
+		m.SyncSimulatorsAt(time.Now(), []ios.SimInfo{{UDID: "NEW", Name: "New", OSVersion: "27.0", State: "Shutdown"}}, "simcap")
+	})
+	s := &Server{mgr: m}
+	if _, ok := targetRow(t, s, "sim:NEW"); !ok || scans.Load() != 1 {
+		t.Fatalf("first listing: found %v scans %d, want found after one scan", ok, scans.Load())
+	}
+	targetRow(t, s, "sim:NEW")
+	if n := scans.Load(); n != 1 {
+		t.Fatalf("second listing inside the throttle: scans %d, want 1", n)
+	}
+}
+
+// The picker polls the list every 5s. A listing's rescan must not use up the
+// throttle of a lookup that names a simulator made after it, or boot answers
+// 404 for 2s of every 5.
+func TestAListingRescanLeavesALookupItsOwn(t *testing.T) {
+	m := NewManager(target.Options{})
+	var scans atomic.Int32
+	m.SetSimulatorRescan(func() {
+		sims := []ios.SimInfo{{UDID: "OLD", Name: "Old", OSVersion: "27.0", State: "Shutdown"}}
+		if scans.Add(1) > 1 {
+			sims = append(sims, ios.SimInfo{UDID: "LATER", Name: "Later", OSVersion: "27.0", State: "Shutdown"})
+		}
+		m.SyncSimulatorsAt(time.Now(), sims, "simcap")
+	})
+	s := &Server{mgr: m}
+	targetRow(t, s, "sim:OLD")
+	if _, ok := m.Target("sim:LATER"); !ok || scans.Load() != 2 {
+		t.Fatalf("lookup after a listing: found %v scans %d, want found after its own scan", ok, scans.Load())
+	}
+}
+
+// A simctl that hangs holds GET /api/targets for at most simListRescanWait,
+// not the listing's 5s timeout; the list answers with what loupe has.
+func TestAHungSimctlDoesNotHoldTheTargetList(t *testing.T) {
+	m := NewManager(target.Options{})
+	release := make(chan struct{})
+	defer close(release)
+	m.SetSimulatorRescan(func() { <-release })
+	s := &Server{mgr: m}
+	start := time.Now()
+	if code := do(s, http.MethodGet, "/api/targets", "").Code; code != http.StatusOK {
+		t.Fatalf("GET /api/targets = %d", code)
+	}
+	if took := time.Since(start); took > simListRescanWait+time.Second {
+		t.Fatalf("GET /api/targets took %v with simctl hung, want about %v", took, simListRescanWait)
 	}
 }
