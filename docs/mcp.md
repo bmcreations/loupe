@@ -50,7 +50,7 @@ Any other MCP client takes the same command, `~/.local/bin/loupe mcp`, with
 `targets`, `ui`, `screenshot` (returns an image, not JSON), `point`, `tap`,
 `long_press`, `swipe`, `scroll`, `type_text`, `key`, `button`, `launch`, `terminate`,
 `app_pid`, `open_url`, `sequence`,
-`logcat`, `crashes`, `crash`, `install`, `uninstall`, `camera`, `pull`, `list_files`, `drop`, `boot`, `boot_status`,
+`logcat`, `crashes`, `crash`, `install`, `uninstall`, `camera`, `pull`, `list_files`, `drop`, `push`, `boot`, `boot_status`,
 `shutdown`, `clipboard`, `settings`, `presets`, `add_media`, `camera_sources`,
 `record_start`, `record_stop`, `record_save`, `recordings`, `record_frames`, `record_delete`,
 `claim`, `release`, `flags`, `flag`, `submit_feedback`, `list_extensions` and `call_extension`, plus
@@ -107,6 +107,11 @@ Recording is a read, so none of them claims the device.
 input tools. `settings` without `changes`, `clipboard`, `add_media` (a file
 path on the Mac running `loupe mcp`) and `camera_sources` claim nothing.
 `presets` lists the saved presets that `apply_preset` takes.
+
+`push` claims the target like the input tools. It takes the APNs payload as a
+JSON object and encodes it again before sending, so key order can change and an
+integer above 2^53 loses precision. Send exact bytes with `POST /api/push`
+(`docs/agent-api.md`).
 
 `pull` wraps `GET /api/files`
 ([agent-api.md](agent-api.md#get-apifilestargetidpathpathpackageapp)). It

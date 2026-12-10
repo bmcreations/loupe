@@ -432,6 +432,9 @@
     "POST /api/presets/apply 409": {
       "$ref": "#/$defs/httpapi.SettingsConflictResponse"
     },
+    "POST /api/push 200": {
+      "$ref": "#/$defs/httpapi.PushResponse"
+    },
     "POST /api/record 201": {
       "$ref": "#/$defs/httpapi.RecordStartResponse"
     },
@@ -5660,6 +5663,33 @@
       },
       "required": [
         "presets"
+      ],
+      "type": "object"
+    },
+    "httpapi.PushResponse": {
+      "properties": {
+        "bytes": {
+          "type": "integer"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "package": {
+          "type": "string"
+        },
+        "target": {
+          "type": "string"
+        },
+        "tookMs": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "target",
+        "ok",
+        "package",
+        "bytes",
+        "tookMs"
       ],
       "type": "object"
     },

@@ -58,6 +58,7 @@ var cliCommands = []cliCommand{
 	{"pull", "pull", []string{"target", "path", "dest"}},
 	{"ls", "list_files", []string{"target", "path?"}},
 	{"drop", "drop", []string{"target", "x", "y", "path"}},
+	{"push", "push", []string{"target", "package", "payload"}},
 	{"boot", "boot", []string{"target"}},
 	{"boot-status", "boot_status", []string{"target"}},
 	{"preset", "apply_preset", []string{"target", "name"}},

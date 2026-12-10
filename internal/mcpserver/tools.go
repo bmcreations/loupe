@@ -58,6 +58,7 @@ var toolRoutes = []toolRoute{
 	{"uninstall", http.MethodDelete, "/api/install"},
 	{"camera", http.MethodPost, "/api/camera"},
 	{"drop", http.MethodPost, "/api/drop"},
+	{"push", http.MethodPost, "/api/push"},
 	{"boot", http.MethodPost, "/api/devices/boot"},
 	{"boot_status", http.MethodGet, "/api/devices/boot"},
 	{"apply_preset", http.MethodPost, "/api/presets/apply"},
@@ -299,6 +300,12 @@ type dropIn struct {
 	X    int    `json:"x" jsonschema:"device pixels"`
 	Y    int    `json:"y" jsonschema:"device pixels"`
 	Path string `json:"path" jsonschema:"local PNG/JPEG/GIF/WebP/HEIC path"`
+}
+
+type pushIn struct {
+	Targeted
+	Package string         `json:"package" jsonschema:"bundle ID"`
+	Payload map[string]any `json:"payload" jsonschema:"APNs payload with aps"`
 }
 
 // addTools registers every tool in toolRoutes on s.
@@ -546,6 +553,32 @@ func addTools(s *mcp.Server, c *Client) {
 		q := url.Values{"target": {in.Target}, "x": {strconv.Itoa(in.X)}, "y": {strconv.Itoa(in.Y)}}
 		return jsonResult(c.drive(ctx, in.Target, func() (json.RawMessage, error) {
 			b, _, err := c.do(ctx, http.MethodPost, "/api/drop", q, "application/octet-stream", bytes.NewReader(body))
+			return b, err
+		}))
+	})
+
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "push",
+		Description: "iOS simulator: send an APNs payload to an app as a push; max 4096 bytes (error: notInstalled)." + driving,
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in pushIn) (*mcp.CallToolResult, any, error) {
+		if in.Package == "" {
+			return errResult(fmt.Errorf("package: a bundle ID")), nil, nil
+		}
+		if in.Payload == nil {
+			return errResult(fmt.Errorf("payload: an APNs object with aps")), nil, nil
+		}
+		// SetEscapeHTML(false) keeps &, < and > one byte each against the
+		// 4096 limit, where json.Marshal spends six.
+		var enc bytes.Buffer
+		e := json.NewEncoder(&enc)
+		e.SetEscapeHTML(false)
+		if err := e.Encode(in.Payload); err != nil {
+			return errResult(err), nil, nil
+		}
+		body := bytes.TrimRight(enc.Bytes(), "\n")
+		q := url.Values{"target": {in.Target}, "package": {in.Package}}
+		return jsonResult(c.drive(ctx, in.Target, func() (json.RawMessage, error) {
+			b, _, err := c.do(ctx, http.MethodPost, "/api/push", q, "application/json", bytes.NewReader(body))
 			return b, err
 		}))
 	})
