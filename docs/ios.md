@@ -45,6 +45,9 @@ and simcap has only been run against iPhones.
   state first (one `simctl list`, about 0.1s), so a boot right after an
   outside shutdown boots it. During `Shutting Down` the boot waits for the
   shutdown to finish, up to 10s. `ui` and input still follow the 5s refresh.
+  A call that names a `sim:` id not listed yet lists simctl once before it
+  answers 404, at most every 2s, so `simctl create` followed at once by a boot
+  of the new id works.
 - **Shut Down and Delete** in the picker stop a simulator and remove it. A
   stopped simulator refuses a reopen while the stop runs and for 10s after
   it. A deleted simulator is
