@@ -217,8 +217,22 @@ func (s *Simulator) setBooted(b bool) {
 		s.hingeSent.reset()
 		if b {
 			s.syncCameraEnvSoon()
+		} else {
+			// simcap's input helper looks up the framebuffer once, so one
+			// that outlives a shutdown reads none after the next boot.
+			// Async because Update holds the manager's lock and close waits
+			// out a command in flight.
+			go s.input().close()
 		}
 	}
+}
+
+// bootedHere records a boot this server ran. The input helper from before
+// the shutdown is stopped first, so nothing after the boot talks to it.
+func (s *Simulator) bootedHere() {
+	s.input().close()
+	s.setBooted(true)
+	s.claimed.Store(true)
 }
 
 // BootsOnOpen implements Booter.
@@ -318,8 +332,7 @@ func (s *Simulator) ensureBooted(ctx context.Context) error {
 	if out, err := exec.CommandContext(ctx, "xcrun", "simctl", "bootstatus", udid, "-b").CombinedOutput(); err != nil {
 		return fmt.Errorf("wait for %s to boot: %v: %s", s.Label(), err, strings.TrimSpace(string(out)))
 	}
-	s.setBooted(true)
-	s.claimed.Store(true)
+	s.bootedHere()
 	if slimRec != nil {
 		if len(wanted) > 0 {
 			n, err := slimHonoured(ctx, udid, wanted)

@@ -45,6 +45,8 @@ type simInput struct {
 	// not started before then, so two never drive one device at once.
 	gone <-chan struct{}
 	idle *time.Timer
+	// started is when proc was started, for the stale-helper restart bound.
+	started time.Time
 
 	// viaHub is set once simcap has opened CoreDevice's HID capabilities,
 	// the path Device Hub itself uses. Input sent that way reaches the
@@ -77,6 +79,12 @@ const simInputBudget = 5 * time.Second
 // needs room for the full open plus startup. A var so tests can shrink it.
 var simInputRouteBudget = 10 * time.Second
 
+// simStaleMinAge is how young a helper must be to be kept when it reads no
+// framebuffer: a helper that new is more likely looking at a simulator still
+// starting than at a dead one. It also bounds a simulator that never yields
+// a framebuffer to one helper launch per 3s. A var so tests can change it.
+var simStaleMinAge = 3 * time.Second
+
 // errSimInputTimeout wraps a command that got no reply in its budget.
 // errUnreachableReply is an `err unreachable: ...` reply, which a phone's
 // simcap sends when CoreDevice failed before anything was sent, so the command
@@ -95,6 +103,10 @@ var (
 	// errSimcapExited is simcap closing its output with a command written
 	// and unanswered.
 	errSimcapExited = errors.New("simcap exited")
+
+	// errSimNoFramebuffer is a simulator helper that still reads no
+	// framebuffer after the restart a stale one gets. Nothing was sent.
+	errSimNoFramebuffer = errors.New("simulator has no framebuffer: it may still be starting, so retry in a few seconds; if it stays, shut the simulator down and boot it again through loupe")
 )
 
 // simInputFailure is a command that failed in simInput.do rather than being
@@ -301,8 +313,56 @@ func (p *simInputProc) stop(grace time.Duration) <-chan struct{} {
 // reply, a context that ends, or simcap exiting is a *simInputFailure with
 // sent set, since the action may have happened.
 func (in *simInput) do(ctx context.Context, budget time.Duration, format string, a ...any) (string, error) {
+	line := fmt.Sprintf(format, a...)
 	in.mu.Lock()
 	defer in.mu.Unlock()
+	reply, err := in.send(ctx, budget, line)
+	if !in.staleReply(line, reply, err) {
+		return reply, err
+	}
+	// The helper's framebuffer lookup is stale: simcap looks it up once at
+	// start, so a helper that outlived its simulator's shutdown reads none
+	// after the next boot. A helper that new may still be waiting for a
+	// simulator that is starting, so it is kept.
+	if time.Since(in.started) < simStaleMinAge {
+		return "", errSimNoFramebuffer
+	}
+	in.gone = in.proc.stop(simInputStopGrace)
+	in.proc = nil
+	// A pinch normalises on every step, so its error can come mid-gesture.
+	// The other touches fail before anything is sent, so they are safe to
+	// send again.
+	if strings.HasPrefix(line, "pinch ") {
+		return "", errSimNoFramebuffer
+	}
+	reply, err = in.send(ctx, budget, line)
+	if in.staleReply(line, reply, err) {
+		return "", errSimNoFramebuffer
+	}
+	return reply, err
+}
+
+// staleReply reports whether a simulator helper's reply to line says it has no
+// framebuffer: `err no framebuffer`, or a `size` of zero. A healthy helper
+// never reads zero. Phone mode keeps its replies as they are.
+func (in *simInput) staleReply(line, reply string, err error) bool {
+	if cmp.Or(in.mode, "-input") != "-input" {
+		return false
+	}
+	if err != nil {
+		return err.Error() == "no framebuffer"
+	}
+	if line != "size" {
+		return false
+	}
+	var w, h int
+	n, _ := fmt.Sscanf(reply, "%d %d", &w, &h)
+	return n == 2 && (w <= 0 || h <= 0)
+}
+
+// send writes line to the helper, starting it first if there is none, and
+// reads the reply. in.mu is held.
+func (in *simInput) send(ctx context.Context, budget time.Duration, line string) (string, error) {
 	if in.proc == nil {
 		if in.gone != nil {
 			select {
@@ -310,7 +370,7 @@ func (in *simInput) do(ctx context.Context, budget time.Duration, format string,
 				in.gone = nil
 			case <-ctx.Done():
 				return "", &simInputFailure{
-					line:  fmt.Sprintf(format, a...),
+					line:  line,
 					cause: fmt.Errorf("waiting for the previous helper to exit: %w", ctx.Err()),
 				}
 			}
@@ -323,7 +383,7 @@ func (in *simInput) do(ctx context.Context, budget time.Duration, format string,
 		case routeTimeout:
 			in.gone = p.stop(simInputStopGrace)
 			return "", &simInputFailure{
-				line:   fmt.Sprintf(format, a...),
+				line:   line,
 				stderr: p.stderr.suffix(),
 				cause:  fmt.Errorf("%w in %s", errSimInputRouteTimeout, simInputRouteBudget),
 			}
@@ -332,7 +392,7 @@ func (in *simInput) do(ctx context.Context, budget time.Duration, format string,
 		default:
 			in.viaHub.Store(false)
 		}
-		in.proc = p
+		in.proc, in.started = p, time.Now()
 	}
 	if in.idle != nil {
 		in.idle.Stop()
@@ -340,7 +400,6 @@ func (in *simInput) do(ctx context.Context, budget time.Duration, format string,
 	in.idle = time.AfterFunc(simInputIdle, in.close)
 
 	p := in.proc
-	line := fmt.Sprintf(format, a...)
 	fail := func(err error, sent bool) (string, error) {
 		// The command may still be playing, a swipe's lift included, so the
 		// helper gets its duration and the 2s capability check plus a

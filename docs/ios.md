@@ -35,6 +35,12 @@ and simcap has only been run against iPhones.
   be in the picker and fail every open with "simcap is not built".
 - The list refreshes every 5s. A failed listing keeps the last one rather
   than marking every simulator missing.
+- **A simulator shut down outside loupe** (`simctl`, Device Hub, Simulator.app
+  quitting) is picked up by that refresh. Its input helper is restarted the
+  next time the simulator is booted or driven, so `ui` and input work again
+  without restarting loupe. A simulator that still has no framebuffer answers
+  502 with a message saying to retry in a few seconds, or to shut it down and
+  boot it again through loupe.
 - **Shut Down and Delete** in the picker stop a simulator and remove it. A
   stopped simulator refuses a reopen while the stop runs and for 10s after
   it. A deleted simulator is
