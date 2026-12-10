@@ -260,3 +260,23 @@ func TestAReleaseThroughAnotherServerPutsSettingsBack(t *testing.T) {
 
 	waitUntil(t, "darkMode to come back", func() bool { return dev.get("darkMode") == false })
 }
+
+// Putting settings back runs with the target's ledger lock held, so it must
+// not list simctl for a sim: id that is gone: a listing takes up to 5s, and
+// every settings change on that target would wait it out.
+func TestRestoringAGoneSimulatorsSettingsDoesNotListSimctl(t *testing.T) {
+	m := NewManager(target.Options{})
+	var scans atomic.Int32
+	m.SetSimulatorRescan(func() { scans.Add(1) })
+	s := &Server{mgr: m, claims: newClaimBook(nil)}
+	s.restores.setEntry("sim:GONE", &settingsEntry{holder: "claude/sess_a", rows: map[string]*settingsRow{}})
+
+	s.settleSettings("sim:GONE")
+
+	if n := scans.Load(); n != 0 {
+		t.Errorf("simctl listed %d times while the ledger lock was held, want 0", n)
+	}
+	if s.restores.entry("sim:GONE") != nil {
+		t.Error("the gone simulator's record is still kept")
+	}
+}
