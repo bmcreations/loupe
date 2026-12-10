@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"sync/atomic"
@@ -304,5 +305,112 @@ func TestALookupDuringAListingTakesItsOwnTurn(t *testing.T) {
 	<-listed
 	if ok := <-found; !ok || scans.Load() != 2 {
 		t.Fatalf("lookup during a listing: found %v scans %d, want found after its own scan", ok, scans.Load())
+	}
+}
+
+// waitSimScanWaiters waits until n callers are waiting on a simctl listing,
+// so a test knows the overlap it means to test has happened.
+func waitSimScanWaiters(t *testing.T, m *Manager, n int32) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for m.simScanWaiters.Load() < n {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d callers waiting on the simctl listing, want %d", m.simScanWaiters.Load(), n)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// A lookup that arrives during the picker's listing waits for it and then
+// takes its own turn, and both waits together stay inside simLookupWait, so
+// a peer's 5s request timeout is not spent on simctl. Here the listing ends
+// two thirds of the way through and the lookup's own turn hangs. The
+// listing left behind runs to its end.
+func TestALookupWaitsOnSimctlAtMostSimLookupWait(t *testing.T) {
+	m := NewManager(target.Options{})
+	started := make(chan struct{}, 2)
+	first, hung := make(chan struct{}), make(chan struct{})
+	var scans atomic.Int32
+	m.SetSimulatorRescan(func() {
+		if scans.Add(1) == 1 {
+			started <- struct{}{}
+			<-first
+			return
+		}
+		started <- struct{}{}
+		<-hung
+	})
+	s := &Server{mgr: m}
+	go listsSim(s, "sim:NEW")
+	<-started
+	found := make(chan bool, 1)
+	start := time.Now()
+	go func() {
+		_, ok := m.Target("sim:NEW")
+		found <- ok
+	}()
+	waitSimScanWaiters(t, m, 2)
+	time.AfterFunc(simLookupWait*2/3, func() { close(first) })
+	select {
+	case ok := <-found:
+		if ok {
+			t.Fatal("found sim:NEW, want a miss: no listing has it")
+		}
+		if took := time.Since(start); took > simLookupWait+500*time.Millisecond {
+			t.Fatalf("lookup took %v, want at most about %v", took, simLookupWait)
+		}
+	case <-time.After(simLookupWait + 3*time.Second):
+		close(hung)
+		t.Fatalf("lookup still waiting after %v, want it to give up at %v", time.Since(start), simLookupWait)
+	}
+	if n := scans.Load(); n != 2 {
+		t.Fatalf("scans %d, want the lookup to have taken its own turn", n)
+	}
+	close(hung)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		m.mu.Lock()
+		running := m.simScanDone != nil
+		m.mu.Unlock()
+		if !running {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the hung listing never cleared after simctl returned")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// A request that goes away stops its lookup's wait on simctl at once rather
+// than holding the handler for simLookupWait.
+func TestALookupStopsWaitingWhenItsRequestEnds(t *testing.T) {
+	m := NewManager(target.Options{})
+	started, release := make(chan struct{}), make(chan struct{})
+	defer close(release)
+	m.SetSimulatorRescan(func() {
+		close(started)
+		<-release
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	found := make(chan bool, 1)
+	go func() {
+		_, ok := m.TargetContext(ctx, "sim:NEW")
+		found <- ok
+	}()
+	<-started
+	waitSimScanWaiters(t, m, 1)
+	start := time.Now()
+	cancel()
+	select {
+	case ok := <-found:
+		if ok {
+			t.Fatal("found sim:NEW, want a miss")
+		}
+		if took := time.Since(start); took > simLookupWait/2 {
+			t.Fatalf("lookup took %v after its request ended, want it to stop at once", took)
+		}
+	case <-time.After(simLookupWait + 3*time.Second):
+		t.Fatal("lookup still waiting after its request ended")
 	}
 }
