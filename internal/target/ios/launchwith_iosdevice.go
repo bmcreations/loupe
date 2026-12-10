@@ -174,7 +174,10 @@ func (d *Device) forgetApp(bundle string) {
 	d.camMu.Unlock()
 }
 
-// appHome is bundle's container, found once and then remembered.
+// appHome is bundle's container, found once and then remembered. Finding it
+// is a --terminate-existing launch, so a launch that copies files first does
+// that before it calls this. It leaves c.libs alone: home is empty only at
+// the start and after noteInstall or forgetApp, which clear libs themselves.
 func (d *Device) appHome(ctx context.Context, bundle string) (string, error) {
 	c := d.cam(bundle)
 	d.camMu.Lock()
@@ -188,13 +191,14 @@ func (d *Device) appHome(ctx context.Context, bundle string) (string, error) {
 		return "", err
 	}
 	d.camMu.Lock()
-	c.home, c.libs = h, ""
+	c.home = h
 	d.camMu.Unlock()
 	return h, nil
 }
 
 // copyShims copies every team's shim into bundle's container, unless this
-// build's copies are there already.
+// build's copies are there already. It does not need the container's path, so
+// it runs before appHome: a copy that fails then leaves the app running.
 func (d *Device) copyShims(ctx context.Context, bundle string, shims phoneShims) error {
 	c := d.cam(bundle)
 	d.camMu.Lock()
@@ -228,11 +232,11 @@ func (d *Device) appTeam(ctx context.Context, bundle string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	home, err := d.appHome(ctx, bundle)
-	if err != nil {
+	if err := d.copyShims(ctx, bundle, shims); err != nil {
 		return "", err
 	}
-	if err := d.copyShims(ctx, bundle, shims); err != nil {
+	home, err := d.appHome(ctx, bundle)
+	if err != nil {
 		return "", err
 	}
 	team, err = d.probeTeam(ctx, bundle, home, shims)
@@ -532,12 +536,43 @@ func (d *Device) appLaunchRetry(ctx context.Context, bundle string, l phoneLaunc
 	return d.appLaunch(ctx, bundle, l)
 }
 
+// copyCamera puts the camera shim's copies and the staged image into
+// bundle's container. A copy that fails says why: when the container is not
+// known yet, the app list tells an app the phone will not take the shim in
+// (ErrNotDevSigned) or one that is not installed (ErrAppNotInstalled), from
+// no launch, so a running app stays as it was. Any other failure is the
+// copy's own.
+func (d *Device) copyCamera(ctx context.Context, bundle string, l phoneLaunch) error {
+	err := d.copyShims(ctx, bundle, l.shims)
+	if err == nil {
+		err = d.copyToApp(ctx, bundle, l.camera, phoneCameraFile)
+	}
+	if err == nil {
+		return nil
+	}
+	if _, aerr := d.appURL(ctx, bundle); errors.Is(aerr, ErrNotDevSigned) || errors.Is(aerr, target.ErrAppNotInstalled) {
+		return aerr
+	}
+	return err
+}
+
 // appLaunch is one launch of bundle with l: the camera shim's copies and
-// image and each extension's files go into the container, the markers are
-// emptied, the app is (re)launched with the environment, and the markers
-// are read back.
+// image go into the container, then each extension's files, the markers are
+// emptied, the app is (re)launched with the environment, and the markers are
+// read back.
+//
+// Finding the container is a --terminate-existing launch, and so is the real
+// one, so the camera files are copied before the container is found: devicectl
+// copies into an app by its bundle ID, and a copy that fails then returns
+// before anything stops a running app. The extensions' files wait for the
+// container (a Mach-O among them needs the team, found by a launch).
 func (d *Device) appLaunch(ctx context.Context, bundle string, l phoneLaunch) (phoneLaunched, error) {
 	r := phoneLaunched{loaded: make([]*bool, len(l.exts))}
+	if l.camera != "" {
+		if err := d.copyCamera(ctx, bundle, l); err != nil {
+			return r, err
+		}
+	}
 	// Finding the container is a launch of its own, so a launch with
 	// nothing to put in it skips it.
 	home := ""
@@ -551,12 +586,6 @@ func (d *Device) appLaunch(ctx context.Context, bundle string, l phoneLaunch) (p
 	cameraFile := ""
 	markers := []string{}
 	if l.camera != "" {
-		if err := d.copyShims(ctx, bundle, l.shims); err != nil {
-			return r, err
-		}
-		if err := d.copyToApp(ctx, bundle, l.camera, phoneCameraFile); err != nil {
-			return r, err
-		}
 		shims, cameraFile = l.shims.paths(home), phoneCameraFile
 		markers = append(markers, phoneCameraMarker)
 	}

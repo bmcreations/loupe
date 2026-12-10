@@ -875,7 +875,12 @@ shim see black, clears the simulator's environment, and makes later launches pla
 dyld ignores the launch environment in an App Store, TestFlight or enterprise
 build. The app must be signed by a team this Mac has an Apple Development
 identity for, which holds when it was built and installed from this Mac. The
-phone must be unlocked. Otherwise `launch` answers 422 `noCameraShim`. Each
+phone must be unlocked. Otherwise `launch` answers 422 `noCameraShim`, except
+that an ad hoc or enterprise build whose first copy into the app fails answers
+that copy's error and keeps running. A launch copies the shim and the image
+into the app before it restarts it, so a launch that cannot copy them leaves a
+running app as it was. Signed copies that are gone from the Mac's cache are
+signed again on the next camera call or launch, with no restart. Each
 devicectl call takes 1 to 5 seconds, and a launch has a 2 minute budget while
 an image is staged.
 

@@ -240,7 +240,12 @@ with 9001, "Remote control requires iOS 27.0".
   app's back camera, through the same shim a simulator uses. dyld ignores
   the shim in App Store, TestFlight and enterprise builds, the phone must be
   unlocked, and a Mac camera (`hostCamera`) answers 501
-  (`docs/agent-api.md`).
+  (`docs/agent-api.md`). A launch copies the shim and the image into the app
+  before it restarts it, so a launch that cannot copy them leaves a running
+  app as it was. Signed copies that are gone from the Mac's cache are signed
+  again on the next camera call or launch. If the first copy into an ad hoc
+  or enterprise build fails, the launch returns the copy's error and the app
+  keeps running, with no `noCameraShim`.
 - **Launch extensions** load into a development-signed app as they do on a
   simulator, with their files copied into the app's container and libraries
   signed for the app's team. Loupe takes the team from its own install of

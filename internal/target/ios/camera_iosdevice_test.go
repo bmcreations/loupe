@@ -3,6 +3,7 @@ package ios
 import (
 	"context"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -100,8 +101,130 @@ func TestSignPhoneShims(t *testing.T) {
 	}
 
 	failSign = b
-	if _, err := signPhoneShims(t.Context(), lib, []string{a, b}); !errors.Is(err, target.ErrCameraShim) || errors.Is(err, ErrNoTeam) {
+	_, err = signPhoneShims(t.Context(), lib, []string{a, b})
+	if !errors.Is(err, target.ErrCameraShim) || errors.Is(err, ErrNoTeam) {
 		t.Errorf("codesign fails: %v", err)
+	}
+	if err == nil || !strings.Contains(err.Error(), b[:8]) || !strings.Contains(err.Error(), "errSecInternalComponent") {
+		t.Errorf("codesign fails: %v, want the identity and codesign's output", err)
+	}
+	left, _ := filepath.Glob(filepath.Join(filepath.Dir(lib), "signing-*"))
+	if len(left) != 0 {
+		t.Errorf("temporary files left: %v", left)
+	}
+	if _, err := os.Stat(strings.TrimSuffix(lib, ".dylib") + "-" + b[:8] + ".dylib"); err == nil {
+		t.Error("a copy exists for the identity that failed to sign")
+	}
+}
+
+// An identity listed twice is signed once, and a second identity for a kept
+// team removes only its own temporary file: every copy returned exists and
+// holds its own identity's signature.
+func TestSignPhoneShimsRepeatedIdentity(t *testing.T) {
+	oldSign, oldTeam := codesignSign, codesignTeam
+	t.Cleanup(func() { codesignSign, codesignTeam = oldSign, oldTeam })
+	lib := filepath.Join(t.TempDir(), "loupecam.dylib")
+	os.WriteFile(lib, []byte("shim"), 0o644)
+	a, b := "AAAAAAAA1111", "BBBBBBBB2222"
+	teams := map[string]string{a: "TEAMA00000", b: "TEAMB00000"}
+	codesignSign = func(_ context.Context, id, path string) ([]byte, error) {
+		return nil, os.WriteFile(path, []byte("signed by "+id), 0o644)
+	}
+	codesignTeam = func(_ context.Context, path string) string {
+		raw, _ := os.ReadFile(path)
+		return teams[strings.TrimPrefix(string(raw), "signed by ")]
+	}
+	check := func(ids []string, wantTeams int) {
+		t.Helper()
+		got, err := signPhoneShims(t.Context(), lib, ids)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got.teams) != wantTeams {
+			t.Fatalf("ids %v: teams %v", ids, got.teams)
+		}
+		for team, f := range got.teams {
+			raw, err := os.ReadFile(f)
+			if err != nil || string(raw) != "signed by "+got.ids[team] {
+				t.Errorf("ids %v: copy for %s: %q, %v", ids, team, raw, err)
+			}
+		}
+		if left, _ := filepath.Glob(filepath.Join(filepath.Dir(lib), "signing-*")); len(left) != 0 {
+			t.Errorf("temporary files left: %v", left)
+		}
+	}
+	check([]string{a, a, b}, 2)
+	check([]string{a, a}, 1)
+}
+
+// A signed copy that is gone from the cache is signed again on the next
+// call, and copies that are all there are not.
+func TestPhoneShimsResignWhenACopyIsGone(t *testing.T) {
+	oldSign, oldTeam, oldList := codesignSign, codesignTeam, listIdentities
+	reset := func() {
+		phoneShimMu.Lock()
+		phoneShimAt = phoneShims{}
+		phoneShimMu.Unlock()
+	}
+	t.Cleanup(func() {
+		codesignSign, codesignTeam, listIdentities = oldSign, oldTeam, oldList
+		reset()
+	})
+	reset()
+	lib := filepath.Join(t.TempDir(), "loupecam.dylib")
+	os.WriteFile(lib, []byte("shim"), 0o644)
+	a, b := strings.Repeat("A", 40), strings.Repeat("B", 40)
+	teams := map[string]string{a: "TEAMA00000", b: "TEAMB00000"}
+	signs := 0
+	codesignSign = func(_ context.Context, id, path string) ([]byte, error) {
+		signs++
+		return nil, os.WriteFile(path, []byte("signed by "+id), 0o644)
+	}
+	codesignTeam = func(_ context.Context, path string) string {
+		raw, _ := os.ReadFile(path)
+		return teams[strings.TrimPrefix(string(raw), "signed by ")]
+	}
+	listIdentities = func(context.Context) ([]string, error) { return []string{a, b}, nil }
+
+	first, err := phoneShimsSigned(t.Context(), lib)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := phoneShimsSigned(t.Context(), lib); err != nil || signs != 2 {
+		t.Fatalf("nothing removed: %d signs, %v", signs, err)
+	}
+	if err := os.Remove(first.teams["TEAMB00000"]); err != nil {
+		t.Fatal(err)
+	}
+	got, err := phoneShimsSigned(t.Context(), lib)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if signs != 4 {
+		t.Errorf("%d signs after a copy was removed, want 4", signs)
+	}
+	for team, f := range got.teams {
+		if _, err := os.Stat(f); err != nil {
+			t.Errorf("copy for %s: %v", team, err)
+		}
+	}
+}
+
+// A source missing on this Mac fails before devicectl runs, with its own
+// words and not fs.ErrNotExist (which callers read as a file missing on the
+// phone).
+func TestCopyToAppMissingSource(t *testing.T) {
+	d, f := newFakePhone(t)
+	src := filepath.Join(t.TempDir(), "gone.dylib")
+	err := d.copyToApp(t.Context(), bundle, src, "Library/gone.dylib")
+	if err == nil || !strings.Contains(err.Error(), src) || !strings.Contains(err.Error(), "is missing") {
+		t.Fatalf("err = %v", err)
+	}
+	if errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("err %v wraps fs.ErrNotExist", err)
+	}
+	if len(f.copies) != 0 {
+		t.Errorf("devicectl ran copies to %v", f.copies)
 	}
 }
 

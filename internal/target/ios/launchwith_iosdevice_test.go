@@ -49,6 +49,11 @@ type fakePhone struct {
 	signed   []string   // identities codesign was run with
 	// onLaunch runs at each real launch, as the app's loader would.
 	onLaunch func(f *fakePhone, n int)
+	// onHome runs at each DYLD_PRINT_ENV launch, which finds the container.
+	onHome func(f *fakePhone)
+	// failCopy is the output of a `copy to` that fails, by destination.
+	failCopy map[string]string
+	copies   []string // destinations of the `copy to` calls that ran
 }
 
 func newFakePhone(t *testing.T) (*Device, *fakePhone) {
@@ -95,6 +100,17 @@ func (f *fakePhone) run(_ context.Context, env []string, args ...string) ([]byte
 	verb := strings.Join(args[:min(3, len(args))], " ")
 	switch verb {
 	case "device copy to":
+		dst := flag(args, "--destination")
+		f.copies = append(f.copies, dst)
+		if out, ok := f.failCopy[dst]; ok {
+			return []byte(out), errors.New("exit status 1")
+		}
+		switch f.appKind {
+		case "missing":
+			return []byte("ERROR: ... ContainerLookupErrorDomain error -1."), errors.New("exit status 1")
+		case "default":
+			return []byte("ERROR: The application is not development-signed."), errors.New("exit status 1")
+		}
 		b, err := os.ReadFile(flag(args, "--source"))
 		if err != nil {
 			return nil, err
@@ -147,6 +163,9 @@ func (f *fakePhone) console(_ context.Context, env []string, line func(string) b
 	switch {
 	case slices.Contains(env, "DEVICECTL_CHILD_DYLD_PRINT_ENV=1"):
 		f.homes++
+		if f.onHome != nil {
+			f.onHome(f)
+		}
 		if !f.notDev {
 			lines = append(lines, "dyld[90]: HOME="+fakeHome)
 		}
@@ -878,5 +897,154 @@ func TestPhoneCheckLaunchOptions(t *testing.T) {
 	}
 	if err := d.CheckLaunchOptions(target.LaunchOptions{Args: []string{"--scroll-benchmark"}, Env: map[string]string{"BENCH": "1"}}); err != nil {
 		t.Error(err)
+	}
+}
+
+// stageImage stages a camera image for d and returns its path.
+func stageImage(t *testing.T, d *Device) string {
+	t.Helper()
+	img, _ := target.CameraFile(d.cameraName())
+	os.MkdirAll(filepath.Dir(img), 0o755)
+	if err := os.WriteFile(img, []byte("png"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return img
+}
+
+// A launch that cannot copy the shim or the image returns before anything
+// stops the app: finding the container and the real launch both use
+// --terminate-existing, so a running app keeps its pid.
+func TestPhoneLaunchCopyFailsBeforeTerminate(t *testing.T) {
+	for name, c := range map[string]struct {
+		setup func(f *fakePhone)
+		want  string
+	}{
+		"shim copy fails on the phone": {
+			func(f *fakePhone) {
+				f.failCopy = map[string]string{"Library/loupecam-" + team + ".dylib": "ERROR: no space"}
+			},
+			"no space",
+		},
+		"image copy fails on the phone": {
+			func(f *fakePhone) { f.failCopy = map[string]string{phoneCameraFile: "ERROR: image refused"} },
+			"image refused",
+		},
+		"a shim's local file is gone": {
+			func(f *fakePhone) { os.Remove(f.shims.teams[team]) },
+			"is missing",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			d, f := newFakePhone(t)
+			stageImage(t, d)
+			c.setup(f)
+			f.running = true
+			pid := f.pid
+			_, _, err := d.LaunchWithOptions(context.Background(), bundle, "", target.LaunchOptions{Args: []string{"-a"}})
+			if err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Fatalf("err = %v, want %q in it", err, c.want)
+			}
+			if f.homes != 0 || len(f.probes) != 0 || len(f.launches) != 0 || !f.running || f.pid != pid {
+				t.Errorf("%d homes, %d probes, %d launches, running %v, pid %d (was %d)", f.homes, len(f.probes), len(f.launches), f.running, f.pid, pid)
+			}
+		})
+	}
+}
+
+// The shims and the image are in the container by the time the container is
+// found, and a second launch copies no shim again.
+func TestPhoneLaunchCopiesBeforeHome(t *testing.T) {
+	d, f := newFakePhone(t)
+	stageImage(t, d)
+	var atHome map[string]string
+	f.onHome = func(f *fakePhone) {
+		atHome = map[string]string{}
+		for k, v := range f.files {
+			atHome[k] = string(v)
+		}
+	}
+	f.onLaunch = writePid(phoneCameraMarker)
+	ctx := context.Background()
+	o := target.LaunchOptions{Args: []string{"-a"}}
+	if _, _, err := d.LaunchWithOptions(ctx, bundle, "", o); err != nil {
+		t.Fatal(err)
+	}
+	for _, tm := range []string{team, "ZZZ9999999"} {
+		if atHome["Library/loupecam-"+tm+".dylib"] != "shim "+tm {
+			t.Errorf("shim for %s not in the container when it was found: %v", tm, atHome)
+		}
+	}
+	if atHome[phoneCameraFile] != "png" {
+		t.Errorf("image not in the container when it was found: %v", atHome)
+	}
+	shimCopies := func() (n int) {
+		for _, c := range f.copies {
+			if strings.HasPrefix(c, "Library/loupecam-") {
+				n++
+			}
+		}
+		return
+	}
+	if n := shimCopies(); n != 2 {
+		t.Fatalf("%d shim copies on the first launch", n)
+	}
+	if _, _, err := d.LaunchWithOptions(ctx, bundle, "", o); err != nil {
+		t.Fatal(err)
+	}
+	if n := shimCopies(); n != 2 || f.homes != 1 {
+		t.Errorf("second launch: %d shim copies, %d homes", n, f.homes)
+	}
+}
+
+// A copy that fails with the container unknown asks the app list why, so an
+// App Store app is still not development-signed and a missing app not
+// installed, with no launch.
+func TestPhoneLaunchCopyFailureNamesTheApp(t *testing.T) {
+	for kind, want := range map[string]error{"default": ErrNotDevSigned, "missing": target.ErrAppNotInstalled} {
+		t.Run(kind, func(t *testing.T) {
+			d, f := newFakePhone(t)
+			stageImage(t, d)
+			f.appKind, f.running = kind, true
+			_, _, err := d.LaunchWithOptions(context.Background(), bundle, "", target.LaunchOptions{Args: []string{"-a"}})
+			if !errors.Is(err, want) {
+				t.Fatalf("err = %v, want %v", err, want)
+			}
+			if f.homes != 0 || len(f.launches) != 0 || !f.running {
+				t.Errorf("%d homes, %d launches, running %v", f.homes, len(f.launches), f.running)
+			}
+		})
+	}
+}
+
+// Finding the team copies the shims first too, since the probe that finds it
+// is a terminating launch.
+func TestAppTeamCopiesBeforeHome(t *testing.T) {
+	d, f := newFakePhone(t)
+	f.failCopy = map[string]string{"Library/loupecam-" + team + ".dylib": "ERROR: no space"}
+	f.running = true
+	_, err := d.appTeam(context.Background(), bundle)
+	if err == nil || !strings.Contains(err.Error(), "no space") {
+		t.Fatalf("err = %v", err)
+	}
+	if f.homes != 0 || len(f.probes) != 0 || !f.running {
+		t.Errorf("%d homes, %d probes, running %v", f.homes, len(f.probes), f.running)
+	}
+}
+
+// A shim that cannot be signed on this Mac stops the launch before anything
+// is copied or launched.
+func TestPhoneLaunchSigningFailure(t *testing.T) {
+	d, f := newFakePhone(t)
+	stageImage(t, d)
+	phoneShimsFor = func(context.Context) (phoneShims, error) {
+		return phoneShims{}, fmt.Errorf("%w: sign with F91AF585: exit status 1", target.ErrCameraShim)
+	}
+	f.running = true
+	_, _, err := d.LaunchWithOptions(context.Background(), bundle, "", target.LaunchOptions{Args: []string{"-a"}})
+	if !errors.Is(err, target.ErrCameraShim) {
+		t.Fatalf("err = %v", err)
+	}
+	if len(f.copies) != 0 || f.homes != 0 || len(f.launches) != 0 || !f.running {
+		t.Errorf("%d copies, %d homes, %d launches, running %v", len(f.copies), f.homes, len(f.launches), f.running)
 	}
 }
