@@ -117,7 +117,11 @@ each of two tries:
 | `Semantics(identifier: 'close', button: true, label: 'Close', child: GestureDetector(...))` | Button "Close", id `close` |
 | `Semantics(identifier: 'message', child: TextField(...))` | TextField, id `message` |
 
-In the layout from #134, `text=Send` matched the button and sent the message.
+Setting `label` and `button: true` without `ExcludeSemantics` is not enough:
+`/api/ui` then lists two Send buttons with the same bounds, the one with id
+`send` marked `occluded` because the `IconButton` answers the hit test, and
+`tap id=send` answers `noMatch`. In the layout from #134, `text=Send` matched
+the button and sent the message.
 A cabled iPhone reads its tree another way and was not checked.
 
 ### Boot with fewer background daemons

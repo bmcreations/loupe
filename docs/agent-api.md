@@ -199,9 +199,10 @@ alone.
 A Flutter id can match on Android and not on an iOS simulator.
 `Semantics(identifier: 'send', child: IconButton(...))` gives Android a `View`
 with `id: "send"` (#134). On a simulator `/api/ui` shows only the Button, with
-no id, and `tap id=send` answers `noMatch`. The id is reported when the same
-`Semantics` also sets `label` and `button: true`, when it wraps a `TextField`,
-or when `MergeSemantics` wraps it. `text=Send` finds the button without an id.
+no id, and `tap id=send` answers `noMatch`. `tap id=` works when the same
+`Semantics` also sets `label` and `button: true` and its child's semantics are
+excluded, when it wraps a `TextField`, or when `MergeSemantics` wraps it.
+`text=Send` finds the button without an id.
 The layouts that were checked are in `docs/ios.md`.
 
 The fallback is decided on each dump, which matters to the calls that dump
