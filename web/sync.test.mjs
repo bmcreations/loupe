@@ -413,7 +413,7 @@ await test('a tap on a row is mirrored by id, with the sibling\'s headers and ta
   assert.equal(h.panes[1].touches.length, 0);
   const m = h.mirrors();
   assert.equal(m.length, 2);
-  assert.deepEqual({ ...m[0], ms: 0 }, { event: 'sync-mirror', pane: 2, target: 'emulator-5556', kind: 'tap', via: 'id', code: '', reason: '', ms: 0, treeAgeMs: 10 });
+  assert.deepEqual({ ...m[0], ms: 0 }, { event: 'sync-mirror', pane: 2, target: 'emulator-5556', input: 'tap', via: 'id', code: '', reason: '', ms: 0, treeAgeMs: 10 });
   assert.equal(h.sync.stateFor(2).text, 'synced');
   assert.equal(h.sync.stateFor(1).state, 'source');
 });
@@ -424,7 +424,7 @@ await test('a long press goes by element with its hold', async () => {
   await tap(h, h.panes[0], 200, 200, 800);
   await flush();
   assert.deepEqual(h.inputs()[0].body, { action: 'longPress', match: { id: 'row' }, ms: 800 });
-  assert.equal(h.mirrors()[0].kind, 'longPress');
+  assert.equal(h.mirrors()[0].input, 'longPress');
 });
 
 await test('a sibling without the id gets the label, and a miss of both goes by point', async () => {
@@ -450,6 +450,20 @@ await test('a sibling without the id gets the label, and a miss of both goes by 
   assert.equal(st.tone, 'warn');
   await h.advance(DEFAULTS.chipMs + 1);
   assert.equal(h.sync.stateFor(2).text, 'synced');
+});
+
+await test('an ambiguous label goes by point and the chip says so', async () => {
+  const h = harness(2, { answers: () => res(409, { code: 'ambiguous' }) });
+  await ready(h);
+  await tap(h, h.panes[0], 200, 200);
+  await flush();
+  const m = h.mirrors()[0];
+  assert.equal(m.via, 'coords');
+  assert.equal(m.reason, 'ambiguous');
+  const st = h.sync.stateFor(2);
+  assert.equal(st.state, 'coords');
+  assert.equal(st.text, 'coords (ambiguous)');
+  assert.equal(st.tone, 'warn');
 });
 
 await test('a tap on a spot with no id or label goes by point without a call', async () => {
@@ -531,7 +545,7 @@ await test('a swipe is replayed over the sibling\'s socket from the same relativ
     [ACTION_DOWN, 0.5, 0.8], [ACTION_MOVE, 0.5, 0.6], [ACTION_MOVE, 0.5, 0.4], [ACTION_UP, 0.5, 0.3],
   ]);
   assert.equal(h.inputs().length, 0);
-  assert.equal(h.mirrors()[0].kind, 'swipe');
+  assert.equal(h.mirrors()[0].input, 'swipe');
   assert.equal(h.mirrors()[0].via, 'coords');
 });
 
@@ -562,7 +576,7 @@ await test('wheel, key and text go over the sibling\'s socket', async () => {
   await flush();
   assert.deepEqual(h.panes[1].scrolls, [[0.5, 0.5, 0, -1]]);
   assert.deepEqual(h.panes[1].sent.map((b) => Array.from(b)), [Array.from(key), Array.from(text)]);
-  assert.deepEqual(h.mirrors().map((m) => [m.kind, m.via]), [['wheel', 'coords'], ['key', 'socket'], ['text', 'socket']]);
+  assert.deepEqual(h.mirrors().map((m) => [m.input, m.via]), [['wheel', 'coords'], ['key', 'socket'], ['text', 'socket']]);
   // The bytes were copied: changing the source buffer later changes nothing.
   key[5] = 0;
   assert.equal(h.panes[1].sent[0][5], 66);
@@ -579,7 +593,7 @@ await test('a tap whose call is pending holds back the text that follows', async
   pending.resolve(res(200, {}));
   await flush();
   assert.equal(h.panes[1].sent.length, 1);
-  assert.deepEqual(h.mirrors().map((m) => m.kind), ['tap', 'text']);
+  assert.deepEqual(h.mirrors().map((m) => m.input), ['tap', 'text']);
 });
 
 await test('a timed-out call fails and sends no touch', async () => {
@@ -665,7 +679,7 @@ await test('a sibling that becomes held while an action waits is skipped', async
   pending.resolve(res(200, {}));
   await flush();
   assert.equal(h.panes[1].sent.length, 0);
-  assert.deepEqual(h.mirrors().map((m) => [m.kind, m.via]), [['tap', 'id'], ['text', 'skipped']]);
+  assert.deepEqual(h.mirrors().map((m) => [m.input, m.via]), [['tap', 'id'], ['text', 'skipped']]);
 });
 
 await test('the gate is read again before a fallback touch', async () => {
@@ -708,7 +722,7 @@ await test('nav keys go once, by name, on key-up; Back skips an iOS sibling', as
   assert.equal(st.text, 'no Back on iOS');
   assert.equal(st.tone, 'warn');
   const ios = h.mirrors().find((m) => m.target === 'sim:AAA');
-  assert.deepEqual([ios.kind, ios.via, ios.reason], ['button', 'skipped', 'noButton']);
+  assert.deepEqual([ios.input, ios.via, ios.reason], ['button', 'skipped', 'noButton']);
   // Recents from the nav row reaches iOS as appSwitcher.
   h.sync.key(src, 1, 187, new Uint8Array(6));
   await flush();

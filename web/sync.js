@@ -378,12 +378,14 @@ export function mount(deps) {
     network: 'no answer',
   };
 
+  // The action is `input`, not `kind`: /api/log stamps every client
+  // record kind:"client" and would overwrite it.
   function record(p, a, via, extra = {}) {
     report({
       event: 'sync-mirror',
       pane: p.id,
       target: p.targetId,
-      kind: a.kind,
+      input: a.kind,
       via,
       code: extra.code || '',
       reason: extra.reason || '',
@@ -406,7 +408,12 @@ export function mount(deps) {
   function done(p, s, a, via, reason) {
     record(p, a, via, { reason });
     if (via === 'coords' && (a.kind === 'tap' || a.kind === 'longPress')) {
-      setResult(p, s, { text: 'coords', tone: 'warn', title: `By position: ${REASON_TITLE[reason] || reason}` });
+      setResult(p, s, {
+        text: reason === 'ambiguous' ? 'coords (ambiguous)' : 'coords',
+        coords: true,
+        tone: 'warn',
+        title: `By position: ${REASON_TITLE[reason] || reason}`,
+      });
     } else {
       setResult(p, s, { text: 'synced', tone: 'ok', title: `Mirrored ${a.kind}${via === 'id' || via === 'id+text' || via === 'text' ? ` by ${via}` : ''}` });
     }
@@ -724,7 +731,7 @@ export function mount(deps) {
     }
     if (r.sticky === 'fail') return { state: 'failed', text: r.text, tone: 'warn', title: r.title };
     if (now() - r.at > opts.chipMs) return plain;
-    return { state: r.tone === 'warn' ? (r.text === 'coords' ? 'coords' : 'skipped') : 'ok', text: r.text, tone: r.tone, title: r.title };
+    return { state: r.tone === 'warn' ? (r.coords ? 'coords' : 'skipped') : 'ok', text: r.text, tone: r.tone, title: r.title };
   }
 
   return {
