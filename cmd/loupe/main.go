@@ -606,6 +606,9 @@ func main() {
 			}
 			registered += len(sims)
 			simcapBin = bin
+			// A lookup of a sim: id not listed yet lists simctl once, so
+			// `simctl create` then `boot sim:<udid>` does not wait on the poll.
+			mgr.SetSimulatorRescan(func() { syncSimulators(ctx, mgr, bin, ios.ListSimulators) })
 			go watchSimulators(ctx, mgr, bin)
 		}
 	}
@@ -1153,17 +1156,25 @@ func watchSimulators(ctx context.Context, mgr *httpapi.Manager, simcap string) {
 			return
 		case <-tick.C:
 		}
-		lctx, cancel := context.WithTimeout(ctx, simulatorPoll)
-		listedAt := time.Now()
-		sims, err := ios.ListSimulators(lctx)
-		cancel()
-		if err != nil {
-			// A failed listing is not every simulator deleted. Keep the last
-			// one rather than marking them all missing.
-			continue
-		}
-		mgr.SyncSimulatorsAt(listedAt, sims, simcap)
+		syncSimulators(ctx, mgr, simcap, ios.ListSimulators)
 	}
+}
+
+// syncSimulators lists simctl once and applies the listing, for the poll and
+// for a lookup's rescan alike. listedAt is taken before simctl runs, so
+// SyncSimulatorsAt drops a listing older than one already applied and skips a
+// simulator unregistered while it ran.
+func syncSimulators(ctx context.Context, mgr *httpapi.Manager, simcap string, list func(context.Context) ([]ios.SimInfo, error)) {
+	lctx, cancel := context.WithTimeout(ctx, simulatorPoll)
+	defer cancel()
+	listedAt := time.Now()
+	sims, err := list(lctx)
+	if err != nil {
+		// A failed listing is not every simulator deleted. Keep the last
+		// one rather than marking them all missing.
+		return
+	}
+	mgr.SyncSimulatorsAt(listedAt, sims, simcap)
 }
 
 // iosDevicePoll is how often devicectl is listed. Like simctl it has no

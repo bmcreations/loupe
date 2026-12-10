@@ -34,7 +34,9 @@ and simcap has only been run against iPhones.
 - **Simulators are listed only when simcap is built.** Without it they would
   be in the picker and fail every open with "simcap is not built".
 - The list refreshes every 5s. A failed listing keeps the last one rather
-  than marking every simulator missing.
+  than marking every simulator missing. A call that names a `sim:` id not
+  listed yet lists simctl once before it answers 404, at most every 2s, so
+  `simctl create` followed at once by a boot of the new id works.
 - **Shut Down and Delete** in the picker stop a simulator and remove it. A
   stopped simulator refuses a reopen while the stop runs and for 10s after
   it. A deleted simulator is

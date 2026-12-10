@@ -55,6 +55,11 @@ type Manager struct {
 	// restart. Nil means no rescan. rescanAt throttles it.
 	rescanAVDs func()
 	rescanAt   time.Time
+	// rescanSims lists simctl and syncs the simulators, so one made by
+	// `simctl create` is found before the next poll. Nil means no rescan.
+	// simRescanAt throttles it.
+	rescanSims  func()
+	simRescanAt time.Time
 	// emulatorShutdown is how long one goes unused before it is shut down,
 	// or 0 for never.
 	emulatorShutdown time.Duration
@@ -1613,7 +1618,17 @@ func (m *Manager) Target(id string) (target.Target, bool) {
 	m.mu.Lock()
 	t, ok := m.targets[m.canonical(id)]
 	m.mu.Unlock()
-	if !ok && strings.HasPrefix(id, "avd:") && m.RescanAVDs() {
+	if ok {
+		return t, true
+	}
+	rescanned := false
+	switch {
+	case strings.HasPrefix(id, "avd:"):
+		rescanned = m.RescanAVDs()
+	case strings.HasPrefix(id, "sim:"):
+		rescanned = m.RescanSimulators()
+	}
+	if rescanned {
 		m.mu.Lock()
 		defer m.mu.Unlock()
 		t, ok = m.targets[m.canonical(id)]
@@ -1622,7 +1637,7 @@ func (m *Manager) Target(id string) (target.Target, bool) {
 }
 
 // Registered reports whether id is a registered target. Unlike Target it
-// never rescans the AVD directory, so the rescan itself may call it.
+// never rescans the AVD directory or simctl, so a rescan itself may call it.
 func (m *Manager) Registered(id string) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -1652,6 +1667,34 @@ func (m *Manager) RescanAVDs() bool {
 		return false
 	}
 	m.rescanAt = time.Now()
+	m.mu.Unlock()
+	f()
+	return true
+}
+
+// simRescanEvery bounds how often an unknown sim: id triggers a simctl
+// listing.
+const simRescanEvery = 2 * time.Second
+
+// SetSimulatorRescan sets the function that lists simctl and syncs the
+// simulators. It must take m.mu itself (SyncSimulatorsAt does): Target calls
+// it with m.mu released.
+func (m *Manager) SetSimulatorRescan(f func()) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.rescanSims = f
+}
+
+// RescanSimulators lists simctl for simulators made since the last poll, at
+// most once per simRescanEvery. It reports whether it listed.
+func (m *Manager) RescanSimulators() bool {
+	m.mu.Lock()
+	f := m.rescanSims
+	if f == nil || time.Since(m.simRescanAt) < simRescanEvery {
+		m.mu.Unlock()
+		return false
+	}
+	m.simRescanAt = time.Now()
 	m.mu.Unlock()
 	f()
 	return true
