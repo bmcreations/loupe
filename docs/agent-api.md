@@ -181,7 +181,7 @@ pulses where it last acted for 20 seconds more, then fades.
 
 | `match` field | Meaning |
 |---|---|
-| `id` | Resource id on Android, accessibility identifier on iOS. A bare Android name (`send`) matches any package's `:id/send`. |
+| `id` | Resource id on Android, accessibility identifier on iOS. A bare Android name (`send`) matches any package's `:id/send`. On a simulator, a Flutter id needs more than `identifier` on its `Semantics` (see below). |
 | `text` | The node's text, or the label of a node that has no text (see below). On a simulator a button's label is its `text`. |
 | `desc` | The content description. |
 | `contains` | `true` makes `text` and `desc` case-insensitive substring matches. Otherwise they match exactly. |
@@ -195,6 +195,14 @@ always wins, with or without `contains`: a TextView reading "Search" is picked
 over an icon whose `desc` is "Search", and a node with text "Archive" and
 `desc` "Delete" never matches `text=Delete`. `desc` stays a match on `desc`
 alone.
+
+A Flutter id can match on Android and not on an iOS simulator.
+`Semantics(identifier: 'send', child: IconButton(...))` gives Android a `View`
+with `id: "send"` (#134). On a simulator `/api/ui` shows only the Button, with
+no id, and `tap id=send` answers `noMatch`. The id is reported when the same
+`Semantics` also sets `label` and `button: true`, when it wraps a `TextField`,
+or when `MergeSemantics` wraps it. `text=Send` finds the button without an id.
+The layouts that were checked are in `docs/ios.md`.
 
 The fallback is decided on each dump, which matters to the calls that dump
 more than once:

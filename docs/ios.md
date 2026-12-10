@@ -98,6 +98,28 @@ second on a busy screen, and 1-4.6s the first time after the input process
 starts. The input process stops after two minutes idle and restarts on the
 next command.
 
+**A Flutter `Semantics` that sets only `identifier` has no id on a
+simulator.** Around an `IconButton` it gives Android a `View` with the id
+(#134), but a simulator's `/api/ui` shows the Button with no id, and `tap id=`
+answers `noMatch`. Flutter's iOS embedding does not make a semantics node an
+accessibility element when it carries only an identifier (`SemanticsObject.mm`
+in Flutter 3.50.0), and the simulator's accessibility translator hands simcap
+elements only. On an iPhone 17 simulator with iOS 27.2, simcap's reads did not
+return the id: no element in the tree carried it, the hit test at the button's
+centre answered the button without it, and the parent read returned nothing
+for any element. These layouts kept the id, and `tap id=` ran the action on
+each of two tries:
+
+| Layout | `/api/ui` |
+| --- | --- |
+| `Semantics(identifier: 'send', label: 'Send', button: true, child: ExcludeSemantics(child: IconButton(...)))` | Button "Send", id `send` |
+| `MergeSemantics(child: Semantics(identifier: 'send', child: IconButton(...)))` | Button "Send", id `send` |
+| `Semantics(identifier: 'close', button: true, label: 'Close', child: GestureDetector(...))` | Button "Close", id `close` |
+| `Semantics(identifier: 'message', child: TextField(...))` | TextField, id `message` |
+
+In the layout from #134, `text=Send` matched the button and sent the message.
+A cabled iPhone reads its tree another way and was not checked.
+
 ### Boot with fewer background daemons
 
 `-simulator-slim` (config `simulatorSlim`) boots a simulator with 168
