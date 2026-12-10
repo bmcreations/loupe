@@ -34,7 +34,7 @@ import { mount as mountFold } from './fold.js';
 import { mount as mountAppCard } from './appcard.js';
 import { mount as mountDeviceSettings } from './devicesettings.js';
 import { mount as mountCamera, offered as cameraOffered } from './camera.js';
-import { mount as mountInspect } from './inspect.js';
+import { mount as mountInspect, pickTarget, treeIsStale } from './inspect.js';
 import { mount as mountEventLog, mountLogPage, decodeEvent } from './eventlog.js';
 import { mount as mountImmersive, centreFit } from './immersive.js';
 import { mount as mountDoubleTap } from './doubletap.js';
@@ -44,6 +44,7 @@ import { mount as mountDrop } from './drop.js';
 import { mount as mountRecord } from './record.js';
 import { mount as mountFlag, flagShortcut } from './flag.js';
 import { mount as mountTouches } from './touches.js';
+import { mount as mountSync } from './sync.js';
 import { mount as mountCursors } from './cursor.js';
 import { mount as mountExtOverlays } from './extoverlay.js';
 import { mount as mountStreamConfig } from './streamconfig.js';
@@ -208,6 +209,11 @@ function makePaneEls() {
   };
 }
 
+// Synced input (sync.js). Declared here because createPaneFor's hooks read
+// it; it is mounted right after panes, below, and the hooks do nothing
+// while it is null.
+let sync = null;
+
 // createPaneFor builds one pane: its clone in #stage, and the target's
 // connection, decoder and render loop, its canvas input, and the modules
 // that draw over it or hold its session (pane.js). panes.js calls it.
@@ -262,6 +268,12 @@ function createPaneFor(targetId, id) {
       onHeldByOther: (pp, on) => {
         pp.heldByOther = on;
         if (focused() === pp) refreshToolSections();
+        paintPaneHeader(pp);
+      },
+      // An agent driving or waiting on the pane's device: sync skips it.
+      onAgent: (pp, state, name) => {
+        pp.agent = { state, name };
+        paintPaneHeader(pp);
       },
       // html.inspecting is the page's, so only the focused pane's inspect
       // sets it; focusing another pane turns the old one's off first.
@@ -302,7 +314,10 @@ function createPaneFor(targetId, id) {
     label: (t) => labelFor(t),
     openPicker: () => openPicker(),
     onInit: (pp, info) => onPaneInit(pp, info),
-    onShape: (pp) => onPaneShape(pp),
+    onShape: (pp) => { onPaneShape(pp); if (sync) sync.shape(pp); },
+    // Input this pane just sent, which sync mirrors to the other panes.
+    onPointer: (pp, action, nx, ny, t) => { if (sync) sync.pointer(pp, action, nx, ny, t); },
+    onWheel: (pp, nx, ny, h, v) => { if (sync) sync.wheel(pp, nx, ny, h, v); },
     onStatus: (pp) => { if (isFront()) paintConnection(); paintPaneHeader(pp); },
     onStats: (pp) => { if (isFront()) refreshPill(); paintPaneHeader(pp); },
     onClosed: (pp) => onPaneClosed(pp),
@@ -320,6 +335,10 @@ function createPaneFor(targetId, id) {
   // phase, so the canvas's own pointerdown (the touch it sends) comes after
   // focus has moved and the page's actions already point at this pane.
   els.root.addEventListener('pointerdown', () => panes.focus(p.id), true);
+  // A pointer over the source refreshes sync's copy of its tree, so a tap
+  // that follows is matched against what is on screen now.
+  els.canvas.addEventListener('pointerenter', () => { if (sync) sync.hover(p, true); });
+  els.canvas.addEventListener('pointermove', () => { if (sync) sync.hover(p, false); });
   // Both images are laid out from their natural size, which is 0 until they
   // decode, so the first fit after a target change is the one that would get
   // it wrong. The mask carries the punch hole, so it needs this as much.
@@ -354,7 +373,10 @@ function paintPaneHeader(p) {
   const isFocused = focused() === p;
   p.els.root.classList.toggle('focused', isFocused);
   p.els.header.hidden = panes.list().length < 2;
-  p.header.paint(paneHeaderModel(p, { index, focused: isFocused, now: performance.now(), key: paneKey(isMac) }));
+  p.header.paint(paneHeaderModel(p, {
+    index, focused: isFocused, now: performance.now(), key: paneKey(isMac),
+    sync: sync ? sync.stateFor(p.id) : null,
+  }));
 }
 
 // The targets of panes closed by undocking, reopened on docking again.
@@ -367,6 +389,28 @@ const panes = createPanes({ create: createPaneFor, destroy: destroyPane, max: 4 
 // Page modules that act on "the device" read it through focused(), never a
 // pane captured at mount: focus moves between panes.
 function focused() { return panes.focused(); }
+
+// The focused pane's input, mirrored to the others while the overflow menu's
+// "Sync input" is on (sync.js). Each sibling is gated by its own pane and
+// /api/targets row: claims, hands off and an agent's state come from there.
+sync = mountSync({
+  panes,
+  fetchImpl: (url, init) => fetch(url, init),
+  pickTarget,
+  treeIsStale,
+  targetFor: (id) => {
+    const t = lastTargets.find((x) => x.id === id);
+    return { ...(t || {}), os: (t && t.os) || targetKind(id) };
+  },
+  report,
+  now: () => performance.now(),
+  setTimeout: (fn, ms) => setTimeout(fn, ms),
+  clearTimeout: (handle) => clearTimeout(handle),
+  onState: (id) => {
+    const p = panes.list().find((x) => x.id === id);
+    if (p) paintPaneHeader(p);
+  },
+});
 
 // Docked desktop opens every target the URL names, side by side; a phone
 // opens the first (syncDock reopens the rest on docking). Before the target
@@ -1409,7 +1453,9 @@ function sendKey(action, keycode, mods = 0) {
   dv.setUint8(1, action);
   dv.setInt32(2, keycode);
   if (mods) dv.setUint8(6, mods);
-  p.send(buf);
+  // Sync mirrors it after the send; Home, Back, Recents and Power go to the
+  // other panes once, by button name, on key-up.
+  if (p.send(buf) && sync) sync.key(p, action, keycode, buf);
 }
 
 // The nav row's three buttons and their sendKey() wiring are built by
@@ -2111,6 +2157,7 @@ async function pressIOSButton(name) {
     }
   }
   if (!res.ok) throw new Error(`button: ${res.status} ${(await res.text()).trim().slice(0, 120)}`);
+  if (sync) sync.button(p, name);
 }
 
 // Tools sheet panels, client Task 9. Each is mounted regardless of whether
@@ -2189,7 +2236,7 @@ const keyboard = mountKeyboard({
         const buf = new Uint8Array(1 + bytes.length);
         buf[0] = MSG_TEXT;
         buf.set(bytes, 1);
-        p.send(buf.buffer);
+        if (p.send(buf.buffer) && sync) sync.text(p, buf.buffer);
       }
     } else if (body.action === 'key') {
       const mods = modBits(body.modifiers);
@@ -2322,6 +2369,13 @@ const corners = mountCorners(el.cornerNav, el.cornerMore, {
     onChange: (fn) => recordListeners.push(fn),
   },
   touches,
+  // "Sync input" is offered only side by side; closing down to one pane
+  // turns it off (sync.panesChanged).
+  sync: {
+    on: () => sync.on(),
+    set: (v) => sync.setOn(v),
+    available: () => panes.list().length >= 2,
+  },
   toast: el.toast,
   report,
   closeOtherPanels: () => {
@@ -2405,6 +2459,8 @@ function focusMoved() {
 
 panes.onChange(({ kind }) => {
   focusMoved();
+  // Before the headers paint: below two panes this turns sync off.
+  sync.panesChanged();
   panes.each(paintPaneHeader);
   if (kind !== 'focus') fitScreen();
   syncUrl();

@@ -435,6 +435,33 @@ test('Show touches is a checkmark item on every target, its state re-read each o
   assert.equal(moreMenu.classList.contains('checked'), true, 'one checkmark indents every label');
 });
 
+test('Sync input is a checkmark item shown only while available, absent without the dep', () => {
+  const plain = buildDom();
+  mount(plain.nav, plain.more, { touches: { pref: () => false, setPref() {} } });
+  plain.moreBtn.dispatch('click');
+  assert.equal(plain.moreMenu.querySelectorAll('.moreMenuItem').some((b) => b.textContent === 'Sync input'), false);
+
+  const { nav, more, moreBtn, moreMenu } = buildDom();
+  let on = false;
+  let panes = 1;
+  mount(nav, more, { sync: { on: () => on, set: (v) => { on = v; }, available: () => panes >= 2 } });
+  moreBtn.dispatch('click');
+  const sw = moreMenu.querySelectorAll('.moreMenuItem').find((b) => b.textContent === 'Sync input');
+  assert.ok(sw, 'the item exists with the dep');
+  assert.equal(sw.getAttribute('role'), 'menuitemcheckbox');
+  assert.equal(sw.hidden, true, 'one pane: not offered');
+  moreBtn.dispatch('click');
+  panes = 2;
+  moreBtn.dispatch('click');
+  assert.equal(sw.hidden, false);
+  assert.equal(sw.getAttribute('aria-checked'), 'false');
+  sw.dispatch('click');
+  assert.equal(on, true);
+  moreBtn.dispatch('click');
+  assert.equal(sw.getAttribute('aria-checked'), 'true');
+  assert.equal(moreMenu.classList.contains('checked'), true);
+});
+
 test('an overflow menu item with hidden set is not displayed', async () => {
   // .moreMenuItem sets display: flex, which beats the browser's own [hidden]
   // rule; only an author rule that wins over it keeps a hidden item out of

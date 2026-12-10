@@ -74,5 +74,39 @@ test('paint skips writes when nothing changed', () => {
   assert.equal(host.querySelector('.paneName').textContent, 'touched');
 });
 
+test('model carries the sync state, and null while sync is off', () => {
+  assert.equal(model(fakePane(), { index: 1, now: NOW }).sync, null);
+  const m = model(fakePane(), { index: 2, now: NOW, sync: { state: 'coords', text: 'coords', tone: 'warn', title: 'By position: no match' } });
+  assert.deepEqual(m.sync, { state: 'coords', text: 'coords', tone: 'warn', title: 'By position: no match' });
+});
+
+test('the sync chip is hidden while off, and shows the text, tone and title', () => {
+  const host = new FakeElement('div');
+  const h = mount(host, { onClose() {} });
+  const chip = () => host.querySelector('.paneSync');
+  h.paint(model(fakePane(), { index: 1, now: NOW }));
+  assert.equal(chip().hidden, true);
+  h.paint(model(fakePane(), { index: 1, now: NOW, sync: { state: 'synced', text: 'synced', tone: 'neutral', title: 'Mirrors the focused pane' } }));
+  assert.equal(chip().hidden, false);
+  assert.equal(chip().textContent, 'synced');
+  assert.equal(chip().className, 'paneSync neutral synced');
+  h.paint(model(fakePane(), { index: 1, now: NOW, sync: { state: 'skipped', text: 'hands off', tone: 'warn', title: 'Not mirrored: hands off' } }));
+  assert.equal(chip().textContent, 'hands off');
+  assert.equal(chip().title, 'Not mirrored: hands off');
+  assert.equal(chip().className, 'paneSync warn skipped');
+  h.paint(model(fakePane(), { index: 1, now: NOW }));
+  assert.equal(chip().hidden, true);
+});
+
+test('an unchanged sync state writes nothing', () => {
+  const host = new FakeElement('div');
+  const h = mount(host, { onClose() {} });
+  const sync = { state: 'source', text: 'sync', tone: 'neutral', title: 'Input here is mirrored' };
+  h.paint(model(fakePane(), { index: 1, now: NOW, sync }));
+  host.querySelector('.paneSync').textContent = 'touched';
+  h.paint(model(fakePane(), { index: 1, now: NOW, sync: { ...sync } }));
+  assert.equal(host.querySelector('.paneSync').textContent, 'touched');
+});
+
 if (failures) { console.log(`FAIL ${failures}`); process.exit(1); }
 console.log('PASS');
