@@ -39,7 +39,8 @@ and simcap has only been run against iPhones.
   `simctl create` followed at once by a boot of the new id works.
   `GET /api/targets` lists simctl too, at most every 2s and on a throttle of
   its own, and waits on it at most 1s, so the new simulator is in the list
-  as well.
+  as well. One of these listings runs at a time, apart from the 5s poll: a
+  call or list that arrives while one runs waits for it.
 - **Shut Down and Delete** in the picker stop a simulator and remove it. A
   stopped simulator refuses a reopen while the stop runs and for 10s after
   it. A deleted simulator is
