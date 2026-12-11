@@ -659,7 +659,7 @@ and time.
 On Android, `list=1` answers one level of a folder as JSON instead of a tar,
 so an agent can find a file before pulling it. It reads where a pull reads,
 under the same checks, claims and trace action (`pull`, with `list: true`
-and the entry count). `limit` caps the entries returned: 500 by default,
+and `entries`, the folder's count before `limit`). `limit` caps the entries returned: 500 by default,
 5000 at most.
 
 ```
