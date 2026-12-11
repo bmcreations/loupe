@@ -301,6 +301,13 @@ Sent again, with new dimensions, on a rotation -- see `CLAUDE.md` trap 42. The
 client treats a changed `codedWidth`/`codedHeight` as grounds to resize the
 canvas and reconfigure the decoder.
 
+A simulator is the exception: turned, it keeps streaming its portrait
+framebuffer with the app drawn sideways inside it, so no init is resent. The
+web client learns the turn from `contentRotation` in `GET /api/frame` (see
+`docs/targets.md`), refetches it on every `rotate` event and every 3s, and
+draws the picture turned. Touch and scroll coordinates on the wire stay in the
+stream's own portrait pixels: the client turns a pointer back before it sends.
+
 ### Pong
 
 Fixture: `testdata/protocol/pong.hex`. Built by `session.EncodePong`.

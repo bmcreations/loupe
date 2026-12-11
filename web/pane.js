@@ -13,7 +13,8 @@
 //          logList, logBadge, m: {fps, dec, rtt, jit, q, drop, buf, trans, shed, rate} }
 //   lib: { connectTransport, ArrivalJitter, JitterBuffer, createRotator, closedExhausted, MSG_ROTATE,
 //          secondRtt, mountOverlay, reconnectingState, shutDownState, connectingState,
-//          afterClose, afterResume, endedFromClose }
+//          afterClose, afterResume, endedFromClose,
+//          turnPoint, unturnPoint, unturnVector }   orientation.js's, for a turned simulator picture
 //   modules: { touches, cursor, overlays, control, inspect, eventlog, record, flag }, each that module's mount.
 //     The pane mounts each once, with getters bound to itself; pane.mods holds what they return.
 //   moduleDeps: the page things those mounts need:
@@ -224,6 +225,12 @@ export function createPane(deps) {
   // fetches and lays them out; the pane only holds them for its target.
   let frame = null;
   let frameFor = null;
+  // How many clockwise quarter turns the page draws this pane's picture at:
+  // a simulator in landscape streams its portrait framebuffer with the app
+  // sideways in it (contentRotation in /api/frame). app.js sets it and lays
+  // the turned picture out; the pointer reads it here to turn back. 0 for
+  // anything that is not a simulator.
+  let contentTurn = 0;
   // Why the server ended this target's session ('shutDown' or 'deleted'),
   // or null. Set by MsgEnded or a WebTransport close with code 3, read by
   // onClose, and cleared by every connect and target switch.
@@ -981,14 +988,18 @@ export function createPane(deps) {
   }
 
   function toStreamCoords(ev) {
+    // A turned canvas's bounding box is the turned picture's, so the pointer
+    // is read as a fraction of what is on screen and turned back into the
+    // stream's own picture before it is scaled to the stream's pixels.
     const rect = el.canvas.getBoundingClientRect();
     // Clamp: a drag that leaves the canvas should pin to the edge rather than
     // inject an off-screen coordinate the device will reject.
     const x = Math.min(Math.max(ev.clientX - rect.left, 0), rect.width);
     const y = Math.min(Math.max(ev.clientY - rect.top, 0), rect.height);
+    const [u, v] = lib.unturnPoint(contentTurn, x / rect.width, y / rect.height);
     return {
-      x: Math.round(x / rect.width * el.canvas.width),
-      y: Math.round(y / rect.height * el.canvas.height),
+      x: Math.round(u * el.canvas.width),
+      y: Math.round(v * el.canvas.height),
     };
   }
 
@@ -1087,8 +1098,9 @@ export function createPane(deps) {
     if (info && !info.control) return;
     ev.preventDefault();
     const { x, y } = toStreamCoords(ev);
-    const h = -ev.deltaX / 120;
-    const v = -ev.deltaY / 120;
+    // Read along the page's axes; a turned picture's axes are not the
+    // stream's, so the amounts turn back with the point.
+    const [h, v] = lib.unturnVector(contentTurn, -ev.deltaX / 120, -ev.deltaY / 120);
     if (send(scrollPacket(x, y, h, v)) && el.canvas.width && el.canvas.height) {
       onWheel(pane, x / el.canvas.width, y / el.canvas.height, h, v);
     }
@@ -1141,6 +1153,8 @@ export function createPane(deps) {
     set frame(v) { frame = v; },
     get frameFor() { return frameFor; },
     set frameFor(v) { frameFor = v; },
+    get contentTurn() { return contentTurn; },
+    set contentTurn(v) { contentTurn = v; },
     stats() {
       return {
         fps, decFps, kbps, rtt, dropped, decodeErrors, shedRate, health, healthReason,
@@ -1164,6 +1178,9 @@ export function createPane(deps) {
       mods.record.onTargetSwitch(next);
       mods.flag.onTargetSwitch();
       targetId = next;
+      // The old target's turn says nothing about the new one; app.js asks
+      // again once the new session's init arrives.
+      contentTurn = 0;
       health = undefined;
       healthReason = '';
       flowQueueMs = NaN;
@@ -1190,16 +1207,20 @@ export function createPane(deps) {
   // The per-pane modules, each mounted once against this pane. Their reports
   // go through the pane's report, so they carry pane and target too.
   const mdeps = deps.moduleDeps || {};
+  // A stream fraction as a fraction of the picture on screen, for the
+  // markers that draw an agent's touch or cursor over a turned picture.
+  const toDisplay = (f) => lib.turnPoint(contentTurn, f[0], f[1]);
   const mount = deps.modules;
   mods = {
     touches: mount.touches(el.touchLayer, {
       canvas: el.canvas,
+      toDisplay,
       storage: mdeps.storage,
       report,
     }),
     // Not behind "Show touches": they are how a person sees that an agent is
     // driving, not a debugging aid.
-    cursor: mount.cursor(el.cursorLayer, { canvas: el.canvas }),
+    cursor: mount.cursor(el.cursorLayer, { canvas: el.canvas, toDisplay }),
     // What an extension put over the screen; the server resends it after
     // every init, so a reconnect redraws it.
     overlays: mount.overlays(el.extLayer, { canvas: el.canvas, storage: mdeps.storage }),

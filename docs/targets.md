@@ -790,11 +790,23 @@ answers 501, as synthetic does.
   `contentRotation`, and the client hides it when the stream is not portrait.
 - A **turned simulator** keeps its picture's size: the content is drawn turned
   inside it, and the frame's geometry and art stay upright. `contentRotation`
-  is the number of clockwise quarter turns the client applies to the picture
-  and the frame together (3 for landscapeLeft). It is omitted when upright, and
-  always on Android, whose picture already follows the turn. The stream's size
-  does not change, so no init is resent; a client refetches the frame after a
-  rotate.
+  is the number of clockwise quarter turns that show the picture and the frame
+  together upright: `(4 - orientation) % 4`, so 3 for landscapeLeft (rotate
+  `to` 1) and 1 for landscapeRight (`to` 3). It is omitted when upright. The
+  stream's size does not change, so no init is resent.
+- The **web client turns a simulator's picture** by `contentRotation`, with
+  the bezel when one is shown and alone when it is off. It reads the field from
+  `/api/frame` when the pane first loads its frame, again on every `rotate`
+  event published to the target's viewers, and every 3s while the page is
+  visible, which catches a turn made in Simulator.app. A pointer or wheel on the turned
+  picture is turned back into the stream's portrait pixels before it is sent,
+  the same device pixels `/api/input` takes, and an agent's touch and cursor
+  markers are turned forward onto the picture. The inspect overlay, flag
+  regions and extension overlays are still drawn unturned.
+- **Android** also sets `contentRotation` when an app locks the device another
+  way than its display (`ContentRotationFor`). The web client does not apply
+  it there: an Android picture already follows the display's turn, and the
+  bezel turns by `rotation`.
 - The art is cached and ETagged. It is about 230KB for a Pixel.
 - The frame is **off by default in the client**. It costs about a tenth of each
   axis of the screen.

@@ -103,3 +103,83 @@ export function frameWantedFrom(stored) {
   if (stored === null || stored === undefined) return true;
   return stored === '1';
 }
+
+// A simulator turned to landscape keeps streaming its portrait framebuffer,
+// with the app drawn sideways inside it: no new SPS, no new stream size, and
+// no frame.rotation, because the bezel does not turn either. /api/frame says
+// so in contentRotation: how many clockwise quarter turns of the picture and
+// the bezel together show the app upright. The server derives it as
+// (4 - orientation) % 4 from the simulator's UIDeviceOrientation, so
+// landscapeLeft (the device turned counter-clockwise) is 3 and landscapeRight
+// is 1.
+//
+// contentTurnFor is the one gate: only a simulator target takes it. Android
+// also sets contentRotation, for an app locked to an orientation the display
+// is not in, and the page has always ignored it there; changing that is a
+// separate decision, so an Android id answers 0 whatever the frame says.
+export function contentTurnFor(frame, targetId) {
+  if (!/^sim:/.test(String(targetId || ''))) return 0;
+  const q = Number(frame && frame.contentRotation);
+  if (!Number.isFinite(q)) return 0;
+  return ((Math.round(q) % 4) + 4) % 4;
+}
+
+// turnPoint maps a fraction of the stream's picture to a fraction of the box
+// it is drawn in once turned q clockwise quarter turns, with y pointing down
+// as on the page. One turn sends the picture's top-left to the box's
+// top-right: (x, y) -> (1 - y, x). This is the direction CSS rotate(90deg)
+// turns, which is how turnedArt draws the picture; unturnPoint and
+// unturnVector are its inverse. To turn the other way, change the count
+// contentTurnFor returns to (4 - q) % 4: that flips the picture, the pointer
+// and the wheel together, where editing one table here would not.
+export function turnPoint(q, x, y) {
+  switch (((q % 4) + 4) % 4) {
+    case 1: return [1 - y, x];
+    case 2: return [1 - x, 1 - y];
+    case 3: return [y, 1 - x];
+    default: return [x, y];
+  }
+}
+
+// unturnPoint is turnPoint's inverse: a fraction of the turned box back to a
+// fraction of the stream's own picture, which the caller scales by the
+// stream's width and height to get the device pixels /api/input takes. For a
+// simulator those are the portrait framebuffer's, whatever way it is turned.
+export function unturnPoint(q, u, v) {
+  switch (((q % 4) + 4) % 4) {
+    case 1: return [v, 1 - u];
+    case 2: return [1 - u, 1 - v];
+    case 3: return [1 - v, u];
+    default: return [u, v];
+  }
+}
+
+// unturnVector is unturnPoint without the offset, for a direction rather than
+// a place: a wheel's horizontal and vertical amounts, read along the page's
+// axes, become amounts along the stream's. 0 - n rather than -n, so a zero
+// stays a zero and not a -0.
+export function unturnVector(q, h, v) {
+  switch (((q % 4) + 4) % 4) {
+    case 1: return [v, 0 - h];
+    case 2: return [0 - h, 0 - v];
+    case 3: return [0 - v, h];
+    default: return [h, v];
+  }
+}
+
+// turnedBox is the size of a w by h box once turned q quarter turns: the sides
+// swap on an odd turn.
+export function turnedBox(q, w, h) {
+  return q % 2 ? { width: h, height: w } : { width: w, height: h };
+}
+
+// turnedPlacement is the transform for a node placed at (left, top) inside a
+// boxW by boxH box, with its own transform inner, once the whole box is turned
+// q clockwise quarter turns about its top-left corner and put back in view
+// (turnedArt's turn). The node keeps left and top at 0 and transform-origin
+// 0 0, so the offset moves into the transform, between its own turn and the
+// box's. CSS applies the right-most function first.
+export function turnedPlacement(q, boxW, boxH, left, top, inner = '') {
+  const outer = turnedArt(q, boxW, boxH).transform;
+  return [outer, `translate(${left}px, ${top}px)`, inner].filter(Boolean).join(' ');
+}

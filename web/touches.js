@@ -79,6 +79,8 @@ export const LIFT_MS = 450;
 // deps:
 //   canvas -- the stream's canvas. Its pointer events are this phone's
 //     touches, and its box is where every marker is placed.
+//   toDisplay -- optional ([x, y]) -> [x, y]: a stream fraction as a fraction
+//     of the picture on screen, for one drawn turned. Defaults to the same.
 //   storage -- localStorage or null (handedness.js's safeStorage).
 //   report(obj) -- client telemetry.
 //   setTimeout, raf -- default to the window's; a test passes its own.
@@ -101,8 +103,11 @@ export function mount(layer, deps) {
     return { left: c.left - l.left, top: c.top - l.top, width: c.width, height: c.height };
   }
 
+  // f is a fraction of the stream's picture; a simulator's picture can be
+  // drawn turned, and deps.toDisplay says where that fraction is on screen.
   function atFraction(f, box) {
-    return { x: box.left + f[0] * box.width, y: box.top + f[1] * box.height };
+    const [x, y] = deps.toDisplay ? deps.toDisplay(f) : f;
+    return { x: box.left + x * box.width, y: box.top + y * box.height };
   }
 
   function atPointer(ev, box) {

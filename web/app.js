@@ -15,7 +15,10 @@ import { createPanes, parseTargets, buildSearch, paneShortcut, paneKey } from '.
 import { model as paneHeaderModel, mount as mountPaneHeader } from './paneheader.js';
 import { showToast } from './toast.js';
 import { createRotator, closedExhausted, MSG_ROTATE } from './rotate.js';
-import { frameNeedsRecheck, frameSuitsStream, frameWantedFrom, orientationOf, turnedArt } from './orientation.js';
+import {
+  contentTurnFor, frameNeedsRecheck, frameSuitsStream, frameWantedFrom, orientationOf, turnedArt,
+  turnedBox, turnedPlacement, turnPoint, unturnPoint, unturnVector,
+} from './orientation.js';
 import { fitStage, placeArt, gridCells } from './layout.js';
 import { mount as mountSheet, HARDWARE_KEYS } from './sheet.js';
 import { readHand, writeHand, applyHand, safeStorage } from './handedness.js';
@@ -230,6 +233,7 @@ function createPaneFor(targetId, id) {
       connectTransport, ArrivalJitter, JitterBuffer, createRotator, closedExhausted, MSG_ROTATE,
       secondRtt, mountOverlay, reconnectingState, shutDownState, connectingState,
       afterClose, afterResume, endedFromClose,
+      turnPoint, unturnPoint, unturnVector,
     },
     modules: {
       touches: mountTouches, cursor: mountCursors, overlays: mountExtOverlays, control: mountControl,
@@ -1021,6 +1025,7 @@ function routeControl(p, type, body) {
         const ev = decodeEvent(body);
         p.mods.touches.onEvent(ev);
         p.mods.cursor.onEvent(ev);
+        onRotateEvent(p, ev);
       } catch (_) {}
       return p.mods.eventlog.handleEvent(body);
     }
@@ -1086,13 +1091,23 @@ function onPaneClosed(p) {
 // place writes placeArt's result -- a piece of skin art at its own natural
 // size, turned about the top-left corner of the gridW by gridH layout it is
 // drawn on, which is the anchor the turn leaves fixed -- onto a node.
-function place(node, x, y, w, h, gridW, gridH, scale, turn) {
+//
+// outer, when given, is a simulator's content turn: the whole boxW by boxH
+// bezel turned q times about its top-left (see layoutScreen). The node's
+// offset then moves into its transform, outside its own turn.
+function place(node, x, y, w, h, gridW, gridH, scale, turn, outer) {
   const box = placeArt(x, y, w, h, scale, turn, turnedArt, gridW, gridH);
-  node.style.left = box.left + 'px';
-  node.style.top = box.top + 'px';
   node.style.width = box.width + 'px';
   node.style.height = box.height + 'px';
   node.style.transformOrigin = '0 0';
+  if (outer) {
+    node.style.left = '0px';
+    node.style.top = '0px';
+    node.style.transform = turnedPlacement(outer.q, outer.width, outer.height, box.left, box.top, box.transform);
+    return;
+  }
+  node.style.left = box.left + 'px';
+  node.style.top = box.top + 'px';
   node.style.transform = box.transform;
 }
 
@@ -1337,19 +1352,29 @@ function layoutScreen(p, cell) {
   showFrameParts(p, frame);
   const boxW = frame ? frame.width : cw;
   const boxH = frame ? frame.height : ch;
+  // A simulator in landscape streams its portrait framebuffer with the app
+  // drawn sideways in it, and neither the stream nor the bezel turns, so the
+  // page turns both: q clockwise quarter turns (contentRotation, simulators
+  // only; 0 everywhere else, which leaves every line below as it was). The
+  // fit and the wrap take the turned box; everything inside is laid out
+  // unturned, as before, and then turned with it about the box's top-left.
+  // The wrap itself stays upright because zoom.js owns its transform.
+  const q = p.contentTurn || 0;
+  const seen = turnedBox(q, boxW, boxH);
 
   const fit = immersed || cell
-    ? centreFit({ width: availW, height: availH }, { width: boxW, height: boxH })
-    : fitStage({ width: availW, height: availH }, { width: boxW, height: boxH }, cornerReservation());
+    ? centreFit({ width: availW, height: availH }, seen)
+    : fitStage({ width: availW, height: availH }, seen, cornerReservation());
   if (!fit) return;
   const { scale, x, y, width, height } = fit;
+  const outer = q ? { q, width: boxW * scale, height: boxH * scale } : null;
 
   // A peek's window takes the bezel's shape once per shape. What the page
   // keeps beside the box is the stage's padding plus, below the device, the
   // band the corners sit in, or beside it, their columns.
   if (peek.active && frame && !cell) {
     const c = cornerReservation();
-    peek.sizeTo({ width: boxW, height: boxH }, {
+    peek.sizeTo(seen, {
       width: stageRect.width - availW + (fit.band ? 0 : 2 * (c.width + c.gap)),
       height: stageRect.height - availH + (fit.band ? c.height + c.gap : 0),
     });
@@ -1373,8 +1398,20 @@ function layoutScreen(p, cell) {
       node.style.height = '';
       node.style.transform = '';
     }
+    e.canvas.style.position = '';
     e.canvas.style.borderRadius = '';
     e.wrap.style.borderRadius = '';
+    if (outer) {
+      // No bezel: the canvas alone is the box, at its own portrait size,
+      // turned into the wrap's landscape one.
+      e.canvas.style.position = 'absolute';
+      e.canvas.style.left = '0px';
+      e.canvas.style.top = '0px';
+      e.canvas.style.width = outer.width + 'px';
+      e.canvas.style.height = outer.height + 'px';
+      e.canvas.style.transformOrigin = '0 0';
+      e.canvas.style.transform = turnedPlacement(q, outer.width, outer.height, 0, 0);
+    }
     return;
   }
 
@@ -1393,10 +1430,20 @@ function layoutScreen(p, cell) {
   const turn = frame.rotation || 0;
   const odd = turn % 2 === 1;
   for (const node of [e.canvas, e.frameCutout]) {
-    node.style.left = Math.round(d.x * scale) + 'px';
-    node.style.top = Math.round(d.y * scale) + 'px';
     node.style.width = Math.round(d.width * scale) + 'px';
     node.style.height = Math.round(d.height * scale) + 'px';
+    if (outer) {
+      node.style.left = '0px';
+      node.style.top = '0px';
+      node.style.transformOrigin = '0 0';
+      node.style.transform = turnedPlacement(q, outer.width, outer.height,
+        Math.round(d.x * scale), Math.round(d.y * scale));
+      continue;
+    }
+    node.style.left = Math.round(d.x * scale) + 'px';
+    node.style.top = Math.round(d.y * scale) + 'px';
+    // Cleared only once a turn has set it: nothing else writes these.
+    if (node.style.transform) node.style.transform = '';
   }
 
   // mask.webp is exactly the display and carries its rounded corners and its
@@ -1413,10 +1460,10 @@ function layoutScreen(p, cell) {
   const layoutW = odd ? frame.height : frame.width, layoutH = odd ? frame.width : frame.height;
   place(e.frameMask, d.x, d.y,
     e.frameMask.naturalWidth || displayW, e.frameMask.naturalHeight || displayH,
-    displayW, displayH, scale, turn);
+    displayW, displayH, scale, turn, outer);
   place(e.frameArt, 0, 0,
     e.frameArt.naturalWidth || layoutW, e.frameArt.naturalHeight || layoutH,
-    layoutW, layoutH, scale, turn);
+    layoutW, layoutH, scale, turn, outer);
 
   if (frame.source === 'skin') {
     // The art draws its own rounded screen over the top. The canvas is still
@@ -1555,6 +1602,7 @@ function clearFrame(p) {
 function applyFrame(p, frame) {
   const e = p.els;
   p.frame = frame;
+  p.contentTurn = contentTurnFor(frame, p.targetId);
   e.wrap.classList.toggle('skin', frame.source === 'skin');
   e.wrap.classList.toggle('derived', frame.source !== 'skin');
 
@@ -1592,7 +1640,7 @@ const FRAME_RETRIES = 10;
 
 async function refreshFrame(p, tries = 0) {
   clearTimeout(p.frameRetry);
-  if (!state.frameWanted || !p.targetId) { clearFrame(p); return; }
+  if (!state.frameWanted || !p.targetId) { clearFrame(p); refreshTurn(p); return; }
   // The server answers for the orientation the device is in, so a rotation
   // needs a fresh frame and not just a fresh fit. Keying the cache on the
   // shape the frame describes asks again exactly once per rotation, and never
@@ -1670,7 +1718,67 @@ async function recheckFrame(p) {
     p.frameRecheckBusy = false;
   }
 }
-setInterval(() => panes.each(recheckFrame), 3000);
+setInterval(() => panes.each((p) => { recheckFrame(p); recheckTurn(p); }), 3000);
+
+// A simulator's turn (contentRotation) comes from /api/frame whether or not
+// the bezel is shown, because the picture is sideways without it either way.
+// With the bezel on, applyFrame takes it from the frame it draws; these cover
+// the bezel being off and a turn that changes nothing the stream carries.
+const isSim = (id) => /^sim:/.test(String(id || ''));
+
+function setContentTurn(p, q) {
+  if ((p.contentTurn || 0) === q) return;
+  p.contentTurn = q;
+  report({ event: 'content-turn', turn: q });
+  fitScreen();
+}
+
+// refreshTurn asks for the turn alone, for a pane whose bezel is off. Not a
+// simulator, or no answer: no turn, which is what the page always drew.
+async function refreshTurn(p) {
+  const want = p.targetId;
+  if (!isSim(want)) { setContentTurn(p, 0); return; }
+  try {
+    const frame = await loadFrame(want);
+    if (p.targetId !== want) return;
+    setContentTurn(p, contentTurnFor(frame, want));
+  } catch (_) {}
+}
+
+// onRotateEvent: every /api/input rotate is published to the target's
+// viewers once it has run. Android's turn arrives as a new stream shape and a
+// new init, which refetches the frame already; a simulator's does not, and
+// its frame's shape key has not changed, so it asks again here.
+function onRotateEvent(p, ev) {
+  if (!ev || ev.kind !== 'rotate' || !isSim(p.targetId)) return;
+  p.frameFor = null;
+  refreshFrame(p);
+}
+
+// recheckTurn catches a simulator turned some other way than through loupe
+// (Simulator.app's own rotate), which publishes nothing. One /api/frame every
+// few seconds per visible simulator pane; a failed ask keeps the turn drawn.
+async function recheckTurn(p) {
+  if (p.turnRecheckBusy || document.hidden || !isSim(p.targetId)) return;
+  const want = p.targetId;
+  p.turnRecheckBusy = true;
+  try {
+    const frame = await loadFrame(want);
+    if (p.targetId !== want) return;
+    const q = contentTurnFor(frame, want);
+    if (q === (p.contentTurn || 0)) return;
+    if (state.frameWanted && frameSuitsStream(frame, p.els.canvas.width, p.els.canvas.height)) {
+      p.frameFor = frameShape(want, frame.display.width, frame.display.height);
+      applyFrame(p, frame);
+      report({ event: 'frame', source: frame.source, w: frame.width, h: frame.height, rotation: frame.rotation || 0, via: 'turn' });
+    } else {
+      setContentTurn(p, q);
+    }
+  } catch (_) {
+  } finally {
+    p.turnRecheckBusy = false;
+  }
+}
 
 state.frameWanted = true;
 try { state.frameWanted = frameWantedFrom(localStorage.getItem('loupe.frame')); } catch (_) {}
