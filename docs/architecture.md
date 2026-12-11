@@ -38,6 +38,7 @@ connection.
 | `internal/cloud/` | Unified cloud device provider contract (`Provider`, optional capability interfaces), `Registry`, `0600` `CredStore`, crash-safe session store, and Camp 1 `ADBTunnelManager` |
 | `internal/target/revyl/` | Revyl cloud devices: the revyl CLI and REST clients, the target, and the WHEP receiver its video arrives on. `target.KindRevyl` stays in `target` |
 | `internal/target/firebase/` | Firebase Device Streaming: reading what `android device remote ...` prints, and the project and codename checks. Running the CLI and the reservations themselves are `httpapi.RemoteDevices` (`remote.go`) |
+| `internal/target/<provider>/`, `cmd/loupe/cloud_*.go` | Cloud device providers self-registered via `addCloudProvider` (`cmd/loupe/cloud.go`) |
 | `internal/extrelay/`, `tools/extrelay/` | loupe-relay, which serves an extension's `reverse` from inside the app's sandbox on Firebase devices (embedded binary per ABI), and the host side of its stdio framing; `make extrelay` rebuilds it |
 | `internal/composetree/`, `tools/composeagent/` | Compose inspector agent (embedded `.so` per ABI and dex) and its decoder; `make composeagent` rebuilds it |
 | `tools/xcrunner/`, `internal/usbmux/` | XCUITest runner for iPhones below iOS 27, reached over usbmuxd |
