@@ -51,11 +51,31 @@ inputs:
   live:
     description: >
       Expose a live viewer URL while the job runs: `none` (default, loopback
-      only), `tailscale` (TLS on your private tailnet; run
-      tailscale/github-action before this step), or `cloudflare` (Named
-      Cloudflare Tunnel via cloudflare-token/cloudflare-url, or ephemeral
-      trycloudflare.com quick tunnel when omitted).
+      only), `tailscale` (TLS on your private tailnet; pass `tailscale-authkey`
+      for fast ~10 s setup or run tailscale/github-action beforehand), or
+      `cloudflare` (Named Cloudflare Tunnel via cloudflare-token/cloudflare-url,
+      or ephemeral trycloudflare.com quick tunnel when omitted).
     default: none
+  tailscale-authkey:
+    description: >
+      Reusable ephemeral Tailscale auth key (from a repository secret) for
+      `live: tailscale`. When set and Tailscale is not already connected,
+      installs prebuilt Tailscale (Homebrew bottle on macOS in ~8 s instead of
+      compiling from source), starts tailscaled with --statedir, and joins
+      with --accept-dns=false. Masked in logs and passed via a 0600 file.
+    default: ""
+  tailscale-hostname:
+    description: >
+      Optional Tailscale hostname when `tailscale-authkey` is used (defaults to
+      a per-run name so parallel jobs never collide).
+    default: ""
+  wait:
+    description: >
+      Wait for the device to boot and return a readable UI tree before this step
+      finishes (`true`, default). Set `false` to start boot in the background
+      and return outputs.udid, outputs.target, and outputs.viewer-url in ~10 s
+      so build steps compile in parallel while the simulator boots.
+    default: "true"
   cloudflare-token:
     description: >
       Named Cloudflare Tunnel token (from a repository secret) for
@@ -140,6 +160,9 @@ runs:
         IN_SIMCAP_DIR: ${{ runner.temp }}/loupe-simcap
         IN_PORT: ${{ inputs.port }}
         IN_LIVE: ${{ inputs.live }}
+        IN_TAILSCALE_AUTHKEY: ${{ inputs.tailscale-authkey }}
+        IN_TAILSCALE_HOSTNAME: ${{ inputs.tailscale-hostname }}
+        IN_WAIT: ${{ inputs.wait }}
         IN_CLOUDFLARE_TOKEN: ${{ inputs.cloudflare-token }}
         IN_CLOUDFLARE_URL: ${{ inputs.cloudflare-url }}
         IN_TOKEN: ${{ inputs.token }}

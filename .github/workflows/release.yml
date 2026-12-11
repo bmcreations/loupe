@@ -29,3 +29,32 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+
+  simcap:
+    # Builds a precompiled CoreDevice-26 (Xcode 16 / 26) arm64 simcap binary on
+    # macos-15 (macOS 15 deployment target runs on both macos-15 and macos-26)
+    # and attaches it to the release so action/setup skips the ~70s Swift build.
+    needs: release
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build and attach prebuilt simcap (arm64, CoreDevice 26)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          ref=$(grep -E '^SIMCAP_REF_DEFAULT=' action/setup/setup.sh | head -n 1 | cut -d= -f2 | tr -d "'\"")
+          test -n "$ref"
+          git init -q simcap-src
+          git -C simcap-src remote add origin https://github.com/bmcreations/simcap.git
+          git -C simcap-src fetch -q --depth 1 origin "$ref"
+          git -C simcap-src checkout -q FETCH_HEAD
+          make -C simcap-src simcap COREDEVICE_27=0
+          mkdir -p dist-simcap
+          cp simcap-src/.build/simcap dist-simcap/simcap
+          printf '%s\n' "$ref" > dist-simcap/simcap-ref.txt
+          tar -czf simcap_darwin_arm64_cd26.tar.gz -C dist-simcap simcap simcap-ref.txt
+          shasum -a 256 simcap_darwin_arm64_cd26.tar.gz > simcap_checksums.txt
+          gh release upload "$TAG" simcap_darwin_arm64_cd26.tar.gz simcap_checksums.txt --clobber

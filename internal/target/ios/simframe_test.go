@@ -79,6 +79,39 @@ func TestParseSimChromeReadsAFractionalCornerRadius(t *testing.T) {
 	}
 }
 
+func TestParseSimChromeFallsBackToBorderMinusRimWithoutDisplays(t *testing.T) {
+	// Xcode 26 device types omit capabilities.displays; full-screen phones
+	// derive inner screen corner radius from simpleOutsideBorder - max(rim).
+	capsNoDisplays := `{"capabilities":{"ScreenDimensionsCapability":{"main-screen-scale":3,"main-screen-width":1206,"main-screen-height":2622}}}`
+	phone11 := `{"images":{"composite":"PhoneComposite","sizing":{"leftWidth":18,"rightWidth":18,"topHeight":18,"bottomHeight":18}},
+		"paths":{"simpleOutsideBorder":{"cornerRadiusX":80,"cornerRadiusY":80}}}`
+	kit := fakeDeviceKitWith(t, "phone11", phone11)
+	ch, err := parseSimChrome([]byte(iPhone17Profile), []byte(capsNoDisplays), kit, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := simFrameGeometry(436, 908, ch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.CornerRadius != 186 {
+		t.Fatalf("iPhone 17 fallback corner radius = %d px, want 186", f.CornerRadius)
+	}
+
+	// Home-button devices have a chin/forehead larger than border radius, so
+	// their square display keeps cornerRadius == 0.
+	phoneSE := `{"images":{"composite":"PhoneComposite","sizing":{"leftWidth":28,"rightWidth":28,"topHeight":111,"bottomHeight":111}},
+		"paths":{"simpleOutsideBorder":{"cornerRadiusX":61,"cornerRadiusY":61}}}`
+	kitSE := fakeDeviceKitWith(t, "phone11", phoneSE)
+	chSE, err := parseSimChrome([]byte(iPhone17Profile), []byte(capsNoDisplays), kitSE, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if chSE.radius != 0 {
+		t.Fatalf("home-button fallback radius = %v, want 0", chSE.radius)
+	}
+}
+
 // iPhone 17e's profile on Xcode 27, and its phone13 chrome.json trimmed to
 // the images and the outer border: no composite, only the pieces.
 const (

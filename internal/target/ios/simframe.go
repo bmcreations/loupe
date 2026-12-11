@@ -589,6 +589,26 @@ func parseSimChrome(profile, caps []byte, kit string, screen int) (simChrome, er
 		ch.turns = panel.Rotation / 90 % 4
 	} else if d := c.Caps.Displays; len(d) > 0 {
 		ch.radius = d[0].Radius
+		if ch.radius == 0 {
+			for _, disp := range d {
+				if disp.Radius > 0 {
+					ch.radius = disp.Radius
+					break
+				}
+			}
+		}
+	}
+	// Xcode 26 device types omit capabilities.displays (added in Xcode 27),
+	// leaving ch.radius at 0 while the canvas still needs clipping to the
+	// inner bezel curve so white corners do not bleed outside the frame art.
+	// Concentric bezel geometry gives borderRadius - max(rim): exact for
+	// full-screen phones/tablets (e.g. phone11: 80 - 18 = 62 pt = 186 px at
+	// 3x) and 0 for home-button devices whose chin/forehead exceeds border.
+	if ch.radius == 0 && cj.Paths.Border.Radius > 0 {
+		maxRim := max(ch.rim[0], ch.rim[1], ch.rim[2], ch.rim[3])
+		if maxRim > 0 && cj.Paths.Border.Radius > float64(maxRim) {
+			ch.radius = cj.Paths.Border.Radius - float64(maxRim)
+		}
 	}
 	return ch, nil
 }
