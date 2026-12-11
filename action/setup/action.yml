@@ -52,9 +52,21 @@ inputs:
     description: >
       Expose a live viewer URL while the job runs: `none` (default, loopback
       only), `tailscale` (TLS on your private tailnet; run
-      tailscale/github-action before this step), or `cloudflare` (ephemeral
-      trycloudflare.com HTTPS quick tunnel; best for private repos).
+      tailscale/github-action before this step), or `cloudflare` (Named
+      Cloudflare Tunnel via cloudflare-token/cloudflare-url, or ephemeral
+      trycloudflare.com quick tunnel when omitted).
     default: none
+  cloudflare-token:
+    description: >
+      Named Cloudflare Tunnel token (from a repository secret) for
+      `live: cloudflare`. Avoids trycloudflare.com 429 rate limits on shared
+      macOS GitHub runners. Passed via TUNNEL_TOKEN env, never argv.
+    default: ""
+  cloudflare-url:
+    description: >
+      Public HTTPS origin routed to this Named Cloudflare Tunnel (e.g.
+      https://ci-loupe.example.com). Required when cloudflare-token is set.
+    default: ""
   token:
     description: >
       Shared access token for loupe (pass a repository secret).
@@ -128,6 +140,8 @@ runs:
         IN_SIMCAP_DIR: ${{ runner.temp }}/loupe-simcap
         IN_PORT: ${{ inputs.port }}
         IN_LIVE: ${{ inputs.live }}
+        IN_CLOUDFLARE_TOKEN: ${{ inputs.cloudflare-token }}
+        IN_CLOUDFLARE_URL: ${{ inputs.cloudflare-url }}
         IN_TOKEN: ${{ inputs.token }}
         IN_PRINT_TOKEN_LINK: ${{ inputs.print-token-link }}
         IN_REPO_PRIVATE: ${{ github.event.repository.private }}

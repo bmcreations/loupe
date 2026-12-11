@@ -17,6 +17,8 @@
 #   IN_SIMCAP_DIR      where the built simcap is cached
 #   IN_PORT            port on 127.0.0.1 (or all interfaces with live: tailscale)
 #   IN_LIVE            none, tailscale, or cloudflare
+#   IN_CLOUDFLARE_TOKEN optional Named Cloudflare Tunnel token (avoids 429s)
+#   IN_CLOUDFLARE_URL  public https:// origin for the Named Cloudflare Tunnel
 #   IN_TOKEN           optional fixed access token (empty generates one per job)
 #   IN_PRINT_TOKEN_LINK true to include ?token= in job summary (private repos only)
 #   IN_REPO_PRIVATE    github.event.repository.private (true/false)
@@ -282,6 +284,16 @@ prepare_live() {
     fi
   fi
 
+  if [ "$mode" = "cloudflare" ] && [ -n "${IN_CLOUDFLARE_TOKEN:-}" ]; then
+    echo "::add-mask::$IN_CLOUDFLARE_TOKEN"
+    [ -n "${IN_CLOUDFLARE_URL:-}" ] ||
+      die "cloudflare-url is required when cloudflare-token is set (e.g. https://ci-loupe.example.com)."
+    case "$IN_CLOUDFLARE_URL" in
+      https://*) ;;
+      *) die "cloudflare-url must start with https://, not '$IN_CLOUDFLARE_URL'." ;;
+    esac
+  fi
+
   LISTEN_ADDR="127.0.0.1:$IN_PORT"
   SERVER_URL="http://127.0.0.1:$IN_PORT"
 
@@ -344,8 +356,46 @@ start_cloudflare_tunnel() {
   CLOUDFLARED=
   install_cloudflared
 
-  # trycloudflare.com occasionally returns HTTP 429 on shared GitHub Actions
-  # NAT IPs; retry up to 3 times with backoff before failing.
+  if [ -n "${IN_CLOUDFLARE_TOKEN:-}" ]; then
+    url="${IN_CLOUDFLARE_URL%/}"
+    : >"$log"
+    note "starting Named Cloudflare Tunnel for $url -> http://127.0.0.1:$IN_PORT"
+    (
+      export TUNNEL_TOKEN="$IN_CLOUDFLARE_TOKEN"
+      exec nohup "$CLOUDFLARED" tunnel --no-autoupdate run </dev/null >>"$log" 2>&1
+    ) &
+    pid=$!
+    disown "$pid" 2>/dev/null || true
+    echo "$pid" >"$DIR/cloudflared.pid"
+
+    t0=$(now)
+    until grep -q "Registered tunnel connection" "$log" 2>/dev/null; do
+      if ! kill -0 "$pid" 2>/dev/null; then
+        diagnose
+        die "cloudflared exited before registering the Named Cloudflare Tunnel; its log is above."
+      fi
+      if [ $(($(now) - t0)) -ge 45 ]; then
+        diagnose
+        die "Named Cloudflare Tunnel did not register within 45 s; its log is above."
+      fi
+      sleep 1
+    done
+
+    t0=$(now)
+    until curl -fsS -o /dev/null --max-time 5 "$url/healthz" 2>/dev/null; do
+      if [ $(($(now) - t0)) -ge 30 ]; then
+        note "warning: $url/healthz did not answer 200 within 30 s (check tunnel public hostname points to http://127.0.0.1:$IN_PORT); continuing"
+        break
+      fi
+      sleep 1
+    done
+    VIEWER_BASE="$url"
+    note "Named Cloudflare Tunnel live at $VIEWER_BASE (pid $pid)"
+    return 0
+  fi
+
+  # Anonymous trycloudflare.com quick tunnel: occasionally returns HTTP 429 on
+  # shared GitHub Actions macOS NAT IPs; retry up to 3 times with backoff.
   for attempt in 1 2 3; do
     : >"$log"
     url=""
@@ -382,7 +432,7 @@ start_cloudflare_tunnel() {
 
   if [ -z "$url" ]; then
     diagnose
-    die "cloudflared could not establish a trycloudflare.com tunnel after 3 attempts (often 429 rate-limiting on shared runner IPs; use live: tailscale for reliable CI links)."
+    die "cloudflared quick tunnel failed after 3 attempts (shared runner NAT IPs often hit trycloudflare.com 429 rate limits). Pass cloudflare-token + cloudflare-url for a Named Cloudflare Tunnel, or use live: tailscale."
   fi
 
   # Wait for Cloudflare's 1.1.1.1 to publish the DNS record before touching the

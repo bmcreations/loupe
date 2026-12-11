@@ -74,12 +74,14 @@ By default (`live: none`), loupe listens on `127.0.0.1:<port>` only. Setting
   `:<port>` with `-tls-cert` and `-tls-key`, and prints the private tailnet
   `https://<fqdn>:<port>/?target=<id>` URL in the job summary. Streams over
   native WebTransport/QUIC as well as WebSocket.
-- **`live: cloudflare`** (zero setup, best on private repos): keeps loupe on
-  `127.0.0.1:<port>`, starts an ephemeral `cloudflared` quick tunnel
-  (`https://<slug>.trycloudflare.com`), verifies `/healthz` through the tunnel,
-  and prints the URL in the job summary. loupe honors `X-Forwarded-Proto: https`
-  from loopback proxies so `Secure` cookies and `sameOrigin` work over the
-  tunnel; streaming uses WebSocket (`/ws`).
+- **`live: cloudflare`**: keeps loupe on `127.0.0.1:<port>`, starts `cloudflared`
+  either as a **Named Cloudflare Tunnel** (`cloudflare-token` + `cloudflare-url`,
+  zero rate limits on both macOS and Linux runners, token passed via
+  `TUNNEL_TOKEN` env) or as an ephemeral `trycloudflare.com` quick tunnel when
+  `cloudflare-token` is omitted (zero setup on `ubuntu-latest`, though shared
+  macOS runner NAT IPs frequently hit `trycloudflare.com` 429 limits). loupe
+  honors `X-Forwarded-Proto: https` from loopback proxies so `Secure` cookies
+  and `sameOrigin` work over the tunnel; streaming uses WebSocket (`/ws`).
 - **Token safety:** `print-token-link: true` writes a one-click `?token=` link
   into the job summary **only on private repositories** and fails on public
   repositories. On public repos, pass `token: ${{ secrets.LOUPE_CI_TOKEN }}` —

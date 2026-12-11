@@ -69,7 +69,9 @@ so use the token in the job that ran this action.
 | `xcode` | `auto` | `auto` selects the newest installed Xcode 27, and otherwise keeps the selected one. `keep`, `newest`, a version (`27.2`) or an app path |
 | `simcap-ref` | a pinned commit | bmcreations/simcap commit for the simulator helper. The default builds on Xcode 26 and 27; commits before `e9ac7337` need Xcode 27. Empty means the default |
 | `port` | `18456` | Port on `127.0.0.1` (or all interfaces with `live: tailscale`) |
-| `live` | `none` | `none` (loopback only), `tailscale` (TLS over your private tailnet), or `cloudflare` (ephemeral `trycloudflare.com` HTTPS quick tunnel) |
+| `live` | `none` | `none` (loopback only), `tailscale` (TLS over your private tailnet), or `cloudflare` (Named Cloudflare Tunnel via `cloudflare-token`/`cloudflare-url`, or ephemeral `trycloudflare.com` quick tunnel) |
+| `cloudflare-token` | | Named Cloudflare Tunnel token (e.g. `${{ secrets.CLOUDFLARE_TUNNEL_TOKEN }}`). Avoids `trycloudflare.com` 429 rate limits on shared macOS runners |
+| `cloudflare-url` | | Public `https://` hostname configured on that Named Cloudflare Tunnel (e.g. `https://ci-loupe.example.com`) |
 | `token` | | Fixed access token (e.g. `${{ secrets.LOUPE_CI_TOKEN }}`). Empty generates a random token per job |
 | `print-token-link` | `false` | When `true` on a **private** repo with `live` set, writes a one-click `?token=` link into the job summary. Refused on public repos |
 
@@ -130,9 +132,15 @@ Gives you a private, TLS-secured `https://<runner>.<tailnet>.ts.net:18456` link 
 
 While the job runs, grab the `loupe live viewer` link from the live job log (or the run's **Annotations** box) and open it — loupe prompts for your `LOUPE_CI_TOKEN` right in the browser, sets a `Secure` cookie, and opens the simulator stream. (On a private repo you can also set `print-token-link: true` for a one-click link in the job summary.)
 
-### Watch CI live — Path B: Cloudflare Quick Tunnel (zero setup, private repos)
+### Watch CI live — Path B: Cloudflare Tunnel (reliable on macOS + Linux)
 
-No accounts, no Tailscale, and no secrets required on a **private** repository. `action/setup` downloads `cloudflared`, opens an ephemeral `https://<slug>.trycloudflare.com` HTTPS tunnel to `127.0.0.1:<port>`, and posts a one-click link in the job summary:
+Works on any GitHub runner without Tailscale. Use a **Named Cloudflare Tunnel** (free tier, zero rate limits — required for reliability on shared macOS runners where anonymous `trycloudflare.com` often returns HTTP 429).
+
+1. **Create a free Named Tunnel** *(skip if you already have a Cloudflare tunnel token)*:
+   In **Cloudflare Zero Trust → Networks → Tunnels**, create a Cloudflare Tunnel, copy its token, and add a **Public Hostname** (e.g. `ci-loupe.example.com`) pointing to `http://127.0.0.1:18456`.
+2. **Add GitHub secrets** *(skip if already set)*:
+   Save the tunnel token as `CLOUDFLARE_TUNNEL_TOKEN` (and on public repos, save a viewer token as `LOUPE_CI_TOKEN`).
+3. **Add the step to your workflow:**
 
 ```yaml
       - name: Boot slim simulator with live Cloudflare viewer
@@ -141,10 +149,12 @@ No accounts, no Tailscale, and no secrets required on a **private** repository. 
         with:
           xcode: keep
           live: cloudflare
-          print-token-link: "true"   # private repos only (refused on public repos)
+          cloudflare-token: ${{ secrets.CLOUDFLARE_TUNNEL_TOKEN }}
+          cloudflare-url: https://ci-loupe.example.com
+          token: ${{ secrets.LOUPE_CI_TOKEN }}
 ```
 
-On a **public** repository, leave `print-token-link` at `false` and pass `token: ${{ secrets.LOUPE_CI_TOKEN }}` — opening the live viewer link prompts for that token in the browser so the secret never enters public logs. Cloudflare quick tunnels carry WebSocket (`/ws`) rather than QUIC/WebTransport and can occasionally rate-limit (`429`) on shared GitHub Actions NAT IPs (`action/setup` retries up to 3 times; use **Path A: Tailscale** for reliable always-on CI links).
+**Zero-config Quick Tunnel (Ubuntu / unthrottled runners):** On `ubuntu-latest` (or self-hosted runners), you can omit `cloudflare-token` and `cloudflare-url` to open an anonymous `https://<slug>.trycloudflare.com` quick tunnel with zero setup (on private repos, set `print-token-link: "true"` for a one-click summary link; on public repos, pass `token: ${{ secrets.LOUPE_CI_TOKEN }}` and sign in via loupe's browser prompt). Cloudflare tunnels carry WebSocket (`/ws`) rather than QUIC/WebTransport.
 
 ## What runs where
 
