@@ -111,6 +111,9 @@ type Simulator struct {
 
 	mu   sync.Mutex
 	info SimInfo
+	// gen counts the listings Update has applied, guarded by mu. A probe is
+	// applied only if none has landed since it started (simstate.go).
+	gen uint64
 
 	// framePanels is the screen IDs that have a bezel, read once. The
 	// rasterised bezels themselves are shared per device type (frameArt).
@@ -127,6 +130,14 @@ type Simulator struct {
 	// Both are guarded by bootMu.
 	slim  func() bool
 	trace func(map[string]any)
+	// probeMu serializes probes, so RefreshState waits out one already running
+	// instead of returning on a flag it is about to correct. probedState is the
+	// state RefreshState last read, probedAt when and probedGen the listing
+	// count then, for the Boot that follows it (simstate.go). Guarded by probeMu.
+	probeMu     sync.Mutex
+	probedState string
+	probedAt    time.Time
+	probedGen   uint64
 
 	// panels is the device type's built-in panel count once simcap has
 	// answered it, and 0 before. Two makes it foldable (simposture.go).
@@ -203,22 +214,58 @@ func (s *Simulator) Info() SimInfo {
 // Update records a fresh listing, so the drawer's "Boots on open" follows a
 // simulator booted or shut down from Xcode.
 func (s *Simulator) Update(info SimInfo) {
+	in := s.input() // before s.mu: the first call reads the UDID under it
+	b := info.Booted()
 	s.mu.Lock()
 	s.info = info
+	s.gen++
+	// The flag moves with the listing count, so a probe cannot apply between
+	// them and be overwritten by an older listing.
+	was := s.booted.Swap(b)
+	var stale uint64
+	if was && !b {
+		stale = in.invalidate()
+	}
 	s.mu.Unlock()
-	s.setBooted(info.Booted())
+	if was != b {
+		s.bootedChanged(b, in, stale)
+	}
 }
 
-// setBooted records whether the simulator is up. A boot or a shutdown
-// leaves the hinge wherever the next boot puts it, so the last angle sent
-// no longer says anything.
+// setBooted records whether the simulator is up.
 func (s *Simulator) setBooted(b bool) {
 	if s.booted.Swap(b) != b {
-		s.hingeSent.reset()
-		if b {
-			s.syncCameraEnvSoon()
+		in := s.input()
+		var stale uint64
+		if !b {
+			stale = in.invalidate()
 		}
+		s.bootedChanged(b, in, stale)
 	}
+}
+
+// bootedChanged runs after the flag moved. A boot or a shutdown leaves the
+// hinge wherever the next boot puts it, so the last angle sent no longer says
+// anything. stale is the invalidate epoch taken when the flag went down.
+func (s *Simulator) bootedChanged(b bool, in *simInput, stale uint64) {
+	s.hingeSent.reset()
+	if b {
+		s.syncCameraEnvSoon()
+	} else {
+		// simcap's input helper looks up the framebuffer once, so one
+		// that outlives a shutdown reads none after the next boot.
+		// Async because Update holds the manager's lock and close waits
+		// out a command in flight.
+		in.closeBefore(stale)
+	}
+}
+
+// bootedHere records a boot this server ran. The input helper from before
+// the shutdown is stopped first, so nothing after the boot talks to it.
+func (s *Simulator) bootedHere() {
+	s.input().close()
+	s.setBooted(true)
+	s.claimed.Store(true)
 }
 
 // BootsOnOpen implements Booter.
@@ -302,24 +349,37 @@ func (s *Simulator) Boot(ctx context.Context) error { return s.ensureBooted(ctx)
 func (s *Simulator) ensureBooted(ctx context.Context) error {
 	s.bootMu.Lock()
 	defer s.bootMu.Unlock()
-	if s.booted.Load() {
+	// The cached flag is up to 5s old, so one probe decides (simstate.go).
+	state := s.liveState(ctx)
+	// Read after the probe: a booted listing that landed during it is newer than
+	// a flag read before, and must not send a healthy simulator down the boot path.
+	if s.booted.Load() && (state == "Booted" || state == "") {
 		return nil
 	}
+	if state == "Shutting Down" {
+		var err error
+		if state, err = s.settleShutdown(ctx); err != nil {
+			return err
+		}
+	}
 	udid := s.UDID()
-	wanted, slimRec := s.prepareSlim()
-	// "Unable to boot device in current state: Booted" is the listing being
-	// stale, not a failure; bootstatus below settles it either way.
-	if out, err := exec.CommandContext(ctx, "xcrun", "simctl", "boot", udid).CombinedOutput(); err != nil &&
-		!strings.Contains(string(out), "current state: Booted") {
-		return fmt.Errorf("boot %s: %v: %s", s.Label(), err, strings.TrimSpace(string(out)))
+	var wanted []string
+	var slimRec map[string]any
+	if state != "Booted" && state != "Booting" {
+		wanted, slimRec = s.prepareSlim()
+		// "Unable to boot device in current state: Booted" is the listing being
+		// stale, not a failure; bootstatus below settles it either way.
+		if out, err := simctl(ctx, "boot", udid); err != nil &&
+			!strings.Contains(string(out), "current state: Booted") {
+			return fmt.Errorf("boot %s: %v: %s", s.Label(), err, strings.TrimSpace(string(out)))
+		}
 	}
 	// -b boots it if needed and returns once SpringBoard is up, which is
 	// when the framebuffer shows the home screen rather than a boot logo.
-	if out, err := exec.CommandContext(ctx, "xcrun", "simctl", "bootstatus", udid, "-b").CombinedOutput(); err != nil {
+	if out, err := simctl(ctx, "bootstatus", udid, "-b"); err != nil {
 		return fmt.Errorf("wait for %s to boot: %v: %s", s.Label(), err, strings.TrimSpace(string(out)))
 	}
-	s.setBooted(true)
-	s.claimed.Store(true)
+	s.bootedHere()
 	if slimRec != nil {
 		if len(wanted) > 0 {
 			n, err := slimHonoured(ctx, udid, wanted)

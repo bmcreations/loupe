@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -382,5 +383,192 @@ func TestTheKeyStripKeysReachASimulator(t *testing.T) {
 		if _, ok := androidToIOS[code]; !ok {
 			t.Errorf("keycode %d has no iOS key", code)
 		}
+	}
+}
+
+// fakeSimcapStale is a helper whose first staleLaunches launches have lost
+// their framebuffer, as simcap's does after its simulator shuts down: `size`
+// answers `ok 0 0` and a touch answers `err no framebuffer`. Later launches
+// answer normally. Every launch appends a line to launches, and every command
+// is logged as "<launch> <line>", so a test can tell which process got what.
+func fakeSimcapStale(t *testing.T, staleLaunches int) (bin, logPath, launchesPath string) {
+	t.Helper()
+	dir := t.TempDir()
+	logPath = filepath.Join(dir, "commands")
+	launchesPath = filepath.Join(dir, "launches")
+	bin = filepath.Join(dir, "simcap")
+	script := `#!/bin/sh
+echo x >> "` + launchesPath + `"
+n=$(wc -l < "` + launchesPath + `" | tr -d ' ')
+stale=0
+if [ "$n" -le ` + strconv.Itoa(staleLaunches) + ` ]; then stale=1; fi
+while read -r line; do
+  if [ "$line" = route ]; then echo "ok legacy"; continue; fi
+  echo "$n $line" >> "` + logPath + `"
+  case "$line" in
+    size) if [ $stale = 1 ]; then echo "ok 0 0"; else echo "ok 1206 2622"; fi ;;
+    tap*|touch*|swipe*|pinch*) if [ $stale = 1 ]; then echo "err no framebuffer"; else echo ok; fi ;;
+    refuse*) echo "err refused" ;;
+    *) echo ok ;;
+  esac
+done
+`
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return bin, logPath, launchesPath
+}
+
+func launchCount(t *testing.T, launchesPath string) int {
+	t.Helper()
+	b, err := os.ReadFile(launchesPath)
+	if err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	return strings.Count(string(b), "x")
+}
+
+// matureInput starts in's helper with one harmless command, then dates its
+// start a minute back so a stale reply is allowed to restart it.
+func matureInput(t *testing.T, in *simInput) {
+	t.Helper()
+	if _, err := in.do(context.Background(), 0, "button home"); err != nil {
+		t.Fatal(err)
+	}
+	in.mu.Lock()
+	in.started = time.Now().Add(-time.Minute)
+	in.mu.Unlock()
+}
+
+func TestSimInputRestartsAHelperThatReadsZeroSize(t *testing.T) {
+	bin, _, launches := fakeSimcapStale(t, 1)
+	in := &simInput{bin: bin, udid: "u"}
+	defer in.close()
+	matureInput(t, in)
+
+	if out, err := in.do(context.Background(), 0, "size"); err != nil || out != "1206 2622" {
+		t.Fatalf("size = %q, %v; want 1206 2622 from a restarted helper", out, err)
+	}
+	if n := launchCount(t, launches); n != 2 {
+		t.Fatalf("launches = %d, want 2", n)
+	}
+}
+
+func TestSimInputResendsATapAfterNoFramebuffer(t *testing.T) {
+	bin, logPath, launches := fakeSimcapStale(t, 1)
+	in := &simInput{bin: bin, udid: "u"}
+	defer in.close()
+	matureInput(t, in)
+
+	if _, err := in.do(context.Background(), 0, "tap %d %d", 10, 10); err != nil {
+		t.Fatalf("tap = %v; want it resent on a fresh helper", err)
+	}
+	b, _ := os.ReadFile(logPath)
+	if got := strings.Count(string(b), "2 tap 10 10\n"); got != 1 {
+		t.Fatalf("launch 2 got the tap %d times, want once; log:\n%s", got, b)
+	}
+	if n := launchCount(t, launches); n != 2 {
+		t.Fatalf("launches = %d, want 2", n)
+	}
+}
+
+func TestSimInputReportsNoFramebufferAfterOneRestart(t *testing.T) {
+	bin, _, launches := fakeSimcapStale(t, 99)
+	in := &simInput{bin: bin, udid: "u"}
+	defer in.close()
+	matureInput(t, in)
+
+	_, err := in.do(context.Background(), 0, "size")
+	if !errors.Is(err, errSimNoFramebuffer) {
+		t.Fatalf("size = %v; want errSimNoFramebuffer", err)
+	}
+	if strings.Contains(err.Error(), "simcap size") {
+		t.Fatalf("error %q still carries the raw simcap text", err)
+	}
+	if sentUnanswered(err) {
+		t.Fatal("nothing reached the simulator, but the error says a command was sent")
+	}
+	if n := launchCount(t, launches); n != 2 {
+		t.Fatalf("launches = %d, want 2 (one restart)", n)
+	}
+
+	// The restarted helper is younger than simStaleMinAge, so it is kept.
+	for range 2 {
+		if _, err := in.do(context.Background(), 0, "size"); !errors.Is(err, errSimNoFramebuffer) {
+			t.Fatalf("size on a young helper = %v; want errSimNoFramebuffer", err)
+		}
+	}
+	if n := launchCount(t, launches); n != 2 {
+		t.Fatalf("launches = %d after two more sizes, want 2", n)
+	}
+}
+
+func TestSimInputDoesNotRestartAYoungHelper(t *testing.T) {
+	bin, _, launches := fakeSimcapStale(t, 99)
+	in := &simInput{bin: bin, udid: "u"}
+	defer in.close()
+
+	// Launch 1 has just started, so its zero is "still starting".
+	for range 3 {
+		if _, err := in.do(context.Background(), 0, "size"); !errors.Is(err, errSimNoFramebuffer) {
+			t.Fatalf("size = %v; want errSimNoFramebuffer", err)
+		}
+	}
+	if n := launchCount(t, launches); n != 1 {
+		t.Fatalf("launches = %d, want 1", n)
+	}
+}
+
+func TestSimInputDoesNotResendAPinch(t *testing.T) {
+	bin, logPath, launches := fakeSimcapStale(t, 1)
+	in := &simInput{bin: bin, udid: "u"}
+	defer in.close()
+	matureInput(t, in)
+
+	if _, err := in.do(context.Background(), 0, "pinch 10 10 2 300"); !errors.Is(err, errSimNoFramebuffer) {
+		t.Fatalf("pinch = %v; want errSimNoFramebuffer", err)
+	}
+	if n := launchCount(t, launches); n != 1 {
+		t.Fatalf("launches = %d after the pinch, want 1: it must not be resent", n)
+	}
+	if b, _ := os.ReadFile(logPath); strings.Count(string(b), "pinch") != 1 {
+		t.Fatalf("pinch was sent more than once; log:\n%s", b)
+	}
+	if out, err := in.do(context.Background(), 0, "size"); err != nil || out != "1206 2622" {
+		t.Fatalf("size after the pinch = %q, %v; want a fresh helper", out, err)
+	}
+	if n := launchCount(t, launches); n != 2 {
+		t.Fatalf("launches = %d, want 2", n)
+	}
+}
+
+func TestSimInputLeavesPhoneModeAlone(t *testing.T) {
+	bin, _, launches := fakeSimcapStale(t, 99)
+	in := &simInput{bin: bin, udid: "u", mode: "-phone-input"}
+	defer in.close()
+	matureInput(t, in)
+
+	if out, err := in.do(context.Background(), 0, "size"); err != nil || out != "0 0" {
+		t.Fatalf("size = %q, %v; want the plain 0 0", out, err)
+	}
+	if _, err := in.do(context.Background(), 0, "touch 1 2"); err == nil || err.Error() != "no framebuffer" {
+		t.Fatalf("touch = %v; want the plain no framebuffer error", err)
+	}
+	if n := launchCount(t, launches); n != 1 {
+		t.Fatalf("launches = %d, want 1", n)
+	}
+}
+
+func TestSimInputStaleRestartKeepsOtherErrors(t *testing.T) {
+	bin, _, launches := fakeSimcapStale(t, 99)
+	in := &simInput{bin: bin, udid: "u"}
+	defer in.close()
+	matureInput(t, in)
+
+	if _, err := in.do(context.Background(), 0, "refuse this"); err == nil || err.Error() != "refused" {
+		t.Fatalf("refusal = %v, want the reply's own words", err)
+	}
+	if n := launchCount(t, launches); n != 1 {
+		t.Fatalf("launches = %d, want 1: a non-stale err must not restart", n)
 	}
 }

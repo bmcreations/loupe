@@ -405,7 +405,15 @@ func (s *Server) handleDeviceBoot(w http.ResponseWriter, r *http.Request) {
 	if strings.HasPrefix(id, "sim:") {
 		platform = "ios"
 	}
+	// The listing behind ti is up to 5s old; a target that can re-read its
+	// state does so after arbitration, so a refused boot costs no probe.
+	if rf, ok := t.(target.StateRefresher); ok {
+		rf.RefreshState(r.Context())
+	}
 	wasRunning := !ti.BootsOnOpen
+	if b, ok := t.(target.Booter); ok {
+		wasRunning = !b.BootsOnOpen()
+	}
 	began := time.Now()
 	if wait == 0 && !wasRunning {
 		s.bootInBackground(w, r, id, st, c, began, unhold)
