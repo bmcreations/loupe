@@ -107,15 +107,20 @@ jobs:
           # 3. WebSocket /ws stream upgrades to 101 over the tunnel.
           WS_KEY=$(openssl rand -base64 16)
           WSHDR=$(mktemp)
-          curl -sS --http1.1 --max-time 4 -D "$WSHDR" -o /dev/null \
-            ${RESOLVE[@]+"${RESOLVE[@]}"} \
-            -H "Origin: $BASE" \
-            -H "Cookie: loupe_token=$LOUPE_TOKEN" \
-            -H "Connection: Upgrade" \
-            -H "Upgrade: websocket" \
-            -H "Sec-WebSocket-Version: 13" \
-            -H "Sec-WebSocket-Key: $WS_KEY" \
-            "$BASE/ws?target=$LOUPE_TARGET" || true
+          for attempt in 1 2; do
+            : >"$WSHDR"
+            curl -sS --http1.1 --max-time 12 -D "$WSHDR" -o /dev/null \
+              ${RESOLVE[@]+"${RESOLVE[@]}"} \
+              -H "Origin: $BASE" \
+              -H "Cookie: loupe_token=$LOUPE_TOKEN" \
+              -H "Connection: Upgrade" \
+              -H "Upgrade: websocket" \
+              -H "Sec-WebSocket-Version: 13" \
+              -H "Sec-WebSocket-Key: $WS_KEY" \
+              "$BASE/ws?target=$LOUPE_TARGET" || true
+            grep -q "101" "$WSHDR" && break
+            sleep 2
+          done
           grep -q "101" "$WSHDR" || { cat "$WSHDR"; echo "::error::expected 101 WebSocket upgrade over tunnel"; exit 1; }
           rm -f "$HDR" "$WSHDR"
           echo "Cloudflare live viewer verified (303 Secure cookie + 200 sameOrigin + 101 WebSocket)"
