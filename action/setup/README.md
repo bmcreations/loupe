@@ -137,7 +137,14 @@ While the job runs, grab the `loupe live viewer` link from the live job log (or 
 Works on any GitHub runner without Tailscale. Use a **Named Cloudflare Tunnel** (free tier, zero rate limits — required for reliability on shared macOS runners where anonymous `trycloudflare.com` often returns HTTP 429).
 
 1. **Create a free Named Tunnel** *(skip if you already have a Cloudflare tunnel token)*:
-   In **Cloudflare Zero Trust → Networks → Tunnels**, create a Cloudflare Tunnel, copy its token, and add a **Public Hostname** (e.g. `ci-loupe.example.com`) pointing to `http://127.0.0.1:18456`.
+   Either in **Cloudflare Zero Trust → Networks → Tunnels** (create a tunnel, copy its token, and add a **Public Hostname** such as `ci-loupe.example.com` pointing to `http://127.0.0.1:18456`), or from the CLI:
+   ```sh
+   cloudflared tunnel login
+   cloudflared tunnel create loupe-ci-live
+   cloudflared tunnel route dns loupe-ci-live ci-loupe.example.com
+   cloudflared tunnel token loupe-ci-live
+   ```
+   (`setup.sh` passes `--url http://127.0.0.1:<port>` so CLI-created tunnels route automatically with no dashboard config file.)
 2. **Add GitHub secrets** *(skip if already set)*:
    Save the tunnel token as `CLOUDFLARE_TUNNEL_TOKEN` (and on public repos, save a viewer token as `LOUPE_CI_TOKEN`).
 3. **Add the step to your workflow:**

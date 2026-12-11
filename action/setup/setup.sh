@@ -362,7 +362,7 @@ start_cloudflare_tunnel() {
     note "starting Named Cloudflare Tunnel for $url -> http://127.0.0.1:$IN_PORT"
     (
       export TUNNEL_TOKEN="$IN_CLOUDFLARE_TOKEN"
-      exec nohup "$CLOUDFLARED" tunnel --no-autoupdate run </dev/null >>"$log" 2>&1
+      exec nohup "$CLOUDFLARED" tunnel --no-autoupdate run --url "http://127.0.0.1:$IN_PORT" </dev/null >>"$log" 2>&1
     ) &
     pid=$!
     disown "$pid" 2>/dev/null || true
