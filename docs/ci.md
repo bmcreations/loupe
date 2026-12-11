@@ -63,6 +63,31 @@ loupe runs with:
   `-no-ios-devices`. A simulator of the chosen type that the runner image
   already has is used before a new one is created.
 
+## Live viewer links while CI runs
+
+By default (`live: none`), loupe listens on `127.0.0.1:<port>` only. Setting
+`live:` exposes the running device in your browser while tests execute:
+
+- **`live: tailscale`** (recommended, safe on public repos): expects
+  `tailscale/github-action` to have joined the runner to your tailnet first.
+  `setup.sh` fetches a TLS certificate with `tailscale cert`, starts loupe on
+  `:<port>` with `-tls-cert` and `-tls-key`, and prints the private tailnet
+  `https://<fqdn>:<port>/?target=<id>` URL in the job summary. Streams over
+  native WebTransport/QUIC as well as WebSocket.
+- **`live: cloudflare`** (zero setup, best on private repos): keeps loupe on
+  `127.0.0.1:<port>`, starts an ephemeral `cloudflared` quick tunnel
+  (`https://<slug>.trycloudflare.com`), verifies `/healthz` through the tunnel,
+  and prints the URL in the job summary. loupe honors `X-Forwarded-Proto: https`
+  from loopback proxies so `Secure` cookies and `sameOrigin` work over the
+  tunnel; streaming uses WebSocket (`/ws`).
+- **Token safety:** `print-token-link: true` writes a one-click `?token=` link
+  into the job summary **only on private repositories** and fails on public
+  repositories. On public repos, pass `token: ${{ secrets.LOUPE_CI_TOKEN }}`
+  and append `&token=<your secret>` when opening the URL.
+
+See [action/setup/README.md](../action/setup/README.md#0-to-1-faster-ios-ci-and-watching-tests-live)
+for the 0-to-1 walkthrough with skippable setup steps.
+
 ## Measured
 
 The action in this repo's `setup action` workflow, two runs on PR #171. Boot

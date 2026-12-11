@@ -42,9 +42,11 @@ The same job on `runs-on: macos-26` brings up an iPhone simulator instead;
 
 | Output | |
 | --- | --- |
-| `server` | `http://127.0.0.1:<port>`. loupe listens on loopback only |
+| `server` | `http://127.0.0.1:<port>`, or `https://<fqdn>:<port>` with `live: tailscale` |
 | `token` | The access token, masked in the log |
-| `target` | The device's id, as in the table above |
+| `target` | The device's id in loupe (`avd:medium_phone`, `sim:<udid>`) |
+| `udid` | Raw simulator UDID on iOS (ready for `xcodebuild -destination id=...`), empty on Android |
+| `viewer-url` | Live HTTPS viewer URL (`https://.../?target=<id>`, without token) when `live` is `tailscale` or `cloudflare`, empty otherwise |
 | `platform` | `android` or `ios` |
 | `boot-seconds` | Seconds from asking for the device to its first readable UI tree |
 | `log` | loupe's log. Its directory, `$RUNNER_TEMP/loupe`, holds everything the action wrote |
@@ -66,7 +68,83 @@ so use the token in the job that ran this action.
 | `ios-runtime` | | By name (`iOS 27.2`), version or identifier. Empty picks the newest iOS runtime with a numbered iPhone |
 | `xcode` | `auto` | `auto` selects the newest installed Xcode 27, and otherwise keeps the selected one. `keep`, `newest`, a version (`27.2`) or an app path |
 | `simcap-ref` | a pinned commit | bmcreations/simcap commit for the simulator helper. The default builds on Xcode 26 and 27; commits before `e9ac7337` need Xcode 27. Empty means the default |
-| `port` | `18456` | Port on 127.0.0.1 |
+| `port` | `18456` | Port on `127.0.0.1` (or all interfaces with `live: tailscale`) |
+| `live` | `none` | `none` (loopback only), `tailscale` (TLS over your private tailnet), or `cloudflare` (ephemeral `trycloudflare.com` HTTPS quick tunnel) |
+| `token` | | Fixed access token (e.g. `${{ secrets.LOUPE_CI_TOKEN }}`). Empty generates a random token per job |
+| `print-token-link` | `false` | When `true` on a **private** repo with `live` set, writes a one-click `?token=` link into the job summary. Refused on public repos |
+
+## 0-to-1: Faster iOS CI and Watching Tests Live
+
+Every setup step below notes when you can skip it.
+
+### Just faster iOS CI (no live viewing needed)
+
+Replace your `xcrun simctl boot` step with `bmcreations/loupe/action/setup` and pass `outputs.udid` to `xcodebuild`:
+
+```yaml
+      - name: Boot slim simulator via loupe
+        id: loupe
+        uses: bmcreations/loupe/action/setup@main
+        with:
+          xcode: keep
+
+      - name: Run tests
+        run: |
+          xcodebuild test-without-building \
+            -xctestrun path/to/App.xctestrun \
+            -destination "platform=iOS Simulator,id=${{ steps.loupe.outputs.udid }},arch=arm64"
+```
+
+That enables `-simulator-slim` (disabling 168 idle iOS background daemons) so 7 GB `macos-15` runners stop swapping during `xcodebuild` app launch and test runs.
+
+### Watch CI live — Path A: Tailscale (recommended, safe on public repos)
+
+Gives you a private, TLS-secured `https://<runner>.<tailnet>.ts.net:18456` link with native 60 fps WebTransport that only devices on your tailnet can reach.
+
+1. **Create a tailnet & enable MagicDNS + HTTPS** *(skip if your tailnet already issues `tailscale cert`)*:
+   In the [Tailscale admin console](https://login.tailscale.com/admin/dns), turn on **MagicDNS** and **Enable HTTPS Certificates**.
+2. **Add `tag:ci` to your Tailscale ACL** *(skip if `tag:ci` already exists)*:
+   In **Access Controls**, add `"tag:ci": ["autogroup:admin"]` under `tagOwners`.
+3. **Create a Tailscale OAuth client & add GitHub secrets** *(skip if your repo already has `TS_OAUTH_CLIENT_ID` and `TS_OAUTH_SECRET`)*:
+   In **Settings → OAuth clients**, generate a client with `devices:core` write scope tied to `tag:ci`, then save the client ID and secret in your GitHub repo as `TS_OAUTH_CLIENT_ID` and `TS_OAUTH_SECRET`.
+4. **Add a fixed CI viewer token secret** *(skip if your repo already has `LOUPE_CI_TOKEN`, or if this is a private repo and you prefer `print-token-link: true`)*:
+   Generate a token (`openssl rand -hex 24`) and save it as `LOUPE_CI_TOKEN` in GitHub repo secrets.
+5. **Add both steps to your workflow:**
+
+```yaml
+      - name: Join Tailscale
+        uses: tailscale/github-action@v4
+        with:
+          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
+          tags: tag:ci
+
+      - name: Boot slim simulator with live Tailscale viewer
+        id: loupe
+        uses: bmcreations/loupe/action/setup@main
+        with:
+          xcode: keep
+          live: tailscale
+          token: ${{ secrets.LOUPE_CI_TOKEN }}
+```
+
+While the job runs, open the **Job Summary** to grab the `live viewer` URL and append `&token=<your LOUPE_CI_TOKEN>` (on a private repo you can set `print-token-link: true` for a one-click link).
+
+### Watch CI live — Path B: Cloudflare Quick Tunnel (zero setup, private repos)
+
+No accounts, no Tailscale, and no secrets required on a **private** repository. `action/setup` downloads `cloudflared`, opens an ephemeral `https://<slug>.trycloudflare.com` HTTPS tunnel to `127.0.0.1:<port>`, and posts a one-click link in the job summary:
+
+```yaml
+      - name: Boot slim simulator with live Cloudflare viewer
+        id: loupe
+        uses: bmcreations/loupe/action/setup@main
+        with:
+          xcode: keep
+          live: cloudflare
+          print-token-link: "true"   # private repos only (refused on public repos)
+```
+
+On a **public** repository, leave `print-token-link` at `false` and pass `token: ${{ secrets.LOUPE_CI_TOKEN }}` so only someone with your secret can authenticate to the tunnel. Cloudflare tunnels carry WebSocket (`/ws`) rather than QUIC/WebTransport.
 
 ## What runs where
 

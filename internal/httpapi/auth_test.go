@@ -305,3 +305,60 @@ func TestAuthSetsNoReferrer(t *testing.T) {
 		t.Errorf("-no-auth: Referrer-Policy = %q, want no-referrer", got)
 	}
 }
+
+func TestAuthHonorsLoopbackForwardedHTTPSOnly(t *testing.T) {
+	// A TLS-terminating proxy on loopback (cloudflared, tailscale serve)
+	// forwards https requests to 127.0.0.1 with X-Forwarded-Proto: https.
+	for _, remote := range []string{"127.0.0.1:54321", "[::1]:54321"} {
+		_, h, reached := authTestServer("secret")
+		r := httptest.NewRequest(http.MethodPost, "http://demo.trycloudflare.com/api/input?target=x", nil)
+		r.RemoteAddr = remote
+		r.Header.Set("X-Forwarded-Proto", "https")
+		r.Header.Set("Origin", "https://demo.trycloudflare.com")
+		r.AddCookie(&http.Cookie{Name: tokenCookie, Value: "secret"})
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, r)
+		if !*reached {
+			t.Errorf("loopback %s forwarded https: refused (status %d)", remote, rec.Code)
+		}
+
+		// ?token= over loopback forwarded https sets Secure on the cookie.
+		_, h2, _ := authTestServer("secret")
+		r2 := httptest.NewRequest(http.MethodGet, "http://demo.trycloudflare.com/?token=secret", nil)
+		r2.RemoteAddr = remote
+		r2.Header.Set("X-Forwarded-Proto", "https")
+		rec2 := httptest.NewRecorder()
+		h2.ServeHTTP(rec2, r2)
+		if !strings.Contains(rec2.Header().Get("Set-Cookie"), "Secure") {
+			t.Errorf("loopback %s forwarded https: Set-Cookie = %q, want Secure", remote, rec2.Header().Get("Set-Cookie"))
+		}
+	}
+
+	// Mismatched host or scheme downgrade behind a loopback proxy still fails.
+	for _, badOrigin := range []string{"https://evil.example", "http://demo.trycloudflare.com"} {
+		_, h, reached := authTestServer("secret")
+		r := httptest.NewRequest(http.MethodPost, "http://demo.trycloudflare.com/api/input?target=x", nil)
+		r.RemoteAddr = "127.0.0.1:54321"
+		r.Header.Set("X-Forwarded-Proto", "https")
+		r.Header.Set("Origin", badOrigin)
+		r.AddCookie(&http.Cookie{Name: tokenCookie, Value: "secret"})
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, r)
+		if rec.Code != http.StatusForbidden || *reached {
+			t.Errorf("origin %q: status %d reached=%v, want 403", badOrigin, rec.Code, *reached)
+		}
+	}
+
+	// Non-loopback peers cannot spoof X-Forwarded-Proto: https.
+	_, h, reached := authTestServer("secret")
+	r := httptest.NewRequest(http.MethodPost, "http://demo.trycloudflare.com/api/input?target=x", nil)
+	r.RemoteAddr = "203.0.113.10:54321"
+	r.Header.Set("X-Forwarded-Proto", "https")
+	r.Header.Set("Origin", "https://demo.trycloudflare.com")
+	r.AddCookie(&http.Cookie{Name: tokenCookie, Value: "secret"})
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, r)
+	if rec.Code != http.StatusForbidden || *reached {
+		t.Errorf("non-loopback spoofed X-Forwarded-Proto: status %d reached=%v, want 403", rec.Code, *reached)
+	}
+}

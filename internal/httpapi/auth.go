@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/hex"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -110,12 +111,12 @@ func (s *Server) authed(next http.Handler) http.Handler {
 				// request. Strict is what stops another page on the tailnet
 				// from issuing one.
 				SameSite: http.SameSiteStrictMode,
-				// Secure only over TLS. Setting it unconditionally would make
-				// the cookie unstorable on a plain-http run, and since the
-				// redirect below strips the token from the URL, the next
-				// request would arrive with neither and 401 -- turning the
-				// flag into a lockout rather than a hardening.
-				Secure: r.TLS != nil,
+				// Secure when the client reached us over TLS (directly or via
+				// a loopback TLS-terminating proxy). Setting it on a plain-http
+				// run would make the cookie unstorable, and since the redirect
+				// below strips the token from the URL, the next request would
+				// arrive with neither and 401.
+				Secure: isHTTPS(r),
 				// Readable by script on purpose. The client has to put the
 				// token on the /wt URL itself, because WebTransport sends no
 				// cookies, and the token is in the address bar of the link
@@ -176,11 +177,36 @@ func sameOrigin(r *http.Request) bool {
 		return false
 	}
 	scheme := "http"
-	if r.TLS != nil {
+	if isHTTPS(r) {
 		scheme = "https"
 	}
 	return strings.EqualFold(u.Scheme, scheme) &&
 		strings.EqualFold(withPort(u.Host, scheme), withPort(r.Host, scheme))
+}
+
+// isHTTPS reports whether the client reached this server over TLS: directly
+// (r.TLS != nil) or through a TLS-terminating reverse proxy running on
+// loopback (cloudflared, tailscale serve, caddy, nginx) that sets
+// X-Forwarded-Proto: https. A non-loopback peer's X-Forwarded-Proto header is
+// ignored so a remote plain-HTTP caller cannot spoof HTTPS.
+func isHTTPS(r *http.Request) bool {
+	if r.TLS != nil {
+		return true
+	}
+	if !isLoopbackRemote(r.RemoteAddr) {
+		return false
+	}
+	proto := strings.TrimSpace(strings.Split(r.Header.Get("X-Forwarded-Proto"), ",")[0])
+	return strings.EqualFold(proto, "https")
+}
+
+func isLoopbackRemote(remoteAddr string) bool {
+	host, _, err := net.SplitHostPort(remoteAddr)
+	if err != nil {
+		host = remoteAddr
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 // withPort spells out the scheme's default port, so https://host and

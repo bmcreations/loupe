@@ -20,6 +20,11 @@ the server.
 - **The cookie is `SameSite=Strict`**, and a request that authenticates by
   cookie alone must also pass an Origin check. That stops a page on another
   port of the same host from driving a device through the viewer's cookie.
+  When a TLS-terminating reverse proxy runs on loopback (`127.0.0.1` or `::1`,
+  such as `cloudflared`, `tailscale serve`, Caddy or nginx) and forwards
+  `X-Forwarded-Proto: https`, loupe treats the request as HTTPS for both the
+  `Secure` cookie flag and the Origin check. `X-Forwarded-Proto` from any
+  non-loopback peer is ignored.
 - **The token stays out of logs and history.** A `?token=` link redirects to
   strip it, every response sends `Referrer-Policy: no-referrer`, and traces
   redact `token=`, `code=` and `ticket=`. Under launchd the startup banner

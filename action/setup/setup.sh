@@ -15,7 +15,11 @@
 #   IN_XCODE           auto, keep, newest, a version, or a path to an Xcode app
 #   IN_SIMCAP_REF      bmcreations/simcap commit; empty means SIMCAP_REF_DEFAULT
 #   IN_SIMCAP_DIR      where the built simcap is cached
-#   IN_PORT            port on 127.0.0.1
+#   IN_PORT            port on 127.0.0.1 (or all interfaces with live: tailscale)
+#   IN_LIVE            none, tailscale, or cloudflare
+#   IN_TOKEN           optional fixed access token (empty generates one per job)
+#   IN_PRINT_TOKEN_LINK true to include ?token= in job summary (private repos only)
+#   IN_REPO_PRIVATE    github.event.repository.private (true/false)
 # `up` also reads RESOLVED_PLATFORM and RESOLVED_SIMCAP_REF from `resolve`.
 #
 # Everything it writes goes under $RUNNER_TEMP/loupe: the binary in bin/,
@@ -151,6 +155,14 @@ TOKEN=
 SDK=
 ANDROID_CLI=
 TARGET=
+SIM_UDID=
+SERVER_URL=
+VIEWER_BASE=
+VIEWER_URL=
+LISTEN_ADDR=
+TLS_CERT=
+TLS_KEY=
+CURL_RESOLVE=()
 FLAGS=()
 
 # api METHOD PATH OUTFILE [curl args...]: prints the HTTP status, 000 when
@@ -159,8 +171,9 @@ api() {
   local method=$1 path=$2 file=$3
   shift 3
   printf 'header = "Authorization: Bearer %s"\n' "$TOKEN" |
-    curl -sS -K - -X "$method" -o "$file" -w '%{http_code}' "$@" \
-      "http://127.0.0.1:$IN_PORT$path" 2>>"$DIR/curl.err" || true
+    curl -sS -K - -X "$method" -o "$file" -w '%{http_code}' \
+      ${CURL_RESOLVE[@]+"${CURL_RESOLVE[@]}"} "$@" \
+      "$SERVER_URL$path" 2>>"$DIR/curl.err" || true
 }
 
 diagnose() {
@@ -168,13 +181,14 @@ diagnose() {
   echo "--- loupe.log (last 80 lines)"
   tail -n 80 "$LOG" 2>/dev/null || echo "(no log)"
   local f
-  for f in "$DIR"/boot.json "$DIR"/ui.json "$DIR"/curl.err; do
+  for f in "$DIR"/boot.json "$DIR"/ui.json "$DIR"/curl.err "$DIR"/cloudflared.log; do
     [ -s "$f" ] || continue
     echo "--- $(basename "$f")"
     head -c 3000 "$f"
     echo
   done
-  if [ -n "$TOKEN" ] && curl -fsS -o /dev/null "http://127.0.0.1:$IN_PORT/healthz" 2>/dev/null; then
+  if [ -n "$TOKEN" ] && [ -n "$SERVER_URL" ] &&
+    curl -fsS -o /dev/null ${CURL_RESOLVE[@]+"${CURL_RESOLVE[@]}"} "$SERVER_URL/healthz" 2>/dev/null; then
     echo "--- GET /api/targets"
     api GET /api/targets "$DIR/targets.json" --max-time 20 >/dev/null
     head -c 3000 "$DIR/targets.json"
@@ -250,12 +264,151 @@ check_flags() {
     die "loupe ${IN_VERSION:-latest} lacks flags this action passes:$missing. Use a newer version: input."
 }
 
+# prepare_live configures LISTEN_ADDR, SERVER_URL, TLS_CERT/TLS_KEY (for
+# tailscale), and validates the print-token-link guardrail before loupe starts.
+prepare_live() {
+  local mode=${IN_LIVE:-none}
+  case "$mode" in
+    none | tailscale | cloudflare) ;;
+    *) die "live must be none, tailscale, or cloudflare, not '$mode'." ;;
+  esac
+
+  if [ "${IN_PRINT_TOKEN_LINK:-false}" = "true" ]; then
+    if [ "${IN_REPO_PRIVATE:-false}" != "true" ]; then
+      die "print-token-link: true is refused on public repositories (it would expose a token that drives the runner's device to anyone viewing the run). Set token: \${{ secrets.LOUPE_CI_TOKEN }} instead."
+    fi
+    if [ "$mode" = "none" ]; then
+      die "print-token-link: true requires live: tailscale or live: cloudflare."
+    fi
+  fi
+
+  LISTEN_ADDR="127.0.0.1:$IN_PORT"
+  SERVER_URL="http://127.0.0.1:$IN_PORT"
+
+  if [ "$mode" = "tailscale" ]; then
+    command -v tailscale >/dev/null ||
+      die "live: tailscale requires Tailscale on the runner. Add tailscale/github-action@v4 before this step."
+    local fqdn
+    fqdn=$(tailscale status --json 2>"$DIR/ts-status.err" | jq -r '.Self.DNSName // empty' | sed 's/\.$//') || true
+    [ -n "$fqdn" ] ||
+      die "tailscale status returned no MagicDNS name. Enable MagicDNS and HTTPS certificates in your Tailscale admin console, and verify tailscale/github-action connected."
+    TLS_CERT="$DIR/tailscale.crt"
+    TLS_KEY="$DIR/tailscale.key"
+    note "issuing Tailscale TLS certificate for $fqdn"
+    if ! tailscale cert --cert-file "$TLS_CERT" --key-file "$TLS_KEY" "$fqdn" >"$DIR/ts-cert.log" 2>&1; then
+      (sudo tailscale cert --cert-file "$TLS_CERT" --key-file "$TLS_KEY" "$fqdn") >>"$DIR/ts-cert.log" 2>&1 || {
+        tail -n 20 "$DIR/ts-cert.log"
+        die "tailscale cert failed for $fqdn. Enable HTTPS certificates in Tailscale admin -> DNS."
+      }
+      sudo chown "$(id -u):$(id -g)" "$TLS_CERT" "$TLS_KEY"
+    fi
+    chmod 600 "$TLS_KEY"
+    LISTEN_ADDR=":$IN_PORT"
+    SERVER_URL="https://$fqdn:$IN_PORT"
+    VIEWER_BASE="$SERVER_URL"
+    CURL_RESOLVE=(--resolve "$fqdn:$IN_PORT:127.0.0.1")
+  fi
+}
+
+install_cloudflared() {
+  if command -v cloudflared >/dev/null 2>&1; then
+    command -v cloudflared
+    return 0
+  fi
+  local bin=$DIR/bin/cloudflared url tmp
+  case "$RUNNER_OS/$(uname -m)" in
+    macOS/arm64) url="https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-darwin-arm64.tgz" ;;
+    macOS/x86_64) url="https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-darwin-amd64.tgz" ;;
+    Linux/x86_64) url="https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64" ;;
+    Linux/aarch64 | Linux/arm64) url="https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-arm64" ;;
+    *) die "no cloudflared binary for $RUNNER_OS/$(uname -m)." ;;
+  esac
+  note "downloading cloudflared"
+  if [[ "$url" == *.tgz ]]; then
+    tmp=$DIR/cloudflared-dl
+    rm -rf "$tmp"
+    mkdir -p "$tmp"
+    curl -fsSL --retry 3 -o "$tmp/cf.tgz" "$url" || die "could not download cloudflared from $url."
+    tar -xzf "$tmp/cf.tgz" -C "$tmp"
+    [ -f "$tmp/cloudflared" ] || die "cloudflared archive contained no cloudflared binary."
+    cp "$tmp/cloudflared" "$bin"
+  else
+    curl -fsSL --retry 3 -o "$bin" "$url" || die "could not download cloudflared from $url."
+  fi
+  chmod +x "$bin"
+  echo "$bin"
+}
+
+start_cloudflare_tunnel() {
+  local cf log=$DIR/cloudflared.log pid t0 url="" host="" ip=""
+  cf=$(install_cloudflared)
+  : >"$log"
+  note "starting Cloudflare quick tunnel to http://127.0.0.1:$IN_PORT"
+  (exec nohup "$cf" tunnel --no-autoupdate --url "http://127.0.0.1:$IN_PORT" </dev/null >>"$log" 2>&1) &
+  pid=$!
+  disown "$pid" 2>/dev/null || true
+  echo "$pid" >"$DIR/cloudflared.pid"
+
+  t0=$(now)
+  while :; do
+    url=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' "$log" 2>/dev/null | head -n 1 || true)
+    if [ -n "$url" ] && grep -q "Registered tunnel connection" "$log" 2>/dev/null; then
+      break
+    fi
+    if ! kill -0 "$pid" 2>/dev/null; then
+      diagnose
+      die "cloudflared exited before registering a tunnel connection; its log is above."
+    fi
+    if [ $(($(now) - t0)) -ge 45 ]; then
+      diagnose
+      die "cloudflared did not register a trycloudflare.com tunnel within 45 s."
+    fi
+    sleep 1
+  done
+
+  # Wait for Cloudflare's 1.1.1.1 to publish the DNS record before touching the
+  # runner's resolver, preventing macOS/Linux negative NXDOMAIN caching.
+  host="${url#https://}"
+  local resolve_args=()
+  if command -v dig >/dev/null 2>&1; then
+    t0=$(now)
+    while :; do
+      ip=$(dig +short @1.1.1.1 A "$host" 2>/dev/null | grep -E '^[0-9]+\.' | head -n 1 || true)
+      [ -n "$ip" ] && break
+      [ $(($(now) - t0)) -ge 30 ] && break
+      sleep 1
+    done
+    [ -n "$ip" ] && resolve_args=(--resolve "$host:443:$ip")
+  else
+    sleep 5
+  fi
+
+  # Wait until Cloudflare edge routes /healthz through the tunnel.
+  t0=$(now)
+  until curl -fsS -o /dev/null --max-time 5 ${resolve_args[@]+"${resolve_args[@]}"} "$url/healthz" 2>/dev/null; do
+    if [ $(($(now) - t0)) -ge 30 ]; then
+      note "warning: $url/healthz did not answer 200 within 30 s; continuing"
+      break
+    fi
+    sleep 1
+  done
+  VIEWER_BASE="$url"
+  note "Cloudflare tunnel live at $VIEWER_BASE (pid $pid)"
+}
+
 # start_loupe [NAME=value...]: the assignments go only into loupe's own
 # environment. nohup and disown let the server outlive this step; the runner
 # stops it when the job ends.
 start_loupe() {
+  if [ -n "$TLS_CERT" ]; then
+    FLAGS+=(-tls-cert "$TLS_CERT" -tls-key "$TLS_KEY")
+  fi
   check_flags
-  TOKEN=$(openssl rand -hex 24)
+  if [ -n "${IN_TOKEN:-}" ]; then
+    TOKEN=$IN_TOKEN
+  else
+    TOKEN=$(openssl rand -hex 24)
+  fi
   echo "::add-mask::$TOKEN"
   : >"$LOG"
   (
@@ -268,7 +421,7 @@ start_loupe() {
   disown "$pid" 2>/dev/null || true
   echo "$pid" >"$DIR/loupe.pid"
   t0=$(now)
-  until curl -fsS -o /dev/null --max-time 2 "http://127.0.0.1:$IN_PORT/healthz" 2>/dev/null; do
+  until curl -fsS -o /dev/null --max-time 2 ${CURL_RESOLVE[@]+"${CURL_RESOLVE[@]}"} "$SERVER_URL/healthz" 2>/dev/null; do
     if ! kill -0 "$pid" 2>/dev/null; then
       diagnose
       die "loupe exited before it answered /healthz; its log is above."
@@ -279,7 +432,7 @@ start_loupe() {
     fi
     sleep 1
   done
-  note "loupe up on 127.0.0.1:$IN_PORT (pid $pid) after $(($(now) - t0)) s"
+  note "loupe up on $SERVER_URL (pid $pid) after $(($(now) - t0)) s"
 }
 
 # boot ID WAIT MAX_SECONDS: POST /api/devices/boot and take the target id
@@ -402,7 +555,7 @@ up_emulator() {
   # The emulator needs libpulse even with -no-audio.
   sudo apt-get install -y -qq libpulse0 >/dev/null 2>&1 || note "apt could not install libpulse0; carrying on"
 
-  FLAGS=(-addr "127.0.0.1:$IN_PORT" -adb "$SDK/platform-tools/adb" -android-cli "$ANDROID_CLI"
+  FLAGS=(-addr "$LISTEN_ADDR" -adb "$SDK/platform-tools/adb" -android-cli "$ANDROID_CLI"
     -emulator-pause 0 -emulator-shutdown 0 -gpu swiftshader_indirect)
   # QT_QPA_PLATFORM=offscreen lets the emulator's hidden Qt window start with
   # no display; it is set on loupe's process only, which passes it on.
@@ -446,22 +599,24 @@ up_ios() {
     build_simcap
   fi
 
-  xcrun simctl list runtimes -j >"$DIR/runtimes.json"
+  # One simctl list -j call fetches both runtimes and devices without waking
+  # CoreSimulatorService twice on a cold runner.
+  xcrun simctl list -j >"$DIR/simctl.json"
   # A device-specific runtime (iOS-27-2-iPhone19-4) lists no device types, so
   # one with types wins a tie on version.
   if [ -n "$IN_IOS_RUNTIME" ]; then
     jq --arg w "$IN_IOS_RUNTIME" '[.runtimes[] | select(.platform == "iOS" and .isAvailable)
       | select(.identifier == $w or .name == $w or .version == $w)]
       | sort_by((.supportedDeviceTypes // []) | length > 0) | last' \
-      "$DIR/runtimes.json" >"$DIR/runtime.json"
+      "$DIR/simctl.json" >"$DIR/runtime.json"
   else
     jq '[.runtimes[] | select(.platform == "iOS" and .isAvailable)
       | select([.supportedDeviceTypes[]? | select(.name | test("^iPhone [0-9]+$"))] | length > 0)]
       | sort_by(.version | split(".") | map(tonumber)) | last' \
-      "$DIR/runtimes.json" >"$DIR/runtime.json"
+      "$DIR/simctl.json" >"$DIR/runtime.json"
   fi
   rt=$(jq -r '.identifier // empty' "$DIR/runtime.json")
-  [ -n "$rt" ] || die "no available iOS simulator runtime matches '${IN_IOS_RUNTIME:-newest with a numbered iPhone}'. Installed: $(jq -r '[.runtimes[] | select(.platform == "iOS") | .name] | join(", ")' "$DIR/runtimes.json")."
+  [ -n "$rt" ] || die "no available iOS simulator runtime matches '${IN_IOS_RUNTIME:-newest with a numbered iPhone}'. Installed: $(jq -r '[.runtimes[] | select(.platform == "iOS") | .name] | join(", ")' "$DIR/simctl.json")."
   rtname=$(jq -r '.name' "$DIR/runtime.json")
   if [ -n "$IN_IOS_DEVICE_TYPE" ]; then
     dt=$(jq -r --arg w "$IN_IOS_DEVICE_TYPE" '[.supportedDeviceTypes[]? | select(.identifier == $w or .name == $w)]
@@ -475,9 +630,8 @@ up_ios() {
 
   # A simulator the runner image already created boots far faster than a new
   # one. Prefer one that is up, then one that is shut down.
-  xcrun simctl list devices -j >"$DIR/devices.json"
   udid=$(jq -r --arg r "$rt" --arg d "$dt" '[.devices[$r][]? | select(.deviceTypeIdentifier == $d and .isAvailable != false)]
-    | (map(select(.state == "Booted")) + map(select(.state == "Shutdown"))) | first | .udid // empty' "$DIR/devices.json")
+    | (map(select(.state == "Booted")) + map(select(.state == "Shutdown"))) | first | .udid // empty' "$DIR/simctl.json")
   if [ -n "$udid" ]; then
     note "using the runner's $dtname on $rtname ($udid)"
   else
@@ -485,8 +639,9 @@ up_ios() {
     [[ "$udid" =~ ^[0-9A-F-]{36}$ ]] || die "simctl create $dtname on $rtname failed: $(tail -n 1 "$DIR/simctl-create.err")"
     note "created $dtname on $rtname ($udid)"
   fi
+  SIM_UDID=$udid
 
-  FLAGS=(-addr "127.0.0.1:$IN_PORT" -simcap "$simcap" -simulator-slim -no-ios-devices
+  FLAGS=(-addr "$LISTEN_ADDR" -simcap "$simcap" -simulator-slim -no-ios-devices
     -emulator-pause 0 -emulator-shutdown 0)
   start_loupe
   t0=$(now)
@@ -501,16 +656,26 @@ up() {
   : "${RESOLVED_PLATFORM:?resolve did not run}"
   command -v jq >/dev/null || die "jq is required."
   BOOT_SECONDS=
+  prepare_live
   install_loupe
   case "$RESOLVED_PLATFORM" in
     android) up_emulator ;;
     ios) up_ios ;;
   esac
   check_listed
+  if [ "${IN_LIVE:-none}" = "cloudflare" ]; then
+    start_cloudflare_tunnel
+  fi
+  if [ -n "$VIEWER_BASE" ]; then
+    VIEWER_URL="$VIEWER_BASE/?target=$TARGET"
+    note "live viewer: $VIEWER_URL"
+  fi
   note "ready: target $TARGET, $BOOT_SECONDS s from boot to a named UI node"
-  out server "http://127.0.0.1:$IN_PORT"
+  out server "$SERVER_URL"
   out token "$TOKEN"
   out target "$TARGET"
+  out udid "$SIM_UDID"
+  out viewer-url "$VIEWER_URL"
   out boot-seconds "$BOOT_SECONDS"
   out log "$LOG"
   {
@@ -518,8 +683,18 @@ up() {
     echo
     echo "| | |"
     echo "|---|---|"
-    echo "| server | \`http://127.0.0.1:$IN_PORT\` |"
+    echo "| server | \`$SERVER_URL\` |"
     echo "| target | \`$TARGET\` |"
+    if [ -n "$SIM_UDID" ]; then
+      echo "| udid | \`$SIM_UDID\` |"
+    fi
+    if [ -n "$VIEWER_URL" ]; then
+      if [ "${IN_PRINT_TOKEN_LINK:-false}" = "true" ]; then
+        echo "| live viewer | [Watch live]($VIEWER_URL&token=$TOKEN) |"
+      else
+        echo "| live viewer | \`$VIEWER_URL\` (append \`&token=<your secret>\`) |"
+      fi
+    fi
     echo "| boot to UI | $BOOT_SECONDS s |"
     echo "| loupe | $("$BIN" version 2>&1 | head -n 1) |"
   } >>"${GITHUB_STEP_SUMMARY:-/dev/null}"
