@@ -621,7 +621,11 @@ Where a pull may read depends on the target:
   shell user can't read are missing from the tar. A read through `run-as`
   must resolve inside that app's data folder: a symlink in `files/` that
   points at `/sdcard` or another app's data answers 403, even where the
-  shell user could read the target by its own path. With `package`, `path`
+  shell user could read the target by its own path, or the app can't
+  search the folders on the way to it. `/data/data/<package>` and
+  `/data/user/0/<package>` count as the same folder: on API 37 the second
+  is a bind mount that `readlink -f` doesn't fold, and a link the app made
+  from `getFilesDir()` resolves under it. With `package`, `path`
   is relative to the app's data folder (`files/trace.log`, or left out for
   the folder itself), so `package=com.example.debug&path=files` reads the
   same folder as `path=/data/data/com.example.debug/files`. An absolute
@@ -661,7 +665,7 @@ and the entry count). `limit` caps the entries returned: 500 by default,
 ```
 GET /api/files?target=<serial>&package=com.example.debug&path=files&list=1
 
-{"path":"/data/user/0/com.example.debug/files",
+{"path":"/data/data/com.example.debug/files",
  "entries":[{"name":"logs","type":"dir","size":4096,"modified":1765375320},
             {"name":"trace.log","type":"file","size":18234,"modified":1765375320}],
  "total":2,"truncated":false,"skipped":0}

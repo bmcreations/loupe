@@ -291,6 +291,48 @@ func TestOpenDeviceFileKeepsRunAsInTheAppFolder(t *testing.T) {
 			"LOUPE_ROOT=" + debugRoot + "\nLOUPE_REAL=" + debugRoot + "\nLOUPE_STAT=directory|4096\n",
 			nil,
 		},
+		{
+			// API 37: /data/user/0 is a bind mount, so a link the app made
+			// from getFilesDir() keeps that name while the root keeps
+			// /data/data.
+			"link made from getFilesDir, root under /data/data", "com.example.debug", "files/cur",
+			"LOUPE_ROOT=/data/data/com.example.debug\nLOUPE_REAL=/data/user/0/com.example.debug/files/logs\nLOUPE_STAT=directory|4096\n",
+			nil,
+		},
+		{
+			"asked under /data/user/0, resolved under /data/data", "", "/data/user/0/com.example.debug/files/cur",
+			"LOUPE_ROOT=/data/user/0/com.example.debug\nLOUPE_REAL=/data/data/com.example.debug/files/logs\nLOUPE_STAT=directory|4096\n",
+			nil,
+		},
+		{
+			"the other name of a sibling app with the same prefix", "com.example.debug", "files/out",
+			"LOUPE_ROOT=/data/data/com.example.debug\nLOUPE_REAL=/data/user/0/com.example.debugger/x\nLOUPE_STAT=regular file|3\n",
+			target.ErrPathOutOfScope,
+		},
+		{
+			"the same app as another user", "com.example.debug", "files/out",
+			"LOUPE_ROOT=/data/data/com.example.debug\nLOUPE_REAL=/data/user/10/com.example.debug/x\nLOUPE_STAT=regular file|3\n",
+			target.ErrPathOutOfScope,
+		},
+		{
+			"the app's device-encrypted folder", "com.example.debug", "files/out",
+			"LOUPE_ROOT=/data/data/com.example.debug\nLOUPE_REAL=/data/user_de/0/com.example.debug/x\nLOUPE_STAT=regular file|3\n",
+			target.ErrPathOutOfScope,
+		},
+		{
+			// readlink -f could not follow the link (a folder on the way
+			// the app cannot search), so it is not shown to stay inside.
+			"link the app cannot follow", "com.example.debug", "files/out",
+			"LOUPE_ROOT=" + debugRoot + "\nLOUPE_LINK=\n",
+			target.ErrPathOutOfScope,
+		},
+		{
+			// The alias is user 0's only: a user_de request does not gain
+			// /data/data.
+			"user_de request resolving under /data/data", "", "/data/user_de/0/com.example.debug/files/out",
+			"LOUPE_ROOT=/data/user_de/0/com.example.debug\nLOUPE_REAL=/data/data/com.example.debug/x\nLOUPE_STAT=regular file|3\n",
+			target.ErrPathOutOfScope,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			d, argv := pullADB(t, tc.probe, []byte("abc"))
@@ -435,5 +477,27 @@ printf '%s\n' "$fmt" | sed "s/%F/$k/; s/%s/7/"`)
 	}
 	if r := run(root + "/files/out"); r.root != root || insideRoot(r.real, r.root) {
 		t.Errorf("link out = %+v; want outside the root", r)
+	}
+
+	// Under run-as readlink -f fails on a link through a folder the app
+	// cannot search (files/out -> /sdcard/Download/x on API 37). The stub
+	// fails as it does there, except for the root.
+	tb := t.TempDir()
+	writeStub(t, tb, "stat", "exit 1")
+	writeStub(t, tb, "readlink", `[ "$3" = '`+root+`' ] && printf '%s\n' "$3" && exit 0
+exit 1`)
+	for _, tc := range []struct {
+		path       string
+		unresolved bool
+	}{
+		{root + "/files/out", true},     // a symlink
+		{root + "/files/a", false},      // a file
+		{root + "/files/gone/x", false}, // not there
+	} {
+		out, _ := execRealScript(tb, pullProbe(tc.path, root))
+		r, err := parseProbe(out)
+		if err != nil || r.root != root || r.real != "" || r.unresolved != tc.unresolved {
+			t.Errorf("%s with readlink -f failing = %+v, %v; want unresolved %v\n%s", tc.path, r, err, tc.unresolved, out)
+		}
 	}
 }

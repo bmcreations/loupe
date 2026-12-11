@@ -119,25 +119,33 @@ const (
 	probeRoot = "LOUPE_ROOT="
 	probeReal = "LOUPE_REAL="
 	probeStat = "LOUPE_STAT="
+	probeLink = "LOUPE_LINK=" // the path is a symlink readlink -f cannot resolve
 )
 
 // pullProbe is the shell that checks a pull before it reads: the app's data
 // folder resolved (when root is set), the path with every symlink resolved,
 // then what it is and its size. The root is resolved on the device, not
-// assumed, since /data/data/<pkg> and /data/user/0/<pkg> are each the
-// symlink on one release or another. Its line prints whatever follows, so
-// a missing path still has the root to be checked against. readlink and
-// stat print their errors to /dev/null, so a path that is not there prints
-// no LOUPE_STAT line.
+// assumed: /data/user/0 is a symlink to /data/data on API 29 and a bind
+// mount on API 37, so readlink -f folds the two names on one release and
+// not the other (insideAppData accepts either). Its line prints whatever
+// follows, so a missing path still has the root to be checked against.
+// readlink -f fails when a folder on the way is missing or the app cannot
+// search it, as for a link to /sdcard/Download/x under run-as (readlink -m
+// fails there too). When the path is itself a symlink the probe says so,
+// and the link is refused rather than reported missing. readlink and stat
+// print their errors to /dev/null, so a path that is not there prints no
+// LOUPE_STAT line.
 func pullProbe(full, root string) string {
 	s := ""
 	if root != "" {
 		s = "o=$(readlink -f -- " + shellQuote(root) + " 2>/dev/null) && " +
 			"printf '" + probeRoot + "%s\\n' \"$o\"; "
 	}
-	return s + "r=$(readlink -f -- " + shellQuote(full) + " 2>/dev/null) && " +
+	q := shellQuote(full)
+	return s + "if r=$(readlink -f -- " + q + " 2>/dev/null); then " +
 		"printf '" + probeReal + "%s\\n' \"$r\" && " +
-		"stat -c '" + probeStat + "%F|%s' -- \"$r\" 2>/dev/null"
+		"stat -c '" + probeStat + "%F|%s' -- \"$r\" 2>/dev/null; " +
+		"elif [ -L " + q + " ]; then printf '" + probeLink + "\\n'; fi"
 }
 
 // probeResult is what pullProbe found.
@@ -146,6 +154,8 @@ type probeResult struct {
 	real string
 	kind string // stat's %F: "regular file", "directory", ...
 	size int64
+	// unresolved: the path is a symlink the device could not resolve.
+	unresolved bool
 }
 
 func parseProbe(out string) (probeResult, error) {
@@ -160,6 +170,8 @@ func parseProbe(out string) (probeResult, error) {
 			reals = append(reals, strings.TrimPrefix(line, probeReal))
 		case strings.HasPrefix(line, probeStat):
 			stats = append(stats, strings.TrimPrefix(line, probeStat))
+		case line == probeLink:
+			r.unresolved = true
 		}
 	}
 	// A resolved path with a newline in it would print two lines; refuse
@@ -191,6 +203,25 @@ func insideRoot(real, root string) bool {
 		return false
 	}
 	return real == root || strings.HasPrefix(real, root+"/")
+}
+
+// insideAppData reports whether real, resolved on the device, is inside
+// the data folder of pkg: resolved, the folder as the device resolved it;
+// asked, the folder as the request named it. User 0's folder has two
+// names, /data/data/<pkg> and /data/user/0/<pkg>. On API 37 the second is
+// a bind mount rather than a symlink, so readlink -f keeps whichever name
+// a path used, and a link the app made from getFilesDir() resolves under
+// /data/user/0 while the root resolves under /data/data. Both names are
+// that package's own folder, so either one contains.
+func insideAppData(real, resolved, pkg, asked string) bool {
+	if insideRoot(real, resolved) {
+		return true
+	}
+	dataData, user0 := "/data/data/"+pkg, "/data/user/0/"+pkg
+	if asked != dataData && asked != user0 {
+		return false
+	}
+	return insideRoot(real, dataData) || insideRoot(real, user0)
 }
 
 // probed is a checked, resolved path and how to read it.
@@ -246,8 +277,13 @@ func (d *Device) probe(ctx context.Context, app, p string) (probed, error) {
 		}
 		// Checked before "not there": a link out to a path the app cannot
 		// stat is still a link out.
-		if r.real != "" && !insideRoot(r.real, r.root) {
+		if r.real != "" && !insideAppData(r.real, r.root, pkg, root) {
 			return pr, fmt.Errorf("%w: %s resolves to %s, outside %s's data folder %s", target.ErrPathOutOfScope, full, r.real, pkg, r.root)
+		}
+		// A link the app cannot follow to its end (through a folder it
+		// cannot search) is not shown to stay inside, so it is refused.
+		if r.real == "" && r.unresolved {
+			return pr, fmt.Errorf("%w: %s is a symlink %s cannot follow, so it is not shown to stay in its data folder %s", target.ErrPathOutOfScope, full, pkg, r.root)
 		}
 	}
 	if r.kind == "" {
