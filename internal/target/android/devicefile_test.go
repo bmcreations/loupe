@@ -33,7 +33,18 @@ func TestCheckDevicePath(t *testing.T) {
 		{"local tmp", "", "/data/local/tmp/out.json", true},
 		{"root", "", "/", true},
 		{"a space", "", benchDir + "/a b", true},
-		{"package given", "com.example.benchmark", benchDir, false},
+		{"package, relative", "com.example.debug", "files/a b.json", true},
+		{"package alone", "com.example.debug", "", true},
+		{"package, trailing slash", "com.example.debug", "files/", true},
+		{"package, absolute", "com.example.debug", benchDir, false},
+		{"package, dot dot", "com.example.debug", "../com.other/files", false},
+		{"package, dot dot inside", "com.example.debug", "files/../../x", false},
+		{"package, double slash", "com.example.debug", "files//x", false},
+		{"package, quote", "com.example.debug", "files/a'b", false},
+		{"package, dollar", "com.example.debug", "files/$(reboot)", false},
+		{"package, newline", "com.example.debug", "files/a\nb", false},
+		{"bad package", "com.x;reboot", "files", false},
+		{"package with a quote", "com.x'y", "files", false},
 		{"dot dot", "", benchDir + "/../com.whatsapp", false},
 		{"dot dot at the end", "", benchDir + "/..", false},
 		{"dot", "", benchDir + "/./x", false},
@@ -207,7 +218,7 @@ func TestOpenDeviceFileFollowsASymlink(t *testing.T) {
 func TestOpenDeviceFileReadsAppDataAsTheApp(t *testing.T) {
 	p := "/data/data/com.example.debug/databases/app.db"
 	real := "/data/user/0/com.example.debug/databases/app.db"
-	d, argv := pullADB(t, "LOUPE_REAL="+real+"\nLOUPE_STAT=regular file|4\n", []byte("SQLi"))
+	d, argv := pullADB(t, "LOUPE_ROOT=/data/user/0/com.example.debug\nLOUPE_REAL="+real+"\nLOUPE_STAT=regular file|4\n", []byte("SQLi"))
 	f, err := d.OpenDeviceFile(context.Background(), "", p)
 	if err != nil {
 		t.Fatalf("OpenDeviceFile: %v", err)
@@ -244,12 +255,15 @@ func TestOpenDeviceFileRefusesAnotherUsersReleaseBuild(t *testing.T) {
 
 // A user other than 0 is passed to run-as with --user.
 func TestAsAppPassesTheUser(t *testing.T) {
-	pkg, user := runAsFor("/data/user/10/com.example.debug/files")
+	pkg, user, root := runAsFor("/data/user/10/com.example.debug/files")
 	got := asApp(pkg, user, "true")
 	if got != "run-as --user '10' 'com.example.debug' sh -c 'true'" {
 		t.Errorf("asApp = %q", got)
 	}
-	if pkg, _ := runAsFor("/data/local/tmp/x"); pkg != "" {
+	if root != "/data/user/10/com.example.debug" {
+		t.Errorf("root = %q", root)
+	}
+	if pkg, _, _ := runAsFor("/data/local/tmp/x"); pkg != "" {
 		t.Errorf("runAsFor(/data/local/tmp) = %q; want none", pkg)
 	}
 }
@@ -273,7 +287,7 @@ esac
 }
 
 func TestPullProbeQuotesThePath(t *testing.T) {
-	got := pullProbe(benchDir + "/a b")
+	got := pullProbe(benchDir+"/a b", "")
 	if !strings.Contains(got, "readlink -f -- '"+benchDir+"/a b'") {
 		t.Errorf("probe = %q", got)
 	}

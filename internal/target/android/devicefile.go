@@ -17,49 +17,82 @@ import (
 // can read, as that user. An app's private data, /data/data/<package>/ and
 // /data/user/<n>/<package>/ (user_de too), is read through run-as as the
 // app, which Android allows only for a debuggable build: that is how an
-// agent pulls a debug app's databases.
+// agent pulls a debug app's databases. A read through run-as must resolve
+// inside that app's data folder, so a symlink the app keeps there cannot
+// carry the app's uid anywhere else.
 
 // devicePathPartRE is what each part of a pulled path may hold. Letters,
 // digits, spaces and a few separators; anything else (quotes, "$",
 // newlines) is refused before it nears the shell, on top of the quoting.
 var devicePathPartRE = regexp.MustCompile(`^[A-Za-z0-9_.,+=@-][A-Za-z0-9_.,+=@ -]*$`)
 
-// devicePath checks p and returns it without a trailing slash. app is for
-// iOS; an Android pull is named by its path alone.
+// devicePath checks p and returns the full path on the device, without a
+// trailing slash. With app empty p is absolute. With app set p is relative
+// to the package's data folder, /data/data/<app>, and empty names the
+// folder itself.
 func devicePath(app, p string) (string, error) {
-	if app != "" {
-		return "", fmt.Errorf("%w: package names an iOS app; an Android pull takes only path", target.ErrPathOutOfScope)
-	}
 	if len(p) > 1024 {
 		return "", fmt.Errorf("%w: path is longer than 1024 bytes", target.ErrPathOutOfScope)
 	}
+	if app != "" {
+		return appRelPath(app, p)
+	}
 	if !strings.HasPrefix(p, "/") {
-		return "", fmt.Errorf("%w: %q: path must be absolute", target.ErrPathOutOfScope, p)
+		return "", fmt.Errorf("%w: %q: path must be absolute, or relative with package", target.ErrPathOutOfScope, p)
 	}
 	full := strings.TrimSuffix(p, "/")
 	if full == "" {
 		return "/", nil
 	}
-	for _, part := range strings.Split(full[1:], "/") {
-		if part == "." || part == ".." || !devicePathPartRE.MatchString(part) {
-			return "", fmt.Errorf("%w: %q: each part must match %s and not be . or ..", target.ErrPathOutOfScope, p, devicePathPartRE)
-		}
+	if err := checkParts(full[1:], p); err != nil {
+		return "", err
 	}
 	return full, nil
+}
+
+// appRelPath is devicePath for package + relative path.
+func appRelPath(app, p string) (string, error) {
+	if !ValidPackageName(app) {
+		return "", fmt.Errorf("%w: %q is not a package name", target.ErrPathOutOfScope, app)
+	}
+	if strings.HasPrefix(p, "/") {
+		return "", fmt.Errorf("%w: %q: with package, path is relative to the app's data folder", target.ErrPathOutOfScope, p)
+	}
+	root := "/data/data/" + app
+	rel := strings.TrimSuffix(p, "/")
+	if rel == "" {
+		return root, nil
+	}
+	if err := checkParts(rel, p); err != nil {
+		return "", err
+	}
+	return root + "/" + rel, nil
+}
+
+// checkParts checks each slash-separated part of rel; p is what the
+// caller asked for, for the error.
+func checkParts(rel, p string) error {
+	for _, part := range strings.Split(rel, "/") {
+		if part == "." || part == ".." || !devicePathPartRE.MatchString(part) {
+			return fmt.Errorf("%w: %q: each part must match %s and not be . or ..", target.ErrPathOutOfScope, p, devicePathPartRE)
+		}
+	}
+	return nil
 }
 
 // appDataRE matches a path in an app's private data and captures the user
 // (empty for /data/data) and the package.
 var appDataRE = regexp.MustCompile(`^/data/(?:data|user(?:_de)?/([0-9]{1,6}))/([^/]+)(?:/|$)`)
 
-// runAsFor is the package and user a pull of full runs as, or "" for a
-// path the shell user reads itself.
-func runAsFor(full string) (pkg, user string) {
+// runAsFor is the package and user a pull of full runs as, and the app's
+// data folder full is under as requested, or "" for a path the shell user
+// reads itself.
+func runAsFor(full string) (pkg, user, root string) {
 	m := appDataRE.FindStringSubmatch(full)
 	if m == nil || !ValidPackageName(m[2]) {
-		return "", ""
+		return "", "", ""
 	}
-	return m[2], m[1]
+	return m[2], m[1], strings.TrimSuffix(m[0], "/")
 }
 
 // asApp wraps cmd to run as pkg when pkg is set. pkg has passed
@@ -83,22 +116,33 @@ func (d *Device) CheckDevicePath(app, p string) error {
 
 // Probe markers. Every line the probe prints is one of these.
 const (
+	probeRoot = "LOUPE_ROOT="
 	probeReal = "LOUPE_REAL="
 	probeStat = "LOUPE_STAT="
 )
 
-// pullProbe is the shell that checks a pull before it reads: the path with
-// every symlink resolved, then what it is and its size. readlink and stat
-// print their errors to /dev/null, so a path that is not there prints no
-// LOUPE_STAT line.
-func pullProbe(full string) string {
-	return "r=$(readlink -f -- " + shellQuote(full) + " 2>/dev/null) && " +
+// pullProbe is the shell that checks a pull before it reads: the app's data
+// folder resolved (when root is set), the path with every symlink resolved,
+// then what it is and its size. The root is resolved on the device, not
+// assumed, since /data/data/<pkg> and /data/user/0/<pkg> are each the
+// symlink on one release or another. Its line prints whatever follows, so
+// a missing path still has the root to be checked against. readlink and
+// stat print their errors to /dev/null, so a path that is not there prints
+// no LOUPE_STAT line.
+func pullProbe(full, root string) string {
+	s := ""
+	if root != "" {
+		s = "o=$(readlink -f -- " + shellQuote(root) + " 2>/dev/null) && " +
+			"printf '" + probeRoot + "%s\\n' \"$o\"; "
+	}
+	return s + "r=$(readlink -f -- " + shellQuote(full) + " 2>/dev/null) && " +
 		"printf '" + probeReal + "%s\\n' \"$r\" && " +
 		"stat -c '" + probeStat + "%F|%s' -- \"$r\" 2>/dev/null"
 }
 
 // probeResult is what pullProbe found.
 type probeResult struct {
+	root string // the app's data folder, resolved; "" when not asked
 	real string
 	kind string // stat's %F: "regular file", "directory", ...
 	size int64
@@ -106,10 +150,12 @@ type probeResult struct {
 
 func parseProbe(out string) (probeResult, error) {
 	var r probeResult
-	var reals, stats []string
+	var roots, reals, stats []string
 	for _, line := range strings.Split(out, "\n") {
 		line = strings.TrimRight(line, "\r")
 		switch {
+		case strings.HasPrefix(line, probeRoot):
+			roots = append(roots, strings.TrimPrefix(line, probeRoot))
 		case strings.HasPrefix(line, probeReal):
 			reals = append(reals, strings.TrimPrefix(line, probeReal))
 		case strings.HasPrefix(line, probeStat):
@@ -118,8 +164,11 @@ func parseProbe(out string) (probeResult, error) {
 	}
 	// A resolved path with a newline in it would print two lines; refuse
 	// it rather than pick one.
-	if len(reals) > 1 || len(stats) > 1 {
+	if len(roots) > 1 || len(reals) > 1 || len(stats) > 1 {
 		return r, fmt.Errorf("%w: the path resolves to a name with a newline in it", target.ErrPathOutOfScope)
+	}
+	if len(roots) == 1 {
+		r.root = roots[0]
 	}
 	if len(reals) == 1 {
 		r.real = reals[0]
@@ -135,75 +184,264 @@ func parseProbe(out string) (probeResult, error) {
 	return r, nil
 }
 
-// OpenDeviceFile checks p, resolves its symlinks, checks the resolved name
-// passes the same pattern, then streams it: a file through cat, a folder
-// through tar, which stores any symlink inside as a link and never follows
-// it. App-private data is probed and read as the app. What the reader
-// cannot read comes back short (a file) or missing from the tar (a folder).
-func (d *Device) OpenDeviceFile(ctx context.Context, app, p string) (*target.DeviceFile, error) {
+// insideRoot reports whether real is root or under it. A root of "/" or
+// one that is not absolute contains nothing.
+func insideRoot(real, root string) bool {
+	if !strings.HasPrefix(root, "/") || root == "/" {
+		return false
+	}
+	return real == root || strings.HasPrefix(real, root+"/")
+}
+
+// probed is a checked, resolved path and how to read it.
+type probed struct {
+	full, pkg, user string
+	probeResult
+}
+
+// probe checks p, resolves it on the device (as the app for app data),
+// and checks the result: inside the app's data folder for a run-as read,
+// there, and a name that passes the same pattern.
+func (d *Device) probe(ctx context.Context, app, p string) (probed, error) {
+	var pr probed
 	full, err := devicePath(app, p)
 	if err != nil {
-		return nil, err
+		return pr, err
 	}
-	pkg, user := runAsFor(full)
-	if pkg != "" {
+	pkg, user, root := runAsFor(full)
+	pr.full, pr.pkg, pr.user = full, pkg, user
+	if pkg != "" && (user == "" || user == "0") {
 		sh := func(ctx context.Context, args ...string) (string, error) {
 			return d.adb.Shell(ctx, d.info.Serial, args...)
 		}
-		if user == "" || user == "0" {
-			if err := runAsCheck(ctx, sh, pkg); err != nil {
-				if errors.Is(err, ErrNotDebuggable) {
-					return nil, fmt.Errorf("%w: %s is app-private data, which run-as reads only for a debuggable build: %w", target.ErrPathOutOfScope, full, err)
-				}
-				return nil, err
+		if err := runAsCheck(ctx, sh, pkg); err != nil {
+			if errors.Is(err, ErrNotDebuggable) {
+				return pr, fmt.Errorf("%w: %s is app-private data, which run-as reads only for a debuggable build: %w", target.ErrPathOutOfScope, full, err)
 			}
+			return pr, err
 		}
 	}
-	out, err := d.adb.Shell(ctx, d.info.Serial, asApp(pkg, user, pullProbe(full)))
+	out, err := d.adb.Shell(ctx, d.info.Serial, asApp(pkg, user, pullProbe(full, root)))
 	// The probe's last command fails on a missing path; its output still
 	// says so, so an exit status alone is not the error.
 	if err != nil && ctx.Err() != nil {
-		return nil, ctx.Err()
+		return pr, ctx.Err()
 	}
 	// runAsCheck covers user 0; for another user, run-as's refusal shows
 	// in the probe's output.
 	if pkg != "" && (strings.Contains(out, "not debuggable") || strings.Contains(out, "not an application")) {
-		return nil, fmt.Errorf("%w: %s is app-private data, which run-as reads only for a debuggable build: %s: %w", target.ErrPathOutOfScope, full, pkg, ErrNotDebuggable)
+		return pr, fmt.Errorf("%w: %s is app-private data, which run-as reads only for a debuggable build: %s: %w", target.ErrPathOutOfScope, full, pkg, ErrNotDebuggable)
 	}
 	r, perr := parseProbe(out)
 	if perr != nil {
-		return nil, perr
+		return pr, perr
+	}
+	pr.probeResult = r
+	if pkg != "" {
+		if r.root == "" {
+			if err != nil {
+				return pr, fmt.Errorf("probing %s: %w: %s", full, err, strings.TrimSpace(out))
+			}
+			return pr, fmt.Errorf("%w: %s: the device did not resolve the app's data folder %s", target.ErrPathOutOfScope, full, root)
+		}
+		// Checked before "not there": a link out to a path the app cannot
+		// stat is still a link out.
+		if r.real != "" && !insideRoot(r.real, r.root) {
+			return pr, fmt.Errorf("%w: %s resolves to %s, outside %s's data folder %s", target.ErrPathOutOfScope, full, r.real, pkg, r.root)
+		}
 	}
 	if r.kind == "" {
-		return nil, fmt.Errorf("%s: %w", full, fs.ErrNotExist)
+		return pr, fmt.Errorf("%s: %w", full, fs.ErrNotExist)
 	}
 	if _, err := devicePath("", r.real); err != nil {
+		return pr, err
+	}
+	return pr, nil
+}
+
+// OpenDeviceFile checks p, resolves its symlinks, checks the resolved name
+// passes the same pattern (and for app data stays in the app's data
+// folder), then streams it: a file through cat, a folder through tar, which
+// stores any symlink inside as a link and never follows it. App-private
+// data is probed and read as the app. What the reader cannot read comes
+// back short (a file) or missing from the tar (a folder).
+func (d *Device) OpenDeviceFile(ctx context.Context, app, p string) (*target.DeviceFile, error) {
+	pr, err := d.probe(ctx, app, p)
+	if err != nil {
 		return nil, err
 	}
-	switch r.kind {
+	switch pr.kind {
 	case "regular file", "regular empty file":
 		// Read only what is still that same resolved path: a symlink put
 		// in its place since the probe fails the check and reads nothing.
-		q := shellQuote(r.real)
+		q := shellQuote(pr.real)
 		body, err := d.adb.ExecOutStream(ctx, d.info.Serial,
-			asApp(pkg, user, "[ \"$(readlink -f -- "+q+")\" = "+q+" ] && cat -- "+q+" 2>/dev/null"))
+			asApp(pr.pkg, pr.user, "[ \"$(readlink -f -- "+q+")\" = "+q+" ] && cat -- "+q+" 2>/dev/null"))
 		if err != nil {
 			return nil, err
 		}
-		return &target.DeviceFile{Path: r.real, Size: r.size, Body: &sizedBody{ReadCloser: body, want: r.size, path: r.real}}, nil
+		return &target.DeviceFile{Path: pr.real, Size: pr.size, Body: &sizedBody{ReadCloser: body, want: pr.size, path: pr.real}}, nil
 	case "directory":
 		// cd and pwd -P: if the folder was swapped for a symlink since the
 		// probe, the shell is somewhere else and tar never runs.
-		q := shellQuote(r.real)
+		q := shellQuote(pr.real)
 		body, err := d.adb.ExecOutStream(ctx, d.info.Serial,
-			asApp(pkg, user, "cd -- "+q+" 2>/dev/null && [ \"$(pwd -P)\" = "+q+" ] && tar -cf - . 2>/dev/null"))
+			asApp(pr.pkg, pr.user, "cd -- "+q+" 2>/dev/null && [ \"$(pwd -P)\" = "+q+" ] && tar -cf - . 2>/dev/null"))
 		if err != nil {
 			return nil, err
 		}
-		return &target.DeviceFile{Path: r.real, Dir: true, Size: -1, Body: body}, nil
+		return &target.DeviceFile{Path: pr.real, Dir: true, Size: -1, Body: body}, nil
 	default:
-		return nil, fmt.Errorf("%w: %s is a %s, not a file or folder", target.ErrPathOutOfScope, r.real, r.kind)
+		return nil, fmt.Errorf("%w: %s is a %s, not a file or folder", target.ErrPathOutOfScope, pr.real, pr.kind)
 	}
+}
+
+// Listing markers.
+const (
+	listEnt = "LOUPE_ENT="
+	listEnd = "LOUPE_END="
+)
+
+// maxListOutput bounds what one listing reads from adb. One stat argv
+// cannot print near this much; it is a memory backstop.
+const maxListOutput = 8 << 20
+
+// errListingIncomplete is a listing whose entries do not add up to the
+// count the shell made, or that has no count.
+var errListingIncomplete = errors.New("listing incomplete")
+
+// listProbe lists the folder dir, one level, after the same cd and pwd -P
+// check as a folder pull. stat's exit status says nothing here (a glob
+// that matches nothing stays literal and fails), so the shell counts the
+// entries with builtins and prints the count after stat's lines: Go
+// requires one LOUPE_ENT line per entry. stat uses lstat, so a symlink is
+// reported as one and not followed. %n is last so a name holding "|"
+// still parses.
+func listProbe(dir string) string {
+	q := shellQuote(dir)
+	return "cd -- " + q + " 2>/dev/null && [ \"$(pwd -P)\" = " + q + " ] && { " +
+		"n=0; for f in * .[!.]* ..?*; do [ -e \"$f\" ] || [ -L \"$f\" ] || continue; n=$((n+1)); done; " +
+		"stat -c '" + listEnt + "%F|%s|%Y|%n' -- * .[!.]* ..?* 2>/dev/null; " +
+		"echo \"" + listEnd + "$n\"; }"
+}
+
+// parseListing reads listProbe's output. A line that is neither marker
+// is the rest of a name with a newline in it: the entry before it is
+// dropped and counted as skipped. So is a name the path pattern refuses.
+// No count, more than one, or a count other than the entry lines is
+// errListingIncomplete; a size or time that is not a number is an error.
+func parseListing(out string) (*target.DeviceListing, error) {
+	type raw struct {
+		e    target.DeviceEntry
+		drop bool
+	}
+	var ents []raw
+	ends := 0
+	n := -1
+	for _, line := range strings.Split(strings.TrimSuffix(out, "\n"), "\n") {
+		line = strings.TrimRight(line, "\r")
+		switch {
+		case strings.HasPrefix(line, listEnt):
+			f := strings.SplitN(strings.TrimPrefix(line, listEnt), "|", 4)
+			if len(f) != 4 {
+				return nil, fmt.Errorf("unexpected stat output %q", line)
+			}
+			size, err1 := strconv.ParseInt(f[1], 10, 64)
+			mod, err2 := strconv.ParseInt(f[2], 10, 64)
+			if err1 != nil || err2 != nil {
+				return nil, fmt.Errorf("unexpected stat output %q", line)
+			}
+			ents = append(ents, raw{e: target.DeviceEntry{Name: f[3], Type: entryType(f[0]), Size: size, Modified: mod}})
+		case strings.HasPrefix(line, listEnd):
+			ends++
+			v, err := strconv.Atoi(strings.TrimPrefix(line, listEnd))
+			if err != nil {
+				return nil, fmt.Errorf("%w: count %q is not a number", errListingIncomplete, line)
+			}
+			n = v
+		default:
+			if len(ents) > 0 {
+				ents[len(ents)-1].drop = true
+			}
+		}
+	}
+	if ends != 1 {
+		return nil, fmt.Errorf("%w: %d counts in the device's answer, want 1", errListingIncomplete, ends)
+	}
+	if len(ents) != n {
+		return nil, fmt.Errorf("%w: the shell counted %d entries, stat printed %d", errListingIncomplete, n, len(ents))
+	}
+	l := &target.DeviceListing{Entries: []target.DeviceEntry{}}
+	for _, r := range ents {
+		if r.drop || r.e.Name == "." || r.e.Name == ".." || !devicePathPartRE.MatchString(r.e.Name) {
+			l.Skipped++
+			continue
+		}
+		l.Entries = append(l.Entries, r.e)
+	}
+	return l, nil
+}
+
+// entryType maps stat's %F to a DeviceEntry Type.
+func entryType(kind string) string {
+	switch kind {
+	case "regular file", "regular empty file":
+		return "file"
+	case "directory":
+		return "dir"
+	case "symbolic link":
+		return "symlink"
+	}
+	return "other"
+}
+
+// ListDeviceDir lists the folder p names, after the same checks as a pull:
+// resolved on the device, inside the app's data folder for app data. A
+// listing whose count does not add up is run once more, then refused, so a
+// stat that never ran is never an empty folder. Every name listed is
+// checked again by the probe when it is pulled.
+func (d *Device) ListDeviceDir(ctx context.Context, app, p string) (*target.DeviceListing, error) {
+	pr, err := d.probe(ctx, app, p)
+	if err != nil {
+		return nil, err
+	}
+	if pr.kind != "directory" {
+		return nil, fmt.Errorf("%w: %s is a %s", target.ErrNotAFolder, pr.real, pr.kind)
+	}
+	for try := 0; ; try++ {
+		out, err := d.listOnce(ctx, pr)
+		if err != nil {
+			return nil, err
+		}
+		l, err := parseListing(out)
+		if errors.Is(err, errListingIncomplete) && try == 0 {
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("listing %s: %w", pr.real, err)
+		}
+		l.Path = pr.real
+		return l, nil
+	}
+}
+
+func (d *Device) listOnce(ctx context.Context, pr probed) (string, error) {
+	body, err := d.adb.ExecOutStream(ctx, d.info.Serial, asApp(pr.pkg, pr.user, listProbe(pr.real)))
+	if err != nil {
+		return "", err
+	}
+	b, err := io.ReadAll(io.LimitReader(body, maxListOutput+1))
+	body.Close()
+	if ctx.Err() != nil {
+		return "", ctx.Err()
+	}
+	if err != nil {
+		return "", fmt.Errorf("listing %s: %w", pr.real, err)
+	}
+	if len(b) > maxListOutput {
+		return "", fmt.Errorf("listing %s: the device sent more than %d bytes", pr.real, maxListOutput)
+	}
+	return string(b), nil
 }
 
 // sizedBody fails a read that ends short of or past the size stat gave:
@@ -252,7 +490,22 @@ func (e *Emulator) OpenDeviceFile(ctx context.Context, app, p string) (*target.D
 	return f, nil
 }
 
+// ListDeviceDir holds off an idle pause while the listing runs.
+func (e *Emulator) ListDeviceDir(ctx context.Context, app, p string) (*target.DeviceListing, error) {
+	if err := e.CheckDevicePath(app, p); err != nil {
+		return nil, err
+	}
+	in, done, err := e.running()
+	if err != nil {
+		return nil, err
+	}
+	defer done()
+	return in.ListDeviceDir(ctx, app, p)
+}
+
 var (
-	_ target.DeviceFiler = (*Device)(nil)
-	_ target.DeviceFiler = (*Emulator)(nil)
+	_ target.DeviceFiler  = (*Device)(nil)
+	_ target.DeviceFiler  = (*Emulator)(nil)
+	_ target.DeviceLister = (*Device)(nil)
+	_ target.DeviceLister = (*Emulator)(nil)
 )
