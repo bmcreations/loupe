@@ -46,12 +46,42 @@ inputs:
     # Keep in step with SIMCAP_REF_DEFAULT in setup.sh.
     default: d6f26afe3609e71001f8461efefa0ccce8e317a1
   port:
-    description: Port loupe listens on, on 127.0.0.1.
+    description: "Port loupe listens on, on 127.0.0.1 (or all interfaces with live: tailscale)."
     default: "18456"
+  live:
+    description: >
+      Expose a live viewer URL while the job runs: `none` (default, loopback
+      only), `tailscale` (TLS on your private tailnet; run
+      tailscale/github-action before this step), or `cloudflare` (Named
+      Cloudflare Tunnel via cloudflare-token/cloudflare-url, or ephemeral
+      trycloudflare.com quick tunnel when omitted).
+    default: none
+  cloudflare-token:
+    description: >
+      Named Cloudflare Tunnel token (from a repository secret) for
+      `live: cloudflare`. Avoids trycloudflare.com 429 rate limits on shared
+      macOS GitHub runners. Passed via TUNNEL_TOKEN env, never argv.
+    default: ""
+  cloudflare-url:
+    description: >
+      Public HTTPS origin routed to this Named Cloudflare Tunnel (e.g.
+      https://ci-loupe.example.com). Required when cloudflare-token is set.
+    default: ""
+  token:
+    description: >
+      Shared access token for loupe (pass a repository secret).
+      Empty generates a fresh random token per job. Always masked in logs.
+    default: ""
+  print-token-link:
+    description: >
+      When `true` on a private repository with `live` enabled, writes a
+      one-click viewer link carrying `?token=` into the job summary. Refused
+      on public repositories so a runner's device token is never exposed.
+    default: "false"
 
 outputs:
   server:
-    description: loupe's address, http://127.0.0.1:<port>. Same name as the preview action's input.
+    description: "loupe's address (http://127.0.0.1:<port>, or https://<fqdn>:<port> with live: tailscale). Same name as the preview action's input."
     value: ${{ steps.up.outputs.server }}
   token:
     description: The access token, masked in logs. Same name as the preview action's input.
@@ -59,6 +89,12 @@ outputs:
   target:
     description: The device's id in loupe (avd:medium_phone, sim:<udid>). Same name as the preview action's input.
     value: ${{ steps.up.outputs.target }}
+  udid:
+    description: Raw simulator UDID on iOS (for `xcodebuild -destination id=...`), empty on Android.
+    value: ${{ steps.up.outputs.udid }}
+  viewer-url:
+    description: Live HTTPS viewer URL (`https://.../?target=<id>`, without token) when `live` is `tailscale` or `cloudflare`, empty otherwise.
+    value: ${{ steps.up.outputs.viewer-url }}
   platform:
     description: android or ios.
     value: ${{ steps.resolve.outputs.platform }}
@@ -103,4 +139,10 @@ runs:
         RESOLVED_SIMCAP_REF: ${{ steps.resolve.outputs.simcap-ref }}
         IN_SIMCAP_DIR: ${{ runner.temp }}/loupe-simcap
         IN_PORT: ${{ inputs.port }}
+        IN_LIVE: ${{ inputs.live }}
+        IN_CLOUDFLARE_TOKEN: ${{ inputs.cloudflare-token }}
+        IN_CLOUDFLARE_URL: ${{ inputs.cloudflare-url }}
+        IN_TOKEN: ${{ inputs.token }}
+        IN_PRINT_TOKEN_LINK: ${{ inputs.print-token-link }}
+        IN_REPO_PRIVATE: ${{ github.event.repository.private }}
       run: bash "$GITHUB_ACTION_PATH/setup.sh" up

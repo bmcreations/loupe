@@ -4,8 +4,11 @@ import (
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/hex"
+	"html"
+	"net"
 	"net/http"
 	"net/url"
+	"sort"
 	"strings"
 )
 
@@ -110,12 +113,12 @@ func (s *Server) authed(next http.Handler) http.Handler {
 				// request. Strict is what stops another page on the tailnet
 				// from issuing one.
 				SameSite: http.SameSiteStrictMode,
-				// Secure only over TLS. Setting it unconditionally would make
-				// the cookie unstorable on a plain-http run, and since the
-				// redirect below strips the token from the URL, the next
-				// request would arrive with neither and 401 -- turning the
-				// flag into a lockout rather than a hardening.
-				Secure: r.TLS != nil,
+				// Secure when the client reached us over TLS (directly or via
+				// a loopback TLS-terminating proxy). Setting it on a plain-http
+				// run would make the cookie unstorable, and since the redirect
+				// below strips the token from the URL, the next request would
+				// arrive with neither and 401.
+				Secure: isHTTPS(r),
 				// Readable by script on purpose. The client has to put the
 				// token on the /wt URL itself, because WebTransport sends no
 				// cookies, and the token is in the address bar of the link
@@ -146,10 +149,115 @@ func (s *Server) authed(next http.Handler) http.Handler {
 		}
 
 		w.Header().Set("WWW-Authenticate", `Bearer realm="loupe"`)
+		if r.Method == http.MethodGet && isNavigation(r.URL.Path) && acceptsHTML(r) {
+			writeTokenPrompt(w, r, q != "")
+			return
+		}
 		http.Error(w, "loupe: a token is required. Open the link the server "+
 			"printed at startup, or send Authorization: Bearer <token>.",
 			http.StatusUnauthorized)
 	})
+}
+
+func acceptsHTML(r *http.Request) bool {
+	return strings.Contains(strings.ToLower(r.Header.Get("Accept")), "text/html")
+}
+
+// writeTokenPrompt serves a minimal sign-in form on 401 for browser
+// navigations that arrive without a cookie or valid ?token= (such as CI live
+// viewer links). Submitting sends ?token= to the same path, which sets the
+// cookie and 303-redirects to strip the token from the address bar.
+func writeTokenPrompt(w http.ResponseWriter, r *http.Request, invalid bool) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusUnauthorized)
+
+	var hidden strings.Builder
+	q := r.URL.Query()
+	keys := make([]string, 0, len(q))
+	for k := range q {
+		if k == "token" {
+			continue
+		}
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		for _, v := range q[k] {
+			hidden.WriteString(`<input type="hidden" name="`)
+			hidden.WriteString(html.EscapeString(k))
+			hidden.WriteString(`" value="`)
+			hidden.WriteString(html.EscapeString(v))
+			hidden.WriteString(`">`)
+		}
+	}
+
+	var errBlock string
+	if invalid {
+		errBlock = `<p class="err" role="alert">That token was rejected. Check your token and try again.</p>`
+	}
+	var targetNote string
+	if target := q.Get("target"); target != "" {
+		targetNote = `<p class="sub">Target: <code>` + html.EscapeString(target) + `</code></p>`
+	} else {
+		targetNote = `<p class="sub">Enter this server's access token to open the viewer.</p>`
+	}
+
+	page := `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Sign in — loupe</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 24px;
+    background: #0b0d12; color: #f3f4f6;
+    font: 15px/1.5 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif;
+  }
+  main {
+    width: 100%; max-width: 380px; padding: 28px 24px 24px;
+    background: #141821; border: 1px solid #262c3a; border-radius: 14px;
+    box-shadow: 0 18px 48px rgba(0, 0, 0, .45);
+  }
+  h1 { margin: 0 0 6px; font-size: 19px; font-weight: 600; letter-spacing: -0.01em; }
+  .sub { margin: 0 0 18px; font-size: 13.5px; color: #9ca3af; }
+  .sub code {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12.5px;
+    color: #e5e7eb; background: #1f2533; padding: 2px 6px; border-radius: 5px;
+  }
+  .err {
+    margin: 0 0 14px; padding: 9px 11px; font-size: 13px; border-radius: 8px;
+    background: rgba(239, 68, 68, .12); border: 1px solid rgba(239, 68, 68, .35); color: #fca5a5;
+  }
+  label { display: block; margin-bottom: 6px; font-size: 13px; color: #d1d5db; }
+  input[type=password] {
+    width: 100%; padding: 10px 12px; border-radius: 8px; border: 1px solid #323a4d;
+    background: #0d1017; color: #f9fafb; font: 14px ui-monospace, SFMono-Regular, Menlo, monospace;
+    outline: none;
+  }
+  input[type=password]:focus { border-color: #38bdf8; box-shadow: 0 0 0 3px rgba(56, 189, 248, .18); }
+  button {
+    width: 100%; margin-top: 14px; padding: 10px 14px; border: 0; border-radius: 8px;
+    background: #38bdf8; color: #082f49; font: 600 14px/1.2 inherit; cursor: pointer;
+  }
+  button:hover { background: #7dd3fc; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Sign in to loupe</h1>` + targetNote + errBlock + `
+  <form method="GET" action="` + html.EscapeString(r.URL.Path) + `">` + hidden.String() + `
+    <label for="token">Access token</label>
+    <input id="token" name="token" type="password" autocomplete="current-password" required autofocus placeholder="Paste token">
+    <button type="submit">Continue</button>
+  </form>
+</main>
+</body>
+</html>`
+	_, _ = w.Write([]byte(page))
 }
 
 func forbidCrossOriginCookie(w http.ResponseWriter, r *http.Request) {
@@ -176,11 +284,36 @@ func sameOrigin(r *http.Request) bool {
 		return false
 	}
 	scheme := "http"
-	if r.TLS != nil {
+	if isHTTPS(r) {
 		scheme = "https"
 	}
 	return strings.EqualFold(u.Scheme, scheme) &&
 		strings.EqualFold(withPort(u.Host, scheme), withPort(r.Host, scheme))
+}
+
+// isHTTPS reports whether the client reached this server over TLS: directly
+// (r.TLS != nil) or through a TLS-terminating reverse proxy running on
+// loopback (cloudflared, tailscale serve, caddy, nginx) that sets
+// X-Forwarded-Proto: https. A non-loopback peer's X-Forwarded-Proto header is
+// ignored so a remote plain-HTTP caller cannot spoof HTTPS.
+func isHTTPS(r *http.Request) bool {
+	if r.TLS != nil {
+		return true
+	}
+	if !isLoopbackRemote(r.RemoteAddr) {
+		return false
+	}
+	proto := strings.TrimSpace(strings.Split(r.Header.Get("X-Forwarded-Proto"), ",")[0])
+	return strings.EqualFold(proto, "https")
+}
+
+func isLoopbackRemote(remoteAddr string) bool {
+	host, _, err := net.SplitHostPort(remoteAddr)
+	if err != nil {
+		host = remoteAddr
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 // withPort spells out the scheme's default port, so https://host and

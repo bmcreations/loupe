@@ -305,3 +305,117 @@ func TestAuthSetsNoReferrer(t *testing.T) {
 		t.Errorf("-no-auth: Referrer-Policy = %q, want no-referrer", got)
 	}
 }
+
+func TestAuthHonorsLoopbackForwardedHTTPSOnly(t *testing.T) {
+	// A TLS-terminating proxy on loopback (cloudflared, tailscale serve)
+	// forwards https requests to 127.0.0.1 with X-Forwarded-Proto: https.
+	for _, remote := range []string{"127.0.0.1:54321", "[::1]:54321"} {
+		_, h, reached := authTestServer("secret")
+		r := httptest.NewRequest(http.MethodPost, "http://demo.trycloudflare.com/api/input?target=x", nil)
+		r.RemoteAddr = remote
+		r.Header.Set("X-Forwarded-Proto", "https")
+		r.Header.Set("Origin", "https://demo.trycloudflare.com")
+		r.AddCookie(&http.Cookie{Name: tokenCookie, Value: "secret"})
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, r)
+		if !*reached {
+			t.Errorf("loopback %s forwarded https: refused (status %d)", remote, rec.Code)
+		}
+
+		// ?token= over loopback forwarded https sets Secure on the cookie.
+		_, h2, _ := authTestServer("secret")
+		r2 := httptest.NewRequest(http.MethodGet, "http://demo.trycloudflare.com/?token=secret", nil)
+		r2.RemoteAddr = remote
+		r2.Header.Set("X-Forwarded-Proto", "https")
+		rec2 := httptest.NewRecorder()
+		h2.ServeHTTP(rec2, r2)
+		if !strings.Contains(rec2.Header().Get("Set-Cookie"), "Secure") {
+			t.Errorf("loopback %s forwarded https: Set-Cookie = %q, want Secure", remote, rec2.Header().Get("Set-Cookie"))
+		}
+	}
+
+	// Mismatched host or scheme downgrade behind a loopback proxy still fails.
+	for _, badOrigin := range []string{"https://evil.example", "http://demo.trycloudflare.com"} {
+		_, h, reached := authTestServer("secret")
+		r := httptest.NewRequest(http.MethodPost, "http://demo.trycloudflare.com/api/input?target=x", nil)
+		r.RemoteAddr = "127.0.0.1:54321"
+		r.Header.Set("X-Forwarded-Proto", "https")
+		r.Header.Set("Origin", badOrigin)
+		r.AddCookie(&http.Cookie{Name: tokenCookie, Value: "secret"})
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, r)
+		if rec.Code != http.StatusForbidden || *reached {
+			t.Errorf("origin %q: status %d reached=%v, want 403", badOrigin, rec.Code, *reached)
+		}
+	}
+
+	// Non-loopback peers cannot spoof X-Forwarded-Proto: https.
+	_, h, reached := authTestServer("secret")
+	r := httptest.NewRequest(http.MethodPost, "http://demo.trycloudflare.com/api/input?target=x", nil)
+	r.RemoteAddr = "203.0.113.10:54321"
+	r.Header.Set("X-Forwarded-Proto", "https")
+	r.Header.Set("Origin", "https://demo.trycloudflare.com")
+	r.AddCookie(&http.Cookie{Name: tokenCookie, Value: "secret"})
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, r)
+	if rec.Code != http.StatusForbidden || *reached {
+		t.Errorf("non-loopback spoofed X-Forwarded-Proto: status %d reached=%v, want 403", rec.Code, *reached)
+	}
+}
+
+func TestAuthServesTokenPromptForBrowserNavigations(t *testing.T) {
+	_, h, reached := authTestServer("secret")
+	r := httptest.NewRequest(http.MethodGet, "/?target=sim:ABC-123&transport=ws", nil)
+	r.Header.Set("Accept", "text/html,application/xhtml+xml")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, r)
+
+	if rec.Code != http.StatusUnauthorized || *reached {
+		t.Fatalf("status=%d reached=%v, want 401 and handler not reached", rec.Code, *reached)
+	}
+	if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/html") {
+		t.Errorf("Content-Type = %q, want text/html", ct)
+	}
+	if cc := rec.Header().Get("Cache-Control"); cc != "no-store" {
+		t.Errorf("Cache-Control = %q, want no-store", cc)
+	}
+	body := rec.Body.String()
+	for _, want := range []string{
+		`<form method="GET" action="/">`,
+		`name="target" value="sim:ABC-123"`,
+		`name="transport" value="ws"`,
+		`name="token" type="password"`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("prompt HTML missing %q", want)
+		}
+	}
+
+	// Wrong token shows an error without echoing the rejected value, and escapes target.
+	r2 := httptest.NewRequest(http.MethodGet, "/?target=%3Cscript%3E&token=wrongsecret", nil)
+	r2.Header.Set("Accept", "text/html")
+	rec2 := httptest.NewRecorder()
+	h.ServeHTTP(rec2, r2)
+	body2 := rec2.Body.String()
+	if rec2.Code != http.StatusUnauthorized {
+		t.Fatalf("wrong token status=%d, want 401", rec2.Code)
+	}
+	if !strings.Contains(body2, "rejected") {
+		t.Error("wrong token prompt missing rejection notice")
+	}
+	if strings.Contains(body2, "wrongsecret") {
+		t.Error("wrong token prompt echoed the submitted token")
+	}
+	if strings.Contains(body2, "<script>") {
+		t.Error("prompt HTML did not escape target query value")
+	}
+
+	// API paths never return the HTML prompt even if Accept includes text/html.
+	r3 := httptest.NewRequest(http.MethodGet, "/api/targets", nil)
+	r3.Header.Set("Accept", "text/html")
+	rec3 := httptest.NewRecorder()
+	h.ServeHTTP(rec3, r3)
+	if ct := rec3.Header().Get("Content-Type"); strings.HasPrefix(ct, "text/html") {
+		t.Errorf("/api/targets returned text/html (%q)", ct)
+	}
+}

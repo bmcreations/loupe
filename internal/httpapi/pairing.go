@@ -126,7 +126,7 @@ func setSessionCookie(w http.ResponseWriter, r *http.Request, token string) {
 		SameSite: http.SameSiteStrictMode,
 		// As for loupe_token: Secure on a plain-http run would make the
 		// cookie unstorable.
-		Secure:   r.TLS != nil,
+		Secure:   isHTTPS(r),
 		HttpOnly: true,
 		MaxAge:   int(pairing.SessionTTL / time.Second),
 	})
