@@ -229,6 +229,10 @@ func bootInProgress(ctx context.Context, t target.Target, ti TargetInfo) bool {
 	return ok && br.BootStatus(ctx).ProcessAlive
 }
 
+// bootUnfinisher is a simulator whose boot, started by this server, has not
+// finished though simctl may list it Booted: a caller's wait ran out on it.
+type bootUnfinisher interface{ BootUnfinished() bool }
+
 // lifeAllowed reports whether the target takes the action. Reset is not a
 // picker action: it works on an AVD whether it is running or not, and only
 // on an AVD, since a simulator keeps its state on its own.
@@ -323,10 +327,12 @@ func parseWait(v string, def, max time.Duration) (time.Duration, error) {
 	return d, nil
 }
 
-// handleDeviceBootStatus is GET /api/devices/boot?target=avd:<name>: how an
-// AVD's boot is going (process alive, adb state, sys.boot_completed, log
-// path), for polling a boot started with wait=0 or one that timed out. It
-// reads only; it neither wakes a paused emulator nor takes a claim into account.
+// handleDeviceBootStatus is GET /api/devices/boot?target=avd:<name> or
+// sim:<udid>: how a boot is going (for an AVD: process alive, adb state,
+// sys.boot_completed, log path; for a simulator: simctl's state and whether
+// `simctl bootstatus` has returned), for polling a boot started with wait=0
+// or one that timed out. It reads only; it neither wakes a paused emulator
+// nor takes a claim into account.
 func (s *Server) handleDeviceBootStatus(w http.ResponseWriter, r *http.Request) {
 	t, ok := s.agentTarget(w, r)
 	if !ok {
@@ -335,7 +341,7 @@ func (s *Server) handleDeviceBootStatus(w http.ResponseWriter, r *http.Request) 
 	br, ok := t.(target.BootReporter)
 	if !ok {
 		writeJSON(w, http.StatusUnprocessableEntity, ErrorResponse{
-			Error: fmt.Sprintf("%s has no boot status; only avd: targets do", t.ID()), Code: ErrCodeNotSupported,
+			Error: fmt.Sprintf("%s has no boot status; only an AVD or a simulator has one", t.ID()), Code: ErrCodeNotSupported,
 		})
 		return
 	}
@@ -414,9 +420,14 @@ func (s *Server) handleDeviceBoot(w http.ResponseWriter, r *http.Request) {
 	if b, ok := t.(target.Booter); ok {
 		wasRunning = !b.BootsOnOpen()
 	}
+	// A simulator listed Booted whose boot a wait ran out on is not running
+	// yet: the boot waits for it to finish.
+	if bu, ok := t.(bootUnfinisher); ok && bu.BootUnfinished() {
+		wasRunning = false
+	}
 	began := time.Now()
 	if wait == 0 && !wasRunning {
-		s.bootInBackground(w, r, id, st, c, began, unhold)
+		s.bootInBackground(w, r, id, platform, st, c, began, unhold)
 		return
 	}
 	// Not the request's context, as for a shutdown: a caller that gives up
@@ -450,7 +461,7 @@ func (s *Server) handleDeviceBoot(w http.ResponseWriter, r *http.Request) {
 // its own goroutine, bounded by bootWaitMax. A second wait=0 for a boot
 // already running starts nothing more. unhold ends the caller's claim hold
 // when the boot does.
-func (s *Server) bootInBackground(w http.ResponseWriter, r *http.Request, id string, st target.Starter, c inputCaller, began time.Time, unhold func()) {
+func (s *Server) bootInBackground(w http.ResponseWriter, r *http.Request, id, platform string, st target.Starter, c inputCaller, began time.Time, unhold func()) {
 	if _, running := s.bgBoots.LoadOrStore(id, true); running {
 		unhold()
 	} else {
@@ -465,12 +476,18 @@ func (s *Server) bootInBackground(w http.ResponseWriter, r *http.Request, id str
 				outcome = "error"
 			}
 			s.traceInputWith(r, id, "boot", c, err, map[string]any{
-				"platform": "android", "tookMs": time.Since(began).Milliseconds(), "outcome": outcome, "background": true,
+				"platform": platform, "tookMs": time.Since(began).Milliseconds(), "outcome": outcome, "background": true,
 			})
 		}()
 	}
 	if br, ok := st.(target.BootReporter); ok {
-		writeJSON(w, http.StatusAccepted, br.BootStatus(r.Context()))
+		bs := br.BootStatus(r.Context())
+		// The goroutine may not have reached simctl yet, but the boot has
+		// started: a simulator's status says so.
+		if platform == "ios" && bs.State == "stopped" {
+			bs.State = "booting"
+		}
+		writeJSON(w, http.StatusAccepted, bs)
 		return
 	}
 	fresh, _ := s.mgr.Info(r.Context(), id)

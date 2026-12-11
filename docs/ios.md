@@ -59,6 +59,17 @@ and simcap has only been run against iPhones.
   apart from the 5s poll: a call or list that arrives while one runs waits for
   it. A call waits on simctl at most 3s in all, that listing and its own
   together, then answers 404; a hung simctl runs on in the background.
+- **A first boot** after `simctl create` or an OS update migrates data and can
+  outrun a boot's `wait`. The 504 then says the simulator is still booting,
+  with simctl's state and the time waited, and the boot goes on. `GET
+  /api/devices/boot?target=sim:<udid>` watches it (`state` `booting`, then
+  `up`). Before driving it, `POST /api/devices/boot` again: that waits for the
+  same boot, answers 200 once it has finished, and runs loupe's setup after a
+  boot (the input helper, the Device Hub check), which a caller that only polls
+  `GET` skips. Until then the simulator is not "already running", even once
+  simctl lists it `Booted`. Wait for that 200 before shutting it down too:
+  a shutdown about a second into a boot has left simulators unable to read
+  their accessibility tree on every later boot.
 - **Shut Down and Delete** in the picker stop a simulator and remove it. A
   stopped simulator refuses a reopen while the stop runs and for 10s after
   it. A deleted simulator is

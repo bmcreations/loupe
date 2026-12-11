@@ -62,8 +62,10 @@ app. `install` takes Android APKs or an `.aab`, and on a `sim:` or `ios:`
 target one `.app` directory (the tool zips it), an `.ipa` or a zipped `.app`,
 and returns the bundle ID as `package`. Its `downgrade`, as `/api/install`
 takes it, and `uninstall`, which takes `package`, are Android only. `boot` takes `wait` as `/api/devices/boot` does
-(`10m`, or `0` to return at once), and `boot_status` reports on a boot still
-running; it reads only and claims nothing.
+(`10m`, or `0` to return at once), and `boot_status` reports on an AVD's or a
+simulator's boot still running; it reads only and claims nothing. Once it says
+`up` on a simulator, `boot` again before driving it (see
+[ios.md](ios.md)).
 
 `launch` takes `with` as `/api/input` does
 ([agent-api.md](agent-api.md)): left out, it loads every launch extension

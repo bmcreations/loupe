@@ -114,6 +114,9 @@ type fakeBoot struct {
 	// hook runs before each call is recorded, without the lock held, so a test
 	// can block a call or change the simulator while it is in flight.
 	hook func(verb string)
+	// ctxHook runs after hook with the call's context and arguments; an error
+	// it returns is the call's.
+	ctxHook func(ctx context.Context, args []string) error
 }
 
 func listJSON(state string) string {
@@ -124,9 +127,17 @@ func listJSON(state string) string {
 func installFakeBoot(t *testing.T, states ...string) *fakeBoot {
 	t.Helper()
 	f := &fakeBoot{states: states}
-	simctl = func(_ context.Context, args ...string) ([]byte, error) {
+	simctl = func(ctx context.Context, args ...string) ([]byte, error) {
 		if f.hook != nil {
 			f.hook(args[0])
+		}
+		if f.ctxHook != nil {
+			if err := f.ctxHook(ctx, args); err != nil {
+				f.mu.Lock()
+				f.calls = append(f.calls, strings.Join(args, " "))
+				f.mu.Unlock()
+				return nil, err
+			}
 		}
 		f.mu.Lock()
 		f.calls = append(f.calls, strings.Join(args, " "))

@@ -114,7 +114,8 @@ echo '[{"action":"tap","match":{"text":"Email"}},{"action":"text","text":"a@b.co
 
 `boot` takes `--wait` as `/api/devices/boot` does: `loupe boot avd:Pixel_10
 --wait 10m` waits up to ten minutes, and `--wait 0` returns at once. `loupe
-boot-status avd:Pixel_10` reports on a boot still running.
+boot-status avd:Pixel_10` or `loupe boot-status sim:<udid>` reports on a boot
+still running.
 
 `ext list` and `ext call` are two-word commands. `loupe ext call slipway
 builds/run -method POST -body '{"ref":"main"}'` calls `/api/ext/slipway/builds/run`
