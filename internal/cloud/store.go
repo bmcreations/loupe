@@ -11,7 +11,9 @@ import (
 // LoadJSON reads a JSON state file into dst. Missing files leave dst untouched
 // and return nil. A file that cannot be read or parsed is moved aside to
 // path+".corrupt" so a later save cannot overwrite the sessions it records,
-// and the error wraps ErrStateUnreadable.
+// and the error wraps ErrStateUnreadable. An empty or whitespace-only file
+// counts as unreadable: SaveJSON never writes one, so it means a truncated
+// write, and treating it as "no sessions" would forget billed ones.
 func LoadJSON[T any](path string, dst *T) error {
 	if path == "" {
 		return nil
@@ -21,7 +23,7 @@ func LoadJSON[T any](path string, dst *T) error {
 		return nil
 	}
 	if err == nil && len(strings.TrimSpace(string(b))) == 0 {
-		return nil
+		err = errors.New("state file is empty")
 	}
 	if err == nil {
 		err = json.Unmarshal(b, dst)

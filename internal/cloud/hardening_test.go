@@ -495,18 +495,12 @@ func TestSessionCapAndFailedPruning(t *testing.T) {
 	}
 }
 
-func TestReconnectPersistsReplacementSessionID(t *testing.T) {
-	drv := &scriptDriver{}
-	var mu sync.Mutex
-	calls := 0
-	drv.connectFn = func(_ context.Context, _ TunnelReservation) (TunnelHandle, error) {
-		mu.Lock()
-		defer mu.Unlock()
-		calls++
-		if calls == 1 {
-			return TunnelHandle{Serial: "localhost:5551"}, nil
-		}
-		return TunnelHandle{Serial: "localhost:5552", SessionID: "sess-new"}, nil
+func TestReconnectReplacementReleasesOldSession(t *testing.T) {
+	drv := &reconnectDriver{scriptDriver: &scriptDriver{}}
+	drv.reconnectFn = func(ctx context.Context, old TunnelReservation) (TunnelHandle, *TunnelReservation, error) {
+		repl := old
+		repl.SessionID = "sess-new"
+		return TunnelHandle{Serial: "localhost:5552"}, &repl, nil
 	}
 	mgr, _ := NewADBTunnelManager(ADBTunnelConfig{Driver: drv, Presence: func(string) string { return "missing" }})
 	if _, err := mgr.Start(context.Background(), StartRequest{Model: "A"}); err != nil {
@@ -517,7 +511,14 @@ func TestReconnectPersistsReplacementSessionID(t *testing.T) {
 	mgr.items[0].ActiveAt = time.Now().Add(-time.Minute)
 	mgr.mu.Unlock()
 	mgr.tick(context.Background())
-	waitFor(t, "replacement id", func() bool { s := sessionsOf(mgr); return len(s) == 1 && s[0].SessionID == "sess-new" })
+	// The replacement is live and the old session was released on its own
+	// row, which is gone once the release is confirmed.
+	waitFor(t, "old released", func() bool {
+		s := sessionsOf(mgr)
+		ids := drv.releasedIDs()
+		return len(s) == 1 && s[0].SessionID == "sess-new" && s[0].Target == "localhost:5552" &&
+			len(ids) == 1 && ids[0] == "sess-123"
+	})
 }
 
 func TestSanitize(t *testing.T) {

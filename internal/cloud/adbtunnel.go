@@ -28,10 +28,6 @@ type TunnelReservation struct {
 type TunnelHandle struct {
 	Serial string
 	Close  func() error
-	// SessionID, when set and different from the reservation's, is a
-	// replacement remote session the driver started on reconnect. The
-	// manager persists it so release targets the live session.
-	SessionID string
 }
 
 // ADBTunnelDriver is the minimal driver a Camp 1 (ADB-tunnel) provider
@@ -58,6 +54,40 @@ type ADBTunnelReverseRelay interface {
 	NeedsReverseRelay() bool
 }
 
+// ADBTunnelPreflight is optionally implemented by an ADBTunnelDriver that can
+// check a start's prerequisites quickly (CLI present, signed in, request
+// valid) before anything is reserved. ADBTunnelManager.Start calls it
+// synchronously, bounded by 45s, before it creates the starting row, so the
+// caller gets the error instead of a 202 and a failed row.
+//
+// Wrap ErrBadRequest for bad input (400), ErrNotInstalled for a missing CLI
+// (503), ErrUnavailable for a provider that is not configured or down
+// (503), or ErrNotSignedIn (409). Any other error is returned wrapped in
+// ErrUnavailable (503). Preflight must not reserve anything.
+type ADBTunnelPreflight interface {
+	Preflight(ctx context.Context, req StartRequest) error
+}
+
+// ADBTunnelReconnector is optionally implemented by an ADBTunnelDriver whose
+// reconnect can replace the remote session, for example when the old one
+// expired and the provider can only hand out a new one. The manager calls
+// it instead of Connect when an active tunnel drops.
+//
+// It returns the new handle and, when the remote session changed, the
+// replacement reservation (nil when old is still the live session). The
+// manager makes the replacement the row's live reservation and moves old to
+// a row of its own (state stopping, reason "replaced") that it releases and
+// retries until the provider confirms it is gone, so neither session leaks.
+//
+// Call RecordReservation(ctx, repl) as soon as the replacement has a remote
+// ID, before polling it ready. A replacement recorded or returned when the
+// reconnect then fails, or when the row was stopped or loupe began shutting
+// down meanwhile, is released by the manager, never adopted. ctx is
+// cancelled when the row is stopped or loupe shuts down.
+type ADBTunnelReconnector interface {
+	Reconnect(ctx context.Context, old TunnelReservation) (TunnelHandle, *TunnelReservation, error)
+}
+
 type tunnelItem struct {
 	Key       string            `json:"key"`
 	Res       TunnelReservation `json:"res"`
@@ -72,6 +102,10 @@ type tunnelItem struct {
 	ReqModel  string            `json:"reqModel,omitempty"`
 	ReqOS     string            `json:"reqOS,omitempty"`
 	ReqScope  string            `json:"reqScope,omitempty"`
+	// Pending is a replacement session a reconnect recorded before it
+	// finished. It is adopted or released when the reconnect ends, and
+	// reaped as an orphan if loupe exits first.
+	Pending *TunnelReservation `json:"pending,omitempty"`
 }
 
 // ADBTunnelConfig configures an ADBTunnelManager.
@@ -109,9 +143,15 @@ type ADBTunnelManager struct {
 	retryAt      map[string]time.Time
 	retryWait    map[string]time.Duration
 	// relAt/relWait back off release retries for Stopping reservations.
-	relAt       map[string]time.Time
-	relWait     map[string]time.Duration
-	releasing   sync.WaitGroup
+	relAt     map[string]time.Time
+	relWait   map[string]time.Duration
+	releasing sync.WaitGroup
+	// reconnects tracks reconnect goroutines; reconnCancel cancels one by key.
+	reconnects   sync.WaitGroup
+	reconnCancel map[string]context.CancelFunc
+	// accountBusy is set while SignIn or SignOut runs, so no start can
+	// reserve with credentials that are being replaced.
+	accountBusy bool
 	closing     bool
 	maxSessions int
 	// stateErr is set when the state file could not be read. The original
@@ -168,6 +208,7 @@ func NewADBTunnelManager(cfg ADBTunnelConfig) (*ADBTunnelManager, error) {
 		retryWait:    map[string]time.Duration{},
 		relAt:        map[string]time.Time{},
 		relWait:      map[string]time.Duration{},
+		reconnCancel: map[string]context.CancelFunc{},
 		maxSessions:  cfg.MaxSessions,
 	}
 	if m.maxSessions <= 0 {
@@ -193,6 +234,17 @@ func (m *ADBTunnelManager) load() error {
 	for _, it := range saved {
 		if it == nil {
 			continue
+		}
+		// The adb serial belonged to the previous process; the port may be
+		// reused by another device now, so a release must never end it.
+		it.Target = ""
+		if p := it.Pending; p != nil {
+			it.Pending = nil
+			if p.SessionID != "" && p.SessionID != it.Res.SessionID {
+				o := &tunnelItem{Key: newKey(), Res: *p, State: StateStopping, Reason: "orphan", StartedAt: it.StartedAt}
+				orphans = append(orphans, o)
+				m.items = append(m.items, o)
+			}
 		}
 		switch it.State {
 		case StateActive, StateStarting, StateStopping:
@@ -268,12 +320,24 @@ func (m *ADBTunnelManager) SignIn(ctx context.Context, req SignInRequest) (int, 
 		return 0, AccountStatus{}, ErrUnsupported
 	}
 	m.mu.Lock()
-	owns := m.blocksSignInLocked()
-	m.mu.Unlock()
-	if owns {
+	if m.accountBusy {
+		m.mu.Unlock()
+		return 0, AccountStatus{}, fmt.Errorf("%w: a %s credential change is already in progress", ErrConflict, m.drv.Meta().Label)
+	}
+	if m.blocksSignInLocked() {
+		m.mu.Unlock()
 		return 0, AccountStatus{}, fmt.Errorf("%w: stop %s devices before changing credentials", ErrConflict, m.drv.Meta().Label)
 	}
+	m.accountBusy = true
+	m.mu.Unlock()
+	defer m.endAccountChange()
 	return a.SignIn(ctx, req)
+}
+
+func (m *ADBTunnelManager) endAccountChange() {
+	m.mu.Lock()
+	m.accountBusy = false
+	m.mu.Unlock()
 }
 
 func (m *ADBTunnelManager) SignOut(ctx context.Context) (AccountStatus, error) {
@@ -282,11 +346,17 @@ func (m *ADBTunnelManager) SignOut(ctx context.Context) (AccountStatus, error) {
 		return AccountStatus{}, ErrUnsupported
 	}
 	m.mu.Lock()
-	owns := m.ownsReleasableLocked()
-	m.mu.Unlock()
-	if owns {
+	if m.accountBusy {
+		m.mu.Unlock()
+		return AccountStatus{}, fmt.Errorf("%w: a %s credential change is already in progress", ErrConflict, m.drv.Meta().Label)
+	}
+	if m.ownsReleasableLocked() {
+		m.mu.Unlock()
 		return AccountStatus{}, fmt.Errorf("%w: stop %s devices before signing out", ErrConflict, m.drv.Meta().Label)
 	}
+	m.accountBusy = true
+	m.mu.Unlock()
+	defer m.endAccountChange()
 	return a.SignOut(ctx)
 }
 
@@ -378,29 +448,60 @@ func newKey() string {
 	return hex.EncodeToString(b[:])
 }
 
-func (m *ADBTunnelManager) Start(_ context.Context, req StartRequest) (StartResponse, error) {
-	m.mu.Lock()
+// startBlockedLocked returns why a new start cannot begin now, or nil.
+func (m *ADBTunnelManager) startBlockedLocked() error {
+	label := m.drv.Meta().Label
 	if m.closing {
-		m.mu.Unlock()
-		return StartResponse{}, fmt.Errorf("%w: loupe is shutting down", ErrConflict)
+		return fmt.Errorf("%w: loupe is shutting down", ErrConflict)
 	}
 	if m.stateErr != nil {
-		m.mu.Unlock()
-		return StartResponse{}, fmt.Errorf("%w: %s state file is unreadable; it was kept aside, check it and restart loupe", ErrConflict, m.drv.Meta().Label)
+		return fmt.Errorf("%w: %s state file is unreadable; it was kept aside, check it and restart loupe", ErrConflict, label)
+	}
+	if m.accountBusy {
+		return fmt.Errorf("%w: %s credentials are being changed; retry once that finishes", ErrBusy, label)
 	}
 	live := 0
 	for _, it := range m.items {
 		if it.State == StateStarting {
-			m.mu.Unlock()
-			return StartResponse{}, fmt.Errorf("%w: another %s device is already starting", ErrBusy, m.drv.Meta().Label)
+			return fmt.Errorf("%w: another %s device is already starting", ErrBusy, label)
 		}
 		if it.State == StateActive || it.State == StateStopping {
 			live++
 		}
 	}
 	if live >= m.maxSessions {
+		return fmt.Errorf("%w: %d %s sessions already open (limit %d, set %s)", ErrBusy, live, label, m.maxSessions, EnvMaxSessions)
+	}
+	return nil
+}
+
+// Start checks the request synchronously (state, cap, credentials, and the
+// driver's Preflight when it has one) and returns an error rather than a
+// key when it cannot begin. Reserving runs in the background.
+func (m *ADBTunnelManager) Start(ctx context.Context, req StartRequest) (StartResponse, error) {
+	m.mu.Lock()
+	err := m.startBlockedLocked()
+	m.mu.Unlock()
+	if err != nil {
+		return StartResponse{}, err
+	}
+	if pf, ok := m.drv.(ADBTunnelPreflight); ok {
+		pctx, cancel := context.WithTimeout(ctx, tunnelCallTimeout)
+		err := pf.Preflight(pctx, req)
+		cancel()
+		if err != nil {
+			if !isTypedErr(err) {
+				err = fmt.Errorf("%w: %s", ErrUnavailable, Sanitize(err.Error()))
+			}
+			return StartResponse{}, err
+		}
+	}
+	// Checked again in the same hold as the row is added: a sign-in, another
+	// start or shutdown may have begun while Preflight ran.
+	m.mu.Lock()
+	if err := m.startBlockedLocked(); err != nil {
 		m.mu.Unlock()
-		return StartResponse{}, fmt.Errorf("%w: %d %s sessions already open (limit %d, set %s)", ErrBusy, live, m.drv.Meta().Label, m.maxSessions, EnvMaxSessions)
+		return StartResponse{}, err
 	}
 	key := newKey()
 	it := &tunnelItem{
@@ -587,6 +688,9 @@ func (m *ADBTunnelManager) Stop(ctx context.Context, keyOrTarget string) ([]Sess
 	it.State = StateStopping
 	it.Reason = "released"
 	it.StopError = ""
+	if cancel := m.reconnCancel[it.Key]; cancel != nil {
+		cancel()
+	}
 	m.stopping[it.Key] = true
 	m.releasing.Add(1)
 	defer m.releasing.Done()
@@ -723,11 +827,30 @@ func (m *ADBTunnelManager) releaseClaimed(ctx context.Context, key string) error
 		return nil
 	}
 	res := it.Res
+	// Detach the local target once, on the first attempt. A retry minutes
+	// later must not end whatever device adb has since put on the same
+	// localhost port.
 	targetID := it.Target
+	it.Target = ""
+	// A replacement a reconnect recorded but never adopted gets a row of
+	// its own and is released after this one.
+	var extra []string
+	if it.Pending != nil {
+		if k := m.trackForReleaseLocked(*it.Pending, "replaced"); k != "" {
+			extra = append(extra, k)
+		}
+		it.Pending = nil
+	}
+	if targetID != "" || len(extra) > 0 {
+		_ = m.saveLocked()
+	}
 	h, hasHandle := m.handles[key]
 	delete(m.handles, key)
 	m.mu.Unlock()
 
+	for _, k := range extra {
+		defer m.releaseItem(context.Background(), k)
+	}
 	if hasHandle && h.Close != nil {
 		_ = h.Close()
 	}
@@ -871,6 +994,9 @@ func (m *ADBTunnelManager) tick(ctx context.Context) {
 				if st == "missing" || st == "offline" || st == "" {
 					if now.Sub(it.ActiveAt) >= tunnelWatchInterval && !now.Before(m.retryAt[it.Key]) {
 						m.reconnecting[it.Key] = true
+						// Added under mu while !closing, so StopAll's Wait
+						// (after it sets closing) never races this Add.
+						m.reconnects.Add(1)
 						toReconnect = append(toReconnect, it.Key)
 					}
 				} else if st == "device" {
@@ -886,15 +1012,93 @@ func (m *ADBTunnelManager) tick(ctx context.Context) {
 		go m.releaseItem(ctx, key)
 	}
 	for _, key := range toReconnect {
-		go m.reconnect(ctx, key)
+		// Cancelled by Stop on this row, by StopAll (via startCtx), or
+		// when the watch loop's ctx ends.
+		rctx, cancel := context.WithCancel(m.startCtx)
+		stopWatch := context.AfterFunc(ctx, cancel)
+		m.mu.Lock()
+		m.reconnCancel[key] = cancel
+		m.mu.Unlock()
+		go func(key string) {
+			defer stopWatch()
+			defer cancel()
+			m.reconnect(rctx, key)
+		}(key)
 	}
 }
 
+// trackForReleaseLocked makes sure res, a reservation no row holds as its
+// live one, has a stopping row of its own and returns that row's key for
+// the caller to release outside mu. It returns "" when res has no remote ID
+// or is some row's live reservation.
+func (m *ADBTunnelManager) trackForReleaseLocked(res TunnelReservation, reason string) string {
+	if res.SessionID == "" {
+		return ""
+	}
+	for _, it := range m.items {
+		if it.Res.SessionID == res.SessionID {
+			if it.State == StateStopping {
+				return it.Key
+			}
+			return ""
+		}
+	}
+	it := &tunnelItem{
+		Key:       newKey(),
+		Res:       res,
+		State:     StateStopping,
+		Reason:    reason,
+		StartedAt: m.now().UTC(),
+		ReqModel:  res.Model,
+		ReqOS:     res.OSVersion,
+		ReqScope:  res.Scope,
+	}
+	m.items = append(m.items, it)
+	return it.Key
+}
+
+// recordPending is the reservation recorder for a reconnect: it persists a
+// replacement session before the driver polls it ready. When the row is
+// no longer active it tracks the replacement for release instead and
+// returns an error, so the driver stops.
+func (m *ADBTunnelManager) recordPending(key string, res TunnelReservation) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	cur := m.findLocked(key)
+	if res.SessionID == "" || (cur != nil && res.SessionID == cur.Res.SessionID) {
+		return nil
+	}
+	if cur == nil || cur.State != StateActive || m.closing {
+		m.trackForReleaseLocked(res, "replaced")
+		_ = m.saveLocked()
+		return fmt.Errorf("%w: device was stopped during reconnect", ErrConflict)
+	}
+	r := res
+	cur.Pending = &r
+	return m.saveLocked()
+}
+
+// reconnect re-opens the tunnel for an active row whose adb serial went
+// away. The caller added to m.reconnects; reconnect calls Done only after
+// any replacement it will not adopt has been released, so StopAll's wait
+// covers that release too.
 func (m *ADBTunnelManager) reconnect(ctx context.Context, key string) {
+	defer m.reconnects.Done()
+	var toRelease []string
+	var closeHandle func() error
 	defer func() {
 		m.mu.Lock()
 		delete(m.reconnecting, key)
+		delete(m.reconnCancel, key)
 		m.mu.Unlock()
+		if closeHandle != nil {
+			_ = closeHandle()
+		}
+		// ctx is cancelled by now when Stop or shutdown cut the reconnect
+		// short, so release on a fresh context, as runStart does.
+		for _, k := range toRelease {
+			_ = m.releaseItem(context.Background(), k)
+		}
 	}()
 	m.mu.Lock()
 	it := m.findLocked(key)
@@ -911,33 +1115,63 @@ func (m *ADBTunnelManager) reconnect(ctx context.Context, key string) {
 	}
 
 	cctx, cancel := context.WithTimeout(ctx, tunnelCallTimeout)
-	h, err := m.drv.Connect(cctx, res)
+	cctx = WithReservationRecorder(cctx, func(r TunnelReservation) error {
+		return m.recordPending(key, r)
+	})
+	var h TunnelHandle
+	var repl *TunnelReservation
+	var err error
+	if rc, ok := m.drv.(ADBTunnelReconnector); ok {
+		h, repl, err = rc.Reconnect(cctx, res)
+	} else {
+		h, err = m.drv.Connect(cctx, res)
+	}
 	cancel()
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	cur := m.findLocked(key)
-	if cur == nil || cur.State != StateActive {
-		if err == nil && h.Close != nil {
-			_ = h.Close()
-		}
-		return
+	// Every replacement this reconnect produced, returned or recorded.
+	var cands []TunnelReservation
+	if repl != nil && repl.SessionID != "" && repl.SessionID != res.SessionID {
+		cands = append(cands, *repl)
 	}
-	if err != nil {
-		cur.Error = Sanitize(err.Error())
-		wait := m.retryWait[key]
-		if wait == 0 {
-			wait = tunnelWatchInterval
-		} else {
-			wait *= 2
-			if wait > tunnelMaxBackoff {
-				wait = tunnelMaxBackoff
+	if cur != nil && cur.Pending != nil {
+		if repl == nil || cur.Pending.SessionID != repl.SessionID {
+			cands = append(cands, *cur.Pending)
+		}
+		cur.Pending = nil
+	}
+	if cur == nil || cur.State != StateActive || m.closing || err != nil {
+		// Not adoptable: each replacement gets a row of its own and is
+		// released, never left running.
+		if err == nil {
+			closeHandle = h.Close
+		}
+		for _, r := range cands {
+			if k := m.trackForReleaseLocked(r, "replaced"); k != "" {
+				toRelease = append(toRelease, k)
 			}
 		}
-		m.retryWait[key] = wait
-		m.retryAt[key] = m.now().Add(wait)
+		if cur != nil && cur.State == StateActive && err != nil {
+			cur.Error = Sanitize(err.Error())
+			m.retryWait[key] = NextBackoff(m.retryWait[key], tunnelWatchInterval, tunnelMaxBackoff)
+			m.retryAt[key] = m.now().Add(m.retryWait[key])
+		}
 		_ = m.saveLocked()
 		return
+	}
+	// Success. The first replacement becomes the live reservation; the old
+	// one (and any other replacement) is released on its own row.
+	if len(cands) > 0 {
+		old := cur.Res
+		cur.Res = cands[0]
+		for _, r := range append([]TunnelReservation{old}, cands[1:]...) {
+			if k := m.trackForReleaseLocked(r, "replaced"); k != "" {
+				toRelease = append(toRelease, k)
+			}
+		}
+		m.record(map[string]any{"op": "replaced", "key": key, "sessionId": cur.Res.SessionID, "oldSessionId": old.SessionID})
 	}
 	if cur.Target != "" && cur.Target != h.Serial && m.endTarget != nil {
 		oldTarget := cur.Target
@@ -945,9 +1179,6 @@ func (m *ADBTunnelManager) reconnect(ctx context.Context, key string) {
 	}
 	cur.Target = h.Serial
 	cur.Error = ""
-	if h.SessionID != "" && h.SessionID != cur.Res.SessionID {
-		cur.Res.SessionID = h.SessionID
-	}
 	m.handles[key] = h
 	delete(m.retryAt, key)
 	delete(m.retryWait, key)
@@ -955,9 +1186,9 @@ func (m *ADBTunnelManager) reconnect(ctx context.Context, key string) {
 }
 
 // StopAll releases every reservation with a known remote ID at once,
-// cancels in-flight starts, and then waits for them, all within ctx. A
-// start cancelled mid-create releases its own ID (if the driver recorded
-// one) before it returns.
+// cancels in-flight starts and reconnects, and then waits for them, all
+// within ctx. A start or reconnect cancelled mid-create releases the
+// session it recorded or returned before it finishes.
 func (m *ADBTunnelManager) StopAll(ctx context.Context) {
 	m.mu.Lock()
 	m.closing = true
@@ -991,6 +1222,9 @@ func (m *ADBTunnelManager) StopAll(ctx context.Context) {
 	go func() {
 		defer wg.Done()
 		m.starting.Wait()
+		// Reconnects were cancelled with startCtx; each releases any
+		// replacement session it made before it finishes.
+		m.reconnects.Wait()
 	}()
 	done := make(chan struct{})
 	go func() {

@@ -271,7 +271,26 @@ var (
 	ErrBadRequest   = errors.New("invalid request")
 	ErrUnsupported  = errors.New("unsupported")
 	ErrUpstream     = errors.New("upstream provider error")
+	// ErrUnavailable means the provider cannot take requests right now: it
+	// is not configured, its API is down, or a prerequisite other than the
+	// CLI is missing. Maps to 503.
+	ErrUnavailable = errors.New("provider unavailable")
 )
+
+// isTypedErr reports whether err already carries an HTTP mapping: a
+// StatusError or one of the sentinels above.
+func isTypedErr(err error) bool {
+	var se *StatusError
+	if errors.As(err, &se) && se.Code > 0 {
+		return true
+	}
+	for _, s := range []error{ErrNotInstalled, ErrNotSignedIn, ErrBusy, ErrNotFound, ErrConflict, ErrBadRequest, ErrUnsupported, ErrUpstream, ErrUnavailable} {
+		if errors.Is(err, s) {
+			return true
+		}
+	}
+	return false
+}
 
 // StatusError attaches an explicit HTTP status code to an error when the
 // default sentinel mapping is not specific enough.
@@ -306,7 +325,7 @@ func HTTPStatus(err error) int {
 		return http.StatusConflict
 	case errors.Is(err, ErrUnsupported):
 		return http.StatusNotImplemented
-	case errors.Is(err, ErrNotInstalled):
+	case errors.Is(err, ErrNotInstalled), errors.Is(err, ErrUnavailable):
 		return http.StatusServiceUnavailable
 	case errors.Is(err, ErrUpstream):
 		return http.StatusBadGateway
@@ -332,16 +351,24 @@ func MaxSessions() int {
 
 type recorderKey struct{}
 
-// WithReservationRecorder attaches fn to ctx. A driver calls
-// RecordReservation as soon as the provider returns a remote ID, before any
-// readiness polling.
+// WithReservationRecorder attaches fn to ctx. ADBTunnelManager attaches one
+// to the ctx it passes to ADBTunnelDriver.Reserve and to
+// ADBTunnelReconnector.Reconnect.
 func WithReservationRecorder(ctx context.Context, fn func(TunnelReservation) error) context.Context {
 	return context.WithValue(ctx, recorderKey{}, fn)
 }
 
-// RecordReservation persists res through the recorder in ctx, if any. On an
-// error the driver must fail the start (returning res with the error) so the
-// manager releases the session.
+// RecordReservation persists res through the recorder in ctx, if any. A
+// driver calls it the moment the provider hands back a remote session ID,
+// before any readiness polling, in Reserve and in Reconnect when it creates
+// a replacement session. From then on the manager owns the release: if the
+// call later fails, times out or is cancelled by Stop or shutdown, the
+// manager still releases the recorded session (and a crash leaves it in the
+// state file, reaped as an orphan on the next start).
+//
+// On an error the driver must stop and return res together with the error,
+// so the manager releases the session. Without a recorder in ctx it is a
+// no-op returning nil, so drivers can call it unconditionally.
 func RecordReservation(ctx context.Context, res TunnelReservation) error {
 	if fn, ok := ctx.Value(recorderKey{}).(func(TunnelReservation) error); ok && fn != nil {
 		return fn(res)
