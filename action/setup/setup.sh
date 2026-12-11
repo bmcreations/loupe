@@ -17,6 +17,9 @@
 #   IN_SIMCAP_DIR      where the built simcap is cached
 #   IN_PORT            port on 127.0.0.1 (or all interfaces with live: tailscale)
 #   IN_LIVE            none, tailscale, or cloudflare
+#   IN_TAILSCALE_AUTHKEY optional reusable ephemeral Tailscale auth key
+#   IN_TAILSCALE_HOSTNAME optional Tailscale hostname override
+#   IN_WAIT            true (default) to wait for boot+UI, false for async boot
 #   IN_CLOUDFLARE_TOKEN optional Named Cloudflare Tunnel token (avoids 429s)
 #   IN_CLOUDFLARE_URL  public https:// origin for the Named Cloudflare Tunnel
 #   IN_TOKEN           optional fixed access token (empty generates one per job)
@@ -266,6 +269,71 @@ check_flags() {
     die "loupe ${IN_VERSION:-latest} lacks flags this action passes:$missing. Use a newer version: input."
 }
 
+# join_tailscale installs prebuilt Tailscale (Homebrew bottle on macOS in ~8 s
+# rather than compiling from source) and joins the tailnet using a 0600 file
+# containing IN_TAILSCALE_AUTHKEY. Skipped if Tailscale is already connected.
+join_tailscale() {
+  echo "::add-mask::$IN_TAILSCALE_AUTHKEY"
+  local ts_bin tsd_bin sock keyfile hname
+  if command -v tailscale >/dev/null 2>&1; then
+    local state fqdn
+    state=$(tailscale status --json 2>/dev/null | jq -r '.BackendState // empty' || true)
+    fqdn=$(tailscale status --json 2>/dev/null | jq -r '.Self.DNSName // empty' | sed 's/\.$//' || true)
+    if [ "$state" = "Running" ] && [ -n "$fqdn" ]; then
+      note "Tailscale already connected as $fqdn"
+      return 0
+    fi
+  fi
+
+  note "joining Tailscale with prebuilt binary"
+  if [ "$RUNNER_OS" = "macOS" ]; then
+    if ! command -v tailscale >/dev/null 2>&1; then
+      HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install tailscale >"$DIR/ts-install.log" 2>&1 || {
+        tail -n 20 "$DIR/ts-install.log"
+        die "brew install tailscale failed."
+      }
+    fi
+    ts_bin=$(command -v tailscale || echo /opt/homebrew/bin/tailscale)
+    tsd_bin=$(command -v tailscaled || echo /opt/homebrew/bin/tailscaled)
+    sock=/var/run/tailscaled.socket
+    sudo mkdir -p /var/run/tailscale "$DIR/tailscale-state"
+    (sudo nohup "$tsd_bin" --tun=utun --statedir="$DIR/tailscale-state" --socket="$sock" </dev/null) >"$DIR/tailscaled.log" 2>&1 &
+  else
+    if ! command -v tailscale >/dev/null 2>&1; then
+      curl -fsSL https://tailscale.com/install.sh | sh >"$DIR/ts-install.log" 2>&1 || {
+        tail -n 20 "$DIR/ts-install.log"
+        die "tailscale install script failed."
+      }
+    fi
+    ts_bin=$(command -v tailscale)
+    tsd_bin=$(command -v tailscaled)
+    sock=/var/run/tailscale/tailscaled.sock
+    sudo mkdir -p /var/run/tailscale "$DIR/tailscale-state"
+    (sudo nohup "$tsd_bin" --statedir="$DIR/tailscale-state" --socket="$sock" </dev/null) >"$DIR/tailscaled.log" 2>&1 &
+  fi
+
+  local _
+  for _ in $(seq 1 30); do
+    [ -S "$sock" ] && break
+    sleep 0.5
+  done
+  [ -S "$sock" ] || {
+    tail -n 20 "$DIR/tailscaled.log" 2>/dev/null || true
+    die "tailscaled socket $sock did not appear within 15 s."
+  }
+
+  hname=${IN_TAILSCALE_HOSTNAME:-loupe-ci-${GITHUB_RUN_ID:-$$}}
+  keyfile=$DIR/ts-authkey
+  (umask 077; printf '%s' "$IN_TAILSCALE_AUTHKEY" >"$keyfile")
+  if ! (sudo "$ts_bin" up --auth-key="file:$keyfile" --hostname="$hname" --accept-dns=false) >"$DIR/ts-up.log" 2>&1; then
+    rm -f "$keyfile"
+    tail -n 20 "$DIR/ts-up.log"
+    die "tailscale up failed (ensure your auth key is Reusable + Ephemeral)."
+  fi
+  rm -f "$keyfile"
+  note "Tailscale connected as $hname"
+}
+
 # prepare_live configures LISTEN_ADDR, SERVER_URL, TLS_CERT/TLS_KEY (for
 # tailscale), and validates the print-token-link guardrail before loupe starts.
 prepare_live() {
@@ -273,6 +341,10 @@ prepare_live() {
   case "$mode" in
     none | tailscale | cloudflare) ;;
     *) die "live must be none, tailscale, or cloudflare, not '$mode'." ;;
+  esac
+  case "${IN_WAIT:-true}" in
+    true | false) ;;
+    *) die "wait must be true or false, not '${IN_WAIT:-}'." ;;
   esac
 
   if [ "${IN_PRINT_TOKEN_LINK:-false}" = "true" ]; then
@@ -298,12 +370,15 @@ prepare_live() {
   SERVER_URL="http://127.0.0.1:$IN_PORT"
 
   if [ "$mode" = "tailscale" ]; then
+    if [ -n "${IN_TAILSCALE_AUTHKEY:-}" ]; then
+      join_tailscale
+    fi
     command -v tailscale >/dev/null ||
-      die "live: tailscale requires Tailscale on the runner. Add tailscale/github-action@v4 before this step."
+      die "live: tailscale requires Tailscale on the runner. Pass tailscale-authkey (fast ~10 s prebuilt install) or add tailscale/github-action@v4 before this step."
     local fqdn
     fqdn=$(tailscale status --json 2>"$DIR/ts-status.err" | jq -r '.Self.DNSName // empty' | sed 's/\.$//') || true
     [ -n "$fqdn" ] ||
-      die "tailscale status returned no MagicDNS name. Enable MagicDNS and HTTPS certificates in your Tailscale admin console, and verify tailscale/github-action connected."
+      die "tailscale status returned no MagicDNS name. Enable MagicDNS and HTTPS certificates in your Tailscale admin console, and verify Tailscale connected."
     TLS_CERT="$DIR/tailscale.crt"
     TLS_KEY="$DIR/tailscale.key"
     note "issuing Tailscale TLS certificate for $fqdn"
@@ -319,6 +394,24 @@ prepare_live() {
     SERVER_URL="https://$fqdn:$IN_PORT"
     VIEWER_BASE="$SERVER_URL"
     CURL_RESOLVE=(--resolve "$fqdn:$IN_PORT:127.0.0.1")
+  fi
+}
+
+# publish_live_viewer opens the Cloudflare tunnel (when live: cloudflare) and
+# emits the live viewer notice annotation as soon as loupe is listening, before
+# any blocking device boot wait.
+publish_live_viewer() {
+  [ -z "$VIEWER_URL" ] || return 0
+  if [ "${IN_LIVE:-none}" = "cloudflare" ] && [ -z "$VIEWER_BASE" ]; then
+    start_cloudflare_tunnel
+  fi
+  if [ -n "$VIEWER_BASE" ] && [ -n "$TARGET" ]; then
+    VIEWER_URL="$VIEWER_BASE/?target=$TARGET"
+    note "live viewer: $VIEWER_URL"
+    # Emit a notice annotation so the live viewer URL is visible at the top of
+    # the run page immediately while the job is still running (job summaries
+    # only render once a job finishes). Never include the token in annotations.
+    echo "::notice title=loupe live viewer::$VIEWER_URL"
   fi
 }
 
@@ -518,6 +611,20 @@ boot() {
   TARGET=${TARGET:-$1}
 }
 
+# boot_async ID: POST /api/devices/boot?wait=0 so loupe finishes booting on a
+# background goroutine while later build steps run in parallel.
+boot_async() {
+  local code
+  note "starting background boot of $1 through loupe (wait: false)"
+  code=$(api POST "/api/devices/boot?target=$1&wait=0" "$DIR/boot.json" --max-time 60)
+  if [ "$code" != 200 ] && [ "$code" != 202 ]; then
+    diagnose
+    die "loupe could not start background boot of $1 (HTTP $code); the answer and log tails are above."
+  fi
+  TARGET=$(jq -r '.id // empty' "$DIR/boot.json" 2>/dev/null || true)
+  TARGET=${TARGET:-$1}
+}
+
 # Polls /api/ui until a node has a text, desc or id. The first read after a
 # boot can be a 502 or an empty root.
 wait_ui() {
@@ -630,12 +737,58 @@ up_emulator() {
   # no display; it is set on loupe's process only, which passes it on.
   start_loupe QT_QPA_PLATFORM=offscreen "ANDROID_AVD_HOME=$avd_home" \
     "ANDROID_HOME=$SDK" "ANDROID_SDK_ROOT=$SDK" "PATH=$SDK/emulator:$SDK/platform-tools:$PATH"
-  t0=$(now)
-  boot "avd:$profile" 10m 660
-  boot_s=$(($(now) - t0))
-  note "loupe booted $TARGET in $boot_s s"
-  wait_ui
-  BOOT_SECONDS=$(($(now) - t0))
+  TARGET="avd:$profile"
+  publish_live_viewer
+  if [ "${IN_WAIT:-true}" = "false" ]; then
+    boot_async "avd:$profile"
+    BOOT_SECONDS=0
+  else
+    t0=$(now)
+    boot "avd:$profile" 10m 660
+    boot_s=$(($(now) - t0))
+    note "loupe booted $TARGET in $boot_s s"
+    wait_ui
+    BOOT_SECONDS=$(($(now) - t0))
+  fi
+}
+
+# install_prebuilt_simcap fetches a release's prebuilt CoreDevice-26 arm64
+# simcap binary when running on standard Xcode 16 / 26 arm64 runners with the
+# default simcap-ref and a released loupe version. Returns 1 to fall back to
+# source compilation otherwise.
+install_prebuilt_simcap() {
+  local v=${IN_VERSION:-latest} base asset tmp want have cd_bin
+  [ "$v" != "source" ] || return 1
+  [ "$RESOLVED_SIMCAP_REF" = "$SIMCAP_REF_DEFAULT" ] || return 1
+  [ "$(uname -m)" = "arm64" ] || return 1
+  cd_bin=/Library/Developer/PrivateFrameworks/CoreDevice.framework/CoreDevice
+  # shellcheck disable=SC2016
+  if xcrun nm -gU "$cd_bin" 2>/dev/null | grep -qF '_$s10CoreDevice0B15VisibilityClassO10simulatorsyA2CmFWC'; then
+    return 1
+  fi
+  if [ "$v" = "latest" ]; then
+    base=https://github.com/bmcreations/loupe/releases/latest/download
+  else
+    base=https://github.com/bmcreations/loupe/releases/download/$v
+  fi
+  asset=simcap_darwin_arm64_cd26.tar.gz
+  tmp=$DIR/simcap-release
+  rm -rf "$tmp"
+  mkdir -p "$tmp/x"
+  curl -fsSL --retry 2 --max-time 20 -o "$tmp/$asset" "$base/$asset" 2>/dev/null || return 1
+  curl -fsSL --retry 2 --max-time 15 -o "$tmp/simcap_checksums.txt" "$base/simcap_checksums.txt" 2>/dev/null || return 1
+  want=$(awk -v a="$asset" '$2 == a { print $1 }' "$tmp/simcap_checksums.txt")
+  have=$(shasum -a 256 "$tmp/$asset" | awk '{ print $1 }')
+  [ -n "$want" ] && [ "$want" = "$have" ] || {
+    note "prebuilt $asset checksum mismatch; falling back to source build"
+    return 1
+  }
+  tar -xzf "$tmp/$asset" -C "$tmp/x" || return 1
+  [ -f "$tmp/x/simcap" ] || return 1
+  mkdir -p "$IN_SIMCAP_DIR"
+  cp "$tmp/x/simcap" "$IN_SIMCAP_DIR/simcap"
+  chmod +x "$IN_SIMCAP_DIR/simcap"
+  note "using prebuilt simcap from loupe $v (skipped Swift build)"
 }
 
 build_simcap() {
@@ -664,6 +817,8 @@ up_ios() {
   local simcap=$IN_SIMCAP_DIR/simcap rt dt rtname dtname udid t0 boot_s
   if [ -x "$simcap" ]; then
     note "simcap from cache at $simcap"
+  elif install_prebuilt_simcap; then
+    :
   else
     build_simcap
   fi
@@ -713,12 +868,19 @@ up_ios() {
   FLAGS=(-addr "$LISTEN_ADDR" -simcap "$simcap" -simulator-slim -no-ios-devices
     -emulator-pause 0 -emulator-shutdown 0)
   start_loupe
-  t0=$(now)
-  boot "sim:$udid" 14m 900
-  boot_s=$(($(now) - t0))
-  note "loupe booted $TARGET in $boot_s s"
-  wait_ui
-  BOOT_SECONDS=$(($(now) - t0))
+  TARGET="sim:$udid"
+  publish_live_viewer
+  if [ "${IN_WAIT:-true}" = "false" ]; then
+    boot_async "sim:$udid"
+    BOOT_SECONDS=0
+  else
+    t0=$(now)
+    boot "sim:$udid" 14m 900
+    boot_s=$(($(now) - t0))
+    note "loupe booted $TARGET in $boot_s s"
+    wait_ui
+    BOOT_SECONDS=$(($(now) - t0))
+  fi
 }
 
 up() {
@@ -732,18 +894,12 @@ up() {
     ios) up_ios ;;
   esac
   check_listed
-  if [ "${IN_LIVE:-none}" = "cloudflare" ]; then
-    start_cloudflare_tunnel
+  publish_live_viewer
+  if [ "${IN_WAIT:-true}" = "false" ]; then
+    note "ready: target $TARGET booting in background (wait: false)"
+  else
+    note "ready: target $TARGET, $BOOT_SECONDS s from boot to a named UI node"
   fi
-  if [ -n "$VIEWER_BASE" ]; then
-    VIEWER_URL="$VIEWER_BASE/?target=$TARGET"
-    note "live viewer: $VIEWER_URL"
-    # Emit a notice annotation so the live viewer URL is visible at the top of
-    # the run page immediately while the job is still running (job summaries
-    # only render once a job finishes). Never include the token in annotations.
-    echo "::notice title=loupe live viewer::$VIEWER_URL"
-  fi
-  note "ready: target $TARGET, $BOOT_SECONDS s from boot to a named UI node"
   out server "$SERVER_URL"
   out token "$TOKEN"
   out target "$TARGET"

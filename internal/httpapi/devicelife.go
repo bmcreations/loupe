@@ -464,8 +464,12 @@ func (s *Server) bootInBackground(w http.ResponseWriter, r *http.Request, id str
 			if err != nil {
 				outcome = "error"
 			}
+			platform := "android"
+			if strings.HasPrefix(id, "sim:") {
+				platform = "ios"
+			}
 			s.traceInputWith(r, id, "boot", c, err, map[string]any{
-				"platform": "android", "tookMs": time.Since(began).Milliseconds(), "outcome": outcome, "background": true,
+				"platform": platform, "tookMs": time.Since(began).Milliseconds(), "outcome": outcome, "background": true,
 			})
 		}()
 	}

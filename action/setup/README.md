@@ -70,6 +70,9 @@ so use the token in the job that ran this action.
 | `simcap-ref` | a pinned commit | bmcreations/simcap commit for the simulator helper. The default builds on Xcode 26 and 27; commits before `e9ac7337` need Xcode 27. Empty means the default |
 | `port` | `18456` | Port on `127.0.0.1` (or all interfaces with `live: tailscale`) |
 | `live` | `none` | `none` (loopback only), `tailscale` (TLS over your private tailnet), or `cloudflare` (Named Cloudflare Tunnel via `cloudflare-token`/`cloudflare-url`, or ephemeral `trycloudflare.com` quick tunnel) |
+| `tailscale-authkey` | | Reusable ephemeral Tailscale auth key (e.g. `${{ secrets.TS_AUTHKEY }}`). Installs prebuilt Tailscale (~8 s on macOS via Homebrew bottle, ~20× faster than compiling from source) and joins with `--accept-dns=false`. Omit if `tailscale/github-action` ran beforehand |
+| `tailscale-hostname` | | Optional Tailscale hostname when `tailscale-authkey` is used (defaults to `loupe-ci-<run_id>`) |
+| `wait` | `true` | Wait for boot + first named UI node (`true`), or start boot in the background (`false`) and return `udid` + `viewer-url` in ~10 s so builds compile in parallel |
 | `cloudflare-token` | | Named Cloudflare Tunnel token (e.g. `${{ secrets.CLOUDFLARE_TUNNEL_TOKEN }}`). Avoids `trycloudflare.com` 429 rate limits on shared macOS runners |
 | `cloudflare-url` | | Public `https://` hostname configured on that Named Cloudflare Tunnel (e.g. `https://ci-loupe.example.com`) |
 | `token` | | Fixed access token (e.g. `${{ secrets.LOUPE_CI_TOKEN }}`). Empty generates a random token per job |
@@ -99,38 +102,33 @@ Replace your `xcrun simctl boot` step with `bmcreations/loupe/action/setup` and 
 
 That enables `-simulator-slim` (disabling 168 idle iOS background daemons) so 7 GB `macos-15` runners stop swapping during `xcodebuild` app launch and test runs.
 
+**Overlap simulator boot with compilation (`wait: false`):** if your workflow builds with `xcodebuild build-for-testing` before running tests, pass `wait: "false"` so `action/setup` returns `outputs.udid` (and `outputs.viewer-url`) in ~10 s while iOS boots in the background in parallel with compilation. Standard `macos-15` / `macos-26` arm64 releases also download a prebuilt `simcap` binary automatically (skipping the ~70 s Swift compile).
+
 ### Watch CI live — Path A: Tailscale (recommended, safe on public repos)
 
 Gives you a private, TLS-secured `https://<runner>.<tailnet>.ts.net:18456` link with native 60 fps WebTransport that only devices on your tailnet can reach.
 
 1. **Create a tailnet & enable MagicDNS + HTTPS** *(skip if your tailnet already issues `tailscale cert`)*:
    In the [Tailscale admin console](https://login.tailscale.com/admin/dns), turn on **MagicDNS** and **Enable HTTPS Certificates**.
-2. **Add `tag:ci` to your Tailscale ACL** *(skip if `tag:ci` already exists)*:
-   In **Access Controls**, add `"tag:ci": ["autogroup:admin"]` under `tagOwners`.
-3. **Create a Tailscale OAuth client & add GitHub secrets** *(skip if your repo already has `TS_OAUTH_CLIENT_ID` and `TS_OAUTH_SECRET`)*:
-   In **Settings → OAuth clients**, generate a client with `devices:core` write scope tied to `tag:ci`, then save the client ID and secret in your GitHub repo as `TS_OAUTH_CLIENT_ID` and `TS_OAUTH_SECRET`.
-4. **Add a fixed CI viewer token secret** *(skip if your repo already has `LOUPE_CI_TOKEN`, or if this is a private repo and you prefer `print-token-link: true`)*:
+2. **Generate a Reusable + Ephemeral auth key** *(fastest, 1-step setup; skips compiling Tailscale from source on macOS — joins in ~8 s)*:
+   In [Settings → Keys](https://login.tailscale.com/admin/settings/keys), click **Generate auth key** with **Reusable** and **Ephemeral** toggled on, and save it in your GitHub repo secrets as `TS_AUTHKEY`. *(If you prefer a non-expiring OAuth client instead, add `tailscale/github-action@v4` with `TS_OAUTH_CLIENT_ID` / `TS_OAUTH_SECRET` + `tag:ci` before this step and omit `tailscale-authkey`.)*
+3. **Add a fixed CI viewer token secret** *(skip if your repo already has `LOUPE_CI_TOKEN`, or if this is a private repo and you prefer `print-token-link: true`)*:
    Generate a token (`openssl rand -hex 24`) and save it as `LOUPE_CI_TOKEN` in GitHub repo secrets.
-5. **Add both steps to your workflow:**
+4. **Add one step to your workflow:**
 
 ```yaml
-      - name: Join Tailscale
-        uses: tailscale/github-action@v4
-        with:
-          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
-          oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
-          tags: tag:ci
-
       - name: Boot slim simulator with live Tailscale viewer
         id: loupe
-        uses: bmcreations/loupe/action/setup@main
+        uses: bmcreations/loupe/action/setup@v1
         with:
           xcode: keep
           live: tailscale
+          tailscale-authkey: ${{ secrets.TS_AUTHKEY }}
           token: ${{ secrets.LOUPE_CI_TOKEN }}
+          wait: "false" # optional: overlap simulator boot with xcodebuild
 ```
 
-While the job runs, grab the `loupe live viewer` link from the live job log (or the run's **Annotations** box) and open it — loupe prompts for your `LOUPE_CI_TOKEN` right in the browser, sets a `Secure` cookie, and opens the simulator stream. (On a private repo you can also set `print-token-link: true` for a one-click link in the job summary.)
+As soon as `loupe` starts (even before simulator boot finishes), grab the `loupe live viewer` link from the live job log (or the run's **Annotations** box) and open it — loupe prompts for your `LOUPE_CI_TOKEN` right in the browser, sets a `Secure` cookie, and opens the 60 fps WebTransport stream. (On a private repo you can also set `print-token-link: true` for a one-click link in the job summary.)
 
 ### Watch CI live — Path B: Cloudflare Tunnel (reliable on macOS + Linux)
 
