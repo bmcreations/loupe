@@ -96,6 +96,7 @@ func TestParseCLIArgs(t *testing.T) {
 		{"ui", []string{"avd:P", "--compose"}, `map[compose:true target:avd:P]`},
 		{"install", []string{"avd:P", "a.apk", "b.apk", "-launch"}, `map[launch:true paths:[a.apk b.apk] target:avd:P]`},
 		{"install", []string{"avd:P", "a.apk", "-downgrade"}, `map[downgrade:true paths:[a.apk] target:avd:P]`},
+		{"install", []string{"sim:X", "build/Demo.app", "-launch"}, `map[launch:true paths:[build/Demo.app] target:sim:X]`},
 		{"uninstall", []string{"avd:P", "com.example.app"}, `map[package:com.example.app target:avd:P]`},
 		{"type", []string{"avd:P", "--", "-hello"}, `map[target:avd:P text:-hello]`},
 		{"tap", []string{"-server", "https://x", "avd:P", "-5", "7"}, `map[target:avd:P x:-5 y:7]`},

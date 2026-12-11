@@ -793,6 +793,8 @@ stays the install's**: the APK is on the device whatever the launch says.
 parts are a 400. `package` is the bundle ID from the app's `Info.plist`, so
 `launch=1` works the same way; `allowTest` and `package=` do nothing, and
 `downgrade=1` is a 400 `code: "unsupported"`, answered before the body is read.
+The MCP `install` tool and `loupe install` take the `.app` directory and zip
+it themselves ([mcp.md](mcp.md)).
 
 ```sh
 curl --data-binary @Name.ipa "$URL/api/install?target=ios:$UDID&launch=1"
@@ -2009,7 +2011,14 @@ so the forward finishes inside its 10-second limit. A deleted target's
 transaction is dropped, which advances `seq` and wakes readers with `null`.
 
 `GET` on a target loupe doesn't list answers 404 `{"error":"no target \"<id>\""}`,
-the same as every other agent route.
+the same as every other agent route. On every route, a `sim:` id loupe has
+not listed yet lists simctl once first (at most every 2s), so a simulator
+just made with `simctl create` is found. `GET /api/targets` lists simctl
+too, at most every 2s and waiting on it at most 1s, so the new simulator is
+in the list. One of these listings runs at a time, apart from the 5s poll,
+and a request that arrives while one runs waits for it. A route waits on
+simctl at most 3s in all, that listing and its own together, and stops
+waiting when its request ends.
 
 ## See also
 

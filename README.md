@@ -135,7 +135,7 @@ the tools, and [docs/agent-api.md](docs/agent-api.md) every HTTP route.
 **Lets agents work beside you**
 
 - The accessibility tree with a precomputed `center` per node, tap by text,
-  resource id or description, swipe, text, keys, waiting for a node, app launch, deep links, screenshots, APK install, logs, crash
+  resource id or description, swipe, text, keys, waiting for a node, app launch, deep links, screenshots, APK and iOS app install, logs, crash
   reports, boot and shutdown. On a debuggable Compose app, each node names
   the composable that drew it, with its source line.
 - `camera` points an AVD's, simulator's or iPhone's back camera at an

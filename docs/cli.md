@@ -76,7 +76,7 @@ claim before input, and requests. Routes, parameters and errors are in
 | `camera-sources` | `camera_sources` | target |
 
 Any other field is a flag: `-ms 300` on `swipe`, `-until edge` on `scroll`, `--interactive` and `--compose` on `ui`,
-`-launch` and `-downgrade` on `install`, `-tag ReactNativeJS` and `-text "sent"` on `logcat`. Values are converted by the type in the tool's
+`-launch` and `-downgrade` on `install` (`-downgrade` is Android only), `-tag ReactNativeJS` and `-text "sent"` on `logcat`. Values are converted by the type in the tool's
 schema. A negative number is an argument, not a flag, and `--` ends flags,
 for text that starts with a dash. A list field takes its flag once per item:
 `-with a -with b` on `launch` loads exactly those launch extensions, and
@@ -88,6 +88,13 @@ extension that can serve it.
 also finds a Flutter or React Native label on Android, which sits in `desc`;
 Tap by selector in [agent-api.md](agent-api.md) has the rule. Giving `x`
 without `y` is still an error.
+
+`install` on a simulator or an iPhone takes the built `.app` directory and
+zips it before the upload, or an `.ipa`:
+
+```sh
+loupe install "sim:<udid>" build/Demo.app -launch
+```
 
 A flag whose field is a node match, `--expect` on `tap` and `--find` on
 `scroll`, takes it as JSON, inline, `-` for stdin or `@path`:

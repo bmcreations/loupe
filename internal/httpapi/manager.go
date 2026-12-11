@@ -67,6 +67,23 @@ type Manager struct {
 	// avdScanWaiters counts the callers waiting on an AVD scan, so a test
 	// can see a second caller has joined one before it ends.
 	avdScanWaiters atomic.Int32
+	// rescanSims lists simctl and syncs the simulators, so one made by
+	// `simctl create` is found before the next poll. Nil means no rescan.
+	// simRescanAt throttles a lookup's rescan and simListRescanAt a
+	// listing's, apart, so the picker's poll never spends a lookup's turn.
+	rescanSims      func()
+	simRescanAt     time.Time
+	simListRescanAt time.Time
+	// simScanDone is open while a simctl listing runs and closes when it
+	// ends, so a lookup or listing arriving meanwhile waits for it rather
+	// than answering without the simulator on the stamped throttle, and only
+	// one rescan runs at a time (the 5s poll lists apart from them).
+	// simScanBy is the throttle stamp that started it.
+	simScanDone chan struct{}
+	simScanBy   *time.Time
+	// simScanWaiters counts the callers waiting on a simctl listing, so a
+	// test can see a second caller has joined one before it ends.
+	simScanWaiters atomic.Int32
 	// emulatorShutdown is how long one goes unused before it is shut down,
 	// or 0 for never.
 	emulatorShutdown time.Duration
@@ -1622,24 +1639,44 @@ func (m *Manager) Info(ctx context.Context, id string) (TargetInfo, bool) {
 // rather than returning a nil interface, because a nil target.Target inside a
 // non-nil interface value is not nil and the caller's check would pass.
 func (m *Manager) Target(id string) (target.Target, bool) {
-	m.mu.Lock()
-	t, ok := m.targets[m.canonical(id)]
-	m.mu.Unlock()
-	if !ok && strings.HasPrefix(id, "avd:") && m.RescanAVDs(id) {
-		m.mu.Lock()
-		defer m.mu.Unlock()
-		t, ok = m.targets[m.canonical(id)]
+	return m.TargetContext(context.Background(), id)
+}
+
+// TargetContext is Target for a request: an unknown sim: id stops waiting
+// on simctl when ctx ends, as well as after simLookupWait.
+func (m *Manager) TargetContext(ctx context.Context, id string) (target.Target, bool) {
+	if t, ok := m.RegisteredTarget(id); ok {
+		return t, true
 	}
-	return t, ok
+	rescanned := false
+	switch {
+	case strings.HasPrefix(id, "avd:"):
+		rescanned = m.RescanAVDs(id)
+	case strings.HasPrefix(id, "sim:"):
+		rescanned = m.RescanSimulators(ctx, id)
+	}
+	if !rescanned {
+		return nil, false
+	}
+	return m.RegisteredTarget(id)
 }
 
 // Registered reports whether id is a registered target. Unlike Target it
-// never rescans the AVD directory, so the rescan itself may call it.
+// never rescans the AVD directory or simctl, so a rescan itself may call it.
 func (m *Manager) Registered(id string) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	_, ok := m.targets[m.canonical(id)]
 	return ok
+}
+
+// RegisteredTarget is Target without the rescan: it never reads the AVD
+// directory or lists simctl, so a caller holding a lock may call it.
+func (m *Manager) RegisteredTarget(id string) (target.Target, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	t, ok := m.targets[m.canonical(id)]
+	return t, ok
 }
 
 // avdRescanEvery bounds how often an unknown avd: id or a listing triggers a
@@ -1722,6 +1759,115 @@ func (m *Manager) runAVDRescan(f func(), done chan struct{}) {
 		close(done)
 	}()
 	f()
+}
+
+// simRescanEvery bounds how often an unknown sim: id triggers a simctl
+// listing, and apart from it how often GET /api/targets does.
+const simRescanEvery = 2 * time.Second
+
+// simListRescanWait is how long GET /api/targets waits on its simctl
+// listing. One takes about 0.24s. A hung simctl runs out its 5s timeout in
+// the background, and the list answers without it.
+const simListRescanWait = time.Second
+
+// simLookupWait bounds the whole wait of a lookup of an unknown sim: id: the
+// listing in flight and then its own turn together. A peer forwards a call
+// with a 5s timeout (internal/peer/client.go), and simctl's own timeout is
+// 5s, so waiting on each in turn could outlast it; 3s leaves the handler 2s
+// to answer. One listing takes about 0.24s, so it fits both turns many times.
+const simLookupWait = 3 * time.Second
+
+// SetSimulatorRescan sets the function that lists simctl and syncs the
+// simulators. It must take m.mu itself (SyncSimulatorsAt does): Target calls
+// it with m.mu released.
+func (m *Manager) SetSimulatorRescan(f func()) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.rescanSims = f
+}
+
+// RescanSimulators lists simctl for simulators made since the last poll, at
+// most once per simRescanEvery, so a lookup of id finds one just made. A
+// lookup made while a listing runs waits for that listing. It waits at most
+// simLookupWait in all, or until ctx ends, and reports whether a listing
+// ended.
+func (m *Manager) RescanSimulators(ctx context.Context, id string) bool {
+	ctx, cancel := context.WithTimeout(ctx, simLookupWait)
+	defer cancel()
+	return m.awaitSimRescan(ctx, &m.simRescanAt, func() bool { return m.Registered(id) })
+}
+
+// RescanSimulatorsForList is RescanSimulators for GET /api/targets, on its
+// own throttle so the picker's poll leaves a lookup's rescan alone. It waits
+// for the listing at most simListRescanWait, or until ctx ends.
+func (m *Manager) RescanSimulatorsForList(ctx context.Context) {
+	ctx, cancel := context.WithTimeout(ctx, simListRescanWait)
+	defer cancel()
+	m.awaitSimRescan(ctx, &m.simListRescanAt, func() bool { return false })
+}
+
+// awaitSimRescan waits for the simctl listing in flight, or for one it starts
+// when *at allows. A listing started on the other throttle may have begun
+// before the simulator was made, so after one it checks found and, while
+// that is false, takes a turn of its own. It gives up when ctx ends, and
+// starts no listing after that; one it left keeps running to its end. It
+// reports whether a listing ended.
+func (m *Manager) awaitSimRescan(ctx context.Context, at *time.Time, found func() bool) bool {
+	listed := false
+	for range 2 {
+		if ctx.Err() != nil {
+			break
+		}
+		done, own := m.joinSimRescan(at)
+		if done == nil {
+			break
+		}
+		m.simScanWaiters.Add(1)
+		ended := false
+		select {
+		case <-done:
+			ended = true
+		case <-ctx.Done():
+		}
+		m.simScanWaiters.Add(-1)
+		if !ended {
+			break
+		}
+		listed = true
+		if own || found() {
+			break
+		}
+	}
+	return listed
+}
+
+// joinSimRescan returns the channel that closes when the simctl listing in
+// flight ends, and whether *at's throttle started it. When none is in flight
+// and *at is at least simRescanEvery ago it starts one, so at most one
+// rescan runs at a time. It returns nil when there is no rescan or *at is
+// too recent. m.mu is not held while simctl runs.
+func (m *Manager) joinSimRescan(at *time.Time) (<-chan struct{}, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.simScanDone != nil {
+		return m.simScanDone, m.simScanBy == at
+	}
+	if m.rescanSims == nil || time.Since(*at) < simRescanEvery {
+		return nil, false
+	}
+	*at = time.Now()
+	f, done := m.rescanSims, make(chan struct{})
+	m.simScanDone, m.simScanBy = done, at
+	go func() {
+		defer func() {
+			m.mu.Lock()
+			m.simScanDone, m.simScanBy = nil, nil
+			m.mu.Unlock()
+			close(done)
+		}()
+		f()
+	}()
+	return done, true
 }
 
 // Session looks up the running session for a target, if one exists. Unlike

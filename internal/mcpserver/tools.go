@@ -277,10 +277,10 @@ type applyPresetIn struct {
 
 type installIn struct {
 	Targeted
-	Paths     []string `json:"paths" jsonschema:"local APK(s) or .aab path(s)"`
+	Paths     []string `json:"paths" jsonschema:"local APK(s) or .aab (Android); one .app dir, .ipa or .zip (iOS)"`
 	AllowTest bool     `json:"allowTest,omitempty" jsonschema:"allow testOnly APK"`
 	Launch    bool     `json:"launch,omitempty" jsonschema:"launch after install"`
-	Downgrade bool     `json:"downgrade,omitempty" jsonschema:"allow version downgrade (debuggable only)"`
+	Downgrade bool     `json:"downgrade,omitempty" jsonschema:"Android: allow version downgrade (debuggable only)"`
 }
 
 type uninstallIn struct {
@@ -476,12 +476,12 @@ func addTools(s *mcp.Server, c *Client) {
 
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "install",
-		Description: "Android only: install local APK(s) or .aab. On version downgrade, retry with downgrade (debuggable) or uninstall first. Claims target when launch is true.",
+		Description: "Install a local build. Android: APK(s) (base + splits) or one .aab. iOS (sim:/ios:): one .app directory (zipped here), .ipa, or zipped .app. Returns package (the bundle ID on iOS). On Android version downgrade, retry with downgrade (debuggable) or uninstall first. Claims target when launch is true.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in installIn) (*mcp.CallToolResult, any, error) {
 		if len(in.Paths) == 0 {
-			return errResult(fmt.Errorf("paths: at least one APK")), nil, nil
+			return errResult(fmt.Errorf("paths: at least one APK, .aab, .ipa or .app")), nil, nil
 		}
-		body, ct, err := multipartAPKs(in.Paths)
+		body, ct, err := installBody(ctx, in)
 		if err != nil {
 			return errResult(err), nil, nil
 		}
