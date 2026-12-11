@@ -659,7 +659,7 @@ and time.
 On Android, `list=1` answers one level of a folder as JSON instead of a tar,
 so an agent can find a file before pulling it. It reads where a pull reads,
 under the same checks, claims and trace action (`pull`, with `list: true`
-and `entries`, the folder's count before `limit`). `limit` caps the entries returned: 500 by default,
+and `entries`, the same count as `total`). `limit` caps the entries returned: 500 by default,
 5000 at most.
 
 ```
@@ -674,9 +674,10 @@ GET /api/files?target=<serial>&package=com.example.debug&path=files&list=1
 `path` is the folder after links are resolved. `entries` are sorted by name,
 each with `type` (`file`, `dir`, `symlink` or `other`), `size` in bytes and
 `modified` in Unix seconds. A symlink is listed, not followed. `total` counts
-every entry the folder has, `truncated` says `limit` cut the list, and
-`skipped` counts names left out because no `path` could name them (a quote,
-`$` or another character outside the allowed set). There is no paging: a
+the entries before `limit`, so `total` minus the entries returned is how many
+`limit` cut, and `truncated` says it cut some. `skipped` counts names left
+out because no `path` could name them (a quote, `$` or another character
+outside the allowed set); they are not in `total`. There is no paging: a
 folder past 5000 entries answers its first 5000 by name. If the folder
 changes while it is listed, so the names and their details don't add up,
 loupe lists it once more and then answers 502.
