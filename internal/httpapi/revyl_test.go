@@ -835,7 +835,7 @@ func (r *revylRig) started() RevylDevice {
 }
 
 // A stop that fails leaves the device billing, so it must stay where a
-// client can see it and stop it again.
+// client can see it, still stopping, and stop it again.
 func TestRevylAFailedStopKeepsTheDeviceForARetry(t *testing.T) {
 	rig := revylServer(t)
 	dev := rig.started()
@@ -844,7 +844,7 @@ func TestRevylAFailedStopKeepsTheDeviceForARetry(t *testing.T) {
 		t.Fatalf("failed stop = %d %s", rec.Code, rec.Body)
 	}
 	l := rig.list()
-	if len(l) != 1 || l[0].State != revylActive || !strings.Contains(l[0].StopError, "network unreachable") {
+	if len(l) != 1 || l[0].State != revylStopping || !strings.Contains(l[0].StopError, "network unreachable") {
 		t.Fatalf("list after a failed stop = %+v", l)
 	}
 	if _, ok := targetRow(t, rig.s, dev.Target); !ok {

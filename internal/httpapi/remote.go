@@ -296,7 +296,7 @@ func (r *RemoteDevices) Reserve(project, codename string, api int, model string)
 	// A releasing row still bills until Google confirms it, so it counts.
 	if limit := cloud.MaxSessions(); held >= limit {
 		r.mu.Unlock()
-		return "", fmt.Errorf("%w: %d cloud sessions are already held (%s=%d)", errBusy, held, cloud.EnvMaxSessions, limit)
+		return "", capErr(errBusy, held, limit)
 	}
 	it := &RemoteReservation{
 		Key: newRemoteKey(), Project: project, Codename: codename, API: api, Model: model,
@@ -315,6 +315,24 @@ var (
 	errBusy    = errors.New("another reservation is being made")
 	errClosing = errors.New("loupe is shutting down")
 )
+
+// capError is a refusal at LOUPE_CLOUD_MAX_SESSIONS. It reads as the cap,
+// not as base's own message, and still matches base with errors.Is, so the
+// handlers answer it 409 as they do base.
+type capError struct {
+	base        error
+	held, limit int
+}
+
+func (e *capError) Error() string {
+	return fmt.Sprintf("%d cloud sessions are already held, the most %s allows (%d); stop one first", e.held, cloud.EnvMaxSessions, e.limit)
+}
+
+func (e *capError) Unwrap() error { return e.base }
+
+func capErr(base error, held, limit int) error {
+	return &capError{base: base, held: held, limit: limit}
+}
 
 var errHolding = errors.New("release the reserved device before signing out")
 

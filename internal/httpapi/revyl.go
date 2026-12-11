@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/bmcreations/loupe/internal/cloud"
 	"github.com/bmcreations/loupe/internal/target"
 	"github.com/bmcreations/loupe/internal/target/revyl"
 )
@@ -42,6 +43,12 @@ const (
 	// to print the approval URL and code.
 	revylLoginWait  = 15 * time.Second
 	revylWatchEvery = time.Minute
+	// revylStopRetryEvery is how often Watch looks for a failed stop that
+	// is due a retry; revylStopRetryFirst and revylStopRetryMax bound the
+	// wait between retries of one device, doubling on each failure.
+	revylStopRetryEvery = 5 * time.Second
+	revylStopRetryFirst = 5 * time.Second
+	revylStopRetryMax   = 5 * time.Minute
 	// revylListGrace is how long Sync trusts loupe over `revyl device
 	// list` after a start or a stop, in case the list lags either.
 	revylListGrace = 2 * time.Minute
@@ -82,8 +89,9 @@ type RevylDevice struct {
 	Model     string `json:"model,omitempty"`
 	OSVersion string `json:"osVersion,omitempty"`
 	// State is "starting", "active", "stopping" or "failed"; Error says
-	// why for failed. StopError says why the last stop failed; the device
-	// is still active and can be stopped again.
+	// why for failed. StopError says why the last stop failed: the device
+	// stays stopping, still billing, and loupe retries the stop with
+	// backoff until Revyl confirms it. A DELETE retries it at once.
 	State     string `json:"state"`
 	Error     string `json:"error,omitempty"`
 	StopError string `json:"stopError,omitempty"`
@@ -95,9 +103,13 @@ type RevylDevice struct {
 	IdleTimeoutSec int `json:"idleTimeoutSec,omitempty"`
 
 	// activated is when the row became active, for Sync. stopDone closes
-	// when the stop in progress ends.
+	// when the stop in progress ends; nil on a stopping row means its last
+	// stop failed and waits for a retry at retryAt. retryWait is how long
+	// the next failure waits.
 	activated time.Time
 	stopDone  chan struct{}
+	retryAt   time.Time
+	retryWait time.Duration
 }
 
 // RevylListResponse is GET /api/revyl.
@@ -351,6 +363,19 @@ func (r *RevylDevices) Start(req StartRevylRequest) (string, error) {
 		r.mu.Unlock()
 		return "", errRevylBusy
 	}
+	// Devices loupe started count, active or still stopping: a stop that has
+	// not gone through still bills. Adopted ones were started elsewhere.
+	// Read at call time, so a test's Setenv applies.
+	held := 0
+	for _, it := range r.items {
+		if !it.Adopted && (it.State == revylActive || it.State == revylStopping) {
+			held++
+		}
+	}
+	if limit := cloud.MaxSessions(); held >= limit {
+		r.mu.Unlock()
+		return "", capErr(errRevylBusy, held, limit)
+	}
 	r.starting = true
 	ctx, cancel := context.WithTimeout(context.Background(), revylStartTimeout)
 	r.cancelStart, r.startDone = cancel, make(chan struct{})
@@ -453,8 +478,9 @@ func (r *RevylDevices) stopRowLocked(key string) *RevylDevice {
 
 // Stop ends a device by key or target ID. A failed row is forgotten. An
 // active one shows as stopping until the CLI answers; the row and the
-// target go once it confirms, and a stop that fails leaves both, active
-// with StopError.
+// target go once it confirms. A stop that fails leaves both, still
+// stopping, with StopError, and RetryStops tries again with backoff; a Stop
+// on such a row retries at once.
 func (r *RevylDevices) Stop(ctx context.Context, key string) error {
 	r.mu.Lock()
 	it, listed := r.stopRowLocked(key), r.listed
@@ -481,8 +507,11 @@ func (r *RevylDevices) Stop(ctx context.Context, key string) error {
 		r.mu.Unlock()
 		return errRevylStarting
 	case revylStopping:
-		r.mu.Unlock()
-		return errRevylStopping
+		if it.stopDone != nil {
+			r.mu.Unlock()
+			return errRevylStopping
+		}
+		// Its last stop failed: try again now.
 	case revylActive:
 	default:
 		// Failed: nothing runs at Revyl.
@@ -493,7 +522,7 @@ func (r *RevylDevices) Stop(ctx context.Context, key string) error {
 	// The row and the target stay until the CLI reports the stop, so one
 	// that fails or is cut short leaves the device where a client can see
 	// it and stop it again.
-	it.State, it.StopError = revylStopping, ""
+	it.State = revylStopping
 	done := make(chan struct{})
 	it.stopDone = done
 	sessionID, tid := it.SessionID, it.Target
@@ -506,7 +535,11 @@ func (r *RevylDevices) Stop(ctx context.Context, key string) error {
 	r.mu.Lock()
 	it.stopDone = nil
 	if err != nil {
-		it.State, it.StopError = revylActive, err.Error()
+		// Still stopping: the device may still bill, so it is not offered
+		// as active again, and RetryStops tries once its wait is up.
+		it.StopError = err.Error()
+		it.retryWait = cloud.NextBackoff(it.retryWait, revylStopRetryFirst, revylStopRetryMax)
+		it.retryAt = time.Now().Add(it.retryWait)
 		rec["error"] = err.Error()
 	} else {
 		r.removeLocked(it)
@@ -579,8 +612,16 @@ func (r *RevylDevices) sync(ctx context.Context) error {
 	known := map[string]bool{}
 	for _, it := range append([]*RevylDevice(nil), r.items...) {
 		if it.State == revylStopping {
-			// Its stop removes it, or puts it back to active if it fails.
 			known[it.SessionID] = true
+			// A stop in progress removes the row itself. One whose stop
+			// failed is waiting for a retry; if Revyl no longer lists its
+			// session, the device has ended and there is nothing to retry.
+			fresh := it.activated.After(began) || (!it.Adopted && time.Since(it.activated) < r.listGrace)
+			if _, ok := live[it.SessionID]; !ok && it.stopDone == nil && !fresh {
+				r.removeLocked(it)
+				r.stopped[it.SessionID] = time.Now()
+				ended = append(ended, it)
+			}
 			continue
 		}
 		if it.State != revylActive {
@@ -647,10 +688,14 @@ func (r *RevylDevices) Watch(ctx context.Context) {
 	cancel()
 	tick := time.NewTicker(revylWatchEvery)
 	defer tick.Stop()
+	retry := time.NewTicker(revylStopRetryEvery)
+	defer retry.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-retry.C:
+			r.RetryStops(ctx)
 		case <-tick.C:
 			if r.sweep != nil {
 				r.sweep()
@@ -662,6 +707,36 @@ func (r *RevylDevices) Watch(ctx context.Context) {
 			}
 		}
 	}
+}
+
+// RetryStops tries again each stopping device whose last stop failed and
+// whose backoff is up, and returns once those stops answer. None starts
+// once StopAll has begun; StopAll retries them itself.
+func (r *RevylDevices) RetryStops(ctx context.Context) {
+	r.mu.Lock()
+	if r.closing {
+		r.mu.Unlock()
+		return
+	}
+	now := time.Now()
+	var due []string
+	for _, it := range r.items {
+		if it.State == revylStopping && it.stopDone == nil && !now.Before(it.retryAt) {
+			due = append(due, it.Key)
+		}
+	}
+	r.mu.Unlock()
+	var wg sync.WaitGroup
+	for _, k := range due {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			c, cancel := context.WithTimeout(ctx, revylCallTimeout)
+			defer cancel()
+			_ = r.Stop(c, k)
+		}()
+	}
+	wg.Wait()
 }
 
 // holding reports whether any device is active or stopping, or with
@@ -691,6 +766,10 @@ func (r *RevylDevices) StopAll(ctx context.Context) {
 	for _, it := range r.items {
 		switch {
 		case it.State == revylActive && !it.Adopted:
+			keys = append(keys, it.Key)
+		case it.State == revylStopping && it.stopDone == nil:
+			// A stop that failed earlier, adopted or not: someone asked
+			// for it, so try once more before exit.
 			keys = append(keys, it.Key)
 		case it.State == revylStopping:
 			// A client's stop, on its own context: wait for it too.
