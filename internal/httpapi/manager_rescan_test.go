@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -32,5 +33,249 @@ func TestTargetRescansAVDsOnAnUnknownAVDID(t *testing.T) {
 	m.mu.Unlock()
 	if _, ok := m.Target("avd:typo"); ok || scans != 2 {
 		t.Fatalf("after the throttle: ok %v scans %d, want a second scan", ok, scans)
+	}
+}
+
+// waitAVDScanWaiters waits until n callers are in or waiting on an AVD scan,
+// so a test knows the overlap it means to test has happened.
+func waitAVDScanWaiters(t *testing.T, m *Manager, n int32) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for m.avdScanWaiters.Load() < n {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d callers in the AVD scan, want %d", m.avdScanWaiters.Load(), n)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// madeOutside registers the AVD a scan finds.
+func madeOutside(m *Manager, name string) {
+	m.Register(&fakeAgentTarget{id: "avd:" + name, screenW: 1, screenH: 1})
+}
+
+// Two lookups of an AVD made outside loupe at once: the second arrives while
+// the first's scan runs. It waits for that scan rather than answering "no
+// such target" because the throttle was stamped when the scan started.
+func TestASecondAVDLookupWaitsForTheScanInFlight(t *testing.T) {
+	m := NewManager(target.Options{})
+	started, release := make(chan struct{}), make(chan struct{})
+	var scans atomic.Int32
+	m.SetAVDRescan(func() {
+		if scans.Add(1) == 1 {
+			close(started)
+		}
+		<-release
+		madeOutside(m, "made_outside")
+	})
+	found := make(chan bool, 2)
+	lookup := func() {
+		_, ok := m.Target("avd:made_outside")
+		found <- ok
+	}
+	go lookup()
+	<-started
+	go lookup()
+	waitAVDScanWaiters(t, m, 2)
+	close(release)
+	for i := 1; i <= 2; i++ {
+		if ok := <-found; !ok {
+			t.Fatalf("lookup %d: not found, want both lookups to find avd:made_outside", i)
+		}
+	}
+	if n := scans.Load(); n != 1 {
+		t.Fatalf("scans %d, want the two lookups to share one", n)
+	}
+}
+
+// Two GET /api/targets at once share one scan too, and both report one ended.
+func TestASecondAVDListingWaitsForTheScanInFlight(t *testing.T) {
+	m := NewManager(target.Options{})
+	started, release := make(chan struct{}), make(chan struct{})
+	var scans atomic.Int32
+	m.SetAVDRescan(func() {
+		if scans.Add(1) == 1 {
+			close(started)
+		}
+		<-release
+	})
+	scanned := make(chan bool, 2)
+	go func() { scanned <- m.RescanAVDsForList() }()
+	<-started
+	go func() { scanned <- m.RescanAVDsForList() }()
+	waitAVDScanWaiters(t, m, 2)
+	close(release)
+	for i := 1; i <= 2; i++ {
+		if !<-scanned {
+			t.Fatalf("listing %d: no scan ended, want it to have waited for the one in flight", i)
+		}
+	}
+	if n := scans.Load(); n != 1 {
+		t.Fatalf("scans %d, want the two listings to share one", n)
+	}
+}
+
+// The picker polls the list every 5s. A listing's scan must not use up the
+// throttle of a lookup that names an AVD made after it, or boot answers 404
+// for 2s of every 5.
+func TestAnAVDListingScanLeavesALookupItsOwn(t *testing.T) {
+	m := NewManager(target.Options{})
+	var scans atomic.Int32
+	m.SetAVDRescan(func() {
+		if scans.Add(1) > 1 {
+			madeOutside(m, "later")
+		}
+	})
+	if !m.RescanAVDsForList() || scans.Load() != 1 {
+		t.Fatalf("listing: scans %d, want one scan", scans.Load())
+	}
+	if _, ok := m.Target("avd:later"); !ok || scans.Load() != 2 {
+		t.Fatalf("lookup after a listing: found %v scans %d, want found after its own scan", ok, scans.Load())
+	}
+}
+
+// A listing and a lookup never scan at once: a listing during a lookup's scan
+// waits for it, then takes its own turn.
+func TestOneAVDScanRunsAtATime(t *testing.T) {
+	m := NewManager(target.Options{})
+	started := make(chan struct{}, 2)
+	release := make(chan struct{})
+	var running, most, scans atomic.Int32
+	m.SetAVDRescan(func() {
+		n := running.Add(1)
+		defer running.Add(-1)
+		for {
+			if old := most.Load(); n <= old || most.CompareAndSwap(old, n) {
+				break
+			}
+		}
+		scans.Add(1)
+		started <- struct{}{}
+		<-release
+	})
+	lookedUp, listed := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(lookedUp)
+		m.Target("avd:new")
+	}()
+	<-started
+	go func() {
+		defer close(listed)
+		m.RescanAVDsForList()
+	}()
+	waitAVDScanWaiters(t, m, 2)
+	if n := most.Load(); n != 1 {
+		t.Fatalf("%d scans ran at once, want 1", n)
+	}
+	close(release)
+	<-lookedUp
+	<-listed
+	if n := scans.Load(); n != 2 {
+		t.Fatalf("scans %d, want the listing to take its own turn after the lookup's", n)
+	}
+	if n := most.Load(); n != 1 {
+		t.Fatalf("%d scans ran at once, want 1", n)
+	}
+}
+
+// A lookup that arrives during the picker's scan waits for it, and when that
+// scan read the directory before the AVD was made, takes its own turn rather
+// than answering 404.
+func TestAnAVDLookupDuringAListingTakesItsOwnTurn(t *testing.T) {
+	m := NewManager(target.Options{})
+	started, release := make(chan struct{}), make(chan struct{})
+	var scans atomic.Int32
+	m.SetAVDRescan(func() {
+		if scans.Add(1) == 1 {
+			close(started)
+			<-release
+			return
+		}
+		madeOutside(m, "later")
+	})
+	listed := make(chan struct{})
+	go func() {
+		defer close(listed)
+		m.RescanAVDsForList()
+	}()
+	<-started
+	found := make(chan bool, 1)
+	go func() {
+		_, ok := m.Target("avd:later")
+		found <- ok
+	}()
+	waitAVDScanWaiters(t, m, 2)
+	close(release)
+	<-listed
+	if ok := <-found; !ok || scans.Load() != 2 {
+		t.Fatalf("lookup during a listing: found %v scans %d, want found after its own scan", ok, scans.Load())
+	}
+}
+
+// A lookup that arrives during a lookup's scan waits for it, and when that
+// scan read the directory before the AVD was made, takes a scan of its own
+// rather than answering 404, though the scan it waited on stamped the throttle.
+func TestAnAVDLookupDuringALookupScanTakesItsOwnTurn(t *testing.T) {
+	m := NewManager(target.Options{})
+	started, release := make(chan struct{}), make(chan struct{})
+	var scans atomic.Int32
+	m.SetAVDRescan(func() {
+		if scans.Add(1) == 1 {
+			// The first scan has read the directory; the AVD is made
+			// after, so only a later scan finds it.
+			close(started)
+			<-release
+			return
+		}
+		madeOutside(m, "later")
+	})
+	first := make(chan bool, 1)
+	go func() {
+		_, ok := m.Target("avd:later")
+		first <- ok
+	}()
+	<-started
+	second := make(chan bool, 1)
+	go func() {
+		_, ok := m.Target("avd:later")
+		second <- ok
+	}()
+	waitAVDScanWaiters(t, m, 2)
+	close(release)
+	// The first lookup's own scan found nothing and it returns, as a lookup
+	// that ran a scan does. The second waited on that scan and must scan again.
+	<-first
+	if ok := <-second; !ok || scans.Load() != 2 {
+		t.Fatalf("lookup during a lookup's scan: found %v scans %d, want found after its own scan", ok, scans.Load())
+	}
+}
+
+// A scan that panics still clears itself, so later lookups are not left
+// waiting on a scan that will never end.
+func TestAnAVDScanThatPanicsDoesNotWedgeLaterLookups(t *testing.T) {
+	m := NewManager(target.Options{})
+	var scans atomic.Int32
+	m.SetAVDRescan(func() {
+		if scans.Add(1) == 1 {
+			panic("scan failed")
+		}
+		madeOutside(m, "after")
+	})
+	func() {
+		defer func() { _ = recover() }()
+		m.RescanAVDsForList()
+	}()
+	done := make(chan bool, 1)
+	go func() {
+		_, ok := m.Target("avd:after")
+		done <- ok
+	}()
+	select {
+	case ok := <-done:
+		if !ok {
+			t.Fatal("lookup after a panicked scan: not found, want its own scan to find it")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("lookup after a panicked scan never returned")
 	}
 }

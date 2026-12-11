@@ -52,9 +52,21 @@ type Manager struct {
 	claimed func(id string) bool
 	// rescanAVDs re-reads the AVD directory and registers any AVD not yet a
 	// target, so one made by avdmanager or Android Studio appears without a
-	// restart. Nil means no rescan. rescanAt throttles it.
-	rescanAVDs func()
-	rescanAt   time.Time
+	// restart. Nil means no rescan. rescanAt throttles a lookup's rescan and
+	// listRescanAt a listing's, apart, so the picker's poll never spends a
+	// lookup's turn.
+	rescanAVDs   func()
+	rescanAt     time.Time
+	listRescanAt time.Time
+	// avdScanDone is open while an AVD scan runs and closes when it ends, so
+	// a lookup or listing arriving meanwhile waits for it rather than
+	// answering without an AVD the scan is about to register. avdScanBy is
+	// the throttle stamp that started it.
+	avdScanDone chan struct{}
+	avdScanBy   *time.Time
+	// avdScanWaiters counts the callers waiting on an AVD scan, so a test
+	// can see a second caller has joined one before it ends.
+	avdScanWaiters atomic.Int32
 	// emulatorShutdown is how long one goes unused before it is shut down,
 	// or 0 for never.
 	emulatorShutdown time.Duration
@@ -1613,7 +1625,7 @@ func (m *Manager) Target(id string) (target.Target, bool) {
 	m.mu.Lock()
 	t, ok := m.targets[m.canonical(id)]
 	m.mu.Unlock()
-	if !ok && strings.HasPrefix(id, "avd:") && m.RescanAVDs() {
+	if !ok && strings.HasPrefix(id, "avd:") && m.RescanAVDs(id) {
 		m.mu.Lock()
 		defer m.mu.Unlock()
 		t, ok = m.targets[m.canonical(id)]
@@ -1642,19 +1654,74 @@ func (m *Manager) SetAVDRescan(f func()) {
 	m.rescanAVDs = f
 }
 
-// RescanAVDs looks for AVDs created outside loupe, at most once per
-// avdRescanEvery. It reports whether it scanned.
-func (m *Manager) RescanAVDs() bool {
-	m.mu.Lock()
-	f := m.rescanAVDs
-	if f == nil || time.Since(m.rescanAt) < avdRescanEvery {
+// RescanAVDsForList looks for AVDs created outside loupe for GET /api/targets, at
+// most once per avdRescanEvery, on a throttle of its own so the picker's poll
+// leaves a lookup's rescan alone. A scan already running is waited for rather
+// than skipped. It reports whether a scan ended during the call.
+func (m *Manager) RescanAVDsForList() bool {
+	return m.awaitAVDRescan(&m.listRescanAt, nil)
+}
+
+// RescanAVDs is RescanAVDsForList for a lookup of id, on the lookup's throttle.
+// A scan that began before the AVD was made may be the one it waits on, so
+// while id is still unknown afterwards it takes a turn of its own.
+func (m *Manager) RescanAVDs(id string) bool {
+	return m.awaitAVDRescan(&m.rescanAt, func() bool { return m.Registered(id) })
+}
+
+// awaitAVDRescan waits for the AVD scan in flight, or runs one when *at
+// allows. A scan, on either throttle, may have read the directory before the
+// AVD was made, so after waiting on one a lookup checks found and, while
+// that is false, takes one turn of its own. A listing (found nil) has no id
+// to look for: it is done after a scan of its own throttle, and takes its own
+// turn after the other's. A scan the waiter's own throttle started stamped
+// it, so that turn ignores the stamp. It reports whether a scan ended during
+// the call.
+func (m *Manager) awaitAVDRescan(at *time.Time, found func() bool) bool {
+	listed, retry := false, false
+	for range 2 {
+		m.mu.Lock()
+		if done := m.avdScanDone; done != nil {
+			own := m.avdScanBy == at
+			m.mu.Unlock()
+			m.avdScanWaiters.Add(1)
+			<-done
+			m.avdScanWaiters.Add(-1)
+			listed = true
+			if found == nil && own || found != nil && found() {
+				return true
+			}
+			retry = own
+			continue
+		}
+		f := m.rescanAVDs
+		if f == nil || (!retry && time.Since(*at) < avdRescanEvery) {
+			m.mu.Unlock()
+			return listed
+		}
+		*at = time.Now()
+		done := make(chan struct{})
+		m.avdScanDone, m.avdScanBy = done, at
 		m.mu.Unlock()
-		return false
+		m.runAVDRescan(f, done)
+		return true
 	}
-	m.rescanAt = time.Now()
-	m.mu.Unlock()
+	return listed
+}
+
+// runAVDRescan runs f as the scan in flight and, however f ends, clears it
+// and wakes every caller waiting on done. m.mu is not held while f runs: it
+// registers AVDs.
+func (m *Manager) runAVDRescan(f func(), done chan struct{}) {
+	m.avdScanWaiters.Add(1)
+	defer func() {
+		m.avdScanWaiters.Add(-1)
+		m.mu.Lock()
+		m.avdScanDone, m.avdScanBy = nil, nil
+		m.mu.Unlock()
+		close(done)
+	}()
 	f()
-	return true
 }
 
 // Session looks up the running session for a target, if one exists. Unlike

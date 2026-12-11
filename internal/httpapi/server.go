@@ -498,7 +498,7 @@ func (s *Server) handleRoot(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleTargets(w http.ResponseWriter, r *http.Request) {
 	// ?local=1 is how a hub polls this server: only its own rows, so two
 	// servers that peer with each other do not list each other's rows back.
-	s.mgr.RescanAVDs()
+	s.mgr.RescanAVDsForList()
 	rows := s.mgr.Targets
 	if r.URL.Query().Get("local") == "1" {
 		rows = s.mgr.LocalTargets
