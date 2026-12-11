@@ -77,7 +77,7 @@ test('the preference is off unless stored on, and survives no storage', () => {
 
 // --- mount() -------------------------------------------------------------
 
-function setup(on = true) {
+function setup(on = true, extra = {}) {
   installFakeDom();
   const doc = globalThis.document;
   const layer = doc.createElement('div');
@@ -94,6 +94,7 @@ function setup(on = true) {
     report: (r) => reports.push(r),
     setTimeout: (fn, ms) => timers.push({ fn, ms }),
     raf: (fn) => frames.push(fn),
+    ...extra,
   });
   const runTimers = () => { while (timers.length) timers.shift().fn(); };
   const runFrames = () => { while (frames.length) frames.shift()(); };
@@ -150,6 +151,15 @@ test('an agent tap lands at its fraction of the canvas, not the layer', () => {
   const d = layer.children[0];
   assert.ok(d.classList.contains('agent'));
   assert.equal(translate(d), 'translate(250px, 440px)');
+});
+
+test('an agent tap on a turned picture lands where toDisplay puts it', () => {
+  // One clockwise turn: the stream's top-left is the display's top-right.
+  // The canvas box is 400x800 at 50,40 inside the layer.
+  const { layer, api } = setup(true, { toDisplay: (f) => [1 - f[1], f[0]] });
+  api.onInit({ viewer: 7 });
+  api.onEvent({ source: 'agent', kind: 'tap', from: [0, 0] });
+  assert.equal(translate(layer.children[0]), 'translate(450px, 40px)');
 });
 
 test("this viewer's own echo draws nothing once init has named it", () => {

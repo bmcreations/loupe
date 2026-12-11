@@ -16,6 +16,7 @@ const { secondRtt } = await import('./health.js');
 const states = await import('./states.js');
 const { mount: mountControl } = await import('./control.js');
 const { fakeDocument } = await import('./fakedom.js');
+const { turnPoint, unturnPoint, unturnVector } = await import('./orientation.js');
 
 installFakeDom();
 
@@ -97,6 +98,7 @@ function harness({ transportName = 'websocket' } = {}) {
     afterClose: states.afterClose,
     afterResume: states.afterResume,
     endedFromClose: states.endedFromClose,
+    turnPoint, unturnPoint, unturnVector,
   };
 
   function els() {
@@ -534,6 +536,58 @@ await test('onPointer and onWheel fire after the send, at a relative point', asy
     ['p', 1, 100 / 1080, 200 / 2400, before + 2],
     ['w', 0.5, 0.25, -0, -1, before + 3],
   ]);
+});
+
+await test('a simulator turned to landscape maps the pointer back into its portrait pixels', async () => {
+  // contentRotation 3 (landscapeLeft): the 1080x2400 portrait canvas is drawn
+  // turned three times clockwise, so on screen it is 240 wide and 108 tall.
+  // The display's top-left is the stream's top-right, and its bottom-left is
+  // the stream's top-left.
+  const h = harness();
+  const seen = [];
+  let conn = null;
+  const pane = h.make('p1', 'sim:76EF000F', { hooks: {
+    onPointer: (p, action, nx, ny) => seen.push(['p', action, nx, ny]),
+    onWheel: (p, nx, ny, hh, v) => seen.push(['w', nx, ny, hh, v]),
+  } });
+  ({ conn } = await live(h, pane));
+  sized(pane);
+  pane.contentTurn = 3;
+  const canvas = pane.els.canvas;
+  canvas._rect = { left: 0, top: 0, width: 240, height: 108 };
+  canvas.dispatch('pointerdown', { pointerId: 1, clientX: 0, clientY: 0, pressure: 1 });
+  canvas.dispatch('pointerup', { pointerId: 1, clientX: 0, clientY: 108, pressure: 1 });
+  // A wheel at the display's centre, scrolling down the page: down the
+  // turned picture is along the stream's +x.
+  canvas.dispatch('wheel', { clientX: 120, clientY: 54, deltaX: 0, deltaY: 120, preventDefault() {} });
+  assert.deepEqual(seen, [
+    ['p', 0, 1, 0],
+    ['p', 1, 0, 0],
+    // -0: no sideways scroll on the page, negated as it always was.
+    ['w', 0.5, 0.5, 1, -0],
+  ]);
+  const touches = conn.sent.filter((b) => new Uint8Array(b)[0] === MSG_TOUCH);
+  assert.equal(touches.length, 2);
+});
+
+await test('an Android pane ignores a stray contentTurn of 0 and maps as before', async () => {
+  const h = harness();
+  const seen = [];
+  const pane = h.make('p1', 'emulator-5554', { hooks: { onPointer: (p, a, nx, ny) => seen.push([a, nx, ny]) } });
+  await live(h, pane);
+  sized(pane);
+  assert.equal(pane.contentTurn, 0, 'a pane starts unturned');
+  touch(pane);
+  assert.deepEqual(seen, [[0, 100 / 1080, 200 / 2400], [1, 100 / 1080, 200 / 2400]]);
+});
+
+await test('switchTarget drops the old target\'s turn', async () => {
+  const h = harness();
+  const pane = h.make('p1', 'sim:A');
+  await live(h, pane);
+  pane.contentTurn = 1;
+  pane.switchTarget('emulator-5554');
+  assert.equal(pane.contentTurn, 0);
 });
 
 await test('source latency: with sync on and every fetch hanging, each MSG_TOUCH goes out in the pointer event', async () => {

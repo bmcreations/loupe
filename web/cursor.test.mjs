@@ -89,7 +89,7 @@ test('the arc starts and ends on its points and bows off the line', () => {
 
 // A layer and canvas at the origin, 1000px square, with a clock and frame
 // queue the test steps by hand.
-function rig() {
+function rig(extra = {}) {
   let t = 0;
   let frames = [];
   const timers = [];
@@ -114,6 +114,7 @@ function rig() {
     setTimeout: (fn, ms) => timers.push({ fn, at: t + ms }) ,
     clearTimeout() {},
     reducedMotion: () => false,
+    ...extra,
   });
   const cursor = () => layer.children[0];
   const pos = () => cursor().style.transform.match(/-?\d+/g).map(Number);
@@ -148,6 +149,15 @@ test('a move travels the cursor over time and lands on the point', () => {
   assert.ok(x > 100 && x < 900, `mid-trip x ${x}`);
   for (let i = 0; i < 40; i++) r.advance(50);
   assert.deepEqual(r.pos(), [900, 900]);
+});
+
+test('a cursor lands on a turned picture where toDisplay puts it', () => {
+  // A simulator in landscapeLeft is drawn turned three times clockwise: the
+  // stream's top-left is the display's bottom-left.
+  const turned3 = (f) => [f[1], 1 - f[0]];
+  const r = rig({ toDisplay: turned3 });
+  r.m.onEvent({ source: 'agent', agent: 'a', kind: 'move', from: [0, 0] });
+  assert.deepEqual(r.pos(), [0, 1000]);
 });
 
 test('a move does not ripple; a tap on the same point ripples at once', () => {

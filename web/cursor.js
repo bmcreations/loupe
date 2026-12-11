@@ -119,6 +119,8 @@ const ARROW = '<svg class="agentArrow" width="18" height="22" viewBox="0 0 18 22
 //
 // deps:
 //   canvas -- the stream's canvas; its box is where cursors are placed.
+//   toDisplay -- optional ([x, y]) -> [x, y]: a stream fraction as a fraction
+//     of the picture on screen, for one drawn turned. Defaults to the same.
 //   setTimeout, clearTimeout, raf, now -- default to the window's.
 //   reducedMotion -- () -> true to jump instead of travel; defaults to the
 //     prefers-reduced-motion query. style.css's own reduced-motion rule
@@ -139,8 +141,11 @@ export function mount(layer, deps) {
     return { left: c.left - l.left, top: c.top - l.top, width: c.width, height: c.height };
   }
 
+  // f is a fraction of the stream's picture; deps.toDisplay, when given,
+  // places it on a picture the page draws turned (a simulator in landscape).
   function at(f, box) {
-    return { x: box.left + f[0] * box.width, y: box.top + f[1] * box.height };
+    const [x, y] = deps.toDisplay ? deps.toDisplay(f) : f;
+    return { x: box.left + x * box.width, y: box.top + y * box.height };
   }
 
   function put(c, p) {
