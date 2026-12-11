@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/bmcreations/loupe/internal/target"
@@ -132,7 +133,7 @@ func (s *Server) handlePush(w http.ResponseWriter, r *http.Request) {
 		return
 	case errors.Is(err, context.DeadlineExceeded):
 		trace("timeout")
-		writeJSON(w, http.StatusBadGateway, ErrorResponse{Error: fmt.Sprintf("simctl push: timed out after %s", pushTimeout)})
+		writeJSON(w, http.StatusBadGateway, ErrorResponse{Error: fmt.Sprintf("%stimed out after %s", strings.TrimSuffix(err.Error(), context.DeadlineExceeded.Error()), pushTimeout)})
 		return
 	case err != nil:
 		trace("error")

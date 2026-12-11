@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/bmcreations/loupe/internal/target"
 )
@@ -128,6 +129,26 @@ func TestPushWrapsAContextError(t *testing.T) {
 	err := pushSim(true).Push(ctx, "com.example.app", []byte(`{"aps":{}}`))
 	if !errors.Is(err, context.Canceled) {
 		t.Errorf("err = %v; want the context error wrapped", err)
+	}
+}
+
+// A probe that eats the deadline must not read as a simctl push timeout:
+// the push never ran.
+func TestPushNamesTheAppLookupWhenItEatsTheDeadline(t *testing.T) {
+	f := &pushFakes{}
+	fakePush(t, f)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond)
+	defer cancel()
+	simctlAppContainer = func(ctx context.Context, udid, bundle string) error {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	err := pushSim(true).Push(ctx, "com.example.app", []byte(`{"aps":{}}`))
+	if !errors.Is(err, context.DeadlineExceeded) || !strings.HasPrefix(err.Error(), "app lookup: ") {
+		t.Errorf("err = %v; want app lookup wrapping DeadlineExceeded", err)
+	}
+	if f.pushes != 0 {
+		t.Errorf("push ran %d times; want none", f.pushes)
 	}
 }
 

@@ -568,7 +568,7 @@ curl -X POST -H 'Content-Type: application/json' \
 | 404 | `notInstalled` | The simulator has no app with that bundle ID. |
 | 413 | | Over 4096 bytes. |
 | 501 | `unsupported` | Not an iOS simulator. |
-| 502 | | The simulator is shut down, simctl failed (its reason line is the `error`), or it did not finish in 10 s. |
+| 502 | | The simulator is shut down, simctl failed (its reason line is the `error`), or it did not finish in 10 s (the `error` names the step that was running: `app lookup` or `simctl push`). |
 
 It is input: claims, hands-off and the human hold apply as to a tap. The
 payload is never traced, only its size.

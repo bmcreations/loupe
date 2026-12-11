@@ -212,6 +212,12 @@ func TestPushDeviceFailureIs502(t *testing.T) {
 	if w.Code != http.StatusBadGateway || errBody(t, w).Error != "simctl push: timed out after 10s" {
 		t.Errorf("timeout: status %d %s; want 502 timed out after 10s", w.Code, w.Body)
 	}
+
+	f = &pushTarget{err: fmt.Errorf("app lookup: %w", context.DeadlineExceeded)}
+	w = serveOn(pushServer(t, f), http.MethodPost, pushPath, apnsBody, nil)
+	if w.Code != http.StatusBadGateway || errBody(t, w).Error != "app lookup: timed out after 10s" {
+		t.Errorf("probe timeout: status %d %s; want 502 app lookup: timed out after 10s", w.Code, w.Body)
+	}
 }
 
 func TestPushTraceLeavesOutThePayload(t *testing.T) {

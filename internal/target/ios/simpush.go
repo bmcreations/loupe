@@ -28,7 +28,12 @@ func (s *Simulator) Push(ctx context.Context, bundle string, payload []byte) err
 	if err := s.requireBooted(); err != nil {
 		return err
 	}
-	if appContainerMissing(simctlAppContainer(ctx, s.UDID(), bundle)) && ctx.Err() == nil {
+	probeErr := simctlAppContainer(ctx, s.UDID(), bundle)
+	if ctx.Err() != nil {
+		// The probe used the deadline; simctl push never ran, so say so.
+		return fmt.Errorf("app lookup: %w", ctx.Err())
+	}
+	if appContainerMissing(probeErr) {
 		return fmt.Errorf("%w: %s", target.ErrAppNotInstalled, bundle)
 	}
 	out, err := simctlPush(ctx, s.UDID(), bundle, payload)
