@@ -478,7 +478,6 @@ func TestUnpackIOSAppLinkEscapes(t *testing.T) {
 	}
 }
 
-// A file named after a link must not be written through it.
 // A refused archive leaves no link behind, even the one that escapes.
 func TestUnpackIOSAppRefusedLeavesNothing(t *testing.T) {
 	outer, err := unpackNested(t, []zipEntry{
@@ -497,6 +496,7 @@ func TestUnpackIOSAppRefusedLeavesNothing(t *testing.T) {
 	}
 }
 
+// A file named after a link must not be written through it.
 func TestUnpackIOSAppFileOverLinkLeavesTarget(t *testing.T) {
 	outer := t.TempDir()
 	// unpackApp, which leaves the tree to read; UnpackApp would clear it.
@@ -728,5 +728,77 @@ func TestInstallAppRefusesOverCap(t *testing.T) {
 	}))
 	if !errors.Is(err, ErrAppTooLarge) || ran {
 		t.Fatalf("err = %v, simctl ran = %v", err, ran)
+	}
+}
+
+func setMaxLinkSteps(t *testing.T, n int) {
+	t.Helper()
+	old := maxLinkSteps
+	maxLinkSteps = n
+	t.Cleanup(func() { maxLinkSteps = old })
+}
+
+// nestedPath is "d/d/.../d" with n levels.
+func nestedPath(n int) string {
+	return strings.TrimSuffix(strings.Repeat("d/", n), "/")
+}
+
+func TestUnpackIOSAppDepthCap(t *testing.T) {
+	file := func(n int) []zipEntry {
+		return []zipEntry{
+			{name: "Payload/A.app/Info.plist", body: "plist"},
+			{name: "Payload/A.app/" + nestedPath(n) + "/f", body: "x"},
+		}
+	}
+	// maxAppDepth components below the bundle root: the file counts as one.
+	if _, err := unpackNested(t, file(maxAppDepth-1)); err != nil {
+		t.Fatalf("%d deep: %v", maxAppDepth, err)
+	}
+	outer, err := unpackNested(t, file(maxAppDepth))
+	assertOnlyWork(t, outer)
+	if !errors.Is(err, ErrNotIOSApp) || !strings.Contains(err.Error(), "nested over") {
+		t.Fatalf("%d deep: err = %v, want ErrNotIOSApp nested over", maxAppDepth+1, err)
+	}
+	// A directory entry counts the same.
+	d := []zipEntry{
+		{name: "Payload/A.app/Info.plist", body: "plist"},
+		dir("Payload/A.app/" + nestedPath(maxAppDepth+1)),
+	}
+	if _, err := unpackNested(t, d); !errors.Is(err, ErrNotIOSApp) {
+		t.Fatalf("deep dir: err = %v", err)
+	}
+}
+
+func TestUnpackIOSAppLinkStepBudget(t *testing.T) {
+	// Each link goes down a chain of 8 directories, so each costs about 8
+	// steps and 12 of them cost about 100.
+	entries := []zipEntry{{name: "Payload/A.app/Info.plist", body: "plist"}}
+	for i := 1; i <= 8; i++ {
+		entries = append(entries, dir("Payload/A.app/"+nestedPath(i)))
+	}
+	for i := 0; i < 12; i++ {
+		entries = append(entries, link(fmt.Sprintf("Payload/A.app/l%d", i), nestedPath(8)))
+	}
+	if _, err := unpackNested(t, entries); err != nil {
+		t.Fatalf("default budget: %v", err)
+	}
+	setMaxLinkSteps(t, 50)
+	outer, err := unpackNested(t, entries)
+	assertOnlyWork(t, outer)
+	if !errors.Is(err, ErrNotIOSApp) || !strings.Contains(err.Error(), "too many components") {
+		t.Fatalf("err = %v, want ErrNotIOSApp too many components", err)
+	}
+}
+
+// A ".." after a file is ENOTDIR on the kernel, so the link dangles; it does
+// not climb to the bundle's parent.
+func TestUnpackIOSAppDotDotAfterFile(t *testing.T) {
+	_, err := unpackNested(t, []zipEntry{
+		{name: "Payload/A.app/Info.plist", body: "plist"},
+		link("Payload/A.app/a", "Info.plist/.."),
+		link("Payload/A.app/b", "a/.."),
+	})
+	if err != nil {
+		t.Fatalf("err = %v, want the links to dangle", err)
 	}
 }

@@ -158,6 +158,9 @@ func extract(rt *os.Root, zr *zip.ReadCloser, bundle, root string) error {
 			}
 			return fmt.Errorf("%w: %s collides with another entry", ErrNotIOSApp, f.Name)
 		}
+		if strings.Count(filepath.ToSlash(rel), "/") >= maxAppDepth {
+			return fmt.Errorf("%w: %s is nested over %d directories deep", ErrNotIOSApp, f.Name, maxAppDepth)
+		}
 		if err := unpackEntry(rt, f, root, rel, dirs, &left); err != nil {
 			return err
 		}
@@ -318,6 +321,15 @@ func ensureDir(rt *os.Root, p, entry string) error {
 // chain of aliases in a real bundle can pass.
 const maxLinkHops = 40
 
+// maxAppDepth is how many path components an entry may have below the bundle
+// root. Every os.Root call walks from the root, so a path's cost grows with
+// its depth; a real bundle is under a dozen deep.
+const maxAppDepth = 32
+
+// maxLinkSteps is the components all link resolutions in one unpack may
+// consume between them. A var so a test can shrink it.
+var maxLinkSteps = 100000
+
 // checkLinks resolves every link in the unpacked tree once all are in. The
 // name check on each link cannot see one that climbs back through other
 // links (d/up -> .., then x -> d/up/../..), so this does. A link to
@@ -325,6 +337,7 @@ const maxLinkHops = 40
 // its target, and a build may carry one that dangles. One that escapes, or
 // loops, is not.
 func checkLinks(rt *os.Root) error {
+	steps := maxLinkSteps
 	return fs.WalkDir(rt.FS(), ".", func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -332,11 +345,13 @@ func checkLinks(rt *os.Root) error {
 		if d.Type()&fs.ModeSymlink == 0 {
 			return nil
 		}
-		switch resolveLink(rt, p) {
+		switch resolveLink(rt, p, &steps) {
 		case linkLoops:
 			return fmt.Errorf("%w: link %s loops", ErrNotIOSApp, p)
 		case linkEscapes:
 			return fmt.Errorf("%w: link %s points out of the bundle", ErrNotIOSApp, p)
+		case linkTooLong:
+			return fmt.Errorf("%w: links in the bundle resolve through too many components", ErrNotIOSApp)
 		}
 		return nil
 	})
@@ -348,19 +363,25 @@ const (
 	linkInside linkResult = iota // resolves in the bundle, or to nothing
 	linkEscapes
 	linkLoops
+	linkTooLong // the unpack's steps are spent
 )
 
 // resolveLink follows the link at p, a slash path under rt, one component at
 // a time. cur holds the components resolved so far, all real directories or
 // files, so the Lstat of the next one never crosses a link and every ".."
 // is taken against where the path really is. A ".." with cur empty is above
-// the bundle.
-func resolveLink(rt *os.Root, p string) linkResult {
+// the bundle. Each component taken off the path spends one of *steps, which
+// the caller shares across every link, so a bundle cannot make the walk cost
+// more than maxLinkSteps os.Root calls in all.
+func resolveLink(rt *os.Root, p string, steps *int) linkResult {
 	todo := strings.Split(p, "/")
 	var cur []string
 	for hops := 0; len(todo) > 0; {
 		c := todo[0]
 		todo = todo[1:]
+		if *steps--; *steps < 0 {
+			return linkTooLong
+		}
 		switch c {
 		case "", ".":
 			continue
@@ -379,6 +400,9 @@ func resolveLink(rt *os.Root, p string) linkResult {
 		case err != nil:
 			return linkEscapes
 		case fi.Mode()&fs.ModeSymlink == 0:
+			if !fi.IsDir() {
+				return linkInside // a file has no "..", so the path dangles
+			}
 			cur = append(cur, c)
 			continue
 		}
