@@ -138,6 +138,10 @@ func (s *Simulator) logProcess(ctx context.Context, q target.LogcatQuery) (int, 
 func (s *Simulator) launchctlList(ctx context.Context) (string, error) {
 	out, err := exec.CommandContext(ctx, "xcrun", "simctl", "spawn", s.UDID(), "launchctl", "list").Output()
 	if err != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			// A killed process reports only "signal: killed".
+			return "", errors.New("launchctl list: timed out waiting for the simulator")
+		}
 		return "", fmt.Errorf("launchctl list: %w", err)
 	}
 	return string(out), nil
