@@ -138,6 +138,9 @@
     "GET /api/feedback one": {
       "$ref": "#/$defs/httpapi.Feedback"
     },
+    "GET /api/files ?list=1": {
+      "$ref": "#/$defs/httpapi.FilesListResponse"
+    },
     "GET /api/flags": {
       "$ref": "#/$defs/httpapi.FlagsResponse"
     },
@@ -1655,6 +1658,59 @@
       "required": [
         "to",
         "relay"
+      ],
+      "type": "object"
+    },
+    "httpapi.FilesEntry": {
+      "properties": {
+        "modified": {
+          "type": "integer"
+        },
+        "name": {
+          "type": "string"
+        },
+        "size": {
+          "type": "integer"
+        },
+        "type": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "type",
+        "size",
+        "modified"
+      ],
+      "type": "object"
+    },
+    "httpapi.FilesListResponse": {
+      "properties": {
+        "entries": {
+          "items": {
+            "$ref": "#/$defs/httpapi.FilesEntry"
+          },
+          "type": "array"
+        },
+        "path": {
+          "type": "string"
+        },
+        "skipped": {
+          "type": "integer"
+        },
+        "total": {
+          "type": "integer"
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "path",
+        "entries",
+        "total",
+        "truncated",
+        "skipped"
       ],
       "type": "object"
     },
