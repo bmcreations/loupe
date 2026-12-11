@@ -425,7 +425,7 @@ done`
 // argvLogStub is statStub that first writes each argument it was given to
 // log, one per line, and "NEWLINE" for any argument holding a newline.
 func argvLogStub(log string) string {
-	return "nl=$(echo; echo .); nl=${nl%.}; for a; do case $a in *\"$nl\"*) echo NEWLINE;; *) echo \"$a\";; esac; done >> " +
+	return "nl=$(echo; echo .); nl=${nl%.}; for a; do case $a in *\"$nl\"*) echo NEWLINE;; *) printf '%s\\n' \"$a\";; esac; done >> " +
 		shellQuote(log) + "\n" + statStub
 }
 
