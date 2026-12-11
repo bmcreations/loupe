@@ -1,9 +1,13 @@
 package ios
 
 import (
+	"context"
 	"errors"
 	"os"
+	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/bmcreations/loupe/internal/target"
 )
@@ -133,5 +137,156 @@ func TestPruneDropsOccludedNodesAndKeepsTheirChildren(t *testing.T) {
 	got := target.Prune(root)
 	if len(got) != 1 || len(got[0].Children) != 1 || got[0].Children[0].Text != "Camera" {
 		t.Fatalf("pruned = %+v", got[0].Children)
+	}
+}
+
+// inspectingSim is a booted simulator whose input goes to the fake simcap,
+// with no hit-test pass, and the directory the fake reads its ui-* files from.
+func inspectingSim(t *testing.T) (*Simulator, string, string) {
+	t.Helper()
+	bin, logPath := fakeSimcap(t)
+	s := &Simulator{}
+	s.inputOnce.Do(func() { s.in = &simInput{bin: bin, udid: "u"} })
+	t.Cleanup(s.in.close)
+	s.booted.Store(true)
+	no := false
+	s.hitCap = &no
+	return s, filepath.Dir(logPath), logPath
+}
+
+func uiRequests(t *testing.T, logPath string) int {
+	t.Helper()
+	n := 0
+	for _, c := range commands(t, logPath) {
+		if c == "ui" {
+			n++
+		}
+	}
+	return n
+}
+
+// shortFrontWait shortens the frontmost-app wait for one test.
+func shortFrontWait(t *testing.T, wait, every time.Duration) {
+	t.Helper()
+	oldWait, oldEvery := axFrontWait, axFrontRetryEvery
+	axFrontWait, axFrontRetryEvery = wait, every
+	t.Cleanup(func() { axFrontWait, axFrontRetryEvery = oldWait, oldEvery })
+}
+
+// TestInspectWaitsForAFrontmostApp: simcap's ui finds no app in front for a
+// moment after a launch (#224); the tree read waits for one.
+func TestInspectWaitsForAFrontmostApp(t *testing.T) {
+	shortFrontWait(t, 2*time.Second, 10*time.Millisecond)
+	s, dir, logPath := inspectingSim(t)
+	if err := os.WriteFile(filepath.Join(dir, "ui-refusals"), []byte("2"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ui, err := s.Inspect(context.Background())
+	if err != nil {
+		t.Fatalf("Inspect = %v, want the tree once an app is in front", err)
+	}
+	if ui.Root == nil || ui.Root.Text != "Settings" {
+		t.Fatalf("root = %+v, want the Settings tree", ui.Root)
+	}
+	if n := uiRequests(t, logPath); n != 3 {
+		t.Errorf("ui requests = %d, want 3 (two refusals, then the tree)", n)
+	}
+}
+
+func TestInspectGivesUpWithoutAFrontmostApp(t *testing.T) {
+	shortFrontWait(t, 200*time.Millisecond, 50*time.Millisecond)
+	s, dir, _ := inspectingSim(t)
+	if err := os.WriteFile(filepath.Join(dir, "ui-refusals"), []byte("1000"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	helper := startedHelper(t, s)
+	_, err := s.Inspect(context.Background())
+	if startedHelper(t, s) != helper {
+		t.Error("a plain give-up stopped the input helper")
+	}
+	if !errors.Is(err, errAXNoFrontmost) || !errors.Is(err, target.ErrNoFrontmostApp) {
+		t.Fatalf("Inspect = %v, want the no-frontmost sentinel", err)
+	}
+	if !strings.Contains(err.Error(), "retry in a few seconds") {
+		t.Errorf("error %q does not say to retry", err)
+	}
+	if !strings.Contains(err.Error(), "If it keeps failing") {
+		t.Errorf("error %q promises a retry always works", err)
+	}
+}
+
+// startedHelper starts the simulator's input helper, if it is not running,
+// and returns its process.
+func startedHelper(t *testing.T, s *Simulator) *simInputProc {
+	t.Helper()
+	if _, _, err := s.ScreenSize(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	s.in.mu.Lock()
+	defer s.in.mu.Unlock()
+	return s.in.proc
+}
+
+// A read that starts inside the wait and answers slowly is cut off when the
+// wait ends, not left to run for the helper's own timeout.
+func TestInspectBoundsASlowReadByTheWait(t *testing.T) {
+	const wait = 300 * time.Millisecond
+	shortFrontWait(t, wait, 10*time.Millisecond)
+	s, dir, _ := inspectingSim(t)
+	for name, v := range map[string]string{"ui-refusals": "2", "ui-sleep": "3"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(v), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	startedHelper(t, s)
+	began := time.Now()
+	_, err := s.Inspect(context.Background())
+	took := time.Since(began)
+	if !errors.Is(err, errAXNoFrontmost) || !strings.Contains(err.Error(), "retry in a few seconds") {
+		t.Fatalf("Inspect = %v, want the no-frontmost give-up", err)
+	}
+	if took > wait+500*time.Millisecond {
+		t.Errorf("Inspect took %v, past the %v wait", took, wait)
+	}
+}
+
+func TestInspectStopsWaitingWithItsContext(t *testing.T) {
+	const every = 20 * time.Millisecond
+	shortFrontWait(t, 5*time.Second, every)
+	s, dir, _ := inspectingSim(t)
+	if err := os.WriteFile(filepath.Join(dir, "ui-refusals"), []byte("1000"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Start the helper first, so its process start is not charged to the
+	// context below.
+	if _, _, err := s.ScreenSize(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	const budget = 150 * time.Millisecond
+	ctx, cancel := context.WithTimeout(context.Background(), budget)
+	defer cancel()
+	began := time.Now()
+	_, err := s.Inspect(ctx)
+	took := time.Since(began)
+	if !errors.Is(err, errAXNoFrontmost) {
+		t.Fatalf("Inspect = %v, want the no-frontmost sentinel", err)
+	}
+	if took > budget+every+50*time.Millisecond {
+		t.Errorf("Inspect took %v, past its context's %v plus one interval", took, budget)
+	}
+}
+
+func TestInspectReturnsAnyOtherRefusalAtOnce(t *testing.T) {
+	shortFrontWait(t, 2*time.Second, 10*time.Millisecond)
+	s, dir, logPath := inspectingSim(t)
+	if err := os.WriteFile(filepath.Join(dir, "ui-error"), []byte("no accessibility"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, err := s.Inspect(context.Background())
+	if err == nil || errors.Is(err, errAXNoFrontmost) || !strings.Contains(err.Error(), "no accessibility") {
+		t.Fatalf("Inspect = %v, want simcap's own refusal", err)
+	}
+	if n := uiRequests(t, logPath); n != 1 {
+		t.Errorf("ui requests = %d, want 1", n)
 	}
 }

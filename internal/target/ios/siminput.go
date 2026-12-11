@@ -432,6 +432,10 @@ func (in *simInput) send(ctx context.Context, budget time.Duration, line string)
 			if why, ok := strings.CutPrefix(rest, "undelivered: "); ok {
 				return "", fmt.Errorf("%w: %s", errUndeliveredReply, why)
 			}
+			// simcap's own words, from ax.swift: see errAXNoFrontmost.
+			if rest == errAXNoFrontmost.Error() {
+				return "", errAXNoFrontmost
+			}
 			return "", errors.New(rest)
 		}
 		if reply == "ok" {

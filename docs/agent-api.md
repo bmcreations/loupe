@@ -32,6 +32,7 @@ Common refusals on routes that change a device:
 | 409 | `handsOff` | The target is marked off limits. No retry time. |
 | 409 | `interrupted` | A person sent an interrupt flag the agent has not read ([flags.md](flags.md)). |
 | 503 | `claimLockBusy` | `POST` or `DELETE /api/claims`, or the holder's boot: another loupe server on the Mac held the claims lock for 5 seconds. Nothing changed. Has a `Retry-After` header. Retry. |
+| 503 | none | A tree read (`/api/ui`, `match`, `expect`, `scroll`) on a simulator found no app in front for 3 seconds: an app is still launching or SpringBoard is restarting. `Retry-After: 2`. Retry. |
 
 ## Routes
 

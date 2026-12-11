@@ -7,11 +7,27 @@ import (
 	"os/exec"
 	"strings"
 	"time"
+
+	"github.com/bmcreations/loupe/internal/target"
 )
 
 // errAXNoFrame is a tree whose root came back with no frame: an app with no
 // accessibility loaded, or one still coming up.
 var errAXNoFrame = errors.New("accessibility root has no frame")
+
+// errAXNoFrontmost is simcap's `ui` finding no app in front (simcap's
+// ax.swift throws "no frontmost application"): just after `simctl launch`
+// returns, or while SpringBoard restarts. The reply parse maps simcap's exact
+// text to it, so a change to that text in simcap turns the wait in Inspect
+// off without a test here failing.
+var errAXNoFrontmost = target.ErrNoFrontmostApp
+
+// axFrontWait is how long Inspect waits for an app to come to the front,
+// asking every axFrontRetryEvery. Variables so tests shorten them.
+var (
+	axFrontWait       = 3 * time.Second
+	axFrontRetryEvery = 200 * time.Millisecond
+)
 
 // axPrefs are the com.apple.Accessibility keys that make apps on a simulator
 // load accessibility. An XCUITest run sets them and turns them off again

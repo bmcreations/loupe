@@ -114,6 +114,11 @@ type Inspector interface {
 // logcat read it is a bare "exit status 137:".
 var ErrUIAutomationBusy = errors.New("another UiAutomation client (e.g. Maestro) holds this device")
 
+// ErrNoFrontmostApp is a tree read that found no app in front: on a
+// simulator, just after a launch or while SpringBoard restarts. It passes on
+// its own, so the HTTP API answers 503 with Retry-After.
+var ErrNoFrontmostApp = errors.New("no frontmost application")
+
 // xmlHierarchy and xmlNode mirror uiautomator's output. Every attribute is a
 // string there, including the booleans.
 type xmlHierarchy struct {

@@ -2564,3 +2564,51 @@ func TestAgentTextKeepsFixedNoSessionAndNeedsTapWords(t *testing.T) {
 		}
 	}
 }
+
+// TestUIWithNoFrontmostAppIs503: a simulator that still has no app in front
+// after its wait (#224) passes on its own, so the caller gets 503 and
+// Retry-After rather than the 502 of a broken device.
+func TestUIWithNoFrontmostAppIs503(t *testing.T) {
+	m := NewManager(target.Options{})
+	m.Register(&fakeInspectorTarget{id: "dev1", inspectErr: fmt.Errorf(
+		"accessibility dump: %w after 3s: an app is still launching or SpringBoard is restarting; retry in a few seconds",
+		target.ErrNoFrontmostApp)})
+	s := &Server{mgr: m}
+
+	w := httptest.NewRecorder()
+	s.handleUI(w, httptest.NewRequest(http.MethodGet, "/api/ui?target=dev1", nil))
+
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want 503: %s", w.Code, w.Body.String())
+	}
+	if got := w.Header().Get("Retry-After"); got != "2" {
+		t.Errorf("Retry-After = %q, want 2", got)
+	}
+	var resp ErrorResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp.Code != "" || !strings.Contains(resp.Error, "retry in a few seconds") {
+		t.Errorf("body = %+v, want the error text and no code", resp)
+	}
+}
+
+// TestInspectErrorStatus pins the one mapping every tree reader uses.
+func TestInspectErrorStatus(t *testing.T) {
+	for _, tc := range []struct {
+		err   error
+		want  int
+		retry string
+	}{
+		{fmt.Errorf("x: %w", target.ErrNoFrontmostApp), http.StatusServiceUnavailable, "2"},
+		{fmt.Errorf("x: %w", target.ErrUIAutomationBusy), http.StatusConflict, ""},
+		{errors.New("exit status 1"), http.StatusBadGateway, ""},
+	} {
+		w := httptest.NewRecorder()
+		writeInspectError(w, tc.err)
+		if w.Code != tc.want || w.Header().Get("Retry-After") != tc.retry {
+			t.Errorf("%v: status %d, Retry-After %q; want %d, %q",
+				tc.err, w.Code, w.Header().Get("Retry-After"), tc.want, tc.retry)
+		}
+	}
+}
