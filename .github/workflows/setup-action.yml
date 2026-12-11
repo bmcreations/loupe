@@ -55,6 +55,8 @@ jobs:
         with:
           version: ${{ matrix.version }}
           live: ${{ matrix.leg == 'emulator' && 'cloudflare' || 'none' }}
+          cloudflare-token: ${{ matrix.leg == 'emulator' && secrets.CLOUDFLARE_TUNNEL_TOKEN || '' }}
+          cloudflare-url: ${{ matrix.leg == 'emulator' && 'https://ci-loupe.bl1p.dev' || '' }}
 
       - name: target is the expected kind
         env:
@@ -83,7 +85,7 @@ jobs:
         run: |
           set -euo pipefail
           case "$VIEWER_URL" in
-            https://*.trycloudflare.com/?target=avd:*) echo "viewer-url $VIEWER_URL" ;;
+            https://*/?target=avd:*) echo "viewer-url $VIEWER_URL" ;;
             *) echo "::error::unexpected viewer-url: $VIEWER_URL"; exit 1 ;;
           esac
           BASE="${VIEWER_URL%%\?*}"
