@@ -16,8 +16,9 @@ import { model as paneHeaderModel, mount as mountPaneHeader } from './paneheader
 import { showToast } from './toast.js';
 import { createRotator, closedExhausted, MSG_ROTATE } from './rotate.js';
 import {
-  answerOrder, contentTurnFor, frameNeedsRecheck, frameSuitsStream, frameWantedFrom, orientationOf,
-  turnedArt, turnedBox, turnedPlacement, turnPoint, unturnPoint, unturnVector, withTimeout,
+  answerOrder, clearsFrameOnFailure, contentTurnFor, frameNeedsRecheck, frameSuitsStream, frameWantedFrom, orientationOf,
+  turnAnswerAction, turnedArt, turnedBox, turnedPlacement, turnPoint, unturnPoint, unturnVector,
+  withTimeout,
 } from './orientation.js';
 import { fitStage, placeArt, gridCells } from './layout.js';
 import { mount as mountSheet, HARDWARE_KEYS } from './sheet.js';
@@ -1575,25 +1576,31 @@ function paintConnection() {
 // decoration; the one thing input reads from /api/frame is a simulator's
 // contentRotation, which turns the pointer mapping.
 
-// How long one /api/frame may take before it is given up on. It is one
-// dumpsys or one simcap orient get, well under a second when it answers.
+// How long a simulator's /api/frame may take before it is given up on: one
+// simcap orient get, well under a second when it answers. Only a simulator's
+// ask has a limit, because only its turn recheck runs whatever the bezel
+// does, and a hung ask would hold that recheck busy. Android's ask waits as
+// long as it always has.
 const FRAME_TIMEOUT_MS = 5000;
 
 async function loadFrame(targetId) {
-  return withTimeout(async (signal) => {
-    const res = await fetch(`/api/frame?target=${encodeURIComponent(targetId || '')}`, { signal });
+  const ask = async (signal) => {
+    const res = await fetch(`/api/frame?target=${encodeURIComponent(targetId || '')}`, signal ? { signal } : undefined);
     if (!res.ok) throw new Error(`frame: ${res.status}`);
     return res.json();
-  }, FRAME_TIMEOUT_MS);
+  };
+  return isSim(targetId) ? withTimeout(ask, FRAME_TIMEOUT_MS) : ask();
 }
 
-// frameAsk numbers an /api/frame ask on pane p, so its answer can be checked
-// with frameAnswerFresh before it is drawn (answerOrder).
+// frameAsk numbers an /api/frame ask on pane p (answerOrder). frameAnswerTake
+// records its answer and says whether it is the newest; frameAnswerNewer asks
+// the same of a failure without recording it.
 function frameAsk(p) {
   if (!p.frameAnswers) p.frameAnswers = answerOrder();
   return p.frameAnswers.issue();
 }
-const frameAnswerFresh = (p, n) => p.frameAnswers.take(n);
+const frameAnswerTake = (p, n) => p.frameAnswers.take(n);
+const frameAnswerNewer = (p, n) => p.frameAnswers.fresh(n);
 
 // showFrameParts is the one place the bezel is shown or hidden, because
 // fitScreen decides that per frame now: applyFrame loads the art, and whether
@@ -1672,7 +1679,7 @@ async function refreshFrame(p, tries = 0) {
     // The target can change while the fetch is in flight, and drawing a
     // Pixel's bezel around an Acme One is worse than drawing none.
     if (!state.frameWanted || p.targetId !== want) return;
-    if (!frameAnswerFresh(p, n)) return;
+    if (!frameAnswerTake(p, n)) return;
     p.frameFor = shape(want, frame.display.width, frame.display.height);
     applyFrame(p, frame);
     report({ event: 'frame', source: frame.source, w: frame.width, h: frame.height, rotation: frame.rotation || 0 });
@@ -1684,8 +1691,10 @@ async function refreshFrame(p, tries = 0) {
     // Synthetic has no device behind it and answers 501, which is the ordinary
     // case rather than a failure worth an overlay.
     report({ event: 'frame-unavailable', err: String((err && err.message) || err) });
-    // A later ask already drew its answer: this failure is older than it.
-    if (!frameAnswerFresh(p, n)) return;
+    // Not for another target than the one asked about, not once a later
+    // answer is drawn, and not on a timeout, which keeps what is drawn. A
+    // failure is not recorded as an answer, so an older success still lands.
+    if (!clearsFrameOnFailure({ sameTarget: p.targetId === want, fresh: frameAnswerNewer(p, n), err })) return;
     p.frameFor = null;
     clearFrame(p);
   }
@@ -1725,12 +1734,14 @@ async function recheckFrame(p) {
   try {
     const frame = await loadFrame(want);
     if (!state.frameWanted || p.targetId !== want || p.frame !== had) return;
+    // Recorded before the shortcuts below: an answer that changes nothing is
+    // still the newest, and an older one must not land after it.
+    if (!frameAnswerTake(p, n)) return;
     if ((frame.rotation || 0) === (had.rotation || 0)) return;
     // Mid-fold an iPhone Duo answers for its other panel for a moment. Taking
     // that answer here left the inner panel with no bezel, for good: an
     // unsuited frame is not rechecked.
     if (!frameSuitsStream(frame, e.canvas.width, e.canvas.height)) return;
-    if (!frameAnswerFresh(p, n)) return;
     p.frameFor = frameShape(want, frame.display.width, frame.display.height);
     applyFrame(p, frame);
     report({ event: 'frame', source: frame.source, w: frame.width, h: frame.height, rotation: frame.rotation || 0, via: 'recheck' });
@@ -1745,7 +1756,7 @@ setInterval(() => panes.each((p) => { recheckFrame(p); recheckTurn(p); }), 3000)
 // the bezel is shown, because the picture is sideways without it either way.
 // With the bezel on, applyFrame takes it from the frame it draws; these cover
 // the bezel being off and a turn that changes nothing the stream carries.
-const isSim = (id) => /^sim:/.test(String(id || ''));
+function isSim(id) { return /^sim:/.test(String(id || '')); }
 
 function setContentTurn(p, q) {
   if ((p.contentTurn || 0) === q) return;
@@ -1762,7 +1773,7 @@ async function refreshTurn(p) {
   const n = frameAsk(p);
   try {
     const frame = await loadFrame(want);
-    if (p.targetId !== want || !frameAnswerFresh(p, n)) return;
+    if (p.targetId !== want || !frameAnswerTake(p, n)) return;
     setContentTurn(p, contentTurnFor(frame, want));
   } catch (_) {}
 }
@@ -1780,6 +1791,8 @@ function onRotateEvent(p, ev) {
 // recheckTurn catches a simulator turned some other way than through loupe
 // (Simulator.app's own rotate), which publishes nothing. One /api/frame every
 // few seconds per visible simulator pane; a failed ask keeps the turn drawn.
+// It also draws the bezel when none is drawn yet and one is wanted, which is
+// the retry for a first ask that timed out.
 async function recheckTurn(p) {
   if (document.hidden || !isSim(p.targetId)) return;
   const want = p.targetId;
@@ -1793,9 +1806,16 @@ async function recheckTurn(p) {
     const frame = await loadFrame(want);
     if (p.targetId !== want) return;
     const q = contentTurnFor(frame, want);
-    if (q === (p.contentTurn || 0)) return;
-    if (!frameAnswerFresh(p, n)) return;
-    if (state.frameWanted && frameSuitsStream(frame, p.els.canvas.width, p.els.canvas.height)) {
+    const act = turnAnswerAction({
+      newest: frameAnswerTake(p, n),
+      q,
+      current: p.contentTurn || 0,
+      frameWanted: state.frameWanted,
+      hasFrame: !!p.frame,
+      suits: frameSuitsStream(frame, p.els.canvas.width, p.els.canvas.height),
+    });
+    if (act === 'drop' || act === 'none') return;
+    if (act === 'frame') {
       p.frameFor = frameShape(want, frame.display.width, frame.display.height);
       applyFrame(p, frame);
       report({ event: 'frame', source: frame.source, w: frame.width, h: frame.height, rotation: frame.rotation || 0, via: 'turn' });

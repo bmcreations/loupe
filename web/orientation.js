@@ -189,14 +189,18 @@ export function turnedPlacement(q, boxW, boxH, left, top, inner = '') {
 // all ask /api/frame on their own, and their answers can come back in any
 // order: a poll sent before a rotate, answering after the rotate's refresh
 // was drawn, would put the old turn and the old pointer mapping back. Each
-// ask takes a number from issue(); take(n) says whether its answer may be
-// drawn, which it may unless an answer to a later ask was drawn already. A
-// later ask that fails or is dropped does not hold an earlier answer back.
+// ask takes a number from issue(). take(n) records an answer and says whether
+// it is the newest yet; take it before deciding the answer changes nothing,
+// because an answer that matches what is drawn is still the newest word on
+// the device, and an older ask answering after it must be dropped. fresh(n)
+// asks the same without recording, for a failure: a later ask that fails does
+// not hold an earlier answer back.
 export function answerOrder() {
   let issued = 0;
   let drawn = 0;
   return {
     issue: () => ++issued,
+    fresh: (n) => n > drawn,
     take(n) {
       if (n <= drawn) return false;
       drawn = n;
@@ -205,12 +209,42 @@ export function answerOrder() {
   };
 }
 
+// turnAnswerAction decides what the turn recheck does with a simulator's
+// /api/frame answer, once take() has said whether it is the newest:
+//   'drop'  an older answer than one already recorded;
+//   'frame' draw the frame, which carries the turn: the bezel is wanted, the
+//           frame suits the stream, and either the turn changed or no frame
+//           is drawn yet (a first load that timed out is retried here);
+//   'turn'  set the turn alone: the bezel is off or the frame does not suit;
+//   'none'  the answer matches what is drawn.
+export function turnAnswerAction({ newest, q, current, frameWanted, hasFrame, suits }) {
+  if (!newest) return 'drop';
+  if (frameWanted && suits && (!hasFrame || q !== current)) return 'frame';
+  if (q === current) return 'none';
+  return 'turn';
+}
+
+// clearsFrameOnFailure says whether a failed /api/frame ask clears the pane's
+// frame. Not when the pane shows another target now (the failure is the old
+// target's), not when an answer to a later ask was drawn, and not on a
+// timeout: a slow answer says nothing about the frame already drawn, and the
+// next recheck asks again.
+export function clearsFrameOnFailure({ sameTarget, fresh, err }) {
+  return sameTarget && fresh && !isTimeout(err);
+}
+
+export const isTimeout = (err) => !!err && err.name === 'TimeoutError';
+
 // withTimeout runs run(signal) and aborts it after ms, so a fetch that never
 // answers rejects instead of holding a busy flag set for good. The timer is
 // cleared however run ends.
 export async function withTimeout(run, ms) {
   const ctl = new AbortController();
-  const timer = setTimeout(() => ctl.abort(new Error(`timed out after ${ms}ms`)), ms);
+  const timer = setTimeout(() => {
+    const err = new Error(`timed out after ${ms}ms`);
+    err.name = 'TimeoutError';
+    ctl.abort(err);
+  }, ms);
   try {
     return await run(ctl.signal);
   } finally {

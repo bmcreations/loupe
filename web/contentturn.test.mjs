@@ -11,8 +11,8 @@
 import assert from 'node:assert/strict';
 
 const {
-  answerOrder, contentTurnFor, turnPoint, unturnPoint, unturnVector, turnedBox, turnedPlacement,
-  turnedArt, withTimeout,
+  answerOrder, clearsFrameOnFailure, contentTurnFor, isTimeout, turnAnswerAction, turnPoint,
+  unturnPoint, unturnVector, turnedBox, turnedPlacement, turnedArt, withTimeout,
 } = await import('./orientation.js');
 
 let failures = 0;
@@ -236,6 +236,64 @@ test('answerOrder: one answer is drawn once', () => {
   assert.equal(o.take(a), false);
 });
 
+// Review round 2, case 1: the turn drawn is 0, an older ask caught the
+// simulator at 1, a newer ask answers 0 first. The newer answer changes
+// nothing, but it is recorded, so the older one is dropped when it lands.
+test('a newer answer that matches the turn drawn still drops an older one', () => {
+  const o = answerOrder();
+  const older = o.issue();
+  const newer = o.issue();
+  const base = { current: 0, frameWanted: false, hasFrame: false, suits: false };
+  assert.equal(turnAnswerAction({ ...base, newest: o.take(newer), q: 0 }), 'none');
+  assert.equal(turnAnswerAction({ ...base, newest: o.take(older), q: 1 }), 'drop');
+});
+
+test('turnAnswerAction: a changed turn with the bezel off sets the turn alone', () => {
+  assert.equal(turnAnswerAction({ newest: true, q: 3, current: 0, frameWanted: false, hasFrame: false, suits: true }), 'turn');
+  assert.equal(turnAnswerAction({ newest: true, q: 3, current: 0, frameWanted: true, hasFrame: true, suits: false }), 'turn');
+});
+
+test('turnAnswerAction: a changed turn with a suited bezel wanted draws the frame', () => {
+  assert.equal(turnAnswerAction({ newest: true, q: 1, current: 0, frameWanted: true, hasFrame: true, suits: true }), 'frame');
+});
+
+test('turnAnswerAction: no frame drawn yet and one wanted retries it at the same turn', () => {
+  assert.equal(turnAnswerAction({ newest: true, q: 0, current: 0, frameWanted: true, hasFrame: false, suits: true }), 'frame');
+  assert.equal(turnAnswerAction({ newest: true, q: 0, current: 0, frameWanted: true, hasFrame: true, suits: true }), 'none');
+});
+
+// Case 2: an older ask succeeds after a newer one failed. The failure is not
+// recorded, so the success is still the newest drawn.
+test('a failure is not recorded: an older success still lands after it', () => {
+  const o = answerOrder();
+  const older = o.issue();
+  const newer = o.issue();
+  assert.equal(o.fresh(newer), true);
+  assert.equal(o.fresh(newer), true, 'fresh does not record');
+  assert.equal(o.take(older), true);
+});
+
+test('clearsFrameOnFailure: a failure for the target shown, newest, clears', () => {
+  assert.equal(clearsFrameOnFailure({ sameTarget: true, fresh: true, err: new Error('frame: 501') }), true);
+});
+
+test('clearsFrameOnFailure: a failure for sim A after retargeting to B leaves B alone', () => {
+  assert.equal(clearsFrameOnFailure({ sameTarget: false, fresh: true, err: new Error('frame: 500') }), false);
+});
+
+test('clearsFrameOnFailure: a failure older than a drawn answer leaves it alone', () => {
+  assert.equal(clearsFrameOnFailure({ sameTarget: true, fresh: false, err: new Error('frame: 500') }), false);
+});
+
+test('clearsFrameOnFailure: a timeout keeps what is drawn', () => {
+  const err = new Error('timed out after 5000ms');
+  err.name = 'TimeoutError';
+  assert.equal(isTimeout(err), true);
+  assert.equal(clearsFrameOnFailure({ sameTarget: true, fresh: true, err }), false);
+  assert.equal(isTimeout(new Error('frame: 501')), false);
+  assert.equal(isTimeout(undefined), false);
+});
+
 // Async: withTimeout is what lets a recheck's busy flag clear when the server
 // never answers.
 async function atest(name, fn) {
@@ -251,7 +309,7 @@ const hang = (signal) => new Promise((_, reject) => {
 
 await atest('withTimeout rejects a run that never answers, by aborting its signal', async () => {
   const t0 = Date.now();
-  await assert.rejects(withTimeout(hang, 30), /timed out after 30ms/);
+  await assert.rejects(withTimeout(hang, 30), (err) => isTimeout(err) && /timed out after 30ms/.test(err.message));
   assert.ok(Date.now() - t0 < 1000);
 });
 
