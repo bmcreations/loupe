@@ -363,23 +363,37 @@ const maxListOutput = 8 << 20
 var errListingIncomplete = errors.New("listing incomplete")
 
 // listProbe lists the folder dir, one level, after the same cd and pwd -P
-// check as a folder pull. The globs are expanded once. Builtins count the
-// entries (n) and the names holding a newline (s), and drop those names
+// check as a folder pull. Each of the three globs is expanded once, into
+// the front of the arguments. A glob that matches nothing stays one literal
+// argument, so when a glob adds exactly one name the shell checks the name
+// exists and drops it if not; a file really called "*" is kept, and one
+// made after the check is left out, so no argument reaches stat unless the
+// shell found it. Builtins then count the entries (n) and the names holding
+// a newline (s, for those still there; k, for any), and drop those names
 // before stat runs, so each stat line is exactly one entry and a name
-// cannot print a line that passes for another. The arguments rebuild only
-// when s is not 0; rebuilding is quadratic in the shell. stat's exit
-// status says nothing here (a glob that matches nothing stays literal and
-// fails), so Go requires one LOUPE_ENT line per counted entry. stat uses
-// lstat, so a symlink is reported as one and not followed. %n is last so a
-// name holding "|" still parses. nl is made by echo, so the script holds no
-// newline of its own. Nothing in the script is secret.
+// cannot print a line that passes for another. Each argument prints at
+// most one line, so a count that matches the lines means every counted
+// entry was printed. The arguments rebuild only when k is not 0; rebuilding
+// is quadratic in the shell. stat's exit status says nothing here (a name
+// removed since the count fails it), so Go requires one LOUPE_ENT line per
+// counted entry. stat uses lstat, so a symlink is reported as one and not
+// followed. %n is last so a name holding "|" still parses. nl is made by
+// echo, so the script holds no newline of its own. Nothing in the script
+// is secret.
 func listProbe(dir string) string {
 	q := shellQuote(dir)
+	// Reverse order: each glob goes in front, so its new names are $1..
+	// and a lone one is $1.
+	var globs string
+	for _, g := range []string{"..?*", ".[!.]*", "*"} {
+		globs += "b=$#; set -- " + g + " \"$@\"; " +
+			"{ [ $(($#-b)) -ne 1 ] || [ -e \"$1\" ] || [ -L \"$1\" ]; } || shift; "
+	}
 	return "cd -- " + q + " 2>/dev/null && [ \"$(pwd -P)\" = " + q + " ] && { " +
-		"nl=$(echo; echo .); nl=${nl%.}; n=0; s=0; set -- * .[!.]* ..?*; " +
-		"for f; do case $f in *\"$nl\"*) s=$((s+1)); continue;; esac; " +
+		"nl=$(echo; echo .); nl=${nl%.}; n=0; s=0; k=0; " + globs +
+		"for f; do case $f in *\"$nl\"*) k=1; { [ -e \"$f\" ] || [ -L \"$f\" ]; } && s=$((s+1)); continue;; esac; " +
 		"{ [ -e \"$f\" ] || [ -L \"$f\" ]; } && n=$((n+1)); done; " +
-		"[ $s -eq 0 ] || for f; do shift; case $f in *\"$nl\"*) ;; *) set -- \"$@\" \"$f\";; esac; done; " +
+		"[ $k -eq 0 ] || for f; do shift; case $f in *\"$nl\"*) ;; *) set -- \"$@\" \"$f\";; esac; done; " +
 		"stat -c '" + listEnt + "%F|%s|%Y|%n' -- \"$@\" 2>/dev/null; " +
 		"echo \"" + listEnd + "$n|$s\"; }"
 }

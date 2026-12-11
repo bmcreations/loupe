@@ -429,6 +429,18 @@ func argvLogStub(log string) string {
 		shellQuote(log) + "\n" + statStub
 }
 
+// listShells is the shells a listing is tried under: sh, and any of the
+// others found here.
+func listShells() []string {
+	shells := []string{"sh"}
+	for _, sh := range []string{"/bin/dash", "/bin/bash", "/bin/mksh", "/system/bin/sh"} {
+		if _, err := os.Stat(sh); err == nil {
+			shells = append(shells, sh)
+		}
+	}
+	return shells
+}
+
 // runListProbe runs listProbe(dir) under shell with bin first on PATH.
 func runListProbe(t *testing.T, shell, bin, dir string) string {
 	t.Helper()
@@ -505,13 +517,7 @@ func TestListProbeRealShell(t *testing.T) {
 				t.Skipf("this filesystem refuses %q: %v", name, err)
 			}
 		}
-		shells := []string{"sh"}
-		for _, sh := range []string{"/bin/dash", "/bin/bash", "/bin/mksh", "/system/bin/sh"} {
-			if _, err := os.Stat(sh); err == nil {
-				shells = append(shells, sh)
-			}
-		}
-		for _, shell := range shells {
+		for _, shell := range listShells() {
 			logBin := t.TempDir()
 			log := filepath.Join(t.TempDir(), "argv")
 			writeStub(t, logBin, "stat", argvLogStub(log))
@@ -564,6 +570,125 @@ func TestListProbeRealShell(t *testing.T) {
 		out, _ := execRealScript(rmBin, listProbe(gone))
 		if _, err := parseListing(out); !errors.Is(err, errListingIncomplete) {
 			t.Fatalf("parseListing = %v; want incomplete\n%s", err, out)
+		}
+	})
+	// A glob that matches nothing stays a literal argument. It reaches stat
+	// only if the shell found a file of that name, so a file called * made
+	// after that check cannot stand in for an entry that vanished.
+	t.Run("an unmatched glob is not given to stat", func(t *testing.T) {
+		for _, shell := range listShells() {
+			for _, tc := range []struct {
+				name  string
+				files []string
+				want  []string
+			}{
+				{"empty", nil, nil},
+				{"no dotfiles", []string{"a"}, []string{"a"}},
+				{"only dotfiles", []string{".d"}, []string{".d"}},
+				{"only ..x", []string{"..x"}, []string{"..x"}},
+			} {
+				d, err := filepath.EvalSymlinks(t.TempDir())
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, f := range tc.files {
+					os.WriteFile(filepath.Join(d, f), nil, 0o644)
+				}
+				logBin := t.TempDir()
+				log := filepath.Join(t.TempDir(), "argv")
+				writeStub(t, logBin, "stat", argvLogStub(log))
+				l, err := parseListing(runListProbe(t, shell, logBin, d))
+				if err != nil {
+					t.Fatalf("%s %s: parseListing: %v", shell, tc.name, err)
+				}
+				var got []string
+				for _, e := range l.Entries {
+					got = append(got, e.Name)
+				}
+				if fmt.Sprint(got) != fmt.Sprint(tc.want) {
+					t.Errorf("%s %s: listed %q, want %q", shell, tc.name, got, tc.want)
+				}
+				argv, _ := os.ReadFile(log)
+				if n := strings.Count(string(argv), "\n"); n != 3+len(tc.want) {
+					t.Errorf("%s %s: stat got %d arguments, want 3 and %d names:\n%s", shell, tc.name, n, len(tc.want), argv)
+				}
+			}
+		}
+	})
+	// Go refuses a name with a glob character, so these show up as skipped;
+	// the count still has to match what stat printed.
+	t.Run("files named like globs reach stat", func(t *testing.T) {
+		for _, shell := range listShells() {
+			for _, names := range [][]string{
+				{"*"}, {".[!.]*"}, {"..?*"}, {"*", "a"}, {"*", ".*", "..?*", ".[!.]*"},
+			} {
+				d, err := filepath.EvalSymlinks(t.TempDir())
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, f := range names {
+					if err := os.WriteFile(filepath.Join(d, f), nil, 0o644); err != nil {
+						t.Skipf("this filesystem refuses %q: %v", f, err)
+					}
+				}
+				bin := t.TempDir()
+				writeStub(t, bin, "stat", statStub)
+				out := runListProbe(t, shell, bin, d)
+				l, err := parseListing(out)
+				if err != nil {
+					t.Fatalf("%s %q: parseListing: %v\n%s", shell, names, err, out)
+				}
+				for _, f := range names {
+					if !strings.Contains(out, "|2|"+f+"\n") {
+						t.Errorf("%s %q: stat printed no line for %q:\n%s", shell, names, f, out)
+					}
+				}
+				if l.Skipped != len(names)-len(l.Entries) {
+					t.Errorf("%s %q: %d listed, %d skipped; want every name accounted for", shell, names, len(l.Entries), l.Skipped)
+				}
+			}
+		}
+	})
+	// A file named * made after the shell saw no such file stays out of the
+	// listing, and it cannot take the place of an entry removed in the same
+	// moment: the count fails, as it does for any entry removed after it.
+	t.Run("a file named * made mid-listing", func(t *testing.T) {
+		for _, shell := range listShells() {
+			d, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, f := range []string{".d", ".e"} {
+				os.WriteFile(filepath.Join(d, f), nil, 0o644)
+			}
+			bin := t.TempDir()
+			writeStub(t, bin, "stat", ": > "+shellQuote(filepath.Join(d, "*"))+"\n"+statStub)
+			out := runListProbe(t, shell, bin, d)
+			l, err := parseListing(out)
+			if err != nil {
+				t.Fatalf("%s: parseListing: %v\n%s", shell, err, out)
+			}
+			if len(l.Entries) != 2 || l.Entries[0].Name != ".d" || l.Entries[1].Name != ".e" {
+				t.Errorf("%s: entries = %+v; want .d and .e, not *", shell, l.Entries)
+			}
+		}
+	})
+	t.Run("a file named * made as an entry is removed", func(t *testing.T) {
+		for _, shell := range listShells() {
+			d, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, f := range []string{".d", ".e"} {
+				os.WriteFile(filepath.Join(d, f), nil, 0o644)
+			}
+			bin := t.TempDir()
+			writeStub(t, bin, "stat", "rm -f "+shellQuote(filepath.Join(d, ".e"))+"; : > "+
+				shellQuote(filepath.Join(d, "*"))+"\n"+statStub)
+			out := runListProbe(t, shell, bin, d)
+			if _, err := parseListing(out); !errors.Is(err, errListingIncomplete) {
+				t.Fatalf("%s: parseListing = %v; want incomplete\n%s", shell, err, out)
+			}
 		}
 	})
 	t.Run("stat that cannot run", func(t *testing.T) {

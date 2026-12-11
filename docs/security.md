@@ -90,12 +90,16 @@ the server.
   that file already. A listing holds no secret: the shell keeps names with
   a newline in them away from `stat`, so each line `stat` prints is one
   entry and a name cannot add a line. The app can still change its folder
-  while the listing runs. An entry removed between the shell's count and
-  `stat` fails the count check, and the listing answers 502 if that
-  happens on the retry too; an entry created after the shell read the
-  folder is left out. Something running as the app that tampers with
-  the `run-as` shell itself, through ptrace or `/proc/<pid>/mem`, is not
-  defended against.
+  while the listing runs. The shell reads the folder's names once and
+  gives `stat` only names it found there, so an entry created after that,
+  a file called `*` included, is left out, and one removed before the
+  shell's count is left out too. An entry removed after the count leaves
+  `stat` with fewer lines than the count and fails the check; the listing
+  runs once more and answers 502 if that fails as well. What a listing
+  promises is that every entry it counted was printed, not that the
+  folder looked like that at one moment. Something running as the app that
+  tampers with the `run-as` shell itself, through ptrace or
+  `/proc/<pid>/mem`, is not defended against.
 - **A paired browser cannot open `/wt` yet.** The web client still builds
   the WebTransport URL from the master token cookie. Pairing currently
   serves native clients, bearer tokens and peer servers.
