@@ -73,6 +73,14 @@ the server.
   loupe's camera files, even while another agent holds the phone. It doesn't
   drive the screen, so it isn't held to the claim rules; see
   [agent-api.md](agent-api.md).
+- **A token holder can read a debuggable Android app's data.**
+  `GET /api/files` (MCP `pull` and `list_files`) reads and lists anything in
+  the data folder of an app built debuggable, through `run-as`: databases,
+  shared preferences and tokens a signed-in test account left there. A
+  release build's data answers 403, and a read through `run-as` that
+  resolves outside the app's own data folder answers 403 too. Unlike
+  `/api/app-file`, it is refused on a target marked hands off or claimed
+  by another agent.
 - **A paired browser cannot open `/wt` yet.** The web client still builds
   the WebTransport URL from the master token cookie. Pairing currently
   serves native clients, bearer tokens and peer servers.

@@ -51,6 +51,7 @@ claim before input, and requests. Routes, parameters and errors are in
 | `uninstall` | `uninstall` | target package |
 | `camera` | `camera` | target path |
 | `pull` | `pull` | target path dest |
+| `ls` | `list_files` | target [path], `-package` and `-limit` optional |
 | `drop` | `drop` | target x y path |
 | `boot`, `claim`, `release` | `boot`, `claim`, `release` | target |
 | `boot-status` | `boot_status` | target |
