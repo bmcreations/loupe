@@ -116,8 +116,8 @@ type wtConn struct {
 	// in UnixNano, or zero once a stream opens without waiting. lastRecv is when the
 	// client last sent on the control stream. A refusal is only seen when a
 	// frame tries to open a stream, so this relies on the source sending
-	// frames at rest, which synthetic, simcap's 250ms idle floor and scrcpy
-	// all do.
+	// frames at rest, which synthetic, simcap's idle refresh (once a second on
+	// an unchanged screen) and scrcpy all do.
 	starvedSince atomic.Int64
 	lastRecv     atomic.Int64
 	// credit is the peer's stream limit as the QUIC tracer last saw it, or
