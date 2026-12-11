@@ -113,6 +113,15 @@ width; not in Safari or on an iPad. `window.__loupeLayout()` returns the rects i
 The rules live in `web/livecheck.js` and are pure, with a node test, because
 `app.js` has no harness (trap 21).
 
+A device-shell probe that runs under `run-as` (`internal/target/android/devicefile.go`)
+relies on what toybox and mksh do as the app, which is not what they do as
+the shell user. Before writing one, run each command it uses under `run-as`
+on the oldest and newest API the device check covers (Pixel_6_API_29 and
+Pixel_9_API_37), and stub the measured behaviour in the real-shell test, not
+the expected one. On API 37 `/data/user/0` is a bind mount and `readlink -f`
+and `-m` both fail under `run-as`; the stub that assumed otherwise passed
+while the device failed (trap 70).
+
 
 ## Simulator tree health
 
