@@ -390,6 +390,12 @@ prepare_live() {
       sudo chown "$(id -u):$(id -g)" "$TLS_CERT" "$TLS_KEY"
     fi
     chmod 600 "$TLS_KEY"
+    # Map $fqdn -> 127.0.0.1 locally so subsequent steps (loupe CLI, curl, etc.)
+    # resolve SERVER_URL over loopback with a matching TLS SNI even when
+    # tailscale ran with --accept-dns=false to avoid disturbing runner DNS.
+    if ! grep -qF " $fqdn" /etc/hosts 2>/dev/null; then
+      printf '127.0.0.1 %s\n' "$fqdn" | sudo tee -a /etc/hosts >/dev/null || true
+    fi
     LISTEN_ADDR=":$IN_PORT"
     SERVER_URL="https://$fqdn:$IN_PORT"
     VIEWER_BASE="$SERVER_URL"
