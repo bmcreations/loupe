@@ -249,7 +249,8 @@ func main() {
 		gpu           = flag.String("gpu", "host", "emulator -gpu mode; only 'host' reaches 60fps")
 		synthetic     = flag.Bool("synthetic", false, "register a synthetic 60fps test pattern target")
 		syntheticIdle = flag.Bool("synthetic-fallback", true, "register the synthetic target when no device, emulator or simulator is found; Handset turns this off so a Mac with none shows none")
-		noDevices     = flag.Bool("no-devices", false, "skip adb device discovery")
+		noADB         = flag.Bool("no-adb", false, "skip adb (Android) device discovery; see -no-simulators and -no-ios-devices")
+		noDevices     = flag.Bool("no-devices", false, "alias for -no-adb")
 		xcrunnerPath  = flag.String("xcrunner", ".build/xcrunner", "built XCUITest runner (make xcrunner TEAM=...); iPhones below iOS 27 take touches through it over a cable")
 		simcapPath    = flag.String("simcap", "", "path to the simcap helper (default: .build/simcap when it exists, then simcap on PATH); iOS simulators are listed only when it exists (make simcap)")
 		noSimulators  = flag.Bool("no-simulators", false, "skip iOS simulator discovery")
@@ -281,6 +282,7 @@ func main() {
 	flag.Var(&avds, "avd", "AVD to boot at startup; repeatable. Every installed AVD is listed either way")
 	flag.Parse()
 	*simcapPath = resolveSimcap(*simcapPath)
+	skipADB := *noADB || *noDevices // -no-devices is the older name for -no-adb
 
 	// Settings come from three places and the API has to be able to say which.
 	// A flag given explicitly outranks the file for the life of the process, so
@@ -412,7 +414,7 @@ func main() {
 	mgr.SetClipShare(share)
 	adb := android.ADB{Path: *adbPath}
 
-	needScrcpy := !*noDevices
+	needScrcpy := !skipADB
 	jar, scrcpyVersion := *serverJar, *serverVersion
 	if needScrcpy {
 		var err error
@@ -543,7 +545,7 @@ func main() {
 	// already own. Every device is registered, ready or not: one that is
 	// unauthorized is listed with the reason, which is how the user learns to
 	// accept the prompt.
-	if needScrcpy && !*noDevices {
+	if needScrcpy && !skipADB {
 		build := func(d android.DeviceInfo) target.Target {
 			return android.NewDevice(adb, d, jar, scrcpyVersion)
 		}

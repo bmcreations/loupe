@@ -257,7 +257,7 @@ advertises `resize`, so Android and synthetic are unaffected.
 makes it the way to drive the controller without hardware:
 
 ```sh
-loupe -addr :18470 -synthetic -no-devices -no-simulators -no-auth \
+loupe -addr :18470 -synthetic -no-adb -no-simulators -no-ios-devices -no-auth \
     -bitrate 4000000 -trace trace.jsonl -tls-cert ... -tls-key ...
 go run ./cmd/linkshaper -listen 100.64.0.10:18471 -to 100.64.0.10:18470 \
     -plan "0s rate=0; 10s rate=400k delay=60ms queue=300ms"

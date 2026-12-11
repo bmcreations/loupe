@@ -31,7 +31,7 @@ the file beats the default.** The file is described under Configuration below.
 | `-human-hold` | `5000` | ms a viewer's last input keeps agents' `/api/input` off the device |
 | `-shared-clipboard` | `false` | Share one clipboard across every open target and this Mac's pasteboard |
 | `-synthetic` | `false` | Register the test pattern target |
-| `-no-devices` | `false` | Skip adb device discovery |
+| `-no-adb` | `false` | Skip adb (Android) device discovery. iOS has its own flags: `-no-simulators`, `-no-ios-devices`. `-no-devices` is a silent alias for it |
 | `-adb` | `adb` on PATH | Path to adb |
 | `-android-sdk` | `ANDROID_HOME`, `ANDROID_SDK_ROOT`, then `~/Library/Android/sdk` | Android SDK root |
 | `-emulator` | from the SDK | Path to the emulator binary |
@@ -51,6 +51,10 @@ the file beats the default.** The file is described under Configuration below.
 | `-simulator-slim` | `false` | Boot simulators with background daemons disabled, which frees most of their memory |
 | `-no-ios-devices` | `false` | Skip physical iPhone and iPad discovery through devicectl |
 | `-xcrunner` | `.build/xcrunner` | XCUITest runner (`make xcrunner TEAM=...`); iPhones below iOS 27 take touches through it over a cable |
+
+`-no-adb`, `-no-simulators` and `-no-ios-devices` are independent: each skips
+one kind of discovery and none implies another. `-synthetic -no-adb
+-no-simulators -no-ios-devices` starts with only the test pattern.
 
 ### Plain HTTP
 
