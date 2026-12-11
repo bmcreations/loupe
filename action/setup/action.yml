@@ -57,7 +57,7 @@ inputs:
     default: none
   token:
     description: >
-      Shared access token for loupe (e.g. ${{ secrets.LOUPE_CI_TOKEN }}).
+      Shared access token for loupe (pass a repository secret).
       Empty generates a fresh random token per job. Always masked in logs.
     default: ""
   print-token-link:
