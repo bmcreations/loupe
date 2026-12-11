@@ -34,7 +34,13 @@ and simcap has only been run against iPhones.
 - **Simulators are listed only when simcap is built.** Without it they would
   be in the picker and fail every open with "simcap is not built".
 - The list refreshes every 5s. A failed listing keeps the last one rather
-  than marking every simulator missing.
+  than marking every simulator missing. That holds at startup too: when the
+  first listing fails or hangs (each listing gives up after 5s), loupe still
+  polls, and the simulators appear once a listing works. The log gets one
+  warning when listing starts failing, one when the error changes, a
+  reminder at most once a minute, and one line when it recovers, with the
+  number of failed attempts. The warning carries the first line of simctl's
+  stderr.
 - **A simulator shut down outside loupe** (`simctl`, Device Hub, Simulator.app
   quitting) is picked up by that refresh. Its input helper is restarted the
   next time the simulator is booted or driven, so `ui` and input work again

@@ -1,6 +1,9 @@
 package ios
 
 import (
+	"errors"
+	"os/exec"
+	"strings"
 	"testing"
 
 	"github.com/bmcreations/loupe/internal/target"
@@ -69,5 +72,28 @@ func TestOnlySyntheticRefusesInput(t *testing.T) {
 		if !k.AcceptsInput() {
 			t.Errorf("%s reports it does not accept input", k)
 		}
+	}
+}
+
+func TestExitStderrKeepsTheFirstLineOfStderr(t *testing.T) {
+	// Output fills ExitError.Stderr, as it does for simctl list.
+	_, err := exec.Command("sh", "-c", "echo 'CoreSimulatorService connection became invalid' >&2; echo second >&2; exit 1").Output()
+	var ee *exec.ExitError
+	if !errors.As(err, &ee) {
+		t.Fatalf("err = %v, want an ExitError", err)
+	}
+	if got, want := exitStderr(err), ": CoreSimulatorService connection became invalid"; got != want {
+		t.Errorf("exitStderr = %q, want %q", got, want)
+	}
+	ee.Stderr = []byte(strings.Repeat("x", 300))
+	if got := exitStderr(ee); len(got) != len(": ")+200 {
+		t.Errorf("exitStderr kept %d bytes, want 200 after the colon", len(got)-2)
+	}
+	ee.Stderr = nil
+	if got := exitStderr(ee); got != "" {
+		t.Errorf("exitStderr with no stderr = %q, want empty", got)
+	}
+	if got := exitStderr(errors.New("not an exit")); got != "" {
+		t.Errorf("exitStderr of another error = %q, want empty", got)
 	}
 }

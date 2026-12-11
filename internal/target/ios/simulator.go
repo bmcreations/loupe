@@ -44,9 +44,27 @@ func (s SimInfo) Booted() bool { return s.State == "Booted" }
 func ListSimulators(ctx context.Context) ([]SimInfo, error) {
 	out, err := exec.CommandContext(ctx, "xcrun", "simctl", "list", "-j", "devices", "available").Output()
 	if err != nil {
-		return nil, fmt.Errorf("simctl list: %w", err)
+		return nil, fmt.Errorf("simctl list: %w%s", err, exitStderr(err))
 	}
 	return parseSimctlList(out)
+}
+
+// exitStderr is ": " and the first line of a failed command's stderr, cut at
+// 200 bytes, or "" when there is none. Output's error alone reads "exit
+// status 1", which says nothing about why.
+func exitStderr(err error) string {
+	var ee *exec.ExitError
+	if !errors.As(err, &ee) {
+		return ""
+	}
+	line, _, _ := strings.Cut(strings.TrimSpace(string(ee.Stderr)), "\n")
+	if line = strings.TrimSpace(line); line == "" {
+		return ""
+	}
+	if len(line) > 200 {
+		line = line[:200]
+	}
+	return ": " + line
 }
 
 func parseSimctlList(raw []byte) ([]SimInfo, error) {

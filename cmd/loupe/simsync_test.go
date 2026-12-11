@@ -22,7 +22,8 @@ func TestSyncSimulatorsDoesNotBringBackASimulatorDeletedDuringTheListing(t *test
 		mgr.Unregister("sim:A")
 		return []ios.SimInfo{simA}, nil
 	}
-	syncSimulators(context.Background(), mgr, "simcap", list)
+	log, _, _ := testListLog()
+	syncSimulators(context.Background(), mgr, "simcap", list, log)
 	if _, ok := mgr.Target("sim:A"); ok {
 		t.Fatal("a listing that began before the delete registered sim:A again")
 	}
@@ -33,7 +34,8 @@ func TestSyncSimulatorsKeepsTheListWhenTheListingFails(t *testing.T) {
 	mgr := httpapi.NewManager(target.Options{})
 	mgr.SyncSimulatorsAt(time.Now().Add(-time.Second), []ios.SimInfo{simA}, "simcap")
 	list := func(context.Context) ([]ios.SimInfo, error) { return nil, errors.New("simctl: timed out") }
-	syncSimulators(context.Background(), mgr, "simcap", list)
+	log, _, _ := testListLog()
+	syncSimulators(context.Background(), mgr, "simcap", list, log)
 	if _, ok := mgr.Target("sim:A"); !ok {
 		t.Fatal("a failed listing dropped sim:A")
 	}
