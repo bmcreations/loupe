@@ -80,7 +80,14 @@ the server.
   release build's data answers 403, and a read through `run-as` that
   resolves outside the app's own data folder answers 403 too. Unlike
   `/api/app-file`, it is refused on a target marked hands off or claimed
-  by another agent.
+  by another agent. The folder check keeps a request from reaching outside;
+  it does not hold against the app itself. A file is opened once and the
+  opened file's path checked, so a symlink swapped in after the check reads
+  nothing. A folder pull's `tar` checks each entry and then opens it by
+  name, so something running as the app that swaps an entry for a symlink
+  at that moment can put a file from outside the folder in the archive.
+  Only a process running as the app can make that swap, and it can read
+  that file already.
 - **A paired browser cannot open `/wt` yet.** The web client still builds
   the WebTransport URL from the master token cookie. Pairing currently
   serves native clients, bearer tokens and peer servers.

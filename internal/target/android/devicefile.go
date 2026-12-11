@@ -2,6 +2,8 @@ package android
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -308,18 +310,17 @@ func (d *Device) OpenDeviceFile(ctx context.Context, app, p string) (*target.Dev
 	}
 	switch pr.kind {
 	case "regular file", "regular empty file":
-		// Read only what is still that same resolved path: a symlink put
-		// in its place since the probe fails the check and reads nothing.
-		q := shellQuote(pr.real)
-		body, err := d.adb.ExecOutStream(ctx, d.info.Serial,
-			asApp(pr.pkg, pr.user, "[ \"$(readlink -f -- "+q+")\" = "+q+" ] && cat -- "+q+" 2>/dev/null"))
+		body, err := d.adb.ExecOutStream(ctx, d.info.Serial, asApp(pr.pkg, pr.user, fileRead(pr.real, pr.pkg != "")))
 		if err != nil {
 			return nil, err
 		}
 		return &target.DeviceFile{Path: pr.real, Size: pr.size, Body: &sizedBody{ReadCloser: body, want: pr.size, path: pr.real}}, nil
 	case "directory":
 		// cd and pwd -P: if the folder was swapped for a symlink since the
-		// probe, the shell is somewhere else and tar never runs.
+		// probe, the shell is somewhere else and tar never runs. Inside it,
+		// tar checks each entry and then opens it by name, so an entry
+		// swapped for a symlink in between can still be followed; nothing
+		// in the shell closes that window (docs/security.md).
 		q := shellQuote(pr.real)
 		body, err := d.adb.ExecOutStream(ctx, d.info.Serial,
 			asApp(pr.pkg, pr.user, "cd -- "+q+" 2>/dev/null && [ \"$(pwd -P)\" = "+q+" ] && tar -cf - . 2>/dev/null"))
@@ -332,11 +333,35 @@ func (d *Device) OpenDeviceFile(ctx context.Context, app, p string) (*target.Dev
 	}
 }
 
-// Listing markers.
-const (
-	listEnt = "LOUPE_ENT="
-	listEnd = "LOUPE_END="
-)
+// fileRead reads the file real only if it is still real: a symlink put in
+// its place since the probe reads nothing. As the app (asApp), the data
+// folder is a boundary, so there is no window between the check and the
+// read: the shell opens the file once, checks the kernel's name for what
+// it opened (links resolved), and cat reads that same descriptor. A failed
+// open ends the shell. The shell user crosses no boundary that way (it
+// could name the other file itself), and keeps readlink -f then cat.
+func fileRead(real string, asApp bool) string {
+	q := shellQuote(real)
+	if asApp {
+		return "exec 2>/dev/null 3< " + q + " && [ \"$(readlink /proc/self/fd/0 <&3)\" = " + q + " ] && cat <&3"
+	}
+	return "[ \"$(readlink -f -- " + q + ")\" = " + q + " ] && cat -- " + q + " 2>/dev/null"
+}
+
+// listMarkers are a listing's entry and count markers. nonce is fresh for
+// each run, so a name holding a newline and text shaped like a marker
+// cannot pass for one: its second line is read as the rest of a name.
+func listMarkers(nonce string) (ent, end string) {
+	return "LOUPE_ENT" + nonce + "=", "LOUPE_END" + nonce + "="
+}
+
+// listNonce is a run's marker nonce: "_" and 16 hex digits. Tests replace
+// it with one that returns "" for fixed markers.
+var listNonce = func() string {
+	b := make([]byte, 8)
+	rand.Read(b)
+	return "_" + hex.EncodeToString(b)
+}
 
 // maxListOutput bounds what one listing reads from adb. One stat argv
 // cannot print near this much; it is a memory backstop.
@@ -352,8 +377,9 @@ var errListingIncomplete = errors.New("listing incomplete")
 // entries with builtins and prints the count after stat's lines: Go
 // requires one LOUPE_ENT line per entry. stat uses lstat, so a symlink is
 // reported as one and not followed. %n is last so a name holding "|"
-// still parses.
-func listProbe(dir string) string {
+// still parses. nonce is hex, so it needs no quoting.
+func listProbe(dir, nonce string) string {
+	listEnt, listEnd := listMarkers(nonce)
 	q := shellQuote(dir)
 	return "cd -- " + q + " 2>/dev/null && [ \"$(pwd -P)\" = " + q + " ] && { " +
 		"n=0; for f in * .[!.]* ..?*; do [ -e \"$f\" ] || [ -L \"$f\" ] || continue; n=$((n+1)); done; " +
@@ -366,7 +392,9 @@ func listProbe(dir string) string {
 // dropped and counted as skipped. So is a name the path pattern refuses.
 // No count, more than one, or a count other than the entry lines is
 // errListingIncomplete; a size or time that is not a number is an error.
-func parseListing(out string) (*target.DeviceListing, error) {
+// nonce is the one listProbe ran with.
+func parseListing(out, nonce string) (*target.DeviceListing, error) {
+	listEnt, listEnd := listMarkers(nonce)
 	type raw struct {
 		e    target.DeviceEntry
 		drop bool
@@ -445,11 +473,12 @@ func (d *Device) ListDeviceDir(ctx context.Context, app, p string) (*target.Devi
 		return nil, fmt.Errorf("%w: %s is a %s", target.ErrNotAFolder, pr.real, pr.kind)
 	}
 	for try := 0; ; try++ {
-		out, err := d.listOnce(ctx, pr)
+		nonce := listNonce()
+		out, err := d.listOnce(ctx, pr, nonce)
 		if err != nil {
 			return nil, err
 		}
-		l, err := parseListing(out)
+		l, err := parseListing(out, nonce)
 		if errors.Is(err, errListingIncomplete) && try == 0 {
 			continue
 		}
@@ -461,8 +490,8 @@ func (d *Device) ListDeviceDir(ctx context.Context, app, p string) (*target.Devi
 	}
 }
 
-func (d *Device) listOnce(ctx context.Context, pr probed) (string, error) {
-	body, err := d.adb.ExecOutStream(ctx, d.info.Serial, asApp(pr.pkg, pr.user, listProbe(pr.real)))
+func (d *Device) listOnce(ctx context.Context, pr probed, nonce string) (string, error) {
+	body, err := d.adb.ExecOutStream(ctx, d.info.Serial, asApp(pr.pkg, pr.user, listProbe(pr.real, nonce)))
 	if err != nil {
 		return "", err
 	}

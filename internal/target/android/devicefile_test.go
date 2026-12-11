@@ -236,7 +236,7 @@ func TestOpenDeviceFileReadsAppDataAsTheApp(t *testing.T) {
 			t.Errorf("adb call not run as the app: %q", c)
 		}
 	}
-	if !strings.Contains(calls[2], "exec-out") || !strings.Contains(calls[2], "cat -- ") {
+	if !strings.Contains(calls[2], "exec-out") || !strings.Contains(calls[2], "readlink /proc/self/fd/0 <&3") || !strings.Contains(calls[2], "cat <&3") {
 		t.Errorf("read = %q", calls[2])
 	}
 }

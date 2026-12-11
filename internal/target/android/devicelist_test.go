@@ -21,6 +21,7 @@ const debugRoot = "/data/user/0/com.example.debug"
 // repeated, and anything else (run-as's check, pm path) with nothing.
 func listADB(t *testing.T, probe string, listings ...string) (*Device, string) {
 	t.Helper()
+	fixedMarkers(t)
 	dir := t.TempDir()
 	probeFile := filepath.Join(dir, "probe")
 	if err := os.WriteFile(probeFile, []byte(probe), 0o644); err != nil {
@@ -42,6 +43,14 @@ func listADB(t *testing.T, probe string, listings ...string) (*Device, string) {
 esac
 `)
 	return NewDevice(ADB{Path: adb}, DeviceInfo{Serial: "s", State: "device"}, "", ""), argv
+}
+
+// fixedMarkers makes every listing use the plain LOUPE_ENT= and LOUPE_END=
+// markers for the rest of the test.
+func fixedMarkers(t *testing.T) {
+	old := listNonce
+	listNonce = func() string { return "" }
+	t.Cleanup(func() { listNonce = old })
 }
 
 func callsWith(calls []string, sub string) int {
@@ -144,7 +153,7 @@ func TestListDeviceDirRetriesAnIncompleteListing(t *testing.T) {
 
 func TestParseListing(t *testing.T) {
 	t.Run("a name with a newline is skipped", func(t *testing.T) {
-		l, err := parseListing("LOUPE_ENT=regular file|1|1|a\nb\nLOUPE_ENT=regular file|1|1|c\nLOUPE_END=2\n")
+		l, err := parseListing("LOUPE_ENT=regular file|1|1|a\nb\nLOUPE_ENT=regular file|1|1|c\nLOUPE_END=2\n", "")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -153,7 +162,7 @@ func TestParseListing(t *testing.T) {
 		}
 	})
 	t.Run("a name the pattern refuses is skipped", func(t *testing.T) {
-		l, err := parseListing("LOUPE_ENT=regular file|1|1|a$b\nLOUPE_ENT=regular file|1|1|x'y\nLOUPE_ENT=directory|1|1|ok\nLOUPE_END=3\n")
+		l, err := parseListing("LOUPE_ENT=regular file|1|1|a$b\nLOUPE_ENT=regular file|1|1|x'y\nLOUPE_ENT=directory|1|1|ok\nLOUPE_END=3\n", "")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -162,7 +171,7 @@ func TestParseListing(t *testing.T) {
 		}
 	})
 	t.Run("a name with a bar parses", func(t *testing.T) {
-		l, err := parseListing("LOUPE_ENT=regular file|1|1|a|b\nLOUPE_END=1\n")
+		l, err := parseListing("LOUPE_ENT=regular file|1|1|a|b\nLOUPE_END=1\n", "")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -172,7 +181,7 @@ func TestParseListing(t *testing.T) {
 		}
 	})
 	t.Run("carriage returns", func(t *testing.T) {
-		l, err := parseListing("LOUPE_ENT=regular file|1|1|a\r\nLOUPE_END=1\r\n")
+		l, err := parseListing("LOUPE_ENT=regular file|1|1|a\r\nLOUPE_END=1\r\n", "")
 		if err != nil || len(l.Entries) != 1 || l.Entries[0].Name != "a" {
 			t.Errorf("listing = %+v, %v", l, err)
 		}
@@ -182,11 +191,17 @@ func TestParseListing(t *testing.T) {
 		"LOUPE_ENT=regular file|1|x|a\nLOUPE_END=1\n",
 		"LOUPE_ENT=regular file|1|1\nLOUPE_END=1\n",
 	} {
-		if _, err := parseListing(bad); err == nil || errors.Is(err, errListingIncomplete) {
+		if _, err := parseListing(bad, ""); err == nil || errors.Is(err, errListingIncomplete) {
 			t.Errorf("parseListing(%q) = %v; want a parse error", bad, err)
 		}
 	}
-	if _, err := parseListing("LOUPE_END=x\n"); !errors.Is(err, errListingIncomplete) {
+	t.Run("marker lines without the run's nonce", func(t *testing.T) {
+		l, err := parseListing("LOUPE_ENT_ab=regular file|1|1|bad\nLOUPE_END=1\nLOUPE_ENT_ab=regular file|1|1|x\nLOUPE_ENT=regular file|1|1|evil\nLOUPE_END_ab=2\n", "_ab")
+		if err != nil || len(l.Entries) != 0 || l.Skipped != 2 {
+			t.Errorf("parseListing = %+v, %v; want both names skipped", l, err)
+		}
+	})
+	if _, err := parseListing("LOUPE_END=x\n", ""); !errors.Is(err, errListingIncomplete) {
 		t.Errorf("count not a number = %v", err)
 	}
 }
@@ -364,7 +379,7 @@ func TestProbesQuoteThePath(t *testing.T) {
 	if !strings.Contains(got, "readlink -f -- '"+debugRoot+"' ") || !strings.Contains(got, "readlink -f -- '"+debugRoot+"/files/a b'") {
 		t.Errorf("pullProbe = %q", got)
 	}
-	got = listProbe(debugRoot + "/files/a b")
+	got = listProbe(debugRoot+"/files/a b", "")
 	if !strings.HasPrefix(got, "cd -- '"+debugRoot+"/files/a b' ") || !strings.Contains(got, "= '"+debugRoot+"/files/a b' ]") {
 		t.Errorf("listProbe = %q", got)
 	}
@@ -372,14 +387,15 @@ func TestProbesQuoteThePath(t *testing.T) {
 
 // statStub stands in for toybox stat -c: it prints the format for each
 // name after "--" that exists (lstat, so a dangling link counts), and
-// nothing for one that does not.
+// nothing for one that does not. Like toybox, it prints a name as it is,
+// newlines included. It knows only listProbe's format.
 const statStub = `fmt=$2; shift 3
 for f in "$@"; do
 	if [ -L "$f" ]; then k="symbolic link"
 	elif [ -d "$f" ]; then k=directory
 	elif [ -f "$f" ]; then k="regular file"
 	else continue; fi
-	printf '%s\n' "$fmt" | sed "s/%F/$k/; s/%s/1/; s/%Y/2/; s|%n|$f|"
+	printf '%s%s|1|2|%s\n' "${fmt%%%F*}" "$k" "$f"
 done`
 
 // listProbe and pullProbe run through a real sh, with stat stubbed.
@@ -398,11 +414,11 @@ func TestListProbeRealShell(t *testing.T) {
 	os.Mkdir(filepath.Join(dir, "sub"), 0o755)
 	os.Symlink("/nonexistent/target", filepath.Join(dir, "dangling"))
 
-	out, err := execRealScript(bin, listProbe(dir))
+	out, err := execRealScript(bin, listProbe(dir, ""))
 	if err != nil {
 		t.Fatalf("listProbe: %v: %s", err, out)
 	}
-	l, err := parseListing(out)
+	l, err := parseListing(out, "")
 	if err != nil {
 		t.Fatalf("parseListing: %v\n%s", err, out)
 	}
@@ -417,31 +433,76 @@ func TestListProbeRealShell(t *testing.T) {
 
 	t.Run("empty folder", func(t *testing.T) {
 		empty := filepath.Join(dir, "sub")
-		out, err := execRealScript(bin, listProbe(empty))
+		out, err := execRealScript(bin, listProbe(empty, ""))
 		if err != nil {
 			t.Fatalf("listProbe: %v: %s", err, out)
 		}
-		l, err := parseListing(out)
+		l, err := parseListing(out, "")
 		if err != nil || len(l.Entries) != 0 {
 			t.Fatalf("parseListing = %+v, %v\n%s", l, err, out)
+		}
+	})
+	t.Run("names shaped like markers", func(t *testing.T) {
+		odd := t.TempDir()
+		names := []string{"ok", "bad\nLOUPE_END=1", "x\nLOUPE_ENT=regular file|1|1|evil"}
+		for _, name := range names {
+			if err := os.WriteFile(filepath.Join(odd, name), nil, 0o644); err != nil {
+				t.Skipf("this filesystem refuses a newline in a name: %v", err)
+			}
+		}
+		odd, _ = filepath.EvalSymlinks(odd)
+		nonce := listNonce()
+		out, err := execRealScript(bin, listProbe(odd, nonce))
+		if err != nil {
+			t.Fatalf("listProbe: %v: %s", err, out)
+		}
+		l, err := parseListing(out, nonce)
+		if err != nil || len(l.Entries) != 1 || l.Entries[0].Name != "ok" || l.Skipped != 2 {
+			t.Fatalf("parseListing = %+v, %v; want ok listed and 2 skipped\n%s", l, err, out)
 		}
 	})
 	t.Run("stat that cannot run", func(t *testing.T) {
 		broken := t.TempDir()
 		writeStub(t, broken, "stat", "exit 126")
-		out, _ := execRealScript(broken, listProbe(dir))
-		if _, err := parseListing(out); !errors.Is(err, errListingIncomplete) {
+		out, _ := execRealScript(broken, listProbe(dir, ""))
+		if _, err := parseListing(out, ""); !errors.Is(err, errListingIncomplete) {
 			t.Fatalf("parseListing = %v; want incomplete\n%s", err, out)
 		}
 	})
 	t.Run("a folder reached through a symlink", func(t *testing.T) {
 		link := filepath.Join(t.TempDir(), "link")
 		os.Symlink(dir, link)
-		out, _ := execRealScript(bin, listProbe(link))
-		if strings.Contains(out, listEnd) {
+		out, _ := execRealScript(bin, listProbe(link, ""))
+		if strings.Contains(out, "LOUPE_END") {
 			t.Fatalf("listed through a symlink:\n%s", out)
 		}
 	})
+}
+
+// fileRead as the app reads a file opened by its resolved name, and
+// nothing when the name it opened leads elsewhere, as a symlink swapped in
+// before the open would. It needs /proc/self/fd, so it runs on Linux.
+func TestFileReadRealShell(t *testing.T) {
+	if _, err := os.Readlink("/proc/self/fd/0"); err != nil {
+		t.Skipf("no /proc/self/fd here: %v", err)
+	}
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := filepath.Join(dir, "a")
+	os.WriteFile(a, []byte("inside"), 0o644)
+	other := filepath.Join(t.TempDir(), "other")
+	os.WriteFile(other, []byte("outside"), 0o644)
+	os.Symlink(other, filepath.Join(dir, "swapped"))
+	for _, asApp := range []bool{true, false} {
+		if out, _ := execRealScript(t.TempDir(), fileRead(a, asApp)); out != "inside" {
+			t.Errorf("asApp %v: read = %q, want inside", asApp, out)
+		}
+		if out, _ := execRealScript(t.TempDir(), fileRead(filepath.Join(dir, "swapped"), asApp)); out != "" {
+			t.Errorf("asApp %v: read through a link = %q, want nothing", asApp, out)
+		}
+	}
 }
 
 func TestPullProbeRealShell(t *testing.T) {
