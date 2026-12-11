@@ -82,8 +82,11 @@ By default (`live: none`), loupe listens on `127.0.0.1:<port>` only. Setting
   tunnel; streaming uses WebSocket (`/ws`).
 - **Token safety:** `print-token-link: true` writes a one-click `?token=` link
   into the job summary **only on private repositories** and fails on public
-  repositories. On public repos, pass `token: ${{ secrets.LOUPE_CI_TOKEN }}`
-  and append `&token=<your secret>` when opening the URL.
+  repositories. On public repos, pass `token: ${{ secrets.LOUPE_CI_TOKEN }}` —
+  opening the live viewer link without `?token=` shows loupe's browser sign-in
+  prompt so the token stays out of logs and URLs. Because job summaries render
+  only after a job finishes, `setup.sh` also prints the URL to the live log and
+  emits a `::notice title=loupe live viewer::` annotation while the job runs.
 
 See [action/setup/README.md](../action/setup/README.md#0-to-1-faster-ios-ci-and-watching-tests-live)
 for the 0-to-1 walkthrough with skippable setup steps.

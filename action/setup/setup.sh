@@ -340,32 +340,50 @@ install_cloudflared() {
 }
 
 start_cloudflare_tunnel() {
-  local log=$DIR/cloudflared.log pid t0 url="" host="" ip=""
+  local log=$DIR/cloudflared.log pid="" t0 url="" host="" ip="" attempt
   CLOUDFLARED=
   install_cloudflared
-  : >"$log"
-  note "starting Cloudflare quick tunnel to http://127.0.0.1:$IN_PORT"
-  (exec nohup "$CLOUDFLARED" tunnel --no-autoupdate --url "http://127.0.0.1:$IN_PORT" </dev/null >>"$log" 2>&1) &
-  pid=$!
-  disown "$pid" 2>/dev/null || true
-  echo "$pid" >"$DIR/cloudflared.pid"
 
-  t0=$(now)
-  while :; do
-    url=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' "$log" 2>/dev/null | head -n 1 || true)
-    if [ -n "$url" ] && grep -q "Registered tunnel connection" "$log" 2>/dev/null; then
-      break
+  # trycloudflare.com occasionally returns HTTP 429 on shared GitHub Actions
+  # NAT IPs; retry up to 3 times with backoff before failing.
+  for attempt in 1 2 3; do
+    : >"$log"
+    url=""
+    note "starting Cloudflare quick tunnel to http://127.0.0.1:$IN_PORT (attempt $attempt/3)"
+    (exec nohup "$CLOUDFLARED" tunnel --no-autoupdate --url "http://127.0.0.1:$IN_PORT" </dev/null >>"$log" 2>&1) &
+    pid=$!
+    disown "$pid" 2>/dev/null || true
+    echo "$pid" >"$DIR/cloudflared.pid"
+
+    t0=$(now)
+    while :; do
+      url=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' "$log" 2>/dev/null | head -n 1 || true)
+      if [ -n "$url" ] && grep -q "Registered tunnel connection" "$log" 2>/dev/null; then
+        break
+      fi
+      if ! kill -0 "$pid" 2>/dev/null; then
+        url=""
+        break
+      fi
+      if [ $(($(now) - t0)) -ge 45 ]; then
+        kill "$pid" 2>/dev/null || true
+        url=""
+        break
+      fi
+      sleep 1
+    done
+
+    [ -n "$url" ] && break
+    if [ "$attempt" -lt 3 ]; then
+      note "cloudflared attempt $attempt did not register ($(tail -n 1 "$log" 2>/dev/null || echo exited)); retrying in $((attempt * 5))s"
+      sleep $((attempt * 5))
     fi
-    if ! kill -0 "$pid" 2>/dev/null; then
-      diagnose
-      die "cloudflared exited before registering a tunnel connection; its log is above."
-    fi
-    if [ $(($(now) - t0)) -ge 45 ]; then
-      diagnose
-      die "cloudflared did not register a trycloudflare.com tunnel within 45 s."
-    fi
-    sleep 1
   done
+
+  if [ -z "$url" ]; then
+    diagnose
+    die "cloudflared could not establish a trycloudflare.com tunnel after 3 attempts (often 429 rate-limiting on shared runner IPs; use live: tailscale for reliable CI links)."
+  fi
 
   # Wait for Cloudflare's 1.1.1.1 to publish the DNS record before touching the
   # runner's resolver, preventing macOS/Linux negative NXDOMAIN caching.
@@ -670,6 +688,10 @@ up() {
   if [ -n "$VIEWER_BASE" ]; then
     VIEWER_URL="$VIEWER_BASE/?target=$TARGET"
     note "live viewer: $VIEWER_URL"
+    # Emit a notice annotation so the live viewer URL is visible at the top of
+    # the run page immediately while the job is still running (job summaries
+    # only render once a job finishes). Never include the token in annotations.
+    echo "::notice title=loupe live viewer::$VIEWER_URL"
   fi
   note "ready: target $TARGET, $BOOT_SECONDS s from boot to a named UI node"
   out server "$SERVER_URL"
@@ -693,7 +715,7 @@ up() {
       if [ "${IN_PRINT_TOKEN_LINK:-false}" = "true" ]; then
         echo "| live viewer | [Watch live]($VIEWER_URL&token=$TOKEN) |"
       else
-        echo "| live viewer | \`$VIEWER_URL\` (append \`&token=<your secret>\`) |"
+        echo "| live viewer | [$VIEWER_URL]($VIEWER_URL) |"
       fi
     fi
     echo "| boot to UI | $BOOT_SECONDS s |"

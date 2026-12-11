@@ -128,7 +128,7 @@ Gives you a private, TLS-secured `https://<runner>.<tailnet>.ts.net:18456` link 
           token: ${{ secrets.LOUPE_CI_TOKEN }}
 ```
 
-While the job runs, open the **Job Summary** to grab the `live viewer` URL and append `&token=<your LOUPE_CI_TOKEN>` (on a private repo you can set `print-token-link: true` for a one-click link).
+While the job runs, grab the `loupe live viewer` link from the live job log (or the run's **Annotations** box) and open it — loupe prompts for your `LOUPE_CI_TOKEN` right in the browser, sets a `Secure` cookie, and opens the simulator stream. (On a private repo you can also set `print-token-link: true` for a one-click link in the job summary.)
 
 ### Watch CI live — Path B: Cloudflare Quick Tunnel (zero setup, private repos)
 
@@ -144,7 +144,7 @@ No accounts, no Tailscale, and no secrets required on a **private** repository. 
           print-token-link: "true"   # private repos only (refused on public repos)
 ```
 
-On a **public** repository, leave `print-token-link` at `false` and pass `token: ${{ secrets.LOUPE_CI_TOKEN }}` so only someone with your secret can authenticate to the tunnel. Cloudflare tunnels carry WebSocket (`/ws`) rather than QUIC/WebTransport.
+On a **public** repository, leave `print-token-link` at `false` and pass `token: ${{ secrets.LOUPE_CI_TOKEN }}` — opening the live viewer link prompts for that token in the browser so the secret never enters public logs. Cloudflare quick tunnels carry WebSocket (`/ws`) rather than QUIC/WebTransport and can occasionally rate-limit (`429`) on shared GitHub Actions NAT IPs (`action/setup` retries up to 3 times; use **Path A: Tailscale** for reliable always-on CI links).
 
 ## What runs where
 
