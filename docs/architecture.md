@@ -373,10 +373,10 @@ Server-side records worth knowing:
 - **Arbitration is human against agent, and claims are agent against agent.**
   Two viewers both go through, and the last to touch holds the target. Claims
   and `X-Loupe-Viewer` are honest-name coordination, not enforcement.
-- **iOS simulators have no rotation.** Touch, pinch, buttons, keys, text,
-  screenshots, `/api/ui`, the bezel and adaptive bitrate work (see
-  [ios.md](ios.md)). The HID path is private and the part most likely to break
-  with an Xcode update.
+- **The iOS simulator HID path is private.** Touch, pinch, buttons, keys,
+  text, rotation, screenshots, `/api/ui`, the bezel and adaptive bitrate work
+  (see [ios.md](ios.md)). The HID path is the part most likely to break with an
+  Xcode update.
 - **A derived device frame is hidden in landscape.** Only the skin route turns
   (see Device frames in [targets.md](targets.md)).
 - **No audio.**
