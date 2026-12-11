@@ -312,7 +312,7 @@ prepare_live() {
 
 install_cloudflared() {
   if command -v cloudflared >/dev/null 2>&1; then
-    command -v cloudflared
+    CLOUDFLARED=$(command -v cloudflared)
     return 0
   fi
   local bin=$DIR/bin/cloudflared url tmp
@@ -336,15 +336,16 @@ install_cloudflared() {
     curl -fsSL --retry 3 -o "$bin" "$url" || die "could not download cloudflared from $url."
   fi
   chmod +x "$bin"
-  echo "$bin"
+  CLOUDFLARED=$bin
 }
 
 start_cloudflare_tunnel() {
-  local cf log=$DIR/cloudflared.log pid t0 url="" host="" ip=""
-  cf=$(install_cloudflared)
+  local log=$DIR/cloudflared.log pid t0 url="" host="" ip=""
+  CLOUDFLARED=
+  install_cloudflared
   : >"$log"
   note "starting Cloudflare quick tunnel to http://127.0.0.1:$IN_PORT"
-  (exec nohup "$cf" tunnel --no-autoupdate --url "http://127.0.0.1:$IN_PORT" </dev/null >>"$log" 2>&1) &
+  (exec nohup "$CLOUDFLARED" tunnel --no-autoupdate --url "http://127.0.0.1:$IN_PORT" </dev/null >>"$log" 2>&1) &
   pid=$!
   disown "$pid" 2>/dev/null || true
   echo "$pid" >"$DIR/cloudflared.pid"
