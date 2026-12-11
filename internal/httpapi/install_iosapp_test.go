@@ -5,12 +5,15 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/bmcreations/loupe/internal/target"
 	"github.com/bmcreations/loupe/internal/target/ios"
+	"github.com/bmcreations/loupe/internal/trace"
 )
 
 // iosTarget is an AppInstaller with canned answers, standing in for a
@@ -91,4 +94,33 @@ func TestInstallIOSOneFile(t *testing.T) {
 	if w.Code != http.StatusBadRequest || f.got != nil {
 		t.Fatalf("two files = %d %s; want 400 before the target", w.Code, w.Body)
 	}
+}
+
+// An app over the unpack cap is traced as tooLarge, not as a 502 "error".
+func TestInstallIOSTooLargeIsTraced(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "trace.jsonl")
+	tw, err := trace.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := NewManager(target.Options{})
+	m.Register(&iosTarget{id: "ios:phone", err: fmt.Errorf("unpack: %w", ios.ErrAppTooLarge)})
+	s := &Server{mgr: m, token: "secret", trace: tw}
+	r := httptest.NewRequest(http.MethodPost, "/api/install?target=ios:phone", strings.NewReader(ipa))
+	r.Header.Set("Authorization", "Bearer secret")
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, r)
+	tw.Close()
+	if w.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("status = %d: %s", w.Code, w.Body)
+	}
+	for _, rec := range readTraceLines(t, path) {
+		if rec["action"] == "install" {
+			if rec["outcome"] != "tooLarge" {
+				t.Errorf("outcome = %v, want tooLarge", rec["outcome"])
+			}
+			return
+		}
+	}
+	t.Error("no install record in the trace")
 }

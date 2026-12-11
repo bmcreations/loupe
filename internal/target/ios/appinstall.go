@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"syscall"
 
 	"github.com/bmcreations/loupe/internal/target"
 )
@@ -52,7 +53,37 @@ const maxLinkTarget = 1023
 // a link or collides with another, and for a link that resolves out of the
 // bundle once all entries are in; and with ErrAppTooLarge for an archive
 // that writes more than maxAppBytes.
+//
+// A refused archive leaves nothing behind: whatever was written is removed,
+// so no link that escapes the bundle outlives the call.
 func UnpackApp(archive, dir string) (string, error) {
+	root, err := unpackApp(archive, dir)
+	if err != nil {
+		if root != "" {
+			removeContents(root)
+		}
+		return "", err
+	}
+	return root, nil
+}
+
+// removeContents empties the bundle dir root and removes it. It goes through
+// an os.Root and removes each link as a link, so nothing it holds is followed.
+func removeContents(root string) {
+	if rt, err := os.OpenRoot(root); err == nil {
+		if ents, err := fs.ReadDir(rt.FS(), "."); err == nil {
+			for _, e := range ents {
+				rt.RemoveAll(e.Name())
+			}
+		}
+		rt.Close()
+	}
+	os.Remove(root)
+}
+
+// unpackApp is UnpackApp without the cleanup. It returns the bundle dir as
+// soon as it exists, with the error, for UnpackApp to clear.
+func unpackApp(archive, dir string) (string, error) {
 	zr, err := zip.OpenReader(archive)
 	if err != nil {
 		return "", fmt.Errorf("%w: not a zip", ErrNotIOSApp)
@@ -93,11 +124,20 @@ func UnpackApp(archive, dir string) (string, error) {
 	}
 	rt, err := os.OpenRoot(root)
 	if err != nil {
-		return "", err
+		return root, err
 	}
 	defer rt.Close()
+	return root, extract(rt, zr, bundle, root)
+}
 
+// extract writes the bundle's entries through rt, then checks the links and
+// the Info.plist.
+func extract(rt *os.Root, zr *zip.ReadCloser, bundle, root string) error {
 	left := maxAppBytes
+	// The directories already checked, so a file d levels down does not
+	// re-check its d parents. One stays a directory: nothing here replaces a
+	// directory, and a link is only made where nothing was.
+	dirs := map[string]struct{}{}
 	for _, f := range zr.File {
 		name := filepath.ToSlash(f.Name)
 		if name != bundle+"/" && !strings.HasPrefix(name, bundle+"/") || macMetadata(name) {
@@ -106,24 +146,29 @@ func UnpackApp(archive, dir string) (string, error) {
 		rel := strings.TrimPrefix(strings.TrimPrefix(name, bundle), "/")
 		dst := filepath.Join(root, filepath.FromSlash(rel))
 		if !within(root, dst) {
-			return "", fmt.Errorf("%w: %s lands outside the bundle", ErrNotIOSApp, f.Name)
+			return fmt.Errorf("%w: %s lands outside the bundle", ErrNotIOSApp, f.Name)
 		}
 		// The cleaned name, so an "x/../y" is the "y" it was before.
 		rel, _ = filepath.Rel(root, dst)
 		if rel == "." {
-			continue
+			// "Resources/.." is the bundle dir: fine as a directory entry,
+			// a collision as anything else.
+			if f.Mode().IsDir() {
+				continue
+			}
+			return fmt.Errorf("%w: %s collides with another entry", ErrNotIOSApp, f.Name)
 		}
-		if err := unpackEntry(rt, f, root, rel, &left); err != nil {
-			return "", err
+		if err := unpackEntry(rt, f, root, rel, dirs, &left); err != nil {
+			return err
 		}
 	}
 	if err := checkLinks(rt); err != nil {
-		return "", err
+		return err
 	}
 	if _, err := rt.Stat("Info.plist"); err != nil {
-		return "", fmt.Errorf("%w: %s has no Info.plist", ErrNotIOSApp, filepath.Base(bundle))
+		return fmt.Errorf("%w: %s has no Info.plist", ErrNotIOSApp, filepath.Base(bundle))
 	}
-	return root, nil
+	return nil
 }
 
 // macMetadata is an entry macOS adds when it zips, which is no part of the
@@ -171,7 +216,7 @@ func within(root, p string) bool {
 // not by an error loupe can tell from a failed write. So the parents are
 // checked first, and each must be a directory this unpack made: an entry
 // stored under a link is refused, however the link ends up resolving.
-func unpackEntry(rt *os.Root, f *zip.File, root, rel string, left *int64) error {
+func unpackEntry(rt *os.Root, f *zip.File, root, rel string, dirs map[string]struct{}, left *int64) error {
 	mode := f.Mode()
 	parts := strings.Split(filepath.ToSlash(rel), "/")
 	last := len(parts) - 1
@@ -179,9 +224,14 @@ func unpackEntry(rt *os.Root, f *zip.File, root, rel string, left *int64) error 
 		last = len(parts)
 	}
 	for i := 1; i <= last; i++ {
-		if err := ensureDir(rt, filepath.Join(parts[:i]...), f.Name); err != nil {
+		p := filepath.Join(parts[:i]...)
+		if _, ok := dirs[p]; ok {
+			continue
+		}
+		if err := ensureDir(rt, p, f.Name); err != nil {
 			return err
 		}
+		dirs[p] = struct{}{}
 	}
 	switch {
 	case mode.IsDir():
@@ -263,12 +313,17 @@ func ensureDir(rt *os.Root, p, entry string) error {
 	return nil
 }
 
-// checkLinks resolves every link in the unpacked tree through rt. The name
-// check on each link cannot see one that climbs back through other links
-// (d/up -> .., then x -> d/up/../..), so this does, once all are in. A link
-// to something the archive did not hold is fine: frameworks list a link
-// before its target, and a build may carry one that dangles. One that
-// escapes, or loops, is not.
+// maxLinkHops is how many links one resolution follows before it is a loop,
+// as many as the kernel allows on Linux. os.Root stops at eight, which a
+// chain of aliases in a real bundle can pass.
+const maxLinkHops = 40
+
+// checkLinks resolves every link in the unpacked tree once all are in. The
+// name check on each link cannot see one that climbs back through other
+// links (d/up -> .., then x -> d/up/../..), so this does. A link to
+// something the archive did not hold is fine: frameworks list a link before
+// its target, and a build may carry one that dangles. One that escapes, or
+// loops, is not.
 func checkLinks(rt *os.Root) error {
 	return fs.WalkDir(rt.FS(), ".", func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -277,28 +332,91 @@ func checkLinks(rt *os.Root) error {
 		if d.Type()&fs.ModeSymlink == 0 {
 			return nil
 		}
-		if _, err := rt.Stat(filepath.FromSlash(p)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		switch resolveLink(rt, p) {
+		case linkLoops:
+			return fmt.Errorf("%w: link %s loops", ErrNotIOSApp, p)
+		case linkEscapes:
 			return fmt.Errorf("%w: link %s points out of the bundle", ErrNotIOSApp, p)
 		}
 		return nil
 	})
 }
 
+type linkResult int
+
+const (
+	linkInside linkResult = iota // resolves in the bundle, or to nothing
+	linkEscapes
+	linkLoops
+)
+
+// resolveLink follows the link at p, a slash path under rt, one component at
+// a time. cur holds the components resolved so far, all real directories or
+// files, so the Lstat of the next one never crosses a link and every ".."
+// is taken against where the path really is. A ".." with cur empty is above
+// the bundle.
+func resolveLink(rt *os.Root, p string) linkResult {
+	todo := strings.Split(p, "/")
+	var cur []string
+	for hops := 0; len(todo) > 0; {
+		c := todo[0]
+		todo = todo[1:]
+		switch c {
+		case "", ".":
+			continue
+		case "..":
+			if len(cur) == 0 {
+				return linkEscapes
+			}
+			cur = cur[:len(cur)-1]
+			continue
+		}
+		next := filepath.Join(append(append([]string(nil), cur...), c)...)
+		fi, err := rt.Lstat(next)
+		switch {
+		case errors.Is(err, fs.ErrNotExist), errors.Is(err, syscall.ENOTDIR), errors.Is(err, syscall.ENAMETOOLONG):
+			return linkInside // nothing there, or nothing can be
+		case err != nil:
+			return linkEscapes
+		case fi.Mode()&fs.ModeSymlink == 0:
+			cur = append(cur, c)
+			continue
+		}
+		if hops++; hops > maxLinkHops {
+			return linkLoops
+		}
+		to, err := rt.Readlink(next)
+		if err != nil || filepath.IsAbs(to) {
+			return linkEscapes
+		}
+		todo = append(strings.Split(to, "/"), todo...)
+	}
+	return linkInside
+}
+
 // copyCapped copies src to dst out of the budget *left, which it spends:
-// one budget covers a whole unpack, so many small entries add up. It reads
-// one byte past the budget, which is how it tells a source that is over
-// from one that is exactly on it, and returns ErrAppTooLarge once the
-// budget is below zero.
+// one budget covers a whole unpack, so many small entries add up. It writes
+// at most the budget, then reads one byte more from src, which is how it
+// tells a source that is over from one that is exactly on it. It returns
+// ErrAppTooLarge on the former, with the whole budget written and none left.
 func copyCapped(dst io.Writer, src io.Reader, left *int64) error {
-	n, err := io.Copy(dst, io.LimitReader(src, *left+1))
+	n, err := io.Copy(dst, io.LimitReader(src, *left))
 	*left -= n
 	if err != nil {
 		return err
 	}
-	if *left < 0 {
-		return ErrAppTooLarge
+	if *left > 0 {
+		return nil // src ended inside the budget
 	}
-	return nil
+	var b [1]byte
+	switch _, err := io.ReadFull(src, b[:]); {
+	case err == nil:
+		return ErrAppTooLarge
+	case errors.Is(err, io.EOF):
+		return nil
+	default:
+		return err
+	}
 }
 
 // AppBundleID reads CFBundleIdentifier out of an unpacked bundle, for a
