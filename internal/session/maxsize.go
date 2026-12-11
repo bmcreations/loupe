@@ -33,12 +33,24 @@ const (
 var sizeRungs = []int{1080, 900, 720, 540}
 
 // sizeForBitRate picks the longest edge for a stream running at bps, given
-// the size it was opened with (maxSize), its frame rate, its short edge over
-// its long edge (aspect) and the longest edge it encodes at now (cur). It
-// returns maxSize for the top rung and 0 when maxSize is 0: a stream asked
-// for its native size is left alone.
-func sizeForBitRate(bps, maxSize, fps int, aspect float64, cur int) int {
+// the rate it was opened with (full, 0 if unknown), the size it was opened
+// with (maxSize), its frame rate, its short edge over its long edge (aspect)
+// and the longest edge it encodes at now (cur). It returns maxSize for the top
+// rung and 0 when maxSize is 0: a stream asked for its native size is left
+// alone.
+//
+// A configured size above the ladder's own rungs holds, and is regained, at
+// full rate whatever the ladder says: the size and rate together are what the
+// stream was opened with. -maxsize 1440 at 4 Mbps is 664x1440 on an iPhone,
+// 0.0697 bits a pixel at 60fps, so the ladder alone stepped it to 1080 on the
+// first live change and needed 6.02 Mbps to step back, above the 4 Mbps the
+// controller never exceeds. At or below 1080 the ladder decides alone, so the
+// defaults behave as they did.
+func sizeForBitRate(bps, full, maxSize, fps int, aspect float64, cur int) int {
 	if maxSize <= 0 || bps <= 0 || fps <= 0 || aspect <= 0 {
+		return maxSize
+	}
+	if full > 0 && bps >= full && maxSize > sizeRungs[0] {
 		return maxSize
 	}
 	rungs := []int{maxSize}
@@ -116,9 +128,12 @@ func (s *Session) resizeForBitRate(bps int) (int, error) {
 	}
 	// Simulators open at their native size (MaxSize 0), which is the top
 	// rung. It is remembered the first time through, before any step down
-	// has shrunk the SPS, and it holds while the rate is at least the one
-	// the session opened with: native at full rate is what a viewer on a
-	// clean link asked for, even where the ladder would pick a smaller rung.
+	// has shrunk the SPS, and it holds while the rate is at least the one the
+	// session opened with: native at full rate is what a viewer on a clean
+	// link asked for, even where the ladder would pick a smaller rung. A
+	// configured size above 1080 gets the same rule in sizeForBitRate. Both
+	// use openBitRate, never opts.BitRate, which changeBitRate has already
+	// moved to bps.
 	top := s.opts.MaxSize
 	if top <= 0 {
 		if s.nativeEdge == 0 {
@@ -133,7 +148,7 @@ func (s *Session) resizeForBitRate(bps int) (int, error) {
 	if fps <= 0 {
 		fps = target.DefaultMaxFPS
 	}
-	edge := sizeForBitRate(bps, top, fps, float64(short)/float64(long), long)
+	edge := sizeForBitRate(bps, s.openBitRate, top, fps, float64(short)/float64(long), long)
 	px := edge
 	if px == top {
 		px = 0

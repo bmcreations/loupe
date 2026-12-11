@@ -132,8 +132,9 @@ func TestAdapterProbesUpAfterASustainedCleanWindow(t *testing.T) {
 // stop, never overshoot it because the link looked good.
 func TestAdapterNeverExceedsTheConfiguredBitrate(t *testing.T) {
 	// Deliberately close to minAdaptiveBitRate: probing up from the floor
-	// reaches this ceiling in two steps, well inside maxAdaptiveChanges, so
-	// the ceiling is what has to stop it rather than the change cap.
+	// reaches this ceiling in one step (375 kbps is too close to it to stop
+	// at), well inside maxAdaptiveChanges, so the ceiling is what has to stop
+	// it rather than the change cap.
 	cfg := kbps(400)
 	a := NewBitrateAdapter(cfg)
 	_, now := feed(a, time.Now(), 12, BitrateSample{Frames: 20, Shed: 10, Bytes: 31_250})
@@ -888,4 +889,61 @@ func TestAStarvedLinkStillCutsWhenOfferedBytesAreKnown(t *testing.T) {
 	if rep.Gate != GateStarved || next != minAdaptiveBitRate {
 		t.Fatalf("gate %q next %d, want %q at the floor %d", rep.Gate, next, GateStarved, minAdaptiveBitRate)
 	}
+}
+
+// A -maxsize 1440 simulator cut to 348,486 bps by linkshaper climbed back by
+// half six times to 3,969,468, 0.8% short of the 4 Mbps it opened with. The
+// step from there to the ceiling was under minChangeFraction, so commit
+// rejected it as tooSmall on every clean window and the session held 496x1080
+// for good. A step up that would leave less than that to the ceiling goes to
+// the ceiling instead, so 2,646,312 goes straight to 4 Mbps. Steps further
+// down, and steps down, keep the rule.
+func TestAStepUpNearTheCeilingGoesToTheCeiling(t *testing.T) {
+	const configured = 4_000_000
+	// shedding drops half its frames on a link carrying 1.9 Mbps, 5% under
+	// the 2 Mbps the row starts at.
+	shedding := BitrateSample{Frames: 20, Shed: 10, Bytes: 237_500}
+	for _, c := range []struct {
+		name     string
+		from     int
+		sample   BitrateSample
+		want     int
+		wantGate BitrateGate
+	}{
+		{"last step reaches the ceiling", 2_646_312, cleanSample, configured, GateUp},
+		{"a step past the ceiling stops at it", 3_000_000, cleanSample, configured, GateUp},
+		{"a step well short of the ceiling is by half", 1_764_208, cleanSample, 2_646_312, GateUp},
+		{"at the ceiling nothing changes", configured, cleanSample, 0, GateInconclusive},
+		{"a step down under a tenth is still too small", 2_000_000, shedding, 0, GateTooSmall},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			a := NewLiveBitrateAdapter(configured)
+			a.current = c.from
+			got, gate := decide(t, a, c.sample)
+			if got != c.want || gate != c.wantGate {
+				t.Fatalf("from %d: got %d (%s), want %d (%s)", c.from, got, gate, c.want, c.wantGate)
+			}
+			if c.want == 0 && a.changes != 0 {
+				t.Fatalf("from %d: %d changes counted for a window that changed nothing", c.from, a.changes)
+			}
+		})
+	}
+}
+
+// decide feeds s once a second until the adapter makes a decision, and returns
+// it with the gate that made it.
+func decide(t *testing.T, a *BitrateAdapter, s BitrateSample) (int, BitrateGate) {
+	t.Helper()
+	now := time.Now()
+	for i := 0; i < 120; i++ {
+		now = now.Add(time.Second)
+		got, rep := a.Observe(now, s)
+		switch rep.Gate {
+		case GateAnchor, GateWindow, GateUpWindow, GateSettling:
+			continue
+		}
+		return got, rep.Gate
+	}
+	t.Fatal("no decision in 120s")
+	return 0, ""
 }

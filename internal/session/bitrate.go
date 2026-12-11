@@ -50,11 +50,12 @@ const (
 	// minChangeFraction stops a change too small to be worth a restart.
 	//
 	// It is shared with live changes, which cost no restart, because it
-	// guards a second thing. Every step up is by half, so only a step down
-	// can be this small, and a step down is aimed at goodput: shedding a
-	// fifth of the frames while the link carries within a tenth of the
-	// encoder's rate is nearly the linkCarried case, where the shedding has
-	// some other cause and a smaller encoder fixes nothing.
+	// guards a second thing. A step up is never this small: it is by half,
+	// or to the ceiling when half would stop less than this short of it
+	// (stepUp). So only a step down can be, and a step down is aimed at
+	// goodput: shedding a fifth of the frames while the link carries within
+	// a tenth of the encoder's rate is nearly the linkCarried case, where the
+	// shedding has some other cause and a smaller encoder fixes nothing.
 	minChangeFraction = 0.10
 
 	// liveSettleWindow, liveUpWindow and maxLiveAdaptiveChanges replace
@@ -486,11 +487,7 @@ func (a *BitrateAdapter) Observe(now time.Time, s BitrateSample) (int, BitrateRe
 		return 0, a.report(now, GateUpWindow)
 	}
 	if shedFrac <= upShedFraction && awaitFrac <= upAwaitFraction && a.current < a.configured {
-		next := a.current * 3 / 2
-		if next > a.configured {
-			next = a.configured
-		}
-		return a.commit(now, next, GateUp)
+		return a.commit(now, a.stepUp(), GateUp)
 	}
 	// A window that was neither bad enough to act on nor clean enough to
 	// count as recovery starts over, so evidence does not accumulate forever.
@@ -534,11 +531,7 @@ func (a *BitrateAdapter) commit(now time.Time, next int, gate BitrateGate) (int,
 		a.reset(now)
 		return 0, rep
 	}
-	delta := next - a.current
-	if delta < 0 {
-		delta = -delta
-	}
-	if float64(delta)/float64(a.current) < minChangeFraction {
+	if tooSmall(a.current, next) {
 		rep := a.report(now, GateTooSmall)
 		a.reset(now)
 		return 0, rep
@@ -552,6 +545,32 @@ func (a *BitrateAdapter) commit(now time.Time, next int, gate BitrateGate) (int,
 	rep.From, rep.To = from, next
 	a.reset(now)
 	return next, rep
+}
+
+// stepUp is the rate a clean window probes to: half again the current rate,
+// or the configured ceiling when that would pass it or stop short of it by
+// less than minChangeFraction. A step that stopped that close could never take
+// the last one: commit rejects it as tooSmall on every clean window after.
+// From 348,486 bps the climb by half reaches 3,969,468, 0.8% short of 4 Mbps,
+// and held a -maxsize 1440 session at 1080 for good. Going to the ceiling one
+// step early adds no change, where taking the last 0.8% as a step of its own
+// would spend one more, a restart on a relaunched encoder.
+func (a *BitrateAdapter) stepUp() int {
+	next := a.current * 3 / 2
+	if next >= a.configured || tooSmall(next, a.configured) {
+		return a.configured
+	}
+	return next
+}
+
+// tooSmall reports whether a move from cur to next is under minChangeFraction
+// of cur, too small to be worth a change.
+func tooSmall(cur, next int) bool {
+	delta := next - cur
+	if delta < 0 {
+		delta = -delta
+	}
+	return float64(delta)/float64(cur) < minChangeFraction
 }
 
 // recentChanges counts the changes inside the cap period, dropping the ones

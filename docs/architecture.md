@@ -235,7 +235,8 @@ How it decides:
   halves the rate. A link carrying under half the current rate while the viewer
   waits on keyframes for a fifth of the window steps down too.
 - **Up:** after 60s with almost no shedding and almost no keyframe waiting, by
-  half, with a 12s settle after each change and at most six changes per session.
+  half, or to the configured rate when half would stop within a tenth of it,
+  with a 12s settle after each change and at most six changes per session.
 - **A live-changing encoder** (a simulator's) settles for 2s, needs 15s clean to
   step up, and allows 24 changes in any 30 minutes.
 - **Slowest viewer wins:** the encoder is shared, so it fits inside the slower
@@ -243,9 +244,12 @@ How it decides:
 
 **A simulator also steps down in size as the rate falls**, because a low rate
 over a large picture comes out as blocks. After each live rate change the size
-is picked from a ladder (native, then 1080, 900, 720, 540) so each pixel gets at
-least 0.07 bits; 540 is the floor. A step up needs 1.5 times the target, and
-the native size returns only at the rate the session opened with. A recording
+is picked from a ladder (`-maxsize` or native, then 1080, 900, 720, 540) that
+aims for 0.07 bits a pixel; 540 is the floor, and holds below that. A step up
+needs 1.5 times the target. Native size, and a `-maxsize` above 1080, is held
+and regained at the rate the session opened with, whatever the ladder says:
+`-maxsize 1440` at 4 Mbps is 0.0697 bits a pixel, which the ladder alone would
+step down and never back. At 1080 and below the ladder decides. A recording
 holds the size, since the MP4 writer ends on a size change. Only simcap
 advertises `resize`, so Android and synthetic are unaffected.
 
