@@ -4,14 +4,22 @@ import (
 	"context"
 )
 
-// BootStatus is a snapshot of an AVD's boot, for a caller polling a boot it
-// started with `wait=0` or one that timed out. It reads no lock a boot holds.
+// BootStatus is a snapshot of an AVD's or a simulator's boot, for a caller
+// polling a boot it started with `wait=0` or one that timed out. It reads no
+// lock a boot holds.
 type BootStatus struct {
-	AVD string `json:"avd"`
+	// Target is the target id, avd:<name> or sim:<udid>.
+	Target string `json:"target"`
+	// AVD is the AVD's name; absent for a simulator.
+	AVD string `json:"avd,omitempty"`
 	// State is "up", "booting" or "stopped".
 	State string `json:"state"`
+	// SimState is simctl's word for a simulator ("Shutdown", "Booting",
+	// "Booted"); absent for an AVD.
+	SimState string `json:"simState,omitempty"`
 	// ProcessAlive is whether an emulator process for this AVD exists, one
-	// this server started or not.
+	// this server started or not. For a simulator, whether simctl says
+	// Booting or Booted.
 	ProcessAlive bool `json:"processAlive"`
 	// PID is that process, or 0.
 	PID int `json:"pid,omitempty"`
@@ -23,7 +31,7 @@ type BootStatus struct {
 	ADBState string `json:"adbState,omitempty"`
 	// BootCompleted is sys.boot_completed. Read only while adb says the
 	// device is ready and it is not paused, since getprop hangs on a
-	// paused VM.
+	// paused VM. For a simulator, whether State is up.
 	BootCompleted bool `json:"bootCompleted"`
 	// ElapsedMs is how long this server's boot has run, 0 when it started
 	// none.

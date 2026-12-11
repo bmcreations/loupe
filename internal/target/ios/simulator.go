@@ -44,9 +44,27 @@ func (s SimInfo) Booted() bool { return s.State == "Booted" }
 func ListSimulators(ctx context.Context) ([]SimInfo, error) {
 	out, err := exec.CommandContext(ctx, "xcrun", "simctl", "list", "-j", "devices", "available").Output()
 	if err != nil {
-		return nil, fmt.Errorf("simctl list: %w", err)
+		return nil, fmt.Errorf("simctl list: %w%s", err, exitStderr(err))
 	}
 	return parseSimctlList(out)
+}
+
+// exitStderr is ": " and the first line of a failed command's stderr, cut at
+// 200 bytes, or "" when there is none. Output's error alone reads "exit
+// status 1", which says nothing about why.
+func exitStderr(err error) string {
+	var ee *exec.ExitError
+	if !errors.As(err, &ee) {
+		return ""
+	}
+	line, _, _ := strings.Cut(strings.TrimSpace(string(ee.Stderr)), "\n")
+	if line = strings.TrimSpace(line); line == "" {
+		return ""
+	}
+	if len(line) > 200 {
+		line = line[:200]
+	}
+	return ": " + line
 }
 
 func parseSimctlList(raw []byte) ([]SimInfo, error) {
@@ -154,6 +172,13 @@ type Simulator struct {
 	// once do not both run simctl boot.
 	bootMu sync.Mutex
 	booted atomic.Bool
+	// boot tracks a boot this server started, for readers that must not wait
+	// on bootMu (bootstatus.go).
+	boot bootTrack
+	// slimWanted and slimRec are the slim check of a boot whose wait ran out,
+	// for the Boot that waits it out. Guarded by bootMu.
+	slimWanted []string
+	slimRec    map[string]any
 
 	// slim reports, at each boot this target starts, whether the boot should
 	// be slim (simslim.go). trace receives what that boot did. Nil skips both.
@@ -243,7 +268,10 @@ func (s *Simulator) Info() SimInfo {
 
 // Update records a fresh listing, so the drawer's "Boots on open" follows a
 // simulator booted or shut down from Xcode.
-func (s *Simulator) Update(info SimInfo) {
+func (s *Simulator) Update(info SimInfo) { s.UpdateListed(info, time.Now()) }
+
+// UpdateListed is Update for a listing whose simctl call began at listedAt.
+func (s *Simulator) UpdateListed(info SimInfo, listedAt time.Time) {
 	in := s.input() // before s.mu: the first call reads the UDID under it
 	b := info.Booted()
 	s.mu.Lock()
@@ -257,6 +285,7 @@ func (s *Simulator) Update(info SimInfo) {
 		stale = in.invalidate()
 	}
 	s.mu.Unlock()
+	s.boot.sawShutdown(info.State, listedAt)
 	if was != b {
 		s.bootedChanged(b, in, stale)
 	}
@@ -381,9 +410,12 @@ func (s *Simulator) ensureBooted(ctx context.Context) error {
 	defer s.bootMu.Unlock()
 	// The cached flag is up to 5s old, so one probe decides (simstate.go).
 	state := s.liveState(ctx)
+	// A boot this server started and a caller's wait ran out on is not done
+	// because simctl lists it Booted: that comes before bootstatus returns.
+	unfinished := s.boot.unfinished()
 	// Read after the probe: a booted listing that landed during it is newer than
 	// a flag read before, and must not send a healthy simulator down the boot path.
-	if s.booted.Load() && (state == "Booted" || state == "") {
+	if !unfinished && s.booted.Load() && (state == "Booted" || state == "") {
 		return nil
 	}
 	if state == "Shutting Down" {
@@ -392,24 +424,32 @@ func (s *Simulator) ensureBooted(ctx context.Context) error {
 			return err
 		}
 	}
+	began := time.Now()
+	s.boot.begin()
+	defer s.boot.end()
 	udid := s.UDID()
-	var wanted []string
-	var slimRec map[string]any
-	if state != "Booted" && state != "Booting" {
-		wanted, slimRec = s.prepareSlim()
+	// A failed probe during an unfinished boot leaves it to bootstatus -b,
+	// which boots it if needed.
+	if state != "Booted" && state != "Booting" && !(unfinished && state == "") {
+		s.slimWanted, s.slimRec = s.prepareSlim()
 		// "Unable to boot device in current state: Booted" is the listing being
 		// stale, not a failure; bootstatus below settles it either way.
 		if out, err := simctl(ctx, "boot", udid); err != nil &&
 			!strings.Contains(string(out), "current state: Booted") {
-			return fmt.Errorf("boot %s: %v: %s", s.Label(), err, strings.TrimSpace(string(out)))
+			return s.bootFailed(ctx, began, fmt.Errorf("boot %s: %v: %s", s.Label(), err, strings.TrimSpace(string(out))))
 		}
+	} else if !unfinished {
+		s.slimWanted, s.slimRec = nil, nil
 	}
 	// -b boots it if needed and returns once SpringBoard is up, which is
 	// when the framebuffer shows the home screen rather than a boot logo.
 	if out, err := simctl(ctx, "bootstatus", udid, "-b"); err != nil {
-		return fmt.Errorf("wait for %s to boot: %v: %s", s.Label(), err, strings.TrimSpace(string(out)))
+		return s.bootFailed(ctx, began, fmt.Errorf("wait for %s to boot: %v: %s", s.Label(), err, strings.TrimSpace(string(out))))
 	}
+	s.boot.finish()
 	s.bootedHere()
+	wanted, slimRec := s.slimWanted, s.slimRec
+	s.slimWanted, s.slimRec = nil, nil
 	if slimRec != nil {
 		if len(wanted) > 0 {
 			n, err := slimHonoured(ctx, udid, wanted)

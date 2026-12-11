@@ -749,6 +749,9 @@ func TestBootStatusOfANonEmulatorIs422(t *testing.T) {
 	if w.Code != http.StatusUnprocessableEntity {
 		t.Errorf("GET boot = %d %s; want 422", w.Code, w.Body.String())
 	}
+	if !strings.Contains(w.Body.String(), "only an AVD or a simulator") {
+		t.Errorf("GET boot body %s; want it to name the targets that have one", w.Body.String())
+	}
 }
 
 // bootClaimServer is a lifeServer for avd:a with a claim book on a clock the

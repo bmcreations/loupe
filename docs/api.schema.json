@@ -7304,12 +7304,18 @@
         "serial": {
           "type": "string"
         },
+        "simState": {
+          "type": "string"
+        },
         "state": {
+          "type": "string"
+        },
+        "target": {
           "type": "string"
         }
       },
       "required": [
-        "avd",
+        "target",
         "state",
         "processAlive",
         "bootCompleted"

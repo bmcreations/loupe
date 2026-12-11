@@ -422,7 +422,7 @@ func (m *Manager) SyncSimulatorsAt(listedAt time.Time, sims []ios.SimInfo, simca
 					"kind": "target-state", "target": id, "state": info.State, "was": was.State,
 				})
 			}
-			cur.Update(info)
+			cur.UpdateListed(info, listedAt)
 		} else {
 			sim := ios.NewSimulator(info, simcap)
 			sim.SetBootHooks(m.simSlim.Load, func(r map[string]any) { m.trace.Record(r) })

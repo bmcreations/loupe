@@ -159,16 +159,7 @@ func (s *Server) handleUI(w http.ResponseWriter, r *http.Request) {
 	ui, err := insp.Inspect(ctx)
 	if err != nil {
 		s.traceAgent(r, t.ID(), "ui", err)
-		if writeOwnerError(w, err) {
-			return
-		}
-		// Conflict rather than a gateway error: the device answered, and the
-		// fix is on the caller's side -- stop the other automation client.
-		status := http.StatusBadGateway
-		if errors.Is(err, target.ErrUIAutomationBusy) {
-			status = http.StatusConflict
-		}
-		writeJSON(w, status, ErrorResponse{Error: err.Error()})
+		writeInspectError(w, err)
 		return
 	}
 
@@ -1093,14 +1084,7 @@ func (s *Server) resolveMatch(w http.ResponseWriter, r *http.Request, t target.T
 		ui, err := insp.Inspect(ctx)
 		if err != nil {
 			s.traceAgent(r, t.ID(), "match", err)
-			if writeOwnerError(w, err) {
-				return nil, false
-			}
-			status := http.StatusBadGateway
-			if errors.Is(err, target.ErrUIAutomationBusy) {
-				status = http.StatusConflict
-			}
-			writeJSON(w, status, ErrorResponse{Error: err.Error()})
+			writeInspectError(w, err)
 			return nil, false
 		}
 		n, found, inDesc, err := target.PickVia(ui.Root, m)
@@ -1195,14 +1179,7 @@ func (s *Server) checkExpect(w http.ResponseWriter, r *http.Request, t target.Ta
 		ui, err := insp.Inspect(ctx)
 		if err != nil {
 			s.traceAgent(r, t.ID(), "expect", err)
-			if writeOwnerError(w, err) {
-				return false
-			}
-			status := http.StatusBadGateway
-			if errors.Is(err, target.ErrUIAutomationBusy) {
-				status = http.StatusConflict
-			}
-			writeJSON(w, status, ErrorResponse{Error: err.Error()})
+			writeInspectError(w, err)
 			return false
 		}
 		now := time.Now()

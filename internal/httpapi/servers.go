@@ -211,6 +211,25 @@ func callPeer(ctx context.Context, reg *peer.Registry, server string, req target
 	return &target.PeerResponse{Status: rep.Status, Body: rep.Body, ContentType: rep.ContentType}, nil
 }
 
+// writeInspectError answers a failed tree read, for every handler that reads
+// one. The device answered in both special cases: another automation client
+// holding it is the caller's to fix (409), and no app in front yet passes on
+// its own (503, retry in 2s). Anything else is the device failing (502).
+func writeInspectError(w http.ResponseWriter, err error) {
+	if writeOwnerError(w, err) {
+		return
+	}
+	status := http.StatusBadGateway
+	switch {
+	case errors.Is(err, target.ErrUIAutomationBusy):
+		status = http.StatusConflict
+	case errors.Is(err, target.ErrNoFrontmostApp):
+		status = http.StatusServiceUnavailable
+		w.Header().Set("Retry-After", "2")
+	}
+	writeJSON(w, status, ErrorResponse{Error: err.Error()})
+}
+
 // writeOwnerError answers a call to a peer target's owner that failed, and
 // reports whether it did. The owner's own refusal goes back verbatim, status
 // and body, so a caller sees its 409 claimedBy or humanHeld unchanged; no

@@ -24,7 +24,7 @@ const statusProbe = 3 * time.Second
 func (e *Emulator) BootStatus(ctx context.Context) target.BootStatus {
 	ctx, cancel := context.WithTimeout(ctx, statusProbe)
 	defer cancel()
-	st := target.BootStatus{AVD: e.cfg.AVD, State: BootStateStopped, LogPath: e.bootLogPath()}
+	st := target.BootStatus{Target: e.ID(), AVD: e.cfg.AVD, State: BootStateStopped, LogPath: e.bootLogPath()}
 	if started := e.boot.started.Load(); started != 0 && e.boot.alive.Load() {
 		st.ElapsedMs = time.Since(time.Unix(0, started)).Milliseconds()
 	}

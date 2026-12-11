@@ -589,30 +589,13 @@ func main() {
 	// Simulators are listed only when simcap is built. A simulator in the
 	// picker that fails every open with "simcap is not built" is a target
 	// the viewer can see and cannot watch, which is worse than its absence.
-	// simcapBin is set only once simctl lists simulators and simcap runs; a
-	// simulator created without both would never reach the picker.
+	// simcapBin is set once simcap runs, whether or not simctl's first
+	// listing worked: the poller retries it (simstart.go).
 	var simcapBin string
 	if !*noSimulators && runtime.GOOS == "darwin" {
-		if bin, err := filepath.Abs(*simcapPath); err != nil {
-			fmt.Fprintf(os.Stderr, "warning: simcap path: %v\n", err)
-		} else if _, err := os.Stat(bin); err != nil {
-			fmt.Printf("simulators: not listed, %s is not built (make simcap)\n", bin)
-		} else if err := ios.CheckSimcap(ctx, bin); err != nil {
-			fmt.Printf("simulators: not listed, %v (make simcap)\n", err)
-		} else if sims, err := ios.ListSimulators(ctx); err != nil {
-			fmt.Fprintf(os.Stderr, "warning: iOS simulator discovery failed: %v\n", err)
-		} else {
-			mgr.SyncSimulators(sims, bin)
-			for _, sim := range sims {
-				fmt.Printf("target: %s (%s, iOS %s, %s)\n", ios.SimulatorID(sim.UDID), sim.Name, sim.OSVersion, sim.State)
-			}
-			registered += len(sims)
-			simcapBin = bin
-			// A lookup of a sim: id not listed yet lists simctl once, so
-			// `simctl create` then `boot sim:<udid>` does not wait on the poll.
-			mgr.SetSimulatorRescan(func() { syncSimulators(ctx, mgr, bin, ios.ListSimulators) })
-			go watchSimulators(ctx, mgr, bin)
-		}
+		var n int
+		simcapBin, n = startSimulators(ctx, mgr, *simcapPath, ios.CheckSimcap, ios.ListSimulators, newSimListLog())
+		registered += n
 	}
 
 	// The Mac's own pasteboard joins the shared clipboard whenever simcap is
@@ -1142,14 +1125,15 @@ func settle(fs *flag.FlagSet, path string) (string, config.Config, map[string]bo
 	return path, cfg, pinned, nil
 }
 
-// simulatorPoll is how often simctl is listed. There is no track-devices for
-// simctl; a listing costs about 0.24s with 19 simulators installed.
-const simulatorPoll = 5 * time.Second
+// simulatorPoll is how often simctl is listed, and how long one listing may
+// take. There is no track-devices for simctl; a listing costs about 0.24s
+// with 19 simulators installed. A variable so tests shorten it.
+var simulatorPoll = 5 * time.Second
 
 // watchSimulators keeps the simulators in the target list in step with
 // simctl, so one created, deleted, booted or shut down in Xcode shows up
 // without a restart.
-func watchSimulators(ctx context.Context, mgr *httpapi.Manager, simcap string) {
+func watchSimulators(ctx context.Context, mgr *httpapi.Manager, simcap string, list simLister, log *simListLog) {
 	tick := time.NewTicker(simulatorPoll)
 	defer tick.Stop()
 	for {
@@ -1158,7 +1142,7 @@ func watchSimulators(ctx context.Context, mgr *httpapi.Manager, simcap string) {
 			return
 		case <-tick.C:
 		}
-		syncSimulators(ctx, mgr, simcap, ios.ListSimulators)
+		_, _ = syncSimulators(ctx, mgr, simcap, list, log)
 	}
 }
 
@@ -1166,17 +1150,30 @@ func watchSimulators(ctx context.Context, mgr *httpapi.Manager, simcap string) {
 // for a lookup's rescan alike. listedAt is taken before simctl runs, so
 // SyncSimulatorsAt drops a listing older than one already applied and skips a
 // simulator unregistered while it ran.
-func syncSimulators(ctx context.Context, mgr *httpapi.Manager, simcap string, list func(context.Context) ([]ios.SimInfo, error)) {
+//
+// A failed listing goes to log, unless ctx itself ended (the server is
+// stopping), and returns its error.
+func syncSimulators(ctx context.Context, mgr *httpapi.Manager, simcap string, list simLister, log *simListLog) ([]ios.SimInfo, error) {
 	lctx, cancel := context.WithTimeout(ctx, simulatorPoll)
 	defer cancel()
 	listedAt := time.Now()
 	sims, err := list(lctx)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, err
+		}
+		if errors.Is(lctx.Err(), context.DeadlineExceeded) {
+			// simctl killed at the bound reads "signal: killed".
+			err = fmt.Errorf("timed out after %s", simulatorPoll)
+		}
+		log.failed(err)
 		// A failed listing is not every simulator deleted. Keep the last
 		// one rather than marking them all missing.
-		return
+		return nil, err
 	}
+	log.listed(len(sims))
 	mgr.SyncSimulatorsAt(listedAt, sims, simcap)
+	return sims, nil
 }
 
 // iosDevicePoll is how often devicectl is listed. Like simctl it has no

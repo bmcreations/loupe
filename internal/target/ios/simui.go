@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"time"
 
 	"github.com/bmcreations/loupe/internal/target"
 )
@@ -52,6 +53,9 @@ func (s *Simulator) Inspect(ctx context.Context) (*target.UI, error) {
 		return nil, err
 	}
 	ui, err := s.inspect(ctx, w, h)
+	if errors.Is(err, errAXNoFrontmost) {
+		ui, err = s.waitForFrontmost(ctx, w, h)
+	}
 	if !errors.Is(err, errAXNoFrame) {
 		return ui, err
 	}
@@ -63,21 +67,72 @@ func (s *Simulator) Inspect(ctx context.Context) (*target.UI, error) {
 	return s.inspect(ctx, w, h)
 }
 
+// waitForFrontmost reads the tree again every axFrontRetryEvery while simcap
+// finds no app in front (#224), for up to axFrontWait and never past ctx. Any
+// other answer, the tree or another error, ends the wait. Each dump is bounded
+// by the time left, so a slow one ends with the wait rather than at the
+// helper's own timeout. A cut-off stops the helper, so no read starts with
+// less than one interval left: a plain give-up keeps it.
+func (s *Simulator) waitForFrontmost(ctx context.Context, w, h int) (*target.UI, error) {
+	began := time.Now()
+	giveUp := func() error {
+		return fmt.Errorf("accessibility dump: %w after %s: an app is still launching or SpringBoard is restarting; retry in a few seconds. If it keeps failing, the simulator's accessibility may be broken (see docs/ios.md)",
+			errAXNoFrontmost, time.Since(began).Round(100*time.Millisecond))
+	}
+	for {
+		left := axFrontWait - time.Since(began)
+		if left <= 0 {
+			return nil, giveUp()
+		}
+		pause := time.NewTimer(min(axFrontRetryEvery, left))
+		select {
+		case <-ctx.Done():
+			pause.Stop()
+			return nil, giveUp()
+		case <-pause.C:
+		}
+		left = axFrontWait - time.Since(began)
+		if left < axFrontRetryEvery {
+			return nil, giveUp()
+		}
+		actx, cancel := context.WithTimeout(ctx, left)
+		ui, err := s.dumpTree(actx, w, h)
+		cut := actx.Err() != nil
+		cancel()
+		if err == nil {
+			s.fillBars(ctx, ui)
+			return ui, nil
+		}
+		if !errors.Is(err, errAXNoFrontmost) && !cut {
+			return nil, err
+		}
+	}
+}
+
 func (s *Simulator) inspect(ctx context.Context, w, h int) (*target.UI, error) {
+	ui, err := s.dumpTree(ctx, w, h)
+	if err != nil {
+		return nil, err
+	}
+	s.fillBars(ctx, ui)
+	return ui, nil
+}
+
+// dumpTree asks simcap for the tree and parses it.
+func (s *Simulator) dumpTree(ctx context.Context, w, h int) (*target.UI, error) {
 	out, err := s.input().do(ctx, 0, "ui")
 	if err != nil {
 		return nil, fmt.Errorf("accessibility dump: %w", err)
 	}
-	ui, err := parseAXTree([]byte(out), w, h)
-	if err != nil {
-		return nil, err
-	}
-	// Bars that list no children (simfill.go). A failed hit test keeps the
-	// tree as dumped, plus whatever was found before it.
+	return parseAXTree([]byte(out), w, h)
+}
+
+// fillBars fills in bars that list no children (simfill.go). A failed hit
+// test keeps the tree as dumped, plus whatever was found before it.
+func (s *Simulator) fillBars(ctx context.Context, ui *target.UI) {
 	if s.canHit(ctx) {
 		_ = fillByHit(ui, func(x, y int) (*target.Node, error) { return s.hitAt(ctx, x, y, ui.Scale) })
 	}
-	return ui, nil
 }
 
 // parseAXTree turns simcap's tree into loupe's, in device pixels.

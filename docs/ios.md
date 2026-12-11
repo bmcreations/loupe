@@ -34,7 +34,13 @@ and simcap has only been run against iPhones.
 - **Simulators are listed only when simcap is built.** Without it they would
   be in the picker and fail every open with "simcap is not built".
 - The list refreshes every 5s. A failed listing keeps the last one rather
-  than marking every simulator missing.
+  than marking every simulator missing. That holds at startup too: when the
+  first listing fails or hangs (each listing gives up after 5s), loupe still
+  polls, and the simulators appear once a listing works. The log gets one
+  warning when listing starts failing, one when the error changes, a
+  reminder at most once a minute, and one line when it recovers, with the
+  number of failed attempts. The warning carries the first line of simctl's
+  stderr.
 - **A simulator shut down outside loupe** (`simctl`, Device Hub, Simulator.app
   quitting) is picked up by that refresh. Its input helper is restarted the
   next time the simulator is booted or driven, so `ui` and input work again
@@ -53,6 +59,17 @@ and simcap has only been run against iPhones.
   apart from the 5s poll: a call or list that arrives while one runs waits for
   it. A call waits on simctl at most 3s in all, that listing and its own
   together, then answers 404; a hung simctl runs on in the background.
+- **A first boot** after `simctl create` or an OS update migrates data and can
+  outrun a boot's `wait`. The 504 then says the simulator is still booting,
+  with simctl's state and the time waited, and the boot goes on. `GET
+  /api/devices/boot?target=sim:<udid>` watches it (`state` `booting`, then
+  `up`). Before driving it, `POST /api/devices/boot` again: that waits for the
+  same boot, answers 200 once it has finished, and runs loupe's setup after a
+  boot (the input helper, the Device Hub check), which a caller that only polls
+  `GET` skips. Until then the simulator is not "already running", even once
+  simctl lists it `Booted`. Wait for that 200 before shutting it down too:
+  a shutdown about a second into a boot has left simulators unable to read
+  their accessibility tree on every later boot.
 - **Shut Down and Delete** in the picker stop a simulator and remove it. A
   stopped simulator refuses a reopen while the stop runs and for 10s after
   it. A deleted simulator is
@@ -69,7 +86,7 @@ and simcap has only been run against iPhones.
 | Coordinates | `/api/input`, `/api/ui` and `/api/screenshot` use framebuffer pixels. Touches in the stream are scaled up for you. |
 | Two fingers | The stream turns a second finger into a two-point gesture, which zoomed a photo in Photos. `/api/input {"action":"pinch","x","y","scale"}` runs the same gesture, spreading over 30% to 60% of the screen's short side for a scale of 2. No rotation. |
 | Scroll | A wheel or trackpad scroll from a viewer drags one finger and lifts it when the deltas stop. A unit drags 14% of the screen's height. The finger lands only past about 20 points, so a nudge never taps. A trackpad's momentum carries it, so a flick ends without a second fling. At the edge it lifts and grips again where the scroll began. 3 units moved Settings' list 37% of the screen. |
-| `/api/ui` | The accessibility tree of the frontmost app, SpringBoard on the Home Screen. A node's `center` goes straight into `/api/input`. The label is `text`; a text field's contents or placeholder are `value`, which Android never sets. |
+| `/api/ui` | The accessibility tree of the frontmost app, SpringBoard on the Home Screen. A node's `center` goes straight into `/api/input`. The label is `text`; a text field's contents or placeholder are `value`, which Android never sets. Just after a launch, or while SpringBoard restarts, no app is in front: the read waits up to 3 seconds for one, then answers 503 with `Retry-After: 2`. If every read keeps answering 503 while the screen shows the Home Screen, the simulator's accessibility is broken and retrying does not help: delete the simulator and create a new one. Two simulators shut down about a second into a boot did this on every later boot. |
 | Bitrate | Adaptive bitrate changes the encoder in place, with no restart or keyframe wait (see Adaptive bitrate in `docs/architecture.md`). |
 | Keyboard | Opening the phone's keyboard from the viewer hides the simulator's on-screen keyboard, so it does not cover the lower half. |
 | Open URL | `https` links open in the app that claims them (below). |

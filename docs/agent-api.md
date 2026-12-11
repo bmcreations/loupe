@@ -32,6 +32,7 @@ Common refusals on routes that change a device:
 | 409 | `handsOff` | The target is marked off limits. No retry time. |
 | 409 | `interrupted` | A person sent an interrupt flag the agent has not read ([flags.md](flags.md)). |
 | 503 | `claimLockBusy` | `POST` or `DELETE /api/claims`, or the holder's boot: another loupe server on the Mac held the claims lock for 5 seconds. Nothing changed. Has a `Retry-After` header. Retry. |
+| 503 | none | A tree read (`/api/ui`, `match`, `expect`, `scroll`) on a simulator found no app in front for 3 seconds: an app is still launching or SpringBoard is restarting. `Retry-After: 2`. Retry. |
 
 ## Routes
 
@@ -1005,9 +1006,9 @@ reason. They are arbitrated like `launch`, so `humanHeld`, `claimedBy` and
 
 | Route | Effect | Answer |
 |---|---|---|
-| `POST /api/devices/boot?target=[&wait=]` | Boots without opening a stream. A running target answers 200 at once. `wait` is how long to hold the request: a duration (`90s`, `10m`) or seconds, default 4 minutes, at most 15 minutes. `wait=0` starts the boot in the background and answers at once. | 200 `TargetInfo` once up; 202 `BootStatus` for `wait=0`; 504 when `wait` ran out first |
-| `GET /api/devices/boot?target=avd:<name>` | How an AVD's boot is going, without waking or arbitrating anything. | 200 `BootStatus` |
-| `POST /api/devices/shutdown?target=[&save=1]` | Stops the target. Refused if it is already `bootsOnOpen`, unless an emulator process for the AVD is still booting; stopping a boot that never came up saves no snapshot. `save=1` (an AVD only) first saves its state over `loupe-warm`, even with `emulatorKeepState` off, so every later boot starts from it, and the listing then carries `startSavedAt`. With `save=1`, a stream that has not let go is 409 `busy`, a failed save is 502 and the AVD stays up, and a simulator or an AVD still booting is 422 `notSupported`. | 200 `TargetInfo` |
+| `POST /api/devices/boot?target=[&wait=]` | Boots without opening a stream. A running target answers 200 at once. `wait` is how long to hold the request: a duration (`90s`, `10m`) or seconds, default 4 minutes, at most 15 minutes. `wait=0` starts the boot in the background and answers at once. A simulator whose earlier boot outran its `wait` is not running yet, though simctl may list it `Booted`: the boot waits for it again. On a simulator the 504 names the simctl state and the time waited. | 200 `TargetInfo` once up; 202 `BootStatus` for `wait=0`; 504 when `wait` ran out first |
+| `GET /api/devices/boot?target=avd:<name>` or `sim:<udid>` | How a boot is going, without waking or arbitrating anything. It is for watching: on a simulator, start driving on the 200 from `POST`, not on `up` here, because loupe's own setup after a boot (the input helper, the Device Hub check) runs inside `POST`. | 200 `BootStatus` |
+| `POST /api/devices/shutdown?target=[&save=1]` | Stops the target. Refused if it is already `bootsOnOpen`, unless an emulator process for the AVD is still booting; a simulator is refused until the listing reads it `Booted`, which can come before its boot has finished, so `POST /api/devices/boot` again and wait for its 200 first; stopping a boot that never came up saves no snapshot. `save=1` (an AVD only) first saves its state over `loupe-warm`, even with `emulatorKeepState` off, so every later boot starts from it, and the listing then carries `startSavedAt`. With `save=1`, a stream that has not let go is 409 `busy`, a failed save is 502 and the AVD stays up, and a simulator or an AVD still booting is 422 `notSupported`. | 200 `TargetInfo` |
 | `DELETE /api/devices?target=` | Stops it if running, then deletes it. | 204 |
 | `POST /api/devices/reset?target=avd:<name>` | Stops the AVD without saving, discards `loupe-warm` and any saved start state, and wipes its data on the next boot. Works on a stopped AVD. A simulator is 422 `notSupported`. | 200 `TargetInfo` |
 
@@ -1021,13 +1022,21 @@ Other errors:
 | 502 | | The boot, stop or delete failed. |
 | 504 | | The boot outran `wait`; the emulator is still tracked (see below). |
 
-`BootStatus` has `state` (`up`, `booting`, `stopped`), `processAlive` and `pid`
-(an emulator process for that AVD, whoever started it), `serial`, `adbState`
-(adb's word, such as `offline`, or `absent`), `bootCompleted`
+`BootStatus` has `target` (the id asked about), `state` (`up`, `booting`,
+`stopped`), and `elapsedMs`. For an AVD it also has `avd`, `processAlive` and
+`pid` (an emulator process for that AVD, whoever started it), `serial`,
+`adbState` (adb's word, such as `offline`, or `absent`), `bootCompleted`
 (`sys.boot_completed`, read only while adb says `device` and the VM is not
-paused), `elapsedMs` and `logPath`, the file the emulator's stdout and stderr go
-to (`~/Library/Caches/loupe/emulator-<name>.log`). A target that is not an AVD
-answers 422 `notSupported`.
+paused) and `logPath`, the file the emulator's stdout and stderr go to
+(`~/Library/Caches/loupe/emulator-<name>.log`). For a simulator it has
+`simState` (simctl's word: `Shutdown`, `Booting`, `Booted`, `Shutting Down`),
+`processAlive` (simctl says `Booting` or `Booted`) and `bootCompleted` (`state`
+is `up`); it has no `avd`, `pid`, `serial`, `adbState` or `logPath`. A
+simulator is `up` once simctl lists it `Booted` and `simctl bootstatus`
+returns within 1s, `booting` while it is `Booting`, `Booted` without that, or a
+boot loupe started is in flight, and `stopped` otherwise. `elapsedMs` counts
+from the boot loupe started, while it is `booting`. A target that is neither
+an AVD nor a simulator answers 422 `notSupported`.
 
 A boot that runs past `wait` (or past the emulator's own 3-minute budget when
 no `wait` bounds it) does not kill the emulator. loupe keeps tracking the
