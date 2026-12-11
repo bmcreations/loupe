@@ -2047,9 +2047,11 @@ func (s *Server) handleUninstall(w http.ResponseWriter, r *http.Request) {
 
 // installIOS is handleInstall for a simulator or an iPhone: one archive,
 // an .ipa or a zipped .app. Package is the bundle ID, read from the app's
-// Info.plist, so ?launch=1 opens it the same way. A body that holds no app
-// is a 400; the device refusing one, a 422 naming CoreDevice's or simctl's
-// error.
+// Info.plist, so ?launch=1 opens it the same way. A body that holds no app,
+// or one that cannot be unpacked safely (an entry stored under a link, two
+// entries on one name, a link out of the bundle), is a 400; one that unpacks
+// to over ios.maxAppBytes is a 413, as an upload over maxInstallBytes is;
+// the device refusing an app, a 422 naming CoreDevice's or simctl's error.
 func (s *Server) installIOS(w http.ResponseWriter, r *http.Request, t target.Target, inst target.AppInstaller,
 	ctx context.Context, archive string, n int64, began time.Time) {
 	res, err := inst.InstallApp(ctx, archive)
@@ -2068,6 +2070,10 @@ func (s *Server) installIOS(w http.ResponseWriter, r *http.Request, t target.Tar
 			resp.Launch = s.launchInstalled(r, t, resp.Package, "")
 		}
 		writeJSON(w, http.StatusOK, resp)
+	case errors.Is(err, ios.ErrAppTooLarge):
+		rec["outcome"] = "tooLarge"
+		s.trace.Record(rec)
+		writeJSON(w, http.StatusRequestEntityTooLarge, ErrorResponse{Error: err.Error()})
 	case errors.Is(err, ios.ErrNotIOSApp):
 		rec["outcome"] = "notApp"
 		s.trace.Record(rec)

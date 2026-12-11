@@ -742,7 +742,15 @@ curl --data-binary @Name.ipa "$URL/api/install?target=ios:$UDID&launch=1"
   not booted, with "Unable to lookup in current state: Shutdown". Both are a
   422 with `code: "simctlInstall"`.
 - An archive with no `.app`, two of them, or an entry or link that leaves the
-  bundle is a 400.
+  bundle is a 400. So is one that stores a file under a link, gives a file and
+  a link the same name, or has a link target over 1023 bytes. Links that stay
+  in the bundle are kept, including ones to files listed after them or to
+  nothing.
+- An app that unpacks to over 4 GiB is a 413. It is refused up front, before
+  anything is written, when the sizes the zip declares add up to over 4 GiB,
+  and the bytes written are counted as well, since a header can lie. An upload
+  over 1 GiB is a 413 too; `error` says which. A refused archive leaves
+  nothing on disk.
 - macOS's own entries are skipped when the archive is unpacked: `__MACOSX/`,
   and the AppleDouble `._*` files plain `ditto` writes beside each file with
   extended attributes. Installed as they were, a `PlugIns/._Name.appex` failed
