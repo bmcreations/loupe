@@ -260,6 +260,14 @@ type activeTunnel struct {
 	hasSerial chan struct{}
 	hasBoth   chan struct{}
 
+	// onSession is called once, the moment the CLI prints a session/tunnel
+	// ID, until the start is sealed. recMu serialises it with seal so no call
+	// begins after startTunnel has returned.
+	onSession func(id string) error
+	recMu     sync.Mutex
+	sealed    bool
+	recordErr error
+
 	mu        sync.Mutex
 	serial    string
 	sessionID string
@@ -268,6 +276,35 @@ type activeTunnel struct {
 	claimed   bool
 	closed    bool
 	stopOnce  sync.Once
+}
+
+// seal stops onSession from firing again. A session ID the CLI prints after
+// the start returned is not recorded.
+func (t *activeTunnel) seal() {
+	t.recMu.Lock()
+	t.sealed = true
+	t.recMu.Unlock()
+}
+
+// recordSession hands a newly parsed session ID to onSession, once.
+func (t *activeTunnel) recordSession(id string) {
+	if t.onSession == nil {
+		return
+	}
+	t.recMu.Lock()
+	defer t.recMu.Unlock()
+	if t.sealed {
+		return
+	}
+	if err := t.onSession(id); err != nil && t.recordErr == nil {
+		t.recordErr = err
+	}
+}
+
+func (t *activeTunnel) recordFailure() error {
+	t.recMu.Lock()
+	defer t.recMu.Unlock()
+	return t.recordErr
 }
 
 func (t *activeTunnel) scan(r io.Reader, serialOnce, bothOnce *sync.Once) {
@@ -292,12 +329,18 @@ func (t *activeTunnel) scan(r io.Reader, serialOnce, bothOnce *sync.Once) {
 		if t.serial == "" && parsed.Serial != "" {
 			t.serial = parsed.Serial
 		}
+		newSession := ""
 		if t.sessionID == "" && parsed.SessionID != "" {
 			t.sessionID = parsed.SessionID
+			newSession = parsed.SessionID
 		}
 		gotSerial := t.serial != ""
 		gotBoth := t.serial != "" && t.sessionID != ""
 		t.mu.Unlock()
+		// Record before signalling, so startTunnel never returns ahead of it.
+		if newSession != "" {
+			t.recordSession(newSession)
+		}
 		if gotSerial {
 			serialOnce.Do(func() { close(t.hasSerial) })
 		}
@@ -338,20 +381,34 @@ const (
 	defaultSessionIDGrace     = 100 * time.Millisecond
 )
 
-func (d *Driver) startTunnel(ctx context.Context, creds cloud.Credentials, model, osVersion, deviceID string) (*activeTunnel, ParsedTunnel, error) {
+// tunnelSelector is what a start asks device-tunnel for.
+type tunnelSelector struct {
+	model     string
+	osVersion string
+	deviceID  string
+}
+
+// startTunnel runs `device-tunnel start` and waits for the forwarded ADB
+// serial. onSession, when set, is called as soon as the CLI prints a session
+// ID, so the caller can record it before the start finishes.
+//
+// The returned ParsedTunnel carries whatever the CLI printed, also on error:
+// a start that fails or times out after the session ID appeared still names
+// a remote session the caller must release.
+func (d *Driver) startTunnel(ctx context.Context, creds cloud.Credentials, sel tunnelSelector, onSession func(id string) error) (*activeTunnel, ParsedTunnel, error) {
 	cliPath := d.findCLI()
 	if cliPath == "" {
 		return nil, ParsedTunnel{}, fmt.Errorf("%w: %s", cloud.ErrNotInstalled, CLIInstallHint)
 	}
 	args := []string{"start"}
-	if model != "" {
-		args = append(args, "--device", model)
+	if sel.model != "" {
+		args = append(args, "--device", sel.model)
 	}
-	if osVersion != "" {
-		args = append(args, "--os-version", osVersion)
+	if sel.osVersion != "" {
+		args = append(args, "--os-version", sel.osVersion)
 	}
-	if deviceID != "" {
-		args = append(args, "--udid", deviceID)
+	if sel.deviceID != "" {
+		args = append(args, "--udid", sel.deviceID)
 	}
 	// Credentials MUST only be passed via subprocess environment, never CLI args.
 	extraEnv := []string{
@@ -369,6 +426,7 @@ func (d *Driver) startTunnel(ctx context.Context, creds cloud.Credentials, model
 		done:      make(chan struct{}),
 		hasSerial: make(chan struct{}),
 		hasBoth:   make(chan struct{}),
+		onSession: onSession,
 	}
 
 	var serialOnce, bothOnce sync.Once
@@ -391,6 +449,15 @@ func (d *Driver) startTunnel(ctx context.Context, creds cloud.Credentials, model
 		at.mu.Unlock()
 		close(at.done)
 	}()
+
+	// fail ends the start: no more recording, the process stopped, and the
+	// session ID the CLI printed (if any) handed back with the error.
+	fail := func(err error) (*activeTunnel, ParsedTunnel, error) {
+		at.seal()
+		_ = at.stop()
+		_, serial, sessionID, _ := at.outputSnapshot()
+		return nil, ParsedTunnel{Serial: serial, SessionID: sessionID}, err
+	}
 
 	startTimeout := d.tunnelStartTimeout
 	if startTimeout <= 0 {
@@ -416,36 +483,39 @@ func (d *Driver) startTunnel(ctx context.Context, creds cloud.Credentials, model
 		case <-gTimer.C:
 		case <-ctx.Done():
 			gTimer.Stop()
-			_ = at.stop()
-			return nil, ParsedTunnel{}, fmt.Errorf("device-tunnel start cancelled: %w", ctx.Err())
+			return fail(fmt.Errorf("device-tunnel start cancelled: %w", ctx.Err()))
 		}
 		gTimer.Stop()
 	case <-at.done:
 		// Process exited before signalling serial; inspect output below.
 	case <-timer.C:
 		lines, _, _, _ := at.outputSnapshot()
-		_ = at.stop()
 		detail := summarizeLines(lines, creds)
 		if detail != "" {
-			return nil, ParsedTunnel{}, fmt.Errorf("%w: device-tunnel timed out waiting for ADB serial: %s", cloud.ErrUpstream, detail)
+			return fail(fmt.Errorf("%w: device-tunnel timed out waiting for ADB serial: %s", cloud.ErrUpstream, detail))
 		}
-		return nil, ParsedTunnel{}, fmt.Errorf("%w: device-tunnel timed out waiting for ADB serial after %s", cloud.ErrUpstream, startTimeout)
+		return fail(fmt.Errorf("%w: device-tunnel timed out waiting for ADB serial after %s", cloud.ErrUpstream, startTimeout))
 	case <-ctx.Done():
-		_ = at.stop()
-		return nil, ParsedTunnel{}, fmt.Errorf("device-tunnel start cancelled: %w", ctx.Err())
+		return fail(fmt.Errorf("device-tunnel start cancelled: %w", ctx.Err()))
 	}
 
+	// No session ID printed after this point is recorded.
+	at.seal()
 	lines, serial, sessionID, exitErr := at.outputSnapshot()
+	if rerr := at.recordFailure(); rerr != nil {
+		return fail(rerr)
+	}
 	if serial == "" {
 		_ = at.stop()
-		return nil, ParsedTunnel{}, classifyTunnelError(lines, exitErr, creds)
+		_, _, sessionID, _ = at.outputSnapshot()
+		return nil, ParsedTunnel{SessionID: sessionID}, classifyTunnelError(lines, exitErr, creds)
 	}
 	// If the process already exited with an error even after printing a serial,
 	// fail rather than returning a dead tunnel.
 	select {
 	case <-at.done:
 		if exitErr != nil {
-			return nil, ParsedTunnel{}, classifyTunnelError(lines, exitErr, creds)
+			return nil, ParsedTunnel{Serial: serial, SessionID: sessionID}, classifyTunnelError(lines, exitErr, creds)
 		}
 	default:
 	}
@@ -505,13 +575,47 @@ func isUsageErrorText(lower string) bool {
 		strings.Contains(lower, "usage:")
 }
 
-func isAlreadyStoppedText(lower string) bool {
-	return strings.Contains(lower, "not found") ||
-		strings.Contains(lower, "already stopped") ||
-		strings.Contains(lower, "no active tunnel") ||
-		strings.Contains(lower, "no such tunnel") ||
-		strings.Contains(lower, "already closed") ||
-		strings.Contains(lower, "session has ended")
+// reAlreadyStopped matches only a CLI saying the session or tunnel it was
+// asked to stop is not there or is already over. Anything else, such as
+// "configuration file not found" or "device-tunnel: command not found", has
+// stopped nothing and must stay a retryable failure.
+var reAlreadyStopped = []*regexp.Regexp{
+	// "session not found", "tunnel <id> not found", "session id <id> was not found".
+	// The only token allowed between the noun and "not found" is the ID being
+	// stopped (rewritten to idPlaceholder), so "session token not found" and
+	// "tunnel binary not found" do not match. The leading class keeps
+	// "device-tunnel not found" (a missing binary) out.
+	regexp.MustCompile(`(?:^|[^\w-])(?:session|tunnel)(?:\s+id)?(?:\s+["']?` + idPlaceholder + `["']?)?\s+(?:was\s+|is\s+)?not\s+found`),
+	regexp.MustCompile(`\bno\s+such\s+(?:session|tunnel)\b`),
+	regexp.MustCompile(`\bno\s+(?:active|running|open)\s+(?:session|tunnel)\b`),
+	regexp.MustCompile(`\bno\s+(?:session|tunnel)s?\s+found\b`),
+	// "session has ended", "tunnel is already closed", "session already stopped".
+	regexp.MustCompile(`(?:^|[^\w-])(?:session|tunnel)(?:\s+id)?(?:\s+["']?` + idPlaceholder + `["']?)?\s+(?:(?:has|was|is)\s+(?:already\s+)?|already\s+)(?:ended|stopped|closed|terminated|expired)\b`),
+}
+
+// idPlaceholder stands in for the session ID being stopped in output being
+// matched; it cannot occur in CLI text.
+const idPlaceholder = "\x01id\x01"
+
+// isAlreadyStoppedText reports whether the CLI output (lower-cased) says the
+// session or tunnel identified by id is gone. id is the session ID passed to
+// `stop --session-id`, or "" for a stop by device. Authentication failures and
+// usage errors never count, whatever else the text says.
+func isAlreadyStoppedText(lower, id string) bool {
+	if id = strings.ToLower(strings.TrimSpace(id)); id != "" {
+		lower = strings.ReplaceAll(lower, id, idPlaceholder)
+	}
+	// After the rewrite, so an ID that happens to contain "401" is not read
+	// as an auth failure.
+	if isAuthFailureText(lower) {
+		return false
+	}
+	for _, re := range reAlreadyStopped {
+		if re.MatchString(lower) {
+			return true
+		}
+	}
+	return false
 }
 
 func classifyTunnelError(lines []string, runErr error, creds cloud.Credentials) error {

@@ -700,13 +700,17 @@ func TestDaemonModeAndReconnect(t *testing.T) {
 		t.Fatalf("expected 1 start call after Reserve+Connect, got %d", got)
 	}
 
-	// Close + second Connect (reconnect path) spawns a fresh tunnel.
+	// Close + Reconnect spawns a fresh tunnel. The CLI reports the same
+	// session ID, so there is no replacement reservation.
 	if err := h1.Close(); err != nil {
 		t.Fatalf("h1.Close: %v", err)
 	}
-	h2, err := d.Connect(context.Background(), res)
+	h2, repl, err := d.Reconnect(context.Background(), res)
 	if err != nil {
-		t.Fatalf("Connect 2 (reconnect): %v", err)
+		t.Fatalf("Reconnect: %v", err)
+	}
+	if repl != nil {
+		t.Fatalf("Reconnect replacement = %+v, want nil for an unchanged session ID", repl)
 	}
 	if h2.Serial != "localhost:15562" {
 		t.Fatalf("h2.Serial = %q, want localhost:15562", h2.Serial)
@@ -719,7 +723,7 @@ func TestDaemonModeAndReconnect(t *testing.T) {
 	}
 }
 
-func TestSyntheticSessionIDStopsRemoteTunnelBySerial(t *testing.T) {
+func TestSyntheticSessionIDStopsRemoteTunnelByDevice(t *testing.T) {
 	var stopArgs []string
 	runner := &fakeRunner{
 		onStart: func(_ context.Context, _ string, _ []string, _ []string) (Process, error) {
@@ -761,8 +765,9 @@ func TestSyntheticSessionIDStopsRemoteTunnelBySerial(t *testing.T) {
 	if err := d.Release(context.Background(), res); err != nil {
 		t.Fatalf("Release: %v", err)
 	}
-	if !slices.Equal(stopArgs, []string{"stop", "--serial", "localhost:15570"}) {
-		t.Fatalf("stop args = %v, want stop --serial localhost:15570", stopArgs)
+	// device-tunnel stop has no --serial; a synthetic session is stopped by name.
+	if !slices.Equal(stopArgs, []string{"stop", "--device-name", "Pixel 8"}) {
+		t.Fatalf("stop args = %v, want stop --device-name \"Pixel 8\"", stopArgs)
 	}
 }
 

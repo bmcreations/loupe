@@ -97,11 +97,17 @@ type Driver struct {
 
 	mu      sync.Mutex
 	tunnels map[string]*activeTunnel
+	// superseded holds synthetic session IDs whose remote tunnel Reconnect
+	// already stopped, so their release does not stop the replacement.
+	superseded map[string]struct{}
 }
 
 var (
 	_ cloud.ADBTunnelDriver = (*Driver)(nil)
 	_ cloud.Authenticator   = (*Driver)(nil)
+
+	_ cloud.ADBTunnelPreflight   = (*Driver)(nil)
+	_ cloud.ADBTunnelReconnector = (*Driver)(nil)
 )
 
 // NewDriver constructs a BrowserStack Driver from cfg.
@@ -141,6 +147,7 @@ func NewDriver(cfg Config) *Driver {
 		findCLIFn:   findCLI,
 		getenv:      getenv,
 		tunnels:     map[string]*activeTunnel{},
+		superseded:  map[string]struct{}{},
 	}
 }
 
@@ -539,144 +546,233 @@ func compareVersionDesc(a, b string) bool {
 	return a > b
 }
 
+// startSpec is a validated start request: what to ask device-tunnel for and
+// what the reservation records about it.
+type startSpec struct {
+	sel   tunnelSelector
+	scope string
+}
+
+// validateStart checks a start request's platform and device selector. It is
+// shared by Preflight and Reserve so a request Preflight accepts is one
+// Reserve will not reject as malformed.
+func validateStart(req cloud.StartRequest) (startSpec, error) {
+	if p := strings.TrimSpace(req.Platform); p != "" && !strings.EqualFold(p, "android") {
+		return startSpec{}, fmt.Errorf("%w: BrowserStack ADB tunnel only supports android (got %q)", cloud.ErrBadRequest, req.Platform)
+	}
+	sel := tunnelSelector{
+		model:     strings.TrimSpace(req.Model),
+		osVersion: strings.TrimSpace(req.OSVersion),
+		deviceID:  strings.TrimSpace(req.DeviceID),
+	}
+	if sel.model == "" && sel.deviceID == "" {
+		return startSpec{}, fmt.Errorf("%w: model or deviceId is required", cloud.ErrBadRequest)
+	}
+	if sel.model != "" && !validCLIArg(sel.model) {
+		return startSpec{}, fmt.Errorf("%w: invalid model name", cloud.ErrBadRequest)
+	}
+	if sel.osVersion != "" && !validCLIArg(sel.osVersion) {
+		return startSpec{}, fmt.Errorf("%w: invalid osVersion", cloud.ErrBadRequest)
+	}
+	if sel.deviceID != "" && !validCLIArg(sel.deviceID) {
+		return startSpec{}, fmt.Errorf("%w: invalid deviceId", cloud.ErrBadRequest)
+	}
+	return startSpec{sel: sel, scope: strings.TrimSpace(req.Scope)}, nil
+}
+
+var _ cloud.ADBTunnelPreflight = (*Driver)(nil)
+
+// Preflight checks a start's prerequisites before anything is reserved: the
+// device-tunnel CLI is installed, credentials are present, and the request
+// names an Android device. It reserves nothing and runs no subprocess.
+func (d *Driver) Preflight(_ context.Context, req cloud.StartRequest) error {
+	if d.findCLI() == "" {
+		return fmt.Errorf("%w: %s", cloud.ErrNotInstalled, CLIInstallHint)
+	}
+	if creds, _ := d.resolveCreds(); creds.Username == "" || creds.AccessKey == "" {
+		return cloud.ErrNotSignedIn
+	}
+	_, err := validateStart(req)
+	return err
+}
+
+// reservation builds the reservation for sessionID. serial may be empty
+// while the CLI has not yet printed it; the early record made on the first
+// session ID line has none.
+func (spec startSpec) reservation(sessionID, serial string) cloud.TunnelReservation {
+	meta := map[string]string{}
+	if serial != "" {
+		meta[metaKeySerial] = serial
+	}
+	if spec.sel.deviceID != "" {
+		meta[metaKeyDeviceID] = spec.sel.deviceID
+	}
+	if strings.HasPrefix(sessionID, syntheticPrefix) {
+		meta[metaKeySyntheticSessionID] = "true"
+	}
+	return cloud.TunnelReservation{
+		SessionID:  sessionID,
+		Model:      spec.sel.model,
+		OSVersion:  spec.sel.osVersion,
+		Scope:      spec.scope,
+		DeviceKind: "device",
+		Metadata:   meta,
+	}
+}
+
 // Reserve validates the request, starts BrowserStack's `device-tunnel start`
 // subprocess with credentials passed solely in subprocess env, parses the
 // forwarded localhost:<port> serial and session/tunnel ID, and returns a
 // cloud.TunnelReservation.
+//
+// The session ID is recorded with cloud.RecordReservation the moment the CLI
+// prints it. A start that fails afterwards (timeout, cancellation, a CLI that
+// exits) returns the partial reservation with the error, so the manager
+// releases the session instead of losing it.
 func (d *Driver) Reserve(ctx context.Context, req cloud.StartRequest) (cloud.TunnelReservation, error) {
 	creds, _ := d.resolveCreds()
 	if creds.Username == "" || creds.AccessKey == "" {
 		return cloud.TunnelReservation{}, cloud.ErrNotSignedIn
 	}
-	if req.Platform != "" && !strings.EqualFold(strings.TrimSpace(req.Platform), "android") {
-		return cloud.TunnelReservation{}, fmt.Errorf("%w: BrowserStack ADB tunnel only supports android (got %q)", cloud.ErrBadRequest, req.Platform)
-	}
-	model := strings.TrimSpace(req.Model)
-	osVersion := strings.TrimSpace(req.OSVersion)
-	deviceID := strings.TrimSpace(req.DeviceID)
-	if model == "" && deviceID == "" {
-		return cloud.TunnelReservation{}, fmt.Errorf("%w: model or deviceId is required", cloud.ErrBadRequest)
-	}
-	if model != "" && !validCLIArg(model) {
-		return cloud.TunnelReservation{}, fmt.Errorf("%w: invalid model name", cloud.ErrBadRequest)
-	}
-	if osVersion != "" && !validCLIArg(osVersion) {
-		return cloud.TunnelReservation{}, fmt.Errorf("%w: invalid osVersion", cloud.ErrBadRequest)
-	}
-	if deviceID != "" && !validCLIArg(deviceID) {
-		return cloud.TunnelReservation{}, fmt.Errorf("%w: invalid deviceId", cloud.ErrBadRequest)
-	}
-
-	at, parsed, err := d.startTunnel(ctx, creds, model, osVersion, deviceID)
+	spec, err := validateStart(req)
 	if err != nil {
 		return cloud.TunnelReservation{}, err
 	}
 
-	meta := map[string]string{
-		metaKeySerial: parsed.Serial,
+	at, parsed, err := d.startTunnel(ctx, creds, spec.sel, func(id string) error {
+		return cloud.RecordReservation(ctx, spec.reservation(id, ""))
+	})
+	if err != nil {
+		if parsed.SessionID != "" {
+			return spec.reservation(parsed.SessionID, parsed.Serial), err
+		}
+		return cloud.TunnelReservation{}, err
 	}
-	if deviceID != "" {
-		meta[metaKeyDeviceID] = deviceID
-	}
+
 	sessionID := parsed.SessionID
 	if sessionID == "" {
 		sessionID = syntheticSessionID()
-		meta[metaKeySyntheticSessionID] = "true"
 	}
-
 	d.mu.Lock()
 	d.tunnels[sessionID] = at
 	d.mu.Unlock()
 
-	return cloud.TunnelReservation{
-		SessionID:  sessionID,
-		Model:      model,
-		OSVersion:  osVersion,
-		Scope:      strings.TrimSpace(req.Scope),
-		DeviceKind: "device",
-		Metadata:   meta,
-	}, nil
+	return spec.reservation(sessionID, parsed.Serial), nil
 }
 
-// Connect returns a live TunnelHandle{Serial, Close} for res. Immediately after
-// Reserve it attaches to the already-started tunnel; on reconnect after Close
-// it starts a fresh `device-tunnel start` subprocess.
-func (d *Driver) Connect(ctx context.Context, res cloud.TunnelReservation) (cloud.TunnelHandle, error) {
+// Connect attaches to the tunnel Reserve started for res and returns its
+// handle. It never starts a new tunnel: a replacement remote session must go
+// through Reconnect, which records it for release.
+func (d *Driver) Connect(_ context.Context, res cloud.TunnelReservation) (cloud.TunnelHandle, error) {
 	d.mu.Lock()
+	defer d.mu.Unlock()
 	at := d.tunnels[res.SessionID]
-	if at != nil {
-		at.mu.Lock()
-		canClaim := !at.claimed && !at.closed
-		serial := at.serial
-		if canClaim {
-			at.claimed = true
-		}
-		at.mu.Unlock()
-		if canClaim && serial != "" {
-			d.mu.Unlock()
-			return d.makeHandle(res.SessionID, at, serial), nil
-		}
+	if at == nil {
+		return cloud.TunnelHandle{}, fmt.Errorf("%w: no live BrowserStack tunnel for session %s", cloud.ErrUnavailable, res.SessionID)
 	}
-	d.mu.Unlock()
+	at.mu.Lock()
+	canClaim := !at.claimed && !at.closed
+	serial := at.serial
+	if canClaim {
+		at.claimed = true
+	}
+	at.mu.Unlock()
+	if !canClaim || serial == "" {
+		return cloud.TunnelHandle{}, fmt.Errorf("%w: BrowserStack tunnel for session %s is not available", cloud.ErrUnavailable, res.SessionID)
+	}
+	return d.makeHandle(res.SessionID, at, serial), nil
+}
 
-	// Reconnect path (or direct Connect without Reserve): start a fresh tunnel.
+var _ cloud.ADBTunnelReconnector = (*Driver)(nil)
+
+// specFromReservation rebuilds the start spec a reservation was made from.
+func specFromReservation(res cloud.TunnelReservation) (startSpec, error) {
+	req := cloud.StartRequest{
+		Model:     res.Model,
+		OSVersion: res.OSVersion,
+		Scope:     res.Scope,
+	}
+	if res.Metadata != nil {
+		req.DeviceID = res.Metadata[metaKeyDeviceID]
+	}
+	return validateStart(req)
+}
+
+func isSyntheticReservation(res cloud.TunnelReservation) bool {
+	return res.Metadata[metaKeySyntheticSessionID] == "true" && strings.HasPrefix(res.SessionID, syntheticPrefix)
+}
+
+// Reconnect re-opens the tunnel for old after its adb serial went away by
+// starting a fresh `device-tunnel start`. BrowserStack may hand out a new
+// remote session for it. When it does, that session is recorded as soon as
+// the CLI prints its ID and returned as the replacement, so the manager
+// tracks and releases the old and the new one independently and keeps the new
+// one's own serial and metadata. A nil replacement means old is still the
+// live session.
+func (d *Driver) Reconnect(ctx context.Context, old cloud.TunnelReservation) (cloud.TunnelHandle, *cloud.TunnelReservation, error) {
 	creds, _ := d.resolveCreds()
 	if creds.Username == "" || creds.AccessKey == "" {
-		return cloud.TunnelHandle{}, cloud.ErrNotSignedIn
+		return cloud.TunnelHandle{}, nil, cloud.ErrNotSignedIn
 	}
-	model := strings.TrimSpace(res.Model)
-	osVersion := strings.TrimSpace(res.OSVersion)
-	deviceID := ""
-	if res.Metadata != nil {
-		deviceID = strings.TrimSpace(res.Metadata[metaKeyDeviceID])
-	}
-	if model == "" && deviceID == "" {
-		return cloud.TunnelHandle{}, fmt.Errorf("%w: reservation missing model and deviceId", cloud.ErrBadRequest)
-	}
-	if model != "" && !validCLIArg(model) {
-		return cloud.TunnelHandle{}, fmt.Errorf("%w: invalid model name", cloud.ErrBadRequest)
-	}
-	if osVersion != "" && !validCLIArg(osVersion) {
-		return cloud.TunnelHandle{}, fmt.Errorf("%w: invalid osVersion", cloud.ErrBadRequest)
-	}
-	if deviceID != "" && !validCLIArg(deviceID) {
-		return cloud.TunnelHandle{}, fmt.Errorf("%w: invalid deviceId", cloud.ErrBadRequest)
-	}
-
-	fresh, parsed, err := d.startTunnel(ctx, creds, model, osVersion, deviceID)
+	spec, err := specFromReservation(old)
 	if err != nil {
-		return cloud.TunnelHandle{}, err
+		return cloud.TunnelHandle{}, nil, fmt.Errorf("%w: reservation cannot be reconnected: %v", cloud.ErrBadRequest, err)
 	}
-	fresh.mu.Lock()
-	fresh.claimed = true
-	fresh.mu.Unlock()
 
-	// A fresh start that reports its own session ID is a new remote session:
-	// key the tunnel by it and hand it back so the manager persists it.
-	key, replacement := res.SessionID, ""
-	if parsed.SessionID != "" && parsed.SessionID != res.SessionID {
-		key, replacement = parsed.SessionID, parsed.SessionID
+	// A synthetic session has no ID of its own: it is stopped by device, which
+	// would end the replacement too once that is up on the same device. Free
+	// the device first and make the later release of old a no-op.
+	oldSynthetic := isSyntheticReservation(old)
+	if oldSynthetic {
+		if err := d.stopRemote(ctx, old, creds); err != nil {
+			return cloud.TunnelHandle{}, nil, err
+		}
 	}
-	if key == "" {
-		key = syntheticSessionID()
+
+	at, parsed, err := d.startTunnel(ctx, creds, spec.sel, func(id string) error {
+		if id == old.SessionID {
+			return nil
+		}
+		return cloud.RecordReservation(ctx, spec.reservation(id, ""))
+	})
+	if err != nil {
+		if parsed.SessionID != "" && parsed.SessionID != old.SessionID {
+			partial := spec.reservation(parsed.SessionID, parsed.Serial)
+			return cloud.TunnelHandle{}, &partial, err
+		}
+		return cloud.TunnelHandle{}, nil, err
 	}
+	at.mu.Lock()
+	at.claimed = true
+	at.mu.Unlock()
+
+	key := old.SessionID
+	var repl *cloud.TunnelReservation
+	if parsed.SessionID != "" && parsed.SessionID != old.SessionID {
+		key = parsed.SessionID
+		r := spec.reservation(key, parsed.Serial)
+		repl = &r
+	}
+	// Otherwise the CLI named no new session (or the same one): old is still
+	// the live session, now behind a new local serial.
+
 	d.mu.Lock()
 	var stale []*activeTunnel
-	for _, k := range []string{key, res.SessionID} {
-		if old := d.tunnels[k]; old != nil && old != fresh {
-			stale = append(stale, old)
+	for _, k := range []string{key, old.SessionID} {
+		if prev := d.tunnels[k]; prev != nil && prev != at {
+			stale = append(stale, prev)
 		}
 		delete(d.tunnels, k)
 	}
-	d.tunnels[key] = fresh
-	d.mu.Unlock()
-	for _, old := range stale {
-		_ = old.stop()
+	d.tunnels[key] = at
+	if oldSynthetic && repl != nil {
+		d.superseded[old.SessionID] = struct{}{}
 	}
-
-	h := d.makeHandle(key, fresh, parsed.Serial)
-	h.SessionID = replacement
-	return h, nil
+	d.mu.Unlock()
+	for _, prev := range stale {
+		_ = prev.stop()
+	}
+	return d.makeHandle(key, at, parsed.Serial), repl, nil
 }
 
 func (d *Driver) makeHandle(sessionID string, at *activeTunnel, serial string) cloud.TunnelHandle {
@@ -693,57 +789,37 @@ func (d *Driver) makeHandle(sessionID string, at *activeTunnel, serial string) c
 	}
 }
 
-// Release cleanly stops any active device-tunnel subprocess and invokes
-// `device-tunnel stop` to release remote/daemon tunnel state when applicable.
-func (d *Driver) Release(ctx context.Context, res cloud.TunnelReservation) error {
-	d.mu.Lock()
-	at := d.tunnels[res.SessionID]
-	delete(d.tunnels, res.SessionID)
-	d.mu.Unlock()
-
-	stoppedLocal := false
-	serial := strings.TrimSpace(res.Metadata[metaKeySerial])
-	if at != nil {
-		at.mu.Lock()
-		if at.serial != "" {
-			serial = at.serial
-		}
-		at.mu.Unlock()
-		_ = at.stop()
-		stoppedLocal = true
+// stopArgs is the `device-tunnel stop` invocation for res: by session ID when
+// the CLI named one, else by the device it was started for. It returns nil
+// when res names neither.
+func stopArgs(res cloud.TunnelReservation) []string {
+	if res.SessionID != "" && !isSyntheticReservation(res) {
+		return []string{"stop", "--session-id", res.SessionID}
 	}
+	if id := strings.TrimSpace(res.Metadata[metaKeyDeviceID]); id != "" {
+		return []string{"stop", "--device-id", id}
+	}
+	if name := strings.TrimSpace(res.Model); name != "" {
+		return []string{"stop", "--device-name", name}
+	}
+	return nil
+}
 
-	if res.SessionID == "" {
+// stopRemote runs `device-tunnel stop` for res. A CLI that says the session is
+// already gone counts as stopped; any other failure is returned so the release
+// is retried.
+func (d *Driver) stopRemote(ctx context.Context, res cloud.TunnelReservation, creds cloud.Credentials) error {
+	args := stopArgs(res)
+	if args == nil {
 		return nil
-	}
-	args := []string{"stop", "--session-id", res.SessionID}
-	if res.Metadata[metaKeySyntheticSessionID] == "true" && strings.HasPrefix(res.SessionID, syntheticPrefix) {
-		// The CLI never named the session, so stop the remote tunnel by the
-		// local serial it was forwarded to.
-		if serial == "" {
-			return nil
-		}
-		args = []string{"stop", "--serial", serial}
 	}
 	if !validCLIArg(args[2]) {
 		return fmt.Errorf("%w: invalid sessionId", cloud.ErrBadRequest)
 	}
-
 	cliPath := d.findCLI()
 	if cliPath == "" {
-		if stoppedLocal {
-			return nil
-		}
 		return fmt.Errorf("%w: %s", cloud.ErrNotInstalled, CLIInstallHint)
 	}
-	creds, _ := d.resolveCreds()
-	if creds.Username == "" || creds.AccessKey == "" {
-		if stoppedLocal {
-			return nil
-		}
-		return cloud.ErrNotSignedIn
-	}
-
 	extraEnv := []string{
 		EnvUsername + "=" + creds.Username,
 		EnvAccessKey + "=" + creds.AccessKey,
@@ -754,9 +830,13 @@ func (d *Driver) Release(ctx context.Context, res cloud.TunnelReservation) error
 	}
 	combined := strings.TrimSpace(string(stderr) + "\n" + string(stdout))
 	lower := strings.ToLower(combined)
-	// A CLI that rejects the flag itself ("option --serial not found") has
+	// A CLI that rejects a flag itself ("unknown option --session-id") has
 	// stopped nothing: keep the release retryable.
-	if isAlreadyStoppedText(lower) && !isUsageErrorText(lower) {
+	stoppedID := ""
+	if args[1] == "--session-id" {
+		stoppedID = args[2]
+	}
+	if isAlreadyStoppedText(lower, stoppedID) && !isUsageErrorText(lower) {
 		return nil
 	}
 	detail := redactCreds(combined, creds)
@@ -764,6 +844,52 @@ func (d *Driver) Release(ctx context.Context, res cloud.TunnelReservation) error
 		detail = redactCreds(err.Error(), creds)
 	}
 	return fmt.Errorf("%w: device-tunnel stop failed: %s", cloud.ErrUpstream, detail)
+}
+
+// Release cleanly stops any active device-tunnel subprocess and invokes
+// `device-tunnel stop` to release the remote session.
+func (d *Driver) Release(ctx context.Context, res cloud.TunnelReservation) error {
+	d.mu.Lock()
+	at := d.tunnels[res.SessionID]
+	delete(d.tunnels, res.SessionID)
+	_, superseded := d.superseded[res.SessionID]
+	d.mu.Unlock()
+
+	stoppedLocal := false
+	if at != nil {
+		_ = at.stop()
+		stoppedLocal = true
+	}
+
+	if res.SessionID == "" {
+		return nil
+	}
+	if superseded {
+		// Reconnect already stopped this synthetic session; stopping it again
+		// by device would end its replacement.
+		d.mu.Lock()
+		delete(d.superseded, res.SessionID)
+		d.mu.Unlock()
+		return nil
+	}
+	if stopArgs(res) == nil {
+		return nil
+	}
+
+	creds, _ := d.resolveCreds()
+	if d.findCLI() == "" {
+		if stoppedLocal {
+			return nil
+		}
+		return fmt.Errorf("%w: %s", cloud.ErrNotInstalled, CLIInstallHint)
+	}
+	if creds.Username == "" || creds.AccessKey == "" {
+		if stoppedLocal {
+			return nil
+		}
+		return cloud.ErrNotSignedIn
+	}
+	return d.stopRemote(ctx, res, creds)
 }
 
 func validUsername(s string) bool {
