@@ -219,14 +219,90 @@ func skinPathFromConfig(path string) (string, error) {
 // the skin's display rect; a `wm size` override of another shape would be
 // stretched, so that device gets a derived frame instead. Emulators are not
 // checked: their skin is the one their AVD was built with.
-func (t *Device) fitsSkin(ctx context.Context, f *target.DeviceFrame) bool {
-	w, h, err := t.adb.DisplaySize(ctx, t.info.Serial)
-	if err != nil || w <= 0 || h <= 0 || f.Display.Width <= 0 || f.Display.Height <= 0 {
+func fitsRatio(w, h, fw, fh int) bool {
+	if w <= 0 || h <= 0 || fw <= 0 || fh <= 0 {
 		return false
 	}
-	// Compare long side over short side, so the skin's turn does not matter.
 	ratio := func(a, b int) float64 { return float64(max(a, b)) / float64(min(a, b)) }
-	return math.Abs(ratio(w, h)-ratio(f.Display.Width, f.Display.Height)) <= 0.01*ratio(w, h)
+	return math.Abs(ratio(w, h)-ratio(fw, fh)) <= 0.01*ratio(w, h)
+}
+
+func (t *Device) fitsSkin(ctx context.Context, f *target.DeviceFrame) bool {
+	w, h, err := t.adb.DisplaySize(ctx, t.info.Serial)
+	if err != nil {
+		return false
+	}
+	return fitsRatio(w, h, f.Display.Width, f.Display.Height)
+}
+
+// DerivedFrame builds a generic rounded bezel around a screen of size w x h.
+func DerivedFrame(w, h int) *target.DeviceFrame {
+	short := min(w, h)
+	bezel := int(float64(short) * derivedBezelFraction)
+	return &target.DeviceFrame{
+		Source:       "derived",
+		Width:        w + 2*bezel,
+		Height:       h + 2*bezel,
+		Display:      target.FrameRect{X: bezel, Y: bezel, Width: w, Height: h},
+		CornerRadius: int(float64(short) * derivedCornerFraction),
+	}
+}
+
+// ModelSkinFrame returns the Android SDK skin for model (e.g. "Pixel 7"), or a
+// derived rounded bezel around w x h when no matching skin is installed.
+// Passing sdk == "" resolves the SDK via SDKRoot("").
+func ModelSkinFrame(sdk, model string, w, h int) (*target.DeviceFrame, error) {
+	if sdk == "" {
+		sdk = SDKRoot("")
+	}
+	if dir, err := modelSkinDir(sdk, model); err == nil {
+		if raw, err := os.ReadFile(filepath.Join(dir, "layout")); err == nil {
+			if node, err := parseSkinLayout(string(raw)); err == nil {
+				if f := node.frameFor(0); f != nil {
+					if w <= 0 || h <= 0 || fitsRatio(w, h, f.Display.Width, f.Display.Height) {
+						return f, nil
+					}
+				}
+			}
+		}
+	}
+	if w > 0 && h > 0 {
+		return DerivedFrame(w, h), nil
+	}
+	return nil, fmt.Errorf("no device frame for Android model %q", model)
+}
+
+// ModelSkinAsset serves an image declared by the Android SDK skin for model.
+func ModelSkinAsset(sdk, model, name string) ([]byte, string, error) {
+	if sdk == "" {
+		sdk = SDKRoot("")
+	}
+	dir, err := modelSkinDir(sdk, model)
+	if err != nil {
+		return nil, "", err
+	}
+	rawLayout, err := os.ReadFile(filepath.Join(dir, "layout"))
+	if err != nil {
+		return nil, "", fmt.Errorf("read skin layout: %w", err)
+	}
+	layout, err := parseSkinLayout(string(rawLayout))
+	if err != nil {
+		return nil, "", err
+	}
+	if !layout.declaresAsset(name) {
+		return nil, "", fmt.Errorf("frame asset %q is not declared by this skin", name)
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, name))
+	if err != nil {
+		return nil, "", fmt.Errorf("read frame asset: %w", err)
+	}
+	switch strings.ToLower(filepath.Ext(name)) {
+	case ".webp":
+		return raw, "image/webp", nil
+	case ".png":
+		return raw, "image/png", nil
+	}
+	return nil, "", fmt.Errorf("frame asset %q is not an image", name)
 }
 
 // derivedFrame builds a generic bezel around what the device says about
