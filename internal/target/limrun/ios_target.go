@@ -38,11 +38,24 @@ type IOSTarget struct {
 	now    func() time.Time
 	trace  func(map[string]any)
 
-	mu     sync.Mutex
-	width  int
-	height int
-	scale  float64
-	stream *iosStream
+	mu sync.Mutex
+	// width and height are the pixel space agents and viewers address: the
+	// open stream's size once its SPS has been read, else the size from the
+	// create response. ScreenSize and /api/ui report it. Limrun's tap,
+	// swipe and accessibility frames are in points, so every coordinate
+	// that crosses the boundary is converted with pxPerPoint.
+	width, height int
+	// ptWidth and ptHeight are the logical size in points, learned from the
+	// accessibility root.
+	ptWidth, ptHeight int
+	// scale is the native pixels per point Limrun reported, 0 if unknown. It
+	// is only a fallback: a stream downscaled by MaxSize is smaller than
+	// native, so the ratio of stream to point size is preferred.
+	scale float64
+	// ptProbed is set once the point size has been requested in the
+	// background, so a stream opened before any Inspect still learns it.
+	ptProbed bool
+	stream   *iosStream
 }
 
 var (
@@ -105,14 +118,26 @@ func (t *IOSTarget) Open(ctx context.Context, opts target.Options) (target.Strea
 		Height: t.height,
 		Name:   t.Label(),
 	}
-	prev := t.stream
 	s := newIOSStream(conn, t, meta, t.token, t.now)
 	t.stream = s
-	t.mu.Unlock()
-
-	if prev != nil {
-		_ = prev.Close()
+	probe := t.ptWidth == 0 && !t.ptProbed && t.runCLI != nil
+	if probe {
+		t.ptProbed = true
 	}
+	t.mu.Unlock()
+	if probe {
+		// Learn the size in points now, so touches from a viewer that never
+		// calls Inspect still land where they were aimed.
+		go func() {
+			pctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			_, _ = t.Inspect(pctx)
+		}()
+	}
+
+	// A previous stream is not closed here. The session swaps in the stream
+	// Open returns and then closes the old one itself; closing it first ends
+	// the viewer session that is still reading from it.
 	return s, nil
 }
 
@@ -146,6 +171,40 @@ func (t *IOSTarget) setDimensions(w, h int, scale float64) {
 		t.scale = scale
 	}
 	t.mu.Unlock()
+}
+
+// pxPerPoint is how many pixels of the stream (or create-response) space make
+// one Limrun point: the long side of that space over the long side of the
+// accessibility root in points, which holds for a downscaled stream and
+// across rotation; else the scale Limrun reported; else 1 (nothing known, so
+// coordinates pass through).
+func (t *IOSTarget) pxPerPoint() float64 {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.pxPerPointLocked()
+}
+
+func (t *IOSTarget) pxPerPointLocked() float64 {
+	sane := func(k float64) bool { return k >= 0.25 && k <= 8 }
+	if t.ptWidth > 0 && t.ptHeight > 0 && t.width > 0 && t.height > 0 {
+		k := float64(max(t.width, t.height)) / float64(max(t.ptWidth, t.ptHeight))
+		if sane(k) {
+			return k
+		}
+	}
+	if sane(t.scale) {
+		return t.scale
+	}
+	return 1
+}
+
+// toPoints converts a coordinate in the stream's pixel space to Limrun points.
+func (t *IOSTarget) toPoints(px int) int {
+	k := t.pxPerPoint()
+	if k == 1 {
+		return px
+	}
+	return int(math.Round(float64(px) / k))
 }
 
 // Describe reports the iOS simulator metadata.
@@ -186,8 +245,9 @@ func (t *IOSTarget) ScreenSize(ctx context.Context) (int, int, error) {
 	return 0, 0, errors.New("limrun: iOS screen size not known yet")
 }
 
-// Tap injects a tap at device coordinates (x, y).
+// Tap injects a tap at device-pixel coordinates (x, y).
 func (t *IOSTarget) Tap(ctx context.Context, x, y int) error {
+	x, y = t.toPoints(x), t.toPoints(y)
 	if s := t.activeStream(); s != nil {
 		return s.tap(x, y)
 	}
@@ -200,6 +260,7 @@ func (t *IOSTarget) Tap(ctx context.Context, x, y int) error {
 
 // Swipe drags from (x1, y1) to (x2, y2) over ms milliseconds.
 func (t *IOSTarget) Swipe(ctx context.Context, x1, y1, x2, y2 int, ms int) error {
+	x1, y1, x2, y2 = t.toPoints(x1), t.toPoints(y1), t.toPoints(x2), t.toPoints(y2)
 	if s := t.activeStream(); s != nil {
 		return s.swipe(x1, y1, x2, y2, ms)
 	}
@@ -344,19 +405,47 @@ func (t *IOSTarget) Inspect(ctx context.Context) (*target.UI, error) {
 	if err != nil {
 		return nil, fmt.Errorf("limrun ios accessibility: %w", err)
 	}
+	return t.toPixelUI(ui), nil
+}
+
+// toPixelUI converts an accessibility tree from Limrun points to device
+// pixels, so /api/ui and /api/input agree with the stream and screenshots.
+func (t *IOSTarget) toPixelUI(ui *target.UI) *target.UI {
 	t.mu.Lock()
-	sw, sh, sc := t.width, t.height, t.scale
+	if ui.Width > 0 && ui.Height > 0 {
+		t.ptWidth, t.ptHeight = ui.Width, ui.Height
+	}
+	if ui.Scale > 0 && t.scale == 0 {
+		t.scale = ui.Scale
+	}
+	k := t.pxPerPointLocked()
+	sw, sh := t.width, t.height
 	t.mu.Unlock()
-	if ui.Width == 0 && sw > 0 {
-		ui.Width = sw
+
+	if k != 1 {
+		scaleNode(ui.Root, k)
+		ui.Width = int(math.Round(float64(ui.Width) * k))
+		ui.Height = int(math.Round(float64(ui.Height) * k))
 	}
-	if ui.Height == 0 && sh > 0 {
-		ui.Height = sh
+	// The header is the space the nodes were just scaled into.
+	if sw > 0 && sh > 0 && ui.Width > 0 && ((ui.Width >= ui.Height) == (sw >= sh)) {
+		ui.Width, ui.Height = sw, sh
 	}
-	if ui.Scale == 0 && sc > 0 {
-		ui.Scale = sc
+	ui.Scale = k
+	return ui
+}
+
+func scaleNode(n *target.Node, k float64) {
+	if n == nil {
+		return
 	}
-	return ui, nil
+	for i := range n.Bounds {
+		n.Bounds[i] = int(math.Round(float64(n.Bounds[i]) * k))
+	}
+	n.Center = [2]int{(n.Bounds[0] + n.Bounds[2]) / 2, (n.Bounds[1] + n.Bounds[3]) / 2}
+	for _, c := range n.Children {
+		scaleNode(c, k)
+	}
 }
 
 // InstallApp installs an iOS .ipa or zipped .app archive onto the simulator.

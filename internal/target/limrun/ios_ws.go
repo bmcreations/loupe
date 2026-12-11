@@ -1,6 +1,7 @@
 package limrun
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -64,7 +65,7 @@ func (a *wsConnAdapter) Close() error {
 
 // streamOrigins lists the hosts the iOS stream token may be sent to. Tests
 // swap in a policy that admits loopback; production never does.
-var streamOrigins = cloud.OriginPolicy{Suffixes: []string{"limrun.net", "limrun.com", "limrun.dev"}}
+var streamOrigins = cloud.OriginPolicy{Suffixes: []string{"limrun.com", "limrun.app", "limrun.net", "limrun.dev"}}
 
 // DialWSConn opens a multiplexed WebSocket connection to a Limrun iOS worker.
 func DialWSConn(ctx context.Context, endpoint, token string) (IOSConn, error) {
@@ -179,6 +180,10 @@ type iosStream struct {
 	err    error
 
 	closeOnce sync.Once
+
+	// Latest parameter sets seen on the wire, and the combined config last
+	// emitted. Only readLoop touches them.
+	sps, pps, cfgSent []byte
 }
 
 var (
@@ -292,8 +297,8 @@ func (s *iosStream) Touch(t target.Touch) error {
 		Type:      "touch",
 		Action:    action,
 		PointerID: t.PointerID,
-		X:         t.X,
-		Y:         t.Y,
+		X:         s.toPoints(t.X),
+		Y:         s.toPoints(t.Y),
 		Pressure:  pressure,
 	})
 }
@@ -301,8 +306,8 @@ func (s *iosStream) Touch(t target.Touch) error {
 func (s *iosStream) Scroll(sc target.Scroll) error {
 	return s.sendJSON(wsScrollMsg{
 		Type: "scroll",
-		X:    sc.X,
-		Y:    sc.Y,
+		X:    s.toPoints(sc.X),
+		Y:    s.toPoints(sc.Y),
 		DX:   sc.HScroll,
 		DY:   sc.VScroll,
 	})
@@ -340,6 +345,15 @@ func (s *iosStream) RequestKeyframe() error {
 	return s.sendJSON(wsKeyframeMsg{Type: "keyframe"})
 }
 
+// toPoints converts stream-pixel coordinates to Limrun points.
+func (s *iosStream) toPoints(px int32) int32 {
+	if s.owner == nil {
+		return px
+	}
+	return int32(s.owner.toPoints(int(px)))
+}
+
+// tap and swipe take coordinates already in points.
 func (s *iosStream) tap(x, y int) error {
 	return s.sendJSON(wsTapMsg{Type: "tap", X: x, Y: y})
 }
@@ -356,6 +370,14 @@ func (s *iosStream) pressKey(keycode int) error {
 }
 
 func (s *iosStream) readLoop() {
+	// Deferred first so it runs last, after stopped is closed: Close waits
+	// on stopped, and forgetStream takes the owner's lock, so detaching
+	// earlier could deadlock against a closer holding that lock.
+	defer func() {
+		if s.owner != nil {
+			s.owner.forgetStream(s)
+		}
+	}()
 	defer close(s.stopped)
 	defer close(s.frames)
 
@@ -416,8 +438,15 @@ func (s *iosStream) updateDimensions(w, h int, scale float64) {
 }
 
 // handleVideoPayload classifies an Annex B H.264 payload using internal/h264
-// and emits Config (SPS/PPS) and picture (IDR keyframe / delta) frames onto
+// and emits Config (SPS+PPS) and picture (IDR keyframe / delta) frames onto
 // s.frames. Returns false if the stream context was cancelled.
+//
+// Limrun may send the SPS, the PPS and the IDR as separate messages. The
+// session caches only the latest Config frame for recordings and late
+// viewers, so a lone SPS followed by a lone PPS would leave it holding the
+// PPS alone. The latest SPS and PPS are therefore cached here and always
+// emitted together as one [SPS][PPS] Config frame, ahead of the picture
+// that needs them.
 func (s *iosStream) handleVideoPayload(data []byte) bool {
 	if len(data) == 0 {
 		return true
@@ -429,25 +458,22 @@ func (s *iosStream) handleVideoPayload(data []byte) bool {
 	}
 
 	var (
-		configUnits [][]byte
-		vclUnits    [][]byte
-		hasConfig   bool
-		hasIDR      bool
-		hasVCL      bool
-		spsNAL      []byte
+		vclUnits  [][]byte
+		hasConfig bool
+		hasIDR    bool
+		hasVCL    bool
+		newSPS    []byte
 	)
 
 	h264.SplitAnnexB(data, func(nal []byte) {
 		switch h264.Type(nal) {
 		case h264.NALSPS:
 			hasConfig = true
-			if spsNAL == nil {
-				spsNAL = nal
-			}
-			configUnits = append(configUnits, nal)
+			newSPS = append([]byte(nil), nal...)
+			s.sps = newSPS
 		case h264.NALPPS:
 			hasConfig = true
-			configUnits = append(configUnits, nal)
+			s.pps = append([]byte(nil), nal...)
 		case h264.NALIDR:
 			hasIDR = true
 			hasVCL = true
@@ -462,54 +488,34 @@ func (s *iosStream) handleVideoPayload(data []byte) bool {
 		}
 	})
 
-	if spsNAL != nil {
-		if w, h, err := h264.SPSDimensions(spsNAL); err == nil && w > 0 && h > 0 {
+	if newSPS != nil {
+		if w, h, err := h264.SPSDimensions(newSPS); err == nil && w > 0 && h > 0 {
 			s.updateDimensions(w, h, 0)
 		}
 	}
 
-	// Parameter-set-only payload (SPS/PPS without picture data).
-	if hasConfig && !hasVCL {
-		cp := append([]byte(nil), data...)
-		return s.emit(target.Frame{
-			PTS:      pts,
-			Config:   true,
-			Data:     cp,
-			Captured: now,
-		})
-	}
-
-	// Combined payload containing both parameter sets and picture slices: emit
-	// the parameter sets as a Config frame first, then the picture frame.
-	if hasConfig && hasVCL {
-		if !s.emit(target.Frame{
-			PTS:      pts,
-			Config:   true,
-			Data:     joinAnnexB(configUnits),
-			Captured: now,
-		}) {
-			return false
+	// Emit the combined config when both parameter sets are known and it
+	// differs from what was last sent, or when an IDR arrives carrying
+	// parameter sets of its own.
+	if s.sps != nil && s.pps != nil {
+		cfg := joinAnnexB([][]byte{s.sps, s.pps})
+		if !bytes.Equal(cfg, s.cfgSent) || (hasIDR && hasConfig) {
+			s.cfgSent = cfg
+			if !s.emit(target.Frame{PTS: pts, Config: true, Data: cfg, Captured: now}) {
+				return false
+			}
 		}
-		return s.emit(target.Frame{
-			PTS:      pts,
-			Key:      hasIDR,
-			Data:     joinAnnexB(vclUnits),
-			Captured: now,
-		})
 	}
-
-	// Regular picture payload (IDR keyframe or non-IDR delta frame).
-	if hasVCL {
-		cp := append([]byte(nil), data...)
-		return s.emit(target.Frame{
-			PTS:      pts,
-			Key:      hasIDR,
-			Data:     cp,
-			Captured: now,
-		})
+	if !hasVCL {
+		return true
 	}
-
-	return true
+	// A payload without parameter sets goes out untouched; one that carried
+	// them is rebuilt without, since they went out in the Config frame.
+	pic := append([]byte(nil), data...)
+	if hasConfig {
+		pic = joinAnnexB(vclUnits)
+	}
+	return s.emit(target.Frame{PTS: pts, Key: hasIDR, Data: pic, Captured: now})
 }
 
 func (s *iosStream) emit(f target.Frame) bool {
