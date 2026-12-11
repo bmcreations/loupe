@@ -32,7 +32,7 @@ now() { date +%s; }
 
 # The simcap-ref input's default in action.yml. A caller that passes an empty
 # value (a matrix entry left out) gets this rather than nothing.
-SIMCAP_REF_DEFAULT=e9ac7337d048f85607d40b511c61329782e7f046
+SIMCAP_REF_DEFAULT=2b9e2e0bf1646cd1a84ac7f9c59928c27ba9a62f
 
 # Google's android CLI for linux_x86_64, pinned with its sha256 from Homebrew's
 # android-cli cask. There is no linux_arm64 checksum, and no emulator without

@@ -44,7 +44,7 @@ inputs:
       default builds on Xcode 26 and 27; commits before e9ac7337 need Xcode
       27. Empty means the default.
     # Keep in step with SIMCAP_REF_DEFAULT in setup.sh.
-    default: e9ac7337d048f85607d40b511c61329782e7f046
+    default: 2b9e2e0bf1646cd1a84ac7f9c59928c27ba9a62f
   port:
     description: Port loupe listens on, on 127.0.0.1.
     default: "18456"

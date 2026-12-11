@@ -53,7 +53,8 @@ Measured on an iPhone 17 simulator, iOS 27.0, 1206x2622: first frame 625-790ms
 after launch, 59-60fps under motion with arrival p50 16.7ms and p90 18.3ms, a
 keyframe every second and 14-21ms after a `TYPE_RESET_VIDEO` byte, and exit in
 under 10ms when stdin closes. A static screen still gets a frame out at
-startup and a keyframe a second, from a 250ms idle floor.
+startup and a keyframe a second, from an idle floor that re-encodes an
+unchanged screen once a second.
 
 `-setbitrate bps` sends simcap's live bitrate command at the halfway point,
 and the `kbps/second` line shows whether the encoder followed it.
