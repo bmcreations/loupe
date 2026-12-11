@@ -6,7 +6,9 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/bmcreations/loupe/internal/target"
 )
@@ -210,5 +212,71 @@ func TestSimLaunchFacts(t *testing.T) {
 	}
 	if want := (target.LaunchFacts{Platform: target.LaunchIOSSimulator, UDID: "U", IOSVersion: "27.2"}); f != want {
 		t.Errorf("facts = %+v, want %+v", f, want)
+	}
+}
+
+// A launch the request's deadline ends is simctl killed by SIGKILL, whose
+// error is a bare "signal: killed". The error names the bundle and says the
+// launch timed out instead.
+func TestSimLaunchWithNamesATimeout(t *testing.T) {
+	oldLaunch, oldList := simctlLaunch, simAppList
+	t.Cleanup(func() { simctlLaunch, simAppList = oldLaunch, oldList })
+	simAppList = func(context.Context, *Simulator) (string, error) { return "", nil }
+	simctlLaunch = func(ctx context.Context, _ []string, _ ...string) ([]byte, error) {
+		<-ctx.Done()
+		return nil, errors.New("signal: killed")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	s := &Simulator{info: SimInfo{UDID: "LAUNCHWITH-TEST-UDID"}}
+	_, err := s.LaunchWith(ctx, "com.example.app", "", nil)
+	if err == nil {
+		t.Fatal("LaunchWith succeeded, want a timeout")
+	}
+	msg := err.Error()
+	if !strings.HasPrefix(msg, "simctl launch com.example.app: timed out after ") || strings.Contains(msg, "signal: killed") {
+		t.Errorf("err = %q, want %q", msg, "simctl launch com.example.app: timed out after <n>ms")
+	}
+}
+
+// The launch's deadline also covers the launchctl listing that runs before
+// simctl launch. A simulator that hangs there is killed at the deadline, and
+// its error says so instead of "signal: killed".
+func TestLaunchctlListNamesATimeout(t *testing.T) {
+	dir := t.TempDir()
+	script := "#!/bin/sh\nexec sleep 5\n"
+	if err := os.WriteFile(filepath.Join(dir, "xcrun"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	s := &Simulator{info: SimInfo{UDID: "LAUNCHWITH-TEST-UDID"}}
+	_, err := s.launchctlList(ctx)
+	if want := "launchctl list: timed out waiting for the simulator"; err == nil || err.Error() != want {
+		t.Errorf("err = %v, want %q", err, want)
+	}
+}
+
+// A launch that fails before its deadline keeps simctl's own words, and a
+// whole-second wait is worded in seconds.
+func TestLaunchFailedKeepsSimctlsErrorBeforeTheDeadline(t *testing.T) {
+	s := &Simulator{info: SimInfo{UDID: "LAUNCHWITH-TEST-UDID"}}
+	// A cancelled request is not a timeout, and its container check does not
+	// run, so no xcrun is needed.
+	cancelled, stop := context.WithCancel(context.Background())
+	stop()
+	err := s.launchFailed(cancelled, "com.example.app", []byte("boom\n"), errors.New("exit status 1"), time.Now())
+	if want := "simctl launch com.example.app: exit status 1: boom"; err == nil || err.Error() != want {
+		t.Errorf("err = %v, want %q", err, want)
+	}
+	for in, want := range map[time.Duration]time.Duration{
+		29_600 * time.Millisecond: 30 * time.Second,
+		30_400 * time.Millisecond: 30 * time.Second,
+		20_400 * time.Microsecond: 20 * time.Millisecond,
+	} {
+		if got := launchWaited(in); got != want {
+			t.Errorf("launchWaited(%v) = %v, want %v", in, got, want)
+		}
 	}
 }

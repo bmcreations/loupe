@@ -8,6 +8,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/bmcreations/loupe/internal/target"
 )
@@ -62,9 +63,10 @@ func (s *Simulator) LaunchWith(ctx context.Context, bundle, activity string, ext
 		return nil, err
 	}
 	running := pidForApp(list, bundle) > 0
+	began := time.Now()
 	out, err := simctlLaunch(ctx, env, "launch", "--terminate-running-process", s.UDID(), bundle)
 	if err != nil {
-		return nil, s.launchFailed(ctx, bundle, out, err)
+		return nil, s.launchFailed(ctx, bundle, out, err, began)
 	}
 	pid := simctlLaunchPid(string(out))
 	if file != "" {

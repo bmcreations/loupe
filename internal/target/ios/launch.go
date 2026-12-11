@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/bmcreations/loupe/internal/target"
 )
@@ -32,6 +33,7 @@ func (s *Simulator) Launch(ctx context.Context, bundle, activity string) (*targe
 	if err := s.CheckLaunch(bundle, activity); err != nil {
 		return nil, err
 	}
+	began := time.Now()
 	handled, out, err := s.cameraLaunch(ctx, bundle)
 	if !handled {
 		out, err = exec.CommandContext(ctx, "xcrun", "simctl", "launch", s.UDID(), bundle).CombinedOutput()
@@ -40,7 +42,7 @@ func (s *Simulator) Launch(ctx context.Context, bundle, activity string) (*targe
 		return nil, err
 	}
 	if err != nil {
-		return nil, s.launchFailed(ctx, bundle, out, err)
+		return nil, s.launchFailed(ctx, bundle, out, err, began)
 	}
 	// Both launches above are `simctl launch`, which prints "bundle: pid".
 	return &target.LaunchResult{PID: simctlLaunchPid(string(out))}, nil
@@ -77,8 +79,14 @@ func nothingToTerminate(err error) bool {
 	return errors.As(err, &exit) && exit.ExitCode() == 3
 }
 
-// launchFailed words a failed `simctl launch` of bundle.
-func (s *Simulator) launchFailed(ctx context.Context, bundle string, out []byte, err error) error {
+// launchFailed words a failed `simctl launch` of bundle that began at began.
+func (s *Simulator) launchFailed(ctx context.Context, bundle string, out []byte, err error, began time.Time) error {
+	// A launch cut off by the request's deadline dies by SIGKILL, and
+	// "signal: killed" says nothing about why. The wait is the deadline's,
+	// not simctl's, so name it.
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return fmt.Errorf("simctl launch %s: timed out after %s", bundle, launchWaited(time.Since(began)))
+	}
 	// simctl's error for a missing app is FBSOpenApplicationService code
 	// 4, "The request to open ... failed", which names no cause. Asking
 	// for the app's container does: on loupe-probe it exits 2 with
@@ -89,6 +97,15 @@ func (s *Simulator) launchFailed(ctx context.Context, bundle string, out []byte,
 		return fmt.Errorf("%w: %s", target.ErrAppNotInstalled, bundle)
 	}
 	return fmt.Errorf("simctl launch %s: %w: %s", bundle, err, strings.TrimSpace(string(out)))
+}
+
+// launchWaited words how long a launch ran before its deadline ended it:
+// whole seconds from one second up, milliseconds below.
+func launchWaited(d time.Duration) time.Duration {
+	if d >= time.Second {
+		return d.Round(time.Second)
+	}
+	return d.Round(time.Millisecond)
 }
 
 // CheckLaunchOptions implements target.OptionLauncher: a simulator takes
@@ -136,9 +153,10 @@ func (s *Simulator) LaunchWithOptions(ctx context.Context, bundle, activity stri
 	}
 	running := pidForApp(list, bundle) > 0
 	args := append([]string{"launch", "--terminate-running-process", s.UDID(), bundle}, o.Args...)
+	began := time.Now()
 	out, err := simctlLaunch(ctx, env, args...)
 	if err != nil {
-		return nil, false, s.launchFailed(ctx, bundle, out, err)
+		return nil, false, s.launchFailed(ctx, bundle, out, err, began)
 	}
 	pid := simctlLaunchPid(string(out))
 	if file != "" {
