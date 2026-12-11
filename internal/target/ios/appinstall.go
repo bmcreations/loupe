@@ -158,6 +158,9 @@ func extract(rt *os.Root, zr *zip.ReadCloser, bundle, root string) error {
 			}
 			return fmt.Errorf("%w: %s collides with another entry", ErrNotIOSApp, f.Name)
 		}
+		if strings.IndexByte(rel, 0) >= 0 {
+			return fmt.Errorf("%w: %s has a NUL byte", ErrNotIOSApp, f.Name)
+		}
 		if strings.Count(filepath.ToSlash(rel), "/") >= maxAppDepth {
 			return fmt.Errorf("%w: %s is nested over %d directories deep", ErrNotIOSApp, f.Name, maxAppDepth)
 		}
@@ -242,17 +245,23 @@ func unpackEntry(rt *os.Root, f *zip.File, root, rel string, dirs map[string]str
 	case mode&os.ModeSymlink != 0:
 		rc, err := f.Open()
 		if err != nil {
-			return err
+			return fmt.Errorf("%w: corrupt entry %s: %v", ErrNotIOSApp, f.Name, err)
 		}
 		linkTo, err := io.ReadAll(io.LimitReader(rc, maxLinkTarget+1))
 		rc.Close()
 		if err != nil {
-			return err
+			return fmt.Errorf("%w: corrupt entry %s: %v", ErrNotIOSApp, f.Name, err)
+		}
+		if len(linkTo) == 0 {
+			return fmt.Errorf("%w: link %s has an empty target", ErrNotIOSApp, f.Name)
 		}
 		if len(linkTo) > maxLinkTarget {
 			return fmt.Errorf("%w: link %s has a target over %d bytes", ErrNotIOSApp, f.Name, maxLinkTarget)
 		}
 		link := string(linkTo)
+		if strings.IndexByte(link, 0) >= 0 {
+			return fmt.Errorf("%w: link %s has a NUL byte in its target", ErrNotIOSApp, f.Name)
+		}
 		if filepath.IsAbs(link) || !within(root, filepath.Join(filepath.Dir(filepath.Join(root, rel)), link)) {
 			return fmt.Errorf("%w: link %s points out of the bundle", ErrNotIOSApp, f.Name)
 		}
@@ -279,7 +288,7 @@ func unpackEntry(rt *os.Root, f *zip.File, root, rel string, dirs map[string]str
 	}
 	rc, err := f.Open()
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: corrupt entry %s: %v", ErrNotIOSApp, f.Name, err)
 	}
 	defer rc.Close()
 	perm := os.FileMode(0o644)
@@ -293,6 +302,10 @@ func unpackEntry(rt *os.Root, f *zip.File, root, rel string, dirs map[string]str
 	}
 	if err := copyCapped(out, rc, left); err != nil {
 		out.Close()
+		var sr srcReadError
+		if errors.As(err, &sr) {
+			return fmt.Errorf("%w: corrupt entry %s: %v", ErrNotIOSApp, f.Name, sr.err)
+		}
 		return err
 	}
 	return out.Close()
@@ -418,15 +431,40 @@ func resolveLink(rt *os.Root, p string, steps *int) linkResult {
 	return linkInside
 }
 
+// srcReadError marks a failure from reading the archive entry rather than
+// writing to disk, so the caller can report a corrupt zip as ErrNotIOSApp
+// while leaving disk write errors (such as ENOSPC) as 502.
+type srcReadError struct{ err error }
+
+func (e srcReadError) Error() string { return e.err.Error() }
+func (e srcReadError) Unwrap() error { return e.err }
+
+type trackRead struct {
+	r   io.Reader
+	err error
+}
+
+func (t *trackRead) Read(p []byte) (int, error) {
+	n, err := t.r.Read(p)
+	if err != nil && !errors.Is(err, io.EOF) {
+		t.err = err
+	}
+	return n, err
+}
+
 // copyCapped copies src to dst out of the budget *left, which it spends:
 // one budget covers a whole unpack, so many small entries add up. It writes
 // at most the budget, then reads one byte more from src, which is how it
 // tells a source that is over from one that is exactly on it. It returns
 // ErrAppTooLarge on the former, with the whole budget written and none left.
 func copyCapped(dst io.Writer, src io.Reader, left *int64) error {
-	n, err := io.Copy(dst, io.LimitReader(src, *left))
+	tr := &trackRead{r: src}
+	n, err := io.Copy(dst, io.LimitReader(tr, *left))
 	*left -= n
 	if err != nil {
+		if tr.err != nil {
+			return srcReadError{err: tr.err}
+		}
 		return err
 	}
 	if *left > 0 {
@@ -439,7 +477,7 @@ func copyCapped(dst io.Writer, src io.Reader, left *int64) error {
 	case errors.Is(err, io.EOF):
 		return nil
 	default:
-		return err
+		return srcReadError{err: err}
 	}
 }
 

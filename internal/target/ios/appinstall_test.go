@@ -802,3 +802,173 @@ func TestUnpackIOSAppDotDotAfterFile(t *testing.T) {
 		t.Fatalf("err = %v, want the links to dangle", err)
 	}
 }
+
+func TestUnpackIOSAppBadLinkTargetsAndNames(t *testing.T) {
+	cases := []struct {
+		name    string
+		entries []zipEntry
+		want    string
+	}{
+		{
+			name: "empty link target",
+			entries: []zipEntry{
+				{name: "Payload/A.app/Info.plist", body: "plist"},
+				link("Payload/A.app/empty", ""),
+			},
+			want: "empty target",
+		},
+		{
+			name: "nul byte in link target",
+			entries: []zipEntry{
+				{name: "Payload/A.app/Info.plist", body: "plist"},
+				link("Payload/A.app/nul", "Info.plist\x00x"),
+			},
+			want: "NUL byte",
+		},
+		{
+			name: "nul byte in entry name",
+			entries: []zipEntry{
+				{name: "Payload/A.app/Info.plist", body: "plist"},
+				{name: "Payload/A.app/bad\x00name", body: "x"},
+			},
+			want: "NUL byte",
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			outer, err := unpackNested(t, c.entries)
+			assertOnlyWork(t, outer)
+			if !errors.Is(err, ErrNotIOSApp) || !strings.Contains(err.Error(), c.want) {
+				t.Fatalf("err = %v, want ErrNotIOSApp with %q", err, c.want)
+			}
+		})
+	}
+}
+
+func writeRawEntryZip(t *testing.T, hdr zip.FileHeader, raw []byte) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "corrupt.zip")
+	f, err := os.Create(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zw := zip.NewWriter(f)
+	w, err := zw.Create("Payload/A.app/Info.plist")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write([]byte("plist")); err != nil {
+		t.Fatal(err)
+	}
+	rw, err := zw.CreateRaw(&hdr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rw.Write(raw); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	return p
+}
+
+func TestUnpackIOSAppCorruptEntriesReturnErrNotIOSApp(t *testing.T) {
+	body := []byte("hello world")
+	cases := []struct {
+		name string
+		hdr  zip.FileHeader
+		raw  []byte
+		cap  int64
+	}{
+		{
+			name: "bad crc on regular file",
+			hdr: zip.FileHeader{
+				Name:               "Payload/A.app/badcrc",
+				Method:             zip.Store,
+				CRC32:              crc32.ChecksumIEEE(body) ^ 0xffffffff,
+				CompressedSize64:   uint64(len(body)),
+				UncompressedSize64: uint64(len(body)),
+			},
+			raw: body,
+		},
+		{
+			name: "bad crc on exact byte budget",
+			hdr: zip.FileHeader{
+				Name:               "Payload/A.app/exactcrc",
+				Method:             zip.Store,
+				CRC32:              crc32.ChecksumIEEE(body) ^ 0xffffffff,
+				CompressedSize64:   uint64(len(body)),
+				UncompressedSize64: uint64(len(body)),
+			},
+			raw: body,
+			cap: int64(len("plist") + len(body)),
+		},
+		{
+			name: "corrupt deflate stream",
+			hdr: zip.FileHeader{
+				Name:               "Payload/A.app/badflate",
+				Method:             zip.Deflate,
+				CRC32:              crc32.ChecksumIEEE(body),
+				CompressedSize64:   4,
+				UncompressedSize64: uint64(len(body)),
+			},
+			raw: []byte{0xff, 0xff, 0xff, 0xff},
+		},
+		{
+			name: "unsupported compression method",
+			hdr: zip.FileHeader{
+				Name:               "Payload/A.app/badmethod",
+				Method:             99,
+				CRC32:              crc32.ChecksumIEEE(body),
+				CompressedSize64:   uint64(len(body)),
+				UncompressedSize64: uint64(len(body)),
+			},
+			raw: body,
+		},
+		{
+			name: "corrupt symlink entry",
+			hdr: func() zip.FileHeader {
+				h := zip.FileHeader{
+					Name:               "Payload/A.app/badlink",
+					Method:             zip.Store,
+					CRC32:              crc32.ChecksumIEEE([]byte("Info.plist")) ^ 0xffffffff,
+					CompressedSize64:   uint64(len("Info.plist")),
+					UncompressedSize64: uint64(len("Info.plist")),
+				}
+				h.SetMode(os.ModeSymlink | 0o777)
+				return h
+			}(),
+			raw: []byte("Info.plist"),
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if c.cap > 0 {
+				setMaxAppBytes(t, c.cap)
+			}
+			_, err := UnpackApp(writeRawEntryZip(t, c.hdr, c.raw), t.TempDir())
+			if !errors.Is(err, ErrNotIOSApp) || !strings.Contains(err.Error(), "corrupt entry") {
+				t.Fatalf("err = %v, want ErrNotIOSApp with corrupt entry", err)
+			}
+		})
+	}
+}
+
+type failWriter struct{ err error }
+
+func (w failWriter) Write([]byte) (int, error) { return 0, w.err }
+
+func TestCopyCappedPreservesDiskWriteErrors(t *testing.T) {
+	diskErr := errors.New("no space left on device")
+	left := int64(1024)
+	err := copyCapped(failWriter{err: diskErr}, bytes.NewReader([]byte("hello")), &left)
+	if !errors.Is(err, diskErr) {
+		t.Fatalf("err = %v, want %v", err, diskErr)
+	}
+	var sr srcReadError
+	if errors.As(err, &sr) {
+		t.Fatalf("disk write error was wrapped as srcReadError: %v", err)
+	}
+}
