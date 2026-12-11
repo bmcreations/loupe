@@ -67,6 +67,47 @@ func TestSizeForBitRateAtTheConfiguredSize(t *testing.T) {
 	}
 }
 
+// At the defaults the ladder decides alone. 810x1080 at 4 Mbps and 60fps holds
+// 1080 (3.67 Mbps) but needs 5.51 Mbps to step back up to it, and a square
+// 1080 needs 4.9 Mbps just to hold.
+func TestSizeForBitRateAtTheDefaultSize(t *testing.T) {
+	cases := []struct {
+		name   string
+		aspect float64
+		cur    int
+		want   int
+	}{
+		{"4:3 holds 1080", 0.75, 1080, 1080},
+		{"4:3 does not regain 1080 at the opened rate", 0.75, 900, 900},
+		{"square steps down at the opened rate", 1, 1080, 900},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := sizeForBitRate(4_000_000, 4_000_000, 1080, 60, c.aspect, c.cur); got != c.want {
+				t.Errorf("sizeForBitRate(4M, opened at 4M, max 1080, aspect %.2f, cur %d) = %d, want %d", c.aspect, c.cur, got, c.want)
+			}
+		})
+	}
+	// The opened rate changes nothing for a configured size the ladder
+	// already has a rung for, at any shape, rate or current size.
+	for _, max := range []int{1080, 900, 720} {
+		for aspect := 0.3; aspect <= 1; aspect += 0.05 {
+			for bps := 500_000; bps <= 8_000_000; bps += 250_000 {
+				for _, cur := range []int{1080, 900, 720, 540} {
+					if cur > max {
+						continue
+					}
+					with := sizeForBitRate(bps, 4_000_000, max, 60, aspect, cur)
+					without := sizeForBitRate(bps, 0, max, 60, aspect, cur)
+					if with != without {
+						t.Fatalf("max %d, aspect %.2f, %d bps, cur %d: opened at 4M = %d, ladder alone = %d", max, aspect, bps, cur, with, without)
+					}
+				}
+			}
+		}
+	}
+}
+
 // resizeStream is a liveStream that can also change its size in place, as a
 // simcap with the resize capability can.
 type resizeStream struct {
