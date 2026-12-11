@@ -81,6 +81,7 @@ var toolRoutes = []toolRoute{
 	{"add_media", http.MethodPost, "/api/media"},
 	{"camera_sources", http.MethodGet, "/api/camera/sources"},
 	{"pull", http.MethodGet, "/api/files"},
+	{"list_files", http.MethodGet, "/api/files"},
 }
 
 // Targeted is the one field every device tool takes.
@@ -651,6 +652,7 @@ func addTools(s *mcp.Server, c *Client) {
 	addRecordTools(s, c)
 	addDeviceTools(s, c)
 	addPullTool(s, c)
+	addListFilesTool(s, c)
 }
 
 type feedbackIn struct {

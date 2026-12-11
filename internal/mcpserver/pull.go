@@ -21,8 +21,8 @@ import (
 
 type pullIn struct {
 	Targeted
-	Path    string `json:"path,omitempty" jsonschema:"Android: absolute path (or /data/data/<pkg>/ for debuggable). iOS: relative to app container (omit for whole container)"`
-	Package string `json:"package,omitempty" jsonschema:"iOS bundle ID (required on iOS; omit on Android)"`
+	Path    string `json:"path,omitempty" jsonschema:"Android: absolute path, or relative to the app's data folder with package. iOS: relative to app container (omit for whole container)"`
+	Package string `json:"package,omitempty" jsonschema:"iOS bundle ID (required on iOS). Android: a debuggable app, path then relative to its data folder"`
 	Dest    string `json:"dest" jsonschema:"local destination directory (created if missing)"`
 }
 

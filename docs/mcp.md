@@ -50,7 +50,7 @@ Any other MCP client takes the same command, `~/.local/bin/loupe mcp`, with
 `targets`, `ui`, `screenshot` (returns an image, not JSON), `point`, `tap`,
 `long_press`, `swipe`, `scroll`, `type_text`, `key`, `button`, `launch`, `terminate`,
 `app_pid`, `open_url`, `sequence`,
-`logcat`, `crashes`, `crash`, `install`, `uninstall`, `camera`, `pull`, `drop`, `boot`, `boot_status`,
+`logcat`, `crashes`, `crash`, `install`, `uninstall`, `camera`, `pull`, `list_files`, `drop`, `boot`, `boot_status`,
 `shutdown`, `clipboard`, `settings`, `presets`, `add_media`, `camera_sources`,
 `record_start`, `record_stop`, `record_save`, `recordings`, `record_frames`, `record_delete`,
 `claim`, `release`, `flags`, `flag`, `submit_feedback`, `list_extensions` and `call_extension`, plus
@@ -117,7 +117,17 @@ Each file is written to a `.part` file first. Tar entries that name a symlink,
 `..` or an absolute path are skipped, and a folder in `dest` that resolves
 outside it stops the pull. The answer lists each local path with its size,
 the total bytes, and any entries skipped. `pull` claims the target, so it gets
-a 409 on a target that is hands off or claimed by another agent.
+a 409 on a target that is hands off or claimed by another agent. On Android,
+`package` names a debuggable app and `path` is then relative to its data
+folder, so `package: com.example.debug, path: files/trace.log` pulls one file
+from it.
+
+`list_files` wraps `GET /api/files?list=1` on Android. It takes `path`,
+`package` and `limit` (500 by default, 5000 at most), claims the target as
+`pull` does, and answers the resolved folder on the first line, then one line
+per entry by name: `d logs/` for a folder, `f 18234 2026-12-10T14:02Z
+trace.log` for a file (size in bytes, modified in UTC), `l cur` for a symlink
+and `o name` for anything else. A cut listing ends with `… N more`.
 
 ## Feedback
 
@@ -225,7 +235,7 @@ an agent acting on a flag needs no search to edit, then read `ui` to check.
   released by the agent over HTTP or by a person at a viewer, is taken again
   before that call drives, and is released on exit. A release that lands
   between the read and the input still lets that one input through unclaimed.
-- The first driving call on a target claims it, `uninstall` included. `install` claims only with `launch`. Reads claim nothing, except `pull`. If
+- The first driving call on a target claims it, `uninstall` included. `install` claims only with `launch`. Reads claim nothing, except `pull` and `list_files`. If
   another agent holds the claim, the call fails with `claimedBy`, and the next
   call tries again. A claim that lapsed after 10 idle minutes fails the next
   driving call with `claimLapsed`, and the call after claims the target again,

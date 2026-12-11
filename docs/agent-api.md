@@ -42,7 +42,7 @@ Common refusals on routes that change a device:
 | `POST /api/input` | Tap, swipe, text, keys, buttons, launch, open URL, wait |
 | `GET /api/app` | The foreground app, or a named app's process ID |
 | `PUT`, `GET /api/app-file` | Write or read one file in a physical iPhone app's data container |
-| `GET /api/files` | Read a file or folder off the device: what `adb pull` reads on Android plus a debuggable app's private data, an app container on iOS |
+| `GET /api/files` | Read a file or folder off the device: what `adb pull` reads on Android plus a debuggable app's private data, an app container on iOS. `list=1` lists one level of an Android folder as JSON |
 | `POST /api/sequence` | Several input steps in one request |
 | `POST /api/drop` | Paste an image into a simulator text field |
 | `POST /api/install` | Install an APK, a split set or an App Bundle (`.aab`), or an iOS app |
@@ -627,8 +627,18 @@ Where a pull may read depends on the target:
   app's `databases` folder rather than one `.db` file to get its `-wal` and
   `-shm` files with it. The path is resolved on the device with
   `readlink -f`, and the resolved path is what is read. A folder's files the
-  shell user can't read are missing from the tar. `package` is refused: an
-  Android pull is named by its path.
+  shell user can't read are missing from the tar. A read through `run-as`
+  must resolve inside that app's data folder: a symlink in `files/` that
+  points at `/sdcard` or another app's data answers 403, even where the
+  shell user could read the target by its own path, or the app can't
+  search the folders on the way to it. `/data/data/<package>` and
+  `/data/user/0/<package>` count as the same folder: on API 37 the second
+  is a bind mount that `readlink -f` doesn't fold, and a link the app made
+  from `getFilesDir()` resolves under it. With `package`, `path`
+  is relative to the app's data folder (`files/trace.log`, or left out for
+  the folder itself), so `package=com.example.debug&path=files` reads the
+  same folder as `path=/data/data/com.example.debug/files`. An absolute
+  `path` beside `package` is a 400.
 - **iOS simulator and physical iPhone**: a development app's data container,
   named by `package` (the bundle ID). `path` is relative to the container,
   such as `Documents/run.json`. Each part of it is letters, digits, `.`,
@@ -653,13 +663,41 @@ device's storage, not only its screen. A person at the phone doesn't hold it
 off. The trace records `pull` with the package, path, bytes, entries left out
 and time.
 
+#### Listing a folder: `list=1`
+
+On Android, `list=1` answers one level of a folder as JSON instead of a tar,
+so an agent can find a file before pulling it. It reads where a pull reads,
+under the same checks, claims and trace action (`pull`, with `list: true`
+and `entries`, the same count as `total`). `limit` caps the entries returned: 500 by default,
+5000 at most.
+
+```
+GET /api/files?target=<serial>&package=com.example.debug&path=files&list=1
+
+{"path":"/data/data/com.example.debug/files",
+ "entries":[{"name":"logs","type":"dir","size":4096,"modified":1765375320},
+            {"name":"trace.log","type":"file","size":18234,"modified":1765375320}],
+ "total":2,"truncated":false,"skipped":0}
+```
+
+`path` is the folder after links are resolved. `entries` are sorted by name,
+each with `type` (`file`, `dir`, `symlink` or `other`), `size` in bytes and
+`modified` in Unix seconds. A symlink is listed, not followed. `total` counts
+the entries before `limit`, so `total` minus the entries returned is how many
+`limit` cut, and `truncated` says it cut some. `skipped` counts names left
+out because no `path` could name them (a quote, `$` or another character
+outside the allowed set); they are not in `total`. There is no paging: a
+folder past 5000 entries answers its first 5000 by name. If the folder
+changes while it is listed, so the names and their details don't add up,
+loupe lists it once more and then answers 502.
+
 | Status | Meaning |
 |---|---|
-| 400 | `path` is missing or fails its check. |
-| 403 | The path resolves outside where the target allows pulls (an iOS container), names an Android app's private data and the app isn't debuggable, or resolves to something that is neither a file nor a folder. |
+| 400 | `path` is missing or fails its check, `limit` is outside 1 to 5000, or `list=1` names a file. |
+| 403 | The path resolves outside where the target allows pulls (an iOS container, or an Android app's data folder for a read through `run-as`), names an Android app's private data and the app isn't debuggable, or resolves to something that is neither a file nor a folder. |
 | 404 | The path or the app isn't there. |
 | 409 | `handsOff`, or `claimedBy` another agent. |
-| 501 | The target can't pull files (a peer server's target). |
+| 501 | The target can't pull files (a peer server's target), or `list=1` on a target that isn't Android. |
 | 502 | The device failed before the first byte. Once bytes have gone out, a failure cuts the connection, so a short body never looks whole. |
 
 ### `POST /api/install?target=<id>`

@@ -78,6 +78,38 @@ the server.
   loupe's camera files, even while another agent holds the phone. It doesn't
   drive the screen, so it isn't held to the claim rules; see
   [agent-api.md](agent-api.md).
+- **A token holder can read a debuggable Android app's data.**
+  `GET /api/files` (MCP `pull` and `list_files`) reads and lists anything in
+  the data folder of an app built debuggable, through `run-as`: databases,
+  shared preferences and tokens a signed-in test account left there. A
+  release build's data answers 403, and a read through `run-as` that
+  resolves outside the app's own data folder answers 403 too. Unlike
+  `/api/app-file`, it is refused on a target marked hands off or claimed
+  by another agent. The folder check keeps a request from reaching outside;
+  it does not hold against the app itself. A file is opened once and the
+  opened file's path checked, so a symlink swapped in after the check reads
+  nothing. A folder pull's `tar` checks each entry and then opens it by
+  name, so something running as the app that swaps an entry for a symlink
+  at that moment can put a file from outside the folder in the archive.
+  Only a process running as the app can make that swap, and it can read
+  that file already. A listing holds no secret: the shell keeps names with
+  a newline in them away from `stat`, so each line `stat` prints is one
+  entry and a name cannot add a line. The app can still change its folder
+  while the listing runs. The shell reads the folder's names once and
+  gives `stat` only names it found there, so an entry created after that
+  is usually left out, and one removed before the shell's count is left
+  out too. An entry removed after the count usually leaves `stat` with
+  fewer lines than the count and fails the check; the listing runs once
+  more and answers 502 if that fails as well. Two timings get past the
+  check: a name removed before the count but still in `stat`'s arguments
+  can be printed while a counted entry is removed, and a file created
+  with the literal name of a glob that matched nothing, in the moment
+  before the shell checks that the name exists, is listed. What a
+  listing promises is that no name can add or alter an entry, whether it
+  forges a marker line or holds a newline. It is not a snapshot: a folder
+  the app changes while it is listed can show or omit entries. Something running as the app that
+  tampers with the `run-as` shell itself, through ptrace or
+  `/proc/<pid>/mem`, is not defended against.
 - **A paired browser cannot open `/wt` yet.** The web client still builds
   the WebTransport URL from the master token cookie. Pairing currently
   serves native clients, bearer tokens and peer servers.

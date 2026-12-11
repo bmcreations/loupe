@@ -12,9 +12,10 @@ import (
 
 // DeviceFiler is implemented by targets that can hand over files a test
 // left on the device, read-only. app names the app whose files are read; p
-// is where. On Android p is the device's own path under the app's
-// Android/media folder and app may be empty, since the path names it. On
-// iOS app is the bundle ID and p is relative to its data container.
+// is where. On Android p is either the device's own absolute path, with
+// app empty, or with app set a path relative to that package's data folder
+// (/data/data/<app>). On iOS app is the bundle ID and p is relative to its
+// data container.
 type DeviceFiler interface {
 	// CheckDevicePath is the path check alone, with no I/O. It wraps
 	// ErrPathOutOfScope.
@@ -30,6 +31,39 @@ type DeviceFiler interface {
 // folders the target allows, through a symlink out of them, or in an app
 // that is not a test or debug build.
 var ErrPathOutOfScope = errors.New("path is out of scope")
+
+// DeviceLister is implemented by targets that can list one folder on the
+// device, by the same path rules and checks as DeviceFiler.
+type DeviceLister interface {
+	// ListDeviceDir lists the folder p names, one level, without following
+	// any symlink in it. A path that is a file wraps ErrNotAFolder.
+	ListDeviceDir(ctx context.Context, app, p string) (*DeviceListing, error)
+}
+
+// ErrNotAFolder is a listing asked of something that is not a folder.
+var ErrNotAFolder = errors.New("not a folder")
+
+// DeviceListing is one folder's entries as the device reported them.
+type DeviceListing struct {
+	// Path is the folder's resolved path on the device.
+	Path    string
+	Entries []DeviceEntry
+	// Skipped counts names left out: ones the path pattern refuses, or
+	// that hold a newline.
+	Skipped int
+}
+
+// DeviceEntry is one name in a folder.
+type DeviceEntry struct {
+	Name string
+	// Type is "file", "dir", "symlink" or "other". A symlink is reported
+	// as one and not followed.
+	Type string
+	// Size is in bytes, as lstat reports it.
+	Size int64
+	// Modified is the last change, in Unix seconds.
+	Modified int64
+}
 
 // DeviceFile is one opened file or folder on a device.
 type DeviceFile struct {
