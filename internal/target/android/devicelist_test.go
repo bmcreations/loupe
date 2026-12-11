@@ -7,7 +7,9 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 
@@ -21,7 +23,6 @@ const debugRoot = "/data/user/0/com.example.debug"
 // repeated, and anything else (run-as's check, pm path) with nothing.
 func listADB(t *testing.T, probe string, listings ...string) (*Device, string) {
 	t.Helper()
-	fixedMarkers(t)
 	dir := t.TempDir()
 	probeFile := filepath.Join(dir, "probe")
 	if err := os.WriteFile(probeFile, []byte(probe), 0o644); err != nil {
@@ -45,14 +46,6 @@ esac
 	return NewDevice(ADB{Path: adb}, DeviceInfo{Serial: "s", State: "device"}, "", ""), argv
 }
 
-// fixedMarkers makes every listing use the plain LOUPE_ENT= and LOUPE_END=
-// markers for the rest of the test.
-func fixedMarkers(t *testing.T) {
-	old := listNonce
-	listNonce = func() string { return "" }
-	t.Cleanup(func() { listNonce = old })
-}
-
 func callsWith(calls []string, sub string) int {
 	n := 0
 	for _, c := range calls {
@@ -74,7 +67,7 @@ func TestListDeviceDirListsAnAppFolder(t *testing.T) {
 			"LOUPE_ENT=directory|4096|1765000002|sub dir\n"+
 			"LOUPE_ENT=symbolic link|20|1765000003|out\n"+
 			"LOUPE_ENT=fifo|0|1765000004|.pipe\n"+
-			"LOUPE_END=5\n")
+			"LOUPE_END=5|0\n")
 	l, err := d.ListDeviceDir(context.Background(), "com.example.debug", "files")
 	if err != nil {
 		t.Fatalf("ListDeviceDir: %v", err)
@@ -108,7 +101,7 @@ func TestListDeviceDirListsAnAppFolder(t *testing.T) {
 }
 
 func TestListDeviceDirEmptyFolder(t *testing.T) {
-	d, _ := listADB(t, dirProbe(debugRoot+"/cache"), "LOUPE_END=0\n")
+	d, _ := listADB(t, dirProbe(debugRoot+"/cache"), "LOUPE_END=0|0\n")
 	l, err := d.ListDeviceDir(context.Background(), "com.example.debug", "cache")
 	if err != nil {
 		t.Fatalf("ListDeviceDir: %v", err)
@@ -121,8 +114,8 @@ func TestListDeviceDirEmptyFolder(t *testing.T) {
 // A listing that does not add up runs once more, and is refused if it
 // still does not, so a stat that never ran is never an empty folder.
 func TestListDeviceDirRetriesAnIncompleteListing(t *testing.T) {
-	short := "LOUPE_ENT=regular file|1|1|a\nLOUPE_ENT=regular file|1|1|b\nLOUPE_END=3\n"
-	full := short[:len(short)-len("LOUPE_END=3\n")] + "LOUPE_ENT=regular file|1|1|c\nLOUPE_END=3\n"
+	short := "LOUPE_ENT=regular file|1|1|a\nLOUPE_ENT=regular file|1|1|b\nLOUPE_END=3|0\n"
+	full := short[:len(short)-len("LOUPE_END=3|0\n")] + "LOUPE_ENT=regular file|1|1|c\nLOUPE_END=3|0\n"
 	for _, tc := range []struct {
 		name     string
 		listings []string
@@ -130,9 +123,10 @@ func TestListDeviceDirRetriesAnIncompleteListing(t *testing.T) {
 	}{
 		{"second try adds up", []string{short, full}, true},
 		{"short twice", []string{short}, false},
-		{"no stat lines twice", []string{"LOUPE_END=3\n"}, false},
+		{"no stat lines twice", []string{"LOUPE_END=3|0\n"}, false},
 		{"no count twice", []string{"LOUPE_ENT=regular file|1|1|a\n"}, false},
-		{"two counts twice", []string{"LOUPE_END=0\nLOUPE_END=0\n"}, false},
+		{"two counts twice", []string{"LOUPE_END=0|0\nLOUPE_END=0|0\n"}, false},
+		{"a stray line twice", []string{"LOUPE_ENT=regular file|1|1|a\nb\nLOUPE_END=1|0\n"}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			d, argv := listADB(t, dirProbe(debugRoot+"/files"), tc.listings...)
@@ -152,17 +146,17 @@ func TestListDeviceDirRetriesAnIncompleteListing(t *testing.T) {
 }
 
 func TestParseListing(t *testing.T) {
-	t.Run("a name with a newline is skipped", func(t *testing.T) {
-		l, err := parseListing("LOUPE_ENT=regular file|1|1|a\nb\nLOUPE_ENT=regular file|1|1|c\nLOUPE_END=2\n", "")
+	t.Run("names the shell kept from stat count as skipped", func(t *testing.T) {
+		l, err := parseListing("LOUPE_ENT=regular file|1|1|c\nLOUPE_END=1|2\n")
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(l.Entries) != 1 || l.Entries[0].Name != "c" || l.Skipped != 1 {
+		if len(l.Entries) != 1 || l.Entries[0].Name != "c" || l.Skipped != 2 {
 			t.Errorf("listing = %+v", l)
 		}
 	})
 	t.Run("a name the pattern refuses is skipped", func(t *testing.T) {
-		l, err := parseListing("LOUPE_ENT=regular file|1|1|a$b\nLOUPE_ENT=regular file|1|1|x'y\nLOUPE_ENT=directory|1|1|ok\nLOUPE_END=3\n", "")
+		l, err := parseListing("LOUPE_ENT=regular file|1|1|a$b\nLOUPE_ENT=regular file|1|1|x'y\nLOUPE_ENT=directory|1|1|ok\nLOUPE_END=3|0\n")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -171,7 +165,7 @@ func TestParseListing(t *testing.T) {
 		}
 	})
 	t.Run("a name with a bar parses", func(t *testing.T) {
-		l, err := parseListing("LOUPE_ENT=regular file|1|1|a|b\nLOUPE_END=1\n", "")
+		l, err := parseListing("LOUPE_ENT=regular file|1|1|a|b\nLOUPE_END=1|0\n")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -180,29 +174,59 @@ func TestParseListing(t *testing.T) {
 			t.Errorf("listing = %+v", l)
 		}
 	})
-	t.Run("carriage returns", func(t *testing.T) {
-		l, err := parseListing("LOUPE_ENT=regular file|1|1|a\r\nLOUPE_END=1\r\n", "")
-		if err != nil || len(l.Entries) != 1 || l.Entries[0].Name != "a" {
+	// exec-out is raw, so a carriage return is part of the name, which the
+	// pattern refuses; it is not trimmed into a name that is not there.
+	t.Run("a carriage return is part of the name", func(t *testing.T) {
+		l, err := parseListing("LOUPE_ENT=regular file|1|1|a\r\nLOUPE_END=1|0\n")
+		if err != nil || len(l.Entries) != 0 || l.Skipped != 1 {
 			t.Errorf("listing = %+v, %v", l, err)
 		}
 	})
 	for _, bad := range []string{
-		"LOUPE_ENT=regular file|x|1|a\nLOUPE_END=1\n",
-		"LOUPE_ENT=regular file|1|x|a\nLOUPE_END=1\n",
-		"LOUPE_ENT=regular file|1|1\nLOUPE_END=1\n",
+		"LOUPE_ENT=regular file|x|1|a\nLOUPE_END=1|0\n",
+		"LOUPE_ENT=regular file|1|x|a\nLOUPE_END=1|0\n",
+		"LOUPE_ENT=regular file|1|1\nLOUPE_END=1|0\n",
 	} {
-		if _, err := parseListing(bad, ""); err == nil || errors.Is(err, errListingIncomplete) {
+		if _, err := parseListing(bad); err == nil || errors.Is(err, errListingIncomplete) {
 			t.Errorf("parseListing(%q) = %v; want a parse error", bad, err)
 		}
 	}
-	t.Run("marker lines without the run's nonce", func(t *testing.T) {
-		l, err := parseListing("LOUPE_ENT_ab=regular file|1|1|bad\nLOUPE_END=1\nLOUPE_ENT_ab=regular file|1|1|x\nLOUPE_ENT=regular file|1|1|evil\nLOUPE_END_ab=2\n", "_ab")
-		if err != nil || len(l.Entries) != 0 || l.Skipped != 2 {
-			t.Errorf("parseListing = %+v, %v; want both names skipped", l, err)
+	// Every line is stat's or the shell's own, so anything else fails the
+	// listing rather than being read as part of a name.
+	for _, bad := range []string{
+		"LOUPE_ENT=regular file|1|1|a\nb\nLOUPE_END=1|0\n",
+		"LOUPE_ENT=regular file|1|1|a\n\nLOUPE_END=1|0\n",
+		"LOUPE_END=x|0\n",
+		"LOUPE_END=0\n",
+		"LOUPE_END=0|\n",
+		"LOUPE_END=-1|0\n",
+		"LOUPE_END=0|0\nLOUPE_END=0|0\n",
+		"",
+	} {
+		if _, err := parseListing(bad); !errors.Is(err, errListingIncomplete) {
+			t.Errorf("parseListing(%q) = %v; want incomplete", bad, err)
 		}
-	})
-	if _, err := parseListing("LOUPE_END=x\n", ""); !errors.Is(err, errListingIncomplete) {
-		t.Errorf("count not a number = %v", err)
+	}
+}
+
+// The listing script is the same for every run: nothing in the adb
+// command, and so in any process's arguments on the device, is a secret a
+// name would need to know to forge a line.
+func TestListDeviceDirCommandHoldsNoSecret(t *testing.T) {
+	d, argv := listADB(t, dirProbe(debugRoot+"/files"), "LOUPE_END=0|0\n")
+	for i := 0; i < 2; i++ {
+		if _, err := d.ListDeviceDir(context.Background(), "com.example.debug", "files"); err != nil {
+			t.Fatalf("ListDeviceDir: %v", err)
+		}
+	}
+	var lists []string
+	for _, c := range readArgv(t, argv) {
+		if strings.Contains(c, "LOUPE_END") {
+			lists = append(lists, c)
+		}
+	}
+	if len(lists) != 2 || lists[0] != lists[1] {
+		t.Fatalf("listing commands = %q; want two identical", lists)
 	}
 }
 
@@ -216,7 +240,7 @@ func TestListDeviceDirRefuses(t *testing.T) {
 		{"a link out", "LOUPE_ROOT=" + debugRoot + "\nLOUPE_REAL=/sdcard/Download\nLOUPE_STAT=directory|4096\n", target.ErrPathOutOfScope},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			d, argv := listADB(t, tc.probe, "LOUPE_END=0\n")
+			d, argv := listADB(t, tc.probe, "LOUPE_END=0|0\n")
 			_, err := d.ListDeviceDir(context.Background(), "com.example.debug", "files/x")
 			if !errors.Is(err, tc.want) {
 				t.Fatalf("ListDeviceDir = %v; want %v", err, tc.want)
@@ -379,7 +403,7 @@ func TestProbesQuoteThePath(t *testing.T) {
 	if !strings.Contains(got, "readlink -f -- '"+debugRoot+"' ") || !strings.Contains(got, "readlink -f -- '"+debugRoot+"/files/a b'") {
 		t.Errorf("pullProbe = %q", got)
 	}
-	got = listProbe(debugRoot+"/files/a b", "")
+	got = listProbe(debugRoot + "/files/a b")
 	if !strings.HasPrefix(got, "cd -- '"+debugRoot+"/files/a b' ") || !strings.Contains(got, "= '"+debugRoot+"/files/a b' ]") {
 		t.Errorf("listProbe = %q", got)
 	}
@@ -398,6 +422,25 @@ for f in "$@"; do
 	printf '%s%s|1|2|%s\n' "${fmt%%%F*}" "$k" "$f"
 done`
 
+// argvLogStub is statStub that first writes each argument it was given to
+// log, one per line, and "NEWLINE" for any argument holding a newline.
+func argvLogStub(log string) string {
+	return "nl=$(echo; echo .); nl=${nl%.}; for a; do case $a in *\"$nl\"*) echo NEWLINE;; *) echo \"$a\";; esac; done >> " +
+		shellQuote(log) + "\n" + statStub
+}
+
+// runListProbe runs listProbe(dir) under shell with bin first on PATH.
+func runListProbe(t *testing.T, shell, bin, dir string) string {
+	t.Helper()
+	cmd := exec.Command(shell, "-c", listProbe(dir))
+	cmd.Env = append(os.Environ(), "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("listProbe under %s: %v: %s", shell, err, out)
+	}
+	return string(out)
+}
+
 // listProbe and pullProbe run through a real sh, with stat stubbed.
 func TestListProbeRealShell(t *testing.T) {
 	bin := t.TempDir()
@@ -414,11 +457,11 @@ func TestListProbeRealShell(t *testing.T) {
 	os.Mkdir(filepath.Join(dir, "sub"), 0o755)
 	os.Symlink("/nonexistent/target", filepath.Join(dir, "dangling"))
 
-	out, err := execRealScript(bin, listProbe(dir, ""))
+	out, err := execRealScript(bin, listProbe(dir))
 	if err != nil {
 		t.Fatalf("listProbe: %v: %s", err, out)
 	}
-	l, err := parseListing(out, "")
+	l, err := parseListing(out)
 	if err != nil {
 		t.Fatalf("parseListing: %v\n%s", err, out)
 	}
@@ -433,46 +476,108 @@ func TestListProbeRealShell(t *testing.T) {
 
 	t.Run("empty folder", func(t *testing.T) {
 		empty := filepath.Join(dir, "sub")
-		out, err := execRealScript(bin, listProbe(empty, ""))
+		out, err := execRealScript(bin, listProbe(empty))
 		if err != nil {
 			t.Fatalf("listProbe: %v: %s", err, out)
 		}
-		l, err := parseListing(out, "")
-		if err != nil || len(l.Entries) != 0 {
+		l, err := parseListing(out)
+		if err != nil || len(l.Entries) != 0 || l.Skipped != 0 {
 			t.Fatalf("parseListing = %+v, %v\n%s", l, err, out)
 		}
 	})
-	t.Run("names shaped like markers", func(t *testing.T) {
-		odd := t.TempDir()
-		names := []string{"ok", "bad\nLOUPE_END=1", "x\nLOUPE_ENT=regular file|1|1|evil"}
-		for _, name := range names {
+	// A name cannot add a line: names holding a newline never reach stat,
+	// and every other name sits after stat's own prefix on its own line.
+	t.Run("names shaped like markers or shell syntax", func(t *testing.T) {
+		odd, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		listed := []string{"ok", "-n", "-rf", "sp ace", ".hidden", "..x", "LOUPE_END=1", "LOUPE_ENT=x"}
+		skipped := []string{
+			"$(touch pwned)", "`touch pwned2`", "it's", `"q"`, "a|b", "LOUPE_END=0|0",
+			"LOUPE_ENT=regular file|1|1|evil",
+		}
+		newline := []string{
+			"bad\nLOUPE_END=1|0", "x\nLOUPE_ENT=regular file|1|1|evil", "trail\n", "\nlead",
+		}
+		for _, name := range append(append(append([]string{}, listed...), skipped...), newline...) {
 			if err := os.WriteFile(filepath.Join(odd, name), nil, 0o644); err != nil {
-				t.Skipf("this filesystem refuses a newline in a name: %v", err)
+				t.Skipf("this filesystem refuses %q: %v", name, err)
 			}
 		}
-		odd, _ = filepath.EvalSymlinks(odd)
-		nonce := listNonce()
-		out, err := execRealScript(bin, listProbe(odd, nonce))
-		if err != nil {
-			t.Fatalf("listProbe: %v: %s", err, out)
+		shells := []string{"sh"}
+		for _, sh := range []string{"/bin/dash", "/bin/bash", "/bin/mksh", "/system/bin/sh"} {
+			if _, err := os.Stat(sh); err == nil {
+				shells = append(shells, sh)
+			}
 		}
-		l, err := parseListing(out, nonce)
-		if err != nil || len(l.Entries) != 1 || l.Entries[0].Name != "ok" || l.Skipped != 2 {
-			t.Fatalf("parseListing = %+v, %v; want ok listed and 2 skipped\n%s", l, err, out)
+		for _, shell := range shells {
+			logBin := t.TempDir()
+			log := filepath.Join(t.TempDir(), "argv")
+			writeStub(t, logBin, "stat", argvLogStub(log))
+			out := runListProbe(t, shell, logBin, odd)
+			l, err := parseListing(out)
+			if err != nil {
+				t.Fatalf("%s: parseListing: %v\n%s", shell, err, out)
+			}
+			var got []string
+			for _, e := range l.Entries {
+				got = append(got, e.Name)
+			}
+			sort.Strings(got)
+			wantNames := append([]string{}, listed...)
+			sort.Strings(wantNames)
+			if fmt.Sprint(got) != fmt.Sprint(wantNames) || l.Skipped != len(skipped)+len(newline) {
+				t.Errorf("%s: listed %q, skipped %d; want %q and %d\n%s",
+					shell, got, l.Skipped, wantNames, len(skipped)+len(newline), out)
+			}
+			for _, p := range []string{"pwned", "pwned2"} {
+				if _, err := os.Stat(filepath.Join(odd, p)); err == nil {
+					t.Fatalf("%s: a name ran as a command and made %s", shell, p)
+				}
+			}
+			argv, err := os.ReadFile(log)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(string(argv), "NEWLINE") {
+				t.Errorf("%s: stat was given a name holding a newline:\n%s", shell, argv)
+			}
+			if n := strings.Count(string(argv), "\n"); n != 3+len(listed)+len(skipped) {
+				t.Errorf("%s: stat got %d arguments; want -c, its format, -- and %d names:\n%s",
+					shell, n, len(listed)+len(skipped), argv)
+			}
+		}
+	})
+	// The count is taken before stat runs, so an entry gone by then fails
+	// the listing rather than leaving a line unaccounted for.
+	t.Run("an entry removed mid-listing", func(t *testing.T) {
+		gone, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range []string{"keep", "drop"} {
+			os.WriteFile(filepath.Join(gone, name), nil, 0o644)
+		}
+		rmBin := t.TempDir()
+		writeStub(t, rmBin, "stat", "rm -f "+shellQuote(filepath.Join(gone, "drop"))+"\n"+statStub)
+		out, _ := execRealScript(rmBin, listProbe(gone))
+		if _, err := parseListing(out); !errors.Is(err, errListingIncomplete) {
+			t.Fatalf("parseListing = %v; want incomplete\n%s", err, out)
 		}
 	})
 	t.Run("stat that cannot run", func(t *testing.T) {
 		broken := t.TempDir()
 		writeStub(t, broken, "stat", "exit 126")
-		out, _ := execRealScript(broken, listProbe(dir, ""))
-		if _, err := parseListing(out, ""); !errors.Is(err, errListingIncomplete) {
+		out, _ := execRealScript(broken, listProbe(dir))
+		if _, err := parseListing(out); !errors.Is(err, errListingIncomplete) {
 			t.Fatalf("parseListing = %v; want incomplete\n%s", err, out)
 		}
 	})
 	t.Run("a folder reached through a symlink", func(t *testing.T) {
 		link := filepath.Join(t.TempDir(), "link")
 		os.Symlink(dir, link)
-		out, _ := execRealScript(bin, listProbe(link, ""))
+		out, _ := execRealScript(bin, listProbe(link))
 		if strings.Contains(out, "LOUPE_END") {
 			t.Fatalf("listed through a symlink:\n%s", out)
 		}

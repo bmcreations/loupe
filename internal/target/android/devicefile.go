@@ -2,8 +2,6 @@ package android
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -348,22 +346,13 @@ func fileRead(real string, asApp bool) string {
 	return "[ \"$(readlink -f -- " + q + ")\" = " + q + " ] && cat -- " + q + " 2>/dev/null"
 }
 
-// listMarkers are a listing's entry and count markers. nonce is fresh for
-// each run, so a name holding a newline and text shaped like a marker
-// does not pass for one: its second line is read as the rest of a name.
-// The nonce is in stat's argv, so a process running as the app that reads
-// it mid-listing can forge lines (docs/security.md); a pull re-probes.
-func listMarkers(nonce string) (ent, end string) {
-	return "LOUPE_ENT" + nonce + "=", "LOUPE_END" + nonce + "="
-}
-
-// listNonce is a run's marker nonce: "_" and 16 hex digits. Tests replace
-// it with one that returns "" for fixed markers.
-var listNonce = func() string {
-	b := make([]byte, 8)
-	rand.Read(b)
-	return "_" + hex.EncodeToString(b)
-}
+// A listing's markers. They are fixed: no name reaches stat's arguments
+// with a newline in it, so every line stat prints is one entry and no name
+// can add a line of its own.
+const (
+	listEnt = "LOUPE_ENT="
+	listEnd = "LOUPE_END="
+)
 
 // maxListOutput bounds what one listing reads from adb. One stat argv
 // cannot print near this much; it is a memory backstop.
@@ -374,38 +363,37 @@ const maxListOutput = 8 << 20
 var errListingIncomplete = errors.New("listing incomplete")
 
 // listProbe lists the folder dir, one level, after the same cd and pwd -P
-// check as a folder pull. stat's exit status says nothing here (a glob
-// that matches nothing stays literal and fails), so the shell counts the
-// entries with builtins and prints the count after stat's lines: Go
-// requires one LOUPE_ENT line per entry. stat uses lstat, so a symlink is
-// reported as one and not followed. %n is last so a name holding "|"
-// still parses. nonce is hex, so it needs no quoting.
-func listProbe(dir, nonce string) string {
-	listEnt, listEnd := listMarkers(nonce)
+// check as a folder pull. The globs are expanded once. Builtins count the
+// entries (n) and the names holding a newline (s), and drop those names
+// before stat runs, so each stat line is exactly one entry and a name
+// cannot print a line that passes for another. The arguments rebuild only
+// when s is not 0; rebuilding is quadratic in the shell. stat's exit
+// status says nothing here (a glob that matches nothing stays literal and
+// fails), so Go requires one LOUPE_ENT line per counted entry. stat uses
+// lstat, so a symlink is reported as one and not followed. %n is last so a
+// name holding "|" still parses. nl is made by echo, so the script holds no
+// newline of its own. Nothing in the script is secret.
+func listProbe(dir string) string {
 	q := shellQuote(dir)
 	return "cd -- " + q + " 2>/dev/null && [ \"$(pwd -P)\" = " + q + " ] && { " +
-		"n=0; for f in * .[!.]* ..?*; do [ -e \"$f\" ] || [ -L \"$f\" ] || continue; n=$((n+1)); done; " +
-		"stat -c '" + listEnt + "%F|%s|%Y|%n' -- * .[!.]* ..?* 2>/dev/null; " +
-		"echo \"" + listEnd + "$n\"; }"
+		"nl=$(echo; echo .); nl=${nl%.}; n=0; s=0; set -- * .[!.]* ..?*; " +
+		"for f; do case $f in *\"$nl\"*) s=$((s+1)); continue;; esac; " +
+		"{ [ -e \"$f\" ] || [ -L \"$f\" ]; } && n=$((n+1)); done; " +
+		"[ $s -eq 0 ] || for f; do shift; case $f in *\"$nl\"*) ;; *) set -- \"$@\" \"$f\";; esac; done; " +
+		"stat -c '" + listEnt + "%F|%s|%Y|%n' -- \"$@\" 2>/dev/null; " +
+		"echo \"" + listEnd + "$n|$s\"; }"
 }
 
-// parseListing reads listProbe's output. A line that is neither marker
-// is the rest of a name with a newline in it: the entry before it is
-// dropped and counted as skipped. So is a name the path pattern refuses.
-// No count, more than one, or a count other than the entry lines is
-// errListingIncomplete; a size or time that is not a number is an error.
-// nonce is the one listProbe ran with.
-func parseListing(out, nonce string) (*target.DeviceListing, error) {
-	listEnt, listEnd := listMarkers(nonce)
-	type raw struct {
-		e    target.DeviceEntry
-		drop bool
-	}
-	var ents []raw
+// parseListing reads listProbe's output. A name the path pattern refuses
+// is counted as skipped, as are the names holding a newline the shell kept
+// from stat. Any other line, no count, more than one, or a count other
+// than the entry lines is errListingIncomplete; a size or time that is not
+// a number is an error.
+func parseListing(out string) (*target.DeviceListing, error) {
+	var ents []target.DeviceEntry
 	ends := 0
-	n := -1
+	n, s := -1, 0
 	for _, line := range strings.Split(strings.TrimSuffix(out, "\n"), "\n") {
-		line = strings.TrimRight(line, "\r")
 		switch {
 		case strings.HasPrefix(line, listEnt):
 			f := strings.SplitN(strings.TrimPrefix(line, listEnt), "|", 4)
@@ -417,18 +405,18 @@ func parseListing(out, nonce string) (*target.DeviceListing, error) {
 			if err1 != nil || err2 != nil {
 				return nil, fmt.Errorf("unexpected stat output %q", line)
 			}
-			ents = append(ents, raw{e: target.DeviceEntry{Name: f[3], Type: entryType(f[0]), Size: size, Modified: mod}})
+			ents = append(ents, target.DeviceEntry{Name: f[3], Type: entryType(f[0]), Size: size, Modified: mod})
 		case strings.HasPrefix(line, listEnd):
 			ends++
-			v, err := strconv.Atoi(strings.TrimPrefix(line, listEnd))
-			if err != nil {
-				return nil, fmt.Errorf("%w: count %q is not a number", errListingIncomplete, line)
+			c, sk, ok := strings.Cut(strings.TrimPrefix(line, listEnd), "|")
+			var err1, err2 error
+			n, err1 = strconv.Atoi(c)
+			s, err2 = strconv.Atoi(sk)
+			if !ok || err1 != nil || err2 != nil || n < 0 || s < 0 {
+				return nil, fmt.Errorf("%w: count %q is not two numbers", errListingIncomplete, line)
 			}
-			n = v
 		default:
-			if len(ents) > 0 {
-				ents[len(ents)-1].drop = true
-			}
+			return nil, fmt.Errorf("%w: unexpected line %q", errListingIncomplete, line)
 		}
 	}
 	if ends != 1 {
@@ -437,13 +425,13 @@ func parseListing(out, nonce string) (*target.DeviceListing, error) {
 	if len(ents) != n {
 		return nil, fmt.Errorf("%w: the shell counted %d entries, stat printed %d", errListingIncomplete, n, len(ents))
 	}
-	l := &target.DeviceListing{Entries: []target.DeviceEntry{}}
-	for _, r := range ents {
-		if r.drop || r.e.Name == "." || r.e.Name == ".." || !devicePathPartRE.MatchString(r.e.Name) {
+	l := &target.DeviceListing{Entries: []target.DeviceEntry{}, Skipped: s}
+	for _, e := range ents {
+		if e.Name == "." || e.Name == ".." || !devicePathPartRE.MatchString(e.Name) {
 			l.Skipped++
 			continue
 		}
-		l.Entries = append(l.Entries, r.e)
+		l.Entries = append(l.Entries, e)
 	}
 	return l, nil
 }
@@ -475,12 +463,11 @@ func (d *Device) ListDeviceDir(ctx context.Context, app, p string) (*target.Devi
 		return nil, fmt.Errorf("%w: %s is a %s", target.ErrNotAFolder, pr.real, pr.kind)
 	}
 	for try := 0; ; try++ {
-		nonce := listNonce()
-		out, err := d.listOnce(ctx, pr, nonce)
+		out, err := d.listOnce(ctx, pr)
 		if err != nil {
 			return nil, err
 		}
-		l, err := parseListing(out, nonce)
+		l, err := parseListing(out)
 		if errors.Is(err, errListingIncomplete) && try == 0 {
 			continue
 		}
@@ -492,8 +479,8 @@ func (d *Device) ListDeviceDir(ctx context.Context, app, p string) (*target.Devi
 	}
 }
 
-func (d *Device) listOnce(ctx context.Context, pr probed, nonce string) (string, error) {
-	body, err := d.adb.ExecOutStream(ctx, d.info.Serial, asApp(pr.pkg, pr.user, listProbe(pr.real, nonce)))
+func (d *Device) listOnce(ctx context.Context, pr probed) (string, error) {
+	body, err := d.adb.ExecOutStream(ctx, d.info.Serial, asApp(pr.pkg, pr.user, listProbe(pr.real)))
 	if err != nil {
 		return "", err
 	}
