@@ -66,6 +66,7 @@ and simcap has only been run against iPhones.
 | Keyboard | Opening the phone's keyboard from the viewer hides the simulator's on-screen keyboard, so it does not cover the lower half. |
 | Open URL | `https` links open in the app that claims them (below). |
 | Drop | A picture dropped on a text field is pasted (below). |
+| Push | `POST /api/push` hands an APNs payload to an app, as `simctl push` does (below). |
 | Rotate | `/api/input {"action":"rotate"}` turns a booted simulator through CoreDevice's orientation control (Device Hub's rotate buttons). `to` is 0..3 counter-clockwise quarter turns, 1 landscapeLeft; with no `to` it steps one. The framebuffer keeps its size and the content is drawn turned inside it. Needs a simcap with `orient`. |
 | Install | `/api/install` with a simulator build, as a zipped `.app` or an `.ipa` (`docs/agent-api.md`). |
 
@@ -192,6 +193,27 @@ Dropping an image on a text field in the viewer pastes it there. A photo or
 video dropped anywhere else goes to the device's library (Photos). Both are
 iOS-simulator behaviors. The routes and error codes are `POST /api/drop` and
 `POST /api/media` in `docs/agent-api.md`.
+
+### Push notifications
+
+`POST /api/push` sends an APNs payload to an app on a simulator, so a flow that
+starts from a notification can run without a server. A physical iPhone needs
+real APNs and answers 501. The route, its errors and the claim rules are in
+`docs/agent-api.md`.
+
+- The body is a JSON object with an `aps` object, 4096 bytes at most.
+- **`"mutable-content": 1` inside `aps`, with an `alert`, is what makes iOS run
+  the app's notification service extension.** Without it the extension is
+  skipped and the banner shows the payload as sent.
+- `Simulator Target Bundle` is not needed in the payload. `?package=` decides
+  the app, as the argument does for simctl.
+- Only an app's remote push is covered. VoIP, complication and File Provider
+  pushes are not.
+- A banner appears only if the app has notification permission. A foreground
+  app gets its delegate callback instead. A 200 means simctl accepted the push.
+- Over HTTP the bytes go to simctl as sent. The MCP tool and `loupe push` take a
+  JSON object and encode it again: key order can change, and an integer above
+  2^53 loses precision.
 
 ### Text size, appearance and the status bar
 

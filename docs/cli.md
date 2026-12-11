@@ -53,6 +53,7 @@ claim before input, and requests. Routes, parameters and errors are in
 | `pull` | `pull` | target path dest |
 | `ls` | `list_files` | target [path], `-package` and `-limit` optional |
 | `drop` | `drop` | target x y path |
+| `push` | `push` | target package payload |
 | `boot`, `claim`, `release` | `boot`, `claim`, `release` | target |
 | `boot-status` | `boot_status` | target |
 | `preset` | `apply_preset` | target name |

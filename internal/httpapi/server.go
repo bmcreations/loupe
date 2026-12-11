@@ -307,6 +307,7 @@ var routes = []route{
 	{"/api/install", []string{http.MethodPost, http.MethodDelete}, (*Server).handleInstall, ""},
 	{"/api/media", []string{http.MethodPost}, (*Server).handleMedia, ""},
 	{"/api/drop", []string{http.MethodPost}, (*Server).handleDrop, ""},
+	{"/api/push", []string{http.MethodPost}, (*Server).handlePush, ""},
 	{"/api/camera", []string{http.MethodPost, http.MethodDelete}, (*Server).handleCamera, ""},
 	{"/api/camera/sources", []string{http.MethodGet}, (*Server).handleCameraSources, ""},
 	{"/api/camera/feed", []string{http.MethodDelete}, (*Server).handleCameraFeed, ""},

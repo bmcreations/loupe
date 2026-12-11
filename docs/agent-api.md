@@ -45,6 +45,7 @@ Common refusals on routes that change a device:
 | `GET /api/files` | Read a file or folder off the device: what `adb pull` reads on Android plus a debuggable app's private data, an app container on iOS. `list=1` lists one level of an Android folder as JSON |
 | `POST /api/sequence` | Several input steps in one request |
 | `POST /api/drop` | Paste an image into a simulator text field |
+| `POST /api/push` | Deliver a push notification to an app on a simulator |
 | `POST /api/install` | Install an APK, a split set or an App Bundle (`.aab`), or an iOS app |
 | `DELETE /api/install` | Uninstall an Android app |
 | `POST /api/media` | Add a photo or video to the device library |
@@ -543,6 +544,34 @@ disk. Timing and limits are under Clipboard in `docs/targets.md`.
 It is input: claims, hands-off and the human hold apply as to a tap, and
 `X-Loupe-Viewer` makes it a person's. Viewers see the cursor move to x, y and
 a `tap` event there. The image is never traced.
+
+### `POST /api/push?target=<id>&package=<bundle-id>`
+
+Delivers the request body, an APNs payload, to the app with that bundle ID, as
+`xcrun simctl push` does. iOS simulators only; a physical iPhone needs real
+APNs, and a peer server's simulator answers 501, as with `/api/drop`. The body
+is forwarded as sent, so keep it to JSON with an `aps` object, 4096 bytes at
+most. Answers 200 `{target, ok, package, bytes, tookMs}`; `ok` means simctl
+accepted the push, not that a banner appeared. MCP tool `push` takes the payload
+as an object. Notification extensions, permission and the foreground case are
+under Push notifications in `docs/ios.md`.
+
+```sh
+curl -X POST -H 'Content-Type: application/json' \
+  -d '{"aps":{"alert":{"title":"Hi","body":"Hello"}}}' \
+  "$LOUPE/api/push?target=sim:<udid>&package=com.example.app"
+```
+
+| Status | `code` | Meaning |
+|---|---|---|
+| 400 | | `package` missing or not a bundle ID, an empty body, a body that is not a JSON object, or no `aps` object in it. Checked before arbitration. |
+| 404 | `notInstalled` | The simulator has no app with that bundle ID. |
+| 413 | | Over 4096 bytes. |
+| 501 | `unsupported` | Not an iOS simulator. |
+| 502 | | The simulator is shut down, simctl failed (its reason line is the `error`), or it did not finish in 10 s (the `error` names the step that was running: `app lookup` or `simctl push`). |
+
+It is input: claims, hands-off and the human hold apply as to a tap. The
+payload is never traced, only its size.
 
 ## Apps and files
 

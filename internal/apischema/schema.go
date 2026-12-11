@@ -125,6 +125,7 @@ var endpoints = []endpoint{
 	{"DELETE /api/install 422", dirResponse, httpapi.UninstallResponse{}},
 	{"POST /api/media 200", dirResponse, httpapi.MediaResponse{}},
 	{"POST /api/drop 200", dirResponse, httpapi.DropResponse{}},
+	{"POST /api/push 200", dirResponse, httpapi.PushResponse{}},
 	{"POST /api/camera request", dirRequest, httpapi.CameraHostRequest{}},
 	{"GET /api/camera/sources", dirResponse, httpapi.CameraSourcesResponse{}},
 	{"POST /api/camera 200", dirResponse, httpapi.CameraResponse{}},

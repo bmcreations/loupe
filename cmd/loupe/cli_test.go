@@ -105,6 +105,7 @@ func TestParseCLIArgs(t *testing.T) {
 		{"boot", []string{"avd:P", "--wait", "10m"}, `map[target:avd:P wait:10m]`},
 		{"boot", []string{"avd:P", "-wait", "0"}, `map[target:avd:P wait:0]`},
 		{"boot-status", []string{"avd:P"}, `map[target:avd:P]`},
+		{"push", []string{"sim:X", "com.example.app", `{"aps":{}}`}, `map[package:com.example.app payload:map[aps:map[]] target:sim:X]`},
 		{"ext list", nil, `map[]`},
 		{"ext call", []string{"slipway"}, `map[name:slipway]`},
 		{"ext call", []string{"slipway", "builds", "-method", "POST", "-body", `{"a":1}`}, `map[body:{"a":1} method:POST name:slipway path:builds]`},
