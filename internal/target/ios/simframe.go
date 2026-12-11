@@ -357,6 +357,7 @@ func deviceTypeBundle(ctx context.Context, id string) (string, error) {
 
 // simDeviceType is one entry of `simctl list -j devicetypes`.
 type simDeviceType struct {
+	Name       string `json:"name"`
 	Identifier string `json:"identifier"`
 	BundlePath string `json:"bundlePath"`
 	// ModelIdentifier is the hardware model the device type simulates,
@@ -418,6 +419,80 @@ func parseDeviceTypeForModel(raw []byte, productType string) (string, error) {
 		}
 	}
 	return "", fmt.Errorf("no iPhone simulator device type for model %s", productType)
+}
+
+var modelNameTypeCache sync.Map // lowercased model name -> string identifier
+
+func deviceTypeForName(ctx context.Context, modelName string) (string, error) {
+	key := strings.ToLower(strings.TrimSpace(modelName))
+	if key == "" {
+		return "", fmt.Errorf("device reports no model name")
+	}
+	if cached, ok := modelNameTypeCache.Load(key); ok {
+		return cached.(string), nil
+	}
+	out, err := exec.CommandContext(ctx, "xcrun", "simctl", "list", "-j", "devicetypes").Output()
+	if err != nil {
+		return "", fmt.Errorf("simctl list devicetypes: %w", err)
+	}
+	dt, err := parseDeviceTypeForName(out, modelName)
+	if err != nil {
+		return "", err
+	}
+	modelNameTypeCache.Store(key, dt)
+	return dt, nil
+}
+
+func parseDeviceTypeForName(raw []byte, modelName string) (string, error) {
+	want := strings.TrimSpace(modelName)
+	if want == "" {
+		return "", fmt.Errorf("device reports no model name")
+	}
+	types, err := parseDeviceTypes(raw)
+	if err != nil {
+		return "", err
+	}
+	for _, t := range types {
+		if strings.EqualFold(t.Name, want) && t.ProductFamily == "iPhone" {
+			return t.Identifier, nil
+		}
+	}
+	return "", fmt.Errorf("no iPhone simulator device type named %q", modelName)
+}
+
+// FrameForModelName returns the simulator bezel for an iPhone display name
+// (e.g. "iPhone 18 Pro") using the host Mac's installed Xcode DeviceKit art.
+func FrameForModelName(ctx context.Context, modelName string) (*target.DeviceFrame, error) {
+	dt, err := deviceTypeForName(ctx, modelName)
+	if err != nil {
+		return nil, err
+	}
+	c := frameArt(ctx, dt, 0)
+	if c.err != nil {
+		return nil, c.err
+	}
+	f := *c.frame
+	return &f, nil
+}
+
+// FrameAssetForModelName serves the cached bezel or mask PNG for an iPhone
+// display name previously resolved by FrameForModelName.
+func FrameAssetForModelName(ctx context.Context, modelName, name string) ([]byte, string, error) {
+	if name != simFrameBack && name != simFrameMask {
+		return nil, "", fmt.Errorf("frame asset %q is not declared by this device", name)
+	}
+	dt, err := deviceTypeForName(ctx, modelName)
+	if err != nil {
+		return nil, "", err
+	}
+	c := frameArt(ctx, dt, 0)
+	if c.err != nil {
+		return nil, "", c.err
+	}
+	if name == simFrameBack {
+		return c.back, "image/png", nil
+	}
+	return c.mask, "image/png", nil
 }
 
 // readSimChrome reads the profile and capabilities plists of a device type
