@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"math"
@@ -25,6 +26,29 @@ import (
 func TestCheckTimeoutIsTwoSeconds(t *testing.T) {
 	if checkTimeout != 2*time.Second {
 		t.Fatalf("checkTimeout = %v, want 2s", checkTimeout)
+	}
+}
+
+// dialQUIC hands quic.Transport.Dial the resolved address, which carries no
+// host name, so the TLS ServerName has to be filled in from the URL's host the
+// way quic.DialAddr does. The hermetic tests dial an IP literal with
+// insecure:true and cannot see a missing name.
+func TestQUICTLSConfigNamesTheServer(t *testing.T) {
+	empty := &tls.Config{NextProtos: []string{"h3"}}
+	got := quicTLSConfig("localhost:443", empty)
+	if got.ServerName != "localhost" {
+		t.Errorf("ServerName = %q, want localhost", got.ServerName)
+	}
+	if empty.ServerName != "" {
+		t.Errorf("caller's config was modified: ServerName = %q", empty.ServerName)
+	}
+	if len(got.NextProtos) != 1 || got.NextProtos[0] != "h3" {
+		t.Errorf("NextProtos = %v, want the caller's [h3]", got.NextProtos)
+	}
+
+	preset := &tls.Config{ServerName: "loupe.example"}
+	if got := quicTLSConfig("localhost:443", preset); got.ServerName != "loupe.example" {
+		t.Errorf("preset ServerName = %q, want it kept", got.ServerName)
 	}
 }
 

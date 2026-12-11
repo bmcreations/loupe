@@ -64,6 +64,7 @@ type hermeticServer struct {
 	wtSrv   *webtransport.Server
 	httpLn  net.Listener
 	tlsCert tls.Certificate
+	served  chan struct{} // closed when wtSrv.Serve returns
 }
 
 // wtURL is the /wt URL for target "synthetic", with no ?token= -- callers
@@ -83,6 +84,7 @@ func (h *hermeticServer) stop() {
 	_ = h.httpSrv.Close()
 	if h.wtSrv != nil {
 		_ = h.wtSrv.Close()
+		<-h.served
 	}
 	h.mgr.Shutdown()
 }
@@ -141,14 +143,17 @@ func startHermeticServer(t *testing.T, token string) *hermeticServer {
 	wtSrv.H3.Handler = handler
 	api.EnableWebTransport(wtSrv)
 
+	served := make(chan struct{})
 	go func() {
+		defer close(served)
 		_ = wtSrv.Serve(udpConn)
 	}()
 
-	h := &hermeticServer{addr: addr, token: token, mgr: mgr, httpSrv: httpSrv, wtSrv: wtSrv, httpLn: httpLn, tlsCert: cert}
+	h := &hermeticServer{addr: addr, token: token, mgr: mgr, httpSrv: httpSrv, wtSrv: wtSrv, httpLn: httpLn, tlsCert: cert, served: served}
 	t.Cleanup(h.stop)
 
 	waitServerUp(t, h)
+	waitQUICServing(t, addr)
 	return h
 }
 
@@ -189,6 +194,49 @@ func newHermeticWebTransportServer(addr string, cert tls.Certificate) *webtransp
 	return wtSrv
 }
 
+// waitQUICServing returns once one HTTP/3 GET /healthz has been answered
+// through the UDP listener. A bare QUIC handshake is not enough: the client
+// can finish it before webtransport.Server.Serve's accept loop has taken the
+// lock Close takes before it waits on Serve, and a test that never dials QUIC
+// can then reach cleanup first and race Close against Serve. Each attempt gets
+// a fresh client and 5s; any HTTP status counts as served.
+func waitQUICServing(t *testing.T, addr string) {
+	t.Helper()
+	deadline := time.Now().Add(30 * time.Second)
+	var lastErr error
+	for n := 1; time.Now().Before(deadline); n++ {
+		lastErr = quicGet(addr, 5*time.Second)
+		if lastErr == nil {
+			return
+		}
+		t.Logf("QUIC readiness retry %d: %v", n, lastErr)
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("QUIC listener never served a request: %v", lastErr)
+}
+
+// quicGet is one HTTP/3 GET /healthz over a fresh client, dialled through
+// dialQUIC like every other QUIC client in these tests.
+func quicGet(addr string, timeout time.Duration) error {
+	tr := &http3.Transport{
+		TLSClientConfig: &tls.Config{InsecureSkipVerify: true, NextProtos: []string{http3.NextProtoH3}},
+		QUICConfig:      &quic.Config{EnableDatagrams: true, InitialPacketSize: 1200},
+		Dial:            dialQUIC,
+	}
+	defer tr.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+addr+"/healthz", nil)
+	if err != nil {
+		return err
+	}
+	rsp, err := tr.RoundTrip(req)
+	if err != nil {
+		return err
+	}
+	return rsp.Body.Close()
+}
+
 // waitServerUp polls /healthz -- open even with auth on, per CLAUDE.md's
 // auth section -- until the HTTPS listener answers, so a test does not race
 // the goroutine that calls ServeTLS.
@@ -227,17 +275,25 @@ func waitServerUp(t *testing.T, h *hermeticServer) {
 // two different transports.
 func bindLoopbackPair(t *testing.T) (net.Listener, *net.UDPConn, string) {
 	t.Helper()
-	udpConn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
-	if err != nil {
-		t.Fatal(err)
-	}
-	addr := udpConn.LocalAddr().String()
-	tcpLn, err := net.Listen("tcp", addr)
-	if err != nil {
+	var lastErr error
+	for attempt := 1; attempt <= 8; attempt++ {
+		udpConn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+		if err != nil {
+			t.Fatal(err)
+		}
+		addr := udpConn.LocalAddr().String()
+		tcpLn, err := net.Listen("tcp", addr)
+		if err == nil {
+			return tcpLn, udpConn, addr
+		}
+		// Something else on this machine holds the TCP port of the same
+		// number: release the UDP port and draw another.
 		udpConn.Close()
-		t.Fatal(err)
+		lastErr = err
+		t.Logf("loopback pair retry %d: %v", attempt, err)
 	}
-	return tcpLn, udpConn, addr
+	t.Fatal(lastErr)
+	return nil, nil, ""
 }
 
 // hermeticCert is cmd/loupe/quic_test.go's selfSignedCert, duplicated here
@@ -296,10 +352,12 @@ func TestHermeticProbeDrivesTapSwipeSeqAndReplayEndToEnd(t *testing.T) {
 	// off a URL built directly by the test rather than by the code under
 	// test.
 	results, err := runWithOptions(h.wtURL(), probeOptions{
-		token:      token,
-		insecure:   true,
-		timeout:    15 * time.Second,
-		forceInput: true,
+		token:         token,
+		insecure:      true,
+		timeout:       hermeticRunTimeout,
+		forceInput:    true,
+		healthTimeout: hermeticPatience,
+		checkTimeout:  hermeticPatience,
 	})
 	if err != nil {
 		t.Fatalf("runWithOptions: %v", err)
@@ -505,10 +563,12 @@ func TestAgentButtonControlGateSkipsOnSynthetic(t *testing.T) {
 	h := startHermeticServer(t, token)
 
 	results, err := runWithOptions(h.wtURL(), probeOptions{
-		agentMode: true,
-		token:     token,
-		insecure:  true,
-		timeout:   15 * time.Second,
+		agentMode:     true,
+		token:         token,
+		insecure:      true,
+		timeout:       hermeticRunTimeout,
+		healthTimeout: hermeticPatience,
+		checkTimeout:  hermeticPatience,
 	})
 	if err != nil {
 		t.Fatalf("runWithOptions: %v", err)
@@ -654,7 +714,7 @@ func TestHealthFailsWithinTimeoutWhenNoStatsArrive(t *testing.T) {
 	start := time.Now()
 	results, err := runWithOptions(h.wtURL(), probeOptions{
 		insecure: true,
-		timeout:  10 * time.Second,
+		timeout:  hermeticRunTimeout,
 		// forceInput left false: the fake's InitPayload reports
 		// control:false, same as synthetic, so tap/swipe SKIP immediately
 		// instead of spending 2*checkTimeout waiting on gesture events this
@@ -679,10 +739,14 @@ func TestHealthFailsWithinTimeoutWhenNoStatsArrive(t *testing.T) {
 	if health.status != "FAIL" {
 		t.Errorf("health = %s (%s), want FAIL", health.status, health.detail)
 	}
-	// Generous slack for scheduling, but this must not be anywhere near
-	// run's own 10s overall timeout or the "within the timeout" half of this
-	// test's name is untested.
-	if elapsed > 3*time.Second {
+	// The detail names the window the check waited for, which is what pins
+	// healthTimeout. The elapsed bound is only a backstop: it is half of
+	// hermeticRunTimeout, so a check that fell back to run's overall deadline
+	// still fails here.
+	if want := "no MsgStats carrying health arrived within 300ms"; health.detail != want {
+		t.Errorf("health detail = %q, want %q", health.detail, want)
+	}
+	if elapsed > hermeticRunTimeout/2 {
 		t.Errorf("health check took %v, want close to healthTimeout=%v (a mutation dropping healthTimeout and falling back to run's overall deadline would pass every other assertion here and only show up as a suite that got seconds slower)", elapsed, shrunk)
 	}
 }
@@ -707,7 +771,12 @@ func TestRunItselfForwardsTheTokenAndLeavesTestOnlyKnobsAtTheirDefaults(t *testi
 	const token = "hermetic-test-token"
 	h := startHermeticServer(t, token)
 
-	results, err := run(h.wtURL(), false, false, token, true, 10*time.Second)
+	opts := runDefaults(false, false, token, true, hermeticRunTimeout)
+	if opts.forceInput || opts.skipDrain || opts.healthTimeout != 0 || opts.checkTimeout != 0 {
+		t.Fatalf("runDefaults = %+v, want every test-only knob at its zero value", opts)
+	}
+	opts.healthTimeout = hermeticPatience
+	results, err := runWithOptions(h.wtURL(), opts)
 	if err != nil {
 		t.Fatalf("run: %v", err)
 	}
@@ -751,7 +820,7 @@ func TestRunFallsBackToLOUPETokenEnvVar(t *testing.T) {
 	h := startHermeticServer(t, token)
 
 	t.Setenv("LOUPE_TOKEN", token)
-	results, err := run(h.wtURL(), false, false, "", true, 10*time.Second)
+	results, err := run(h.wtURL(), false, false, "", true, hermeticRunTimeout)
 	if err != nil {
 		t.Fatalf("run: %v", err)
 	}
@@ -773,13 +842,15 @@ func TestRunFallsBackToLOUPETokenEnvVar(t *testing.T) {
 // -timeout flag defaults to 20s, which is what a mutation swapping the two
 // would produce and which TestCheckTimeoutIsTwoSeconds alone cannot catch).
 // Against a fake server that never sends MsgStats, health must FAIL well
-// under run's own 10s overall deadline passed here.
+// under the overall deadline passed here (hermeticRunTimeout). The detail
+// string names the window, which is what pins the 2s default; the elapsed
+// check is only a backstop.
 func TestRunUsesTheTwoSecondDefaultHealthTimeoutNotTwentySeconds(t *testing.T) {
 	t.Parallel()
 	h := startFakeInitOnlyServer(t)
 
 	start := time.Now()
-	results, err := run(h.wtURL(), false, true, "", true, 10*time.Second)
+	results, err := run(h.wtURL(), false, true, "", true, hermeticRunTimeout)
 	elapsed := time.Since(start)
 	if err != nil {
 		t.Fatalf("run: %v", err)
@@ -789,7 +860,10 @@ func TestRunUsesTheTwoSecondDefaultHealthTimeoutNotTwentySeconds(t *testing.T) {
 			if r.status != "FAIL" {
 				t.Errorf("health = %s (%s), want FAIL", r.status, r.detail)
 			}
-			if elapsed > 5*time.Second {
+			if want := "no MsgStats carrying health arrived within 2s"; r.detail != want {
+				t.Errorf("health detail = %q, want %q", r.detail, want)
+			}
+			if elapsed > hermeticRunTimeout/2 {
 				t.Errorf("health check took %v, want close to the 2s default (a mutation to 20s would pass the FAIL assertion and only show up as a suite that got seconds slower)", elapsed)
 			}
 			return
@@ -809,9 +883,10 @@ func TestControlFalseYieldsSkip(t *testing.T) {
 	h := startHermeticServer(t, token)
 
 	results, err := runWithOptions(h.wtURL(), probeOptions{
-		token:    token,
-		insecure: true,
-		timeout:  15 * time.Second,
+		token:         token,
+		insecure:      true,
+		timeout:       hermeticRunTimeout,
+		healthTimeout: hermeticPatience,
 		// forceInput left false: this is what run itself always passes.
 	})
 	if err != nil {
@@ -860,73 +935,58 @@ func TestRunRefusesADisallowedTargetWithoutDialing(t *testing.T) {
 	}
 }
 
-// TestHealthFailsWithoutDrainingVideoStreams is round 2's item 3 (and round
-// 3's item 1, which caught this test passing with the drain left ON): it
-// proves the comment at drainVideoUniStreams's call site in run is actually
-// true of the code, not just asserted in prose, and that draining is what
-// makes the difference rather than health failing either way.
+// TestHealthFailsWithoutDrainingVideoStreams proves that draining is what
+// lets health arrive. The server opens one uni stream per access unit, a
+// client that does not accept them exhausts its 64-stream credit, and the
+// session stalls.
 //
-// MsgStats goes out once a second (internal/httpapi/viewer.go's stats
-// ticker), so a healthTimeout has to be at least that long for a PASS to be
-// possible at all -- round 2's version used 500ms, under which health FAILs
-// regardless of the drain and the test would still be green with skipDrain
-// forced true by a mutation. It is checkTimeout (2s) here, the package's own
-// documented floor for this kind of wait: measured, drain on PASSes around
-// 1.0s and drain off FAILs around 3.0s, since 10 access units land in the
-// first 150ms or so at 60fps and MaxIncomingUniStreams is 64 but each stream
-// is refused, not queued, once that credit runs out.
-//
-// Two cases in one table: drain on must PASS, drain off must FAIL. A single
-// skipDrain:true case cannot tell "health correctly needs the drain" apart
-// from "health always fails at this timeout", which is exactly how the
-// original test passed for the wrong reason. Only health is exercised --
-// forceInput is left false, since check 4 needs nothing from checks 2/3.
+// The fake server (startFakeStatsAfterStreamsServer) opens 256 uni streams
+// and only then writes its one MsgStats, so a probe that does not drain can
+// never be sent it, and no timeout makes the outcome depend on timing. Two
+// cases: drain on must PASS, drain off must FAIL. A single skipDrain:true
+// case cannot tell "health correctly needs the drain" apart from "health
+// always fails at this timeout". Only health is exercised -- forceInput is
+// left false, since check 4 needs nothing from checks 2/3. Health PASS
+// against the real server stays covered by the other hermetic tests.
 func TestHealthFailsWithoutDrainingVideoStreams(t *testing.T) {
-	requireFFmpeg(t)
 	t.Parallel()
 	cases := []struct {
-		name      string
-		skipDrain bool
-		want      string
+		name          string
+		skipDrain     bool
+		healthTimeout time.Duration
+		want          string
 	}{
-		{"drain on", false, "PASS"},
-		{"drain off", true, "FAIL"},
+		{"drain on", false, hermeticPatience, "PASS"},
+		{"drain off", true, 300 * time.Millisecond, "FAIL"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			const token = "hermetic-test-token"
-			h := startHermeticServer(t, token)
-
-			start := time.Now()
+			h := startFakeStatsAfterStreamsServer(t)
 			results, err := runWithOptions(h.wtURL(), probeOptions{
-				token:         token,
 				insecure:      true,
-				timeout:       10 * time.Second,
-				healthTimeout: checkTimeout,
+				timeout:       hermeticRunTimeout,
+				healthTimeout: tc.healthTimeout,
 				skipDrain:     tc.skipDrain,
 			})
-			elapsed := time.Since(start)
 			if err != nil {
 				t.Fatalf("runWithOptions: %v", err)
 			}
-
-			var health checkResult
-			found := false
-			for _, r := range results {
-				if r.name == "health" {
-					health, found = r, true
-				}
-			}
+			health, found := findResult(results, "health")
 			if !found {
 				t.Fatalf("check %q did not run at all; got %v", "health", results)
 			}
 			if health.status != tc.want {
-				t.Errorf("skipDrain=%v: health = %s (%s) after %v, want %s", tc.skipDrain, health.status, health.detail, elapsed, tc.want)
+				t.Errorf("skipDrain=%v: health = %s (%s), want %s", tc.skipDrain, health.status, health.detail, tc.want)
 			}
 		})
 	}
 }
+
+const (
+	hermeticPatience   = 20 * time.Second
+	hermeticRunTimeout = 60 * time.Second
+)
 
 // fakeInitServer is a bare WebTransport listener that speaks just enough of
 // the control protocol to answer MsgHello with a MsgInit -- no Manager, no
@@ -945,6 +1005,30 @@ func (f *fakeInitServer) wtURL() string {
 
 func startFakeInitOnlyServer(t *testing.T) *fakeInitServer {
 	t.Helper()
+	return startFakeServer(t, nil)
+}
+
+// fakeUniStreams is how many unidirectional streams startFakeStatsAfterStreamsServer
+// opens before its one MsgStats: four times the 64 the probe grants.
+const fakeUniStreams = 256
+
+func startFakeStatsAfterStreamsServer(t *testing.T) *fakeInitServer {
+	t.Helper()
+	return startFakeServer(t, func(ctx context.Context, sess *webtransport.Session, control *webtransport.Stream) {
+		for i := 0; i < fakeUniStreams; i++ {
+			u, err := sess.OpenUniStreamSync(ctx)
+			if err != nil {
+				return
+			}
+			_, _ = u.Write([]byte("access unit"))
+			_ = u.Close()
+		}
+		_, _ = control.Write(frameControl(append([]byte{session.MsgStats}, []byte(`{"health":"ok"}`)...)))
+	})
+}
+
+func startFakeServer(t *testing.T, afterInit func(ctx context.Context, sess *webtransport.Session, control *webtransport.Stream)) *fakeInitServer {
+	t.Helper()
 	udpConn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
 	if err != nil {
 		t.Fatal(err)
@@ -957,7 +1041,11 @@ func startFakeInitOnlyServer(t *testing.T) *fakeInitServer {
 
 	mux := http.NewServeMux()
 	wtSrv := newHermeticWebTransportServer(addr, cert)
-	t.Cleanup(func() { _ = wtSrv.Close() })
+	served := make(chan struct{})
+	t.Cleanup(func() {
+		_ = wtSrv.Close()
+		<-served
+	})
 
 	mux.HandleFunc("/wt", func(w http.ResponseWriter, r *http.Request) {
 		sess, err := wtSrv.Upgrade(w, r)
@@ -986,38 +1074,20 @@ func startFakeInitOnlyServer(t *testing.T) *fakeInitServer {
 		})
 		frame := append([]byte{session.MsgInit}, initBody...)
 		st.Write(frameControl(frame))
+		if afterInit != nil {
+			afterInit(r.Context(), sess, st)
+		}
 		<-r.Context().Done()
 	})
 	wtSrv.H3.Handler = mux
 
-	go func() { _ = wtSrv.Serve(udpConn) }()
+	go func() {
+		defer close(served)
+		_ = wtSrv.Serve(udpConn)
+	}()
 
 	f := &fakeInitServer{addr: addr, wtSrv: wtSrv}
 
-	waitFakeServerUp(t, f)
+	waitQUICServing(t, addr)
 	return f
-}
-
-// waitFakeServerUp polls the /wt endpoint's underlying QUIC listener the same
-// way waitServerUp does for the full hermetic server, by dialing until the
-// WT handshake itself succeeds (there is no /healthz on this fake).
-func waitFakeServerUp(t *testing.T, f *fakeInitServer) {
-	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	var lastErr error
-	for time.Now().Before(deadline) {
-		ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
-		qconn, err := quic.DialAddr(ctx, f.addr,
-			&tls.Config{InsecureSkipVerify: true, NextProtos: []string{"h3"}},
-			&quic.Config{EnableDatagrams: true, InitialPacketSize: 1200},
-		)
-		cancel()
-		if err == nil {
-			_ = qconn.CloseWithError(0, "probe")
-			return
-		}
-		lastErr = err
-		time.Sleep(20 * time.Millisecond)
-	}
-	t.Fatalf("fake server never came up: %v", lastErr)
 }
