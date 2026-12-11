@@ -87,13 +87,15 @@ the server.
   name, so something running as the app that swaps an entry for a symlink
   at that moment can put a file from outside the folder in the archive.
   Only a process running as the app can make that swap, and it can read
-  that file already. A listing marks its lines with a random value so a
-  file name cannot pass for one, but `stat` runs as its own process with
-  that value in its arguments. Something running as the app that reads
-  them while the listing runs, and renames entries before the count
-  check, can make the listing show entries that are not there, or fail
-  with 502. Each pull checks the path again, and the app could create
-  those entries for real.
+  that file already. A listing holds no secret: the shell keeps names with
+  a newline in them away from `stat`, so each line `stat` prints is one
+  entry and a name cannot add a line. The app can still change its folder
+  while the listing runs. An entry removed between the shell's count and
+  `stat` fails the count check, and the listing answers 502 if that
+  happens on the retry too; an entry created after the shell read the
+  folder is left out. Something running as the app that tampers with
+  the `run-as` shell itself, through ptrace or `/proc/<pid>/mem`, is not
+  defended against.
 - **A paired browser cannot open `/wt` yet.** The web client still builds
   the WebTransport URL from the master token cookie. Pairing currently
   serves native clients, bearer tokens and peer servers.
