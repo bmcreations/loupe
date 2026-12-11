@@ -184,7 +184,7 @@ what is protected and what isn't.
 ```sh
 git clone https://github.com/bmcreations/loupe && cd loupe
 make build
-./loupe -addr 127.0.0.1:8080 -synthetic -no-devices
+./loupe -addr 127.0.0.1:8080 -synthetic -no-adb -no-simulators -no-ios-devices
 ```
 
 Go is all it takes. The scrcpy-server jar is embedded and the web client has

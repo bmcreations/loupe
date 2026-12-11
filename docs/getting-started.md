@@ -43,7 +43,7 @@ physical iPhone.
 git clone https://github.com/bmcreations/loupe
 cd loupe
 make build
-./loupe -addr 127.0.0.1:8080 -synthetic -no-devices
+./loupe -addr 127.0.0.1:8080 -synthetic -no-adb -no-simulators -no-ios-devices
 ```
 
 Open the link the server prints; it carries the access token. You should

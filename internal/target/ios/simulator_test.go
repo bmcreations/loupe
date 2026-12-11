@@ -21,6 +21,10 @@ const simctlListing = `{"devices":{
     {"udid":"AAAAAAAA-0000-0000-0000-000000000003","name":"Apple Watch Ultra 3","state":"Shutdown","isAvailable":true,
      "deviceTypeIdentifier":"com.apple.CoreSimulator.SimDeviceType.Apple-Watch-Ultra-3-49mm"}
   ],
+  "com.apple.CoreSimulator.SimRuntime.iOS-27-2-iPhone19-4":[
+    {"udid":"AAAAAAAA-0000-0000-0000-000000000004","name":"iPhone Duo","state":"Shutdown","isAvailable":true,
+     "deviceTypeIdentifier":"com.apple.CoreSimulator.SimDeviceType.iPhone-Duo"}
+  ],
   "com.apple.CoreSimulator.SimRuntime.iOS-26-5":[]
 }}`
 
@@ -33,8 +37,8 @@ func TestParseSimctlListKeepsAvailableIOSSimulatorsOnly(t *testing.T) {
 	for _, s := range sims {
 		byName[s.Name] = s
 	}
-	if len(sims) != 2 {
-		t.Fatalf("got %d simulators %v, want the iPhone and the iPad", len(sims), sims)
+	if len(sims) != 3 {
+		t.Fatalf("got %d simulators %v, want the iPhone, the iPad and the Duo", len(sims), sims)
 	}
 	phone := byName["iPhone 18 Pro"]
 	if phone.OSVersion != "27.0" || phone.Form != "phone" || phone.Booted() ||
@@ -44,6 +48,27 @@ func TestParseSimctlListKeepsAvailableIOSSimulatorsOnly(t *testing.T) {
 	pad := byName["iPad Pro 13-inch (M5)"]
 	if pad.Form != "tablet" || !pad.Booted() {
 		t.Errorf("iPad parsed as %+v", pad)
+	}
+	// The Duo runtime's identifier carries its device family after the
+	// version: iOS-27-2-iPhone19-4 is iOS 27.2.
+	if duo := byName["iPhone Duo"]; duo.OSVersion != "27.2" {
+		t.Errorf("Duo OSVersion = %q, want 27.2", duo.OSVersion)
+	}
+}
+
+func TestRuntimeVersion(t *testing.T) {
+	for _, tc := range []struct{ suffix, want string }{
+		{"27-0", "27.0"},
+		{"26-5", "26.5"},
+		{"27-2", "27.2"},
+		{"27-2-iPhone19-4", "27.2"},
+		{"26-0-1", "26.0.1"},
+		{"18-5", "18.5"},
+		{"beta-1", "beta.1"},
+	} {
+		if got := runtimeVersion(tc.suffix); got != tc.want {
+			t.Errorf("runtimeVersion(%q) = %q, want %q", tc.suffix, got, tc.want)
+		}
 	}
 }
 

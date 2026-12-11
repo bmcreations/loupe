@@ -239,6 +239,34 @@ func TestSimLaunchWithNamesATimeout(t *testing.T) {
 	}
 }
 
+// Plain Launch names a timeout the same way. The args assertion is what ties
+// the test to the simctlLaunch seam: without it a Mac's real xcrun, killed at
+// the same deadline, passes the wording check too.
+func TestSimLaunchNamesATimeout(t *testing.T) {
+	oldLaunch := simctlLaunch
+	t.Cleanup(func() { simctlLaunch = oldLaunch })
+	var gotArgs []string
+	simctlLaunch = func(ctx context.Context, _ []string, args ...string) ([]byte, error) {
+		gotArgs = args
+		<-ctx.Done()
+		return nil, errors.New("signal: killed")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	s := &Simulator{info: SimInfo{UDID: "LAUNCH-TEST-UDID"}}
+	_, err := s.Launch(ctx, "com.example.app", "")
+	if err == nil {
+		t.Fatal("Launch succeeded, want a timeout")
+	}
+	if want := []string{"launch", "LAUNCH-TEST-UDID", "com.example.app"}; !reflect.DeepEqual(gotArgs, want) {
+		t.Errorf("simctlLaunch args = %v, want %v", gotArgs, want)
+	}
+	msg := err.Error()
+	if !strings.HasPrefix(msg, "simctl launch com.example.app: timed out after ") || strings.Contains(msg, "signal: killed") {
+		t.Errorf("err = %q, want %q", msg, "simctl launch com.example.app: timed out after <n>ms")
+	}
+}
+
 // The launch's deadline also covers the launchctl listing that runs before
 // simctl launch. A simulator that hangs there is killed at the deadline, and
 // its error says so instead of "signal: killed".

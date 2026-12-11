@@ -28,7 +28,7 @@ type SimInfo struct {
 	UDID      string
 	Name      string
 	State     string // simctl's word: Booted, Shutdown, Booting, ...
-	OSVersion string // "27.0"
+	OSVersion string // "27.0"; the Duo runtime iOS-27-2-iPhone19-4 is "27.2"
 	Form      string // phone or tablet
 	// DeviceType is CoreSimulator's device type identifier, which is what
 	// leads to the bezel art (see simframe.go).
@@ -64,12 +64,13 @@ func parseSimctlList(raw []byte) ([]SimInfo, error) {
 	}
 	var out []SimInfo
 	for runtime, devs := range doc.Devices {
-		// com.apple.CoreSimulator.SimRuntime.iOS-27-0
+		// com.apple.CoreSimulator.SimRuntime.iOS-27-0, or for the Duo
+		// runtime com.apple.CoreSimulator.SimRuntime.iOS-27-2-iPhone19-4
 		const prefix = "com.apple.CoreSimulator.SimRuntime.iOS-"
 		if !strings.HasPrefix(runtime, prefix) {
 			continue
 		}
-		version := strings.ReplaceAll(strings.TrimPrefix(runtime, prefix), "-", ".")
+		version := runtimeVersion(strings.TrimPrefix(runtime, prefix))
 		for _, d := range devs {
 			if !d.IsAvailable {
 				continue
@@ -82,6 +83,35 @@ func parseSimctlList(raw []byte) ([]SimInfo, error) {
 		}
 	}
 	return out, nil
+}
+
+// runtimeVersion turns the part of a runtime identifier after "iOS-" into a
+// dotted version: "27-0" is "27.0" and "27-2-iPhone19-4", the Duo runtime, is
+// "27.2". Only the leading all-digit segments are the version. A suffix that
+// does not start with a digit keeps every segment, so no simulator is dropped
+// and the version is never empty.
+func runtimeVersion(suffix string) string {
+	parts := strings.Split(suffix, "-")
+	n := 0
+	for n < len(parts) && allDigits(parts[n]) {
+		n++
+	}
+	if n == 0 {
+		return strings.ReplaceAll(suffix, "-", ".")
+	}
+	return strings.Join(parts[:n], ".")
+}
+
+func allDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // Simulator is one iOS simulator, booted or not, streamed through

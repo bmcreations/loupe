@@ -36,7 +36,7 @@ func (s *Simulator) Launch(ctx context.Context, bundle, activity string) (*targe
 	began := time.Now()
 	handled, out, err := s.cameraLaunch(ctx, bundle)
 	if !handled {
-		out, err = exec.CommandContext(ctx, "xcrun", "simctl", "launch", s.UDID(), bundle).CombinedOutput()
+		out, err = simctlLaunch(ctx, nil, "launch", s.UDID(), bundle)
 	}
 	if errors.Is(err, target.ErrCameraShim) {
 		return nil, err

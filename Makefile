@@ -133,9 +133,9 @@ windows-check:
 fmt:
 	gofmt -w .
 
-# Validate the client half with no Android hardware attached.
+# Validate the client half with no devices attached.
 synthetic: build
-	./$(BINARY) -synthetic -no-devices
+	./$(BINARY) -synthetic -no-adb -no-simulators -no-ios-devices
 
 run: build
 	./$(BINARY)

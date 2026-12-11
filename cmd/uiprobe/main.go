@@ -35,6 +35,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -99,13 +100,19 @@ func anyFail(results []checkResult) bool {
 // healthTimeout so a server that never sends MsgStats fails the test in
 // milliseconds rather than on run's own wall-clock timeout.
 func run(rawURL string, agentMode, targetOK bool, token string, insecure bool, timeout time.Duration) ([]checkResult, error) {
-	return runWithOptions(rawURL, probeOptions{
+	return runWithOptions(rawURL, runDefaults(agentMode, targetOK, token, insecure, timeout))
+}
+
+// runDefaults is the probeOptions run uses: the CLI's arguments, and every
+// test-only knob left at its zero value.
+func runDefaults(agentMode, targetOK bool, token string, insecure bool, timeout time.Duration) probeOptions {
+	return probeOptions{
 		agentMode: agentMode,
 		targetOK:  targetOK,
 		token:     token,
 		insecure:  insecure,
 		timeout:   timeout,
-	})
+	}
 }
 
 // probeOptions is run's parameters plus the two test-only knobs
@@ -129,13 +136,9 @@ type probeOptions struct {
 	checkTimeout time.Duration
 
 	// skipDrain disables the drainVideoUniStreams goroutine below. It exists
-	// only for TestHealthFailsWithoutDrainingVideoStreams, which proves the
-	// comment at that call site is true of the actual code rather than just
-	// asserted in prose: without draining, OpenUniStream starts failing once
-	// the session's uni-stream credit runs out -- MaxIncomingUniStreams: 64
-	// in runWithOptions below, so around the 64th access unit synthetic
-	// produces -- frameDelivered treats that as fatal, and the viewer is torn
-	// down well before check 4 sees a MsgStats.
+	// only for TestHealthFailsWithoutDrainingVideoStreams. The server opens
+	// one uni stream per access unit; a client that does not accept them
+	// exhausts its 64-stream credit, and the session stalls.
 	skipDrain bool
 }
 
@@ -164,7 +167,7 @@ func runWithOptions(rawURL string, opts probeOptions) ([]checkResult, error) {
 	q.Set("token", token)
 	u.RawQuery = q.Encode()
 
-	qconn, err := quic.DialAddr(ctx, u.Host,
+	qconn, err := dialQUIC(ctx, u.Host,
 		&tls.Config{InsecureSkipVerify: insecure, NextProtos: []string{"h3"}},
 		&quic.Config{EnableDatagrams: true, InitialPacketSize: 1200, EnableStreamResetPartialDelivery: true},
 	)
@@ -213,17 +216,10 @@ func runWithOptions(rawURL string, opts probeOptions) ([]checkResult, error) {
 	go c.readLoop()
 
 	// Drain and discard every video access unit, the same way cmd/wtprobe
-	// does. This probe has no use for the frames themselves, but the server
-	// ships one unidirectional stream per access unit (CLAUDE.md's Shape
-	// section), and OpenUniStream does not block on a stream nobody accepts
-	// -- it refuses immediately once session stream credit runs out
-	// (webtransport.go's SendFrame, "open frame stream: too many open
-	// streams"). frameDelivered treats that as fatal, so the writer
-	// goroutine returns and the viewer is torn down, not blocked: without
-	// this, check 4 loses the session outright within the first few frames
-	// on a synthetic target producing them as fast as a real one would,
-	// which is exactly what a browser or cmd/wtprobe accepting the streams
-	// avoids. TestHealthFailsWithoutDrainingVideoStreams reproduces it.
+	// does. This probe has no use for the frames, but the server opens one
+	// uni stream per access unit, and a client that does not accept them
+	// exhausts its 64-stream credit and the session stalls.
+	// TestHealthFailsWithoutDrainingVideoStreams reproduces it.
 	if !opts.skipDrain {
 		go drainVideoUniStreams(ctx, wtSess)
 	}
@@ -707,4 +703,53 @@ func readControlFrame(r io.Reader) ([]byte, error) {
 		return nil, err
 	}
 	return buf, nil
+}
+
+// dialQUIC is quic.DialAddr, except that for an IPv4 server it dials from an
+// IPv4 socket. quic.DialAddr binds a dual-stack wildcard socket, and macOS
+// will give that socket a port number a 127.0.0.1 socket already holds; the
+// kernel then delivers the server's replies to the other socket and the
+// handshake times out.
+func dialQUIC(ctx context.Context, hostport string, tlsCfg *tls.Config, cfg *quic.Config) (*quic.Conn, error) {
+	raddr, err := net.ResolveUDPAddr("udp", hostport)
+	if err != nil {
+		return nil, err
+	}
+	if raddr.IP.To4() == nil {
+		return quic.DialAddr(ctx, hostport, tlsCfg, cfg)
+	}
+	pc, err := net.ListenUDP("udp4", nil)
+	if err != nil {
+		return nil, err
+	}
+	tr := &quic.Transport{Conn: pc}
+	conn, err := tr.Dial(ctx, raddr, quicTLSConfig(hostport, tlsCfg), cfg)
+	if err != nil {
+		_ = tr.Close()
+		_ = pc.Close()
+		return nil, err
+	}
+	go func() {
+		<-conn.Context().Done()
+		_ = tr.Close()
+		_ = pc.Close()
+	}()
+	return conn, nil
+}
+
+// quicTLSConfig returns cfg with ServerName set to hostport's host when cfg
+// has none. quic.DialAddr takes the name from the address it is given;
+// Transport.Dial has only the resolved IP, so dialQUIC has to say it. cfg
+// itself is never modified.
+func quicTLSConfig(hostport string, cfg *tls.Config) *tls.Config {
+	if cfg.ServerName != "" {
+		return cfg
+	}
+	host, _, err := net.SplitHostPort(hostport)
+	if err != nil {
+		return cfg
+	}
+	cfg = cfg.Clone()
+	cfg.ServerName = host
+	return cfg
 }
