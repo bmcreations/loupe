@@ -100,9 +100,11 @@ type WSViewerStream struct {
 	closeOnce sync.Once
 }
 
-// viewerOrigins lists the hosts the viewer stream may carry the API key to.
-// Tests swap in a policy that admits loopback; production never does.
-var viewerOrigins = cloud.OriginPolicy{Suffixes: []string{"argent.dev", "swmansion.com"}}
+// viewerOrigins lists the hosts the viewer stream may carry the API key to:
+// Software Mansion's own (argent.swmansion.com, dashboard.argent.swmansion.com
+// and the like). Tests swap in a policy that admits loopback; production
+// never does.
+var viewerOrigins = cloud.OriginPolicy{Suffixes: []string{"swmansion.com"}}
 
 // DialWebSocketStream is the default StreamDialer. It negotiates the viewer
 // WebSocket endpoint and authenticates via the Authorization header.
@@ -231,8 +233,9 @@ type argentStream struct {
 	errMu sync.Mutex
 	err   error
 
-	closeOnce sync.Once
-	closing   atomic.Bool
+	closeOnce  sync.Once
+	detachOnce sync.Once
+	closing    atomic.Bool
 }
 
 var (
@@ -296,6 +299,20 @@ func (s *argentStream) setErr(err error) {
 	s.errMu.Unlock()
 }
 
+// detach removes the stream from its owner, so input stops going to a stream
+// that can no longer carry it. It runs once, from whichever of Close and the
+// reader's exit comes first, and neither waits on the other.
+func (s *argentStream) detach() {
+	s.detachOnce.Do(func() {
+		if s.owner != nil {
+			s.owner.forgetStream(s)
+		}
+	})
+}
+
+// Close ends the stream. It cancels the reader and closes the connection,
+// which unblocks a read in flight, and returns without waiting for the reader
+// to finish: the frame channel closes when it does.
 func (s *argentStream) Close() error {
 	var closeErr error
 	s.closeOnce.Do(func() {
@@ -303,20 +320,26 @@ func (s *argentStream) Close() error {
 		s.cancel()
 		closeErr = s.vs.Close()
 	})
-	<-s.stopped
-	if s.owner != nil {
-		s.owner.forgetStream(s)
-	}
+	s.detach()
 	return closeErr
 }
 
-// pump reads raw H.264 Annex B packets from ViewerStream, extracts SPS/PPS
-// parameter sets into Config frames (updating Meta dimensions via
-// h264.SPSDimensions before emitting Config), and forwards picture frames on
-// s.frames.
+// pump reads raw H.264 Annex B packets from ViewerStream and forwards
+// pictures on s.frames.
+//
+// Parameter sets are cached one by one, since a server may send the SPS and
+// the PPS in separate messages. They are not forwarded as they arrive: a
+// Config frame carries both, [SPS][PPS], and goes out immediately before each
+// IDR keyframe, once both are known. Only packets that carry a VCL NAL (types
+// 1..5) become picture frames; an access-unit delimiter or SEI on its own is
+// not a sample.
 func (s *argentStream) pump() {
 	defer close(s.stopped)
 	defer close(s.frames)
+	// A reader that exits for any reason, a remote EOF included, leaves the
+	// owner's stream list so input falls back to the CLI instead of going to
+	// a dead stream.
+	defer s.detach()
 
 	var lastSPS, lastPPS []byte
 
@@ -331,51 +354,57 @@ func (s *argentStream) pump() {
 		if len(payload) == 0 {
 			continue
 		}
+		captured := s.now()
 
 		var (
-			newParams bool
-			hasIDR    bool
-			pic       []byte
+			newSPS  bool
+			hasVCL  bool
+			hasIDR  bool
+			picture []byte
 		)
 		h264.SplitAnnexB(payload, func(nal []byte) {
-			switch h264.Type(nal) {
-			case h264.NALSPS:
+			switch t := h264.Type(nal); {
+			case t == h264.NALSPS:
 				if !bytes.Equal(lastSPS, nal) {
 					lastSPS = append([]byte(nil), nal...)
-					newParams = true
+					newSPS = true
 				}
-			case h264.NALPPS:
+			case t == h264.NALPPS:
 				if !bytes.Equal(lastPPS, nal) {
 					lastPPS = append([]byte(nil), nal...)
-					newParams = true
 				}
 			default:
-				if h264.Type(nal) == h264.NALIDR {
-					hasIDR = true
+				if t >= h264.NALSlice && t <= h264.NALIDR {
+					hasVCL = true
+					if t == h264.NALIDR {
+						hasIDR = true
+					}
 				}
-				pic = append(pic, 0, 0, 0, 1)
-				pic = append(pic, nal...)
+				picture = append(picture, 0, 0, 0, 1)
+				picture = append(picture, nal...)
 			}
 		})
 
-		captured := s.now()
-
 		// Update Meta dimensions before emitting Config so the session reads
 		// the updated picture geometry when it sees the Config frame.
-		if (newParams || hasIDR) && len(lastSPS) > 0 {
+		if newSPS {
 			if w, h, dimErr := h264.SPSDimensions(lastSPS); dimErr == nil && w > 0 && h > 0 {
 				s.metaMu.Lock()
 				s.meta.Width = w
 				s.meta.Height = h
 				s.metaMu.Unlock()
 			}
-			cfg := make([]byte, 0, 4+len(lastSPS)+4+len(lastPPS))
+		}
+		if !hasVCL {
+			continue
+		}
+
+		if hasIDR && len(lastSPS) > 0 && len(lastPPS) > 0 {
+			cfg := make([]byte, 0, 8+len(lastSPS)+len(lastPPS))
 			cfg = append(cfg, 0, 0, 0, 1)
 			cfg = append(cfg, lastSPS...)
-			if len(lastPPS) > 0 {
-				cfg = append(cfg, 0, 0, 0, 1)
-				cfg = append(cfg, lastPPS...)
-			}
+			cfg = append(cfg, 0, 0, 0, 1)
+			cfg = append(cfg, lastPPS...)
 			if !s.emit(target.Frame{
 				PTS:      pts,
 				Config:   true,
@@ -385,16 +414,13 @@ func (s *argentStream) pump() {
 				return
 			}
 		}
-
-		if len(pic) > 0 {
-			if !s.emit(target.Frame{
-				PTS:      pts,
-				Key:      hasIDR,
-				Data:     pic,
-				Captured: captured,
-			}) {
-				return
-			}
+		if !s.emit(target.Frame{
+			PTS:      pts,
+			Key:      hasIDR,
+			Data:     picture,
+			Captured: captured,
+		}) {
+			return
 		}
 	}
 }

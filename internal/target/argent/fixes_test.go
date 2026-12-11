@@ -15,7 +15,8 @@ import (
 
 func TestViewerOriginAllowlist(t *testing.T) {
 	ok := []string{
-		"wss://stream.argent.dev/s",
+		"wss://argent.swmansion.com/s",
+		"wss://dashboard.argent.swmansion.com/s",
 		"wss://cloud.argent.swmansion.com/s",
 		"wss://swmansion.com/s",
 		"https://api.swmansion.com/x",
@@ -23,9 +24,10 @@ func TestViewerOriginAllowlist(t *testing.T) {
 	bad := []string{
 		"wss://evil-swmansion.com/s",
 		"wss://swmansion.com.evil.example/s",
-		"wss://notargent.dev/s",
+		"wss://stream.argent.dev/s",
+		"wss://argent.dev/s",
 		"ws://cloud.argent.swmansion.com/s",
-		"http://stream.argent.dev/s",
+		"http://cloud.argent.swmansion.com/s",
 	}
 	for _, u := range ok {
 		if err := viewerOrigins.Check(u); err != nil {

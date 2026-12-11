@@ -43,6 +43,8 @@ type Target struct {
 
 	mu      sync.Mutex
 	streams []*argentStream
+	// closed is set once the lease is released: no stream opens after that.
+	closed bool
 }
 
 var (
@@ -87,6 +89,12 @@ func (t *Target) Describe(_ context.Context) (target.Description, error) {
 
 // Open implements target.Target, opening a live H.264 ViewerStream to the
 // remote Argent Cloud iOS simulator.
+//
+// Open never closes a stream opened earlier. An adaptive-bitrate relaunch
+// opens the next stream while the current one still feeds viewers, and the
+// session closes the old one itself once the swap is committed; closing it
+// here would end the session's frame pump before there is anything to swap
+// to. Input follows the newest stream, so it moves over on its own.
 func (t *Target) Open(ctx context.Context, opts target.Options) (target.Stream, error) {
 	dial := t.dialStream
 	if dial == nil {
@@ -110,8 +118,15 @@ func (t *Target) Open(ctx context.Context, opts target.Options) (target.Stream, 
 	if err != nil {
 		return nil, err
 	}
-	st := newArgentStream(vs, t, t.Label(), t.lease.Width, t.lease.Height, t.now)
 	t.mu.Lock()
+	if t.closed {
+		t.mu.Unlock()
+		_ = vs.Close()
+		return nil, errors.New("argent: device was released")
+	}
+	// Registered under the same hold as the closed check, before the reader
+	// starts, so a reader that exits at once still finds itself in the list.
+	st := newArgentStream(vs, t, t.Label(), t.lease.Width, t.lease.Height, t.now)
 	t.streams = append(t.streams, st)
 	t.mu.Unlock()
 	return st, nil
@@ -139,6 +154,7 @@ func (t *Target) liveStream() *argentStream {
 
 func (t *Target) closeAllStreams() {
 	t.mu.Lock()
+	t.closed = true
 	list := append([]*argentStream(nil), t.streams...)
 	t.mu.Unlock()
 	for _, st := range list {
@@ -214,14 +230,23 @@ func (t *Target) Swipe(ctx context.Context, x1, y1, x2, y2, ms int) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if ms <= 0 {
+		ms = 300
+	}
 	if st := t.liveStream(); st != nil {
-		const steps = 4
+		// Intermediate moves are spread over ms, about one per 16ms, so a
+		// scroll or a fling sees the gesture speed that was asked for.
+		steps := min(max(ms/16, 4), 30)
+		interval := time.Duration(ms) * time.Millisecond / time.Duration(steps)
+		cancel := func() {
+			_ = st.Touch(target.Touch{Action: target.TouchCancel, PointerID: 1, X: clamp32(x2), Y: clamp32(y2)})
+		}
 		if err := st.Touch(target.Touch{Action: target.TouchDown, PointerID: 1, X: clamp32(x1), Y: clamp32(y1), Pressure: 1}); err != nil {
 			return err
 		}
 		for i := 1; i <= steps; i++ {
-			if err := ctx.Err(); err != nil {
-				_ = st.Touch(target.Touch{Action: target.TouchCancel, PointerID: 1, X: clamp32(x2), Y: clamp32(y2)})
+			if err := sleepCtx(ctx, interval); err != nil {
+				cancel()
 				return err
 			}
 			frac := float64(i) / float64(steps)
@@ -237,9 +262,6 @@ func (t *Target) Swipe(ctx context.Context, x1, y1, x2, y2, ms int) error {
 	if err != nil {
 		return err
 	}
-	if ms <= 0 {
-		ms = 300
-	}
 	_, stderr, err := t.runCLI(ctx, nil,
 		"cloud", "input", "swipe", udid,
 		strconv.Itoa(x1), strconv.Itoa(y1),
@@ -250,6 +272,18 @@ func (t *Target) Swipe(ctx context.Context, x1, y1, x2, y2, ms int) error {
 		return cliError("cloud input swipe", stderr, err, t.currentAPIKey())
 	}
 	return nil
+}
+
+// sleepCtx waits d or until ctx is done, whichever comes first.
+func sleepCtx(ctx context.Context, d time.Duration) error {
+	tm := time.NewTimer(d)
+	defer tm.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-tm.C:
+		return nil
+	}
 }
 
 // TypeText implements target.Actuator. Typed text is never placed in CLI argv

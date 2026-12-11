@@ -77,6 +77,10 @@ type Provider struct {
 	relAt   map[string]time.Time
 	relWait map[string]time.Duration
 	closing bool
+	// accountBusy is held while SignIn or SignOut changes the credentials, so
+	// no start can begin on a key that is being replaced or removed, and no
+	// credential change can begin once a start has been admitted.
+	accountBusy bool
 	// stateErr is set when the state file could not be read. The file was
 	// moved aside and no new lease starts until loupe restarts.
 	stateErr     error
@@ -200,9 +204,12 @@ func (p *Provider) execCLI(ctx context.Context, extraEnv []string, args ...strin
 	if bin == "" {
 		return nil, nil, cloud.ErrNotInstalled
 	}
-	env := make([]string, 0, len(extraEnv)+1)
+	env := make([]string, 0, len(extraEnv)+2)
 	if key := p.apiKey(); key != "" {
-		env = append(env, EnvAPIKey+"="+key)
+		// Both names: the argent binaries read the first, sim-remote the
+		// second, and an inherited value of either must not outrank the key
+		// loupe resolved.
+		env = append(env, EnvAPIKey+"="+key, EnvAPIKeyLegacy+"="+key)
 	}
 	env = append(env, extraEnv...)
 	return p.runCLI(ctx, bin, env, args...)
@@ -298,9 +305,10 @@ func (p *Provider) SignIn(ctx context.Context, req cloud.SignInRequest) (int, cl
 	if p.creds == nil {
 		return 0, cloud.AccountStatus{}, fmt.Errorf("%w: credential store unavailable", cloud.ErrUpstream)
 	}
-	if p.blocksSignIn() {
-		return 0, cloud.AccountStatus{}, fmt.Errorf("%w: stop Argent Cloud devices before changing the API key", cloud.ErrConflict)
+	if err := p.beginAccountChange("stop Argent Cloud devices before changing the API key", false); err != nil {
+		return 0, cloud.AccountStatus{}, err
 	}
+	defer p.endAccountChange()
 	if err := p.creds.Set(ProviderID, cloud.Credentials{APIKey: key, Scope: scope}); err != nil {
 		return 0, cloud.AccountStatus{}, fmt.Errorf("%w: save credentials: %v", cloud.ErrUpstream, err)
 	}
@@ -308,40 +316,45 @@ func (p *Provider) SignIn(ctx context.Context, req cloud.SignInRequest) (int, cl
 	return http.StatusOK, p.Account(ctx), nil
 }
 
-// blocksSignIn reports whether a Starting or Active lease still uses the
-// current key. Stopping ones only need a release, which a replacement key
-// can complete.
-func (p *Provider) blocksSignIn() bool {
+// beginAccountChange claims the account for a credential change. It fails
+// with ErrBusy while another change runs, and with ErrConflict while a lease
+// still depends on the current key: Starting or Active ones always, Stopping
+// ones too when stoppingBlocks is set (a replacement key can complete a
+// release, but removing the key cannot). The check and the claim happen under
+// one lock hold, as Start's admission does, so neither can slip between them.
+func (p *Provider) beginAccountChange(conflict string, stoppingBlocks bool) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	for _, it := range p.items {
-		if it.State == cloud.StateStarting || it.State == cloud.StateActive {
-			return true
-		}
+	if p.accountBusy {
+		return fmt.Errorf("%w: another Argent Cloud account change is in progress", cloud.ErrBusy)
 	}
-	return false
-}
-
-// ownsReleasable reports whether any lease still needs a release under the
-// current credentials, so they must not be replaced or removed yet.
-func (p *Provider) ownsReleasable() bool {
-	p.mu.Lock()
-	defer p.mu.Unlock()
 	for _, it := range p.items {
 		switch it.State {
-		case cloud.StateStarting, cloud.StateActive, cloud.StateStopping:
-			return true
+		case cloud.StateStarting, cloud.StateActive:
+			return fmt.Errorf("%w: %s", cloud.ErrConflict, conflict)
+		case cloud.StateStopping:
+			if stoppingBlocks {
+				return fmt.Errorf("%w: %s", cloud.ErrConflict, conflict)
+			}
 		}
 	}
-	return false
+	p.accountBusy = true
+	return nil
+}
+
+func (p *Provider) endAccountChange() {
+	p.mu.Lock()
+	p.accountBusy = false
+	p.mu.Unlock()
 }
 
 // SignOut implements cloud.Authenticator. It refuses with cloud.ErrConflict
 // while loupe holds active or starting leases, and clears stored credentials.
 func (p *Provider) SignOut(ctx context.Context) (cloud.AccountStatus, error) {
-	if p.ownsReleasable() {
-		return cloud.AccountStatus{}, fmt.Errorf("%w: stop active Argent Cloud devices before signing out", cloud.ErrConflict)
+	if err := p.beginAccountChange("stop active Argent Cloud devices before signing out", true); err != nil {
+		return cloud.AccountStatus{}, err
 	}
+	defer p.endAccountChange()
 
 	if p.creds != nil {
 		if err := p.creds.Delete(ProviderID); err != nil {
@@ -469,6 +482,10 @@ func (p *Provider) Start(ctx context.Context, req cloud.StartRequest) (cloud.Sta
 		p.mu.Unlock()
 		return cloud.StartResponse{}, fmt.Errorf("%w: loupe is shutting down", cloud.ErrConflict)
 	}
+	if p.accountBusy {
+		p.mu.Unlock()
+		return cloud.StartResponse{}, fmt.Errorf("%w: the Argent Cloud account is being changed", cloud.ErrBusy)
+	}
 	if p.stateErr != nil {
 		p.mu.Unlock()
 		return cloud.StartResponse{}, fmt.Errorf("%w: Argent Cloud state file is unreadable; it was kept aside, check it and restart loupe", cloud.ErrConflict)
@@ -529,18 +546,43 @@ type acquireOutput struct {
 	Scale      float64 `json:"scale"`
 }
 
+// acquireLeaseID reads the lease ID out of acquire output on its own, before
+// any other field is decoded: a wrongly typed width or scale must not hide a
+// lease that already exists and bills. Fields that are not strings are
+// skipped. It returns "" when raw is not a JSON object or holds no valid ID.
+func acquireLeaseID(raw []byte) string {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return ""
+	}
+	for _, name := range []string{"lease_id", "leaseId", "session_id", "id"} {
+		var id string
+		if json.Unmarshal(fields[name], &id) == nil && ValidLeaseID(id) {
+			return id
+		}
+	}
+	return ""
+}
+
+// parseAcquireOutput decodes `cloud acquire --json`. The returned Lease
+// carries at least the lease ID whenever the output held a valid one, even
+// with a non-nil error, so the caller can release it.
 func parseAcquireOutput(raw []byte, req cloud.StartRequest) (Lease, error) {
+	leaseID := acquireLeaseID(raw)
+	// From here on the lease exists remotely: a later decoding or validation
+	// error still returns its ID so the caller can release it.
+	held := Lease{LeaseID: leaseID}
 	var out acquireOutput
 	if err := json.Unmarshal(raw, &out); err != nil {
-		return Lease{}, fmt.Errorf("parse acquire output: %w", err)
+		if leaseID == "" {
+			return Lease{}, fmt.Errorf("parse acquire output: %w", err)
+		}
+		return held, fmt.Errorf("parse acquire output: %w", err)
 	}
-	leaseID := firstNonEmpty(out.LeaseID, out.LeaseIDAlt, out.SessionID, out.ID)
-	if !ValidLeaseID(leaseID) {
-		return Lease{}, fmt.Errorf("argent acquire: invalid or missing lease ID %q", leaseID)
+	if leaseID == "" {
+		bad := firstNonEmpty(out.LeaseID, out.LeaseIDAlt, out.SessionID, out.ID)
+		return Lease{}, fmt.Errorf("argent acquire: invalid or missing lease ID %q", bad)
 	}
-	// From here on the lease exists remotely: a later validation error still
-	// returns its ID so the caller can release it.
-	held := Lease{LeaseID: leaseID}
 	udid := firstNonEmpty(out.UDID, out.DeviceUDID, req.DeviceID)
 	if udid != "" && !ValidUDID(udid) {
 		return held, fmt.Errorf("argent acquire: invalid UDID")
@@ -684,6 +726,21 @@ func (p *Provider) runStart(key string, req cloud.StartRequest) {
 
 	if p.register != nil {
 		p.register(tgt)
+	}
+	// A Stop, an expiry or a shutdown can claim this lease between the state
+	// change above and the Register call. Its release unregistered a target
+	// that was not yet registered, so the one registered here would outlive
+	// the lease. Settle it now: the release deletes p.targets[key] before it
+	// unregisters, so a missing entry means the lease is gone or going.
+	p.mu.Lock()
+	owned := p.targets[key] == tgt
+	p.mu.Unlock()
+	if !owned {
+		tgt.closeAllStreams()
+		if p.unregister != nil {
+			p.unregister(tgt.ID(), "shutDown")
+		}
+		return
 	}
 	p.record(map[string]any{"op": "active", "key": key, "target": tgt.ID(), "leaseId": lease.LeaseID})
 }

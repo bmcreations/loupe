@@ -30,6 +30,10 @@ const (
 	// It is always passed to subprocesses via Cmd.Env, never argv.
 	EnvAPIKey = "ARGENT_CLOUD_API_KEY"
 
+	// EnvAPIKeyLegacy is the sim-remote binary's name for the same key. It is
+	// read when EnvAPIKey is unset and set alongside it for the child.
+	EnvAPIKeyLegacy = "SIM_REMOTE_API_KEY"
+
 	// envInputText carries text for headless CLI fallback typing so typed
 	// secrets never appear in argv.
 	envInputText = "ARGENT_INPUT_TEXT"
@@ -39,34 +43,38 @@ const (
 // environment variables (such as ARGENT_CLOUD_API_KEY) and arguments.
 type RunCLIFunc func(ctx context.Context, bin string, env []string, args ...string) (stdout, stderr []byte, err error)
 
-// FindCLI locates the argent or sim-remote CLI binary. It checks override
-// first, then PATH ("argent", then "sim-remote"), then common macOS/Unix
-// installation directories that launchd's minimal PATH does not include.
-// Returns "" if no binary is found.
+// cliNames lists the binaries that front Argent Cloud, most specific first:
+// the dedicated cloud CLI, then the generic argent CLI, then the sim-remote
+// binary it grew out of.
+var cliNames = []string{"argent-cloud", "argent", "sim-remote"}
+
+// FindCLI locates the Argent Cloud CLI binary. It checks override first,
+// then PATH for each of cliNames in order, then the usual install
+// directories that launchd's minimal PATH does not include. Returns "" if no
+// binary is found.
 func FindCLI(override string) string {
 	var cands []string
 	if override != "" {
 		cands = append(cands, override)
 	}
-	if p, err := exec.LookPath("argent"); err == nil {
-		cands = append(cands, p)
+	for _, name := range cliNames {
+		if p, err := exec.LookPath(name); err == nil {
+			cands = append(cands, p)
+		}
 	}
-	if p, err := exec.LookPath("sim-remote"); err == nil {
-		cands = append(cands, p)
-	}
+	var dirs []string
 	if home, err := os.UserHomeDir(); err == nil {
-		cands = append(cands,
-			filepath.Join(home, ".argent", "bin", "argent"),
-			filepath.Join(home, ".local", "bin", "argent"),
-			filepath.Join(home, ".local", "bin", "sim-remote"),
+		dirs = append(dirs,
+			filepath.Join(home, ".argent", "bin"),
+			filepath.Join(home, ".local", "bin"),
 		)
 	}
-	cands = append(cands,
-		"/opt/homebrew/bin/argent",
-		"/usr/local/bin/argent",
-		"/opt/homebrew/bin/sim-remote",
-		"/usr/local/bin/sim-remote",
-	)
+	dirs = append(dirs, "/opt/homebrew/bin", "/usr/local/bin")
+	for _, name := range cliNames {
+		for _, d := range dirs {
+			cands = append(cands, filepath.Join(d, name))
+		}
+	}
 	for _, c := range cands {
 		if c == "" {
 			continue
@@ -119,8 +127,10 @@ func mergeEnv(base, overrides []string) []string {
 }
 
 func envCreds() cloud.Credentials {
-	if key := strings.TrimSpace(os.Getenv(EnvAPIKey)); key != "" {
-		return cloud.Credentials{APIKey: key}
+	for _, name := range []string{EnvAPIKey, EnvAPIKeyLegacy} {
+		if key := strings.TrimSpace(os.Getenv(name)); key != "" {
+			return cloud.Credentials{APIKey: key}
+		}
 	}
 	return cloud.Credentials{}
 }
@@ -135,7 +145,7 @@ var (
 	osVersionRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._ -]{0,63}$`)
 	scopeRE     = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$`)
 	bearerRE    = regexp.MustCompile(`(?i)\bBearer\s+\S+`)
-	envKeyRE    = regexp.MustCompile(`ARGENT_CLOUD_API_KEY=\S+`)
+	envKeyRE    = regexp.MustCompile(`(ARGENT_CLOUD_API_KEY|SIM_REMOTE_API_KEY)=\S+`)
 	rawURLRE    = regexp.MustCompile(`(?i)\b(?:https?|wss?)://\S+`)
 )
 
@@ -221,7 +231,7 @@ func redactSecrets(msg string, secrets ...string) string {
 			msg = strings.ReplaceAll(msg, s, "<redacted>")
 		}
 	}
-	msg = envKeyRE.ReplaceAllString(msg, EnvAPIKey+"=<redacted>")
+	msg = envKeyRE.ReplaceAllString(msg, "$1=<redacted>")
 	msg = bearerRE.ReplaceAllString(msg, "Bearer <redacted>")
 	msg = rawURLRE.ReplaceAllStringFunc(msg, func(u string) string {
 		return target.RedactURL(u)
