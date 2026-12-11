@@ -123,7 +123,11 @@ func (s *Server) handleFiles(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if !s.arbitrate(w, r, t.ID(), "pull", s.inputCaller(r, t.ID())) {
+	asked := map[string]any{"package": app, "path": p}
+	if list {
+		asked["list"] = true
+	}
+	if !s.arbitrateWith(w, r, t.ID(), "pull", s.inputCaller(r, t.ID()), asked) {
 		return
 	}
 	if list {

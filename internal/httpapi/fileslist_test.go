@@ -184,6 +184,15 @@ func TestFilesListTraces(t *testing.T) {
 	serveOn(s, http.MethodGet, "/api/files?target=ph&path=/media/pkg&list=1", "", nil)
 	serveOn(s, http.MethodGet, "/api/files?target=ph&path=/media/pkg/a&list=1", "", nil)
 	serveOn(s, http.MethodGet, "/api/files?target=ph&path=/media/pkg&list=1&limit=0", "", nil)
+	holder := map[string]string{HeaderAgent: "a", HeaderSession: "1"}
+	if rec := claimReq(s, http.MethodPost, "target=ph", "", holder); rec.Code != http.StatusOK {
+		t.Fatalf("claim = %d %s", rec.Code, rec.Body)
+	}
+	serveOn(s, http.MethodGet, "/api/files?target=ph&path=/media/pkg&list=1", "", map[string]string{HeaderAgent: "b", HeaderSession: "2"})
+	if err := s.claims.setHandsOff("ph", true); err != nil {
+		t.Fatal(err)
+	}
+	serveOn(s, http.MethodGet, "/api/files?target=ph&path=/media/pkg&list=1", "", holder)
 	tw.Close()
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -199,8 +208,8 @@ func TestFilesListTraces(t *testing.T) {
 			recs = append(recs, rec)
 		}
 	}
-	if len(recs) != 3 {
-		t.Fatalf("pull records = %d; want 3:\n%s", len(recs), raw)
+	if len(recs) != 5 {
+		t.Fatalf("pull records = %d; want 5:\n%s", len(recs), raw)
 	}
 	for i, rec := range recs {
 		if rec["list"] != true {
@@ -212,6 +221,12 @@ func TestFilesListTraces(t *testing.T) {
 	}
 	if recs[1]["err"] == nil || recs[2]["err"] == nil {
 		t.Errorf("refusals not traced with err: %v / %v", recs[1], recs[2])
+	}
+	// Arbitration traces its own refusals; they still say what was asked.
+	for i, code := range map[int]string{3: ErrCodeClaimed, 4: ErrCodeHandsOff} {
+		if rec := recs[i]; rec["refused"] != code || rec["path"] != "/media/pkg" || rec["package"] != "" {
+			t.Errorf("record %d = %v; want refused %s with the path and package", i, rec, code)
+		}
 	}
 }
 

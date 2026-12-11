@@ -121,7 +121,13 @@ func held(action string) bool {
 // traced the refusal. With no session for the target there is no viewer to
 // hold it, and everything goes ahead as it did before arbitration.
 func (s *Server) arbitrate(w http.ResponseWriter, r *http.Request, targetID, action string, c inputCaller) bool {
-	refused := s.mayAct(r, targetID, action, c)
+	return s.arbitrateWith(w, r, targetID, action, c, nil)
+}
+
+// arbitrateWith is arbitrate with extra fields for a refusal's trace
+// record, so a refused call is traced with what it asked for.
+func (s *Server) arbitrateWith(w http.ResponseWriter, r *http.Request, targetID, action string, c inputCaller, extra map[string]any) bool {
+	refused := s.mayActWith(r, targetID, action, c, extra)
 	if refused == nil {
 		return true
 	}
@@ -139,6 +145,17 @@ func (s *Server) arbitrate(w http.ResponseWriter, r *http.Request, targetID, act
 // /api/install?launch=1 uses it directly, because a launch refused there
 // follows an install that did happen.
 func (s *Server) mayAct(r *http.Request, targetID, action string, c inputCaller) *ErrorResponse {
+	return s.mayActWith(r, targetID, action, c, nil)
+}
+
+// mayActWith is mayAct with extra fields for a refusal's trace record.
+func (s *Server) mayActWith(r *http.Request, targetID, action string, c inputCaller, extra map[string]any) *ErrorResponse {
+	annotate := func(rec map[string]any) {
+		for k, v := range extra {
+			rec[k] = v
+		}
+		c.annotate(rec)
+	}
 	// A peer target's claims and hands-off are the owner's: the forwarded
 	// call reaches its arbiter, and this server's book has nothing under a
 	// namespaced id.
@@ -151,7 +168,7 @@ func (s *Server) mayAct(r *http.Request, targetID, action string, c inputCaller)
 			if refused.Claim != nil {
 				rec["claimedBy"] = refused.Claim.Agent
 			}
-			c.annotate(rec)
+			annotate(rec)
 			s.trace.Record(rec)
 			s.noteRefusal(targetID, action, c, refused.Code)
 			return refused
@@ -161,7 +178,7 @@ func (s *Server) mayAct(r *http.Request, targetID, action string, c inputCaller)
 				"kind": "agent", "target": targetID, "action": action,
 				"ua": r.UserAgent(), "refused": ErrCodeInterrupted, "flag": id,
 			}
-			c.annotate(rec)
+			annotate(rec)
 			s.trace.Record(rec)
 			s.noteRefusal(targetID, action, c, ErrCodeInterrupted)
 			return &ErrorResponse{
@@ -191,7 +208,7 @@ func (s *Server) mayAct(r *http.Request, targetID, action string, c inputCaller)
 		"ua": r.UserAgent(), "refused": ErrCodeHumanHeld,
 		"retryAfterMs": retry.Milliseconds(), "heldBy": holder,
 	}
-	c.annotate(rec)
+	annotate(rec)
 	s.trace.Record(rec)
 	s.noteRefusal(targetID, action, c, ErrCodeHumanHeld)
 	return &ErrorResponse{
