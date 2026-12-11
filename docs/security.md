@@ -91,13 +91,18 @@ the server.
   a newline in them away from `stat`, so each line `stat` prints is one
   entry and a name cannot add a line. The app can still change its folder
   while the listing runs. The shell reads the folder's names once and
-  gives `stat` only names it found there, so an entry created after that,
-  a file called `*` included, is left out, and one removed before the
-  shell's count is left out too. An entry removed after the count leaves
-  `stat` with fewer lines than the count and fails the check; the listing
-  runs once more and answers 502 if that fails as well. What a listing
-  promises is that every entry it counted was printed, not that the
-  folder looked like that at one moment. Something running as the app that
+  gives `stat` only names it found there, so an entry created after that
+  is usually left out, and one removed before the shell's count is left
+  out too. An entry removed after the count usually leaves `stat` with
+  fewer lines than the count and fails the check; the listing runs once
+  more and answers 502 if that fails as well. Two timings get past the
+  check: a name removed before the count but still in `stat`'s arguments
+  can be printed while a counted entry is removed, and a file created
+  with the literal name of a glob that matched nothing, in the moment
+  before the shell checks that the name exists, is listed. What a
+  listing promises is that no name can add or alter an entry, whether it
+  forges a marker line or holds a newline. It is not a snapshot: a folder
+  the app changes while it is listed can show or omit entries. Something running as the app that
   tampers with the `run-as` shell itself, through ptrace or
   `/proc/<pid>/mem`, is not defended against.
 - **A paired browser cannot open `/wt` yet.** The web client still builds
