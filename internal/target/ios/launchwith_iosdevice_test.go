@@ -37,7 +37,11 @@ type fakePhone struct {
 	// appKind is how devicectl lists the app: "" a developer app,
 	// "default" only with --include-default-apps, "missing" not at all.
 	appKind string
-	shims   phoneShims
+	// appURL is the bundle URL the app list reports, "" for fakeApp: a
+	// reinstall moves it. onList runs at each app list, before it answers.
+	appURL string
+	onList func()
+	shims  phoneShims
 
 	appLists [][]string // `device info apps` calls' args
 	procList int        // `device info processes` calls
@@ -49,7 +53,21 @@ type fakePhone struct {
 	signed   []string   // identities codesign was run with
 	// onLaunch runs at each real launch, as the app's loader would.
 	onLaunch func(f *fakePhone, n int)
+	// onHome runs at each DYLD_PRINT_ENV launch, which finds the container.
+	onHome func(f *fakePhone)
+	// failCopy is the output of a `copy to` that fails, by destination.
+	failCopy map[string]string
+	copies   []string // destinations of the `copy to` calls that ran
+	// raceLaunch is how many of the next real launches fail as devicectl's
+	// did on a phone's first launch after a console launch: CoreDeviceError
+	// 10004. raced holds their args.
+	raceLaunch int
+	raced      [][]string
 }
+
+// raceOut is what devicectl printed for the first launch after a console
+// launch of the same app was killed, on a phone running iOS 27.2.1.
+const raceOut = "ERROR: The process identifier of the launched application could not be determined. It may have already terminated. (com.apple.dt.CoreDeviceError error 10004 (0x2714))"
 
 func newFakePhone(t *testing.T) (*Device, *fakePhone) {
 	t.Helper()
@@ -62,15 +80,15 @@ func newFakePhone(t *testing.T) (*Device, *fakePhone) {
 		os.WriteFile(p, []byte("shim "+tm), 0o644)
 		f.shims.teams[tm] = p
 	}
-	oldDir, oldCtl, oldCon, oldGrace, oldRetry, oldShims, oldSign :=
-		target.CameraDir, devicectl, devicectlConsole, consoleGrace, markerRetry, phoneShimsFor, codesignSign
+	oldDir, oldCtl, oldCon, oldGrace, oldRetry, oldShims, oldSign, oldRace :=
+		target.CameraDir, devicectl, devicectlConsole, consoleGrace, markerRetry, phoneShimsFor, codesignSign, launchRaceRetry
 	t.Cleanup(func() {
-		target.CameraDir, devicectl, devicectlConsole, consoleGrace, markerRetry, phoneShimsFor, codesignSign =
-			oldDir, oldCtl, oldCon, oldGrace, oldRetry, oldShims, oldSign
+		target.CameraDir, devicectl, devicectlConsole, consoleGrace, markerRetry, phoneShimsFor, codesignSign, launchRaceRetry =
+			oldDir, oldCtl, oldCon, oldGrace, oldRetry, oldShims, oldSign, oldRace
 	})
 	target.CameraDir = func() (string, error) { return filepath.Join(tmp, "camera"), nil }
 	devicectl, devicectlConsole = f.run, f.console
-	consoleGrace, markerRetry = 0, 0
+	consoleGrace, markerRetry, launchRaceRetry = 0, 0, 0
 	phoneShimsFor = func(context.Context) (phoneShims, error) { return f.shims, nil }
 	codesignSign = func(_ context.Context, id, path string) ([]byte, error) {
 		f.mu.Lock()
@@ -95,6 +113,17 @@ func (f *fakePhone) run(_ context.Context, env []string, args ...string) ([]byte
 	verb := strings.Join(args[:min(3, len(args))], " ")
 	switch verb {
 	case "device copy to":
+		dst := flag(args, "--destination")
+		f.copies = append(f.copies, dst)
+		if out, ok := f.failCopy[dst]; ok {
+			return []byte(out), errors.New("exit status 1")
+		}
+		switch f.appKind {
+		case "missing":
+			return []byte("ERROR: ... ContainerLookupErrorDomain error -1."), errors.New("exit status 1")
+		case "default":
+			return []byte("ERROR: The application is not development-signed."), errors.New("exit status 1")
+		}
 		b, err := os.ReadFile(flag(args, "--source"))
 		if err != nil {
 			return nil, err
@@ -108,7 +137,14 @@ func (f *fakePhone) run(_ context.Context, env []string, args ...string) ([]byte
 		return nil, os.WriteFile(flag(args, "--destination"), b, 0o644)
 	case "device info apps":
 		f.appLists = append(f.appLists, args)
-		apps := `{"bundleIdentifier":"` + bundle + `","url":"` + strings.TrimSuffix(fakeApp, "/") + `"}`
+		if f.onList != nil {
+			f.onList()
+		}
+		url := f.appURL
+		if url == "" {
+			url = fakeApp
+		}
+		apps := `{"bundleIdentifier":"` + bundle + `","url":"` + strings.TrimSuffix(url, "/") + `"}`
 		switch {
 		case f.appKind == "missing", f.appKind == "default" && !slices.Contains(args, "--include-default-apps"):
 			apps = ""
@@ -124,6 +160,11 @@ func (f *fakePhone) run(_ context.Context, env []string, args ...string) ([]byte
 	case "device process launch":
 		if f.appKind == "missing" {
 			return []byte("ERROR: The requested application " + bundle + " is not installed."), errors.New("exit status 1")
+		}
+		if f.raceLaunch > 0 {
+			f.raceLaunch--
+			f.raced = append(f.raced, args)
+			return []byte(raceOut), errors.New("exit status 1")
 		}
 		f.argvs = append(f.argvs, args)
 		f.pid++
@@ -147,6 +188,9 @@ func (f *fakePhone) console(_ context.Context, env []string, line func(string) b
 	switch {
 	case slices.Contains(env, "DEVICECTL_CHILD_DYLD_PRINT_ENV=1"):
 		f.homes++
+		if f.onHome != nil {
+			f.onHome(f)
+		}
 		if !f.notDev {
 			lines = append(lines, "dyld[90]: HOME="+fakeHome)
 		}
@@ -878,5 +922,356 @@ func TestPhoneCheckLaunchOptions(t *testing.T) {
 	}
 	if err := d.CheckLaunchOptions(target.LaunchOptions{Args: []string{"--scroll-benchmark"}, Env: map[string]string{"BENCH": "1"}}); err != nil {
 		t.Error(err)
+	}
+}
+
+// stageImage stages a camera image for d and returns its path.
+func stageImage(t *testing.T, d *Device) string {
+	t.Helper()
+	img, _ := target.CameraFile(d.cameraName())
+	os.MkdirAll(filepath.Dir(img), 0o755)
+	if err := os.WriteFile(img, []byte("png"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return img
+}
+
+// A launch that cannot copy the shim or the image returns before anything
+// stops the app: finding the container and the real launch both use
+// --terminate-existing, so a running app keeps its pid.
+func TestPhoneLaunchCopyFailsBeforeTerminate(t *testing.T) {
+	for name, c := range map[string]struct {
+		setup func(f *fakePhone)
+		want  string
+	}{
+		"shim copy fails on the phone": {
+			func(f *fakePhone) {
+				f.failCopy = map[string]string{"Library/loupecam-" + team + ".dylib": "ERROR: no space"}
+			},
+			"no space",
+		},
+		"image copy fails on the phone": {
+			func(f *fakePhone) { f.failCopy = map[string]string{phoneCameraFile: "ERROR: image refused"} },
+			"image refused",
+		},
+		"a shim's local file is gone": {
+			func(f *fakePhone) { os.Remove(f.shims.teams[team]) },
+			"is missing",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			d, f := newFakePhone(t)
+			stageImage(t, d)
+			c.setup(f)
+			f.running = true
+			pid := f.pid
+			_, _, err := d.LaunchWithOptions(context.Background(), bundle, "", target.LaunchOptions{Args: []string{"-a"}})
+			if err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Fatalf("err = %v, want %q in it", err, c.want)
+			}
+			if f.homes != 0 || len(f.probes) != 0 || len(f.launches) != 0 || !f.running || f.pid != pid {
+				t.Errorf("%d homes, %d probes, %d launches, running %v, pid %d (was %d)", f.homes, len(f.probes), len(f.launches), f.running, f.pid, pid)
+			}
+		})
+	}
+}
+
+// The shims and the image are in the container by the time the container is
+// found, and a second launch copies no shim again.
+func TestPhoneLaunchCopiesBeforeHome(t *testing.T) {
+	d, f := newFakePhone(t)
+	stageImage(t, d)
+	var atHome map[string]string
+	f.onHome = func(f *fakePhone) {
+		atHome = map[string]string{}
+		for k, v := range f.files {
+			atHome[k] = string(v)
+		}
+	}
+	f.onLaunch = writePid(phoneCameraMarker)
+	ctx := context.Background()
+	o := target.LaunchOptions{Args: []string{"-a"}}
+	if _, _, err := d.LaunchWithOptions(ctx, bundle, "", o); err != nil {
+		t.Fatal(err)
+	}
+	for _, tm := range []string{team, "ZZZ9999999"} {
+		if atHome["Library/loupecam-"+tm+".dylib"] != "shim "+tm {
+			t.Errorf("shim for %s not in the container when it was found: %v", tm, atHome)
+		}
+	}
+	if atHome[phoneCameraFile] != "png" {
+		t.Errorf("image not in the container when it was found: %v", atHome)
+	}
+	shimCopies := func() (n int) {
+		for _, c := range f.copies {
+			if strings.HasPrefix(c, "Library/loupecam-") {
+				n++
+			}
+		}
+		return
+	}
+	if n := shimCopies(); n != 2 {
+		t.Fatalf("%d shim copies on the first launch", n)
+	}
+	if _, _, err := d.LaunchWithOptions(ctx, bundle, "", o); err != nil {
+		t.Fatal(err)
+	}
+	if n := shimCopies(); n != 2 || f.homes != 1 {
+		t.Errorf("second launch: %d shim copies, %d homes", n, f.homes)
+	}
+}
+
+// A copy that fails with the container unknown asks the app list why, so an
+// App Store app is still not development-signed and a missing app not
+// installed, with no launch.
+func TestPhoneLaunchCopyFailureNamesTheApp(t *testing.T) {
+	for kind, want := range map[string]error{"default": ErrNotDevSigned, "missing": target.ErrAppNotInstalled} {
+		t.Run(kind, func(t *testing.T) {
+			d, f := newFakePhone(t)
+			stageImage(t, d)
+			f.appKind, f.running = kind, true
+			_, _, err := d.LaunchWithOptions(context.Background(), bundle, "", target.LaunchOptions{Args: []string{"-a"}})
+			if !errors.Is(err, want) {
+				t.Fatalf("err = %v, want %v", err, want)
+			}
+			if f.homes != 0 || len(f.launches) != 0 || !f.running {
+				t.Errorf("%d homes, %d launches, running %v", f.homes, len(f.launches), f.running)
+			}
+		})
+	}
+}
+
+// Finding the team copies the shims first too, since the probe that finds it
+// is a terminating launch.
+func TestAppTeamCopiesBeforeHome(t *testing.T) {
+	d, f := newFakePhone(t)
+	f.failCopy = map[string]string{"Library/loupecam-" + team + ".dylib": "ERROR: no space"}
+	f.running = true
+	_, err := d.appTeam(context.Background(), bundle)
+	if err == nil || !strings.Contains(err.Error(), "no space") {
+		t.Fatalf("err = %v", err)
+	}
+	if f.homes != 0 || len(f.probes) != 0 || !f.running {
+		t.Errorf("%d homes, %d probes, running %v", f.homes, len(f.probes), f.running)
+	}
+}
+
+// A shim that cannot be signed on this Mac stops the launch before anything
+// is copied or launched.
+func TestPhoneLaunchSigningFailure(t *testing.T) {
+	d, f := newFakePhone(t)
+	stageImage(t, d)
+	phoneShimsFor = func(context.Context) (phoneShims, error) {
+		return phoneShims{}, fmt.Errorf("%w: sign with F91AF585: exit status 1", target.ErrCameraShim)
+	}
+	f.running = true
+	_, _, err := d.LaunchWithOptions(context.Background(), bundle, "", target.LaunchOptions{Args: []string{"-a"}})
+	if !errors.Is(err, target.ErrCameraShim) {
+		t.Fatalf("err = %v", err)
+	}
+	if len(f.copies) != 0 || f.homes != 0 || len(f.launches) != 0 || !f.running {
+		t.Errorf("%d copies, %d homes, %d launches, running %v", len(f.copies), f.homes, len(f.launches), f.running)
+	}
+}
+
+// The first real launch after loupe found the container can fail with
+// CoreDeviceError 10004 within 0.2s. The second try, with the same
+// arguments, goes through.
+func TestPhoneLaunchRetriesA10004(t *testing.T) {
+	d, f := newFakePhone(t)
+	d.noteInstall(bundle, team)
+	stageImage(t, d)
+	f.raceLaunch = 1
+	f.onLaunch = writePid(phoneCameraMarker)
+	r, _, err := d.LaunchWithOptions(context.Background(), bundle, "", target.LaunchOptions{Args: []string{"--a"}})
+	if err != nil {
+		t.Fatalf("err = %v", err)
+	}
+	if r.PID != f.pid {
+		t.Errorf("pid %d, want %d", r.PID, f.pid)
+	}
+	if len(f.raced) != 1 || len(f.argvs) != 1 || !slices.Equal(sansJSON(f.raced[0]), sansJSON(f.argvs[0])) {
+		t.Errorf("raced %v, launched %v", f.raced, f.argvs)
+	}
+}
+
+// sansJSON is a launch's args without the path devicectl writes its answer
+// to, which differs per launch.
+func sansJSON(args []string) []string {
+	i := slices.Index(args, "-j")
+	return append(slices.Clone(args[:i]), args[i+2:]...)
+}
+
+// A launch that fails twice with 10004 is not tried a third time, and says
+// the app may be quitting at launch.
+func TestPhoneLaunchGivesUpOnA10004(t *testing.T) {
+	d, f := newFakePhone(t)
+	d.noteInstall(bundle, team)
+	stageImage(t, d)
+	f.raceLaunch = 5
+	_, _, err := d.LaunchWithOptions(context.Background(), bundle, "", target.LaunchOptions{Relaunch: true})
+	if err == nil || !strings.Contains(err.Error(), "10004") || !strings.Contains(err.Error(), "/api/crashes") {
+		t.Fatalf("err = %v", err)
+	}
+	if len(f.raced) != 2 {
+		t.Errorf("%d launches, want 2", len(f.raced))
+	}
+}
+
+// Any other failed launch is returned as it is, with no second try.
+func TestPhoneLaunchDoesNotRetryOtherErrors(t *testing.T) {
+	d, f := newFakePhone(t)
+	d.noteInstall(bundle, team)
+	stageImage(t, d)
+	f.raceLaunch = 1
+	orig := devicectl
+	devicectl = func(ctx context.Context, env []string, args ...string) ([]byte, error) {
+		if slices.Contains(args, "launch") {
+			f.raced = append(f.raced, args)
+			return []byte("ERROR: The operation couldn't be completed. (com.apple.dt.CoreDeviceError error 10002 (0x2712))"), errors.New("exit status 1")
+		}
+		return orig(ctx, env, args...)
+	}
+	_, _, err := d.LaunchWithOptions(context.Background(), bundle, "", target.LaunchOptions{Relaunch: true})
+	if err == nil || strings.Contains(err.Error(), "/api/crashes") || len(f.raced) != 1 {
+		t.Fatalf("err = %v, %d launches", err, len(f.raced))
+	}
+}
+
+// An app whose install told loupe a team that none of the Mac's identities
+// belongs to is refused before anything launches: a launch would stop a
+// running app, and nothing it did could load the shim. The refusal holds on
+// every call until the app is reinstalled, since a second call that found the
+// team again would launch it.
+func TestPhoneCameraKnownTeamMismatchLaunchesNothing(t *testing.T) {
+	d, f := newFakePhone(t)
+	stageImage(t, d)
+	f.running = true
+	for name, run := range map[string]func() error{
+		"options": func() error {
+			_, _, err := d.LaunchWithOptions(context.Background(), bundle, "", target.LaunchOptions{Args: []string{"--a"}})
+			return err
+		},
+		"plain": func() error {
+			_, err := d.Launch(context.Background(), bundle, "")
+			return err
+		},
+	} {
+		d.noteInstall(bundle, "OTHER00000")
+		for call := 1; call <= 3; call++ {
+			err := run()
+			if !errors.Is(err, ErrNoTeam) {
+				t.Fatalf("%s call %d: err = %v, want ErrNoTeam", name, call, err)
+			}
+			if len(f.argvs) != 0 || f.homes != 0 || len(f.probes) != 0 || len(f.copies) != 0 || !f.running {
+				t.Errorf("%s call %d: launched or copied: argvs %v homes %d probes %d copies %v running %v",
+					name, call, f.argvs, f.homes, len(f.probes), f.copies, f.running)
+			}
+			if got := d.cam(bundle).team; got != "OTHER00000" {
+				t.Errorf("%s call %d: team %q, want it kept", name, call, got)
+			}
+		}
+	}
+}
+
+// An install from Xcode moves the app's bundle URL. The next call sees the
+// new URL in the app list and drops the team it knew, so the launch goes
+// ahead and the team is found again when something asks for it.
+func TestPhoneCameraKnownTeamForgottenOnReinstall(t *testing.T) {
+	d, f := newFakePhone(t)
+	d.noteInstall(bundle, "OTHER00000")
+	stageImage(t, d)
+	f.running = true
+	if _, err := d.Launch(context.Background(), bundle, ""); !errors.Is(err, ErrNoTeam) {
+		t.Fatalf("err = %v, want ErrNoTeam", err)
+	}
+	f.appURL = "file:///private/var/containers/Bundle/Application/7B2D/Porchlight.app/"
+	f.onLaunch = writePid(phoneCameraMarker)
+	if _, err := d.Launch(context.Background(), bundle, ""); err != nil {
+		t.Fatalf("after the reinstall: err = %v", err)
+	}
+	if len(f.argvs) != 1 || f.homes != 1 {
+		t.Errorf("%d launches and %d container lookups, want 1 and 1", len(f.argvs), f.homes)
+	}
+	if got := d.cam(bundle).team; got != "" {
+		t.Errorf("team %q kept across the reinstall", got)
+	}
+}
+
+// An app uninstalled outside loupe is not installed, whatever team loupe
+// remembers for it, and the remembered team goes with it so a reinstall under
+// another team is found again.
+func TestPhoneCameraKnownTeamUninstalledIsNotInstalled(t *testing.T) {
+	d, f := newFakePhone(t)
+	d.noteInstall(bundle, "OTHER00000")
+	stageImage(t, d)
+	f.appKind = "missing"
+	_, err := d.Launch(context.Background(), bundle, "")
+	if !errors.Is(err, target.ErrAppNotInstalled) || errors.Is(err, ErrNoTeam) {
+		t.Fatalf("err = %v, want ErrAppNotInstalled", err)
+	}
+	if len(f.argvs) != 0 || f.homes != 0 || len(f.copies) != 0 {
+		t.Errorf("launched or copied: argvs %v homes %d copies %v", f.argvs, f.homes, f.copies)
+	}
+	if got := d.cam(bundle).team; got != "" {
+		t.Errorf("team %q kept for an app that is not installed", got)
+	}
+}
+
+// A team an install through loupe records while the check is asking the phone
+// what is installed is the one the check goes on with, not one it wipes.
+func TestCheckKnownTeamKeepsAConcurrentInstall(t *testing.T) {
+	d, f := newFakePhone(t)
+	d.noteInstall(bundle, "OTHER00000")
+	f.onList = func() { d.noteInstall(bundle, team) }
+	if err := d.checkKnownTeam(context.Background(), bundle, f.shims); err != nil {
+		t.Fatalf("err = %v, want the new team's check to pass", err)
+	}
+	if got := d.cam(bundle).team; got != team {
+		t.Errorf("team %q, want %q kept", got, team)
+	}
+}
+
+// Checks and installs on different goroutines, for go test -race.
+func TestCheckKnownTeamRace(t *testing.T) {
+	d, f := newFakePhone(t)
+	d.noteInstall(bundle, "OTHER00000")
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 20; j++ {
+				d.checkKnownTeam(context.Background(), bundle, f.shims)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 20; j++ {
+				d.noteInstall(bundle, "OTHER00000")
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+// An app whose team matches none of the shim's copies, when loupe does not
+// know the team yet, can only be found out by launching it: the shim does not
+// load, the app is launched again once the container is found again, and the
+// answer is ErrShimNotLoaded with the app launched, never stopped.
+func TestPhoneCameraMissLeavesTheAppLaunched(t *testing.T) {
+	d, f := newFakePhone(t)
+	stageImage(t, d)
+	_, _, err := d.LaunchWithOptions(context.Background(), bundle, "", target.LaunchOptions{Args: []string{"--a"}})
+	if !errors.Is(err, ErrShimNotLoaded) {
+		t.Fatalf("err = %v, want ErrShimNotLoaded", err)
+	}
+	if len(f.argvs) != 2 || f.homes != 2 {
+		t.Fatalf("%d launches and %d container lookups, want 2 and 2: %v", len(f.argvs), f.homes, f.argvs)
+	}
+	for _, a := range f.argvs {
+		if !slices.Contains(a, "--a") || slices.Contains(a, "--console") {
+			t.Errorf("launch %v: want the app's own launch with its arguments", a)
+		}
 	}
 }

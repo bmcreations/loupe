@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -130,9 +131,11 @@ func loupecamPhoneShims(ctx context.Context) (phoneShims, error) {
 }
 
 // phoneShimsSigned is lib signed with each identity the keychain lists now.
-// The copies are reused while the list stays the same and signed again when
-// it changes, so a renewed certificate, or an identity added for another
-// team, works without restarting loupe.
+// The copies are reused while the list stays the same and every copy is still
+// on disk, and signed again when it changes or one is gone (a cleared cache
+// leaves the same content-hashed path to rebuild to), so a renewed
+// certificate, an identity added for another team, or a deleted copy works
+// without restarting loupe.
 func phoneShimsSigned(ctx context.Context, lib string) (phoneShims, error) {
 	ids, err := listIdentities(ctx)
 	if err != nil {
@@ -140,7 +143,7 @@ func phoneShimsSigned(ctx context.Context, lib string) (phoneShims, error) {
 	}
 	phoneShimMu.Lock()
 	defer phoneShimMu.Unlock()
-	if phoneShimAt.key == shimKey(lib, ids) && len(phoneShimAt.teams) > 0 {
+	if phoneShimAt.key == shimKey(lib, ids) && phoneShimAt.onDisk() {
 		return phoneShimAt, nil
 	}
 	shims, err := signPhoneShims(ctx, lib, ids)
@@ -149,6 +152,19 @@ func phoneShimsSigned(ctx context.Context, lib string) (phoneShims, error) {
 	}
 	phoneShimAt = shims
 	return shims, nil
+}
+
+// onDisk reports whether p has a copy and every copy still exists.
+func (p phoneShims) onDisk() bool {
+	if len(p.teams) == 0 {
+		return false
+	}
+	for _, f := range p.teams {
+		if _, err := os.Stat(f); err != nil {
+			return false
+		}
+	}
+	return true
 }
 
 // shimKey names lib signed with ids, in any order. copyShims compares it
@@ -161,37 +177,74 @@ func shimKey(lib string, ids []string) string {
 // team. No identity, or none that names a team, is ErrNoTeam: the request
 // can be fixed by adding one to the keychain. A copy codesign refuses is
 // ErrCameraShim, this Mac's failure.
+//
+// Each copy is signed under a temporary name and renamed into place, so a
+// copy at its final name is whole and signed, and nothing removes one: a
+// repeated identity or a second identity for a team removes its own
+// temporary file only.
 func signPhoneShims(ctx context.Context, lib string, ids []string) (phoneShims, error) {
 	if len(ids) == 0 {
 		return phoneShims{}, noIdentity("this Mac's keychain has no Apple Development identity to sign a library for the phone with")
 	}
+	raw, err := os.ReadFile(lib)
+	if err != nil {
+		return phoneShims{}, err
+	}
 	shims := phoneShims{key: shimKey(lib, ids), teams: map[string]string{}, ids: map[string]string{}}
 	base := strings.TrimSuffix(lib, ".dylib")
+	var seen []string
 	for _, id := range ids {
-		tmp := base + "-" + id[:8] + ".dylib"
-		raw, err := os.ReadFile(lib)
+		if slices.Contains(seen, id) {
+			continue
+		}
+		seen = append(seen, id)
+		tmp, err := signedTemp(ctx, lib, raw, id)
 		if err != nil {
 			return phoneShims{}, err
-		}
-		if err := os.WriteFile(tmp, raw, 0o755); err != nil {
-			return phoneShims{}, err
-		}
-		if b, err := codesignSign(ctx, id, tmp); err != nil {
-			os.Remove(tmp)
-			return phoneShims{}, fmt.Errorf("%w: sign with %s: %v: %s", target.ErrCameraShim, id[:8], err, strings.TrimSpace(string(b)))
 		}
 		team := codesignTeam(ctx, tmp)
 		if team == "" || shims.teams[team] != "" {
 			os.Remove(tmp)
 			continue
 		}
-		shims.teams[team] = tmp
+		final := base + "-" + id[:8] + ".dylib"
+		if err := os.Rename(tmp, final); err != nil {
+			os.Remove(tmp)
+			return phoneShims{}, err
+		}
+		shims.teams[team] = final
 		shims.ids[team] = id
 	}
 	if len(shims.teams) == 0 {
 		return phoneShims{}, noIdentity("no Apple Development identity in this Mac's keychain names a team to sign a library for the phone with")
 	}
 	return shims, nil
+}
+
+// signedTemp writes raw, lib's bytes, to a temporary file next to lib and
+// signs it with id. A failed write or signature removes the file.
+func signedTemp(ctx context.Context, lib string, raw []byte, id string) (string, error) {
+	f, err := os.CreateTemp(filepath.Dir(lib), "signing-")
+	if err != nil {
+		return "", err
+	}
+	tmp := f.Name()
+	_, err = f.Write(raw)
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = os.Chmod(tmp, 0o755)
+	}
+	if err != nil {
+		os.Remove(tmp)
+		return "", err
+	}
+	if b, err := codesignSign(ctx, id, tmp); err != nil {
+		os.Remove(tmp)
+		return "", fmt.Errorf("%w: sign with %s: %v: %s", target.ErrCameraShim, id[:8], err, strings.TrimSpace(string(b)))
+	}
+	return tmp, nil
 }
 
 // noIdentity is ErrNoTeam for a keychain with nothing to sign with, in its
@@ -246,7 +299,8 @@ func (d *Device) phoneHome(ctx context.Context, bundle string) (string, error) {
 		}
 		// The app is up and dyld has had its say without HOME.
 		if strings.Contains(l, "Waiting for the application to terminate") {
-			go func() { time.Sleep(consoleGrace); cancel() }()
+			grace := consoleGrace
+			go func() { time.Sleep(grace); cancel() }()
 		}
 		return true
 	}, "device", "process", "launch", "--device", d.device(), "--terminate-existing", "--console", bundle)
@@ -270,8 +324,16 @@ func (d *Device) phoneHome(ctx context.Context, bundle string) (string, error) {
 	return "", fmt.Errorf("devicectl launch %s: %s", bundle, strings.TrimSpace(said.String()))
 }
 
-// copyToApp copies a local file into bundle's data container at rel.
+// copyToApp copies a local file into bundle's data container at rel. A
+// source missing on this Mac fails here, before devicectl runs, so its
+// wording does not decide what the caller sees.
 func (d *Device) copyToApp(ctx context.Context, bundle, src, rel string) error {
+	if _, err := os.Stat(src); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("devicectl copy to %s: local file %s is missing", bundle, src)
+		}
+		return fmt.Errorf("devicectl copy to %s: local file %s: %v", bundle, src, err)
+	}
 	b, err := devicectl(ctx, nil, "device", "copy", "to",
 		"--device", d.device(), "--domain-type", "appDataContainer", "--domain-identifier", bundle,
 		"--source", src, "--destination", rel)

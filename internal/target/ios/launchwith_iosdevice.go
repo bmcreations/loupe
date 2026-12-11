@@ -174,7 +174,10 @@ func (d *Device) forgetApp(bundle string) {
 	d.camMu.Unlock()
 }
 
-// appHome is bundle's container, found once and then remembered.
+// appHome is bundle's container, found once and then remembered. Finding it
+// is a --terminate-existing launch, so a launch that copies files first does
+// that before it calls this. It leaves c.libs alone: home is empty only at
+// the start and after noteInstall or forgetApp, which clear libs themselves.
 func (d *Device) appHome(ctx context.Context, bundle string) (string, error) {
 	c := d.cam(bundle)
 	d.camMu.Lock()
@@ -188,13 +191,14 @@ func (d *Device) appHome(ctx context.Context, bundle string) (string, error) {
 		return "", err
 	}
 	d.camMu.Lock()
-	c.home, c.libs = h, ""
+	c.home = h
 	d.camMu.Unlock()
 	return h, nil
 }
 
 // copyShims copies every team's shim into bundle's container, unless this
-// build's copies are there already.
+// build's copies are there already. It does not need the container's path, so
+// it runs before appHome: a copy that fails then leaves the app running.
 func (d *Device) copyShims(ctx context.Context, bundle string, shims phoneShims) error {
 	c := d.cam(bundle)
 	d.camMu.Lock()
@@ -228,11 +232,11 @@ func (d *Device) appTeam(ctx context.Context, bundle string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	home, err := d.appHome(ctx, bundle)
-	if err != nil {
+	if err := d.copyShims(ctx, bundle, shims); err != nil {
 		return "", err
 	}
-	if err := d.copyShims(ctx, bundle, shims); err != nil {
+	home, err := d.appHome(ctx, bundle)
+	if err != nil {
 		return "", err
 	}
 	team, err = d.probeTeam(ctx, bundle, home, shims)
@@ -280,7 +284,8 @@ func (d *Device) probeTeam(ctx context.Context, bundle, home string, shims phone
 		}
 		if strings.Contains(l, "Waiting for the application to terminate") {
 			waited = true
-			go func() { time.Sleep(consoleGrace); cancel() }()
+			grace := consoleGrace
+			go func() { time.Sleep(grace); cancel() }()
 		}
 		return true
 	}, "device", "process", "launch", "--device", d.device(), "--terminate-existing", "--console", bundle)
@@ -312,6 +317,20 @@ func (d *Device) appURL(ctx context.Context, bundle string) (string, error) {
 	if u != "" {
 		return u, nil
 	}
+	u, err := d.findAppURL(ctx, bundle)
+	if err != nil {
+		return "", err
+	}
+	d.camMu.Lock()
+	c.url = u
+	d.camMu.Unlock()
+	return u, nil
+}
+
+// findAppURL is bundle's URL from the phone's app list, asked every time:
+// ErrNotDevSigned for an app only the default list has, and ErrAppNotInstalled
+// for one in neither. It starts and stops nothing.
+func (d *Device) findAppURL(ctx context.Context, bundle string) (string, error) {
 	u, err := d.listedAppURL(ctx, bundle)
 	if err != nil {
 		return "", err
@@ -326,9 +345,6 @@ func (d *Device) appURL(ctx context.Context, bundle string) (string, error) {
 		}
 		return "", fmt.Errorf("%w: %s", target.ErrAppNotInstalled, bundle)
 	}
-	d.camMu.Lock()
-	c.url = u
-	d.camMu.Unlock()
 	return u, nil
 }
 
@@ -532,12 +548,96 @@ func (d *Device) appLaunchRetry(ctx context.Context, bundle string, l phoneLaunc
 	return d.appLaunch(ctx, bundle, l)
 }
 
+// copyCamera puts the camera shim's copies and the staged image into
+// bundle's container. A copy that fails says why: when the container is not
+// known yet, the app list tells an app the phone will not take the shim in
+// (ErrNotDevSigned) or one that is not installed (ErrAppNotInstalled), from
+// no launch, so a running app stays as it was. Any other failure is the
+// copy's own.
+func (d *Device) copyCamera(ctx context.Context, bundle string, l phoneLaunch) error {
+	err := d.copyShims(ctx, bundle, l.shims)
+	if err == nil {
+		err = d.copyToApp(ctx, bundle, l.camera, phoneCameraFile)
+	}
+	if err == nil {
+		return nil
+	}
+	if _, aerr := d.appURL(ctx, bundle); errors.Is(aerr, ErrNotDevSigned) || errors.Is(aerr, target.ErrAppNotInstalled) {
+		return aerr
+	}
+	return err
+}
+
+// checkKnownTeam refuses, before anything stops the app, a camera launch of
+// an app whose team loupe already knows (from its own install or an earlier
+// probe) and has no signed shim copy for. devicectl cannot name an app's
+// team, so an app loupe knows nothing about is found out by launching it.
+//
+// The refusal repeats until the app changes, since the next call that found
+// the team again would launch the app. What says it changed is the phone's app
+// list, which reads without launching: a bundle URL that moved since the last
+// refusal is a reinstall, so the team is dropped and found again; an app no
+// longer listed is ErrAppNotInstalled (or ErrNotDevSigned), and its team is
+// dropped too. The first refusal after loupe's own install has no URL to
+// compare yet and records one, so an Xcode install between loupe's and that
+// refusal is not seen: install again through loupe.
+func (d *Device) checkKnownTeam(ctx context.Context, bundle string, shims phoneShims) error {
+	c := d.cam(bundle)
+	for {
+		d.camMu.Lock()
+		team := c.team
+		d.camMu.Unlock()
+		if team == "" || shims.teams[team] != "" {
+			return nil
+		}
+		url, lerr := d.findAppURL(ctx, bundle)
+		// Read, decide and clear under one lock, against the team that was
+		// checked: an install through loupe that landed during the listing
+		// recorded a newer team, which is checked in its turn rather than
+		// wiped.
+		d.camMu.Lock()
+		if c.team != team {
+			d.camMu.Unlock()
+			continue
+		}
+		switch {
+		case lerr != nil:
+			if errors.Is(lerr, target.ErrAppNotInstalled) || errors.Is(lerr, ErrNotDevSigned) {
+				c.team, c.home, c.libs, c.url = "", "", "", ""
+			}
+			d.camMu.Unlock()
+			return lerr
+		case c.url != "" && c.url != url:
+			c.team, c.home, c.libs, c.url = "", "", "", url
+			d.camMu.Unlock()
+			return nil
+		}
+		c.url = url
+		d.camMu.Unlock()
+		return fmt.Errorf("%s: %w (team %s, copies for %s)", bundle, ErrNoTeam, team, strings.Join(shims.sortedTeams(), ", "))
+	}
+}
+
 // appLaunch is one launch of bundle with l: the camera shim's copies and
-// image and each extension's files go into the container, the markers are
-// emptied, the app is (re)launched with the environment, and the markers
-// are read back.
+// image go into the container, then each extension's files, the markers are
+// emptied, the app is (re)launched with the environment, and the markers are
+// read back.
+//
+// Finding the container is a --terminate-existing launch, and so is the real
+// one, so the camera files are copied before the container is found: devicectl
+// copies into an app by its bundle ID, and a copy that fails then returns
+// before anything stops a running app. The extensions' files wait for the
+// container (a Mach-O among them needs the team, found by a launch).
 func (d *Device) appLaunch(ctx context.Context, bundle string, l phoneLaunch) (phoneLaunched, error) {
 	r := phoneLaunched{loaded: make([]*bool, len(l.exts))}
+	if l.camera != "" {
+		if err := d.checkKnownTeam(ctx, bundle, l.shims); err != nil {
+			return r, err
+		}
+		if err := d.copyCamera(ctx, bundle, l); err != nil {
+			return r, err
+		}
+	}
 	// Finding the container is a launch of its own, so a launch with
 	// nothing to put in it skips it.
 	home := ""
@@ -551,12 +651,6 @@ func (d *Device) appLaunch(ctx context.Context, bundle string, l phoneLaunch) (p
 	cameraFile := ""
 	markers := []string{}
 	if l.camera != "" {
-		if err := d.copyShims(ctx, bundle, l.shims); err != nil {
-			return r, err
-		}
-		if err := d.copyToApp(ctx, bundle, l.camera, phoneCameraFile); err != nil {
-			return r, err
-		}
 		shims, cameraFile = l.shims.paths(home), phoneCameraFile
 		markers = append(markers, phoneCameraMarker)
 	}
@@ -610,6 +704,15 @@ func (d *Device) appLaunch(ctx context.Context, bundle string, l phoneLaunch) (p
 		args = append(append(args, "--"), l.args...)
 	}
 	out, err := devicectl(ctx, env, args...)
+	if err != nil && launchRaced(out) {
+		// Same arguments and environment: nothing about the launch changed.
+		time.Sleep(launchRaceRetry)
+		out, err = devicectl(ctx, env, args...)
+		if err != nil && launchRaced(out) {
+			return r, fmt.Errorf("devicectl launch %s: %w: %s (the app may be quitting as it starts: see /api/crashes)",
+				bundle, err, strings.TrimSpace(string(out)))
+		}
+	}
 	if err != nil {
 		if devicectlNotInstalled(out) {
 			return r, fmt.Errorf("%w: %s", target.ErrAppNotInstalled, bundle)
@@ -635,6 +738,20 @@ func (d *Device) appLaunch(ctx context.Context, bundle string, l phoneLaunch) (p
 		}
 	}
 	return r, nil
+}
+
+// launchRaceRetry is how long appLaunch waits before launching again after
+// devicectl answered CoreDeviceError 10004. A var so tests do not wait.
+var launchRaceRetry = 500 * time.Millisecond
+
+// launchRaced reports whether out is devicectl's CoreDeviceError 10004, "The
+// process identifier of the launched application could not be determined. It
+// may have already terminated." On a phone it was the answer to the first
+// launch after loupe found the app's container with a console launch it then
+// killed: the launch failed about 0.2s in, and the same launch a moment later
+// went through. An app that quits as it starts gets the same answer.
+func launchRaced(out []byte) bool {
+	return bytes.Contains(out, []byte("CoreDeviceError error 10004"))
 }
 
 // markerRetry is how long markerHolds waits before reading an empty marker

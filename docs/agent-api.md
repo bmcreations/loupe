@@ -376,8 +376,8 @@ the launcher activity is used. On a simulator `package` is the bundle ID and
 | 404 | `notInstalled` | The package is not on the device. |
 | 422 | `noLaunchActivity` | Installed, with no launcher activity. |
 | 404 | `noSuchActivity` | The named activity does not exist. |
-| 422 | `noCameraShim` | A camera image is staged and the app could not load the camera shim (see Camera). On a physical iPhone this includes a Mac with no Apple Development identity for the app's team, or none at all. |
-| 502 | | Any other failure. A shim that could not be built, or that codesign refused to sign, has an error starting "camera shim:". |
+| 422 | `noCameraShim` | A camera image is staged and the app could not load the camera shim (see Camera). On a physical iPhone this includes a Mac with no Apple Development identity for the app's team, or none at all, and an App Store or other build that is not development-signed. A failed copy of the shim or image into a development-signed app answers with the copy's error instead, and the app keeps running. A team loupe already knows (it installed the app, or probed it before) with no shim copy for it is refused before the app is touched, on every call until the app's bundle URL in the phone's app list moves (a reinstall) or the app leaves the list (404 `notInstalled` instead). Otherwise a mismatch can only be found by launching: the app has been restarted up to four times (two container lookups, two launches; fewer when the container is known, more when a launch answers 10004 and is retried) when this comes back, and is left running without the shim. |
+| 502 | | Any other failure. On a physical iPhone, devicectl's CoreDeviceError 10004 on a launch with `args`, `env`, extensions or a staged image is tried once more with the same arguments before it is a 502. A shim that could not be built, or that codesign refused to sign, has an error starting "camera shim:". |
 
 A 200 carries `pid`, the app's process ID on the target, when the target can
 tell it: from `simctl launch` on a simulator, from `pidof` straight after the
@@ -884,7 +884,12 @@ shim see black, clears the simulator's environment, and makes later launches pla
 dyld ignores the launch environment in an App Store, TestFlight or enterprise
 build. The app must be signed by a team this Mac has an Apple Development
 identity for, which holds when it was built and installed from this Mac. The
-phone must be unlocked. Otherwise `launch` answers 422 `noCameraShim`. Each
+phone must be unlocked. Otherwise `launch` answers 422 `noCameraShim`, except
+that an ad hoc or enterprise build whose first copy into the app fails answers
+that copy's error and keeps running. A launch copies the shim and the image
+into the app before it restarts it, so a launch that cannot copy them leaves a
+running app as it was. Signed copies that are gone from the Mac's cache are
+signed again on the next camera call or launch, with no restart. Each
 devicectl call takes 1 to 5 seconds, and a launch has a 2 minute budget while
 an image is staged.
 
