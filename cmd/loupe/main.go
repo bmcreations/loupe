@@ -778,9 +778,16 @@ func main() {
 		credStore, _ = cloud.NewCredStore("")
 	}
 	api.SetCloudRegistry(cloudReg)
-	// credStore is handed to each registry-based cloud provider as it is added;
-	// none is registered yet beyond Firebase and Revyl below.
-	_ = credStore
+	// Providers that self-register from cmd/loupe/cloud_*.go (addCloudProvider).
+	// Firebase and Revyl are wired below and run their own Watch loops.
+	registerCloudProviders(ctx, cloudReg, cloudDeps{
+		Dir:        cloudDir,
+		Creds:      credStore,
+		Register:   mgr.Register,
+		Unregister: mgr.UnregisterAs,
+		Presence:   mgr.Presence,
+		Trace:      tracer.Record,
+	})
 	// Firebase remote devices, reserved through the same CLI. Independent of
 	// where AVDs live. Whatever a previous run left reserved is released now.
 	// The CLI is looked up per call: one installed later needs no restart.
