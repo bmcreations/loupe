@@ -515,13 +515,7 @@ func (a firebaseCloudAdapter) Start(_ context.Context, req cloud.StartRequest) (
 }
 
 func (a firebaseCloudAdapter) Stop(_ context.Context, keyOrTarget string) ([]cloud.Session, error) {
-	key := keyOrTarget
-	for _, r := range a.rd.List() {
-		if r.Target != "" && r.Target == keyOrTarget {
-			key = r.Key
-			break
-		}
-	}
+	key := firebaseStopKey(a.rd.List(), keyOrTarget)
 	if err := a.rd.Release(key); err != nil {
 		switch {
 		case errors.Is(err, errNoReservation):
@@ -533,6 +527,30 @@ func (a firebaseCloudAdapter) Stop(_ context.Context, keyOrTarget string) ([]clo
 		}
 	}
 	return firebaseSessions(a.rd.List()), nil
+}
+
+// firebaseStopKey resolves a stop by key or by serial. Ended rows keep their
+// serial, and adb reuses ports, so a serial can match an old ended row as
+// well as the live one: a live row (reserving, active or releasing) wins, and
+// an ended row is used only when nothing live has that serial.
+func firebaseStopKey(rows []RemoteReservation, keyOrTarget string) string {
+	ended := ""
+	for _, r := range rows {
+		if r.Target == "" || r.Target != keyOrTarget {
+			continue
+		}
+		switch r.State {
+		case remoteReserving, remoteActive, remoteReleasing:
+			return r.Key
+		}
+		if ended == "" {
+			ended = r.Key
+		}
+	}
+	if ended != "" {
+		return ended
+	}
+	return keyOrTarget
 }
 
 func (a firebaseCloudAdapter) Extend(_ context.Context, req cloud.ExtendRequest) ([]cloud.Session, error) {
