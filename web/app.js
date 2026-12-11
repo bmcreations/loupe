@@ -16,8 +16,8 @@ import { model as paneHeaderModel, mount as mountPaneHeader } from './paneheader
 import { showToast } from './toast.js';
 import { createRotator, closedExhausted, MSG_ROTATE } from './rotate.js';
 import {
-  contentTurnFor, frameNeedsRecheck, frameSuitsStream, frameWantedFrom, orientationOf, turnedArt,
-  turnedBox, turnedPlacement, turnPoint, unturnPoint, unturnVector,
+  answerOrder, contentTurnFor, frameNeedsRecheck, frameSuitsStream, frameWantedFrom, orientationOf,
+  turnedArt, turnedBox, turnedPlacement, turnPoint, unturnPoint, unturnVector, withTimeout,
 } from './orientation.js';
 import { fitStage, placeArt, gridCells } from './layout.js';
 import { mount as mountSheet, HARDWARE_KEYS } from './sheet.js';
@@ -1569,16 +1569,31 @@ function paintConnection() {
 // ---------------------------------------------------------------------------
 // Device frame
 // ---------------------------------------------------------------------------
-// Off by default and behind the toggle, because a bezel costs about 10% of
-// each axis and trap 18 was the device screen not fitting on iOS to begin
-// with. It is also strictly decoration: nothing about input or decode reads
-// any of this.
+// On by default (frameWantedFrom) and behind the toggle, which turns it off
+// for anyone short of room: a bezel costs about 10% of each axis, and trap 18
+// was the device screen not fitting on iOS to begin with. The art is
+// decoration; the one thing input reads from /api/frame is a simulator's
+// contentRotation, which turns the pointer mapping.
+
+// How long one /api/frame may take before it is given up on. It is one
+// dumpsys or one simcap orient get, well under a second when it answers.
+const FRAME_TIMEOUT_MS = 5000;
 
 async function loadFrame(targetId) {
-  const res = await fetch(`/api/frame?target=${encodeURIComponent(targetId || '')}`);
-  if (!res.ok) throw new Error(`frame: ${res.status}`);
-  return res.json();
+  return withTimeout(async (signal) => {
+    const res = await fetch(`/api/frame?target=${encodeURIComponent(targetId || '')}`, { signal });
+    if (!res.ok) throw new Error(`frame: ${res.status}`);
+    return res.json();
+  }, FRAME_TIMEOUT_MS);
 }
+
+// frameAsk numbers an /api/frame ask on pane p, so its answer can be checked
+// with frameAnswerFresh before it is drawn (answerOrder).
+function frameAsk(p) {
+  if (!p.frameAnswers) p.frameAnswers = answerOrder();
+  return p.frameAnswers.issue();
+}
+const frameAnswerFresh = (p, n) => p.frameAnswers.take(n);
 
 // showFrameParts is the one place the bezel is shown or hidden, because
 // fitScreen decides that per frame now: applyFrame loads the art, and whether
@@ -1651,11 +1666,13 @@ async function refreshFrame(p, tries = 0) {
   if (p.frame && p.frameFor === shape(p.targetId, e.canvas.width, e.canvas.height)) return;
 
   const want = p.targetId;
+  const n = frameAsk(p);
   try {
     const frame = await loadFrame(want);
     // The target can change while the fetch is in flight, and drawing a
     // Pixel's bezel around an Acme One is worse than drawing none.
     if (!state.frameWanted || p.targetId !== want) return;
+    if (!frameAnswerFresh(p, n)) return;
     p.frameFor = shape(want, frame.display.width, frame.display.height);
     applyFrame(p, frame);
     report({ event: 'frame', source: frame.source, w: frame.width, h: frame.height, rotation: frame.rotation || 0 });
@@ -1667,6 +1684,8 @@ async function refreshFrame(p, tries = 0) {
     // Synthetic has no device behind it and answers 501, which is the ordinary
     // case rather than a failure worth an overlay.
     report({ event: 'frame-unavailable', err: String((err && err.message) || err) });
+    // A later ask already drew its answer: this failure is older than it.
+    if (!frameAnswerFresh(p, n)) return;
     p.frameFor = null;
     clearFrame(p);
   }
@@ -1701,6 +1720,7 @@ async function recheckFrame(p) {
   if (!frameNeedsRecheck(p.frame, e.canvas.width, e.canvas.height)) return;
   const want = p.targetId;
   const had = p.frame;
+  const n = frameAsk(p);
   p.frameRecheckBusy = true;
   try {
     const frame = await loadFrame(want);
@@ -1710,6 +1730,7 @@ async function recheckFrame(p) {
     // that answer here left the inner panel with no bezel, for good: an
     // unsuited frame is not rechecked.
     if (!frameSuitsStream(frame, e.canvas.width, e.canvas.height)) return;
+    if (!frameAnswerFresh(p, n)) return;
     p.frameFor = frameShape(want, frame.display.width, frame.display.height);
     applyFrame(p, frame);
     report({ event: 'frame', source: frame.source, w: frame.width, h: frame.height, rotation: frame.rotation || 0, via: 'recheck' });
@@ -1738,9 +1759,10 @@ function setContentTurn(p, q) {
 async function refreshTurn(p) {
   const want = p.targetId;
   if (!isSim(want)) { setContentTurn(p, 0); return; }
+  const n = frameAsk(p);
   try {
     const frame = await loadFrame(want);
-    if (p.targetId !== want) return;
+    if (p.targetId !== want || !frameAnswerFresh(p, n)) return;
     setContentTurn(p, contentTurnFor(frame, want));
   } catch (_) {}
 }
@@ -1759,14 +1781,20 @@ function onRotateEvent(p, ev) {
 // (Simulator.app's own rotate), which publishes nothing. One /api/frame every
 // few seconds per visible simulator pane; a failed ask keeps the turn drawn.
 async function recheckTurn(p) {
-  if (p.turnRecheckBusy || document.hidden || !isSim(p.targetId)) return;
+  if (document.hidden || !isSim(p.targetId)) return;
   const want = p.targetId;
-  p.turnRecheckBusy = true;
+  // Busy per target: an ask still out for the simulator this pane showed
+  // before does not hold back the one it shows now. loadFrame gives up after
+  // FRAME_TIMEOUT_MS, so a hung ask holds its own target back no longer.
+  if (p.turnRecheckFor === want) return;
+  p.turnRecheckFor = want;
+  const n = frameAsk(p);
   try {
     const frame = await loadFrame(want);
     if (p.targetId !== want) return;
     const q = contentTurnFor(frame, want);
     if (q === (p.contentTurn || 0)) return;
+    if (!frameAnswerFresh(p, n)) return;
     if (state.frameWanted && frameSuitsStream(frame, p.els.canvas.width, p.els.canvas.height)) {
       p.frameFor = frameShape(want, frame.display.width, frame.display.height);
       applyFrame(p, frame);
@@ -1776,7 +1804,7 @@ async function recheckTurn(p) {
     }
   } catch (_) {
   } finally {
-    p.turnRecheckBusy = false;
+    if (p.turnRecheckFor === want) p.turnRecheckFor = null;
   }
 }
 
@@ -2203,8 +2231,8 @@ async function takeScreenshot() {
 // bare {"action":"rotate"} is not the stale request the plan wrote it as; it
 // is the one request that cannot be wrong about the current orientation. The
 // client has no better source: frame.rotation (handled above) only exists
-// while the device frame is fetched, and the frame is off by default (trap
-// 18's cost), so a client-side "current + 1" would silently guess whenever
+// while the device frame is fetched, and the toggle can turn the frame off
+// (trap 18's cost), so a client-side "current + 1" would silently guess whenever
 // nothing had turned the frame on. Letting the server -- which asked the
 // device -- own that read is the "no guessing" the task asked for, not a
 // gap in it.

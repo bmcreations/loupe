@@ -183,3 +183,37 @@ export function turnedPlacement(q, boxW, boxH, left, top, inner = '') {
   const outer = turnedArt(q, boxW, boxH).transform;
   return [outer, `translate(${left}px, ${top}px)`, inner].filter(Boolean).join(' ');
 }
+
+// answerOrder keeps a pane's /api/frame answers from going back in time. The
+// first load, a rotate event, the 3s frame recheck and the 3s turn recheck
+// all ask /api/frame on their own, and their answers can come back in any
+// order: a poll sent before a rotate, answering after the rotate's refresh
+// was drawn, would put the old turn and the old pointer mapping back. Each
+// ask takes a number from issue(); take(n) says whether its answer may be
+// drawn, which it may unless an answer to a later ask was drawn already. A
+// later ask that fails or is dropped does not hold an earlier answer back.
+export function answerOrder() {
+  let issued = 0;
+  let drawn = 0;
+  return {
+    issue: () => ++issued,
+    take(n) {
+      if (n <= drawn) return false;
+      drawn = n;
+      return true;
+    },
+  };
+}
+
+// withTimeout runs run(signal) and aborts it after ms, so a fetch that never
+// answers rejects instead of holding a busy flag set for good. The timer is
+// cleared however run ends.
+export async function withTimeout(run, ms) {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(new Error(`timed out after ${ms}ms`)), ms);
+  try {
+    return await run(ctl.signal);
+  } finally {
+    clearTimeout(timer);
+  }
+}

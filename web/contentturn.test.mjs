@@ -11,7 +11,8 @@
 import assert from 'node:assert/strict';
 
 const {
-  contentTurnFor, turnPoint, unturnPoint, unturnVector, turnedBox, turnedPlacement, turnedArt,
+  answerOrder, contentTurnFor, turnPoint, unturnPoint, unturnVector, turnedBox, turnedPlacement,
+  turnedArt, withTimeout,
 } = await import('./orientation.js');
 
 let failures = 0;
@@ -200,6 +201,69 @@ test('an Android target maps the pointer exactly as before', () => {
   const q = contentTurnFor({ contentRotation: 1, rotation: 1 }, 'emulator-5554');
   for (const [x, y] of samples) close(unturnPoint(q, x, y), [x, y]);
   assert.deepEqual(unturnVector(q, 0.5, -1), [0.5, -1]);
+});
+
+// The race the guard is for: a 3s poll asked before a rotate, the rotate's
+// refresh asked after it and drawn first, then the poll's answer arriving with
+// the old turn. It must not be drawn.
+test('answerOrder drops an answer older than one already drawn', () => {
+  const o = answerOrder();
+  const poll = o.issue();
+  const rotate = o.issue();
+  assert.equal(o.take(rotate), true);
+  assert.equal(o.take(poll), false);
+});
+
+test('answerOrder draws answers that arrive in the order they were asked', () => {
+  const o = answerOrder();
+  const a = o.issue();
+  const b = o.issue();
+  assert.equal(o.take(a), true);
+  assert.equal(o.take(b), true);
+});
+
+test('answerOrder: a later ask that never answers does not hold an earlier one back', () => {
+  const o = answerOrder();
+  const a = o.issue();
+  o.issue(); // fails, or is dropped for another reason: never taken
+  assert.equal(o.take(a), true);
+});
+
+test('answerOrder: one answer is drawn once', () => {
+  const o = answerOrder();
+  const a = o.issue();
+  assert.equal(o.take(a), true);
+  assert.equal(o.take(a), false);
+});
+
+// Async: withTimeout is what lets a recheck's busy flag clear when the server
+// never answers.
+async function atest(name, fn) {
+  try { await fn(); console.log(`  PASS ${name}`); }
+  catch (err) { failures++; console.log(`  FAIL ${name}\n        ${err.message}`); }
+}
+
+// A fetch stand-in that answers only when aborted, the way a hung /api/frame
+// does with an AbortSignal.
+const hang = (signal) => new Promise((_, reject) => {
+  signal.addEventListener('abort', () => reject(signal.reason));
+});
+
+await atest('withTimeout rejects a run that never answers, by aborting its signal', async () => {
+  const t0 = Date.now();
+  await assert.rejects(withTimeout(hang, 30), /timed out after 30ms/);
+  assert.ok(Date.now() - t0 < 1000);
+});
+
+await atest('withTimeout returns an answer that comes in time, and leaves the signal unaborted', async () => {
+  let seen;
+  const v = await withTimeout(async (signal) => { seen = signal; return 7; }, 1000);
+  assert.equal(v, 7);
+  assert.equal(seen.aborted, false);
+});
+
+await atest('withTimeout passes a run\'s own error through', async () => {
+  await assert.rejects(withTimeout(async () => { throw new Error('frame: 501'); }, 1000), /frame: 501/);
 });
 
 console.log(failures ? `\n${failures} failing` : '\nall passing');

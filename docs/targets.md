@@ -808,5 +808,6 @@ answers 501, as synthetic does.
   it there: an Android picture already follows the display's turn, and the
   bezel turns by `rotation`.
 - The art is cached and ETagged. It is about 230KB for a Pixel.
-- The frame is **off by default in the client**. It costs about a tenth of each
-  axis of the screen.
+- The frame is **on by default in the client** (`frameWantedFrom`). The
+  toggle turns it off and keeps that in `loupe.frame`. It costs about a tenth
+  of each axis of the screen.
