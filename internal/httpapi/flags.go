@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -307,6 +308,10 @@ type flagStore struct {
 	flags      []*storedFlag // oldest first
 	changed    chan struct{} // closed and replaced on every change
 	listeners  map[string]*flagListener
+	// waiters counts the calls in wait that hold the change channel, so a
+	// test knows a long poll will hear the next change before it acts,
+	// instead of sleeping and hoping.
+	waiters atomic.Int32
 }
 
 func newFlagStore() *flagStore {
@@ -605,9 +610,17 @@ func (st *flagStore) list(after uint64, targetID string) FlagsResponse {
 
 // wait blocks until a flag is revised after after, or ctx ends.
 func (st *flagStore) wait(ctx context.Context, after uint64, targetID string) (FlagsResponse, error) {
+	counted := false
 	for {
 		st.mu.Lock()
 		ch := st.changed
+		if !counted {
+			// Counted with the change channel in hand, under mu, so a
+			// caller that sees the count knows a later change wakes this wait.
+			counted = true
+			st.waiters.Add(1)
+			defer st.waiters.Add(-1)
+		}
 		st.mu.Unlock()
 		if resp := st.list(after, targetID); len(resp.Flags) > 0 {
 			return resp, nil

@@ -375,6 +375,10 @@ func TestDeletingAFlagLeavesAnotherTargetsInterrupt(t *testing.T) {
 func TestDeleteFlagDoesNotWakeOrFeedAWaiter(t *testing.T) {
 	s, _ := newFlagServer(t)
 	serveOn(s, http.MethodPost, "/api/flags?target=dev1", `{"note":"old"}`, nil)
+	// The post answers before the screen capture lands, and the capture
+	// revises the flag again. Wait for it, or it can land after the snapshot
+	// below and answer the waiter with the old flag.
+	s.flags.awaitStart(context.Background(), 1, 5*time.Second)
 	var list FlagsResponse
 	json.Unmarshal(serveOn(s, http.MethodGet, "/api/flags", "", nil).Body.Bytes(), &list)
 
@@ -385,21 +389,52 @@ func TestDeleteFlagDoesNotWakeOrFeedAWaiter(t *testing.T) {
 		json.Unmarshal(w.Body.Bytes(), &got)
 		done <- got
 	}()
-	time.Sleep(50 * time.Millisecond)
+	// Delete only once the long poll is waiting, so the delete lands on a
+	// live waiter rather than before it starts.
+	deadline := time.Now().Add(5 * time.Second)
+	for s.flags.waiters.Load() < 1 {
+		if time.Now().After(deadline) {
+			t.Fatal("the long poll never registered as a waiter")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	s.flags.mu.Lock()
+	before := s.flags.changed
+	s.flags.mu.Unlock()
 	deleteFlags(t, s, "?id=1", http.StatusOK)
+	// A woken waiter loops straight back into waiting on the replacement
+	// channel, so neither the waiter count nor done shows a wake. The change
+	// channel does: a delete that woke the waiter closed it and swapped in a
+	// new one. The waiter is parked on that channel, so while it is still
+	// open and still current, nothing woke it, and a wake that did not close
+	// it could not have reached the waiter at all.
+	s.flags.mu.Lock()
+	after := s.flags.changed
+	s.flags.mu.Unlock()
+	if after != before {
+		t.Fatal("delete replaced the change channel, which wakes every waiter")
+	}
+	select {
+	case <-before:
+		t.Fatal("delete closed the change channel, which wakes every waiter")
+	default:
+	}
+	if n := s.flags.waiters.Load(); n != 1 {
+		t.Fatalf("waiters after the delete = %d, want the long poll still waiting", n)
+	}
 	select {
 	case got := <-done:
-		t.Fatalf("a delete answered the waiter with %+v", got)
-	case <-time.After(150 * time.Millisecond):
+		t.Fatalf("waiter answered %+v on a delete, want it still blocked", got)
+	default:
 	}
-	// The waiter is still live, and hears only the next new flag.
+	// The new flag's answer is the first the waiter gives.
 	serveOn(s, http.MethodPost, "/api/flags?target=dev1", `{"note":"new"}`, nil)
 	select {
 	case got := <-done:
 		if len(got.Flags) != 1 || got.Flags[0].Note != "new" {
 			t.Errorf("waiter got %+v, want only the new flag", got)
 		}
-	case <-time.After(3 * time.Second):
+	case <-time.After(5 * time.Second):
 		t.Fatal("the waiter did not wake on a new flag after a delete")
 	}
 }
