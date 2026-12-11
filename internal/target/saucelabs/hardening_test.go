@@ -150,3 +150,151 @@ func TestConnectEnvDropsUnrelatedVars(t *testing.T) {
 		t.Fatalf("env = %v", gotEnv)
 	}
 }
+
+// A session that exists upstream must reach the manager for release even when
+// an optional field in the create response does not decode.
+func TestReserveRecordsIDBeforeDecodingOptionalFields(t *testing.T) {
+	cs := newTestCredStore(t)
+	_ = cs.Set(ProviderID, cloud.Credentials{Username: "u", AccessKey: "k", Region: "us-west-1"})
+	var deleted atomic.Bool
+	drv := NewDriver(Config{
+		Creds: cs, Getenv: mapGetenv(nil), PollInterval: time.Millisecond,
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.Method == http.MethodDelete {
+				deleted.Store(r.URL.Path == "/v1/rdc/sessions/sess-7")
+				return jsonResponse(http.StatusNoContent, ""), nil
+			}
+			// expiresAt is a number, which the typed decode rejects.
+			return jsonResponse(http.StatusCreated, `{"id":"sess-7","state":"ACTIVE","expiresAt":1893456000}`), nil
+		}),
+	})
+	var recorded []string
+	ctx := cloud.WithReservationRecorder(context.Background(), func(r cloud.TunnelReservation) error {
+		recorded = append(recorded, r.SessionID)
+		return nil
+	})
+	res, err := drv.Reserve(ctx, cloud.StartRequest{Model: "Pixel 9"})
+	if err == nil {
+		t.Fatal("Reserve succeeded, want a decode error")
+	}
+	if !errors.Is(err, cloud.ErrUpstream) {
+		t.Fatalf("err = %v, want ErrUpstream", err)
+	}
+	if res.SessionID != "sess-7" {
+		t.Fatalf("returned session id %q, want sess-7", res.SessionID)
+	}
+	if len(recorded) != 1 || recorded[0] != "sess-7" {
+		t.Fatalf("recorded = %v, want [sess-7]", recorded)
+	}
+	if !deleted.Load() {
+		t.Fatal("expected a best-effort DELETE of the created session")
+	}
+}
+
+func TestReserveWithoutValidIDRecordsNothing(t *testing.T) {
+	for name, body := range map[string]string{
+		"missing id": `{"state":"ACTIVE"}`,
+		"numeric id": `{"id":42}`,
+		"bad id":     `{"id":"a/b"}`,
+		"not json":   `{nope`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			cs := newTestCredStore(t)
+			_ = cs.Set(ProviderID, cloud.Credentials{Username: "u", AccessKey: "k"})
+			drv := NewDriver(Config{
+				Creds: cs, Getenv: mapGetenv(nil),
+				Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+					return jsonResponse(http.StatusCreated, body), nil
+				}),
+			})
+			called := false
+			ctx := cloud.WithReservationRecorder(context.Background(), func(cloud.TunnelReservation) error {
+				called = true
+				return nil
+			})
+			res, err := drv.Reserve(ctx, cloud.StartRequest{})
+			if err == nil || res.SessionID != "" || called {
+				t.Fatalf("res=%+v err=%v recorded=%v, want error with no reservation", res, err, called)
+			}
+		})
+	}
+}
+
+func TestPreflight(t *testing.T) {
+	withCLI := func(string) string { return "/usr/local/bin/access-api-connect" }
+	noCLI := func(string) string { return "" }
+	signedIn := func(t *testing.T) *cloud.CredStore {
+		cs := newTestCredStore(t)
+		_ = cs.Set(ProviderID, cloud.Credentials{Username: "u", AccessKey: "k", Region: "us-west-1"})
+		return cs
+	}
+	var calls atomic.Int32
+	transport := roundTripFunc(func(*http.Request) (*http.Response, error) {
+		calls.Add(1)
+		return jsonResponse(http.StatusOK, `{}`), nil
+	})
+	cases := []struct {
+		name  string
+		creds func(*testing.T) *cloud.CredStore
+		cli   func(string) string
+		req   cloud.StartRequest
+		want  error
+	}{
+		{"ok", signedIn, withCLI, cloud.StartRequest{Model: "Pixel 9"}, nil},
+		{"ok with scope", signedIn, withCLI, cloud.StartRequest{Scope: "eu-central-1"}, nil},
+		{"cli missing", signedIn, noCLI, cloud.StartRequest{}, cloud.ErrNotInstalled},
+		{"not signed in", newTestCredStore, withCLI, cloud.StartRequest{}, cloud.ErrNotSignedIn},
+		{"ios platform", signedIn, withCLI, cloud.StartRequest{Platform: "ios"}, cloud.ErrBadRequest},
+		{"bad scope", signedIn, withCLI, cloud.StartRequest{Scope: "mars-1"}, cloud.ErrBadRequest},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			drv := NewDriver(Config{Creds: tc.creds(t), Getenv: mapGetenv(nil), FindCLI: tc.cli, Transport: transport})
+			err := drv.Preflight(context.Background(), tc.req)
+			if tc.want == nil {
+				if err != nil {
+					t.Fatalf("Preflight: %v", err)
+				}
+				return
+			}
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("Preflight err = %v, want %v", err, tc.want)
+			}
+		})
+	}
+	if n := calls.Load(); n != 0 {
+		t.Fatalf("Preflight made %d HTTP calls, want 0 (it must not reserve)", n)
+	}
+}
+
+// Through the manager, a failed preflight is returned from Start before any
+// row exists and before any session is created.
+func TestManagerStartRunsPreflightBeforeReserving(t *testing.T) {
+	var posts atomic.Int32
+	cs := newTestCredStore(t)
+	_ = cs.Set(ProviderID, cloud.Credentials{Username: "u", AccessKey: "k"})
+	m, err := NewProvider(Config{
+		Creds: cs, Getenv: mapGetenv(nil),
+		StatePath: t.TempDir() + "/state.json",
+		FindCLI:   func(string) string { return "" },
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.Method == http.MethodPost {
+				posts.Add(1)
+			}
+			return jsonResponse(http.StatusCreated, `{"id":"s","state":"ACTIVE"}`), nil
+		}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = m.Start(context.Background(), cloud.StartRequest{Model: "Pixel 9"})
+	if !errors.Is(err, cloud.ErrNotInstalled) {
+		t.Fatalf("Start err = %v, want ErrNotInstalled", err)
+	}
+	if posts.Load() != 0 {
+		t.Fatal("a session was created despite the failed preflight")
+	}
+	if ss, _ := m.Sessions(context.Background(), false); len(ss) != 0 {
+		t.Fatalf("rows = %+v, want none", ss)
+	}
+}

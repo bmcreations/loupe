@@ -63,22 +63,40 @@ func FindCLI(override string) string {
 }
 
 var (
-	reHostPort = regexp.MustCompile(`(?i)\b(?:localhost|127\.0\.0\.1):(\d{1,5})\b`)
+	reHostPort = regexp.MustCompile(`(?i)\b(localhost|127\.0\.0\.1):(\d{1,5})\b`)
 	reADBPort  = regexp.MustCompile(`(?i)\badb\b[^\n]*?\bport[:=\s]+(\d{1,5})\b`)
 )
 
-// ParseADBSerial extracts a local ADB serial ("localhost:<port>") from a line
-// of `access-api-connect` output, or returns "" if none is present.
+// ParseADBSerial extracts the local ADB serial from a line of
+// `access-api-connect` output, or returns "" if none is present.
+//
+// The host is kept exactly as the CLI printed it (lowercased), so
+// "127.0.0.1:5557" stays "127.0.0.1:5557" and "localhost:5557" stays
+// "localhost:5557". adb lists a TCP device under the string it was connected
+// with, and loupe's Presence lookup is keyed by that exact string; rewriting
+// one form into the other makes the device look missing and the manager
+// reconnect it forever. A line that names only a port ("adb port 5557") has no
+// host to keep, so it maps to "localhost:<port>".
 func ParseADBSerial(line string) string {
-	for _, re := range []*regexp.Regexp{reHostPort, reADBPort} {
-		if m := re.FindStringSubmatch(line); m != nil {
-			port, err := strconv.Atoi(m[1])
-			if err == nil && port >= 1 && port <= 65535 {
-				return "localhost:" + strconv.Itoa(port)
-			}
+	for _, m := range reHostPort.FindAllStringSubmatch(line, -1) {
+		if port, ok := validPort(m[2]); ok {
+			return strings.ToLower(m[1]) + ":" + port
+		}
+	}
+	for _, m := range reADBPort.FindAllStringSubmatch(line, -1) {
+		if port, ok := validPort(m[1]); ok {
+			return "localhost:" + port
 		}
 	}
 	return ""
+}
+
+func validPort(s string) (string, bool) {
+	n, err := strconv.Atoi(s)
+	if err != nil || n < 1 || n > 65535 {
+		return "", false
+	}
+	return strconv.Itoa(n), true
 }
 
 // buildTunnelEnv returns a copy of base with any pre-existing SAUCE_USERNAME,

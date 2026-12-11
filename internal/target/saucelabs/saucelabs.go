@@ -70,8 +70,9 @@ var (
 
 // Compile-time interface assertions.
 var (
-	_ cloud.ADBTunnelDriver = (*Driver)(nil)
-	_ cloud.Authenticator   = (*Driver)(nil)
+	_ cloud.ADBTunnelDriver    = (*Driver)(nil)
+	_ cloud.Authenticator      = (*Driver)(nil)
+	_ cloud.ADBTunnelPreflight = (*Driver)(nil)
 )
 
 // NormalizeRegion trims and lowercases region, defaulting empty input to
@@ -477,6 +478,31 @@ type rdcSession struct {
 	} `json:"device,omitempty"`
 }
 
+// Preflight checks a start's prerequisites before anything is reserved: the
+// request is valid, the access-api-connect CLI is installed, and credentials
+// resolve. It makes no network call and creates no session.
+func (d *Driver) Preflight(_ context.Context, req cloud.StartRequest) error {
+	if p := strings.TrimSpace(req.Platform); p != "" && !strings.EqualFold(p, "android") {
+		return fmt.Errorf("%w: Sauce Labs ADB-tunnel provider only supports android (got %q)", cloud.ErrBadRequest, req.Platform)
+	}
+	if s := strings.TrimSpace(req.Scope); s != "" {
+		if _, err := NormalizeRegion(s); err != nil {
+			return err
+		}
+	}
+	if d.findCLI(d.cliBin) == "" {
+		return fmt.Errorf("%w: %s CLI not found", cloud.ErrNotInstalled, CLIBinaryName)
+	}
+	auth, err := d.requireAuth()
+	if err != nil {
+		return err
+	}
+	if _, _, err := resolveRegionURL(req.Scope, auth.region); err != nil {
+		return err
+	}
+	return nil
+}
+
 // Reserve creates a Sauce Labs Real Device Access / Virtual USB session and
 // polls until it reaches the ACTIVE state.
 func (d *Driver) Reserve(ctx context.Context, req cloud.StartRequest) (cloud.TunnelReservation, error) {
@@ -505,13 +531,21 @@ func (d *Driver) Reserve(ctx context.Context, req cloud.StartRequest) (cloud.Tun
 	if err != nil {
 		return cloud.TunnelReservation{}, err
 	}
-	var sess rdcSession
-	if err := json.Unmarshal(raw, &sess); err != nil {
-		return cloud.TunnelReservation{}, fmt.Errorf("%w: unreadable Sauce Labs session response", cloud.ErrUpstream)
+	// The ID is read on its own first: a session that exists upstream must be
+	// recorded for release even when another field in the response (expiresAt,
+	// device) does not decode.
+	var idOnly struct {
+		ID string `json:"id"`
 	}
-	if !validSessionID(sess.ID) {
+	if err := json.Unmarshal(raw, &idOnly); err != nil || !validSessionID(idOnly.ID) {
+		if err != nil {
+			return cloud.TunnelReservation{}, fmt.Errorf("%w: unreadable Sauce Labs session response", cloud.ErrUpstream)
+		}
 		return cloud.TunnelReservation{}, fmt.Errorf("%w: Sauce Labs returned an invalid session id", cloud.ErrUpstream)
 	}
+	var sess rdcSession
+	decodeErr := json.Unmarshal(raw, &sess)
+	sess.ID = idOnly.ID
 
 	// The session exists upstream from here on: every failure returns created
 	// so the manager keeps a release record, and the ID never changes.
@@ -530,6 +564,9 @@ func (d *Driver) Reserve(ctx context.Context, req cloud.StartRequest) (cloud.Tun
 	}
 	if err := cloud.RecordReservation(ctx, created); err != nil {
 		return fail(err)
+	}
+	if decodeErr != nil {
+		return fail(fmt.Errorf("%w: unreadable Sauce Labs session response", cloud.ErrUpstream))
 	}
 	for {
 		state := strings.ToUpper(strings.TrimSpace(sess.State))

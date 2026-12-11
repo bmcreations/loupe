@@ -517,8 +517,8 @@ func TestConnectEnvNotArgvAndErrors(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
 	}
-	if h.Serial != "localhost:15555" {
-		t.Fatalf("Serial = %q, want localhost:15555", h.Serial)
+	if h.Serial != "127.0.0.1:15555" {
+		t.Fatalf("Serial = %q, want 127.0.0.1:15555 (host kept as the CLI printed it)", h.Serial)
 	}
 	if gotBin != "/usr/local/bin/access-api-connect" {
 		t.Fatalf("bin = %q", gotBin)
@@ -803,8 +803,9 @@ func TestParseADBSerialAndFindCLI(t *testing.T) {
 		want string
 	}{
 		{"ADB tunnel listening on localhost:15555", "localhost:15555"},
-		{"Connect with adb connect 127.0.0.1:5557", "localhost:5557"},
+		{"Connect with adb connect 127.0.0.1:5557", "127.0.0.1:5557"},
 		{"LOCALHOST:7001 ready", "localhost:7001"},
+		{"127.0.0.1:0 invalid port, localhost:7002 ok", "localhost:7002"},
 		{"ADB connected on port 19000", "localhost:19000"},
 		{"adb proxy port=6000", "localhost:6000"},
 		{"localhost:0 invalid port", ""},
