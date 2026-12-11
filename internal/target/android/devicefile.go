@@ -350,7 +350,9 @@ func fileRead(real string, asApp bool) string {
 
 // listMarkers are a listing's entry and count markers. nonce is fresh for
 // each run, so a name holding a newline and text shaped like a marker
-// cannot pass for one: its second line is read as the rest of a name.
+// does not pass for one: its second line is read as the rest of a name.
+// The nonce is in stat's argv, so a process running as the app that reads
+// it mid-listing can forge lines (docs/security.md); a pull re-probes.
 func listMarkers(nonce string) (ent, end string) {
 	return "LOUPE_ENT" + nonce + "=", "LOUPE_END" + nonce + "="
 }

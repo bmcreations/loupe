@@ -87,7 +87,13 @@ the server.
   name, so something running as the app that swaps an entry for a symlink
   at that moment can put a file from outside the folder in the archive.
   Only a process running as the app can make that swap, and it can read
-  that file already.
+  that file already. A listing marks its lines with a random value so a
+  file name cannot pass for one, but `stat` runs as its own process with
+  that value in its arguments. Something running as the app that reads
+  them while the listing runs, and renames entries before the count
+  check, can make the listing show entries that are not there, or fail
+  with 502. Each pull checks the path again, and the app could create
+  those entries for real.
 - **A paired browser cannot open `/wt` yet.** The web client still builds
   the WebTransport URL from the master token cookie. Pairing currently
   serves native clients, bearer tokens and peer servers.
