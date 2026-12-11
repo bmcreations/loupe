@@ -110,6 +110,8 @@ func TestParseCLIArgs(t *testing.T) {
 		{"ext call", []string{"slipway", "builds", "-method", "POST", "-body", `{"a":1}`}, `map[body:{"a":1} method:POST name:slipway path:builds]`},
 		{"ls", []string{"avd:P", "--package", "com.example.debug"}, `map[package:com.example.debug target:avd:P]`},
 		{"ls", []string{"avd:P", "files", "--package", "com.example.debug", "-limit", "50"}, `map[limit:50 package:com.example.debug path:files target:avd:P]`},
+		{"ls", []string{"avd:P", "/sdcard", "-limit", "-1"}, `map[limit:-1 path:/sdcard target:avd:P]`},
+		{"ls", []string{"avd:P", "/sdcard", "-limit", "0"}, `map[limit:0 path:/sdcard target:avd:P]`},
 	}
 	for _, tc := range cases {
 		cmd, _ := findCLICommand(tc.cmd)

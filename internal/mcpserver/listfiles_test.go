@@ -101,6 +101,52 @@ func TestListFilesPassesARefusalThrough(t *testing.T) {
 	}
 }
 
+// An explicit limit goes to the server as given, 0 and negatives included,
+// so the server's 400 answers it; an omitted one sends none.
+func TestListFilesSendsAnyExplicitLimit(t *testing.T) {
+	for _, tc := range []struct {
+		limit any
+		want  string
+	}{{0, "limit=0"}, {-1, "limit=-1"}, {nil, ""}} {
+		fake := &fakeLoupe{handle: func(w http.ResponseWriter, r *http.Request) bool {
+			if r.URL.Path != "/api/files" {
+				return false
+			}
+			w.Header().Set("Content-Type", "application/json")
+			if r.URL.Query().Has("limit") {
+				w.WriteHeader(http.StatusBadRequest)
+				io.WriteString(w, `{"error":"limit must be 1 to 5000"}`)
+				return true
+			}
+			io.WriteString(w, `{"path":"/sdcard","entries":[],"total":0,"truncated":false,"skipped":0}`)
+			return true
+		}}
+		cs, stop := connect(t, fake)
+		args := map[string]any{"target": "emulator-5554", "path": "/sdcard"}
+		if tc.limit != nil {
+			args["limit"] = tc.limit
+		}
+		res := call(t, cs, "list_files", args)
+		stop()
+		sent := ""
+		for _, r := range fake.requests() {
+			if strings.HasPrefix(r, "GET /api/files?") {
+				for _, part := range strings.FieldsFunc(r[len("GET /api/files?"):], func(c rune) bool { return c == '&' || c == ' ' }) {
+					if strings.HasPrefix(part, "limit=") {
+						sent = part
+					}
+				}
+			}
+		}
+		if sent != tc.want {
+			t.Errorf("limit %v: sent %q, want %q", tc.limit, sent, tc.want)
+		}
+		if wantErr := tc.want != ""; res.IsError != wantErr || (wantErr && !strings.Contains(text(res), "400")) {
+			t.Errorf("limit %v: result %v %q; want error %v", tc.limit, res.IsError, text(res), wantErr)
+		}
+	}
+}
+
 func TestListFilesNeedsAPathOrPackage(t *testing.T) {
 	fake := &fakeLoupe{}
 	cs, stop := connect(t, fake)

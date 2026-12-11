@@ -19,7 +19,7 @@ type listFilesIn struct {
 	Targeted
 	Path    string `json:"path,omitempty" jsonschema:"folder: absolute, or relative to the app's data folder when package is set (omit for the data folder itself)"`
 	Package string `json:"package,omitempty" jsonschema:"debuggable app whose data folder to list"`
-	Limit   int    `json:"limit,omitempty" jsonschema:"most entries to return (default 500, max 5000)"`
+	Limit   *int   `json:"limit,omitempty" jsonschema:"most entries to return (default 500, max 5000)"`
 }
 
 func addListFilesTool(s *mcp.Server, c *Client) {
@@ -46,8 +46,9 @@ func addListFilesTool(s *mcp.Server, c *Client) {
 	})
 }
 
-// listFiles runs GET /api/files?list=1.
-func (c *Client) listFiles(ctx context.Context, targetID, app, p string, limit int) (*httpapi.FilesListResponse, error) {
+// listFiles runs GET /api/files?list=1. A nil limit takes the server's
+// default; any other value goes as given, so one out of range gets its 400.
+func (c *Client) listFiles(ctx context.Context, targetID, app, p string, limit *int) (*httpapi.FilesListResponse, error) {
 	q := url.Values{"target": {targetID}, "list": {"1"}}
 	if p != "" {
 		q.Set("path", p)
@@ -55,8 +56,8 @@ func (c *Client) listFiles(ctx context.Context, targetID, app, p string, limit i
 	if app != "" {
 		q.Set("package", app)
 	}
-	if limit > 0 {
-		q.Set("limit", strconv.Itoa(limit))
+	if limit != nil {
+		q.Set("limit", strconv.Itoa(*limit))
 	}
 	b, _, err := c.do(ctx, http.MethodGet, "/api/files", q, "", nil)
 	if err != nil {
