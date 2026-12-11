@@ -34,6 +34,7 @@ import (
 
 	"github.com/bmcreations/loupe/internal/awake"
 	"github.com/bmcreations/loupe/internal/clipshare"
+	"github.com/bmcreations/loupe/internal/cloud"
 	"github.com/bmcreations/loupe/internal/config"
 	"github.com/bmcreations/loupe/internal/extmgr"
 	"github.com/bmcreations/loupe/internal/httpapi"
@@ -769,13 +770,24 @@ func main() {
 		Trace:        tracer.Record,
 	})
 	api.SetAndroidTools(androidTools)
+	cloudDir := filepath.Dir(cfgPath)
+	cloudReg := cloud.NewRegistry()
+	credStore, err := cloud.NewCredStore(filepath.Join(cloudDir, "cloud-credentials.json"))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "warning: cloud credentials unreadable, starting with none: %v\n", err)
+		credStore, _ = cloud.NewCredStore("")
+	}
+	api.SetCloudRegistry(cloudReg)
+	// credStore is handed to each registry-based cloud provider as it is added;
+	// none is registered yet beyond Firebase and Revyl below.
+	_ = credStore
 	// Firebase remote devices, reserved through the same CLI. Independent of
 	// where AVDs live. Whatever a previous run left reserved is released now.
 	// The CLI is looked up per call: one installed later needs no restart.
 	remoteDevs := httpapi.NewRemoteDevices(findCLI, func(id, reason string) {
 		mgr.UnregisterAs(id, reason)
 	}, tracer.Record)
-	if err := remoteDevs.Load(filepath.Join(filepath.Dir(cfgPath), "remote-devices.json")); err != nil {
+	if err := remoteDevs.Load(filepath.Join(cloudDir, "remote-devices.json")); err != nil {
 		fmt.Fprintf(os.Stderr, "warning: remote device reservations unreadable, starting with none: %v\n", err)
 	}
 	remoteDevs.SetAndroidTools(androidTools)
@@ -970,7 +982,7 @@ func main() {
 	defer billCancel()
 	billed := make(chan struct{})
 	go func() {
-		httpapi.StopBilledDevices(billCtx, remoteDevs, revylDevs)
+		httpapi.StopBilledCloud(billCtx, cloudReg)
 		close(billed)
 	}()
 	// Managed extensions stop before the HTTP server, so their removal on

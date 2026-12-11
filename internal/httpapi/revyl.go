@@ -291,6 +291,7 @@ func (s *Server) SetRevylDevices(r *RevylDevices) {
 		s.exts.setTunnelDropped(func(port int) { go r.tunnels.StopPort(port) })
 		r.sweep = s.exts.sweep
 	}
+	s.ensureCloudRegistry().Register(revylCloudAdapter{rv: r})
 }
 
 // SetInstaller lets POST /api/revyl/cli download the CLI.

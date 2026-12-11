@@ -20,6 +20,7 @@ import (
 	"github.com/bmcreations/loupe/internal/target/android"
 
 	"github.com/bmcreations/loupe/internal/clipshare"
+	"github.com/bmcreations/loupe/internal/cloud"
 	"github.com/bmcreations/loupe/internal/session"
 	"github.com/bmcreations/loupe/internal/target"
 	"github.com/bmcreations/loupe/internal/trace"
@@ -748,6 +749,10 @@ type TargetInfo struct {
 	// Remote is set on a Firebase remote device loupe reserved, and on the
 	// row that stands for one still being reserved (remote.go).
 	Remote *RemoteInfo `json:"remote,omitempty"`
+	// Cloud is set on any target owned by a cloud device provider
+	// (Firebase, Revyl, AWS Device Farm, BrowserStack, Sauce Labs, Limrun,
+	// Argent Cloud, ...), and on placeholder rows still starting.
+	Cloud *cloud.Info `json:"cloud,omitempty"`
 	target.Description
 
 	// Available is false for a device adb cannot stream right now, and State
@@ -1012,8 +1017,10 @@ func kindRank(k string) int {
 		return 2
 	case target.KindSimulator:
 		return 3
-	default:
+	case target.KindCloud, target.KindRevyl:
 		return 4
+	default:
+		return 5
 	}
 }
 

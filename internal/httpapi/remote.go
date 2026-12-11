@@ -159,8 +159,14 @@ func (r *RemoteDevices) Installed() bool {
 // install.
 func (r *RemoteDevices) SetAndroidTools(t *AndroidTools) { r.tools = t }
 
-// SetRemoteDevices enables /api/remote. Nil leaves its routes answering 404.
-func (s *Server) SetRemoteDevices(r *RemoteDevices) { s.remote = r }
+// SetRemoteDevices enables /api/remote and registers Firebase in the unified
+// /api/cloud/firebase registry. Nil leaves /api/remote answering 404.
+func (s *Server) SetRemoteDevices(r *RemoteDevices) {
+	s.remote = r
+	if r != nil {
+		s.ensureCloudRegistry().Register(firebaseCloudAdapter{rd: r})
+	}
+}
 
 func (r *RemoteDevices) exec(ctx context.Context, args ...string) ([]byte, []byte, error) {
 	if r.run != nil {

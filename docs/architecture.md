@@ -35,6 +35,7 @@ connection.
 | `internal/target/` | The target contract and the interfaces for what you do to one (input, app launch, UI tree, settings, device frames, clipboard, crashes, media), and the `Synthetic` target |
 | `internal/target/ios/` | iOS targets: `Simulator` over simcap and simctl, `Device` for a physical iPhone over devicectl and the XCUITest runner, and the simulator's camera (`loupecam/`) and open-URL helper (`simopen/`) |
 | `internal/target/android/` | Android targets: `Device` for a phone or emulator over adb, `Emulator`, AVD lifecycle and snapshots, and the adb side of every interface in `target` |
+| `internal/cloud/` | Unified cloud device provider contract (`Provider`, optional capability interfaces), `Registry`, `0600` `CredStore`, crash-safe session store, and Camp 1 `ADBTunnelManager` |
 | `internal/target/revyl/` | Revyl cloud devices: the revyl CLI and REST clients, the target, and the WHEP receiver its video arrives on. `target.KindRevyl` stays in `target` |
 | `internal/target/firebase/` | Firebase Device Streaming: reading what `android device remote ...` prints, and the project and codename checks. Running the CLI and the reservations themselves are `httpapi.RemoteDevices` (`remote.go`) |
 | `internal/extrelay/`, `tools/extrelay/` | loupe-relay, which serves an extension's `reverse` from inside the app's sandbox on Firebase devices (embedded binary per ABI), and the host side of its stdio framing; `make extrelay` rebuilds it |
@@ -388,6 +389,9 @@ Server-side records worth knowing:
   inside that window resumes; after it the encoder is relaunched.
 - **`Synthetic` ignores `MaxSize`:** it is fixed at 720x1560. It honours
   `MaxFPS` and `BitRate`.
+- **Two loupe servers can share a cloud state directory.** Nothing locks it,
+  so two servers on one state directory can each try to release the other's
+  sessions.
 
 ## Environment notes
 

@@ -55,7 +55,8 @@ Common refusals on routes that change a device:
 | `POST /api/devices/boot`, `shutdown`, `reset`, `DELETE /api/devices` | Device lifecycle |
 | `GET`, `POST /api/android/cli` | Install the android CLI and adb on a Mac with no SDK, and read their versions ([targets](targets.md#without-an-sdk)) |
 | `POST /api/android/cli/upgrade` | Upgrade the installed android CLI and the SDK's platform-tools |
-| `GET`, `POST`, `DELETE /api/revyl`, `/api/revyl/account`, `GET /api/revyl/targets`, `GET /api/revyl/billing`, `POST /api/revyl/cli` | Revyl cloud devices on the user's account |
+| `GET`, `POST`, `DELETE /api/revyl`, `/api/revyl/account`, `GET /api/revyl/targets`, `GET /api/revyl/billing`, `POST /api/revyl/cli` | Revyl cloud devices on the user's account (legacy routes; also exposed under `/api/cloud/revyl/*`) |
+| `GET /api/cloud/providers`, `/api/cloud/{provider}/sessions`, `sessions/extend`, `catalog`, `account`, `cli`, `billing` | Unified cloud device providers (`firebase`, `revyl`) |
 | `GET /api/logcat` | Device log |
 | `GET /api/crashes` | Crash reports |
 | `GET`, `PUT /api/settings` | Device settings: dark mode, text size, reduce motion, posture, hinge angle, app language, location, a simulator's pinned status bar |
@@ -1112,6 +1113,44 @@ reads `revyl device hierarchy`, and `match` and `expect` resolve against it;
 its bounds are stream pixels while the session is open, the space `tap` takes.
 `/api/screenshot` reads `revyl device screenshot` and answers PNG. See
 [targets.md](targets.md#agent-input).
+
+## Cloud device providers
+
+Unified routes covering every cloud device provider registered on this server:
+Firebase (`firebase`) and Revyl (`revyl`). Active cloud targets carry `"transport": "cloud"` and a `cloud`
+object (`provider`, `key`, `sessionId`, `expiresAt`, `canExtend`, `viewerUrl`,
+`scope`) on `GET /api/targets`. Custom cloud targets report `"kind": "cloud"`
+(Revyl keeps `"kind": "revyl"` for backwards compatibility), while ADB-tunneled
+providers keep their underlying Android `"device"` or `"emulator"` kind.
+
+| Route | Effect | Answer |
+|---|---|---|
+| `GET /api/cloud/providers` | Registered providers and their capabilities (`kind`, `platforms`, `authModes`, `canInstallCLI`, `supportsExtend`, `supportsBilling`, `supportsAdopt`, `scopeLabel`, `regions`). | 200 `{"providers":[ProviderMeta]}` |
+| `GET /api/cloud/{provider}/sessions[?sync=1]` | Sessions started or adopted by loupe. `sync=1` refreshes from the provider when supported. | 200 `{"sessions":[Session]}` |
+| `POST /api/cloud/{provider}/sessions` | Starts or reserves a cloud device asynchronously (`platform`, `model`, `osVersion`, `deviceId`, `api`, `scope`). | 202 `{"key"}`; 409 while busy, at the session cap, or when the provider's state file was unreadable; 503 if CLI missing |
+| `DELETE /api/cloud/{provider}/sessions?key=\|target=[&force=true]` | Stops or releases a session and removes its target. `force=true` is for a session stuck in `stopping` because its release keeps failing (a rotated key, say): it makes one more release attempt and, if that fails too, drops the record anyway and returns a `warning` that the remote session may still be running and billed. | 200 `{"sessions":[…],"warning"?}`; 404 unknown; 409 starting/stopping (with `force`: not `stopping`, or a release already in flight); 501 with `force` on a provider that cannot drop one; 502 upstream failure |
+| `POST /api/cloud/{provider}/sessions/extend` | Extends a timed reservation (`key`, `minutes`). | 200 `{"sessions":[…]}`; 501 if unsupported |
+| `GET /api/cloud/{provider}/catalog[?scope=]` | Available device models and OS versions. | 200 `{"platforms":{…},"models":[…]}` |
+| `GET /api/cloud/{provider}/account` | CLI and authentication status. Secrets never appear here. | 200 `AccountStatus` |
+| `POST /api/cloud/{provider}/account` | Signs in (browser/device-code flow or API credentials saved to `cloud-credentials.json` with mode `0600`; env vars take precedence). | 200 or 202 `AccountStatus`; 409 while a loupe-owned session is starting or active; 501 if unsupported |
+| `DELETE /api/cloud/{provider}/account` | Signs out and removes stored credentials. | 200 `AccountStatus`; 409 while a loupe-owned session is starting, active or still releasing |
+| `POST /api/cloud/{provider}/cli` | Installs or upgrades the provider CLI when supported. | 202 `AccountStatus`; 501 if unsupported |
+| `GET /api/cloud/{provider}/billing[?fresh=1]` | Plan, free minutes, and per-minute rates when supported. | 200 `BillingStatus`; 501 if unsupported |
+
+Each provider holds at most `LOUPE_CLOUD_MAX_SESSIONS` (default 3) sessions
+that are starting, active or still releasing; a start past that is 409. A
+session whose release failed stays `stopping` and is retried until the
+provider confirms it, waiting 5 s after the first failure and doubling up to
+5 min. While one does, the account cannot be signed out, but a new key can be
+saved so the retry can succeed; `DELETE …/sessions?key=…&force=true` gives
+up on it. Only the newest 20 failed sessions are listed. If a provider's
+state file cannot be read, loupe moves it aside as `<file>.corrupt` and
+refuses new starts for that provider until it restarts.
+
+With `-no-auth`, `/api/cloud/*` answers 403 to a request whose `Origin` is
+present and is not this server, and 415 to a `POST` or `DELETE` whose
+`Content-Type` is not `application/json`, a bodiless `DELETE` included. With
+a token these routes behave as every other route.
 
 ## Logs and crashes
 
