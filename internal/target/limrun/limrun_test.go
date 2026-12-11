@@ -779,14 +779,15 @@ func TestIOSCustomTargetLifecycleStreamAndOperations(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Inspect: %v", err)
 	}
-	if ui.Width != 393 || ui.Height != 852 || ui.Scale != 3 || ui.Root == nil {
+	// Inspect reports the stream pixel space: 480x1080 over a 393x852 pt tree, so k = 1080/852 (the stream, not the reported scale 3, is the reference).
+	if ui.Width != 480 || ui.Height != 1080 || ui.Scale < 1.26 || ui.Scale > 1.27 || ui.Root == nil {
 		t.Fatalf("Inspect UI header = %+v", ui)
 	}
 	if len(ui.Root.Children) != 2 {
 		t.Fatalf("Inspect children = %d, want 2", len(ui.Root.Children))
 	}
 	btn := ui.Root.Children[0]
-	if btn.Class != "Button" || btn.ID != "login_btn" || btn.Text != "Sign In" || !btn.Clickable || btn.Center != [2]int{196, 424} {
+	if btn.Class != "Button" || btn.ID != "login_btn" || btn.Text != "Sign In" || !btn.Clickable || btn.Center != [2]int{249, 537} {
 		t.Fatalf("button node = %+v", btn)
 	}
 	pass := ui.Root.Children[1]

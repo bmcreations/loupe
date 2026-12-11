@@ -118,6 +118,10 @@ type Provider struct {
 	stateErr     error
 	startCtx     context.Context
 	cancelStarts context.CancelFunc
+
+	// accountBusy is held while a SignIn or SignOut runs, so a Start that
+	// arrives meanwhile cannot create an instance under the old credentials.
+	accountBusy bool
 }
 
 var (
@@ -405,9 +409,28 @@ func (p *Provider) Account(ctx context.Context) cloud.AccountStatus {
 // SignIn stores a validated API key in CredStore, or reports CLI login status
 // when no API key is provided.
 func (p *Provider) SignIn(ctx context.Context, req cloud.SignInRequest) (int, cloud.AccountStatus, error) {
-	if p.blocksSignIn() {
+	p.mu.Lock()
+	if p.accountBusy {
+		p.mu.Unlock()
+		return 0, cloud.AccountStatus{}, fmt.Errorf("%w: a %s credential change is already in progress", cloud.ErrConflict, providerLabel)
+	}
+	if p.blocksSignInLocked() {
+		p.mu.Unlock()
 		return 0, cloud.AccountStatus{}, fmt.Errorf("%w: stop %s devices before changing the account", cloud.ErrConflict, providerLabel)
 	}
+	p.accountBusy = true
+	p.mu.Unlock()
+	defer p.endAccountChange()
+	return p.signIn(ctx, req)
+}
+
+func (p *Provider) endAccountChange() {
+	p.mu.Lock()
+	p.accountBusy = false
+	p.mu.Unlock()
+}
+
+func (p *Provider) signIn(ctx context.Context, req cloud.SignInRequest) (int, cloud.AccountStatus, error) {
 	if req.APIKey != "" {
 		key := strings.TrimSpace(req.APIKey)
 		if key == "" || strings.ContainsAny(key, "\r\n\t ") {
@@ -444,20 +467,10 @@ func (p *Provider) SignIn(ctx context.Context, req cloud.SignInRequest) (int, cl
 	return http.StatusAccepted, acct, nil
 }
 
-// ownsReleasable reports whether an owned session still needs a release
-// under the current credentials.
-func (p *Provider) ownsReleasable() bool {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.liveOwnedLocked() > 0
-}
-
-// blocksSignIn reports whether a Starting or Active owned session still
-// uses the current credentials. Stopping ones only need a release, which a
-// replacement key can complete.
-func (p *Provider) blocksSignIn() bool {
-	p.mu.Lock()
-	defer p.mu.Unlock()
+// blocksSignInLocked reports whether a Starting or Active owned session
+// still uses the current credentials. Stopping ones only need a release,
+// which a replacement key can complete. p.mu must be held.
+func (p *Provider) blocksSignInLocked() bool {
 	for _, it := range p.items {
 		if !it.Adopted && (it.State == cloud.StateStarting || it.State == cloud.StateActive) {
 			return true
@@ -483,9 +496,18 @@ func (p *Provider) liveOwnedLocked() int {
 // SignOut refuses while Loupe holds active non-adopted Limrun sessions, then
 // clears stored API key credentials and logs out of the CLI when CLI-authed.
 func (p *Provider) SignOut(ctx context.Context) (cloud.AccountStatus, error) {
-	if p.ownsReleasable() {
+	p.mu.Lock()
+	if p.accountBusy {
+		p.mu.Unlock()
+		return cloud.AccountStatus{}, fmt.Errorf("%w: a %s credential change is already in progress", cloud.ErrConflict, providerLabel)
+	}
+	if p.liveOwnedLocked() > 0 {
+		p.mu.Unlock()
 		return cloud.AccountStatus{}, fmt.Errorf("%w: stop active %s devices before signing out", cloud.ErrConflict, providerLabel)
 	}
+	p.accountBusy = true
+	p.mu.Unlock()
+	defer p.endAccountChange()
 
 	if p.creds != nil {
 		if err := p.creds.Delete(providerID); err != nil {
@@ -574,6 +596,36 @@ func (p *Provider) Sessions(ctx context.Context, syncRemote bool) ([]cloud.Sessi
 	return p.snapshotLocked(), nil
 }
 
+// parseInstanceList decodes `lim <platform> list --json`: a bare array, or
+// an object with "instances" or "items". ok is false for anything else, so
+// an error object is never read as an empty account.
+func parseInstanceList(out []byte) (list []limInstanceInfo, ok bool) {
+	out = bytes.TrimSpace(out)
+	if string(out) == "null" {
+		return nil, true
+	}
+	if json.Unmarshal(out, &list) == nil {
+		return list, true
+	}
+	var wrap struct {
+		Instances *[]limInstanceInfo `json:"instances"`
+		Items     *[]limInstanceInfo `json:"items"`
+	}
+	if json.Unmarshal(out, &wrap) != nil {
+		return nil, false
+	}
+	switch {
+	case wrap.Instances != nil:
+		return *wrap.Instances, true
+	case wrap.Items != nil:
+		return *wrap.Items, true
+	}
+	return nil, false
+}
+
+// syncAdopted adds running remote instances loupe does not own as adopted
+// rows, and drops adopted rows whose instance a successful listing no longer
+// shows. A platform whose listing failed or did not parse is left as is.
 func (p *Provider) syncAdopted(ctx context.Context) {
 	for _, plat := range []string{"android", "ios"} {
 		cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
@@ -582,27 +634,18 @@ func (p *Provider) syncAdopted(ctx context.Context) {
 		if err != nil {
 			continue
 		}
-		var list []limInstanceInfo
-		if json.Unmarshal(out, &list) != nil {
-			var wrap struct {
-				Instances []limInstanceInfo `json:"instances"`
-				Items     []limInstanceInfo `json:"items"`
-			}
-			if json.Unmarshal(out, &wrap) != nil {
-				continue
-			}
-			if len(wrap.Instances) > 0 {
-				list = wrap.Instances
-			} else {
-				list = wrap.Items
-			}
+		list, ok := parseInstanceList(out)
+		if !ok {
+			continue
 		}
+		seen := map[string]bool{}
 		p.mu.Lock()
 		for _, inst := range list {
 			id := inst.instanceID()
 			if !validInstanceID(id) {
 				continue
 			}
+			seen[id] = true
 			if p.findBySessionIDLocked(id) != nil {
 				continue
 			}
@@ -626,6 +669,17 @@ func (p *Provider) syncAdopted(ctx context.Context) {
 			}
 			p.items = append(p.items, it)
 		}
+		kept := p.items[:0]
+		for _, it := range p.items {
+			if it.Adopted && it.Platform == plat && !seen[it.SessionID] && !p.stopping[it.Key] {
+				delete(p.relAt, it.Key)
+				delete(p.relWait, it.Key)
+				continue
+			}
+			kept = append(kept, it)
+		}
+		clear(p.items[len(kept):])
+		p.items = kept
 		p.mu.Unlock()
 	}
 }
@@ -684,6 +738,10 @@ func (p *Provider) Start(_ context.Context, req cloud.StartRequest) (cloud.Start
 	if p.stateErr != nil {
 		p.mu.Unlock()
 		return cloud.StartResponse{}, fmt.Errorf("%w: %s state file is unreadable; it was kept aside, check it and restart loupe", cloud.ErrConflict, providerLabel)
+	}
+	if p.accountBusy {
+		p.mu.Unlock()
+		return cloud.StartResponse{}, fmt.Errorf("%w: credentials are being changed; retry once that finishes", cloud.ErrBusy)
 	}
 	if live, max := p.liveOwnedLocked(), cloud.MaxSessions(); live >= max {
 		p.mu.Unlock()
@@ -744,6 +802,8 @@ type limInstanceInfo struct {
 	// the flat fields when present.
 	Metadata limMetadata `json:"metadata"`
 	Status   limStatus   `json:"status"`
+
+	ConsoleURL string `json:"consoleUrl"`
 }
 
 type limMetadata struct {
@@ -753,6 +813,8 @@ type limMetadata struct {
 type limStatus struct {
 	Token                string `json:"token"`
 	EndpointWebSocketURL string `json:"endpointWebSocketUrl"`
+	APIURL               string `json:"apiUrl"`
+	ConsoleURL           string `json:"consoleUrl"`
 }
 
 // UnmarshalJSON accepts any JSON value: a flat-shape response may carry
@@ -791,8 +853,61 @@ func (i limInstanceInfo) authToken() string {
 	return firstNonEmpty(i.Status.Token, i.Token, i.AuthToken, i.AccessToken)
 }
 
+// viewerURL is the link shown to the user: the explicit viewer URL, else the
+// console URL (top-level or under status). A URL that is not https on a
+// Limrun host is dropped, since the UI renders it as a link.
 func (i limInstanceInfo) viewerURL() string {
-	return firstNonEmpty(i.ViewerURL, i.ViewerURLCC)
+	for _, u := range []string{i.ViewerURL, i.ViewerURLCC, i.Status.ConsoleURL, i.ConsoleURL} {
+		if limrunURLAllowed(u) {
+			return u
+		}
+	}
+	return ""
+}
+
+// apiURL is status.apiUrl when it is https on a Limrun host, else "".
+func (i limInstanceInfo) apiURL() string {
+	if limrunURLAllowed(i.Status.APIURL) {
+		return i.Status.APIURL
+	}
+	return ""
+}
+
+// limrunURLAllowed reports whether raw is an https URL on *.limrun.com,
+// *.limrun.app, or the older limrun.net and limrun.dev domains.
+func limrunURLAllowed(raw string) bool {
+	return strings.TrimSpace(raw) != "" && streamOrigins.Check(raw) == nil
+}
+
+// instanceIDProbe reads only the id fields, so a malformed optional field
+// elsewhere in the create output cannot hide a valid instance id.
+type instanceIDProbe struct {
+	ID           json.RawMessage `json:"id"`
+	InstanceID   json.RawMessage `json:"instance_id"`
+	InstanceIDCC json.RawMessage `json:"instanceId"`
+	Metadata     json.RawMessage `json:"metadata"`
+}
+
+func rawString(b json.RawMessage) string {
+	var s string
+	if json.Unmarshal(b, &s) == nil {
+		return strings.TrimSpace(s)
+	}
+	return ""
+}
+
+// extractInstanceID returns the instance id from lim create output, nested
+// metadata.id first, without decoding any other field.
+func extractInstanceID(out []byte) string {
+	var probe instanceIDProbe
+	if json.Unmarshal(out, &probe) != nil {
+		return ""
+	}
+	var meta struct {
+		ID json.RawMessage `json:"id"`
+	}
+	_ = json.Unmarshal(probe.Metadata, &meta)
+	return firstNonEmpty(rawString(meta.ID), rawString(probe.ID), rawString(probe.InstanceID), rawString(probe.InstanceIDCC))
 }
 
 func (i limInstanceInfo) expiresAt() time.Time {
@@ -844,35 +959,24 @@ func (p *Provider) runStart(key string, req cloud.StartRequest) {
 		p.failStart(key, err)
 		return
 	}
-	var info limInstanceInfo
-	if err := json.Unmarshal(out, &info); err != nil || info.instanceID() == "" {
+	instanceID := extractInstanceID(out)
+	if instanceID == "" {
 		p.failStart(key, errors.New("limrun: create response missing instance id; an instance may exist, check the Limrun console"))
 		return
 	}
-	instanceID := info.instanceID()
 	if !validInstanceID(instanceID) {
 		// Not safe to pass back to `lim delete`; nothing loupe can release.
 		p.failStart(key, errors.New("limrun: create returned an invalid instance id"))
 		return
 	}
 
+	// Record the id before decoding anything else, so a bad optional field
+	// below leaves a releasable record instead of a leaked instance.
 	p.mu.Lock()
 	closing := p.closing
 	var saveErr error
 	if it := p.findLocked(key); it != nil {
 		it.SessionID = instanceID
-		if info.Model != "" {
-			it.Model = info.Model
-		}
-		if ov := info.osVersion(); ov != "" {
-			it.OSVersion = ov
-		}
-		if v := info.viewerURL(); v != "" {
-			it.ViewerURL = v
-		}
-		if exp := info.expiresAt(); !exp.IsZero() {
-			it.ExpiresAt = exp
-		}
 		if closing {
 			it.State = cloud.StateStopping
 			it.Reason = "shutdown"
@@ -888,6 +992,33 @@ func (p *Provider) runStart(key string, req cloud.StartRequest) {
 	if saveErr != nil {
 		// A session loupe could not record is released now rather than
 		// left to leak if loupe crashes.
+		p.releaseFailedStart(key, errors.New("limrun: could not save session state"))
+		return
+	}
+
+	var info limInstanceInfo
+	if err := json.Unmarshal(out, &info); err != nil {
+		p.releaseFailedStart(key, errors.New("limrun: could not read the create response; the instance is being released"))
+		return
+	}
+	p.mu.Lock()
+	if it := p.findLocked(key); it != nil {
+		if info.Model != "" {
+			it.Model = info.Model
+		}
+		if ov := info.osVersion(); ov != "" {
+			it.OSVersion = ov
+		}
+		if v := info.viewerURL(); v != "" {
+			it.ViewerURL = v
+		}
+		if exp := info.expiresAt(); !exp.IsZero() {
+			it.ExpiresAt = exp
+		}
+		saveErr = p.saveLocked()
+	}
+	p.mu.Unlock()
+	if saveErr != nil {
 		p.releaseFailedStart(key, errors.New("limrun: could not save session state"))
 		return
 	}
@@ -1020,18 +1151,37 @@ func (p *Provider) finishStartIOS(key, instanceID string, info limInstanceInfo) 
 		_ = p.releaseItem(context.Background(), key)
 		return
 	}
-	if cur := p.findLocked(key); cur != nil {
-		cur.Target = tgt.ID()
-		cur.State = cloud.StateActive
-		cur.ActiveAt = p.now().UTC()
-		cur.Error = ""
-		p.iosTargets[key] = tgt
-		_ = p.saveLocked()
+	cur := p.findLocked(key)
+	if cur == nil || cur.State != cloud.StateStarting {
+		// Stopped or dropped while the target was being built: the stop path
+		// owns the release, and nothing was registered.
+		p.mu.Unlock()
+		return
 	}
+	cur.Target = tgt.ID()
+	cur.State = cloud.StateActive
+	cur.ActiveAt = p.now().UTC()
+	cur.Error = ""
+	p.iosTargets[key] = tgt
+	_ = p.saveLocked()
 	p.mu.Unlock()
 
 	if p.register != nil {
 		p.register(tgt)
+	}
+
+	// A Stop can run between the state change above and the registration:
+	// it unregisters a target that does not exist yet and drops tgt from
+	// iosTargets. Undo the registration it could not.
+	p.mu.Lock()
+	stale := p.iosTargets[key] != tgt
+	p.mu.Unlock()
+	if stale {
+		if p.unregister != nil {
+			p.unregister(tgt.ID(), "shutDown")
+		}
+		tgt.closeStream()
+		return
 	}
 	p.record(map[string]any{"op": "active", "key": key, "platform": "ios", "target": tgt.ID(), "sessionId": instanceID})
 }
@@ -1100,17 +1250,9 @@ func (p *Provider) openADBTunnel(ctx context.Context, instanceID string) (string
 	}()
 
 	serialCh := make(chan string, 1)
+	var readErr error // set before serialCh closes
 	go func() {
-		sc := bufio.NewScanner(pr)
-		found := false
-		for sc.Scan() {
-			if !found {
-				if s := parseADBSerial(sc.Bytes()); s != "" {
-					found = true
-					serialCh <- s
-				}
-			}
-		}
+		readErr = scanTunnelOutput(pr, func(serial string) { serialCh <- serial })
 		close(serialCh)
 	}()
 
@@ -1127,11 +1269,16 @@ func (p *Provider) openADBTunnel(ctx context.Context, instanceID string) (string
 	select {
 	case serial, ok := <-serialCh:
 		if !ok || serial == "" {
-			<-exited
-			err := waitErr
+			// Stop the child and the reader before waiting: a child blocked
+			// writing to a pipe nobody reads never exits, and cmd.Wait waits
+			// for the copy goroutine behind that pipe.
 			cancel()
 			_ = pr.Close()
-			if err != nil {
+			<-exited
+			if readErr != nil && !errors.Is(readErr, io.ErrClosedPipe) {
+				return "", nil, fmt.Errorf("lim android connect: reading output: %w", readErr)
+			}
+			if err := waitErr; err != nil {
 				return "", nil, fmt.Errorf("lim android connect: %w", err)
 			}
 			return "", nil, errors.New("lim android connect: exited before reporting adb serial")
@@ -1140,6 +1287,43 @@ func (p *Provider) openADBTunnel(ctx context.Context, instanceID string) (string
 	case <-ctx.Done():
 		_ = closeFn()
 		return "", nil, fmt.Errorf("lim android connect: %w", ctx.Err())
+	}
+}
+
+// maxTunnelLine bounds how much of one output line is kept for parsing.
+const maxTunnelLine = 64 << 10
+
+// scanTunnelOutput reads r to EOF, calling found once with the first adb
+// serial it sees. A line longer than maxTunnelLine is truncated rather than
+// ending the scan, and the reader keeps draining after the serial is found
+// so the child never blocks on a full pipe.
+func scanTunnelOutput(r io.Reader, found func(string)) error {
+	br := bufio.NewReaderSize(r, 4096)
+	var line []byte
+	done := false
+	for {
+		chunk, isPrefix, err := br.ReadLine()
+		if room := maxTunnelLine - len(line); room > 0 {
+			if len(chunk) > room {
+				chunk = chunk[:room]
+			}
+			line = append(line, chunk...)
+		}
+		if !isPrefix && len(line) > 0 {
+			if !done {
+				if s := parseADBSerial(line); s != "" {
+					done = true
+					found(s)
+				}
+			}
+			line = line[:0]
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
+			return err
+		}
 	}
 }
 
