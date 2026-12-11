@@ -235,7 +235,8 @@ How it decides:
   halves the rate. A link carrying under half the current rate while the viewer
   waits on keyframes for a fifth of the window steps down too.
 - **Up:** after 60s with almost no shedding and almost no keyframe waiting, by
-  half, with a 12s settle after each change and at most six changes per session.
+  half, or to the configured rate when half would stop within a tenth of it,
+  with a 12s settle after each change and at most six changes per session.
 - **A live-changing encoder** (a simulator's) settles for 2s, needs 15s clean to
   step up, and allows 24 changes in any 30 minutes.
 - **Slowest viewer wins:** the encoder is shared, so it fits inside the slower

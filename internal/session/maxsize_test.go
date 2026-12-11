@@ -2,7 +2,9 @@ package session
 
 import (
 	"context"
+	"fmt"
 	"testing"
+	"time"
 
 	"github.com/bmcreations/loupe/internal/target"
 )
@@ -268,5 +270,57 @@ func TestAConfiguredSizeHoldsAndReturnsAtTheOpenedRate(t *testing.T) {
 		if got[i] != want[i] {
 			t.Fatalf("encoder sizes = %v, want %v", got, want)
 		}
+	}
+}
+
+// The run that stalled: -maxsize 1440 at 4 Mbps, cut to 348,486 bps and
+// 248x544, then a clean link. The climb must reach 4 Mbps, and with it 1440,
+// in six steps. It stopped at 3,969,468 and 1080 when the last 0.8% was
+// rejected as too small to be worth a change.
+func TestRecoveryFromACutRegainsTheConfiguredSize(t *testing.T) {
+	const configured = 4_000_000
+	st := &resizeStream{liveStream: &liveStream{swapStream: newSwapStream(), live: true}}
+	tgt := &liveTarget{swapTarget: swapTarget{kind: target.KindSimulator}, stream: st}
+	s, err := Open(context.Background(), "resize", tgt, target.Options{MaxFPS: 60, MaxSize: 1440, BitRate: configured})
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	coded := func(edge int) {
+		s.mu.Lock()
+		s.init.CodedWidth, s.init.CodedHeight = edge*664/1440&^1, edge
+		s.mu.Unlock()
+	}
+	coded(544)
+
+	a := NewLiveBitrateAdapter(configured)
+	a.current = 348_486
+	var rates, edges []int
+	now := time.Now()
+	for i := 0; i < 600 && a.Current() < configured; i++ {
+		now = now.Add(time.Second)
+		bps, _ := a.Observe(now, cleanSample)
+		if bps == 0 {
+			continue
+		}
+		edge, err := s.resizeForBitRate(bps)
+		if err != nil {
+			t.Fatalf("resize at %d bps: %v", bps, err)
+		}
+		rates, edges = append(rates, bps), append(edges, edge)
+		coded(edge)
+	}
+	wantRates := []int{522_729, 784_093, 1_176_139, 1_764_208, 2_646_312, configured}
+	if fmt.Sprint(rates) != fmt.Sprint(wantRates) {
+		t.Fatalf("recovery went %v (edges %v), want %v", rates, edges, wantRates)
+	}
+	if last := edges[len(edges)-1]; last != 1440 {
+		t.Fatalf("recovery ended at edge %d (edges %v), want 1440", last, edges)
+	}
+	st.mu.Lock()
+	sizes := append([]int(nil), st.sizes...)
+	st.mu.Unlock()
+	if len(sizes) == 0 || sizes[len(sizes)-1] != 0 {
+		t.Fatalf("encoder sizes = %v, want the last to restore the configured size (0)", sizes)
 	}
 }
