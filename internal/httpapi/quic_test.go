@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bmcreations/loupe/internal/quicdial"
 	"github.com/bmcreations/loupe/internal/session"
 	"github.com/quic-go/quic-go"
 )
@@ -31,7 +32,7 @@ func TestQUICSilentStreamIsNotReset(t *testing.T) {
 	}
 	defer ln.Close()
 
-	client, err := quic.DialAddr(ctx, ln.Addr().String(), &tls.Config{
+	client, err := quicdial.DialAddr(ctx, ln.Addr().String(), &tls.Config{
 		InsecureSkipVerify: true,
 		NextProtos:         []string{session.QUICALPN},
 	}, nil)

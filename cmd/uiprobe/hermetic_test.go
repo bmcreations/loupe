@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/bmcreations/loupe/internal/httpapi"
+	"github.com/bmcreations/loupe/internal/quicdial"
 	"github.com/bmcreations/loupe/internal/session"
 	"github.com/bmcreations/loupe/internal/target"
 	"github.com/bmcreations/loupe/web"
@@ -216,12 +217,12 @@ func waitQUICServing(t *testing.T, addr string) {
 }
 
 // quicGet is one HTTP/3 GET /healthz over a fresh client, dialled through
-// dialQUIC like every other QUIC client in these tests.
+// quicdial.DialAddr like every other QUIC client in these tests.
 func quicGet(addr string, timeout time.Duration) error {
 	tr := &http3.Transport{
 		TLSClientConfig: &tls.Config{InsecureSkipVerify: true, NextProtos: []string{http3.NextProtoH3}},
 		QUICConfig:      &quic.Config{EnableDatagrams: true, InitialPacketSize: 1200},
-		Dial:            dialQUIC,
+		Dial:            quicdial.DialAddr,
 	}
 	defer tr.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)

@@ -139,6 +139,21 @@ func TestAnIPPeerMustPresentACertificateForItsAddress(t *testing.T) {
 	}
 }
 
+// quic.DialAddr binds a dual-stack [::] socket, and macOS can give it a port a
+// 127.0.0.1 socket already holds. An IPv4 owner is dialled from an IPv4 socket.
+func TestQUICDialToAnIPv4OwnerUsesAnIPv4Socket(t *testing.T) {
+	ca := newTestCA(t)
+	srv := Server{Name: "x", Token: "tok", URL: quicOwner(t, ca.leaf(t, "", net.ParseIP("127.0.0.1")))}
+	qc, err := quicDial(context.Background(), srv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer qc.CloseWithError(0, "")
+	if qc.LocalAddr().(*net.UDPAddr).IP.To4() == nil {
+		t.Fatalf("dialled from %v, want an IPv4 local address", qc.LocalAddr())
+	}
+}
+
 func TestAPinHoldsEvenWhenTheChainVerifies(t *testing.T) {
 	ca := newTestCA(t)
 	pinned, _ := x509.ParseCertificate(selfSigned(t).Certificate[0])

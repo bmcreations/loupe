@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/bmcreations/loupe/internal/quicdial"
 	"github.com/bmcreations/loupe/internal/session"
 	"github.com/bmcreations/loupe/internal/target"
 	"github.com/quic-go/quic-go"
@@ -88,7 +89,7 @@ func quicDial(ctx context.Context, srv Server) (*quic.Conn, error) {
 	cfg.NextProtos = []string{session.QUICALPN}
 	dctx, cancel := context.WithTimeout(ctx, dialTimeout)
 	defer cancel()
-	qc, err := quic.DialAddr(dctx, net.JoinHostPort(host, port), cfg, &quic.Config{
+	qc, err := quicdial.DialAddr(dctx, net.JoinHostPort(host, port), cfg, &quic.Config{
 		InitialPacketSize: 1200,
 		KeepAlivePeriod:   5 * time.Second,
 	})

@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"time"
 
+	"github.com/bmcreations/loupe/internal/quicdial"
 	"github.com/bmcreations/loupe/internal/session"
 	"github.com/quic-go/quic-go"
 )
@@ -34,7 +35,7 @@ func runQUIC(rawURL string, dur, connectBudget time.Duration, insecure bool, inp
 	defer cancel()
 	start := time.Now()
 
-	qc, err := quic.DialAddr(ctx, u.Host,
+	qc, err := quicdial.DialAddr(ctx, u.Host,
 		&tls.Config{InsecureSkipVerify: insecure, NextProtos: []string{session.QUICALPN}},
 		&quic.Config{InitialPacketSize: 1200},
 	)
