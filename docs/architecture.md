@@ -48,6 +48,7 @@ connection.
 | `internal/peer/`, `internal/dest/`, `internal/t3/` | Other servers this one knows about, flag destinations, T3 Code's CLI |
 | `internal/mcpserver/` | MCP server on stdio over the Agent API |
 | `internal/trace/`, `internal/tspath/` | NDJSON trace writer; how Tailscale carries a viewer (direct, peer relay, DERP) |
+| `internal/quicdial/` | The QUIC client dial every probe and the peer relay use: `quic.DialAddr` from an IPv4 socket when the server is IPv4 |
 | `internal/awake/` | Holds off the Mac's idle sleep while a viewer or agent is active |
 | `web/` | Browser client: vanilla ES modules, no build step. `app.js` is the only importer of client modules |
 | `testdata/client/` | JSON fixtures the `web/*.test.mjs` suites load |

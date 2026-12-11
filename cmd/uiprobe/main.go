@@ -35,7 +35,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -43,6 +42,7 @@ import (
 	"time"
 
 	"github.com/bmcreations/loupe/internal/httpapi"
+	"github.com/bmcreations/loupe/internal/quicdial"
 	"github.com/bmcreations/loupe/internal/session"
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/webtransport-go"
@@ -167,7 +167,7 @@ func runWithOptions(rawURL string, opts probeOptions) ([]checkResult, error) {
 	q.Set("token", token)
 	u.RawQuery = q.Encode()
 
-	qconn, err := dialQUIC(ctx, u.Host,
+	qconn, err := quicdial.DialAddr(ctx, u.Host,
 		&tls.Config{InsecureSkipVerify: insecure, NextProtos: []string{"h3"}},
 		&quic.Config{EnableDatagrams: true, InitialPacketSize: 1200, EnableStreamResetPartialDelivery: true},
 	)
@@ -703,53 +703,4 @@ func readControlFrame(r io.Reader) ([]byte, error) {
 		return nil, err
 	}
 	return buf, nil
-}
-
-// dialQUIC is quic.DialAddr, except that for an IPv4 server it dials from an
-// IPv4 socket. quic.DialAddr binds a dual-stack wildcard socket, and macOS
-// will give that socket a port number a 127.0.0.1 socket already holds; the
-// kernel then delivers the server's replies to the other socket and the
-// handshake times out.
-func dialQUIC(ctx context.Context, hostport string, tlsCfg *tls.Config, cfg *quic.Config) (*quic.Conn, error) {
-	raddr, err := net.ResolveUDPAddr("udp", hostport)
-	if err != nil {
-		return nil, err
-	}
-	if raddr.IP.To4() == nil {
-		return quic.DialAddr(ctx, hostport, tlsCfg, cfg)
-	}
-	pc, err := net.ListenUDP("udp4", nil)
-	if err != nil {
-		return nil, err
-	}
-	tr := &quic.Transport{Conn: pc}
-	conn, err := tr.Dial(ctx, raddr, quicTLSConfig(hostport, tlsCfg), cfg)
-	if err != nil {
-		_ = tr.Close()
-		_ = pc.Close()
-		return nil, err
-	}
-	go func() {
-		<-conn.Context().Done()
-		_ = tr.Close()
-		_ = pc.Close()
-	}()
-	return conn, nil
-}
-
-// quicTLSConfig returns cfg with ServerName set to hostport's host when cfg
-// has none. quic.DialAddr takes the name from the address it is given;
-// Transport.Dial has only the resolved IP, so dialQUIC has to say it. cfg
-// itself is never modified.
-func quicTLSConfig(hostport string, cfg *tls.Config) *tls.Config {
-	if cfg.ServerName != "" {
-		return cfg
-	}
-	host, _, err := net.SplitHostPort(hostport)
-	if err != nil {
-		return cfg
-	}
-	cfg = cfg.Clone()
-	cfg.ServerName = host
-	return cfg
 }
