@@ -952,7 +952,10 @@ func TestConnectParsingAndErrors(t *testing.T) {
 		cases := map[string]string{
 			"Forwarding ADB on localhost:5555":       "localhost:5555",
 			"ADB listening at 127.0.0.1:15555 ready": "127.0.0.1:15555",
-			"Device connected on port 5557":          "localhost:5557",
+			"Device connected on port 5557":          "",
+			"Connecting to port 443":                 "",
+			"tunnel via localhost:443":               "",
+			"forwarding 127.0.0.1:0443":              "",
 			"no port here":                           "",
 			"invalid port localhost:0":               "",
 			"overflow port localhost:99999":          "",
@@ -1081,4 +1084,265 @@ func TestRelease(t *testing.T) {
 			t.Fatalf("err = %v, want ErrUpstream", err)
 		}
 	})
+}
+
+func TestPreflight(t *testing.T) {
+	newDrv := func(aws, dc string) (*Driver, *bool) {
+		called := new(bool)
+		return NewDriver(Config{
+			FindAWS:     fakeFinder(aws),
+			FindConnect: fakeFinder(dc),
+			Getenv:      emptyEnv,
+			RunCLI: func(context.Context, string, []string, []string) (string, string, error) {
+				*called = true
+				return "", "", nil
+			},
+		}), called
+	}
+	var _ cloud.ADBTunnelPreflight = (*Driver)(nil)
+
+	t.Run("accepts android and an empty platform", func(t *testing.T) {
+		drv, called := newDrv("/fake/aws", "/fake/device-connect")
+		for _, plat := range []string{"", "android", "Android"} {
+			if err := drv.Preflight(context.Background(), cloud.StartRequest{Platform: plat, Scope: testProjectARN, DeviceID: testDeviceARN}); err != nil {
+				t.Errorf("platform %q: %v", plat, err)
+			}
+		}
+		if *called {
+			t.Fatal("Preflight must not run the CLI")
+		}
+	})
+
+	t.Run("rejects other platforms with ErrBadRequest", func(t *testing.T) {
+		drv, _ := newDrv("/fake/aws", "/fake/device-connect")
+		for _, plat := range []string{"ios", "iOS", "web"} {
+			err := drv.Preflight(context.Background(), cloud.StartRequest{Platform: plat, Scope: testProjectARN, DeviceID: testDeviceARN})
+			if !errors.Is(err, cloud.ErrBadRequest) {
+				t.Errorf("platform %q: err = %v, want ErrBadRequest", plat, err)
+			}
+		}
+	})
+
+	t.Run("rejects bad ARNs with ErrBadRequest", func(t *testing.T) {
+		drv, _ := newDrv("/fake/aws", "/fake/device-connect")
+		for _, req := range []cloud.StartRequest{
+			{DeviceID: testDeviceARN},
+			{Scope: "bad-project", DeviceID: testDeviceARN},
+			{Scope: testProjectARN},
+			{Scope: testProjectARN, DeviceID: "bad-device"},
+			{Scope: testProjectARN, DeviceID: testProjectARN},
+		} {
+			if err := drv.Preflight(context.Background(), req); !errors.Is(err, cloud.ErrBadRequest) {
+				t.Errorf("%+v: err = %v, want ErrBadRequest", req, err)
+			}
+		}
+	})
+
+	t.Run("missing binaries are ErrNotInstalled", func(t *testing.T) {
+		req := cloud.StartRequest{Scope: testProjectARN, DeviceID: testDeviceARN}
+		for name, c := range map[string][2]string{
+			"no aws":            {"", "/fake/device-connect"},
+			"no device-connect": {"/fake/aws", ""},
+			"neither":           {"", ""},
+		} {
+			drv, _ := newDrv(c[0], c[1])
+			if err := drv.Preflight(context.Background(), req); !errors.Is(err, cloud.ErrNotInstalled) {
+				t.Errorf("%s: err = %v, want ErrNotInstalled", name, err)
+			}
+		}
+	})
+
+	t.Run("manager Start returns the preflight error and reserves nothing", func(t *testing.T) {
+		var calls atomic.Int32
+		mgr, err := NewProvider(Config{
+			StatePath:   filepath.Join(t.TempDir(), "aws.json"),
+			FindAWS:     fakeFinder("/fake/aws"),
+			FindConnect: fakeFinder("/fake/device-connect"),
+			Getenv:      emptyEnv,
+			RunCLI: func(context.Context, string, []string, []string) (string, string, error) {
+				calls.Add(1)
+				return "", "", nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = mgr.Start(context.Background(), cloud.StartRequest{Platform: "ios", Scope: testProjectARN, DeviceID: testDeviceARN})
+		if !errors.Is(err, cloud.ErrBadRequest) {
+			t.Fatalf("Start(ios) err = %v, want ErrBadRequest", err)
+		}
+		if sess, _ := mgr.Sessions(context.Background(), false); len(sess) != 0 {
+			t.Fatalf("sessions = %+v, want none", sess)
+		}
+		if calls.Load() != 0 {
+			t.Fatalf("CLI ran %d times", calls.Load())
+		}
+	})
+}
+
+func TestReserveKeepsARNWhenOptionalFieldsDoNotDecode(t *testing.T) {
+	var recorded []cloud.TunnelReservation
+	ctx := cloud.WithReservationRecorder(context.Background(), func(res cloud.TunnelReservation) error {
+		recorded = append(recorded, res)
+		return nil
+	})
+	var stops atomic.Int32
+	drv := NewDriver(Config{
+		FindAWS:     fakeFinder("/fake/aws"),
+		FindConnect: fakeFinder("/fake/device-connect"),
+		Getenv:      emptyEnv,
+		RunCLI: func(_ context.Context, _ string, args []string, _ []string) (string, string, error) {
+			joined := strings.Join(args, " ")
+			switch {
+			case strings.Contains(joined, "create-remote-access-session"):
+				// device is a string, not an object: the full decode fails.
+				return fmt.Sprintf(`{"remoteAccessSession":{"arn":%q,"status":"PENDING","device":"oops"}}`, testSessionARN), "", nil
+			case strings.Contains(joined, "stop-remote-access-session"):
+				stops.Add(1)
+			}
+			return `{}`, "", nil
+		},
+	})
+	res, err := drv.Reserve(ctx, cloud.StartRequest{Scope: testProjectARN, DeviceID: testDeviceARN})
+	if !errors.Is(err, cloud.ErrUpstream) {
+		t.Fatalf("err = %v, want ErrUpstream", err)
+	}
+	if res.SessionID != testSessionARN {
+		t.Fatalf("returned SessionID = %q, want the billed ARN", res.SessionID)
+	}
+	if len(recorded) != 1 || recorded[0].SessionID != testSessionARN {
+		t.Fatalf("recorded = %+v, want the ARN recorded once", recorded)
+	}
+	if stops.Load() != 1 {
+		t.Fatalf("stop calls = %d, want 1", stops.Load())
+	}
+}
+
+func TestReleaseUsesTheARNRegion(t *testing.T) {
+	const eastARN = "arn:aws:devicefarm:eu-central-1:123456789012:session:070fc3ca-7ec1-4741-9c1f-d3e044efc506/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+	var got []cliCall
+	drv := NewDriver(Config{
+		FindAWS: fakeFinder("/fake/aws"),
+		Getenv: func(k string) string {
+			if k == "AWS_REGION" {
+				return "us-east-1" // the region configured now differs from the session's
+			}
+			return ""
+		},
+		RunCLI: func(_ context.Context, bin string, args []string, env []string) (string, string, error) {
+			got = append(got, cliCall{bin, args, env})
+			return `{}`, "", nil
+		},
+	})
+	if err := drv.Release(context.Background(), cloud.TunnelReservation{SessionID: eastARN}); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("calls = %d", len(got))
+	}
+	args := strings.Join(got[0].args, " ")
+	if !strings.Contains(args, "--region eu-central-1") || strings.Contains(args, "us-east-1") {
+		t.Fatalf("release args = %q, want the ARN's region", args)
+	}
+	if !strings.Contains(args, "--arn "+eastARN) {
+		t.Fatalf("release args = %q", args)
+	}
+
+	// A bad region configured now must not block releasing a billed session.
+	drv = NewDriver(Config{
+		FindAWS: fakeFinder("/fake/aws"),
+		Getenv: func(k string) string {
+			if k == "AWS_REGION" {
+				return "not a region"
+			}
+			return ""
+		},
+		RunCLI: func(context.Context, string, []string, []string) (string, string, error) { return `{}`, "", nil },
+	})
+	if err := drv.Release(context.Background(), cloud.TunnelReservation{SessionID: eastARN}); err != nil {
+		t.Fatalf("Release with a bad configured region: %v", err)
+	}
+}
+
+func TestRegionFromARN(t *testing.T) {
+	for in, want := range map[string]string{
+		testSessionARN: "us-west-2",
+		"arn:aws:devicefarm:eu-central-1:123456789012:session:p/s": "eu-central-1",
+		"":                                    "",
+		"arn:aws:s3:us-west-2:123456789012:x": "",
+		"not an arn":                          "",
+	} {
+		if got := regionFromARN(in); got != want {
+			t.Errorf("regionFromARN(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestConnectIgnoresUnrelatedPortMessages(t *testing.T) {
+	t.Run("skips port 443 chatter until a loopback serial appears", func(t *testing.T) {
+		proc := newFakeTunnelProc()
+		drv := NewDriver(Config{
+			FindConnect: fakeFinder("/fake/device-connect"),
+			Getenv:      emptyEnv,
+			StartTunnel: func(context.Context, string, []string, []string) (TunnelProcess, error) {
+				go func() {
+					proc.writeLine("Connecting to port 443")
+					proc.writeLine("TLS handshake with localhost:443 done")
+					proc.writeLine("Forwarding ADB on localhost:5555")
+				}()
+				return proc, nil
+			},
+		})
+		h, err := drv.Connect(context.Background(), cloud.TunnelReservation{SessionID: testSessionARN})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if h.Serial != "localhost:5555" {
+			t.Fatalf("Serial = %q, want localhost:5555", h.Serial)
+		}
+		_ = h.Close()
+	})
+
+	t.Run("only unrelated port lines is a failure, not an activation", func(t *testing.T) {
+		proc := newFakeTunnelProc()
+		drv := NewDriver(Config{
+			FindConnect: fakeFinder("/fake/device-connect"),
+			Getenv:      emptyEnv,
+			StartTunnel: func(context.Context, string, []string, []string) (TunnelProcess, error) {
+				go func() {
+					proc.writeLine("Connecting to port 443")
+					proc.finish()
+				}()
+				return proc, nil
+			},
+		})
+		_, err := drv.Connect(context.Background(), cloud.TunnelReservation{SessionID: testSessionARN})
+		if !errors.Is(err, cloud.ErrUpstream) {
+			t.Fatalf("err = %v, want ErrUpstream", err)
+		}
+		if !proc.closed.Load() {
+			t.Fatal("process must be closed")
+		}
+	})
+}
+
+func TestValidTunnelSerial(t *testing.T) {
+	for s, want := range map[string]bool{
+		"localhost:5555":    true,
+		"127.0.0.1:15555":   true,
+		"localhost:1024":    true,
+		"localhost:443":     false,
+		"localhost:0":       false,
+		"localhost:65536":   false,
+		"localhost:05555":   false,
+		"192.168.0.2:5555":  false,
+		"example.com:5555":  false,
+		"localhost":         false,
+		"":                  false,
+		"localhost:5555 -x": false,
+	} {
+		if got := ValidTunnelSerial(s); got != want {
+			t.Errorf("ValidTunnelSerial(%q) = %v, want %v", s, got, want)
+		}
+	}
 }

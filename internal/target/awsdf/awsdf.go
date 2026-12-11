@@ -52,9 +52,10 @@ var (
 	validSessionARNRE = regexp.MustCompile(`^arn:aws(?:-[a-z0-9-]+)?:devicefarm:[a-z]{2}(?:-[a-z0-9]+)+-[0-9]+:[0-9]{12}:(?:session|remote-access-session):[A-Za-z0-9_-]{1,128}(?:/[A-Za-z0-9_-]{1,128})?$`)
 	validNextTokenRE  = regexp.MustCompile(`^[^-\s\x00-\x1f][^\s\x00-\x1f]*$`)
 
-	// Tunnel serial patterns emitted by device-connect on stdout/stderr.
+	// Tunnel serial pattern emitted by device-connect on stdout/stderr: an
+	// explicit loopback host and port. A bare "port N" is never a serial: it
+	// matches unrelated messages ("connecting to port 443").
 	reTunnelHostPort = regexp.MustCompile(`\b(localhost|127\.0\.0\.1):([0-9]{1,5})\b`)
-	reTunnelPortOnly = regexp.MustCompile(`(?i)\bport[:\s=]+([0-9]{2,5})\b`)
 )
 
 // ValidRegion reports whether s is a valid AWS region name (e.g. "us-west-2").
@@ -602,6 +603,73 @@ type remoteAccessSessionResp struct {
 	RemoteAccessSession remoteAccessSession `json:"remoteAccessSession"`
 }
 
+// validateStart checks a start request and returns the project ARN (the
+// request's scope, else the stored default) and the device ARN. It runs
+// nothing and reserves nothing.
+func (d *Driver) validateStart(req cloud.StartRequest, rc resolvedConfig) (scope, deviceARN string, err error) {
+	if p := strings.TrimSpace(req.Platform); p != "" && !strings.EqualFold(p, "android") {
+		return "", "", fmt.Errorf("%w: AWS Device Farm supports android only, not %q", cloud.ErrBadRequest, p)
+	}
+	if err := rc.validate(); err != nil {
+		return "", "", err
+	}
+	scope = strings.TrimSpace(req.Scope)
+	if scope == "" {
+		scope = rc.defaultScope
+	}
+	if scope == "" {
+		return "", "", fmt.Errorf("%w: AWS Device Farm project ARN is required", cloud.ErrBadRequest)
+	}
+	if !ValidProjectARN(scope) {
+		return "", "", fmt.Errorf("%w: invalid AWS Device Farm project ARN", cloud.ErrBadRequest)
+	}
+	deviceARN = strings.TrimSpace(req.DeviceID)
+	if deviceARN == "" {
+		return "", "", fmt.Errorf("%w: AWS Device Farm device ARN is required", cloud.ErrBadRequest)
+	}
+	if !ValidDeviceARN(deviceARN) {
+		return "", "", fmt.Errorf("%w: invalid AWS Device Farm device ARN", cloud.ErrBadRequest)
+	}
+	return scope, deviceARN, nil
+}
+
+// Preflight implements cloud.ADBTunnelPreflight: it rejects a start that
+// cannot succeed before any session exists. A bad request (platform other
+// than android, missing or malformed ARNs) is ErrBadRequest; a missing aws or
+// device-connect binary is ErrNotInstalled.
+func (d *Driver) Preflight(_ context.Context, req cloud.StartRequest) error {
+	rc := d.resolveConfig()
+	if _, _, err := d.validateStart(req, rc); err != nil {
+		return err
+	}
+	if d.findAWS(d.cfg.AWSCLI) == "" {
+		return fmt.Errorf("%w: aws CLI not found", cloud.ErrNotInstalled)
+	}
+	if d.findConnect(d.cfg.DeviceConnectCLI) == "" {
+		return fmt.Errorf("%w: device-connect binary not found", cloud.ErrNotInstalled)
+	}
+	return nil
+}
+
+// regionFromARN returns the region of a Device Farm ARN
+// (arn:<partition>:devicefarm:<region>:...), or "" when s has none.
+func regionFromARN(s string) string {
+	parts := strings.SplitN(strings.TrimSpace(s), ":", 6)
+	if len(parts) < 6 || parts[0] != "arn" || parts[2] != "devicefarm" || !ValidRegion(parts[3]) {
+		return ""
+	}
+	return parts[3]
+}
+
+// forSession returns rc with the region taken from a session ARN. A session
+// lives in the region its ARN names, whatever AWS_REGION says now.
+func (rc resolvedConfig) forSession(sessionARN string) resolvedConfig {
+	if r := regionFromARN(sessionARN); r != "" {
+		rc.region = r
+	}
+	return rc
+}
+
 // Reserve creates an AWS Device Farm remote access session with
 // --interaction-mode NO_VIDEO and polls get-remote-access-session until RUNNING.
 func (d *Driver) Reserve(ctx context.Context, req cloud.StartRequest) (cloud.TunnelReservation, error) {
@@ -615,27 +683,9 @@ func (d *Driver) Reserve(ctx context.Context, req cloud.StartRequest) (cloud.Tun
 	}
 
 	rc := d.resolveConfig()
-	if err := rc.validate(); err != nil {
+	scope, deviceARN, err := d.validateStart(req, rc)
+	if err != nil {
 		return cloud.TunnelReservation{}, err
-	}
-
-	scope := strings.TrimSpace(req.Scope)
-	if scope == "" {
-		scope = rc.defaultScope
-	}
-	if scope == "" {
-		return cloud.TunnelReservation{}, fmt.Errorf("%w: AWS Device Farm project ARN is required", cloud.ErrBadRequest)
-	}
-	if !ValidProjectARN(scope) {
-		return cloud.TunnelReservation{}, fmt.Errorf("%w: invalid AWS Device Farm project ARN", cloud.ErrBadRequest)
-	}
-
-	deviceARN := strings.TrimSpace(req.DeviceID)
-	if deviceARN == "" {
-		return cloud.TunnelReservation{}, fmt.Errorf("%w: AWS Device Farm device ARN is required", cloud.ErrBadRequest)
-	}
-	if !ValidDeviceARN(deviceARN) {
-		return cloud.TunnelReservation{}, fmt.Errorf("%w: invalid AWS Device Farm device ARN", cloud.ErrBadRequest)
 	}
 
 	createArgs := rc.withProfile(
@@ -651,22 +701,41 @@ func (d *Driver) Reserve(ctx context.Context, req cloud.StartRequest) (cloud.Tun
 		return cloud.TunnelReservation{}, wrapAWSError("create AWS Device Farm session", stdout, stderr, err)
 	}
 
-	var created remoteAccessSessionResp
-	if err := json.Unmarshal([]byte(stdout), &created); err != nil {
+	// Decode the ARN on its own first: it is the one field the release needs,
+	// and a surprise in any optional field must not lose a billed session.
+	var arnOnly struct {
+		RemoteAccessSession struct {
+			ARN string `json:"arn"`
+		} `json:"remoteAccessSession"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &arnOnly); err != nil {
 		return cloud.TunnelReservation{}, fmt.Errorf("%w: AWS Device Farm returned an unreadable create response", cloud.ErrUpstream)
 	}
-	sess := created.RemoteAccessSession
-	if !ValidSessionARN(sess.ARN) {
+	sessionARN := arnOnly.RemoteAccessSession.ARN
+	if !ValidSessionARN(sessionARN) {
 		return cloud.TunnelReservation{}, fmt.Errorf("%w: AWS Device Farm returned an invalid session ARN", cloud.ErrUpstream)
 	}
-	// The session is billed from here on: persist its ARN before polling so
-	// a crash or a failed poll still leaves a release record. Every failure
-	// below returns this reservation so the manager retries the release.
-	created0 := cloud.TunnelReservation{SessionID: sess.ARN, Scope: scope, DeviceKind: "device", Model: strings.TrimSpace(req.Model)}
+	// The session is billed from here on: persist its ARN before decoding
+	// anything else or polling, so a crash, a bad field or a failed poll
+	// still leaves a release record. Every failure below returns this
+	// reservation so the manager retries the release.
+	created0 := cloud.TunnelReservation{
+		SessionID:  sessionARN,
+		Scope:      scope,
+		DeviceKind: "device",
+		Model:      strings.TrimSpace(req.Model),
+		Metadata:   map[string]string{"region": regionFromARN(sessionARN)},
+	}
 	if err := cloud.RecordReservation(ctx, created0); err != nil {
-		d.bestEffortStop(awsBin, rc, sess.ARN)
+		d.bestEffortStop(awsBin, rc, sessionARN)
 		return created0, err
 	}
+	var created remoteAccessSessionResp
+	if err := json.Unmarshal([]byte(stdout), &created); err != nil {
+		d.bestEffortStop(awsBin, rc, sessionARN)
+		return created0, fmt.Errorf("%w: AWS Device Farm returned an unreadable create response", cloud.ErrUpstream)
+	}
+	sess := created.RemoteAccessSession
 
 	for !strings.EqualFold(sess.Status, "RUNNING") {
 		if isTerminalSessionStatus(sess.Status) {
@@ -682,9 +751,10 @@ func (d *Driver) Reserve(ctx context.Context, req cloud.StartRequest) (cloud.Tun
 		case <-timer.C:
 		}
 
-		getArgs := rc.withProfile(
+		src := rc.forSession(sess.ARN)
+		getArgs := src.withProfile(
 			"devicefarm", "get-remote-access-session",
-			"--region", rc.region,
+			"--region", src.region,
 			"--arn", sess.ARN,
 			"--output", "json",
 		)
@@ -721,7 +791,7 @@ func (d *Driver) Reserve(ctx context.Context, req cloud.StartRequest) (cloud.Tun
 	if osVer == "" {
 		osVer = strings.TrimSpace(req.OSVersion)
 	}
-	meta := map[string]string{}
+	meta := map[string]string{"region": regionFromARN(sess.ARN)}
 	if sess.HostAddress != "" {
 		meta["hostAddress"] = sess.HostAddress
 	}
@@ -745,6 +815,7 @@ func (d *Driver) bestEffortStop(awsBin string, rc resolvedConfig, sessionARN str
 	}
 	stopCtx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
 	defer cancel()
+	rc = rc.forSession(sessionARN)
 	args := rc.withProfile(
 		"devicefarm", "stop-remote-access-session",
 		"--region", rc.region,
@@ -786,7 +857,7 @@ func (d *Driver) Connect(ctx context.Context, res cloud.TunnelReservation) (clou
 		return cloud.TunnelHandle{}, fmt.Errorf("%w: invalid AWS Device Farm session ARN", cloud.ErrBadRequest)
 	}
 
-	rc := d.resolveConfig()
+	rc := d.resolveConfig().forSession(res.SessionID)
 	if err := rc.validate(); err != nil {
 		return cloud.TunnelHandle{}, err
 	}
@@ -877,24 +948,27 @@ func (d *Driver) Connect(ctx context.Context, res cloud.TunnelReservation) (clou
 }
 
 // ParseTunnelSerial extracts a forwarded local ADB serial (`localhost:<port>`
-// or `127.0.0.1:<port>`) from a line printed by device-connect.
+// or `127.0.0.1:<port>`) from a line printed by device-connect. Only an
+// explicit loopback host:port counts; a bare "port N" never does.
 func ParseTunnelSerial(line string) string {
 	if m := reTunnelHostPort.FindStringSubmatch(line); m != nil {
-		if validPort(m[2]) {
-			return m[1] + ":" + m[2]
-		}
-	}
-	if m := reTunnelPortOnly.FindStringSubmatch(line); m != nil {
-		if validPort(m[1]) {
-			return "localhost:" + m[1]
+		if serial := m[1] + ":" + m[2]; ValidTunnelSerial(serial) {
+			return serial
 		}
 	}
 	return ""
 }
 
-func validPort(s string) bool {
-	p, err := strconv.Atoi(s)
-	return err == nil && p >= 1 && p <= 65535
+// ValidTunnelSerial reports whether s is a loopback adb serial a tunnel can
+// forward to: localhost or 127.0.0.1 with an unprivileged port. Ports below
+// 1024 (443, 80, ...) belong to other services, not an ADB forward.
+func ValidTunnelSerial(s string) bool {
+	host, port, ok := strings.Cut(s, ":")
+	if !ok || (host != "localhost" && host != "127.0.0.1") {
+		return false
+	}
+	p, err := strconv.Atoi(port)
+	return err == nil && strconv.Itoa(p) == port && p >= 1024 && p <= 65535
 }
 
 // Release stops the AWS Device Farm remote access session.
@@ -909,7 +983,9 @@ func (d *Driver) Release(ctx context.Context, res cloud.TunnelReservation) error
 	if awsBin == "" {
 		return fmt.Errorf("%w: aws CLI not found", cloud.ErrNotInstalled)
 	}
-	rc := d.resolveConfig()
+	// The session lives in the region its ARN names, not the region
+	// configured now: an orphan from before a region change still releases.
+	rc := d.resolveConfig().forSession(res.SessionID)
 	if err := rc.validate(); err != nil {
 		return err
 	}
