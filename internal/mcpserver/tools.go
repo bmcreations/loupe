@@ -108,11 +108,12 @@ type tapIn struct {
 	Targeted
 	X        *int          `json:"x,omitempty" jsonschema:"device pixels (omit when matching a node)"`
 	Y        *int          `json:"y,omitempty" jsonschema:"device pixels"`
-	Text     string        `json:"text,omitempty" jsonschema:"match node text (falls back to desc if no text matches)"`
-	ID       string        `json:"id,omitempty" jsonschema:"match resource-id or accessibility id (bare Android name matches any package)"`
+	Text     string        `json:"text,omitempty" jsonschema:"match node text; else desc (see textOnly)"`
+	TextOnly bool          `json:"textOnly,omitempty" jsonschema:"text: never fall back to desc"`
+	ID       string        `json:"id,omitempty" jsonschema:"match resource-id or accessibility id (bare Android name: any package)"`
 	Desc     string        `json:"desc,omitempty" jsonschema:"match content description"`
 	Contains bool          `json:"contains,omitempty" jsonschema:"case-insensitive substring match for text/desc"`
-	Index    *int          `json:"index,omitempty" jsonschema:"0-based match index when multiple nodes match"`
+	Index    *int          `json:"index,omitempty" jsonschema:"0-based index when several nodes match"`
 	WaitMs   int           `json:"waitMs,omitempty" jsonschema:"poll up to ms (max 20000) for node"`
 	Expect   *target.Match `json:"expect,omitempty" jsonschema:"with x,y: tap only if point hits this node (409 expectMismatch otherwise; waitMs up to 20000)"`
 }
@@ -120,7 +121,7 @@ type tapIn struct {
 func (in tapIn) request() httpapi.InputRequest {
 	if in.Text != "" || in.ID != "" || in.Desc != "" {
 		return httpapi.InputRequest{Action: "tap", Match: &target.Match{
-			ID: in.ID, Text: in.Text, Desc: in.Desc, Contains: in.Contains, Index: in.Index, WaitMs: in.WaitMs,
+			ID: in.ID, Text: in.Text, TextOnly: in.TextOnly, Desc: in.Desc, Contains: in.Contains, Index: in.Index, WaitMs: in.WaitMs,
 		}}
 	}
 	req := httpapi.InputRequest{Action: "tap", Expect: in.Expect}

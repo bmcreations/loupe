@@ -7523,6 +7523,9 @@
         "text": {
           "type": "string"
         },
+        "textOnly": {
+          "type": "boolean"
+        },
         "waitMs": {
           "type": "integer"
         }

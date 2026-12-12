@@ -165,3 +165,61 @@ func TestPickSkipsNodesATapCannotReach(t *testing.T) {
 		}
 	}
 }
+
+func TestTextOnlySkipsTheDescFallback(t *testing.T) {
+	root := &Node{Bounds: [4]int{0, 0, 1080, 2400}, Children: []*Node{
+		{Class: "ImageButton", Desc: "Send", Bounds: [4]int{900, 100, 1000, 200}},
+	}}
+	if found, inDesc := FindNodesVia(root, Match{Text: "Send", TextOnly: true}); len(found) != 0 || inDesc {
+		t.Fatalf("textOnly found %d nodes, inDesc %v; want none", len(found), inDesc)
+	}
+	if _, _, err := Pick(root, Match{Text: "Send", TextOnly: true}); !errors.Is(err, ErrNoMatch) {
+		t.Fatalf("Pick err = %v; want ErrNoMatch", err)
+	}
+	if found, inDesc := FindNodesVia(root, Match{Text: "Send"}); len(found) != 1 || !inDesc {
+		t.Fatalf("without textOnly found %d nodes, inDesc %v; want the icon by its desc", len(found), inDesc)
+	}
+}
+
+func TestTextOnlyStillMatchesNodeText(t *testing.T) {
+	n, _, err := Pick(labelTree(), Match{Text: "Search", TextOnly: true})
+	if err != nil || n.Text != "Search" {
+		t.Fatalf("picked %+v, %v; want the Search text node", n, err)
+	}
+	n, _, err = Pick(labelTree(), Match{Text: "search", Contains: true, TextOnly: true})
+	if err != nil || n.Text != "Search" {
+		t.Fatalf("contains: picked %+v, %v", n, err)
+	}
+}
+
+func TestTextOnlyLeavesDescAndIDMatchingAlone(t *testing.T) {
+	if n, _, err := Pick(labelTree(), Match{Desc: "Send", TextOnly: true}); err != nil || n.Desc != "Send" {
+		t.Fatalf("desc: picked %+v, %v", n, err)
+	}
+	if n, _, err := Pick(labelTree(), Match{ID: "send", TextOnly: true}); err != nil || n.ID != "send" {
+		t.Fatalf("id: picked %+v, %v", n, err)
+	}
+	// Without text it is a no-op, not an error.
+	if found := FindNodes(labelTree(), Match{Desc: "Scan QR code", TextOnly: true}); len(found) != 1 {
+		t.Fatalf("textOnly without text found %d nodes; want 1", len(found))
+	}
+}
+
+func TestReachesWithTextOnlyIgnoresDesc(t *testing.T) {
+	root := &Node{Bounds: [4]int{0, 0, 1080, 2400}, Children: []*Node{
+		{Class: "ImageButton", Desc: "Send", Bounds: [4]int{900, 100, 1000, 200}},
+	}}
+	if ok, _ := (Match{Text: "Send"}).Reaches(root, 950, 150); !ok {
+		t.Fatal("Reaches = false without textOnly; want the desc fallback")
+	}
+	if ok, at := (Match{Text: "Send", TextOnly: true}).Reaches(root, 950, 150); ok || at == nil {
+		t.Fatalf("Reaches = %v, at %v with textOnly; want false and the node at the point", ok, at)
+	}
+}
+
+func TestMatchStringNamesTextOnly(t *testing.T) {
+	got := Match{Text: "Send", TextOnly: true}.String()
+	if got != `text="Send" textOnly` {
+		t.Fatalf("String = %q", got)
+	}
+}

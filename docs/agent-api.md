@@ -186,6 +186,7 @@ pulses where it last acted for 20 seconds more, then fades.
 | `id` | Resource id on Android, accessibility identifier on iOS. A bare Android name (`send`) matches any package's `:id/send`. On a simulator, a Flutter id on a `Semantics` around a button needs more than `identifier` (see below). |
 | `text` | The node's text, or the label of a node that has no text (see below). On a simulator a button's label is its `text`. |
 | `desc` | The content description. |
+| `textOnly` | `true` matches `text` against node text only, never a `desc`. Without `text` it does nothing. |
 | `contains` | `true` makes `text` and `desc` case-insensitive substring matches. Otherwise they match exactly. |
 
 A node has to satisfy every field given. Flutter and React Native put a
@@ -196,7 +197,8 @@ reports the same label as `text`. So when no node a tap can reach has matching
 always wins, with or without `contains`: a TextView reading "Search" is picked
 over an icon whose `desc` is "Search", and a node with text "Archive" and
 `desc` "Delete" never matches `text=Delete`. `desc` stays a match on `desc`
-alone.
+alone. `"textOnly":true` turns the fallback off, in `match`, `find` and
+`expect`: `text` then finds a node's text or nothing.
 
 A Flutter id can match on Android and not on an iOS simulator.
 `Semantics(identifier: 'send', child: IconButton(...))` gives Android a `View`
@@ -215,7 +217,15 @@ more than once:
   `text` would have appeared on a later one. Several found that way don't end
   it: it keeps looking, as it does for no match, because the screen on its
   way out can carry the label on icons. If the time runs out first, it answers
-  409 `ambiguous` with them, as a single look does.
+  409 `ambiguous` with them, as a single look does. A `wait` also keeps
+  looking past one such node while the last input was a tap, less than 1
+  second ago, on a point inside that node: it is the icon just tapped, on the
+  screen being left. It answers with the node once the second is up, or when
+  its `waitMs` runs out, so a control that only ever carries its label in
+  `desc` still answers. This does not apply to a `tap`, which would wait up
+  to a second on every repeated tap, or to a node found by its `text`. An icon
+  on a screen that stays more than a second, or one the tap did not touch,
+  still ends the wait: pass `textOnly` or an `id` there.
 - A scroll `find` falls back only to nodes centred in the list it scrolls.
   Until the row scrolls into view no node has its `text`, and a toolbar icon
   carrying the label as its `desc` would otherwise stop the scroll before the
@@ -270,8 +280,9 @@ node holds the point when the point is inside its bounds, right and bottom
 edges excluded. Nodes with no area and nodes a simulator marks `occluded`
 never hold it.
 
-`expect` takes the `match` fields above (`id`, `text`, `desc`, `contains`,
-with the `text` to `desc` fallback applied to the nodes on that path) and
+`expect` takes the `match` fields above (`id`, `text`, `textOnly`, `desc`,
+`contains`, with the `text` to `desc` fallback applied to the nodes on that
+path unless `textOnly` is set) and
 `waitMs`, but no `index`, since it names the node under the point rather than
 picking one of several.
 
@@ -326,7 +337,9 @@ as no movement.
 `{"action":"wait","match":{"text":"Inbox"}}` dumps until the node appears and
 answers with it, for 10 seconds unless the match sets `waitMs`. It is not
 arbitrated and not logged, so a held target does not refuse it. In a sequence
-it holds the next step until a screen has loaded.
+it holds the next step until a screen has loaded. After a tap, a wait for
+`text` does not pass on the `desc` of the icon just tapped for 1 second (see
+Tap by selector); `"textOnly":true` waits for node text alone.
 
 #### Long press
 
