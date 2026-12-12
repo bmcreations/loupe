@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -98,6 +99,7 @@ type fakeCLI struct {
 	// behaviour switches
 	oneShot           bool   // connect prints its banner and exits instead of staying attached
 	omitPort          bool   // banner has no Local Port line (list-tunnels has it)
+	omitDeviceID      bool   // banner and failed-connect output name no device ID
 	expireOnReconnect bool   // connect on a connected device hands out a new session
 	failAfterSession  bool   // connect prints session and device, then fails
 	failBeforeBanner  string // connect prints this and fails without a session
@@ -279,6 +281,15 @@ func (f *fakeCLI) resolveFree(flags map[string]string) (fakeDevice, bool) {
 	return f.resolve(flags)
 }
 
+// deviceIDLine is the banner's hardware ID line, empty when the CLI version
+// under test does not print one.
+func (f *fakeCLI) deviceIDLine(d fakeDevice) string {
+	if f.omitDeviceID {
+		return ""
+	}
+	return "Device ID: " + d.udid + "\n"
+}
+
 type cliResult struct {
 	stdout string
 	stderr string
@@ -323,6 +334,18 @@ func (f *fakeCLI) exec(c cliCall) cliResult {
 
 	case "stop":
 		if len(flags) == 0 {
+			// The captured help says a plain `stop` stops the orchestrator and
+			// every session on it.
+			udids := make([]string, 0, len(f.sessions))
+			for udid := range f.sessions {
+				udids = append(udids, udid)
+			}
+			sort.Strings(udids)
+			for _, udid := range udids {
+				f.stopped = append(f.stopped, udid+"/"+f.sessions[udid])
+				delete(f.sessions, udid)
+				delete(f.ports, udid)
+			}
 			f.orchOn = false
 			return cliResult{stdout: "Orchestrator stopped\n"}
 		}
@@ -387,14 +410,14 @@ func (f *fakeCLI) exec(c cliCall) cliResult {
 		}
 		if f.failAfterSession {
 			return cliResult{
-				stdout: "Device ID: " + dev.udid + "\nSession ID: " + sid + "\n",
+				stdout: f.deviceIDLine(dev) + "Session ID: " + sid + "\n",
 				stderr: "Error: adb forward failed\n",
 				fail:   true,
 			}
 		}
 		banner := "TUNNEL CONNECTED SUCCESSFULLY\n" +
 			"Device: " + dev.model + "\n" +
-			"Device ID: " + dev.udid + "\n" +
+			f.deviceIDLine(dev) +
 			"Build ID: build-" + strconv.Itoa(f.nextSess) + "\n" +
 			"Session ID: " + sid + "\n"
 		if !f.omitPort {
