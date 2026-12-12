@@ -1270,7 +1270,14 @@ func watchDevices(ctx context.Context, adb android.ADB, names func(context.Conte
 				if rerr != nil {
 					rec["error"] = rerr.Error()
 				}
-				fmt.Printf("adb: restarted the server after %d failures (killed pid %d, err %v)\n", v.Failures, pid, rerr)
+				if errors.Is(rerr, android.ErrExternalADBBridge) {
+					// A provider's bridge owns the port. ADBHealth allows
+					// one restart per interval, so this prints at that rate.
+					rec["action"] = "restart-skipped"
+					fmt.Printf("adb: left the server alone after %d failures: %v\n", v.Failures, rerr)
+				} else {
+					fmt.Printf("adb: restarted the server after %d failures (killed pid %d, err %v)\n", v.Failures, pid, rerr)
+				}
 				tr.Record(rec)
 				// Try the new server straight away rather than after 30s.
 				backoff = time.Second
