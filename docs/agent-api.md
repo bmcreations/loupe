@@ -1066,7 +1066,7 @@ answers 404; with no CLI found, the routes that run it answer 503, except
 |---|---|---|
 | `GET /api/revyl[?sync=1]` | The devices loupe started or adopted. `sync=1` first reads the account's sessions with `revyl device list`. | 200 `{"devices":[RevylDevice]}` |
 | `POST /api/revyl {"platform","model","osVersion"}` | Starts a device in the background. `platform` is `android` or `ios`; `model` and `osVersion` are optional names from `/api/revyl/targets`. | 202 `{"key"}`; 409 while another starts or at the `LOUPE_CLOUD_MAX_SESSIONS` cap; 400 for a bad body |
-| `DELETE /api/revyl?key=` or `?target=revyl:<id>` | Runs `revyl device stop`; the device shows as `stopping` until it answers, then its target and sessions end. A failed row is forgotten. | 200 `{"devices":[…]}`; 409 while it is still starting or a stop is already running; 404 unknown (until loupe has read the account once, it runs `revyl device list` first, and answers 502 if that fails, or 409 while a start runs); 502 when Revyl did not confirm, leaving it `stopping` with `stopError`; loupe retries the stop (5 s, doubling up to 5 min) and a second `DELETE` retries at once |
+| `DELETE /api/revyl?key=` or `?target=revyl:<id>` | Runs `revyl device stop`; the device shows as `stopping` until it answers, then its target and sessions end. A failed row is forgotten. A device whose stop keeps failing can be dropped with `DELETE /api/cloud/revyl/sessions?key=…&force=1`. | 200 `{"devices":[…]}`; 409 while it is still starting or a stop is already running; 404 unknown (until loupe has read the account once, it runs `revyl device list` first, and answers 502 if that fails, or 409 while a start runs); 502 when Revyl did not confirm, leaving it `stopping` with `stopError`; loupe retries the stop (5 s, doubling up to 5 min) and a second `DELETE` retries at once |
 | `GET /api/revyl/targets` | Models and OS versions per platform, from `revyl device targets`. | 200 `{"platforms":{"android":[{"model","runtime"}]}}` |
 | `GET /api/revyl/billing[?fresh=1]` | The plan, the free minutes left and the price of a minute, from `revyl billing status --json`. One read answers for 30 s; `fresh=1` reads again, and a device starting or stopping, or a sign-in or sign-out through loupe, drops it. Nothing goes to the trace. | 200 `RevylBillingResponse`; 409 `{"error"}` with no CLI or signed out; 501 `{"error":"unsupported"}` from a CLI without `billing status`; 502 `{"error"}` when it fails |
 | `GET /api/revyl/account` | Whether the CLI is installed and signed in, and how. | 200 `RevylAccountResponse` |
@@ -1128,7 +1128,7 @@ providers keep their underlying Android `"device"` or `"emulator"` kind.
 | `GET /api/cloud/providers` | Registered providers and their capabilities (`kind`, `platforms`, `authModes`, `canInstallCLI`, `supportsExtend`, `supportsBilling`, `supportsAdopt`, `scopeLabel`, `regions`). | 200 `{"providers":[ProviderMeta]}` |
 | `GET /api/cloud/{provider}/sessions[?sync=1]` | Sessions started or adopted by loupe. `sync=1` refreshes from the provider when supported. | 200 `{"sessions":[Session]}` |
 | `POST /api/cloud/{provider}/sessions` | Starts or reserves a cloud device asynchronously (`platform`, `model`, `osVersion`, `deviceId`, `api`, `scope`). | 202 `{"key"}`; 400 when the provider rejects the request before starting; 409 while busy, at the session cap, while credentials are being changed, when not signed in, or when the provider's state file was unreadable; 503 if the CLI is missing or the provider cannot be reached |
-| `DELETE /api/cloud/{provider}/sessions?key=\|target=[&force=true]` | Stops or releases a session and removes its target. `force=true` is for a session stuck in `stopping` because its release keeps failing (a rotated key, say): it makes one more release attempt and, if that fails too, drops the record anyway and returns a `warning` that the remote session may still be running and billed. | 200 `{"sessions":[…],"warning"?}`; 404 unknown; 409 while starting or while a stop or release is in flight (with `force`: not `stopping`, or a release already in flight); 501 with `force` on a provider that cannot drop one; 502 upstream failure |
+| `DELETE /api/cloud/{provider}/sessions?key=\|target=[&force=1]` | Stops or releases a session and removes its target. `force=1` (or `force=true`; any other value, `0` included, is an ordinary stop) is for a session stuck in `stopping` because its release keeps failing (a rotated key, say): it makes one more release attempt and, if that fails too, drops the record and its target anyway and returns a `warning` that the remote session may still be running and billed. Revyl and the providers run by the generic ADB-tunnel manager support it; Firebase does not. | 200 `{"sessions":[…],"warning"?}`; 404 unknown; 400 with no `key` or `target`; 409 while starting or while a stop or release is in flight (with `force`: not `stopping`, or a release already in flight); 501 with `force` on a provider that cannot drop one (Firebase); 502 upstream failure |
 | `POST /api/cloud/{provider}/sessions/extend` | Extends a timed reservation (`key`, `minutes`). | 200 `{"sessions":[…]}`; 501 if unsupported |
 | `GET /api/cloud/{provider}/catalog[?scope=]` | Available device models and OS versions. | 200 `{"platforms":{…},"models":[…]}` |
 | `GET /api/cloud/{provider}/account` | CLI and authentication status. Secrets never appear here. | 200 `AccountStatus` |
@@ -1143,18 +1143,41 @@ still releasing; a start past that is 409 and says how many are held. Revyl
 sessions adopted from the account do not count. An ADB-tunneled provider
 whose driver checks prerequisites up front (sign-in, the request, the
 provider's API) does so before answering, so those failures come back as the
-status above instead of a 202 followed by a `failed` row. On an ADB-tunneled
-provider a sign-in or sign-out holds new starts at 409 until it finishes. A
-session whose release or stop failed stays `stopping` and is retried until
-the provider confirms it, waiting 5 s after the first failure and doubling
-up to 5 min; a `DELETE` on it between attempts retries at once. While one
-does, the account cannot be signed out, but a new key can be saved so the
-retry can succeed; `DELETE …/sessions?key=…&force=true` gives up on it. Only
-the newest 20 failed sessions are listed. If a provider's state file cannot
-be read, loupe moves it aside as `<file>.corrupt` and refuses new starts for
-that provider until it restarts. If a tunnel reconnect is under way when its
-session is stopped or the server exits, the reconnect is cancelled and any
-replacement session it reserved is released.
+status above instead of a 202 followed by a `failed` row.
+
+A session whose release or stop failed stays `stopping` (Firebase's own
+`/api/remote` rows call it `releasing`) and keeps counting toward the cap,
+since it may still bill. loupe retries it, waiting 5 s after the first
+failure and doubling up to 5 min, and a plain `DELETE` on it between attempts
+retries at once. What that does to the account and what an operator can do
+depends on the provider:
+
+- **Sign-out is refused** (409) while a session is pending release, because a
+  release runs as the signed-in account and signing out first would leave the
+  device running. The same 409 covers a session that is starting or active.
+  Firebase and Revyl count only sessions loupe started (Revyl ignores adopted
+  ones); the ADB-tunnel manager counts every session it holds.
+- **A new key** can be saved with `POST …/account` while a release is pending,
+  so the retry can succeed. Only the ADB-tunnel manager's API-key providers
+  save a key; there a sign-in is refused (409) just while a session is starting
+  or active. Firebase and Revyl sign in through the browser, so there is no key
+  to replace. Firebase allows a sign-in at any time; Revyl's does nothing while
+  signed in.
+- **`DELETE …/sessions?key=…&force=1`** gives up on the session: one more
+  release attempt, then the record and target are dropped even if it fails,
+  with a `warning`. The slot is free at once. Revyl and the ADB-tunnel
+  manager have it. A Revyl session the account still lists comes back as an
+  adopted row, which does not count toward the cap. Firebase has none (501):
+  its releasing row is kept in the state file, retried until Google confirms
+  it and again at the next start, and signing out stays refused until then.
+
+An ADB-tunneled provider run by the generic manager (not Firebase or Revyl)
+also holds new starts at 409 while a sign-in or sign-out runs, lists only the
+newest 20 failed sessions, and, if its state file cannot be read, moves it
+aside as `<file>.corrupt` and refuses new starts until loupe restarts. If a
+tunnel reconnect is under way when its session is stopped or the server
+exits, the reconnect is cancelled and any replacement session it reserved is
+released.
 
 With `-no-auth`, `/api/cloud/*` answers 403 to a request whose `Origin` is
 present and is not this server, and 415 to a `POST` or `DELETE` whose

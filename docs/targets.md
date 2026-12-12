@@ -408,6 +408,10 @@ CLI.
   5 s later, doubling up to 5 minutes, until Revyl confirms it or the session
   is gone from the account, and a `DELETE` meanwhile retries at once. Exit
   retries it too. Exit waits for a stop in progress, within its 10 seconds.
+  A device that never stops counts toward `LOUPE_CLOUD_MAX_SESSIONS` and keeps
+  the account from signing out; `DELETE /api/cloud/revyl/sessions?key=…&force=1`
+  tries the stop once more and drops the row either way, with a `warning` that
+  the session may still be billed.
 - Until loupe has read the account's sessions once, it does not know a
   device left running before it restarted. Until then, a `DELETE /api/revyl`
   for a device it does not know runs `revyl device list` first, so that one is
