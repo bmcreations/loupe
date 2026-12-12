@@ -7,7 +7,7 @@ import (
 	"github.com/bmcreations/loupe/internal/target/awsdf"
 )
 
-// AWS Device Farm: an ADB-tunnel provider on the aws and device-connect CLIs,
+// AWS Device Farm: an ADB-tunnel provider on the aws and devicefarm-connect CLIs,
 // wrapped by cloud.ADBTunnelManager. Its state lives in cloud-aws.json next
 // to the other cloud state.
 func init() {
