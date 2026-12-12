@@ -24,7 +24,9 @@ type TunnelReservation struct {
 }
 
 // TunnelHandle is a live local ADB tunnel process or connection for one
-// reserved device. Serial is the adb serial (e.g. "localhost:5555").
+// reserved device. Serial is the serial Loupe's adb client addresses the
+// device by, as `adb devices` lists it, which need not be the tunnel's
+// local listen address.
 type TunnelHandle struct {
 	Serial string
 	Close  func() error
@@ -120,7 +122,8 @@ type ADBTunnelConfig struct {
 	Trace     func(map[string]any)
 	Now       func() time.Time
 	// MaxSessions caps starting+active+stopping reservations. 0 reads
-	// LOUPE_CLOUD_MAX_SESSIONS (default 3).
+	// LOUPE_CLOUD_MAX_SESSIONS (default 3). A positive value is the
+	// provider's own limit, which that variable does not raise.
 	MaxSessions int
 }
 
@@ -154,6 +157,7 @@ type ADBTunnelManager struct {
 	accountBusy bool
 	closing     bool
 	maxSessions int
+	fixedCap    bool // maxSessions came from the provider, not the env
 	// stateErr is set when the state file could not be read. The original
 	// is kept aside and no new reservation starts, since loupe cannot know
 	// what it already owns.
@@ -210,6 +214,7 @@ func NewADBTunnelManager(cfg ADBTunnelConfig) (*ADBTunnelManager, error) {
 		relWait:      map[string]time.Duration{},
 		reconnCancel: map[string]context.CancelFunc{},
 		maxSessions:  cfg.MaxSessions,
+		fixedCap:     cfg.MaxSessions > 0,
 	}
 	if m.maxSessions <= 0 {
 		m.maxSessions = MaxSessions()
@@ -468,6 +473,9 @@ func (m *ADBTunnelManager) startBlockedLocked() error {
 		if it.State == StateActive || it.State == StateStopping {
 			live++
 		}
+	}
+	if live >= m.maxSessions && m.fixedCap {
+		return fmt.Errorf("%w: %d %s sessions already open (limit %d for %s)", ErrBusy, live, label, m.maxSessions, label)
 	}
 	if live >= m.maxSessions {
 		return fmt.Errorf("%w: %d %s sessions already open (limit %d, set %s)", ErrBusy, live, label, m.maxSessions, EnvMaxSessions)
