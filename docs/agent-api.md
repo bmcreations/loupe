@@ -1192,8 +1192,9 @@ What differs per provider. Provider authors: see [cloud.md](cloud.md).
 - **AWS Device Farm**: `devicefarm-connect` stops the local adb server and
   runs its own bridge on 127.0.0.1:5037. While a provider has registered such
   a bridge as active, loupe's adb recovery skips its server restart and traces
-  `{"kind":"adb","action":"restart-skipped"}`; it never runs `adb
-  kill-server` against a port held by a process not named adb.
+  `{"kind":"adb","action":"restart-skipped"}`. Without a registration it
+  still skips the restart when `lsof` shows the port held by a process not
+  named adb.
 - **BrowserStack** needs a Custom Device Lab (dedicated or private devices).
   The public App Automate and Live device clouds are not reachable.
 - **Limrun** and **Argent** are drafts. Argent devices have no live video, so

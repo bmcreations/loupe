@@ -54,16 +54,18 @@ and removing targets, the trace, and `ADBBin`.
 - **`android.RegisterExternalADBBridge(name, active)`** declares a process
   that may take the adb server port. When track-devices fails six times in a
   row, loupe restarts the adb server with `adb kill-server` and
-  `start-server`, at most once every 10 minutes. Through a bridge, that kill-server would reach whatever adb
-  server the bridge forwards to. While `active` returns true, the restart does
+  `start-server`, at most once every 10 minutes. Through a bridge, that
+  kill-server would reach whatever adb server the bridge forwards to. While `active` returns true, the restart does
   nothing: `RestartServer` returns `android.ErrExternalADBBridge`, and the
   trace records `{"kind":"adb","action":"restart-skipped"}`. `active` runs
   without loupe's locks and must not block. Call the returned func when the
   bridge stops; a stale call does not remove a newer registration of the same
   name.
 
-  Even without a registration, the restart checks who listens on the port
-  before kill-server and leaves alone any process not named adb.
+  Even without a registration, the restart asks `lsof` who listens on the
+  port before kill-server and leaves alone any process not named adb. Where
+  `lsof` is missing or fails (Windows, for one), that check finds nothing, so
+  register the bridge rather than relying on it.
 
 ## Providers
 
