@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
-	"flag"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -59,14 +58,30 @@ func TestMCPURLDefaultsToLoupeURLThenLocalhost(t *testing.T) {
 }
 
 func TestMCPURLFlagOverridesLoupeURL(t *testing.T) {
-	t.Setenv("LOUPE_URL", "https://env.test:1")
-	fs := flag.NewFlagSet("loupe mcp", flag.ContinueOnError)
-	addr := fs.String("url", mcpURL(), "")
-	if err := fs.Parse([]string{"-url", "https://flag.test:2"}); err != nil {
+	t.Setenv("LOUPE_URL", "")
+	f, err := parseMCPFlags(nil)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if *addr != "https://flag.test:2" {
-		t.Errorf("-url = %q, want the flag to win over LOUPE_URL", *addr)
+	if f.addr != "https://localhost:18456" {
+		t.Errorf("unset -url = %q, want localhost default", f.addr)
+	}
+
+	t.Setenv("LOUPE_URL", "https://env.test:1")
+	f, err = parseMCPFlags(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.addr != "https://env.test:1" {
+		t.Errorf("LOUPE_URL -url = %q, want LOUPE_URL", f.addr)
+	}
+
+	f, err = parseMCPFlags([]string{"-url", "https://flag.test:2"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.addr != "https://flag.test:2" {
+		t.Errorf("explicit -url = %q, want the flag to win over LOUPE_URL", f.addr)
 	}
 }
 

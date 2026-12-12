@@ -18,40 +18,56 @@ import (
 	scrcpyserver "github.com/bmcreations/loupe/internal/scrcpy/server"
 )
 
+type mcpFlags struct {
+	addr    string
+	token   string
+	agent   string
+	target  string
+	edit    bool
+	session string
+}
+
+func parseMCPFlags(args []string) (mcpFlags, error) {
+	fs := flag.NewFlagSet("loupe mcp", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	var f mcpFlags
+	fs.StringVar(&f.addr, "url", mcpURL(), "the loupe server to drive (default: LOUPE_URL, then https://localhost:18456)")
+	fs.StringVar(&f.token, "token", "", "shared token (default: LOUPE_TOKEN, then the server's token file)")
+	fs.StringVar(&f.agent, "agent", "claude", "name sent as X-Loupe-Agent, shown on the viewer's banner and in claims")
+	fs.StringVar(&f.target, "target", os.Getenv("LOUPE_TARGET"), "the target a device tool drives when its call names none (default: LOUPE_TARGET, else the one running device)")
+	fs.BoolVar(&f.edit, "edit", false, "add the edit_source tool, which changes files under the working directory without a Read first, and quote the lines around a flag's likely source so the model can edit from the message")
+	fs.StringVar(&f.session, "session", mcpSession(), "X-Loupe-Session on every call, so the tools act under the claim the agent holds over HTTP with the same session (default: LOUPE_SESSION, then CLAUDE_CODE_SESSION_ID, else a new one per process)")
+	if err := fs.Parse(args); err != nil {
+		return mcpFlags{}, err
+	}
+	return f, nil
+}
+
 // runMCP is `loupe mcp`: an MCP server on stdin and stdout that drives a
 // running loupe server through its HTTP API. Stdout is the protocol, so
 // nothing else may print there; everything else goes to stderr.
 func runMCP(args []string) int {
-	fs := flag.NewFlagSet("loupe mcp", flag.ContinueOnError)
-	fs.SetOutput(os.Stderr)
-	var (
-		addr  = fs.String("url", mcpURL(), "the loupe server to drive (default: LOUPE_URL, then https://localhost:18456)")
-		token = fs.String("token", "", "shared token (default: LOUPE_TOKEN, then the server's token file)")
-		agent = fs.String("agent", "claude", "name sent as X-Loupe-Agent, shown on the viewer's banner and in claims")
-		tgt   = fs.String("target", os.Getenv("LOUPE_TARGET"), "the target a device tool drives when its call names none (default: LOUPE_TARGET, else the one running device)")
-		edit  = fs.Bool("edit", false, "add the edit_source tool, which changes files under the working directory without a Read first, and quote the lines around a flag's likely source so the model can edit from the message")
-		sess  = fs.String("session", mcpSession(), "X-Loupe-Session on every call, so the tools act under the claim the agent holds over HTTP with the same session (default: LOUPE_SESSION, then CLAUDE_CODE_SESSION_ID, else a new one per process)")
-	)
-	if err := fs.Parse(args); err != nil {
+	f, err := parseMCPFlags(args)
+	if err != nil {
 		return 2
 	}
 	logger := log.New(os.Stderr, "loupe mcp: ", 0)
 
-	tok, err := mcpToken(*token)
+	tok, err := mcpToken(f.token)
 	if err != nil {
 		logger.Print(err)
 		return 1
 	}
-	c, err := mcpserver.NewClient(*addr, tok, *agent)
+	c, err := mcpserver.NewClient(f.addr, tok, f.agent)
 	if err != nil {
 		logger.Print(err)
 		return 1
 	}
-	if *sess != "" {
-		c.SetSharedSession(*sess)
+	if f.session != "" {
+		c.SetSharedSession(f.session)
 	}
-	c.SetDefaultTarget(*tgt)
-	if *edit {
+	c.SetDefaultTarget(f.target)
+	if f.edit {
 		wd, err := os.Getwd()
 		if err != nil {
 			logger.Print(err)
