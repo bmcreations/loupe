@@ -3,10 +3,14 @@ package limrun
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
+	"net/url"
 	"sync"
 	"time"
 
@@ -26,9 +30,10 @@ const (
 	WSMessageBinary WSMessageType = 2
 )
 
-// IOSConn is the minimal multiplexed WebSocket connection used by IOSTarget for
-// H.264 video frames (binary messages) and JSON control commands (text messages).
-// Production uses DialWSConn; tests inject an in-memory implementation.
+// IOSConn is the minimal WebSocket connection used by IOSTarget: JSON text
+// frames for control requests and replies, and (see the VIDEO note below)
+// binary frames for H.264. Production uses DialWSConn; tests inject an
+// in-memory implementation.
 type IOSConn interface {
 	Read(ctx context.Context) (WSMessageType, []byte, error)
 	Write(ctx context.Context, typ WSMessageType, data []byte) error
@@ -63,108 +68,188 @@ func (a *wsConnAdapter) Close() error {
 	return a.conn.Close(websocket.StatusNormalClosure, "closed")
 }
 
-// streamOrigins lists the hosts the iOS stream token may be sent to. Tests
-// swap in a policy that admits loopback; production never does.
+// streamOrigins lists the Limrun hosts a viewer or console URL may point at.
+// It no longer gates the control token: that goes only to the host of the
+// instance's own apiUrl (see instanceOrigin). Tests swap in a policy that
+// admits loopback, and instanceOrigin honours that flag; production never
+// sets it.
 var streamOrigins = cloud.OriginPolicy{Suffixes: []string{"limrun.com", "limrun.app", "limrun.net", "limrun.dev"}}
 
-// DialWSConn opens a multiplexed WebSocket connection to a Limrun iOS worker.
+// DialWSConn opens the instance's control socket.
+//
+// endpoint is `<status.apiUrl>/signaling` as wss, and the credential is the
+// `token` query parameter, exactly as the Limrun SDK dials it (no
+// Authorization header). Because the token is in the URL, it is scrubbed from
+// every error this returns, raw and percent-encoded, since the websocket
+// library and net/http put the request URL into their errors.
 func DialWSConn(ctx context.Context, endpoint, token string) (IOSConn, error) {
 	if endpoint == "" {
 		return nil, errors.New("limrun: missing iOS stream endpoint")
 	}
-	// The token rides in a header: only send it to Limrun's own hosts over
-	// TLS, and refuse redirects that change host or drop TLS.
-	if err := streamOrigins.Check(endpoint); err != nil {
+	pol, err := instanceOrigin(endpoint)
+	if err != nil {
 		return nil, err
 	}
-	opts := &websocket.DialOptions{HTTPClient: &http.Client{CheckRedirect: streamOrigins.CheckRedirect}}
-	if token != "" {
-		opts.HTTPHeader = http.Header{
-			"Authorization": []string{"Bearer " + token},
-		}
-	}
-	conn, _, err := websocket.Dial(ctx, endpoint, opts)
+	u, err := url.Parse(endpoint)
 	if err != nil {
-		return nil, fmt.Errorf("limrun: dial iOS stream: %s", cloud.Sanitize(redactSecrets(err.Error(), token), token))
+		return nil, errors.New("limrun: unparsable iOS stream endpoint")
+	}
+	if token != "" {
+		q := u.Query()
+		q.Set("token", token)
+		u.RawQuery = q.Encode()
+	}
+	opts := &websocket.DialOptions{HTTPClient: &http.Client{CheckRedirect: pol.CheckRedirect}}
+	conn, _, err := websocket.Dial(ctx, u.String(), opts)
+	if err != nil {
+		return nil, fmt.Errorf("limrun: dial iOS stream: %s", scrubToken(err.Error(), token))
 	}
 	conn.SetReadLimit(16 << 20)
 	return &wsConnAdapter{conn: conn}, nil
 }
 
-// Control messages sent over the multiplexed iOS WebSocket.
-type wsStreamStartMsg struct {
+// scrubToken redacts the token in the forms it takes in a URL error: raw,
+// query-escaped and path-escaped, then any remaining URL.
+func scrubToken(s, token string) string {
+	var secrets []string
+	if token != "" {
+		secrets = []string{token, url.QueryEscape(token), url.PathEscape(token)}
+	}
+	return cloud.Sanitize(redactSecrets(s, secrets...), secrets...)
+}
+
+// ---- Control protocol ----
+//
+// Frames are JSON text messages {"type": T, "id": ID, ...fields}. The server
+// answers each with a frame carrying the same id; `error` is a string (or an
+// object with a message) and performActions replies carry a per-action
+// results[] that may hold errors of their own. This is the wire format of the
+// Limrun Go SDK (limrun-inc/go-sdk, websocket.go and actions.go). The one
+// thing it does NOT carry is video.
+
+const (
+	msgPerformActions = "performActions"
+	msgDeviceInfo     = "deviceInfo"
+
+	// iosCallTimeout is the SDK's default per-request timeout.
+	iosCallTimeout = 30 * time.Second
+	// maxPendingPosts bounds the bookkeeping for requests whose reply nobody
+	// waits on (viewer touches), so a server that never replies cannot grow it.
+	maxPendingPosts = 256
+	// iosScrollUnit is how many points one wheel notch is worth.
+	iosScrollUnit = 100.0
+)
+
+// wsReply is the union of the reply fields loupe reads.
+type wsReply struct {
+	Type    string           `json:"type"`
+	ID      string           `json:"id"`
+	Error   json.RawMessage  `json:"error"`
+	Code    string           `json:"code"`
+	Written string           `json:"written"`
+	Results []wsActionResult `json:"results"`
+
+	// deviceInfo: the size in points and the interface orientation.
+	ScreenWidth  float64 `json:"screenWidth"`
+	ScreenHeight float64 `json:"screenHeight"`
+	Orientation  string  `json:"orientation"`
+	// DisplayWidth and DisplayHeight are in points too, but follow the
+	// orientation; they are preferred over ScreenWidth and ScreenHeight.
+	DisplayWidth  float64 `json:"displayWidth"`
+	DisplayHeight float64 `json:"displayHeight"`
+}
+
+type wsActionResult struct {
 	Type    string `json:"type"`
-	Codec   string `json:"codec,omitempty"`
-	MaxSize int    `json:"maxSize,omitempty"`
-	MaxFPS  int    `json:"maxFps,omitempty"`
-	BitRate int    `json:"bitRate,omitempty"`
+	Error   string `json:"error"`
+	Code    string `json:"code"`
+	Written string `json:"written"`
 }
 
-type wsTouchMsg struct {
-	Type      string  `json:"type"`
-	Action    string  `json:"action"`
-	PointerID uint64  `json:"pointerId"`
-	X         int32   `json:"x"`
-	Y         int32   `json:"y"`
-	Pressure  float32 `json:"pressure,omitempty"`
+// commandError is a request the instance rejected. Written is "none" when
+// nothing reached the app (a retry cannot double typed text) and "unknown"
+// when input had started.
+type commandError struct {
+	Message string
+	Code    string
+	Written string
 }
 
-type wsScrollMsg struct {
-	Type string  `json:"type"`
-	X    int32   `json:"x"`
-	Y    int32   `json:"y"`
-	DX   float32 `json:"dx"`
-	DY   float32 `json:"dy"`
+func (e *commandError) Error() string {
+	msg := e.Message
+	if e.Code != "" {
+		msg += " (" + e.Code + ")"
+	}
+	return msg
 }
 
-type wsKeyMsg struct {
-	Type      string   `json:"type"`
-	Action    string   `json:"action"`
-	Key       string   `json:"key,omitempty"`
-	Keycode   int32    `json:"keycode,omitempty"`
-	Modifiers []string `json:"modifiers,omitempty"`
+// errorText reads the `error` field in either of its two shapes.
+func errorText(raw json.RawMessage) string {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
+		return ""
+	}
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		return s
+	}
+	var o struct {
+		Message string `json:"message"`
+	}
+	if json.Unmarshal(raw, &o) == nil && o.Message != "" {
+		return o.Message
+	}
+	return "request failed"
 }
 
-type wsTextMsg struct {
-	Type string `json:"type"`
-	Text string `json:"text"`
+// failure is the error a reply carries: its own, else the first failing
+// action's. A performActions batch stops at the first failure.
+func (r wsReply) failure(token string) error {
+	if msg := errorText(r.Error); msg != "" {
+		return &commandError{Message: cloud.Sanitize(msg, token), Code: r.Code, Written: r.Written}
+	}
+	for _, res := range r.Results {
+		if res.Error != "" {
+			return &commandError{Message: cloud.Sanitize(res.Type+": "+res.Error, token), Code: res.Code, Written: res.Written}
+		}
+	}
+	if r.Type == "error" {
+		return &commandError{Message: "request failed", Code: r.Code}
+	}
+	return nil
 }
 
-type wsTapMsg struct {
-	Type string `json:"type"`
-	X    int    `json:"x"`
-	Y    int    `json:"y"`
+type pendingResult struct {
+	reply wsReply
+	err   error
 }
 
-type wsSwipeMsg struct {
-	Type       string `json:"type"`
-	X1         int    `json:"x1"`
-	Y1         int    `json:"y1"`
-	X2         int    `json:"x2"`
-	Y2         int    `json:"y2"`
-	DurationMs int    `json:"durationMs,omitempty"`
+// pendingReq is a request awaiting its reply. ch is nil for a post: nobody
+// waits, and a failing reply is traced instead.
+type pendingReq struct {
+	ch chan pendingResult
+	op string
+	at time.Time
 }
 
-type wsKeyframeMsg struct {
-	Type string `json:"type"`
+func newReqID() string {
+	var b [8]byte
+	_, _ = rand.Read(b[:])
+	return hex.EncodeToString(b[:])
 }
 
-type wsInboundMsg struct {
-	Type    string  `json:"type"`
-	Width   int     `json:"width,omitempty"`
-	Height  int     `json:"height,omitempty"`
-	Scale   float64 `json:"scale,omitempty"`
-	Message string  `json:"message,omitempty"`
-}
-
-// iosStream is a live H.264 video and control session over Limrun's multiplexed
-// iOS WebSocket.
+// iosStream is a live control session over the instance's signaling socket,
+// and the carrier for video if the server sends any on it (see VIDEO).
 type iosStream struct {
 	conn      IOSConn
 	owner     *IOSTarget
 	now       func() time.Time
 	startedAt time.Time
 	token     string
+
+	// controlOnly marks a connection opened for one request: binary frames
+	// are dropped instead of queued, so a reply is never stuck behind video.
+	controlOnly bool
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -174,10 +259,12 @@ type iosStream struct {
 
 	writeMu sync.Mutex
 
-	mu     sync.Mutex
-	meta   target.Meta
-	closed bool
-	err    error
+	mu      sync.Mutex
+	meta    target.Meta
+	closed  bool
+	dead    bool // readLoop has ended; no reply can arrive
+	err     error
+	pending map[string]*pendingReq
 
 	closeOnce sync.Once
 
@@ -193,8 +280,9 @@ var (
 )
 
 const (
-	iosFrameBuffer   = 64
-	iosWriteTimeout  = 10 * time.Second
+	iosFrameBuffer  = 64
+	iosWriteTimeout = 10 * time.Second
+	// Android keycodes the viewer sends for the keys iOS can press.
 	keycodeEnter     = 66
 	keycodeBackspace = 67
 	keycodeTab       = 61
@@ -202,6 +290,12 @@ const (
 )
 
 func newIOSStream(conn IOSConn, owner *IOSTarget, meta target.Meta, token string, nowFn func() time.Time) *iosStream {
+	return newStream(conn, owner, meta, token, nowFn, false)
+}
+
+// newStream starts the read loop. controlOnly is fixed before it starts so the
+// loop never races a later write to the field.
+func newStream(conn IOSConn, owner *IOSTarget, meta target.Meta, token string, nowFn func() time.Time, controlOnly bool) *iosStream {
 	if nowFn == nil {
 		nowFn = time.Now
 	}
@@ -217,6 +311,9 @@ func newIOSStream(conn IOSConn, owner *IOSTarget, meta target.Meta, token string
 		frames:    make(chan target.Frame, iosFrameBuffer),
 		stopped:   make(chan struct{}),
 		meta:      meta,
+		pending:   map[string]*pendingReq{},
+
+		controlOnly: controlOnly,
 	}
 	go s.readLoop()
 	return s
@@ -254,8 +351,14 @@ func (s *iosStream) Close() error {
 	return closeErr
 }
 
-func (s *iosStream) sendJSON(v any) error {
-	b, err := json.Marshal(v)
+// write sends one frame.
+func (s *iosStream) write(id, typ string, fields map[string]any) error {
+	msg := make(map[string]any, len(fields)+2)
+	for k, v := range fields {
+		msg[k] = v
+	}
+	msg["type"], msg["id"] = typ, id
+	b, err := json.Marshal(msg)
 	if err != nil {
 		return err
 	}
@@ -270,104 +373,273 @@ func (s *iosStream) sendJSON(v any) error {
 	wctx, cancel := context.WithTimeout(s.ctx, iosWriteTimeout)
 	defer cancel()
 	if err := s.conn.Write(wctx, WSMessageText, b); err != nil {
-		return fmt.Errorf("limrun: write control message: %s", redactSecrets(err.Error(), s.token))
+		return fmt.Errorf("limrun: write control message: %s", scrubToken(err.Error(), s.token))
 	}
 	return nil
 }
 
+// register records a request so its reply can be matched by id. A post that
+// would push the table past maxPendingPosts first evicts stale posts and, if
+// that frees nothing, goes untracked.
+func (s *iosStream) register(id string, p *pendingReq) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.dead {
+		return errors.New("limrun: iOS stream is closed")
+	}
+	if p.ch == nil && len(s.pending) >= maxPendingPosts {
+		cutoff := s.now().Add(-iosCallTimeout)
+		for k, v := range s.pending {
+			if v.ch == nil && v.at.Before(cutoff) {
+				delete(s.pending, k)
+			}
+		}
+		if len(s.pending) >= maxPendingPosts {
+			return nil
+		}
+	}
+	p.at = s.now()
+	s.pending[id] = p
+	return nil
+}
+
+func (s *iosStream) forget(id string) {
+	s.mu.Lock()
+	delete(s.pending, id)
+	s.mu.Unlock()
+}
+
+// call sends a request and waits for the reply with its id, returning the
+// reply's error when it carries one.
+func (s *iosStream) call(ctx context.Context, typ string, fields map[string]any) (wsReply, error) {
+	id := newReqID()
+	ch := make(chan pendingResult, 1)
+	if err := s.register(id, &pendingReq{ch: ch, op: typ}); err != nil {
+		return wsReply{}, err
+	}
+	if err := s.write(id, typ, fields); err != nil {
+		s.forget(id)
+		return wsReply{}, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, iosCallTimeout)
+	defer cancel()
+	select {
+	case res := <-ch:
+		return res.reply, res.err
+	case <-ctx.Done():
+		s.forget(id)
+		return wsReply{}, fmt.Errorf("limrun: %s: %w", typ, ctx.Err())
+	case <-s.ctx.Done():
+		s.forget(id)
+		return wsReply{}, errors.New("limrun: iOS stream closed")
+	}
+}
+
+// post sends a request nobody waits on, for viewer touches that must not
+// block on a round trip. A failing reply is traced.
+func (s *iosStream) post(typ string, fields map[string]any) error {
+	id := newReqID()
+	if err := s.register(id, &pendingReq{op: typ}); err != nil {
+		return err
+	}
+	if err := s.write(id, typ, fields); err != nil {
+		s.forget(id)
+		return err
+	}
+	return nil
+}
+
+// resolve hands a reply to whoever sent the request. It reports whether the
+// id was known.
+func (s *iosStream) resolve(r wsReply) bool {
+	s.mu.Lock()
+	p, ok := s.pending[r.ID]
+	if ok {
+		delete(s.pending, r.ID)
+	}
+	s.mu.Unlock()
+	if !ok {
+		return false
+	}
+	err := r.failure(s.token)
+	if p.ch != nil {
+		p.ch <- pendingResult{reply: r, err: err}
+		return true
+	}
+	if err != nil {
+		s.traceErr(p.op, err.Error())
+	}
+	return true
+}
+
+// failPending ends every waiting call once no reply can arrive.
+func (s *iosStream) failPending(err error) {
+	s.mu.Lock()
+	s.dead = true
+	pend := s.pending
+	s.pending = map[string]*pendingReq{}
+	s.mu.Unlock()
+	for _, p := range pend {
+		if p.ch != nil {
+			p.ch <- pendingResult{err: err}
+		}
+	}
+}
+
+func (s *iosStream) traceErr(op, msg string) {
+	if s.owner == nil || s.owner.trace == nil || msg == "" {
+		return
+	}
+	s.owner.trace(map[string]any{
+		"kind":     "cloud",
+		"provider": "limrun",
+		"op":       "ios-ws-error",
+		"request":  op,
+		"err":      scrubToken(msg, s.token),
+	})
+}
+
+// perform runs a batch of actions and waits for the result.
+func (s *iosStream) perform(ctx context.Context, actions ...map[string]any) error {
+	_, err := s.call(ctx, msgPerformActions, map[string]any{"actions": actions})
+	return err
+}
+
+// performAsync sends a batch without waiting.
+func (s *iosStream) performAsync(actions ...map[string]any) error {
+	return s.post(msgPerformActions, map[string]any{"actions": actions})
+}
+
+// deviceInfo asks for the screen size in points and the orientation.
+func (s *iosStream) deviceInfo(ctx context.Context) (wsReply, error) {
+	return s.call(ctx, msgDeviceInfo, nil)
+}
+
+// Touch maps a viewer pointer onto touchDown/touchMove/touchUp. The wire
+// carries one touch, so extra pointers are ignored, and a cancel lifts.
 func (s *iosStream) Touch(t target.Touch) error {
-	var action string
+	if t.PointerID != 0 {
+		return nil
+	}
+	var typ string
 	switch t.Action {
 	case target.TouchDown:
-		action = "down"
-	case target.TouchUp:
-		action = "up"
+		typ = "touchDown"
 	case target.TouchMove:
-		action = "move"
-	case target.TouchCancel:
-		action = "cancel"
+		typ = "touchMove"
+	case target.TouchUp, target.TouchCancel:
+		typ = "touchUp"
 	default:
 		return fmt.Errorf("limrun: unsupported touch action %d", t.Action)
 	}
-	pressure := t.Pressure
-	if t.Action == target.TouchDown && pressure <= 0 {
-		pressure = 1
-	}
-	return s.sendJSON(wsTouchMsg{
-		Type:      "touch",
-		Action:    action,
-		PointerID: t.PointerID,
-		X:         s.toPoints(t.X),
-		Y:         s.toPoints(t.Y),
-		Pressure:  pressure,
-	})
+	x, y := s.point(int(t.X), int(t.Y))
+	return s.performAsync(map[string]any{"type": typ, "x": x, "y": y})
 }
 
+// Scroll turns a wheel event into one scroll action on its dominant axis.
 func (s *iosStream) Scroll(sc target.Scroll) error {
-	return s.sendJSON(wsScrollMsg{
-		Type: "scroll",
-		X:    s.toPoints(sc.X),
-		Y:    s.toPoints(sc.Y),
-		DX:   sc.HScroll,
-		DY:   sc.VScroll,
+	dir, amount := "", 0.0
+	switch {
+	case sc.VScroll == 0 && sc.HScroll == 0:
+		return nil
+	case math.Abs(float64(sc.VScroll)) >= math.Abs(float64(sc.HScroll)):
+		// Positive is the wheel moving away from the user, which shows
+		// what is above, as in scrcpy's scroll message. UNVERIFIED: the
+		// meaning of Limrun's "up" and "down" is not documented.
+		dir, amount = "down", -float64(sc.VScroll)
+		if sc.VScroll > 0 {
+			dir, amount = "up", float64(sc.VScroll)
+		}
+	default:
+		dir, amount = "left", -float64(sc.HScroll)
+		if sc.HScroll > 0 {
+			dir, amount = "right", float64(sc.HScroll)
+		}
+	}
+	x, y := s.point(int(sc.X), int(sc.Y))
+	return s.performAsync(map[string]any{
+		"type":       "scroll",
+		"direction":  dir,
+		"pixels":     math.Max(1, math.Round(amount*iosScrollUnit)),
+		"coordinate": []float64{x, y},
 	})
 }
 
+// point converts stream-pixel coordinates to points.
+func (s *iosStream) point(x, y int) (float64, float64) {
+	if s.owner == nil {
+		return float64(x), float64(y)
+	}
+	return s.owner.pointX(x), s.owner.pointY(y)
+}
+
+// Key sends a key. Home and lock are hardware buttons; enter, backspace, tab
+// and escape are key presses, sent on key-down only (there is no held-key
+// action). The volume keys and app switcher have no known button name on
+// iOS, so they are refused instead of guessed.
 func (s *iosStream) Key(k target.Key) error {
-	action := "down"
-	if k.Action == target.KeyUp {
-		action = "up"
+	acts, err := keyActions(int(k.Keycode), k.Mods.Names(), k.Action == target.KeyUp)
+	if err != nil {
+		return err
 	}
-	name, ok := iosKeyName(int(k.Keycode))
-	if !ok {
-		return fmt.Errorf("limrun: keycode %d not supported on iOS: %w", k.Keycode, target.ErrNoControl)
+	if len(acts) == 0 {
+		return nil
 	}
-	return s.sendJSON(wsKeyMsg{
-		Type:      "key",
-		Action:    action,
-		Key:       name,
-		Keycode:   k.Keycode,
-		Modifiers: k.Mods.Names(),
-	})
+	return s.performAsync(acts...)
 }
 
+// keyActions is the action list for one key edge. For buttons, up is the
+// release; for key presses it is empty, since the press is a single action
+// sent on key-down.
+func keyActions(keycode int, mods []string, up bool) ([]map[string]any, error) {
+	if b, ok := iosButtonName(keycode); ok {
+		typ := "buttonDown"
+		if up {
+			typ = "buttonUp"
+		}
+		return []map[string]any{{"type": typ, "button": b}}, nil
+	}
+	name, ok := iosKeyName(keycode)
+	if !ok {
+		return nil, fmt.Errorf("limrun: keycode %d not supported on iOS: %w", keycode, target.ErrNoControl)
+	}
+	if up {
+		return nil, nil
+	}
+	a := map[string]any{"type": "pressKey", "key": name}
+	if len(mods) > 0 {
+		a["modifiers"] = mods
+	}
+	return []map[string]any{a}, nil
+}
+
+// pressActions is a full press: down and up for a button, one pressKey.
+func pressActions(keycode int) ([]map[string]any, error) {
+	down, err := keyActions(keycode, nil, false)
+	if err != nil {
+		return nil, err
+	}
+	up, _ := keyActions(keycode, nil, true)
+	return append(down, up...), nil
+}
+
+// Text types into the focused field and waits, so a rejected write is
+// reported to the caller.
 func (s *iosStream) Text(text string) error {
 	if text == "" {
 		return nil
 	}
-	if err := s.sendJSON(wsTextMsg{Type: "text", Text: text}); err != nil {
+	ctx, cancel := context.WithTimeout(s.ctx, iosCallTimeout)
+	defer cancel()
+	if err := s.perform(ctx, map[string]any{"type": "typeText", "text": text}); err != nil {
 		return redactTextError(err, text)
 	}
 	return nil
 }
 
-func (s *iosStream) RequestKeyframe() error {
-	return s.sendJSON(wsKeyframeMsg{Type: "keyframe"})
-}
-
-// toPoints converts stream-pixel coordinates to Limrun points.
-func (s *iosStream) toPoints(px int32) int32 {
-	if s.owner == nil {
-		return px
-	}
-	return int32(s.owner.toPoints(int(px)))
-}
-
-// tap and swipe take coordinates already in points.
-func (s *iosStream) tap(x, y int) error {
-	return s.sendJSON(wsTapMsg{Type: "tap", X: x, Y: y})
-}
-
-func (s *iosStream) swipe(x1, y1, x2, y2, ms int) error {
-	return s.sendJSON(wsSwipeMsg{Type: "swipe", X1: x1, Y1: y1, X2: x2, Y2: y2, DurationMs: ms})
-}
-
-func (s *iosStream) pressKey(keycode int) error {
-	if err := s.Key(target.Key{Action: target.KeyDown, Keycode: int32(keycode)}); err != nil {
-		return err
-	}
-	return s.Key(target.Key{Action: target.KeyUp, Keycode: int32(keycode)})
-}
+// RequestKeyframe does nothing: the control protocol has no keyframe
+// request. (The previous implementation sent a made-up "keyframe" message.)
+func (s *iosStream) RequestKeyframe() error { return nil }
 
 func (s *iosStream) readLoop() {
 	// Deferred first so it runs last, after stopped is closed: Close waits
@@ -380,19 +652,23 @@ func (s *iosStream) readLoop() {
 	}()
 	defer close(s.stopped)
 	defer close(s.frames)
+	defer s.failPending(errors.New("limrun: iOS stream closed"))
 
 	for {
 		mt, data, err := s.conn.Read(s.ctx)
 		if err != nil {
 			s.mu.Lock()
 			if !s.closed {
-				s.err = fmt.Errorf("limrun: iOS stream read: %s", redactSecrets(err.Error(), s.token))
+				s.err = fmt.Errorf("limrun: iOS stream read: %s", scrubToken(err.Error(), s.token))
 			}
 			s.mu.Unlock()
 			return
 		}
 		switch mt {
 		case WSMessageBinary:
+			if s.controlOnly {
+				continue
+			}
 			if !s.handleVideoPayload(data) {
 				return
 			}
@@ -403,24 +679,16 @@ func (s *iosStream) readLoop() {
 }
 
 func (s *iosStream) handleTextPayload(data []byte) {
-	var msg wsInboundMsg
-	if err := json.Unmarshal(data, &msg); err != nil {
+	var r wsReply
+	if err := json.Unmarshal(data, &r); err != nil {
 		return
 	}
-	switch msg.Type {
-	case "meta", "screen", "dimensions", "resize":
-		if msg.Width > 0 && msg.Height > 0 {
-			s.updateDimensions(msg.Width, msg.Height, msg.Scale)
-		}
-	case "error":
-		if s.owner != nil && s.owner.trace != nil && msg.Message != "" {
-			s.owner.trace(map[string]any{
-				"kind":     "cloud",
-				"provider": "limrun",
-				"op":       "ios-ws-error",
-				"err":      redactSecrets(msg.Message, s.token),
-			})
-		}
+	if r.ID != "" && s.resolve(r) {
+		return
+	}
+	// An unsolicited frame: nothing was waiting for it.
+	if r.Type == "error" {
+		s.traceErr("unsolicited", errorText(r.Error))
 	}
 }
 
@@ -436,6 +704,32 @@ func (s *iosStream) updateDimensions(w, h int, scale float64) {
 		s.owner.setDimensions(w, h, scale)
 	}
 }
+
+// ---- VIDEO: UNVERIFIED ----
+//
+// !!! LOUD: NOTHING BELOW HAS BEEN SEEN WORKING AGAINST A REAL LIMRUN
+// INSTANCE. !!!
+//
+// The Limrun SDK's control channel carries no video. Screen streaming is
+// WebRTC, negotiated over this same /signaling socket, and the SDK ships no
+// H.264-over-WebSocket path. This PR's original design assumed the server
+// pushes Annex B H.264 as binary WebSocket messages, and handleVideoPayload
+// below implements exactly that, tolerantly, because it costs nothing when no
+// binary frame ever arrives: the viewer then just stays on its first frame
+// and Screenshot (a CLI call) keeps working.
+//
+// What is NOT known without a live account:
+//   - whether the signaling socket ever delivers H.264 in binary frames;
+//   - whether a signaling offer/answer exchange is required before it does,
+//     and what that exchange looks like (the base module already depends on
+//     pion, so a WebRTC receiver is possible, but that is a base-side or
+//     follow-up change, not something this package can add alone);
+//   - whether the streamToken (not the control token) is what streaming
+//     wants.
+//
+// Until someone watches a real session, treat the viewer's video as
+// unimplemented and the control path as the only part with a known shape.
+const videoVerified = false
 
 // handleVideoPayload classifies an Annex B H.264 payload using internal/h264
 // and emits Config (SPS+PPS) and picture (IDR keyframe / delta) frames onto
@@ -540,18 +834,24 @@ func joinAnnexB(nals [][]byte) []byte {
 	return out
 }
 
-func iosKeyName(keycode int) (string, bool) {
+// iosButtonName maps a viewer keycode to a hardware button. The SDK lists
+// home, lock, side, applePay and softwareKeyboard; only the first two have a
+// counterpart among the keycodes a viewer sends.
+func iosButtonName(keycode int) (string, bool) {
 	switch keycode {
 	case target.KeycodeHome:
 		return "home", true
 	case target.KeycodePower:
 		return "lock", true
-	case target.KeycodeVolumeUp:
-		return "volume_up", true
-	case target.KeycodeVolumeDown:
-		return "volume_down", true
-	case target.KeycodeAppSwitch:
-		return "app_switch", true
+	}
+	return "", false
+}
+
+// iosKeyName maps a viewer keycode to the key name `pressKey` takes. The CLI
+// documents "enter" and "backspace"; "tab" and "escape" are the same style
+// and UNVERIFIED.
+func iosKeyName(keycode int) (string, bool) {
+	switch keycode {
 	case keycodeEnter:
 		return "enter", true
 	case keycodeBackspace:

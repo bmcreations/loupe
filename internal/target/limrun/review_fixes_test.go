@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -60,8 +61,8 @@ func TestLimrunHostsAndConsoleURLs(t *testing.T) {
 	if err := json.Unmarshal([]byte(raw), &info); err != nil {
 		t.Fatal(err)
 	}
-	if got := info.apiURL(); got != "https://api.limrun.app/v1" {
-		t.Fatalf("apiURL = %q", got)
+	if got := info.signalingURL(); got != "wss://api.limrun.app/v1/signaling" {
+		t.Fatalf("signalingURL = %q", got)
 	}
 	if got := info.viewerURL(); got != "https://console.limrun.com/i/and_1" {
 		t.Fatalf("viewerURL = %q, want the status console URL", got)
@@ -75,8 +76,10 @@ func TestLimrunHostsAndConsoleURLs(t *testing.T) {
 	if got := info.viewerURL(); got != "https://app.limrun.com/i/and_2" {
 		t.Fatalf("viewerURL = %q, want the top-level console URL", got)
 	}
-	if got := info.apiURL(); got != "" {
-		t.Fatalf("apiURL = %q, want a foreign host dropped", got)
+	// A foreign apiUrl still yields a URL; it is the dial that refuses to
+	// send a token there (TestSignalingDialHostRules).
+	if got := info.signalingURL(); got != "wss://evil.example/v1/signaling" {
+		t.Fatalf("signalingURL = %q", got)
 	}
 
 	info = limInstanceInfo{ViewerURL: "https://evil.example/x", Status: limStatus{ConsoleURL: "https://evil.example/y"}}
@@ -88,40 +91,64 @@ func TestLimrunHostsAndConsoleURLs(t *testing.T) {
 func newTestIOSTarget(dial func(context.Context, string, string) (IOSConn, error)) *IOSTarget {
 	return &IOSTarget{
 		instanceID: "ios_rt",
-		endpoint:   "wss://ios.limrun.com/v1/stream/ios_rt",
+		endpoint:   "wss://ios-rt.limrun.app/signaling",
 		token:      "tok_rt",
 		dial:       dial,
 		now:        time.Now,
 	}
 }
 
-func writtenOf(t *testing.T, c *mockIOSConn, typ string) []map[string]any {
+// actionsOf is every action of the given type across all performActions
+// frames, in order.
+func actionsOf(t *testing.T, c *mockIOSConn, typ string) []map[string]any {
 	t.Helper()
 	var out []map[string]any
 	for _, m := range c.writtenJSON(t) {
-		if m["type"] == typ {
-			out = append(out, m)
+		if m["type"] != "performActions" {
+			continue
+		}
+		acts, _ := m["actions"].([]any)
+		for _, a := range acts {
+			if am, ok := a.(map[string]any); ok && am["type"] == typ {
+				out = append(out, am)
+			}
 		}
 	}
 	return out
 }
 
-// Fix 3: taps, swipes and stream touches are sent in points. With a
-// reported scale the conversion applies at once.
+func portraitInfo(w, h int) map[string]any {
+	return map[string]any{
+		"screenWidth": w, "screenHeight": h,
+		"displayWidth": w, "displayHeight": h, "orientation": "portrait",
+	}
+}
+
+func near(a, b float64) bool { return math.Abs(a-b) <= 0.02 }
+
+// Taps pass through in pixels with the pixel space attached; swipes and
+// stream touches are converted to points. 1179x2556 px over 393x852 pt is 3
+// on both axes.
 func TestIOSInputConvertsPixelsToPointsWithReportedScale(t *testing.T) {
 	conn := newMockIOSConn()
+	conn.replyFn = sdkReplier(portraitInfo(393, 852))
 	tgt := newTestIOSTarget(func(context.Context, string, string) (IOSConn, error) { return conn, nil })
-	tgt.width, tgt.height, tgt.scale = 1179, 2556, 3
+	tgt.width, tgt.height = 1179, 2556
 	st, err := tgt.Open(context.Background(), target.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer st.Close()
+	waitFor(t, "point size learned", func() bool {
+		tgt.mu.Lock()
+		defer tgt.mu.Unlock()
+		return tgt.havePointsLocked()
+	})
 
 	if err := tgt.Tap(context.Background(), 300, 600); err != nil {
 		t.Fatal(err)
 	}
-	if err := tgt.Swipe(context.Background(), 30, 60, 300, 600, 100); err != nil {
+	if err := tgt.Swipe(context.Background(), 30, 60, 300, 600, 0); err != nil {
 		t.Fatal(err)
 	}
 	if err := st.Touch(target.Touch{Action: target.TouchDown, X: 600, Y: 900}); err != nil {
@@ -131,26 +158,31 @@ func TestIOSInputConvertsPixelsToPointsWithReportedScale(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	tap := writtenOf(t, conn, "tap")
-	if len(tap) != 1 || tap[0]["x"] != float64(100) || tap[0]["y"] != float64(200) {
-		t.Fatalf("tap = %v, want (100,200)", tap)
+	tap := actionsOf(t, conn, "tap")
+	if len(tap) != 1 || tap[0]["x"] != float64(300) || tap[0]["y"] != float64(600) || tap[0]["screenWidth"] != float64(1179) || tap[0]["screenHeight"] != float64(2556) {
+		t.Fatalf("tap = %v, want pixels (300,600) in a 1179x2556 space", tap)
 	}
-	sw := writtenOf(t, conn, "swipe")
-	if len(sw) != 1 || sw[0]["x1"] != float64(10) || sw[0]["y1"] != float64(20) || sw[0]["x2"] != float64(100) || sw[0]["y2"] != float64(200) {
-		t.Fatalf("swipe = %v", sw)
+	down, up := actionsOf(t, conn, "touchDown"), actionsOf(t, conn, "touchUp")
+	if len(down) != 2 || len(up) != 1 {
+		t.Fatalf("touchDown=%v touchUp=%v, want the swipe's and the viewer's down, and the swipe's up", down, up)
 	}
-	touch := writtenOf(t, conn, "touch")
-	if len(touch) != 1 || touch[0]["x"] != float64(200) || touch[0]["y"] != float64(300) {
-		t.Fatalf("touch = %v, want (200,300)", touch)
+	if down[0]["x"] != float64(10) || down[0]["y"] != float64(20) || up[0]["x"] != float64(100) || up[0]["y"] != float64(200) {
+		t.Fatalf("swipe = %v ... %v, want points (10,20) to (100,200)", down[0], up[0])
 	}
-	scroll := writtenOf(t, conn, "scroll")
-	if len(scroll) != 1 || scroll[0]["x"] != float64(100) || scroll[0]["y"] != float64(100) {
-		t.Fatalf("scroll = %v, want (100,100)", scroll)
+	if down[1]["x"] != float64(200) || down[1]["y"] != float64(300) {
+		t.Fatalf("touchDown = %v, want points (200,300)", down[1])
+	}
+	scroll := actionsOf(t, conn, "scroll")
+	if len(scroll) != 1 {
+		t.Fatalf("scroll = %v", scroll)
+	}
+	if c, _ := scroll[0]["coordinate"].([]any); len(c) != 2 || c[0] != float64(100) || c[1] != float64(100) {
+		t.Fatalf("scroll coordinate = %v, want points (100,100)", scroll[0]["coordinate"])
 	}
 }
 
-// Fix 3: with no reported scale it is derived from the stream pixels over
-// the accessibility root's point size, and Inspect returns pixel bounds.
+// With no point size from the stream, Inspect learns it from the accessibility
+// root, and from then on input is converted.
 func TestIOSScaleDerivedFromAccessibilityRoot(t *testing.T) {
 	conn := newMockIOSConn()
 	tgt := newTestIOSTarget(func(context.Context, string, string) (IOSConn, error) { return conn, nil })
@@ -162,14 +194,15 @@ func TestIOSScaleDerivedFromAccessibilityRoot(t *testing.T) {
 			"children":[{"type":"XCUIElementTypeButton","label":"Go","enabled":true,
 				"frame":{"x":10,"y":100,"width":100,"height":50}}]}}`), nil
 	}
+	conn.replyFn = sdkReplier(nil)
 	st, err := tgt.Open(context.Background(), target.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer st.Close()
 
-	// Nothing is known yet: coordinates pass through.
-	if err := tgt.Tap(context.Background(), 300, 600); err != nil {
+	// Nothing is known yet: a swipe's coordinates pass through.
+	if err := tgt.Swipe(context.Background(), 300, 600, 300, 600, 0); err != nil {
 		t.Fatal(err)
 	}
 	ui, err := tgt.Inspect(context.Background())
@@ -186,20 +219,21 @@ func TestIOSScaleDerivedFromAccessibilityRoot(t *testing.T) {
 	if ui.Scale != 3 {
 		t.Fatalf("ui scale = %v, want 3", ui.Scale)
 	}
-	if err := tgt.Tap(context.Background(), 300, 600); err != nil {
+	if err := tgt.Swipe(context.Background(), 300, 600, 300, 600, 0); err != nil {
 		t.Fatal(err)
 	}
-	taps := writtenOf(t, conn, "tap")
-	if len(taps) != 2 || taps[0]["x"] != float64(300) || taps[1]["x"] != float64(100) || taps[1]["y"] != float64(200) {
-		t.Fatalf("taps = %v, want pass-through then (100,200)", taps)
+	downs := actionsOf(t, conn, "touchDown")
+	if len(downs) != 2 || downs[0]["x"] != float64(300) || downs[1]["x"] != float64(100) || downs[1]["y"] != float64(200) {
+		t.Fatalf("touchDowns = %v, want pass-through then (100,200)", downs)
 	}
 }
 
-// Fix 3: a stream downscaled by MaxSize is smaller than native. Pixels are
-// the stream's, so Inspect, ScreenSize and input all use stream/points, not
-// the reported scale 3, and node bounds stay inside the header.
+// A stream downscaled by MaxSize is smaller than native. Pixels are the
+// stream's, so Inspect, ScreenSize and input all use stream/points, and node
+// bounds stay inside the header.
 func TestIOSDownscaledStreamUsesStreamPixelSpace(t *testing.T) {
 	conn := newMockIOSConn()
+	conn.replyFn = sdkReplier(portraitInfo(393, 852))
 	tgt := newTestIOSTarget(func(context.Context, string, string) (IOSConn, error) { return conn, nil })
 	tgt.width, tgt.height, tgt.scale = 590, 1278, 3 // 393x852 pt screen at half native size
 	tgt.ptProbed = true
@@ -230,20 +264,103 @@ func TestIOSDownscaledStreamUsesStreamPixelSpace(t *testing.T) {
 		t.Fatalf("ScreenSize = (%d,%d,%v), want 590x1278", w, h, err)
 	}
 
-	// The centre /api/ui reports, fed back to /api/input, hits the button's
+	// The centre /api/ui reports, fed back to input, hits the button's
 	// centre in points: (343, 802).
 	c := ui.Root.Children[0].Center
-	if err := tgt.Tap(context.Background(), c[0], c[1]); err != nil {
-		t.Fatal(err)
-	}
 	if err := st.Touch(target.Touch{Action: target.TouchDown, X: int32(c[0]), Y: int32(c[1])}); err != nil {
 		t.Fatal(err)
 	}
-	for _, m := range append(writtenOf(t, conn, "tap"), writtenOf(t, conn, "touch")...) {
+	if err := tgt.Swipe(context.Background(), c[0], c[1], c[0], c[1], 0); err != nil {
+		t.Fatal(err)
+	}
+	downs := actionsOf(t, conn, "touchDown")
+	if len(downs) != 2 {
+		t.Fatalf("touchDowns = %v", downs)
+	}
+	for _, m := range downs {
 		x, y := m["x"].(float64), m["y"].(float64)
 		if x < 342 || x > 344 || y < 801 || y > 803 {
-			t.Fatalf("%v: point (%v,%v), want about (343,802)", m["type"], x, y)
+			t.Fatalf("point (%v,%v), want about (343,802)", x, y)
 		}
+	}
+}
+
+// REGRESSION: the stream's aspect is not the screen's, so width and height
+// scale by different factors. One factor (taken from either side) puts the
+// far edge of the other axis off by tens of pixels.
+func TestIOSNonUniformAspectScalesAxesSeparately(t *testing.T) {
+	conn := newMockIOSConn()
+	conn.replyFn = sdkReplier(portraitInfo(400, 800))
+	tgt := newTestIOSTarget(func(context.Context, string, string) (IOSConn, error) { return conn, nil })
+	// 400x800 pt shown as 600x1000 px: sx = 1.5, sy = 1.25.
+	tgt.width, tgt.height = 600, 1000
+	tgt.ptProbed = true
+	tgt.runCLI = func(_ context.Context, _ []string, args ...string) ([]byte, error) {
+		return []byte(`{"width":400,"height":800,"root":{"type":"XCUIElementTypeApplication",
+			"frame":{"x":0,"y":0,"width":400,"height":800},
+			"children":[{"type":"XCUIElementTypeButton","label":"Go","enabled":true,
+				"frame":{"x":200,"y":400,"width":200,"height":400}}]}}`), nil
+	}
+	st, err := tgt.Open(context.Background(), target.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	ui, err := tgt.Inspect(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	sx, sy := tgt.scales()
+	if sx != 1.5 || sy != 1.25 {
+		t.Fatalf("scales = (%v, %v), want (1.5, 1.25)", sx, sy)
+	}
+	btn := ui.Root.Children[0]
+	// x 200..400 pt is 300..600 px; y 400..800 pt is 500..1000 px.
+	if btn.Bounds != [4]int{300, 500, 600, 1000} {
+		t.Fatalf("bounds = %v, want [300 500 600 1000] (one factor would give [300 600 600 1200] or [250 500 500 1000])", btn.Bounds)
+	}
+	if ui.Width != 600 || ui.Height != 1000 {
+		t.Fatalf("header = %dx%d, want 600x1000", ui.Width, ui.Height)
+	}
+	// The bottom-right corner in pixels goes back to the screen's corner.
+	if err := st.Touch(target.Touch{Action: target.TouchDown, X: 600, Y: 1000}); err != nil {
+		t.Fatal(err)
+	}
+	downs := actionsOf(t, conn, "touchDown")
+	if len(downs) != 1 || !near(downs[0]["x"].(float64), 400) || !near(downs[0]["y"].(float64), 800) {
+		t.Fatalf("touchDown = %v, want (400,800)", downs)
+	}
+}
+
+// A rotated device reports its points the other way round from a stream
+// still sized for portrait (or the reverse). The factors must pair width with
+// width, not 0.5 and 2.
+func TestIOSOrientationMismatchSwapsPointAxes(t *testing.T) {
+	tgt := newTestIOSTarget(nil)
+	tgt.width, tgt.height = 2556, 1179   // landscape stream
+	tgt.ptWidth, tgt.ptHeight = 393, 852 // portrait points, read before the rotation
+	sx, sy := tgt.scales()
+	if !near(sx, 2556.0/852.0) || !near(sy, 1179.0/393.0) {
+		t.Fatalf("scales = (%v, %v), want (3, 3)", sx, sy)
+	}
+	// Matching orientation is left alone.
+	tgt.ptWidth, tgt.ptHeight = 852, 393
+	sx, sy = tgt.scales()
+	if !near(sx, 3) || !near(sy, 3) {
+		t.Fatalf("scales = (%v, %v), want (3, 3)", sx, sy)
+	}
+	// Nothing known: pass through.
+	bare := newTestIOSTarget(nil)
+	if sx, sy := bare.scales(); sx != 1 || sy != 1 {
+		t.Fatalf("scales with nothing known = (%v, %v)", sx, sy)
+	}
+	// An absurd ratio is not trusted; the reported scale stands.
+	odd := newTestIOSTarget(nil)
+	odd.width, odd.height, odd.scale = 100, 100, 2
+	odd.ptWidth, odd.ptHeight = 1000, 1000
+	if sx, sy := odd.scales(); sx != 2 || sy != 2 {
+		t.Fatalf("scales with an absurd ratio = (%v, %v), want the reported 2", sx, sy)
 	}
 }
 
@@ -508,10 +625,10 @@ func TestSeparateSPSAndPPSEmitOneConfigBeforeIDR(t *testing.T) {
 func TestCreateWithMalformedOptionalFieldReleasesInstance(t *testing.T) {
 	statePath := filepath.Join(t.TempDir(), "limrun.json")
 	cli := &limCLI{create: func(context.Context, string) ([]byte, error) {
-		return []byte(`{"id":"and_okid1","width":"not-a-number","expires_at":["x"]}`), nil
+		return []byte(`{"metadata":{"id":"and_okid1"},"status":{"state":"ready"},"width":"not-a-number","expires_at":["x"]}`), nil
 	}}
 	p := newLimProvider(t, Config{RunCLI: cli.run, StartTunnel: loopbackTunnel(nil), StatePath: statePath})
-	resp, err := p.Start(context.Background(), cloud.StartRequest{Platform: "android"})
+	resp, err := p.Start(context.Background(), cloud.StartRequest{Platform: "android", Model: "phone", OSVersion: "15"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -535,7 +652,7 @@ func TestStopDuringIOSRegistrationLeavesNothingRegistered(t *testing.T) {
 	entered := make(chan struct{})
 	release := make(chan struct{})
 	cli := &limCLI{create: func(context.Context, string) ([]byte, error) {
-		return []byte(`{"id":"ios_race1","ws_url":"wss://ios.limrun.com/s","token":"tok_r"}`), nil
+		return []byte(`{"metadata":{"id":"ios_race1"},"status":{"state":"ready","token":"tok_r","apiUrl":"https://ios-race1.limrun.app"}}`), nil
 	}}
 	p := newLimProvider(t, Config{
 		RunCLI: cli.run,
@@ -552,7 +669,7 @@ func TestStopDuringIOSRegistrationLeavesNothingRegistered(t *testing.T) {
 			mu.Unlock()
 		},
 	})
-	resp, err := p.Start(context.Background(), cloud.StartRequest{Platform: "ios"})
+	resp, err := p.Start(context.Background(), cloud.StartRequest{Platform: "ios", Model: "iphone", OSVersion: "18"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -614,15 +731,22 @@ func TestRemoteEOFDetachesStream(t *testing.T) {
 	waitFor(t, "second stream detached", func() bool { return tgt.activeStream() == nil })
 }
 
-// Fix 11: adopted rows follow successful listings only.
+// Fix 11: adopted rows follow successful listings only. The listing is
+// `lim android list --json --all`: without --all the CLI shows only ready
+// instances, so a creating one would look gone, and with it every row.
 func TestAdoptedRowsReconcileAgainstListings(t *testing.T) {
 	var mu sync.Mutex
-	android := `[{"id":"and_adopt1"},{"id":"and_adopt2"}]`
+	item := func(id, state string) string {
+		return `{"metadata":{"id":"` + id + `"},"status":{"state":"` + state + `"}}`
+	}
+	android := `[` + item("and_adopt1", "ready") + `,` + item("and_adopt2", "ready") + `]`
 	androidErr := error(nil)
+	var listArgs [][]string
 	p := newLimProvider(t, Config{RunCLI: func(_ context.Context, _ []string, args ...string) ([]byte, error) {
 		mu.Lock()
 		defer mu.Unlock()
 		if len(args) >= 2 && args[1] == "list" {
+			listArgs = append(listArgs, append([]string(nil), args...))
 			if args[0] == "android" {
 				if androidErr != nil {
 					return nil, androidErr
@@ -654,6 +778,13 @@ func TestAdoptedRowsReconcileAgainstListings(t *testing.T) {
 	if got := adopted(); !slices.Equal(got, []string{"and_adopt1", "and_adopt2"}) {
 		t.Fatalf("adopted = %v", got)
 	}
+	mu.Lock()
+	for _, a := range listArgs {
+		if !slices.Equal(a[1:], []string{"list", "--json", "--all"}) {
+			t.Fatalf("list argv = %v, want [<platform> list --json --all]", a)
+		}
+	}
+	mu.Unlock()
 
 	// Listing failures and shapes that are not a listing leave the rows alone.
 	set("", errors.New("network down"))
@@ -667,14 +798,84 @@ func TestAdoptedRowsReconcileAgainstListings(t *testing.T) {
 	}
 
 	// A successful listing without one instance drops its row.
-	set(`{"instances":[{"id":"and_adopt2"}]}`, nil)
+	set(`{"instances":[`+item("and_adopt2", "ready")+`]}`, nil)
 	p.syncAdopted(context.Background())
 	if got := adopted(); !slices.Equal(got, []string{"and_adopt2"}) {
 		t.Fatalf("adopted = %v, want only and_adopt2", got)
 	}
+
+	// An instance that is still being created, or already going away, is
+	// not adopted: only a ready one is usable.
+	set(`[`+item("and_adopt2", "ready")+`,`+item("and_new3", "creating")+`,`+item("and_old4", "terminated")+`]`, nil)
+	p.syncAdopted(context.Background())
+	if got := adopted(); !slices.Equal(got, []string{"and_adopt2"}) {
+		t.Fatalf("adopted = %v, want only the ready one", got)
+	}
+
 	set(`[]`, nil)
 	p.syncAdopted(context.Background())
 	if got := adopted(); len(got) != 0 {
 		t.Fatalf("adopted = %v, want none after an empty listing", got)
+	}
+}
+
+// Video is unverified, so a live instance may never report a stream size.
+// With points and the ax tree's scale known but no pixel size, the centre
+// Inspect reports, fed back to Tap, Swipe and a viewer Touch, must reach the
+// same point on every path.
+func TestIOSInputAgreesWithInspectWhenNoStreamSizeIsKnown(t *testing.T) {
+	conn := newMockIOSConn()
+	conn.replyFn = sdkReplier(nil) // no deviceInfo: points come from the ax tree only
+	tgt := newTestIOSTarget(func(context.Context, string, string) (IOSConn, error) { return conn, nil })
+	tgt.ptProbed = true
+	tgt.runCLI = func(_ context.Context, _ []string, args ...string) ([]byte, error) {
+		return []byte(`{"width":393,"height":852,"scale":3,"root":{"type":"XCUIElementTypeApplication",
+			"frame":{"x":0,"y":0,"width":393,"height":852},
+			"children":[{"type":"XCUIElementTypeButton","label":"Go","enabled":true,
+				"frame":{"x":100,"y":200,"width":100,"height":50}}]}}`), nil
+	}
+	st, err := tgt.Open(context.Background(), target.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	ui, err := tgt.Inspect(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	tgt.mu.Lock()
+	w, h := tgt.width, tgt.height
+	tgt.mu.Unlock()
+	if w != 0 || h != 0 {
+		t.Fatalf("stream size = %dx%d, this test is about it being unknown", w, h)
+	}
+	c := ui.Root.Children[0].Center // the button's centre is (150,225) pt, so (450,675) px at scale 3
+	if c != [2]int{450, 675} {
+		t.Fatalf("centre = %v, want [450 675]", c)
+	}
+	if err := tgt.Tap(context.Background(), c[0], c[1]); err != nil {
+		t.Fatal(err)
+	}
+	if err := tgt.Swipe(context.Background(), c[0], c[1], c[0], c[1], 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Touch(target.Touch{Action: target.TouchDown, X: int32(c[0]), Y: int32(c[1])}); err != nil {
+		t.Fatal(err)
+	}
+	tap := actionsOf(t, conn, "tap")
+	downs := actionsOf(t, conn, "touchDown")
+	if len(tap) != 1 || len(downs) != 2 {
+		t.Fatalf("tap=%v touchDown=%v", tap, downs)
+	}
+	if _, named := tap[0]["screenWidth"]; named {
+		t.Fatalf("tap names a pixel space with no stream size: %v", tap[0])
+	}
+	for _, a := range append(tap, downs...) {
+		x, _ := a["x"].(float64)
+		y, _ := a["y"].(float64)
+		if !near(x, 150) || !near(y, 225) {
+			t.Fatalf("%v = (%v,%v), want (150,225): input and Inspect disagree", a["type"], x, y)
+		}
 	}
 }

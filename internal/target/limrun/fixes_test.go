@@ -13,38 +13,55 @@ import (
 	"github.com/bmcreations/loupe/internal/cloud"
 )
 
-// Both the nested resource shape and the flat shape parse, nested first.
+// The nested resource shape is what `lim ... --json` prints (the SDK's
+// instance type); a flat id/token still parses. The signaling URL comes from
+// status.apiUrl only, never from a flat field.
 func TestLimInstanceInfoShapes(t *testing.T) {
 	tests := []struct {
-		name, json, id, ws, token string
+		name, json, id, signal, token string
+		ready                         bool
 	}{
 		{
-			name:  "nested",
-			json:  `{"metadata":{"id":"and_nest1"},"status":{"state":"ready","apiUrl":"https://api.limrun.net","token":"tok_nested","endpointWebSocketUrl":"wss://x.limrun.net/signaling"}}`,
-			id:    "and_nest1",
-			ws:    "wss://x.limrun.net/signaling",
-			token: "tok_nested",
+			name:   "nested",
+			json:   `{"metadata":{"id":"and_nest1"},"status":{"state":"ready","apiUrl":"https://api.limrun.net","token":"tok_nested"}}`,
+			id:     "and_nest1",
+			signal: "wss://api.limrun.net/signaling",
+			token:  "tok_nested",
+			ready:  true,
 		},
 		{
-			name:  "flat",
-			json:  `{"id":"and_flat1","ws_url":"wss://x.limrun.net/flat","token":"tok_flat"}`,
+			name:   "apiUrl with a path and query is reduced to /signaling",
+			json:   `{"metadata":{"id":"ios_p"},"status":{"state":"ready","apiUrl":"https://eu.limrun.com/v1/x?token=leak#f","token":"t"}}`,
+			id:     "ios_p",
+			signal: "wss://eu.limrun.com/v1/x/signaling",
+			token:  "t",
+			ready:  true,
+		},
+		{
+			name:  "creating is not ready",
+			json:  `{"metadata":{"id":"ios_c"},"status":{"state":"creating"}}`,
+			id:    "ios_c",
+			ready: false,
+		},
+		{
+			name:  "flat id and token",
+			json:  `{"id":"and_flat1","token":"tok_flat"}`,
 			id:    "and_flat1",
-			ws:    "wss://x.limrun.net/flat",
 			token: "tok_flat",
 		},
 		{
 			name:  "flat camelCase",
-			json:  `{"instanceId":"and_flat2","wsUrl":"wss://x.limrun.net/camel","auth_token":"tok_camel"}`,
+			json:  `{"instanceId":"and_flat2","auth_token":"tok_camel"}`,
 			id:    "and_flat2",
-			ws:    "wss://x.limrun.net/camel",
 			token: "tok_camel",
 		},
 		{
-			name:  "nested wins over flat",
-			json:  `{"id":"and_old","token":"tok_old","ws_url":"wss://old.limrun.net","metadata":{"id":"and_new"},"status":{"token":"tok_new","endpointWebSocketUrl":"wss://new.limrun.net"}}`,
-			id:    "and_new",
-			ws:    "wss://new.limrun.net",
-			token: "tok_new",
+			name:   "nested wins over flat",
+			json:   `{"id":"and_old","token":"tok_old","metadata":{"id":"and_new"},"status":{"state":"ready","token":"tok_new","apiUrl":"https://new.limrun.net"}}`,
+			id:     "and_new",
+			signal: "wss://new.limrun.net/signaling",
+			token:  "tok_new",
+			ready:  true,
 		},
 		{
 			name:  "flat with status string",
@@ -72,11 +89,14 @@ func TestLimInstanceInfoShapes(t *testing.T) {
 			if got := info.instanceID(); got != tc.id {
 				t.Errorf("instanceID = %q, want %q", got, tc.id)
 			}
-			if got := info.wsEndpoint(); got != tc.ws {
-				t.Errorf("wsEndpoint = %q, want %q", got, tc.ws)
+			if got := info.signalingURL(); got != tc.signal {
+				t.Errorf("signalingURL = %q, want %q", got, tc.signal)
 			}
 			if got := info.authToken(); got != tc.token {
 				t.Errorf("authToken = %q, want %q", got, tc.token)
+			}
+			if got := info.ready(); got != tc.ready {
+				t.Errorf("ready = %v, want %v", got, tc.ready)
 			}
 		})
 	}

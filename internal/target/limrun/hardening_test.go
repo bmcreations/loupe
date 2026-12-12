@@ -61,6 +61,10 @@ func newLimProvider(t *testing.T, cfg Config) *Provider {
 	if cfg.StatePath == "" {
 		cfg.StatePath = filepath.Join(t.TempDir(), "limrun.json")
 	}
+	if cfg.RunCLI != nil {
+		// Every fake CLI sits behind the real command grammar.
+		cfg.RunCLI = strictRun(t, cfg.RunCLI)
+	}
 	p, err := NewProvider(cfg)
 	if err != nil {
 		t.Fatalf("NewProvider: %v", err)
@@ -375,7 +379,12 @@ func TestTunnelCloseIdempotent(t *testing.T) {
 		t.Skip("shell script CLI")
 	}
 	script := filepath.Join(t.TempDir(), "lim")
-	body := "#!/bin/sh\necho '{\"serial\":\"127.0.0.1:5604\"}'\nexec sleep 30\n"
+	// The script refuses any argv but the real one: `lim android connect`
+	// takes the instance as --id (no positional) and --no-detach keeps it in
+	// the foreground so closing the tunnel is killing the process (L4).
+	body := "#!/bin/sh\n" +
+		"[ \"$*\" = \"android connect --id and_tunnel --no-detach\" ] || { echo \"lim: unexpected args: $*\" >&2; exit 2; }\n" +
+		"echo '{\"serial\":\"127.0.0.1:5604\"}'\nexec sleep 30\n"
 	if err := os.WriteFile(script, []byte(body), 0o700); err != nil {
 		t.Fatal(err)
 	}
