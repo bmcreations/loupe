@@ -338,8 +338,9 @@ as no movement.
 answers with it, for 10 seconds unless the match sets `waitMs`. It is not
 arbitrated and not logged, so a held target does not refuse it. In a sequence
 it holds the next step until a screen has loaded. After a tap, a wait for
-`text` does not pass on the `desc` of the icon just tapped for 1 second (see
-Tap by selector); `"textOnly":true` waits for node text alone.
+`text` does not pass on the `desc` of the icon just tapped. The hold lasts until
+one second after the tap or long press, or until `waitMs` expires, whichever
+comes first (see Tap by selector). `"textOnly":true` waits for node text alone.
 
 #### Long press
 
