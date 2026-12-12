@@ -25,7 +25,7 @@ func runMCP(args []string) int {
 	fs := flag.NewFlagSet("loupe mcp", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	var (
-		addr  = fs.String("url", "https://localhost:18456", "the loupe server to drive")
+		addr  = fs.String("url", mcpURL(), "the loupe server to drive (default: LOUPE_URL, then https://localhost:18456)")
 		token = fs.String("token", "", "shared token (default: LOUPE_TOKEN, then the server's token file)")
 		agent = fs.String("agent", "claude", "name sent as X-Loupe-Agent, shown on the viewer's banner and in claims")
 		tgt   = fs.String("target", os.Getenv("LOUPE_TARGET"), "the target a device tool drives when its call names none (default: LOUPE_TARGET, else the one running device)")
@@ -70,6 +70,15 @@ func runMCP(args []string) int {
 		return 1
 	}
 	return 0
+}
+
+// mcpURL is -url's default: LOUPE_URL, as `loupe <command>` and `loupe ext`
+// read it, then the local server.
+func mcpURL() string {
+	if u := os.Getenv("LOUPE_URL"); u != "" {
+		return u
+	}
+	return "https://localhost:18456"
 }
 
 // mcpSession is -session's default: LOUPE_SESSION, then the session ID that

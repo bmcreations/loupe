@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"flag"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -43,6 +44,29 @@ func TestMCPSessionTakesLoupeSessionThenClaudeCodes(t *testing.T) {
 	t.Setenv("LOUPE_SESSION", "ls")
 	if got := mcpSession(); got != "ls" {
 		t.Errorf("both set = %q, want LOUPE_SESSION's ls", got)
+	}
+}
+
+func TestMCPURLDefaultsToLoupeURLThenLocalhost(t *testing.T) {
+	t.Setenv("LOUPE_URL", "")
+	if got := mcpURL(); got != "https://localhost:18456" {
+		t.Errorf("LOUPE_URL unset = %q, want the localhost default", got)
+	}
+	t.Setenv("LOUPE_URL", "https://loupe.test:1")
+	if got := mcpURL(); got != "https://loupe.test:1" {
+		t.Errorf("LOUPE_URL set = %q, want it used", got)
+	}
+}
+
+func TestMCPURLFlagOverridesLoupeURL(t *testing.T) {
+	t.Setenv("LOUPE_URL", "https://env.test:1")
+	fs := flag.NewFlagSet("loupe mcp", flag.ContinueOnError)
+	addr := fs.String("url", mcpURL(), "")
+	if err := fs.Parse([]string{"-url", "https://flag.test:2"}); err != nil {
+		t.Fatal(err)
+	}
+	if *addr != "https://flag.test:2" {
+		t.Errorf("-url = %q, want the flag to win over LOUPE_URL", *addr)
 	}
 }
 
