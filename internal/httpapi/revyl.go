@@ -583,6 +583,11 @@ func (r *RevylDevices) Abandon(ctx context.Context, key string) (string, error) 
 	rowKey, sessionID, tid := it.Key, it.SessionID, it.Target
 	r.mu.Unlock()
 
+	// The last try runs to Revyl's answer even if the caller gives up, as
+	// the /api/revyl stop does: a stop killed halfway would drop a row whose
+	// stop was about to go through.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), revylCallTimeout)
+	defer cancel()
 	err := r.Stop(ctx, rowKey)
 	switch {
 	case err == nil, errors.Is(err, errRevylNoDevice):

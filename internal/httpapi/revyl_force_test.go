@@ -1,11 +1,15 @@
 package httpapi
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/bmcreations/loupe/internal/cloud"
 )
@@ -162,5 +166,55 @@ func TestRevylForceRefusesWhatIsNotStuck(t *testing.T) {
 	rig.rv.mu.Unlock()
 	if rec := rig.cloudDelete("key=" + dev.Key + "&force=1"); rec.Code != http.StatusConflict {
 		t.Fatalf("force during a stop = %d %s, want 409", rec.Code, rec.Body)
+	}
+}
+
+// A force's stop outlives the request. A client that gives up or
+// disconnects mid-force cancels the request's context; the stop must still
+// run to Revyl's answer, or a stop that would have gone through is killed
+// and the row dropped with a billing warning.
+func TestRevylForceStopOutlivesACancelledRequest(t *testing.T) {
+	rig := revylServer(t)
+	dev := rig.failedStop()
+	rig.remove("device-stop.fail")
+	rig.file("device-stop.json", `{"stopped":true}`)
+	rig.file("device-stop.hold", "")
+	rig.remove("finished.log")
+	if rig.s.cloud == nil {
+		rig.s.SetCloudRegistry(cloud.NewRegistry())
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	req := cloudJSONRequest(http.MethodDelete, "/api/cloud/revyl/sessions?key="+dev.Key+"&force=1", "").WithContext(ctx)
+	rec := httptest.NewRecorder()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		rig.s.Handler().ServeHTTP(rec, req)
+	}()
+
+	rig.waitFor("the force's stop to start", func() bool { return rig.stops() == 2 })
+	cancel()
+	// Long enough for a stop bound to the request to be killed.
+	time.Sleep(200 * time.Millisecond)
+	rig.remove("device-stop.hold")
+	<-done
+
+	if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), "warning") {
+		t.Fatalf("force = %d %s, want 200 without a warning", rec.Code, rec.Body)
+	}
+	if b, _ := os.ReadFile(filepath.Join(rig.dir, "finished.log")); !strings.Contains(string(b), "device stop") {
+		t.Errorf("the force's stop did not run to completion: finished.log = %q", b)
+	}
+	if l := rig.list(); len(l) != 0 {
+		t.Fatalf("list = %+v, want the row dropped", l)
+	}
+	rig.mu.Lock()
+	defer rig.mu.Unlock()
+	for _, rec := range rig.trace {
+		if rec["action"] == "abandon" {
+			t.Errorf("the row was abandoned rather than stopped: %v", rec)
+		}
 	}
 }

@@ -19,10 +19,15 @@ type abandonStub struct {
 	warning string
 	err     error
 	calls   []string
+	// hook, when set, runs inside Abandon with its context.
+	hook func(ctx context.Context)
 }
 
-func (a *abandonStub) Abandon(_ context.Context, id string) ([]cloud.Session, string, error) {
+func (a *abandonStub) Abandon(ctx context.Context, id string) ([]cloud.Session, string, error) {
 	a.calls = append(a.calls, id)
+	if a.hook != nil {
+		a.hook(ctx)
+	}
 	return nil, a.warning, a.err
 }
 
@@ -108,4 +113,28 @@ func TestCloudDeleteForce(t *testing.T) {
 			t.Fatalf("status = %d, Abandon calls = %v", rec.Code, ab.calls)
 		}
 	})
+}
+
+// Every provider's force gets a context that a cancelled request does not
+// cancel, with a deadline, so a release in flight runs to its answer.
+func TestCloudDeleteForceDetachesFromTheRequest(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	var during error
+	var hasDeadline bool
+	ab := &abandonStub{stubCloudProvider: demoStub(), hook: func(c context.Context) {
+		cancel()
+		during = c.Err()
+		_, hasDeadline = c.Deadline()
+	}}
+	rec := httptest.NewRecorder()
+	forceHandler(ab).ServeHTTP(rec, cloudJSONRequest(http.MethodDelete, "/api/cloud/demo/sessions?key=k1&force=true", "").WithContext(ctx))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d: %s", rec.Code, rec.Body)
+	}
+	if during != nil {
+		t.Errorf("Abandon's context ended with the request: %v", during)
+	}
+	if !hasDeadline {
+		t.Error("Abandon's context has no deadline")
+	}
 }

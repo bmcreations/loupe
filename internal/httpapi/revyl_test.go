@@ -21,7 +21,8 @@ import (
 
 // fakeRevylScript stands in for the revyl CLI. It logs argv, prints
 // <cmd>-<sub>.json from its directory, fails with <cmd>-<sub>.fail, and
-// waits for a <cmd>-<sub>.hold file to go away first. `auth login` prints
+// waits for a <cmd>-<sub>.hold file to go away first, then logs to
+// finished.log. `auth login` prints
 // what revyl-cli v0.2.27 prints (cmd/revyl/auth.go:370-373) to stderr and
 // then waits for "approve", as the real one waits for the browser.
 //
@@ -46,6 +47,9 @@ fi
 printf '%s\037' "$@" >> "$dir/argv.log"
 printf '\n' >> "$dir/argv.log"
 while [ -f "$dir/$1-$2.hold" ]; do sleep 0.02; done
+# Only a run that outlived its hold gets here, so a test can tell a command
+# that finished from one that was killed while held.
+echo "$1 $2" >> "$dir/finished.log"
 if [ "$1 $2" = "device tunnel" ] && [ ! -f "$dir/device-tunnel.fail" ]; then
   echo "Tunnel active" >&2
   exec sleep 60

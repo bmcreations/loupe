@@ -196,6 +196,12 @@ func (s *Server) handleCloudSessions(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, http.StatusAccepted, resp)
 	case http.MethodDelete:
+		// A stop, forced or not, runs to the provider's answer even if the
+		// client gives up: one killed halfway leaves a session billing that
+		// a force then drops with a warning it did not need.
+		cancel()
+		ctx, cancel = context.WithTimeout(context.WithoutCancel(r.Context()), 60*time.Second)
+		defer cancel()
 		id := r.URL.Query().Get("key")
 		if id == "" {
 			id = r.URL.Query().Get("target")
