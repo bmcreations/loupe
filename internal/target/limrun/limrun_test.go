@@ -523,7 +523,7 @@ func TestAndroidADBTunnelStartDecorateReconnectAndStop(t *testing.T) {
 	mu.Lock()
 	defer mu.Unlock()
 	// L2: the API level never reaches the CLI; the OS major version does.
-	if want := []string{"android", "create", "--json", "--no-open", "--model", "phone", "--os-version", "15"}; !slices.Equal(gotCreate, want) {
+	if want := []string{"android", "create", "--json", "--no-open", "--no-connect", "--model", "phone", "--os-version", "15"}; !slices.Equal(gotCreate, want) {
 		t.Fatalf("create argv = %v, want %v", gotCreate, want)
 	}
 	if connectCalls != 2 {

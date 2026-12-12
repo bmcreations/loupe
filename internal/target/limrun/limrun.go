@@ -204,12 +204,10 @@ func (p *Provider) load() error {
 				it.Platform = "android"
 			}
 			if validPlatform(it.Platform) && validInstanceID(it.SessionID) {
-				// Target is unregistered on release: keep it only when it is
-				// the form loupe itself writes, never another device's serial.
-				if (it.Platform == "android" && !canonicalADBSerial(it.Target)) ||
-					(it.Platform == "ios" && it.Target != "limrun:"+it.SessionID) {
-					it.Target = ""
-				}
+				// The target belonged to the previous process: its adb port
+				// may be another device's now, and nothing is registered under
+				// it here. A release must never unregister it.
+				it.Target = ""
 				it.State = cloud.StateStopping
 				it.Reason = "orphan"
 				orphans = append(orphans, it)
@@ -926,6 +924,12 @@ func (p *Provider) runStart(key string, req cloud.StartRequest) {
 	// host once the instance is ready. Start already resolved Model and
 	// OSVersion to the CLI's enums, and there is no --api flag.
 	args := []string{req.Platform, "create", "--json", "--no-open"}
+	if req.Platform == "android" {
+		// `lim android create` connects by default and runs the tunnel as a
+		// detached background daemon, which would be a second tunnel beside
+		// the one loupe starts and owns in finishStartAndroid.
+		args = append(args, "--no-connect")
+	}
 	if req.Model != "" {
 		args = append(args, "--model", req.Model)
 	}
@@ -1505,7 +1509,14 @@ func (p *Provider) releaseClaimed(ctx context.Context, key string) error {
 	}
 	sessionID := it.SessionID
 	plat := it.Platform
+	// Detach the local target once, on the first attempt. A retry minutes
+	// later must not unregister whatever device adb has since put on the same
+	// localhost port.
 	targetID := it.Target
+	it.Target = ""
+	if targetID != "" {
+		_ = p.saveLocked()
+	}
 	adopted := it.Adopted
 	tunnelClose := p.tunnels[key]
 	delete(p.tunnels, key)

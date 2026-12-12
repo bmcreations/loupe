@@ -56,6 +56,10 @@ func TestEveryCatalogEntryStartsWithTheRealCreateLine(t *testing.T) {
 			// temp dir goes.
 			defer waitFor(t, "start settled", func() bool { return sessionState(p, resp.Key) == cloud.StateFailed })
 			want := []string{m.Platform, "create", "--json", "--no-open", "--model", m.Model, "--os-version", m.OSVersion}
+			if m.Platform == "android" {
+				// The CLI would otherwise start its own background tunnel.
+				want = []string{m.Platform, "create", "--json", "--no-open", "--no-connect", "--model", m.Model, "--os-version", m.OSVersion}
+			}
 			select {
 			case a := <-got:
 				if !slices.Equal(a, want) {
@@ -108,7 +112,7 @@ func TestAndroidAPILevelBecomesOSVersion(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		want := []string{"android", "create", "--json", "--no-open", "--model", "tablet", "--os-version", osv}
+		want := []string{"android", "create", "--json", "--no-open", "--no-connect", "--model", "tablet", "--os-version", osv}
 		if a := <-got; !slices.Equal(a, want) {
 			t.Fatalf("API %d: argv = %v, want %v", api, a, want)
 		}
@@ -251,9 +255,16 @@ func TestSignalingDialHostRules(t *testing.T) {
 		"wss://u:p@ios-1.limrun.app/signaling",
 		"ws://ios-1.limrun.app/signaling",
 		"wss:///signaling",
+		// A foreign public host is not a Limrun host just because the API said so.
+		"wss://anything.example.com/signaling",
+		"wss://limrun.app.evil.example/signaling",
+		"wss://evillimrun.app/signaling",
+		"wss://ios-1.limrun.app.evil.example/signaling",
 	} {
 		if _, err := instanceOrigin(bad); err == nil {
 			t.Errorf("instanceOrigin(%q) accepted", bad)
+		} else if !errors.Is(err, cloud.ErrBadRequest) {
+			t.Errorf("instanceOrigin(%q) = %v, want ErrBadRequest", bad, err)
 		}
 		if _, err := DialWSConn(context.Background(), bad, "tok_secret_value"); err == nil {
 			t.Errorf("DialWSConn(%q) did not refuse", bad)
@@ -263,7 +274,7 @@ func TestSignalingDialHostRules(t *testing.T) {
 	}
 	for _, good := range []string{
 		"wss://ios-1.limrun.app/signaling",
-		"wss://anything.example.com/signaling",
+		"wss://a.b.limrun.dev/signaling",
 	} {
 		pol, err := instanceOrigin(good)
 		if err != nil {

@@ -69,11 +69,17 @@ func (a *wsConnAdapter) Close() error {
 }
 
 // streamOrigins lists the Limrun hosts a viewer or console URL may point at.
-// It no longer gates the control token: that goes only to the host of the
-// instance's own apiUrl (see instanceOrigin). Tests swap in a policy that
-// admits loopback, and instanceOrigin honours that flag; production never
-// sets it.
+// It also bounds the control token: instanceOrigin requires the apiUrl host to
+// fall under these suffixes before narrowing the policy to that one host, so a
+// foreign hostname the API returns never receives the token. Tests swap in a
+// policy that admits loopback, and instanceOrigin honours that flag;
+// production never sets it.
 var streamOrigins = cloud.OriginPolicy{Suffixes: []string{"limrun.com", "limrun.app", "limrun.net", "limrun.dev"}}
+
+// dialTransport is the round tripper DialWSConn dials through. Nil (the
+// default transport) in production; a test sets one to observe whether a
+// request was ever made.
+var dialTransport http.RoundTripper
 
 // DialWSConn opens the instance's control socket.
 //
@@ -99,7 +105,7 @@ func DialWSConn(ctx context.Context, endpoint, token string) (IOSConn, error) {
 		q.Set("token", token)
 		u.RawQuery = q.Encode()
 	}
-	opts := &websocket.DialOptions{HTTPClient: &http.Client{CheckRedirect: pol.CheckRedirect}}
+	opts := &websocket.DialOptions{HTTPClient: &http.Client{Transport: dialTransport, CheckRedirect: pol.CheckRedirect}}
 	conn, _, err := websocket.Dial(ctx, u.String(), opts)
 	if err != nil {
 		return nil, fmt.Errorf("limrun: dial iOS stream: %s", scrubToken(err.Error(), token))

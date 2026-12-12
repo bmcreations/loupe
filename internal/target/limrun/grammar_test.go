@@ -39,13 +39,17 @@ var (
 )
 
 var createValue = []string{"label", "hard-timeout", "inactivity-timeout", "region", "jurisdiction", "display-name", "install", "install-md5", "install-launch-mode", "install-asset-name", "install-asset-ttl", "reuse-if-exists-label", "model", "os-version"}
-var createBool = []string{"open", "connect", "rm", "reuse-if-exists", "detach"}
+var createBool = []string{"open", "rm", "reuse-if-exists"}
+
+// `lim android create` alone also takes --connect and --daemon: it starts an
+// ADB tunnel by default, in a detached background process.
+var androidCreateBool = append(slices.Clone(createBool), "connect")
 
 var verbs = map[string]verbSpec{
 	"whoami": {},
 	"logout": {},
 
-	"android create":  {value: createValue, bools: createBool, enums: map[string][]string{"model": androidModelEnum, "os-version": androidOSEnum}},
+	"android create":  {value: createValue, bools: androidCreateBool, enums: map[string][]string{"model": androidModelEnum, "os-version": androidOSEnum}},
 	"android connect": {value: []string{"id", "adb-path"}, bools: []string{"detach"}},
 	"android list":    {value: []string{"state", "label-selector", "region"}, bools: []string{"all"}},
 	"android get":     {posMax: 1},
@@ -166,11 +170,22 @@ func validateLim(args []string) string {
 		return fmt.Sprintf("%s: missing %d required argument(s)", name, spec.posMin-len(pos))
 	}
 	if name == "ios tap" {
+		// ios/tap.js declares both coordinates as Args.integer.
 		for _, p := range pos {
-			if _, err := strconv.ParseFloat(p, 64); err != nil {
-				return fmt.Sprintf("ios tap: %q is not a number", p)
+			if _, err := strconv.Atoi(p); err != nil {
+				return fmt.Sprintf("ios tap: expected an integer but received: %s", p)
 			}
 		}
+	}
+	if name == "android create" && flags["connect"] != "false" {
+		// android/create.js defaults connect (and daemon) to true: the CLI
+		// would start its own background tunnel beside the one loupe owns.
+		return name + ": --connect defaults to true and would start a second ADB tunnel; pass --no-connect"
+	}
+	if name == "ios launch-app" && flags["detach"] != "true" {
+		// ios/launch-app.js streams app logs until the app exits unless
+		// --detach is given, so the command never returns for a running app.
+		return name + ": without --detach the command streams app logs until the app exits"
 	}
 	if spec.needsID {
 		if flags["id"] == "" {
@@ -217,19 +232,19 @@ func strictRun(t testing.TB, next cliFunc) cliFunc {
 func TestStrictGrammarRefusesTheOldProviderAndAcceptsTheRealOne(t *testing.T) {
 	good := [][]string{
 		{"whoami", "--json"},
-		{"android", "create", "--json", "--no-open", "--model", "phone", "--os-version", "15"},
-		{"android", "create", "--json", "--no-open"},
+		{"android", "create", "--json", "--no-open", "--no-connect", "--model", "phone", "--os-version", "15"},
+		{"android", "create", "--json", "--no-open", "--no-connect"},
 		{"ios", "create", "--json", "--no-open", "--model", "iphone-16-pro-max", "--os-version=26"},
 		{"android", "connect", "--id", "and_1", "--no-detach"},
 		{"android", "list", "--json", "--all"},
 		{"ios", "get", "ios_1", "--json"},
 		{"android", "delete", "and_1"},
 		{"ios", "ax", "tree", "--json", "--id", "ios_1", "--no-create"},
-		{"ios", "tap", "10", "20.5", "--id", "ios_1", "--no-create"},
+		{"ios", "tap", "10", "20", "--id", "ios_1", "--no-create"},
 		{"ios", "perform", "--id", "ios_1", "--no-create", "-f", "/tmp/a.json", "--json"},
 		{"ios", "press-key", "enter", "--id", "ios_1", "--no-create"},
 		{"ios", "screenshot", "/tmp/x.png", "--id", "ios_1", "--no-create", "--format", "png", "--size", "full"},
-		{"ios", "launch-app", "com.example.app", "--id", "ios_1", "--no-create", "--json"},
+		{"ios", "launch-app", "com.example.app", "--id", "ios_1", "--no-create", "--json", "--detach"},
 		{"ios", "install", "/tmp/a.ipa", "--id", "ios_1", "--no-create", "--json"},
 	}
 	for _, args := range good {
@@ -238,6 +253,11 @@ func TestStrictGrammarRefusesTheOldProviderAndAcceptsTheRealOne(t *testing.T) {
 		}
 	}
 	bad := [][]string{
+		{"android", "create", "--json", "--no-open"},                             // would start a second, background tunnel
+		{"android", "create", "--json", "--no-open", "--connect"},                // same
+		{"ios", "create", "--json", "--no-open", "--no-connect"},                 // iOS create has no tunnel flag
+		{"ios", "tap", "10", "20.5", "--id", "ios_1", "--no-create"},             // coordinates are integers
+		{"ios", "launch-app", "com.example.app", "--id", "ios_1", "--no-create"}, // streams logs until the app exits
 		{"catalog", "--json"},                                                       // L1: no such command
 		{"android", "create", "--api", "34"},                                        // L2: no --api
 		{"android", "create", "--model", "pixel"},                                   // L3: not in the enum
