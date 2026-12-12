@@ -297,10 +297,12 @@ func (d *Device) probe(ctx context.Context, app, p string) (probed, error) {
 
 // OpenDeviceFile checks p, resolves its symlinks, checks the resolved name
 // passes the same pattern (and for app data stays in the app's data
-// folder), then streams it: a file through cat, a folder through tar, which
-// stores any symlink inside as a link and never follows it. App-private
-// data is probed and read as the app. What the reader cannot read comes
-// back short (a file) or missing from the tar (a folder).
+// folder), then streams it: a file through cat, a folder as a tar. App-private
+// data is probed and read as the app, and a folder there is walked by
+// dirWalk, which reads each file from a descriptor it has checked. A shell
+// user's folder goes through tar. Either way a symlink inside is stored as
+// a link and never followed. What the reader cannot read comes back short
+// (a file) or missing from the tar (a folder).
 func (d *Device) OpenDeviceFile(ctx context.Context, app, p string) (*target.DeviceFile, error) {
 	pr, err := d.probe(ctx, app, p)
 	if err != nil {
@@ -314,11 +316,15 @@ func (d *Device) OpenDeviceFile(ctx context.Context, app, p string) (*target.Dev
 		}
 		return &target.DeviceFile{Path: pr.real, Size: pr.size, Body: &sizedBody{ReadCloser: body, want: pr.size, path: pr.real}}, nil
 	case "directory":
-		// cd and pwd -P: if the folder was swapped for a symlink since the
-		// probe, the shell is somewhere else and tar never runs. Inside it,
-		// tar checks each entry and then opens it by name, so an entry
-		// swapped for a symlink in between can still be followed; nothing
-		// in the shell closes that window (docs/security.md).
+		if pr.pkg != "" {
+			// As the app, the data folder is a boundary: dirWalk opens
+			// each file once and reads it only if the kernel's name for
+			// that descriptor is inside, as fileRead does for one file.
+			return d.openAppDir(ctx, pr)
+		}
+		// The shell user crosses no boundary (it could name any file it
+		// can read), so tar is enough. cd and pwd -P: if the folder was
+		// swapped for a symlink since the probe, tar never runs.
 		q := shellQuote(pr.real)
 		body, err := d.adb.ExecOutStream(ctx, d.info.Serial,
 			asApp(pr.pkg, pr.user, "cd -- "+q+" 2>/dev/null && [ \"$(pwd -P)\" = "+q+" ] && tar -cf - . 2>/dev/null"))
