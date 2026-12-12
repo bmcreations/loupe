@@ -147,11 +147,12 @@ func mergeEnv(base, extra []string) []string {
 	return append(out, extra...)
 }
 
-// ParsedTunnel holds the ADB serial and tunnel/session identifier parsed from
-// `device-tunnel start` stdout/stderr.
+// ParsedTunnel holds what a `device-tunnel connect` banner names: the ADB
+// serial (localhost:<port>), the session ID and the device ID (UDID).
 type ParsedTunnel struct {
 	Serial    string
 	SessionID string
+	DeviceID  string
 }
 
 var (
@@ -159,11 +160,12 @@ var (
 	reLocalSerial   = regexp.MustCompile(`\b(?:localhost|127\.0\.0\.1):(\d{1,5})\b`)
 	rePortFallback  = regexp.MustCompile(`(?i)\b(?:adb\s+|local\s+)?port\s*(?:is|on|:|=)?\s*(\d{2,5})\b`)
 	reSessionID     = regexp.MustCompile(`(?i)\b(?:session|tunnel)[\s_-]*id\s*[:=]\s*["']?([A-Za-z0-9][A-Za-z0-9._:-]{1,127})["']?`)
+	reDeviceID      = regexp.MustCompile(`(?i)\bdevice[\s_-]*id\s*[:=]\s*["']?([A-Za-z0-9][A-Za-z0-9._:-]{1,127})["']?`)
 	reStartedTunnel = regexp.MustCompile(`(?i)\b(?:started|created)\s+(?:tunnel|session)\s+["']?([A-Za-z0-9][A-Za-z0-9._-]{2,127})["']?`)
 )
 
-// ParseTunnelLine extracts an ADB localhost:<port> serial and/or session/tunnel
-// ID from a single line of device-tunnel output.
+// ParseTunnelLine extracts an ADB localhost:<port> serial, a session/tunnel ID
+// and a device ID from a single line of device-tunnel output.
 func ParseTunnelLine(line string) ParsedTunnel {
 	clean := strings.TrimSpace(reANSI.ReplaceAllString(line, ""))
 	if clean == "" {
@@ -179,6 +181,9 @@ func ParseTunnelLine(line string) ParsedTunnel {
 			LocalPort      int    `json:"local_port"`
 			SessionID      string `json:"session_id"`
 			SessionIDCamel string `json:"sessionId"`
+			DeviceID       string `json:"device_id"`
+			DeviceIDCamel  string `json:"deviceId"`
+			UDID           string `json:"udid"`
 			TunnelID       string `json:"tunnel_id"`
 			TunnelIDCamel  string `json:"tunnelId"`
 			ID             string `json:"id"`
@@ -220,6 +225,9 @@ func ParseTunnelLine(line string) ParsedTunnel {
 		}
 	}
 
+	if m := reDeviceID.FindStringSubmatch(clean); m != nil {
+		out.DeviceID = strings.TrimRight(m[1], ".,;)")
+	}
 	if m := reSessionID.FindStringSubmatch(clean); m != nil {
 		out.SessionID = strings.TrimRight(m[1], ".,;)")
 	} else if m := reStartedTunnel.FindStringSubmatch(clean); m != nil {
@@ -239,6 +247,9 @@ func ParseTunnelOutput(text string) ParsedTunnel {
 		if out.SessionID == "" && p.SessionID != "" {
 			out.SessionID = p.SessionID
 		}
+		if out.DeviceID == "" && p.DeviceID != "" {
+			out.DeviceID = p.DeviceID
+		}
 	}
 	return out
 }
@@ -253,17 +264,18 @@ func normalizeLocalSerial(s string) string {
 	return ""
 }
 
-// activeTunnel wraps a started device-tunnel subprocess and its parsed state.
+// activeTunnel wraps a started `device-tunnel connect` subprocess and its
+// parsed state.
 type activeTunnel struct {
 	proc      Process
 	done      chan struct{}
 	hasSerial chan struct{}
 	hasBoth   chan struct{}
 
-	// onSession is called once, the moment the CLI prints a session/tunnel
-	// ID, until the start is sealed. recMu serialises it with seal so no call
-	// begins after startTunnel has returned.
-	onSession func(id string) error
+	// onSession is called once, the moment the CLI prints a session ID, until
+	// the start is sealed. recMu serialises it with seal so no call begins
+	// after startTunnel has returned.
+	onSession func(ParsedTunnel) error
 	recMu     sync.Mutex
 	sealed    bool
 	recordErr error
@@ -271,6 +283,7 @@ type activeTunnel struct {
 	mu        sync.Mutex
 	serial    string
 	sessionID string
+	deviceID  string
 	lines     []string
 	exitErr   error
 	claimed   bool
@@ -286,8 +299,8 @@ func (t *activeTunnel) seal() {
 	t.recMu.Unlock()
 }
 
-// recordSession hands a newly parsed session ID to onSession, once.
-func (t *activeTunnel) recordSession(id string) {
+// recordSession hands a newly parsed session to onSession, once.
+func (t *activeTunnel) recordSession(p ParsedTunnel) {
 	if t.onSession == nil {
 		return
 	}
@@ -296,7 +309,7 @@ func (t *activeTunnel) recordSession(id string) {
 	if t.sealed {
 		return
 	}
-	if err := t.onSession(id); err != nil && t.recordErr == nil {
+	if err := t.onSession(p); err != nil && t.recordErr == nil {
 		t.recordErr = err
 	}
 }
@@ -329,17 +342,20 @@ func (t *activeTunnel) scan(r io.Reader, serialOnce, bothOnce *sync.Once) {
 		if t.serial == "" && parsed.Serial != "" {
 			t.serial = parsed.Serial
 		}
-		newSession := ""
+		if t.deviceID == "" && parsed.DeviceID != "" {
+			t.deviceID = parsed.DeviceID
+		}
+		var newSession *ParsedTunnel
 		if t.sessionID == "" && parsed.SessionID != "" {
 			t.sessionID = parsed.SessionID
-			newSession = parsed.SessionID
+			newSession = &ParsedTunnel{SessionID: t.sessionID, DeviceID: t.deviceID, Serial: t.serial}
 		}
 		gotSerial := t.serial != ""
 		gotBoth := t.serial != "" && t.sessionID != ""
 		t.mu.Unlock()
 		// Record before signalling, so startTunnel never returns ahead of it.
-		if newSession != "" {
-			t.recordSession(newSession)
+		if newSession != nil {
+			t.recordSession(*newSession)
 		}
 		if gotSerial {
 			serialOnce.Do(func() { close(t.hasSerial) })
@@ -368,12 +384,14 @@ func (t *activeTunnel) stop() error {
 	return err
 }
 
-func (t *activeTunnel) outputSnapshot() ([]string, string, string, error) {
+// snapshot returns the output lines, what was parsed from them and the
+// process's exit error.
+func (t *activeTunnel) snapshot() ([]string, ParsedTunnel, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	cp := make([]string, len(t.lines))
 	copy(cp, t.lines)
-	return cp, t.serial, t.sessionID, t.exitErr
+	return cp, ParsedTunnel{Serial: t.serial, SessionID: t.sessionID, DeviceID: t.deviceID}, t.exitErr
 }
 
 const (
@@ -381,42 +399,25 @@ const (
 	defaultSessionIDGrace     = 100 * time.Millisecond
 )
 
-// tunnelSelector is what a start asks device-tunnel for.
-type tunnelSelector struct {
-	model     string
-	osVersion string
-	deviceID  string
-}
-
-// startTunnel runs `device-tunnel start` and waits for the forwarded ADB
-// serial. onSession, when set, is called as soon as the CLI prints a session
-// ID, so the caller can record it before the start finishes.
+// startTunnel runs `<bin> device-tunnel connect ...` (args) and waits for the
+// forwarded ADB serial. onSession, when set, is called as soon as the CLI
+// prints a session ID, so the caller can record it before the start finishes.
+// fallbackSerial, when set, is asked for the serial of a connect that exited
+// cleanly without printing one.
+//
+// Whether `connect` returns after its banner or stays attached is not known:
+// both are handled, a process that is still running is kept as the tunnel.
 //
 // The returned ParsedTunnel carries whatever the CLI printed, also on error:
-// a start that fails or times out after the session ID appeared still names
+// a connect that fails or times out after the session ID appeared still names
 // a remote session the caller must release.
-func (d *Driver) startTunnel(ctx context.Context, creds cloud.Credentials, sel tunnelSelector, onSession func(id string) error) (*activeTunnel, ParsedTunnel, error) {
+func (d *Driver) startTunnel(ctx context.Context, creds cloud.Credentials, args []string, onSession func(ParsedTunnel) error, fallbackSerial func(ParsedTunnel) string) (*activeTunnel, ParsedTunnel, error) {
 	cliPath := d.findCLI()
 	if cliPath == "" {
 		return nil, ParsedTunnel{}, fmt.Errorf("%w: %s", cloud.ErrNotInstalled, CLIInstallHint)
 	}
-	args := []string{"start"}
-	if sel.model != "" {
-		args = append(args, "--device", sel.model)
-	}
-	if sel.osVersion != "" {
-		args = append(args, "--os-version", sel.osVersion)
-	}
-	if sel.deviceID != "" {
-		args = append(args, "--udid", sel.deviceID)
-	}
 	// Credentials MUST only be passed via subprocess environment, never CLI args.
-	extraEnv := []string{
-		EnvUsername + "=" + creds.Username,
-		EnvAccessKey + "=" + creds.AccessKey,
-	}
-
-	proc, err := d.runner.Start(ctx, cliPath, args, extraEnv)
+	proc, err := d.runner.Start(ctx, cliPath, args, credEnv(creds))
 	if err != nil {
 		return nil, ParsedTunnel{}, fmt.Errorf("%w: start device-tunnel: %s", cloud.ErrUpstream, redactCreds(err.Error(), creds))
 	}
@@ -450,13 +451,13 @@ func (d *Driver) startTunnel(ctx context.Context, creds cloud.Credentials, sel t
 		close(at.done)
 	}()
 
-	// fail ends the start: no more recording, the process stopped, and the
-	// session ID the CLI printed (if any) handed back with the error.
+	// fail ends the start: no more recording, the process stopped, and what the
+	// CLI printed (if any) handed back with the error.
 	fail := func(err error) (*activeTunnel, ParsedTunnel, error) {
 		at.seal()
 		_ = at.stop()
-		_, serial, sessionID, _ := at.outputSnapshot()
-		return nil, ParsedTunnel{Serial: serial, SessionID: sessionID}, err
+		_, parsed, _ := at.snapshot()
+		return nil, parsed, err
 	}
 
 	startTimeout := d.tunnelStartTimeout
@@ -470,8 +471,8 @@ func (d *Driver) startTunnel(ctx context.Context, creds cloud.Credentials, sel t
 	case <-at.hasBoth:
 		// Both serial and session ID captured immediately.
 	case <-at.hasSerial:
-		// Serial captured; wait briefly in case session ID arrives on the next line
-		// or the CLI exits cleanly in daemon mode.
+		// Serial captured; wait briefly in case the session ID arrives on the
+		// next line or the CLI exits cleanly after its banner.
 		grace := d.sessionIDGrace
 		if grace <= 0 {
 			grace = defaultSessionIDGrace
@@ -483,44 +484,56 @@ func (d *Driver) startTunnel(ctx context.Context, creds cloud.Credentials, sel t
 		case <-gTimer.C:
 		case <-ctx.Done():
 			gTimer.Stop()
-			return fail(fmt.Errorf("device-tunnel start cancelled: %w", ctx.Err()))
+			return fail(fmt.Errorf("device-tunnel connect cancelled: %w", ctx.Err()))
 		}
 		gTimer.Stop()
 	case <-at.done:
 		// Process exited before signalling serial; inspect output below.
 	case <-timer.C:
-		lines, _, _, _ := at.outputSnapshot()
+		lines, _, _ := at.snapshot()
 		detail := summarizeLines(lines, creds)
 		if detail != "" {
 			return fail(fmt.Errorf("%w: device-tunnel timed out waiting for ADB serial: %s", cloud.ErrUpstream, detail))
 		}
 		return fail(fmt.Errorf("%w: device-tunnel timed out waiting for ADB serial after %s", cloud.ErrUpstream, startTimeout))
 	case <-ctx.Done():
-		return fail(fmt.Errorf("device-tunnel start cancelled: %w", ctx.Err()))
+		return fail(fmt.Errorf("device-tunnel connect cancelled: %w", ctx.Err()))
 	}
 
 	// No session ID printed after this point is recorded.
 	at.seal()
-	lines, serial, sessionID, exitErr := at.outputSnapshot()
+	lines, parsed, exitErr := at.snapshot()
 	if rerr := at.recordFailure(); rerr != nil {
 		return fail(rerr)
 	}
-	if serial == "" {
+	if parsed.Serial == "" && exitErr == nil && fallbackSerial != nil && (parsed.SessionID != "" || parsed.DeviceID != "") {
+		select {
+		case <-at.done:
+			// A connect that ended cleanly without a port: ask the CLI which
+			// tunnels are up.
+			parsed.Serial = fallbackSerial(parsed)
+		default:
+		}
+	}
+	if parsed.Serial == "" {
 		_ = at.stop()
-		_, _, sessionID, _ = at.outputSnapshot()
-		return nil, ParsedTunnel{SessionID: sessionID}, classifyTunnelError(lines, exitErr, creds)
+		_, parsed, _ = at.snapshot()
+		return nil, ParsedTunnel{SessionID: parsed.SessionID, DeviceID: parsed.DeviceID}, classifyTunnelError(lines, exitErr, creds)
 	}
 	// If the process already exited with an error even after printing a serial,
 	// fail rather than returning a dead tunnel.
 	select {
 	case <-at.done:
 		if exitErr != nil {
-			return nil, ParsedTunnel{Serial: serial, SessionID: sessionID}, classifyTunnelError(lines, exitErr, creds)
+			return nil, parsed, classifyTunnelError(lines, exitErr, creds)
 		}
 	default:
 	}
 
-	return at, ParsedTunnel{Serial: serial, SessionID: sessionID}, nil
+	at.mu.Lock()
+	at.serial = parsed.Serial
+	at.mu.Unlock()
+	return at, parsed, nil
 }
 
 const syntheticPrefix = "bs-tunnel-"
