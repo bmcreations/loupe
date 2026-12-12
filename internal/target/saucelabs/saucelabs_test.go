@@ -782,8 +782,17 @@ func TestNewProviderADBTunnelManagerLifecycle(t *testing.T) {
 	}
 
 	// One session per host: the CLI's port cannot move, whatever the env says.
-	if _, err := mgr.Start(context.Background(), cloud.StartRequest{Platform: "android", Model: "Google Pixel 9"}); !errors.Is(err, cloud.ErrBusy) {
+	_, err = mgr.Start(context.Background(), cloud.StartRequest{Platform: "android", Model: "Google Pixel 9"})
+	if !errors.Is(err, cloud.ErrBusy) {
 		t.Fatalf("second Start err = %v, want ErrBusy", err)
+	}
+	// The cap is fixed, so the refusal must not tell the user to raise an
+	// env var that cannot lift it.
+	if strings.Contains(err.Error(), cloud.EnvMaxSessions) {
+		t.Fatalf("refusal %q advises %s, which cannot raise a fixed cap", err, cloud.EnvMaxSessions)
+	}
+	if !strings.Contains(err.Error(), "limit 1 for Sauce Labs") {
+		t.Fatalf("refusal %q, want the fixed-cap wording (limit 1 for Sauce Labs)", err)
 	}
 
 	// SignOut blocked while session is active.
