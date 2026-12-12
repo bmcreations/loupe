@@ -79,8 +79,8 @@ func TestMeta(t *testing.T) {
 	if len(meta.AuthModes) != 1 || meta.AuthModes[0] != cloud.AuthAPIKey {
 		t.Fatalf("Meta.AuthModes = %+v, want [%s]", meta.AuthModes, cloud.AuthAPIKey)
 	}
-	if len(meta.Regions) != 2 || meta.Regions[0] != "us-west-1" || meta.Regions[1] != "eu-central-1" {
-		t.Fatalf("Meta.Regions = %+v, want [us-west-1 eu-central-1]", meta.Regions)
+	if len(meta.Regions) != 3 || meta.Regions[0] != "us-west-1" || meta.Regions[1] != "us-east-4" || meta.Regions[2] != "eu-central-1" {
+		t.Fatalf("Meta.Regions = %+v, want [us-west-1 us-east-4 eu-central-1]", meta.Regions)
 	}
 }
 
@@ -94,7 +94,13 @@ func TestRegionMappingAndValidation(t *testing.T) {
 		{"us-west-1", "https://api.us-west-1.saucelabs.com", false},
 		{"  US-WEST-1 ", "https://api.us-west-1.saucelabs.com", false},
 		{"eu-central-1", "https://api.eu-central-1.saucelabs.com", false},
-		{"us-east-4", "", true},
+		{"us-east-4", "https://api.us-east-4.saucelabs.com", false},
+		// The CLI's own spellings, as a SAUCE_REGION set up for it would hold.
+		{"US", "https://api.us-west-1.saucelabs.com", false},
+		{"us_east", "https://api.us-east-4.saucelabs.com", false},
+		{" EU ", "https://api.eu-central-1.saucelabs.com", false},
+		{"us-east-1", "", true},
+		{"EU_WEST", "", true},
 		{"ap-southeast-1", "", true},
 		{"https://evil.example", "", true},
 	}
@@ -488,7 +494,8 @@ func TestConnectEnvNotArgvAndErrors(t *testing.T) {
 	var gotEnv []string
 	var closed atomic.Bool
 
-	drv := NewDriver(Config{
+	adb := &fakeADB{}
+	drv := NewDriver(adb.config(Config{
 		Creds:   cs,
 		Getenv:  mapGetenv(nil),
 		FindCLI: func(string) string { return "/usr/local/bin/access-api-connect" },
@@ -498,8 +505,8 @@ func TestConnectEnvNotArgvAndErrors(t *testing.T) {
 			gotEnv = append([]string(nil), env...)
 			pr, pw := io.Pipe()
 			go func() {
-				_, _ = pw.Write([]byte("Connecting to Sauce Labs RDC session...\n"))
-				_, _ = pw.Write([]byte("Device ready on 127.0.0.1:15555\n"))
+				_, _ = pw.Write([]byte("access-api-connect: listening on 127.0.0.1:7001\n"))
+				_, _ = pw.Write([]byte("Ready. Session forwarded. Run adb connect localhost:7001\n"))
 			}()
 			return &TunnelProcess{
 				Output: pr,
@@ -511,22 +518,25 @@ func TestConnectEnvNotArgvAndErrors(t *testing.T) {
 				},
 			}, nil
 		},
-	})
+	}))
 
 	h, err := drv.Connect(context.Background(), cloud.TunnelReservation{SessionID: "sess-99", Scope: "eu-central-1"})
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
 	}
-	if h.Serial != "127.0.0.1:15555" {
-		t.Fatalf("Serial = %q, want 127.0.0.1:15555 (host kept as the CLI printed it)", h.Serial)
+	if h.Serial != "127.0.0.1:7001" {
+		t.Fatalf("Serial = %q, want 127.0.0.1:7001", h.Serial)
+	}
+	if got := adb.calls(); len(got) != 2 || got[0] != "disconnect 127.0.0.1:7001" || got[1] != "connect 127.0.0.1:7001" {
+		t.Fatalf("adb calls = %v, want a disconnect then a connect of the returned serial", got)
 	}
 	if gotBin != "/usr/local/bin/access-api-connect" {
 		t.Fatalf("bin = %q", gotBin)
 	}
 	// Verify argv contains session id and NEVER contains username or accessKey.
 	argJoined := strings.Join(gotArgs, " ")
-	if argJoined != "--session-id sess-99" {
-		t.Fatalf("args = %q, want '--session-id sess-99'", argJoined)
+	if argJoined != "sess-99" {
+		t.Fatalf("args = %q, want the session id as the only (positional) argument", argJoined)
 	}
 	if strings.Contains(argJoined, secretKey) || strings.Contains(argJoined, "bond") {
 		t.Fatalf("credentials leaked into argv: %v", gotArgs)
@@ -548,7 +558,7 @@ func TestConnectEnvNotArgvAndErrors(t *testing.T) {
 	if envMap[EnvAccessKey] != 1 || envVal[EnvAccessKey] != secretKey {
 		t.Fatalf("env %s count=%d (missing or wrong)", EnvAccessKey, envMap[EnvAccessKey])
 	}
-	if envMap[EnvRegion] != 1 || envVal[EnvRegion] != "eu-central-1" {
+	if envMap[EnvRegion] != 1 || envVal[EnvRegion] != "EU" {
 		t.Fatalf("env %s count=%d val=%q", EnvRegion, envMap[EnvRegion], envVal[EnvRegion])
 	}
 
@@ -558,9 +568,12 @@ func TestConnectEnvNotArgvAndErrors(t *testing.T) {
 	if !closed.Load() {
 		t.Fatalf("expected tunnel Close callback called")
 	}
+	if got := adb.calls(); got[len(got)-1] != "disconnect 127.0.0.1:7001" {
+		t.Fatalf("adb calls after Close = %v, want a final disconnect", got)
+	}
 
 	// Process exiting before serial with secret in stderr must redact secret.
-	drvFail := NewDriver(Config{
+	drvFail := NewDriver(adb.config(Config{
 		Creds:   cs,
 		Getenv:  mapGetenv(nil),
 		FindCLI: func(string) string { return "/usr/local/bin/access-api-connect" },
@@ -571,7 +584,7 @@ func TestConnectEnvNotArgvAndErrors(t *testing.T) {
 				Close:  func() error { return nil },
 			}, nil
 		},
-	})
+	}))
 	_, err = drvFail.Connect(context.Background(), cloud.TunnelReservation{SessionID: "sess-fail"})
 	if !errors.Is(err, cloud.ErrUpstream) {
 		t.Fatalf("Connect early exit err = %v, want ErrUpstream", err)
@@ -583,7 +596,7 @@ func TestConnectEnvNotArgvAndErrors(t *testing.T) {
 	// Context cancellation during Connect closes process cleanly.
 	var cancelClosed atomic.Bool
 	cctx, cancel := context.WithCancel(context.Background())
-	drvCancel := NewDriver(Config{
+	drvCancel := NewDriver(adb.config(Config{
 		Creds:   cs,
 		Getenv:  mapGetenv(nil),
 		FindCLI: func(string) string { return "/usr/local/bin/access-api-connect" },
@@ -603,7 +616,7 @@ func TestConnectEnvNotArgvAndErrors(t *testing.T) {
 				},
 			}, nil
 		},
-	})
+	}))
 	if _, err := drvCancel.Connect(cctx, cloud.TunnelReservation{SessionID: "sess-ctx"}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("Connect cancel err = %v, want context.Canceled", err)
 	}
@@ -670,7 +683,10 @@ func TestNewProviderADBTunnelManagerLifecycle(t *testing.T) {
 	var endedTargets []string
 	reserveGate := make(chan struct{})
 
-	mgr, err := NewProvider(Config{
+	// LOUPE_CLOUD_MAX_SESSIONS must not raise the Sauce cap: the CLI's port is fixed.
+	t.Setenv(cloud.EnvMaxSessions, "5")
+	adb := &fakeADB{}
+	mgr, err := NewProvider(adb.config(Config{
 		Creds:        cs,
 		StatePath:    statePath,
 		FindCLI:      func(string) string { return "/opt/homebrew/bin/access-api-connect" },
@@ -703,7 +719,7 @@ func TestNewProviderADBTunnelManagerLifecycle(t *testing.T) {
 		StartTunnel: func(_ context.Context, _ string, _ []string, _ []string) (*TunnelProcess, error) {
 			pr, pw := io.Pipe()
 			go func() {
-				_, _ = pw.Write([]byte("ADB tunnel ready: localhost:16666\n"))
+				_, _ = pw.Write([]byte("access-api-connect: listening on 127.0.0.1:7001\nReady. Run adb connect localhost:7001\n"))
 			}()
 			return &TunnelProcess{
 				Output: pr,
@@ -715,7 +731,7 @@ func TestNewProviderADBTunnelManagerLifecycle(t *testing.T) {
 				},
 			}, nil
 		},
-	})
+	}))
 	if err != nil {
 		t.Fatalf("NewProvider: %v", err)
 	}
@@ -752,17 +768,22 @@ func TestNewProviderADBTunnelManagerLifecycle(t *testing.T) {
 		t.Fatalf("starting Decorations = %+v", decs)
 	}
 
-	// Unblock Reserve -> transitions to active on localhost:16666.
+	// Unblock Reserve -> transitions to active on 127.0.0.1:7001.
 	close(reserveGate)
 	waitFor(t, "active saucelabs session", func() bool {
 		ss, _ := mgr.Sessions(context.Background(), false)
-		return len(ss) == 1 && ss[0].State == cloud.StateActive && ss[0].Target == "localhost:16666"
+		return len(ss) == 1 && ss[0].State == cloud.StateActive && ss[0].Target == "127.0.0.1:7001"
 	})
 
 	decs = mgr.Decorations()
-	if len(decs) != 1 || decs[0].MatchTargetID != "localhost:16666" || decs[0].Info.Provider != "saucelabs" ||
+	if len(decs) != 1 || decs[0].MatchTargetID != "127.0.0.1:7001" || decs[0].Info.Provider != "saucelabs" ||
 		decs[0].Info.SessionID != "sess-live-1" || decs[0].Info.ViewerURL == "" {
 		t.Fatalf("active Decorations = %+v", decs)
+	}
+
+	// One session per host: the CLI's port cannot move, whatever the env says.
+	if _, err := mgr.Start(context.Background(), cloud.StartRequest{Platform: "android", Model: "Google Pixel 9"}); !errors.Is(err, cloud.ErrBusy) {
+		t.Fatalf("second Start err = %v, want ErrBusy", err)
 	}
 
 	// SignOut blocked while session is active.
@@ -785,7 +806,7 @@ func TestNewProviderADBTunnelManagerLifecycle(t *testing.T) {
 	if len(deletedSessions) != 1 || deletedSessions[0] != "sess-live-1" {
 		t.Fatalf("deletedSessions = %+v, want [sess-live-1]", deletedSessions)
 	}
-	if len(endedTargets) != 1 || endedTargets[0] != "localhost:16666:shutDown" {
+	if len(endedTargets) != 1 || endedTargets[0] != "127.0.0.1:7001:shutDown" {
 		t.Fatalf("endedTargets = %+v", endedTargets)
 	}
 	mu.Unlock()
@@ -797,27 +818,33 @@ func TestNewProviderADBTunnelManagerLifecycle(t *testing.T) {
 	}
 }
 
-func TestParseADBSerialAndFindCLI(t *testing.T) {
+func TestClassifyTunnelLine(t *testing.T) {
 	cases := []struct {
-		line string
-		want string
+		line     string
+		wantOK   bool
+		wantKind tunnelEventKind
+		wantPort int
 	}{
-		{"ADB tunnel listening on localhost:15555", "localhost:15555"},
-		{"Connect with adb connect 127.0.0.1:5557", "127.0.0.1:5557"},
-		{"LOCALHOST:7001 ready", "localhost:7001"},
-		{"127.0.0.1:0 invalid port, localhost:7002 ok", "localhost:7002"},
-		{"ADB connected on port 19000", "localhost:19000"},
-		{"adb proxy port=6000", "localhost:6000"},
-		{"localhost:0 invalid port", ""},
-		{"localhost:70000 out of range", ""},
-		{"Starting access-api-connect v1.2.3", ""},
+		{"access-api-connect: listening on 127.0.0.1:7001", true, evListening, 7001},
+		{"Listening on localhost:7002", true, evListening, 7002},
+		{"Ready. Run adb connect localhost:7001", true, evReady, 7001},
+		{"access-api-connect: Ready.", true, evReady, 0},
+		{"ready", true, evReady, 0},
+		{"listening on 127.0.0.1:0", false, 0, 0},
+		{"listening on 127.0.0.1:70000", false, 0, 0},
+		{"Connecting to Sauce Labs...", false, 0, 0},
+		{"device not ready yet", false, 0, 0},
+		{"already running; readyz probe failed", false, 0, 0},
 	}
 	for _, tc := range cases {
-		if got := ParseADBSerial(tc.line); got != tc.want {
-			t.Errorf("ParseADBSerial(%q) = %q, want %q", tc.line, got, tc.want)
+		kind, port, ok := classifyTunnelLine(tc.line)
+		if ok != tc.wantOK || (ok && (kind != tc.wantKind || port != tc.wantPort)) {
+			t.Errorf("classifyTunnelLine(%q) = (%v, %d, %v), want (%v, %d, %v)", tc.line, kind, port, ok, tc.wantKind, tc.wantPort, tc.wantOK)
 		}
 	}
+}
 
+func TestFindCLI(t *testing.T) {
 	dir := t.TempDir()
 	fakeBin := filepath.Join(dir, CLIBinaryName)
 	if err := os.WriteFile(fakeBin, []byte("#!/bin/sh\n"), 0o755); err != nil {
