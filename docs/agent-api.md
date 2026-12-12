@@ -1128,7 +1128,7 @@ providers keep their underlying Android `"device"` or `"emulator"` kind.
 | `GET /api/cloud/providers` | Registered providers and their capabilities (`kind`, `platforms`, `authModes`, `canInstallCLI`, `supportsExtend`, `supportsBilling`, `supportsAdopt`, `scopeLabel`, `regions`). | 200 `{"providers":[ProviderMeta]}` |
 | `GET /api/cloud/{provider}/sessions[?sync=1]` | Sessions started or adopted by loupe. `sync=1` refreshes from the provider when supported. | 200 `{"sessions":[Session]}` |
 | `POST /api/cloud/{provider}/sessions` | Starts or reserves a cloud device asynchronously (`platform`, `model`, `osVersion`, `deviceId`, `api`, `scope`). | 202 `{"key"}`; 400 when the provider rejects the request before starting; 409 while busy, at the session cap, while credentials are being changed, when not signed in, or when the provider's state file was unreadable; 503 if the CLI is missing or the provider cannot be reached |
-| `DELETE /api/cloud/{provider}/sessions?key=\|target=[&force=1]` | Stops or releases a session and removes its target. `force=1` (or `force=true`; any other value, `0` included, is an ordinary stop) is for a session stuck in `stopping` because its release keeps failing (a rotated key, say): it makes one more release attempt and, if that fails too, drops the record and its target anyway and returns a `warning` that the remote session may still be running and billed. Revyl and the providers run by the generic ADB-tunnel manager support it; Firebase does not. | 200 `{"sessions":[…],"warning"?}`; 404 unknown; 400 with no `key` or `target`; 409 while starting or while a stop or release is in flight (with `force`: not `stopping`, or a release already in flight); 501 with `force` on a provider that cannot drop one (Firebase); 502 upstream failure |
+| `DELETE /api/cloud/{provider}/sessions?key=\|target=[&force=1]` | Stops or releases a session and removes its target. `force=1` (or `force=true`; any other value, `0` included, is an ordinary stop) is for a session stuck in `stopping` because its release keeps failing (a rotated key, say): it makes one more release attempt and, if that fails too, drops the record and its target anyway and returns a `warning` that the remote session may still be running and billed. Revyl and the providers run by the generic ADB-tunnel manager support it, as do the others listed under [Providers](#providers); Firebase does not. A `DELETE`, forced or not, is detached from the request and runs up to 60 s to the provider's answer even if the client disconnects. | 200 `{"sessions":[…],"warning"?}`; 404 unknown; 400 with no `key` or `target`; 409 while starting or while a stop or release is in flight (with `force`: not `stopping`, or a release already in flight); 501 with `force` on a provider that cannot drop one (Firebase); 502 upstream failure |
 | `POST /api/cloud/{provider}/sessions/extend` | Extends a timed reservation (`key`, `minutes`). | 200 `{"sessions":[…]}`; 501 if unsupported |
 | `GET /api/cloud/{provider}/catalog[?scope=]` | Available device models and OS versions. | 200 `{"platforms":{…},"models":[…]}` |
 | `GET /api/cloud/{provider}/account` | CLI and authentication status. Secrets never appear here. | 200 `AccountStatus` |
@@ -1139,7 +1139,8 @@ providers keep their underlying Android `"device"` or `"emulator"` kind.
 
 Each provider, Firebase and Revyl included, holds at most
 `LOUPE_CLOUD_MAX_SESSIONS` (default 3) sessions that are starting, active or
-still releasing; a start past that is 409 and says how many are held. Revyl
+still releasing, unless it sets a limit of its own (see
+[Providers](#providers)); a start past that is 409 and says how many are held. Revyl
 sessions adopted from the account do not count. An ADB-tunneled provider
 whose driver checks prerequisites up front (sign-in, the request, the
 provider's API) does so before answering, so those failures come back as the
@@ -1167,7 +1168,9 @@ depends on the provider:
   release attempt, then the record and target are dropped even if it fails,
   with a `warning`. The slot is free at once. Revyl and the ADB-tunnel
   manager have it. A Revyl session the account still lists comes back as an
-  adopted row, which does not count toward the cap. Firebase has none (501):
+  adopted row, which does not count toward the cap. Revyl's last release
+  attempt is detached from the request and bounded at 45 s, so a client that
+  disconnects does not cut it short. Firebase has none (501):
   its releasing row is kept in the state file, retried until Google confirms
   it and again at the next start, and signing out stays refused until then.
 
@@ -1178,6 +1181,29 @@ aside as `<file>.corrupt` and refuses new starts until loupe restarts. If a
 tunnel reconnect is under way when its session is stopped or the server
 exits, the reconnect is cancelled and any replacement session it reserved is
 released.
+
+### Providers
+
+What differs per provider. Provider authors: see [cloud.md](cloud.md).
+
+- **Sauce Labs** holds one session at a time, whatever
+  `LOUPE_CLOUD_MAX_SESSIONS` says. The 409 gives the limit without naming the
+  variable.
+- **AWS Device Farm**: `devicefarm-connect` stops the local adb server and
+  runs its own bridge on 127.0.0.1:5037. While a provider has registered such
+  a bridge as active, loupe's adb recovery skips its server restart and traces
+  `{"kind":"adb","action":"restart-skipped"}`; it never runs `adb
+  kill-server` against a port held by a process not named adb.
+- **BrowserStack** needs a Custom Device Lab (dedicated or private devices).
+  The public App Automate and Live device clouds are not reachable.
+- **Limrun** and **Argent** are drafts. Argent devices have no live video, so
+  their viewer does not open; Limrun's iOS simulators do not handle rotation
+  fully. Both save an API key with `POST …/account`: a new key is accepted
+  while a session is stopping, so its retried release can use it, and refused
+  (409) while one is starting or active. Sign-out is refused while one is
+  starting, active or stopping. Limrun also accepts `lim login` in place of a
+  key. Both support `force=1`; the `warning` names the Limrun instance or
+  Argent lease that may still be billing.
 
 With `-no-auth`, `/api/cloud/*` answers 403 to a request whose `Origin` is
 present and is not this server, and 415 to a `POST` or `DELETE` whose
