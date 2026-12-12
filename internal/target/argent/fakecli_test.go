@@ -195,11 +195,8 @@ func validateArgv(args []string) error {
 	case "keepalive":
 		_, _, err := parseArgs(rest, argSpec{maxPos: 1})
 		return err
-	case "stream-info":
-		pos, _, err := parseArgs(rest, argSpec{flags: map[string]bool{"--lease": true, "--json": false}, maxPos: 1})
-		if err == nil && len(pos) == 1 && !ValidUDID(pos[0]) {
-			return fmt.Errorf("'%s' is not a UDID", pos[0])
-		}
+	case "list":
+		_, _, err := parseArgs(rest, argSpec{flags: map[string]bool{"--json": false}})
 		return err
 	case "input":
 		return validateInput(rest)
@@ -309,6 +306,7 @@ func isBootstatus(a []string) bool {
 func isSimList(a []string) bool {
 	return len(a) > 1 && a[0] == "simctl" && a[1] == "list"
 }
+func isList(a []string) bool   { return len(a) > 0 && a[0] == "list" }
 func isKeepalive(a []string) bool { return len(a) > 0 && a[0] == "keepalive" }
 
 // releaseOf returns the lease a `release --lease <id>` call names, or "".
@@ -377,7 +375,7 @@ func TestFakeCLIRejectsOldGrammar(t *testing.T) {
 		{"input", "tap", testUDID, "-0.1", "0.5"},
 		{"input", "swipe", testUDID, "0.1", "0.2", "0.3", "0.4", "--duration-ms", "20000"},
 		{"simctl", "boot", testUDID},
-		{"stream-info", "--json", "--udid", testUDID},
+		{"list", "--udid", testUDID},
 	}
 	for _, args := range bad {
 		if err := validateArgv(args); err == nil {
@@ -391,7 +389,7 @@ func TestFakeCLIRejectsOldGrammar(t *testing.T) {
 		acquireArgs(),
 		{"release", "--lease", "lease-1"},
 		{"keepalive"},
-		{"stream-info", testUDID, "--json"},
+		{"list", "--json"},
 		{"input", "tap", testUDID, "0.50000", "0.25000"},
 		{"input", "swipe", testUDID, "0.1", "0.2", "0.3", "0.4", "--duration-ms", "300"},
 		{"simctl", "list", "devices", "-j"},
