@@ -1,105 +1,194 @@
 package browserstack
 
 import (
-	"time"
+	"fmt"
+	"sync"
 
 	"github.com/bmcreations/loupe/internal/cloud"
 )
 
-// A stop is keyed by device (`device-tunnel stop --device-id <UDID>`), so
-// releasing a session that has been replaced on the same device would end the
-// replacement. The driver therefore records which session owns each device:
-// Reconnect moves the entry to the replacement, and Release of a session that
-// no longer owns its device only cleans up local state.
+// A stop is keyed by device (`device-tunnel stop --device-id <UDID>`), so the
+// driver has to know which remote session each device holds right now:
 //
-// The record is persisted beside the manager's state file (StatePath +
-// ".owners", 0600, atomic) rather than kept in memory or in the reservation:
-// the manager reaps every persisted session as an orphan after a restart, and
-// without the file a restart in the middle of a reconnect would release the
-// old session by device and kill the replacement. The marker cannot live in
-// the old reservation's Metadata: while a reconnect runs, the manager records
-// the replacement as Pending and ignores updates to the live row.
+//   - Reserve and Reconnect must not take a session another live reservation
+//     already owns, or the manager would release it as a partial reservation
+//     and the device stop would end the first reservation's session.
+//   - Release of a session a reconnect replaced on the same device must not
+//     stop the device, or it would end the replacement.
+//
+// That knowledge is kept in memory only, and only about sessions this process
+// started. Nothing about it is written beside the manager's state file: the
+// manager reaps every persisted row (and every pending replacement) as an
+// orphan after a restart, so after one no session from the earlier run is live
+// and every orphan is released with its own stop. An earlier version persisted
+// a device-to-session marker in a second file. The two files could disagree
+// after a crash, and a stale marker made recovery skip the release of a billed
+// session, so the file is gone and a leftover one is never read.
+//
+// A reservation records what the manager needs to act on it by itself: the
+// session, its hardware ID once the CLI printed one, and for a replacement the
+// session it replaced (metaKeyReplaces). Those are written by the manager with
+// the row, in one atomic save.
 
-// Entries are never removed when a session is released, only when they age
-// out: the manager releases the old and the replacement row in no fixed order
-// after a restart, and if the replacement's release erased the entry first,
-// the old row would no longer look superseded and would stop the device a
-// second time.
+// errDuplicateOwner means the CLI handed back a session, or a device, that
+// another live reservation already owns. It wraps cloud.ErrConflict. The
+// session belongs to that other reservation, so a start that fails with it
+// returns no reservation: the manager would release it and end the other one.
+var errDuplicateOwner = fmt.Errorf("%w: the BrowserStack CLI returned a session that is already reserved", cloud.ErrConflict)
 
-const ownerRetention = 30 * 24 * time.Hour
-
-// ownerRec names the session that owns a device.
-type ownerRec struct {
-	SessionID string `json:"sessionId"`
-	At        int64  `json:"at"`
+// liveRec is what the driver knows about one live session it started.
+type liveRec struct {
+	// deviceID is the hardware ID, empty until the CLI has printed one.
+	deviceID string
+	// name is the requested device name, used only to tell that two sessions
+	// without a hardware ID cannot be told apart by a name-keyed stop.
+	name string
 }
 
-// deviceKeys are the keys a session's device is known by: its UDID once the
-// CLI has named it. The requested device name is used only when no UDID is
-// known, because a lab can hold several units of one model and a name key
-// would then be shared by sessions on different devices.
-func deviceKeys(deviceID, model, osVersion string) []string {
-	if deviceID != "" {
-		return []string{"id:" + deviceID}
-	}
-	if model != "" {
-		return []string{"name:" + deviceNameFor(model, osVersion)}
-	}
-	return nil
+// ownership tracks the live sessions of one driver. The zero value is ready.
+type ownership struct {
+	mu   sync.Mutex
+	live map[string]liveRec
+	// replaced maps a session a reconnect replaced to its replacement. The old
+	// session's remote end is gone (the device holds one session), and a stop
+	// by device would now end the replacement.
+	replaced map[string]string
 }
 
-func reservationKeys(res cloud.TunnelReservation) []string {
-	return deviceKeys(res.Metadata[metaKeyDeviceID], res.Model, res.OSVersion)
-}
-
-func (d *Driver) loadOwners() {
-	if d.ownersPath == "" {
-		return
+// claim records sessionID as live. It refuses a session that is already live
+// and a hardware ID another live session holds, except for replacing, the
+// session sessionID takes over from: that one is marked replaced and no longer
+// live. The returned undo reverses a claim whose record could not be written.
+func (o *ownership) claim(sessionID string, rec liveRec, replacing string) (undo func(), err error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if _, dup := o.live[sessionID]; dup && sessionID != replacing {
+		return nil, errDuplicateOwner
 	}
-	var m map[string]ownerRec
-	if err := cloud.LoadJSON(d.ownersPath, &m); err != nil {
-		// An unreadable file was moved aside; start empty rather than fail.
-		return
-	}
-	cutoff := d.now().Add(-ownerRetention).Unix()
-	for k, rec := range m {
-		if rec.SessionID != "" && rec.At >= cutoff {
-			d.owners[k] = rec
+	if rec.deviceID != "" {
+		for other, r := range o.live {
+			if other != sessionID && other != replacing && r.deviceID == rec.deviceID {
+				return nil, errDuplicateOwner
+			}
 		}
 	}
+	if o.live == nil {
+		o.live = map[string]liveRec{}
+	}
+	oldRec, hadOld := o.live[replacing]
+	prevRepl, hadRepl := o.replaced[replacing]
+	o.live[sessionID] = rec
+	if replacing != "" && replacing != sessionID {
+		if o.replaced == nil {
+			o.replaced = map[string]string{}
+		}
+		delete(o.live, replacing)
+		o.replaced[replacing] = sessionID
+	}
+	return func() {
+		o.mu.Lock()
+		defer o.mu.Unlock()
+		delete(o.live, sessionID)
+		if replacing != "" && replacing != sessionID {
+			if hadOld {
+				o.live[replacing] = oldRec
+			}
+			if hadRepl {
+				o.replaced[replacing] = prevRepl
+			} else {
+				delete(o.replaced, replacing)
+			}
+		}
+	}, nil
 }
 
-// saveOwnersLocked persists the owner map. d.ownMu must be held.
-func (d *Driver) saveOwnersLocked() error {
-	if d.ownersPath == "" {
-		return nil
+// setDevice fills in the hardware ID of a live session the CLI named after
+// the session itself.
+func (o *ownership) setDevice(sessionID, deviceID string) {
+	if deviceID == "" {
+		return
 	}
-	return cloud.SaveJSON(d.ownersPath, d.owners)
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if rec, ok := o.live[sessionID]; ok && rec.deviceID == "" {
+		rec.deviceID = deviceID
+		o.live[sessionID] = rec
+	}
 }
 
-// claimDevice makes sessionID the owner of every key, in memory and on disk.
-// The memory map is updated even when the write fails.
-func (d *Driver) claimDevice(sessionID string, keys ...string) error {
-	if sessionID == "" || len(keys) == 0 {
-		return nil
+// deviceLive reports whether a live session holds deviceID.
+func (o *ownership) deviceLive(deviceID string) bool {
+	if deviceID == "" {
+		return false
 	}
-	d.ownMu.Lock()
-	defer d.ownMu.Unlock()
-	now := d.now().Unix()
-	for _, k := range keys {
-		d.owners[k] = ownerRec{SessionID: sessionID, At: now}
-	}
-	return d.saveOwnersLocked()
-}
-
-// supersededBy reports whether another session owns the device res runs on.
-func (d *Driver) supersededBy(res cloud.TunnelReservation) bool {
-	d.ownMu.Lock()
-	defer d.ownMu.Unlock()
-	for _, k := range reservationKeys(res) {
-		if rec, ok := d.owners[k]; ok && rec.SessionID != res.SessionID {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	for _, r := range o.live {
+		if r.deviceID == deviceID {
 			return true
 		}
 	}
 	return false
+}
+
+// isReplaced reports whether a reconnect replaced sessionID in this process.
+func (o *ownership) isReplaced(sessionID string) bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	_, ok := o.replaced[sessionID]
+	return ok
+}
+
+// shareName reports whether another live session without a hardware ID was
+// requested under the same device name as a stop by that name would name.
+func (o *ownership) shareName(sessionID, name string) bool {
+	if name == "" {
+		return false
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	for other, r := range o.live {
+		if other != sessionID && r.deviceID == "" && r.name == name {
+			return true
+		}
+	}
+	return false
+}
+
+// done removes sessionID once its release has finished for good, so a
+// completed session is never mistaken for a live owner.
+func (o *ownership) done(sessionID string) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	delete(o.live, sessionID)
+}
+
+// claimState remembers the claim a start's session callback made, so the code
+// after startTunnel knows whether it still has to claim and can undo it.
+type claimState struct {
+	mu        sync.Mutex
+	sessionID string
+	undo      func()
+}
+
+func (c *claimState) set(sessionID string, undo func()) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.sessionID, c.undo = sessionID, undo
+}
+
+func (c *claimState) has(sessionID string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.undo != nil && c.sessionID == sessionID
+}
+
+func (c *claimState) rollback() {
+	c.mu.Lock()
+	undo := c.undo
+	c.undo = nil
+	c.mu.Unlock()
+	if undo != nil {
+		undo()
+	}
 }

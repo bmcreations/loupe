@@ -916,18 +916,19 @@ func TestReconnectReattachesWithoutStoppingOld(t *testing.T) {
 	}
 }
 
-func TestReconnectNewSessionSupersedesOldPersistently(t *testing.T) {
-	cli := newFakeCLI(t)
-	state := filepath.Join(t.TempDir(), "bs-state.json")
-	a := newRigAt(t, cli, state)
-	old, _, err := a.reserve(s23Request())
+// A reconnect that lands in a new remote session hands the device to it. In
+// the process that did the reconnect the old session's release is a local
+// cleanup, because a stop by device would end the replacement.
+func TestReconnectNewSessionSupersedesOldInProcess(t *testing.T) {
+	r := newRig(t)
+	old, _, err := r.reserve(s23Request())
 	if err != nil {
 		t.Fatalf("Reserve: %v", err)
 	}
 
-	cli.expireOnReconnect = true
+	r.cli.expireOnReconnect = true
 	ctx, rec := recorderCtx(context.Background())
-	_, repl, err := a.drv.Reconnect(ctx, old)
+	_, repl, err := r.drv.Reconnect(ctx, old)
 	if err != nil || repl == nil {
 		t.Fatalf("Reconnect = %+v, %v; want a replacement", repl, err)
 	}
@@ -937,30 +938,34 @@ func TestReconnectNewSessionSupersedesOldPersistently(t *testing.T) {
 	if got := rec(); len(got) != 1 || got[0].SessionID != "sess-2" {
 		t.Fatalf("recorded = %+v, want the replacement recorded as soon as it printed", got)
 	}
-	if n := len(cli.stopCalls()); n != 0 {
-		t.Fatalf("reconnect stopped %v", sigs(cli.stopCalls()))
+	if got := rec()[0].Metadata[metaKeyReplaces]; got != old.SessionID {
+		t.Fatalf("recorded replaces = %q, want %q", got, old.SessionID)
+	}
+	if got := repl.Metadata[metaKeyReplaces]; got != old.SessionID {
+		t.Fatalf("returned replaces = %q, want %q", got, old.SessionID)
+	}
+	if n := len(r.cli.stopCalls()); n != 0 {
+		t.Fatalf("reconnect stopped %v", sigs(r.cli.stopCalls()))
 	}
 
-	// A different Driver over the same state, as after a restart.
-	b := newRigAt(t, cli, state)
-	if err := b.drv.Release(context.Background(), old); err != nil {
-		t.Fatalf("Release(old) after restart: %v", err)
+	if err := r.drv.Release(context.Background(), old); err != nil {
+		t.Fatalf("Release(old): %v", err)
 	}
-	if n := len(cli.stopCalls()); n != 0 {
-		t.Fatalf("releasing the superseded session stopped the device: %v", sigs(cli.stopCalls()))
+	if n := len(r.cli.stopCalls()); n != 0 {
+		t.Fatalf("releasing the replaced session stopped the device: %v", sigs(r.cli.stopCalls()))
 	}
-	if err := b.drv.Release(context.Background(), *repl); err != nil {
+	if err := r.drv.Release(context.Background(), *repl); err != nil {
 		t.Fatalf("Release(repl): %v", err)
 	}
-	if got, want := cli.stoppedDevices(), []string{s23ID + "/sess-2"}; !slices.Equal(got, want) {
+	if got, want := r.cli.stoppedDevices(), []string{s23ID + "/sess-2"}; !slices.Equal(got, want) {
 		t.Fatalf("stopped = %v, want %v", got, want)
 	}
 	// Releasing old again, after the replacement went, still does nothing.
-	if err := b.drv.Release(context.Background(), old); err != nil {
+	if err := r.drv.Release(context.Background(), old); err != nil {
 		t.Fatalf("second Release(old): %v", err)
 	}
-	if n := len(cli.stopCalls()); n != 1 {
-		t.Fatalf("stop calls = %v, want exactly the replacement's", sigs(cli.stopCalls()))
+	if n := deviceStops(r.cli); n != 1 {
+		t.Fatalf("stop calls = %v, want exactly the replacement's", sigs(r.cli.stopCalls()))
 	}
 }
 
@@ -1009,77 +1014,72 @@ func drained(mgr *cloud.ADBTunnelManager) func() bool {
 
 // loupe exits while a reconnect has recorded its replacement but has not
 // finished. After the restart the manager reaps both the old session and the
-// replacement as orphans. Releasing the old one by device would end the
-// replacement's session, and the replacement is released separately anyway.
-func TestRestartMidReconnectDoesNotStopReplacementEarly(t *testing.T) {
-	for _, tc := range []struct {
-		name         string
-		keepMarker   bool
-		wantStopped  []string
-		wantStopCmds int
-	}{
-		{"with the persisted marker", true, []string{s23ID + "/sess-2"}, 1},
-		// Negative control: without the marker the old row's release is a
-		// second, device-keyed stop. It would end whatever session the device
-		// holds then, which is the bug the marker prevents.
-		{"marker deleted", false, []string{s23ID + "/sess-2"}, 2},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			cli := newFakeCLI(t)
-			dir := t.TempDir()
-			state := filepath.Join(dir, "bs-state.json")
+// replacement as orphans. Nothing is remembered about which one the device
+// holds, so each gets its own stop by device: the first ends whatever the
+// device runs, the second is told it is already stopped. Neither is skipped on
+// the strength of a marker that could be stale.
+func TestRestartMidReconnectReleasesBothRows(t *testing.T) {
+	cli := newFakeCLI(t)
+	state := filepath.Join(t.TempDir(), "bs-state.json")
 
-			// Loupe run 1: reserve, then reconnect into a new session and die.
-			first := newRigAt(t, cli, state)
-			old, _, err := first.reserve(s23Request())
-			if err != nil {
-				t.Fatalf("Reserve: %v", err)
-			}
-			cli.expireOnReconnect = true
-			_, repl, err := first.drv.Reconnect(context.Background(), old)
-			if err != nil || repl == nil {
-				t.Fatalf("Reconnect = %+v, %v", repl, err)
-			}
-			writeManagerState(t, state, old, repl)
-			if _, err := os.Stat(state + ".owners"); err != nil {
-				t.Fatalf("ownership marker not on disk after Reconnect returned: %v", err)
-			}
-			if !tc.keepMarker {
-				if err := os.Remove(state + ".owners"); err != nil {
-					t.Fatal(err)
-				}
-			}
+	first := newRigAt(t, cli, state)
+	old, _, err := first.reserve(s23Request())
+	if err != nil {
+		t.Fatalf("Reserve: %v", err)
+	}
+	cli.expireOnReconnect = true
+	_, repl, err := first.drv.Reconnect(context.Background(), old)
+	if err != nil || repl == nil {
+		t.Fatalf("Reconnect = %+v, %v", repl, err)
+	}
+	writeManagerState(t, state, old, repl)
+	// The process is gone: its orchestrator and local tunnels with it. The
+	// remote session on the device is not.
+	resetAfterCrash(cli)
 
-			// The process is gone: its orchestrator and local tunnels with it.
-			// The remote session on the device is not.
-			cli.mu.Lock()
-			cli.orchOn = false
-			cli.expireOnReconnect = false
-			cli.calls = nil
-			cli.mu.Unlock()
+	mgr := newManager(t, cli, state)
+	waitFor(t, "orphans released", drained(mgr))
+	mgr.StopAll(context.Background())
 
-			// Loupe run 2: a new manager and driver over the same state.
-			mgr := newManager(t, cli, state)
-			waitFor(t, "orphans released", drained(mgr))
-			mgr.StopAll(context.Background())
-
-			if got := cli.stoppedDevices(); !slices.Equal(got, tc.wantStopped) {
-				t.Fatalf("stopped = %v, want %v", got, tc.wantStopped)
-			}
-			if n := len(cli.stopCalls()) - plainStops(cli); n != tc.wantStopCmds {
-				t.Fatalf("device stops = %d (%v), want %d", n, sigs(cli.stopCalls()), tc.wantStopCmds)
-			}
-			if tc.keepMarker {
-				// The replacement's stop is the only one, and nothing was
-				// stopped before an orchestrator was up (the fake rejects a
-				// stop without one, so a premature one would show above).
-				if i := indexOfPrefix(sigs(cli.allCalls()), "start --orchestrator-port 8080", 0); i < 0 {
-					t.Fatalf("orphan release did not start an orchestrator: %v", sigs(cli.allCalls()))
-				}
-			}
-		})
+	assertDeviceEnded(t, cli, 2)
+	if i := indexOfPrefix(sigs(cli.allCalls()), "start --orchestrator-port 8080", 0); i < 0 {
+		t.Fatalf("orphan release did not start an orchestrator: %v", sigs(cli.allCalls()))
 	}
 }
+
+// resetAfterCrash drops what a dead loupe process takes with it: its
+// orchestrator child and the call log. The remote sessions stay.
+func resetAfterCrash(cli *fakeCLI) {
+	cli.mu.Lock()
+	cli.orchOn = false
+	cli.expireOnReconnect = false
+	cli.calls = nil
+	cli.mu.Unlock()
+}
+
+// assertDeviceEnded checks that no session is left on the fake, that the
+// device was stopped once for real (sess-2, the session it held) and that
+// wantStops device stops were issued in all, so no row was dropped without a
+// stop. A plain `stop` is the driver shutting its own orchestrator once its
+// last holder is gone: it may come only after the device stops, never first.
+func assertDeviceEnded(t *testing.T, cli *fakeCLI, wantStops int) {
+	t.Helper()
+	if got := cli.sessionsSnapshot(); len(got) != 0 {
+		t.Fatalf("sessions left on the fake: %v", got)
+	}
+	if got, want := cli.stoppedDevices(), []string{s23ID + "/sess-2"}; !slices.Equal(got, want) {
+		t.Fatalf("stopped = %v, want %v", got, want)
+	}
+	calls := sigs(cli.stopCalls())
+	if len(calls) == 0 || calls[0] == "stop" {
+		t.Fatalf("stop calls = %v, want a device stop first", calls)
+	}
+	if n := deviceStops(cli); n != wantStops {
+		t.Fatalf("device stops = %d (%v), want %d", n, calls, wantStops)
+	}
+}
+
+func deviceStops(cli *fakeCLI) int { return len(cli.stopCalls()) - plainStops(cli) }
 
 func plainStops(cli *fakeCLI) int {
 	n := 0
@@ -1091,10 +1091,11 @@ func plainStops(cli *fakeCLI) int {
 	return n
 }
 
-// The restart case when the replacement was never recorded as pending (the
-// crash came between the banner and the record): the marker is what stops the
-// old row from killing the replacement's device session.
-func TestRestartAfterReconnectKeepsReplacementWhenOnlyOldRowIsPersisted(t *testing.T) {
+// The restart case when the replacement was never recorded (the crash came
+// between the banner and the record): only the old row is persisted, and the
+// device holds the replacement. The old row's release stops the device, which
+// ends the replacement as well. A billed session is never left running.
+func TestRestartAfterReconnectEndsReplacementWhenOnlyOldRowIsPersisted(t *testing.T) {
 	cli := newFakeCLI(t)
 	state := filepath.Join(t.TempDir(), "bs-state.json")
 	first := newRigAt(t, cli, state)
@@ -1107,25 +1108,13 @@ func TestRestartAfterReconnectKeepsReplacementWhenOnlyOldRowIsPersisted(t *testi
 		t.Fatalf("Reconnect = %+v, %v", repl, err)
 	}
 	writeManagerState(t, state, old, nil)
-
-	cli.mu.Lock()
-	cli.orchOn = false
-	cli.expireOnReconnect = false
-	cli.calls = nil
-	cli.mu.Unlock()
+	resetAfterCrash(cli)
 
 	mgr := newManager(t, cli, state)
 	waitFor(t, "orphan released", drained(mgr))
 	mgr.StopAll(context.Background())
 
-	// The superseded old row must not stop the device: the replacement still
-	// runs there and is whatever the user reconnects to.
-	if n := len(cli.stoppedDevices()); n != 0 {
-		t.Fatalf("stopped %v; the replacement session was ended by the old row's release", cli.stoppedDevices())
-	}
-	if got := cli.sessionsSnapshot()[s23ID]; got != "sess-2" {
-		t.Fatalf("device session = %q, want sess-2 still running", got)
-	}
+	assertDeviceEnded(t, cli, 1)
 }
 
 func TestOrphanReapAfterRestartStartsOrchestratorBeforeStop(t *testing.T) {
