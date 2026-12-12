@@ -65,10 +65,16 @@ func (t *Target) Kind() target.Kind { return target.KindCloud }
 
 // Label implements target.Target.
 func (t *Target) Label() string {
-	if t.lease.Model != "" {
-		return "Argent " + t.lease.Model
+	return controlOnlyLabel(t.lease.Model)
+}
+
+// controlOnlyLabel names an Argent device for a picker. The suffix says up
+// front that there is no live video, so nobody opens it expecting one.
+func controlOnlyLabel(model string) string {
+	if model != "" {
+		return "Argent " + model + " (control only)"
 	}
-	return "Argent iOS"
+	return "Argent iOS (control only)"
 }
 
 // Lease returns a snapshot of the underlying Argent Cloud lease metadata.
@@ -84,24 +90,31 @@ func (t *Target) Describe(_ context.Context) (target.Description, error) {
 	}, nil
 }
 
-// Open implements target.Target. Argent Cloud streams over MoQ, which loupe
-// cannot read, so no live stream opens: Open reports where the stream is and
-// why it cannot be played, and every other operation keeps working.
-func (t *Target) Open(ctx context.Context, _ target.Options) (target.Stream, error) {
+// ErrControlOnly is what Open answers. Argent Cloud streams a simulator's
+// screen over MoQ (Media over QUIC on WebTransport) and loupe has no MoQ client,
+// so an Argent target is control-only: it has no live video, and taps, swipes,
+// screenshots and simctl actions still work through the CLI. Callers can test
+// for it with errors.Is, or ask the target with ControlOnly.
+var ErrControlOnly = errors.New("argent: control only: Argent Cloud streams over MoQ and loupe has no MoQ client, so there is no live video; taps, swipes, screenshots and app actions still work")
+
+// ControlOnlyReason is the note an active Argent session carries.
+const ControlOnlyReason = "Control only: no live video (Argent streams over MoQ)"
+
+// ControlOnly reports that the target has no live video. It is the capability
+// a viewer can check before offering to open a stream.
+func (t *Target) ControlOnly() bool { return true }
+
+// Open implements target.Target. It never opens a stream and makes no CLI call:
+// the answer does not depend on the device, so it is the same typed error for
+// every live target, and a released one says so instead.
+func (t *Target) Open(_ context.Context, _ target.Options) (target.Stream, error) {
 	t.mu.Lock()
 	closed := t.closed
 	t.mu.Unlock()
 	if closed {
 		return nil, errors.New("argent: device was released")
 	}
-	info, err := t.StreamInfo(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("%w (stream-info: %v)", ErrNoMoQClient, err)
-	}
-	if host := streamHost(info.URL); host != "" {
-		return nil, fmt.Errorf("%w (stream at %s)", ErrNoMoQClient, host)
-	}
-	return nil, ErrNoMoQClient
+	return nil, ErrControlOnly
 }
 
 // markClosed stops the target from opening anything once its lease is gone.

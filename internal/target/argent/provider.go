@@ -476,6 +476,9 @@ func (p *Provider) snapshotLocked() []cloud.Session {
 			StopError: it.StopError,
 			StartedAt: it.StartedAt,
 		}
+		if s.State == cloud.StateActive && s.Reason == "" {
+			s.Reason = ControlOnlyReason
+		}
 		if !it.Lease.ExpiresAt.IsZero() {
 			s.ExpiresAt = it.Lease.ExpiresAt.UTC().Format(time.RFC3339)
 		}
@@ -1073,10 +1076,7 @@ func (p *Provider) Decorations() []cloud.TargetDecoration {
 				})
 			}
 		case cloud.StateStarting:
-			label := "Argent iOS"
-			if it.ReqModel != "" {
-				label = "Argent " + it.ReqModel
-			}
+			label := controlOnlyLabel(it.ReqModel)
 			out = append(out, cloud.TargetDecoration{
 				Placeholder: &cloud.PlaceholderRow{
 					ID:        "argent-starting:" + it.Key,

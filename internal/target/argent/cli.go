@@ -3,9 +3,10 @@
 // (also installed as `sim-remote`). It exposes a leased remote iOS simulator
 // as a loupe target with screenshots, taps, swipes and simctl actions.
 //
-// The CLI has no text or key input, no accessibility dump and streams video
-// over MoQ, which loupe has no client for: those surfaces answer with a clear
-// error instead of a guessed command. See docs in the repo for the contract
+// An Argent target is control-only. The CLI streams video over MoQ, which loupe
+// has no client for, so Open answers ErrControlOnly and ControlOnly reports it.
+// It also has no text or key input and no accessibility dump: those surfaces
+// answer with a clear error instead of a guessed command. See docs in the repo for the contract
 // this package was written against (argent-cloud 1.8.0 --help).
 package argent
 

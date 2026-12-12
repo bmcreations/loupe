@@ -517,7 +517,7 @@ func TestLifecycleAcquireBootDecorateRelease(t *testing.T) {
 		t.Fatalf("starting Decorations = %+v, want 1 placeholder", decs)
 	}
 	ph := decs[0].Placeholder
-	if ph.ID != "argent-starting:"+resp.Key || ph.Kind != "cloud" || ph.OS != "ios" || ph.State != cloud.StateStarting || ph.Label != "Argent iPhone 16 Pro" {
+	if ph.ID != "argent-starting:"+resp.Key || ph.Kind != "cloud" || ph.OS != "ios" || ph.State != cloud.StateStarting || ph.Label != "Argent iPhone 16 Pro (control only)" {
 		t.Fatalf("Placeholder = %+v", ph)
 	}
 	if _, err := p.SignOut(ctx); !errors.Is(err, cloud.ErrConflict) {
@@ -533,7 +533,7 @@ func TestLifecycleAcquireBootDecorateRelease(t *testing.T) {
 	regMu.Lock()
 	tgt := registered[0]
 	regMu.Unlock()
-	if tgt.ID() != "argent:lease-abc-123" || tgt.Kind() != target.KindCloud || tgt.Label() != "Argent iPhone 16 Pro" {
+	if tgt.ID() != "argent:lease-abc-123" || tgt.Kind() != target.KindCloud || tgt.Label() != "Argent iPhone 16 Pro (control only)" {
 		t.Fatalf("registered target = (%q, %q, %q)", tgt.ID(), tgt.Kind(), tgt.Label())
 	}
 	if at, ok := tgt.(*Target); !ok || at.Lease().UDID != udidIPhone16Pro || at.Lease().OSVersion != "18.2" {
@@ -1079,63 +1079,93 @@ func TestTargetScreenshotUsesALocalPath(t *testing.T) {
 	}
 }
 
-func TestParseStreamInfo(t *testing.T) {
-	for _, tc := range []struct {
-		name, in string
-		want     StreamInfo
-		err      bool
-	}{
-		{"flat", `{"url":"https://relay.example.com/moq","fingerprint":"ab:cd","token":"t1"}`, StreamInfo{"https://relay.example.com/moq", "ab:cd", "t1"}, false},
-		{"camel case", `{"moqUrl":"https://r.example.com/x","certFingerprint":"ff","accessToken":"t2"}`, StreamInfo{"https://r.example.com/x", "ff", "t2"}, false},
-		{"nested", `{"stream":{"relay_url":"https://r.example.com/y","jwt":"t3"}}`, StreamInfo{"https://r.example.com/y", "", "t3"}, false},
-		{"no url", `{"token":"t"}`, StreamInfo{}, true},
-		{"not json", `stream: https://x`, StreamInfo{}, true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			got, err := ParseStreamInfo([]byte(tc.in))
-			if (err != nil) != tc.err || got != tc.want {
-				t.Fatalf("ParseStreamInfo = %+v, %v; want %+v, err=%v", got, err, tc.want, tc.err)
-			}
-		})
-	}
-}
-
-// loupe has no MoQ client: Open says so, names the relay host and nothing
-// else of the stream, and every other operation still works.
-func TestTargetOpenReportsNoMoQClient(t *testing.T) {
+// loupe has no MoQ client, so an Argent target is control-only. Open answers
+// the typed ErrControlOnly without touching the CLI, the target says so through
+// ControlOnly and its label, and control (tap, swipe, screenshot) keeps working.
+func TestTargetIsControlOnly(t *testing.T) {
+	var mu sync.Mutex
+	var calls [][]string
 	cli := newFakeCLI(t, func(_ context.Context, _ string, _ []string, args ...string) ([]byte, []byte, error) {
-		if args[0] == "stream-info" {
-			if !slices.Equal(args, []string{"stream-info", testUDID, "--json"}) {
-				return nil, nil, errors.New("unexpected: " + strings.Join(args, " "))
-			}
-			return []byte(`{"url":"https://relay.example.com/moq/abc?jwt=zzz-secret","fingerprint":"ab:cd","token":"tok-secret"}`), nil, nil
+		mu.Lock()
+		calls = append(calls, append([]string(nil), args...))
+		mu.Unlock()
+		if len(args) > 0 && args[0] == "input" {
+			return []byte(`{}`), nil, nil
 		}
-		return nil, nil, errors.New("unexpected: " + strings.Join(args, " "))
+		return nil, nil, writeScreenshot(args, makeTestPNG(t, 300, 600))
 	})
 	tgt := newTestTarget(cli)
-	_, err := tgt.Open(context.Background(), target.Options{})
-	if !errors.Is(err, ErrNoMoQClient) {
-		t.Fatalf("Open = %v, want ErrNoMoQClient", err)
+	if !tgt.ControlOnly() {
+		t.Fatal("ControlOnly = false")
 	}
-	for _, leak := range []string{"tok-secret", "zzz-secret", "ab:cd", "/moq/abc"} {
-		if strings.Contains(err.Error(), leak) {
-			t.Fatalf("Open error leaks %q: %v", leak, err)
-		}
-	}
-	if !strings.Contains(err.Error(), "relay.example.com") {
-		t.Fatalf("Open error should name the relay host: %v", err)
+	if got := tgt.Label(); !strings.HasSuffix(got, "(control only)") {
+		t.Fatalf("Label = %q, want a control-only suffix", got)
 	}
 
-	failing := newFakeCLI(t, func(context.Context, string, []string, ...string) ([]byte, []byte, error) {
-		return nil, []byte("no such lease"), errors.New("exit status 1")
-	})
-	if _, err := newTestTarget(failing).Open(context.Background(), target.Options{}); !errors.Is(err, ErrNoMoQClient) {
-		t.Fatalf("Open with failing stream-info = %v, want ErrNoMoQClient", err)
+	_, err := tgt.Open(context.Background(), target.Options{})
+	if !errors.Is(err, ErrControlOnly) {
+		t.Fatalf("Open = %v, want ErrControlOnly", err)
+	}
+	mu.Lock()
+	n := len(calls)
+	mu.Unlock()
+	if n != 0 {
+		t.Fatalf("Open ran the CLI %d times: %v", n, calls)
+	}
+
+	// Control still works on a control-only target.
+	if _, err := tgt.Screenshot(context.Background()); err != nil {
+		t.Fatalf("Screenshot: %v", err)
+	}
+	if err := tgt.Tap(context.Background(), 10, 10); err != nil {
+		t.Fatalf("Tap: %v", err)
 	}
 
 	tgt.markClosed()
-	if _, err := tgt.Open(context.Background(), target.Options{}); err == nil || errors.Is(err, ErrNoMoQClient) {
+	if _, err := tgt.Open(context.Background(), target.Options{}); err == nil || errors.Is(err, ErrControlOnly) {
 		t.Fatalf("Open after release = %v, want a released error", err)
+	}
+}
+
+// activeCLI is a fake that lets one iPhone 16 Pro start reach Active and
+// releases it on request.
+func activeCLI(t *testing.T) *fakeCLI {
+	t.Helper()
+	return newFakeCLI(t, func(_ context.Context, _ string, _ []string, args ...string) ([]byte, []byte, error) {
+		switch {
+		case slices.Equal(args, []string{"--version"}):
+			return []byte("argent-cloud 1.8.0\n"), nil, nil
+		case isStatus(args):
+			return []byte(loggedIn), nil, nil
+		case isAcquire(args):
+			return []byte(`{"lease_id":"lease-active-1"}`), nil, nil
+		case isSimList(args):
+			return []byte(simDevices), nil, nil
+		case isBootstatus(args):
+			return []byte("Booted\n"), nil, nil
+		case isRelease(args):
+			return []byte(`{}`), nil, nil
+		}
+		return nil, []byte("unexpected: " + strings.Join(args, " ")), errors.New("unexpected")
+	})
+}
+
+// An active session says why it has no video, so the UI need not guess.
+func TestActiveSessionReportsControlOnly(t *testing.T) {
+	clearKeyEnv(t)
+	t.Setenv(EnvAPIKey, testAPIKey)
+	p := newTestProvider(t, activeCLI(t), nil)
+	resp, err := p.Start(context.Background(), cloud.StartRequest{Platform: "ios"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, 3*time.Second, func() bool {
+		s, ok := sessionByKey(p, resp.Key)
+		return ok && s.State == cloud.StateActive
+	}, "active")
+	s, _ := sessionByKey(p, resp.Key)
+	if s.Reason != ControlOnlyReason {
+		t.Fatalf("active Reason = %q, want %q", s.Reason, ControlOnlyReason)
 	}
 }
 
@@ -1247,7 +1277,7 @@ func TestEmittedFlagsExistInRealHelp(t *testing.T) {
 		{[]string{"release"}, []string{"--lease"}},
 		{[]string{"status"}, []string{"--json"}},
 		{[]string{"login"}, []string{"--api-key"}},
-		{[]string{"stream-info"}, []string{"--json"}},
+		{[]string{"list"}, []string{"--json"}},
 		{[]string{"input", "swipe"}, []string{"--duration-ms"}},
 	} {
 		text := help(tc.sub...)
