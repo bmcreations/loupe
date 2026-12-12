@@ -56,5 +56,5 @@ The top-level `README.md` says what loupe does. Start with
 
 | Doc | What's in it |
 | --- | --- |
-| [roadmap.md](roadmap.md) | The open issues ranked into ready now, needs a decision and needs hardware, with size, dependencies and a first step |
+| [Open issues](https://github.com/bmcreations/loupe/issues) | Open bugs, enhancements and work ready to pick up |
 | [releasing.md](releasing.md) | Tagging a release, the Homebrew formula, and why simcap builds from source |
