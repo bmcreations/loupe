@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -216,5 +217,56 @@ func TestRevylForceStopOutlivesACancelledRequest(t *testing.T) {
 		if rec["action"] == "abandon" {
 			t.Errorf("the row was abandoned rather than stopped: %v", rec)
 		}
+	}
+}
+
+// A force drops the row before it unregisters the target, and the session
+// keeps the same target ID if Revyl still lists it. A sync in that window
+// must not adopt the session, or the force's cleanup unregisters the target
+// the sync just registered and the adopted row is left without one.
+func TestRevylForceCleanupDoesNotRemoveAReadoptedTarget(t *testing.T) {
+	rig := revylServer(t)
+	dev := rig.failedStop()
+	rig.file("device-list.json", `[`+revylStartJSON+`]`)
+
+	real := rig.rv.unregister
+	rig.rv.unregister = func(id, reason string) {
+		if reason == "abandoned" {
+			// The window between the row going and the target going.
+			rig.rv.Sync(t.Context())
+		}
+		real(id, reason)
+	}
+	// Syncs from elsewhere, as Watch and the API run them, for -race.
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				rig.rv.Sync(t.Context())
+			}
+		}
+	}()
+
+	rec := rig.cloudDelete("key=" + dev.Key + "&force=1")
+	close(stop)
+	wg.Wait()
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "may still be running and billed") {
+		t.Fatalf("force = %d %s", rec.Code, rec.Body)
+	}
+
+	// Revyl still lists it, so the next sync adopts it, with its target.
+	rig.rv.Sync(t.Context())
+	l := rig.list()
+	if len(l) != 1 || !l[0].Adopted || l[0].State != revylActive {
+		t.Fatalf("list = %+v, want the session adopted once", l)
+	}
+	if _, ok := targetRow(t, rig.s, l[0].Target); !ok {
+		t.Fatalf("the adopted row %s has no target", l[0].Target)
 	}
 }

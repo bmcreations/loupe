@@ -241,6 +241,10 @@ type RevylDevices struct {
 	// stopped is when loupe stopped each session, so Sync does not adopt
 	// one the list still shows.
 	stopped map[string]time.Time
+	// releasing holds the sessions Abandon has dropped but whose target it
+	// has not yet unregistered. The adopted target would have the same ID,
+	// so Sync leaves these sessions for the next list.
+	releasing map[string]bool
 	// listed is set once a `revyl device list` has succeeded. Before that
 	// loupe does not know the devices it left running before a restart.
 	listed       bool
@@ -284,7 +288,7 @@ type revylLogin struct {
 func NewRevylDevices(find func() string, dir string, register func(target.Target), unregister func(id, reason string), trace func(map[string]any)) *RevylDevices {
 	r := &RevylDevices{find: find, dir: dir, register: register, unregister: unregister, trace: trace,
 		listGrace: revylListGrace, startGrace: revylStartGrace, billingTTL: revylBillingTTL,
-		stopped: map[string]time.Time{}}
+		stopped: map[string]time.Time{}, releasing: map[string]bool{}}
 	r.tunnels = revyl.NewTunnels(r.record)
 	r.newTarget = func(cli revyl.CLI, s revyl.Session, model, os string) target.Target {
 		return revyl.NewTarget(&revyl.Target{CLI: cli, Session: s, Model: model, OSVersion: os, REST: r.rest, Trace: r.record}, r.tunnels)
@@ -565,7 +569,8 @@ func (r *RevylDevices) Stop(ctx context.Context, key string) error {
 // still be running and billed. Only a stopping row whose last stop failed
 // qualifies: a stop in flight is errRevylStopping, and any other state is
 // errRevylNotStuck. A dropped session Revyl still lists is adopted again by
-// the next sync, as an adopted row that does not count toward the cap.
+// the first sync after its target is gone, as an adopted row that does not
+// count toward the cap.
 func (r *RevylDevices) Abandon(ctx context.Context, key string) (string, error) {
 	r.mu.Lock()
 	it := r.stopRowLocked(key)
@@ -606,11 +611,15 @@ func (r *RevylDevices) Abandon(ctx context.Context, key string) (string, error) 
 	}
 	r.removeLocked(cur)
 	r.dropBillingLocked()
+	r.releasing[sessionID] = true
 	r.mu.Unlock()
 	r.tunnels.StopSession(sessionID)
 	if r.unregister != nil {
 		r.unregister(tid, "abandoned")
 	}
+	r.mu.Lock()
+	delete(r.releasing, sessionID)
+	r.mu.Unlock()
 	r.record(map[string]any{"action": "abandon", "target": tid, "error": err.Error()})
 	return fmt.Sprintf("dropped the local record after a failed stop; the Revyl session %s may still be running and billed, so check the Revyl dashboard", cloud.Sanitize(sessionID)), nil
 }
@@ -698,8 +707,9 @@ func (r *RevylDevices) sync(ctx context.Context) error {
 		if known[id] {
 			continue
 		}
-		// Stopped by loupe while the list was read, or since.
-		if _, ok := r.stopped[id]; ok {
+		// Stopped by loupe while the list was read, or since, or still
+		// being dropped by Abandon.
+		if _, ok := r.stopped[id]; ok || r.releasing[id] {
 			continue
 		}
 		// A start in flight has no session ID yet; its session can show up
