@@ -1,17 +1,12 @@
 package argent
 
 import (
-	"bytes"
 	"context"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"image"
-	"image/color"
-	"image/png"
-	"io"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -24,148 +19,72 @@ import (
 	"github.com/bmcreations/loupe/internal/target"
 )
 
-const (
-	testUDID   = "A1B2C3D4-E5F6-4789-ABCD-0123456789AB"
-	testUDID2  = "11111111-2222-4333-8444-555555555555"
-	testAPIKey = "ak_argent_super_secret_987654321"
-)
+const fakeBin = "/fake/argent-cloud"
 
-type cliCall struct {
-	Bin  string
-	Env  []string
-	Args []string
-}
-
-func (c cliCall) envVal(key string) string {
-	prefix := key + "="
-	for _, kv := range c.Env {
-		if v, ok := strings.CutPrefix(kv, prefix); ok {
-			return v
-		}
-	}
-	return ""
-}
-
-type fakeCLI struct {
-	mu      sync.Mutex
-	calls   []cliCall
-	handler func(ctx context.Context, bin string, env []string, args ...string) ([]byte, []byte, error)
-}
-
-func (f *fakeCLI) run(ctx context.Context, bin string, env []string, args ...string) ([]byte, []byte, error) {
-	call := cliCall{
-		Bin:  bin,
-		Env:  append([]string(nil), env...),
-		Args: append([]string(nil), args...),
-	}
-	f.mu.Lock()
-	f.calls = append(f.calls, call)
-	h := f.handler
-	f.mu.Unlock()
-	if h == nil {
-		return nil, nil, errors.New("unexpected CLI call: " + strings.Join(args, " "))
-	}
-	return h(ctx, bin, env, args...)
-}
-
-func (f *fakeCLI) snapshot() []cliCall {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return append([]cliCall(nil), f.calls...)
-}
-
-type mockPacket struct {
-	data []byte
-	pts  time.Duration
-	err  error
-}
-
-// mockViewerStream is an in-memory ViewerStream with zero network or loopback I/O.
-type mockViewerStream struct {
-	packets chan mockPacket
-
-	mu     sync.Mutex
-	inputs []InputEvent
-	closed bool
-}
-
-func newMockViewerStream() *mockViewerStream {
-	return &mockViewerStream{packets: make(chan mockPacket, 32)}
-}
-
-func (m *mockViewerStream) push(data []byte, pts time.Duration) {
-	m.packets <- mockPacket{data: data, pts: pts}
-}
-
-func (m *mockViewerStream) ReadPacket(ctx context.Context) ([]byte, time.Duration, error) {
-	select {
-	case pkt, ok := <-m.packets:
-		if !ok {
-			return nil, 0, io.EOF
-		}
-		return pkt.data, pkt.pts, pkt.err
-	case <-ctx.Done():
-		return nil, 0, ctx.Err()
-	}
-}
-
-func (m *mockViewerStream) SendInput(_ context.Context, ev InputEvent) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.closed {
-		return errors.New("stream closed")
-	}
-	m.inputs = append(m.inputs, ev)
-	return nil
-}
-
-func (m *mockViewerStream) Close() error {
-	m.mu.Lock()
-	if !m.closed {
-		m.closed = true
-		close(m.packets)
-	}
-	m.mu.Unlock()
-	return nil
-}
-
-func (m *mockViewerStream) recordedInputs() []InputEvent {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return append([]InputEvent(nil), m.inputs...)
-}
-
-func mustHex(t *testing.T, s string) []byte {
+// clearKeyEnv unsets every environment variable the CLI reads a key from, so a
+// developer's own key cannot reach a test.
+func clearKeyEnv(t *testing.T) {
 	t.Helper()
-	b, err := hex.DecodeString(s)
+	for _, name := range keyEnvNames {
+		t.Setenv(name, "")
+	}
+}
+
+// newTestProvider builds a provider on cli. mod may adjust the config.
+func newTestProvider(t *testing.T, cli *fakeCLI, mod func(*Config)) *Provider {
+	t.Helper()
+	cfg := Config{FindCLI: func() string { return fakeBin }, RunCLI: cli.run}
+	if mod != nil {
+		mod(&cfg)
+	}
+	p, err := NewProvider(cfg)
 	if err != nil {
-		t.Fatalf("decode hex: %v", err)
+		t.Fatalf("NewProvider: %v", err)
 	}
-	return b
+	return p
 }
 
-func makeTestPNG(t *testing.T, w, h int) []byte {
-	t.Helper()
-	img := image.NewRGBA(image.Rect(0, 0, w, h))
-	img.Set(0, 0, color.RGBA{R: 10, G: 20, B: 30, A: 255})
-	var buf bytes.Buffer
-	if err := png.Encode(&buf, img); err != nil {
-		t.Fatalf("encode png: %v", err)
+// newTestTarget builds a Target on cli for an iPhone lease.
+func newTestTarget(cli *fakeCLI) *Target {
+	return &Target{
+		lease: Lease{LeaseID: "lease-t1", UDID: testUDID, Model: "iPhone 16 Pro", OSVersion: "18.2"},
+		runCLI: func(ctx context.Context, env []string, args ...string) ([]byte, []byte, error) {
+			return cli.run(ctx, fakeBin, env, args...)
+		},
+		apiKey: func() string { return testAPIKey },
+		now:    time.Now,
 	}
-	return buf.Bytes()
 }
 
-func waitUntil(t *testing.T, timeout time.Duration, cond func() bool, desc string) {
-	t.Helper()
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		if cond() {
-			return
-		}
-		time.Sleep(5 * time.Millisecond)
+// simDevices is `simctl list devices -j` on a leased machine: two iOS 18.2
+// devices (one phone, one tablet), one unavailable phone, a watch that is not
+// iOS, and an iPhone on a display-name runtime key.
+const simDevices = `{
+	"devices": {
+		"com.apple.CoreSimulator.SimRuntime.iOS-18-2": [
+			{"udid": "A1B2C3D4-E5F6-4789-ABCD-0123456789AB", "name": "iPhone 16 Pro", "state": "Shutdown", "isAvailable": true,
+			 "deviceTypeIdentifier": "com.apple.CoreSimulator.SimDeviceType.iPhone-16-Pro"},
+			{"udid": "22222222-3333-4444-8555-666666666666", "name": "iPad Pro 13-inch (M4)", "state": "Shutdown", "isAvailable": true,
+			 "deviceTypeIdentifier": "com.apple.CoreSimulator.SimDeviceType.iPad-Pro-13-inch-M4-8GB"},
+			{"udid": "33333333-3333-4444-8555-666666666666", "name": "iPhone Old", "state": "Shutdown", "isAvailable": false,
+			 "deviceTypeIdentifier": "com.apple.CoreSimulator.SimDeviceType.iPhone-12"}
+		],
+		"com.apple.CoreSimulator.SimRuntime.watchOS-11-2": [
+			{"udid": "44444444-3333-4444-8555-666666666666", "name": "Apple Watch Ultra 2", "state": "Shutdown", "isAvailable": true,
+			 "deviceTypeIdentifier": "com.apple.CoreSimulator.SimDeviceType.Apple-Watch-Ultra-2"}
+		],
+		"iOS 17.5": [
+			{"udid": "55555555-3333-4444-8555-666666666666", "name": "iPhone 15", "state": "Shutdown", "isAvailable": true,
+			 "deviceTypeIdentifier": "com.apple.CoreSimulator.SimDeviceType.iPhone-15"}
+		]
 	}
-	t.Fatalf("timed out waiting for %s", desc)
-}
+}`
+
+const (
+	udidIPhone16Pro = "A1B2C3D4-E5F6-4789-ABCD-0123456789AB"
+	udidIPad        = "22222222-3333-4444-8555-666666666666"
+	udidIPhone15    = "55555555-3333-4444-8555-666666666666"
+)
 
 func TestMeta(t *testing.T) {
 	p, err := NewProvider(Config{})
@@ -190,91 +109,161 @@ func TestMeta(t *testing.T) {
 	}
 }
 
-func TestFindCLI(t *testing.T) {
-	dir := t.TempDir()
-	simRemote := filepath.Join(dir, "sim-remote")
-	if err := os.WriteFile(simRemote, []byte("#!/bin/sh\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	override := filepath.Join(dir, "custom-argent")
-	if err := os.WriteFile(override, []byte("#!/bin/sh\n"), 0o755); err != nil {
-		t.Fatal(err)
+// The binary is argent-cloud, with sim-remote as its old name. The generic
+// `argent` binary is a different tool and must never be picked.
+func TestFindCLINames(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	write := func(dir, name string) string {
+		t.Helper()
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte("#!/bin/sh\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return p
 	}
 
-	// Explicit override wins.
+	dir := t.TempDir()
+	override := write(dir, "custom-cli")
 	if got := FindCLI(override); got != override {
 		t.Fatalf("FindCLI(override) = %q, want %q", got, override)
 	}
 
-	// PATH lookup finds sim-remote when argent is absent.
-	t.Setenv("PATH", dir)
-	if got := FindCLI(""); got != simRemote {
-		t.Fatalf("FindCLI('') with sim-remote on PATH = %q, want %q", got, simRemote)
+	// Only `argent` on PATH: not a match.
+	only := t.TempDir()
+	generic := write(only, "argent")
+	t.Setenv("PATH", only)
+	if got := FindCLI(""); got == generic {
+		t.Fatalf("FindCLI picked the generic argent binary %q", got)
 	}
 
-	// PATH lookup prefers argent over sim-remote when both exist.
-	argentBin := filepath.Join(dir, "argent")
-	if err := os.WriteFile(argentBin, []byte("#!/bin/sh\n"), 0o755); err != nil {
+	// sim-remote alone is found as the legacy name.
+	legacyDir := t.TempDir()
+	simRemote := write(legacyDir, "sim-remote")
+	t.Setenv("PATH", legacyDir)
+	if got := FindCLI(""); got != simRemote {
+		t.Fatalf("FindCLI with sim-remote on PATH = %q, want %q", got, simRemote)
+	}
+
+	// argent-cloud beats sim-remote, and argent beside them changes nothing.
+	both := t.TempDir()
+	write(both, "sim-remote")
+	write(both, "argent")
+	cloudBin := write(both, "argent-cloud")
+	t.Setenv("PATH", both)
+	if got := FindCLI(""); got != cloudBin {
+		t.Fatalf("FindCLI with argent-cloud on PATH = %q, want %q", got, cloudBin)
+	}
+
+	// launchd's minimal PATH: found in ~/.local/bin.
+	local := filepath.Join(home, ".local", "bin")
+	if err := os.MkdirAll(local, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if got := FindCLI(""); got != argentBin {
-		t.Fatalf("FindCLI('') with argent on PATH = %q, want %q", got, argentBin)
+	installed := write(local, "argent-cloud")
+	t.Setenv("PATH", t.TempDir())
+	if got := FindCLI(""); got != installed {
+		t.Fatalf("FindCLI from ~/.local/bin = %q, want %q", got, installed)
+	}
+}
+
+func TestParseStatusLogin(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		in    string
+		ok    bool
+		email string
+	}{
+		{"logged_in true", `{"logged_in":true,"email":"a@b.dev"}`, true, "a@b.dev"},
+		{"loggedIn true", `{"loggedIn":true}`, true, ""},
+		{"explicit false wins over an identity", `{"logged_in":false,"email":"a@b.dev"}`, false, "a@b.dev"},
+		{"identity string", `{"user":"someone"}`, true, ""},
+		{"identity object", `{"account":{"email":"x@y.dev"}}`, true, "x@y.dev"},
+		{"unknown shape is not logged in", `{"leases":[],"daemon":"running"}`, false, ""},
+		{"empty object", `{}`, false, ""},
+		{"not json", `Not logged in. Run argent-cloud login.`, false, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			info, ok := parseStatusLogin([]byte(tc.in))
+			if ok != tc.ok || info.Email != tc.email {
+				t.Fatalf("parseStatusLogin(%s) = %+v, %v; want email %q, ok %v", tc.in, info, ok, tc.email, tc.ok)
+			}
+		})
+	}
+}
+
+// Account reads the CLI's own login from `status --json`; the old provider
+// asked for `auth status`, which argent-cloud does not have.
+func TestAccountReadsStatus(t *testing.T) {
+	clearKeyEnv(t)
+	cli := newFakeCLI(t, func(_ context.Context, _ string, _ []string, args ...string) ([]byte, []byte, error) {
+		switch {
+		case slices.Equal(args, []string{"--version"}):
+			return []byte("argent-cloud 1.8.0\n"), nil, nil
+		case slices.Equal(args, []string{"status", "--json"}):
+			return []byte(loggedIn), nil, nil
+		}
+		return nil, nil, errors.New("unexpected")
+	})
+	p := newTestProvider(t, cli, nil)
+	acct := p.Account(context.Background())
+	if !acct.CLIInstalled || !acct.SignedIn || acct.AuthMethod != "cli" || acct.Email != "dev@example.com" || acct.CLIVersion != "argent-cloud 1.8.0" {
+		t.Fatalf("Account = %+v", acct)
+	}
+
+	cli2 := newFakeCLI(t, func(_ context.Context, _ string, _ []string, args ...string) ([]byte, []byte, error) {
+		if slices.Equal(args, []string{"status", "--json"}) {
+			return []byte(notLoggedIn), nil, nil
+		}
+		return nil, nil, errors.New("unexpected")
+	})
+	if acct := newTestProvider(t, cli2, nil).Account(context.Background()); acct.SignedIn {
+		t.Fatalf("Account = %+v, want signed out", acct)
 	}
 }
 
 func TestAuthEnvPrecedenceCredStoreAndRedaction(t *testing.T) {
-	t.Setenv(EnvAPIKey, "")
-
+	clearKeyEnv(t)
 	credPath := filepath.Join(t.TempDir(), "cloud-creds.json")
 	creds, err := cloud.NewCredStore(credPath)
 	if err != nil {
 		t.Fatalf("NewCredStore: %v", err)
 	}
-
 	var traceMu sync.Mutex
 	var traces []map[string]any
-	cli := &fakeCLI{
-		handler: func(_ context.Context, _ string, env []string, args ...string) ([]byte, []byte, error) {
-			switch {
-			case slices.Equal(args, []string{"--version"}):
-				return []byte("argent 0.9.1\n"), nil, nil
-			case len(args) >= 2 && args[0] == "cloud" && args[1] == "simctl":
-				// Simulate a server error echoing the key and a tokenized URL.
-				return nil, []byte("HTTP 500 for https://cloud.argent.dev/s/1?token=tok123 with Bearer " + testAPIKey + " " + EnvAPIKey + "=" + testAPIKey), errors.New("exit status 1")
-			default:
-				return nil, []byte("not authenticated"), errors.New("exit status 1")
-			}
-		},
-	}
-
-	p, err := NewProvider(Config{
-		FindCLI: func() string { return "/fake/argent" },
-		Creds:   creds,
-		RunCLI:  cli.run,
-		Trace: func(ev map[string]any) {
+	cli := newFakeCLI(t, func(_ context.Context, _ string, _ []string, args ...string) ([]byte, []byte, error) {
+		switch {
+		case slices.Equal(args, []string{"--version"}):
+			return []byte("argent-cloud 1.8.0\n"), nil, nil
+		case slices.Equal(args, []string{"status", "--json"}):
+			return []byte(notLoggedIn), nil, nil
+		}
+		return nil, nil, errors.New("unexpected")
+	})
+	p := newTestProvider(t, cli, func(c *Config) {
+		c.Creds = creds
+		c.Trace = func(ev map[string]any) {
 			traceMu.Lock()
 			traces = append(traces, ev)
 			traceMu.Unlock()
-		},
+		}
 	})
-	if err != nil {
-		t.Fatalf("NewProvider: %v", err)
-	}
-
 	ctx := context.Background()
+
 	acct := p.Account(ctx)
-	if !acct.CLIInstalled || acct.SignedIn || acct.CLIVersion != "argent 0.9.1" {
+	if !acct.CLIInstalled || acct.SignedIn {
 		t.Fatalf("initial Account = %+v", acct)
 	}
-
-	// Invalid API key rejected.
 	if _, _, err := p.SignIn(ctx, cloud.SignInRequest{APIKey: "bad key with spaces"}); !errors.Is(err, cloud.ErrBadRequest) {
 		t.Fatalf("SignIn(bad key) err = %v, want ErrBadRequest", err)
 	}
-
-	// Store valid key in 0600 CredStore.
+	// Argent Cloud has no scopes: a scope is refused, not silently dropped.
+	if _, _, err := p.SignIn(ctx, cloud.SignInRequest{APIKey: "ak_stored_key_111111", Scope: "team-ios"}); !errors.Is(err, cloud.ErrBadRequest) {
+		t.Fatalf("SignIn(scope) err = %v, want ErrBadRequest", err)
+	}
 	storedKey := "ak_stored_key_111111"
-	status, acct, err := p.SignIn(ctx, cloud.SignInRequest{APIKey: storedKey, Scope: "team-ios"})
+	status, acct, err := p.SignIn(ctx, cloud.SignInRequest{APIKey: storedKey})
 	if err != nil {
 		t.Fatalf("SignIn: %v", err)
 	}
@@ -288,284 +277,295 @@ func TestAuthEnvPrecedenceCredStoreAndRedaction(t *testing.T) {
 	if fi.Mode().Perm() != 0o600 {
 		t.Fatalf("cred file mode = %o, want 0600", fi.Mode().Perm())
 	}
-
-	// Ensure storedKey never appears in traces or AccountStatus JSON.
 	acctJSON, _ := json.Marshal(acct)
-	if strings.Contains(string(acctJSON), storedKey) {
-		t.Fatalf("AccountStatus leaked API key: %s", acctJSON)
-	}
 	traceMu.Lock()
 	traceJSON, _ := json.Marshal(traces)
 	traceMu.Unlock()
-	if strings.Contains(string(traceJSON), storedKey) {
-		t.Fatalf("Trace leaked API key: %s", traceJSON)
-	}
-
-	// Env variable takes precedence over CredStore.
-	t.Setenv(EnvAPIKey, testAPIKey)
-	acct = p.Account(ctx)
-	if !acct.SignedIn || acct.AuthMethod != "env" {
-		t.Fatalf("Account with env set = %+v, want SignedIn=true AuthMethod=env", acct)
-	}
-
-	// Catalog invokes CLI passing ARGENT_CLOUD_API_KEY via env, NEVER argv,
-	// and redacts any secret echoed back in stderr.
-	_, catErr := p.Catalog(ctx, "")
-	if catErr == nil {
-		t.Fatal("expected Catalog error from fake CLI")
-	}
-	if strings.Contains(catErr.Error(), testAPIKey) || strings.Contains(catErr.Error(), "tok123") {
-		t.Fatalf("Catalog error leaked secret or token: %v", catErr)
-	}
-	var sawList bool
-	for _, c := range cli.snapshot() {
-		for _, a := range c.Args {
-			if strings.Contains(a, testAPIKey) || strings.Contains(a, storedKey) {
-				t.Fatalf("API key leaked into CLI argv: %v", c.Args)
-			}
-		}
-		if len(c.Args) >= 3 && c.Args[0] == "cloud" && c.Args[1] == "simctl" && c.Args[2] == "list" {
-			sawList = true
-			if got := c.envVal(EnvAPIKey); got != testAPIKey {
-				t.Fatalf("subprocess %s = %q, want %q", EnvAPIKey, got, testAPIKey)
-			}
+	for _, leak := range []string{string(acctJSON), string(traceJSON)} {
+		if strings.Contains(leak, storedKey) {
+			t.Fatalf("API key leaked: %s", leak)
 		}
 	}
-	if !sawList {
-		t.Fatal("expected cloud simctl list invocation")
+
+	// The environment outranks the store, on every name the CLI reads.
+	for _, name := range keyEnvNames {
+		t.Setenv(name, testAPIKey)
+		if acct := p.Account(ctx); !acct.SignedIn || acct.AuthMethod != "env" {
+			t.Fatalf("Account with %s set = %+v, want env", name, acct)
+		}
+		t.Setenv(name, "")
 	}
 
-	// SignOut clears stored credentials when no active leases exist.
-	t.Setenv(EnvAPIKey, "")
 	acct, err = p.SignOut(ctx)
 	if err != nil {
 		t.Fatalf("SignOut: %v", err)
 	}
 	if acct.SignedIn {
-		t.Fatalf("Account after SignOut = %+v, want SignedIn=false", acct)
+		t.Fatalf("Account after SignOut = %+v, want signed out", acct)
 	}
 	if _, ok := creds.Get(ProviderID); ok {
-		t.Fatal("CredStore still contains credentials after SignOut")
+		t.Fatal("CredStore still holds credentials after SignOut")
+	}
+	// loupe never runs `logout`: it would release every lease on the account.
+	if n := cli.count(func(a []string) bool { return a[0] == "logout" }); n != 0 {
+		t.Fatalf("SignOut ran logout %d times", n)
 	}
 }
 
-func TestCatalogParsingAndErrors(t *testing.T) {
+// The catalog is one static entry: argent-cloud has no iOS catalog command
+// (`configs` lists Android presets), so asking the CLI would mean a command
+// that does not apply. It still checks for the CLI and a login.
+func TestCatalogIsStatic(t *testing.T) {
+	clearKeyEnv(t)
 	t.Setenv(EnvAPIKey, testAPIKey)
-
-	simctlJSON := `{
-		"devices": {
-			"com.apple.CoreSimulator.SimRuntime.iOS-18-2": [
-				{
-					"udid": "A1B2C3D4-E5F6-4789-ABCD-0123456789AB",
-					"name": "iPhone 16 Pro",
-					"state": "Shutdown",
-					"isAvailable": true,
-					"deviceTypeIdentifier": "com.apple.CoreSimulator.SimDeviceType.iPhone-16-Pro"
-				},
-				{
-					"udid": "22222222-3333-4444-8555-666666666666",
-					"name": "iPad Pro 13-inch (M4)",
-					"state": "Shutdown",
-					"isAvailable": true,
-					"deviceTypeIdentifier": "com.apple.CoreSimulator.SimDeviceType.iPad-Pro-13-inch-M4-8GB"
-				},
-				{
-					"udid": "33333333-3333-4444-8555-666666666666",
-					"name": "iPhone Old",
-					"state": "Shutdown",
-					"isAvailable": false,
-					"deviceTypeIdentifier": "com.apple.CoreSimulator.SimDeviceType.iPhone-12"
-				}
-			],
-			"com.apple.CoreSimulator.SimRuntime.watchOS-11-2": [
-				{
-					"udid": "44444444-3333-4444-8555-666666666666",
-					"name": "Apple Watch Ultra 2",
-					"state": "Shutdown",
-					"isAvailable": true,
-					"deviceTypeIdentifier": "com.apple.CoreSimulator.SimDeviceType.Apple-Watch-Ultra-2"
-				}
-			],
-			"iOS 17.5": [
-				{
-					"udid": "55555555-3333-4444-8555-666666666666",
-					"name": "iPhone 15",
-					"state": "Shutdown",
-					"isAvailable": true,
-					"deviceTypeIdentifier": "com.apple.CoreSimulator.SimDeviceType.iPhone-15"
-				}
-			]
-		}
-	}`
-
-	cli := &fakeCLI{
-		handler: func(_ context.Context, _ string, _ []string, args ...string) ([]byte, []byte, error) {
-			if slices.Equal(args, []string{"cloud", "simctl", "list", "devices", "available", "-j"}) {
-				return []byte(simctlJSON), nil, nil
-			}
-			return nil, nil, errors.New("unexpected")
-		},
-	}
-
-	p, err := NewProvider(Config{
-		FindCLI: func() string { return "/fake/argent" },
-		RunCLI:  cli.run,
-	})
-	if err != nil {
-		t.Fatalf("NewProvider: %v", err)
-	}
+	cli := newFakeCLI(t, nil)
+	p := newTestProvider(t, cli, nil)
 
 	cat, err := p.Catalog(context.Background(), "")
 	if err != nil {
 		t.Fatalf("Catalog: %v", err)
 	}
-	if len(cat.Models) != 3 {
-		t.Fatalf("len(Catalog.Models) = %d, want 3: %+v", len(cat.Models), cat.Models)
+	if len(cat.Models) != 1 || cat.Models[0].Model != anyModel || cat.Models[0].Platform != "ios" || !cat.Models[0].Available {
+		t.Fatalf("Catalog.Models = %+v", cat.Models)
 	}
-	if len(cat.Platforms["ios"]) != 3 {
-		t.Fatalf("len(Catalog.Platforms[ios]) = %d, want 3", len(cat.Platforms["ios"]))
+	if got := cat.Platforms["ios"]; len(got) != 1 || got[0] != cat.Models[0] {
+		t.Fatalf("Catalog.Platforms = %+v", cat.Platforms)
 	}
-
-	// Sorted descending by OSVersion, then ascending by Model.
-	if cat.Models[0].Model != "iPad Pro 13-inch (M4)" || cat.Models[0].Form != "tablet" || cat.Models[0].OSVersion != "18.2" {
-		t.Fatalf("Models[0] = %+v", cat.Models[0])
+	if n := len(cli.snapshot()); n != 0 {
+		t.Fatalf("Catalog ran the CLI %d times, want 0", n)
 	}
-	if cat.Models[1].Model != "iPhone 16 Pro" || cat.Models[1].Form != "phone" || cat.Models[1].OSVersion != "18.2" || cat.Models[1].ID != testUDID {
-		t.Fatalf("Models[1] = %+v", cat.Models[1])
-	}
-	if cat.Models[2].Model != "iPhone 15" || cat.Models[2].OSVersion != "17.5" {
-		t.Fatalf("Models[2] = %+v", cat.Models[2])
+	if _, err := p.Catalog(context.Background(), "team"); !errors.Is(err, cloud.ErrBadRequest) {
+		t.Fatalf("Catalog(scope) = %v, want ErrBadRequest", err)
 	}
 
-	// Missing CLI -> ErrNotInstalled.
-	pNoCLI, _ := NewProvider(Config{FindCLI: func() string { return "" }})
-	if _, err := pNoCLI.Catalog(context.Background(), ""); !errors.Is(err, cloud.ErrNotInstalled) {
-		t.Fatalf("Catalog without CLI err = %v, want ErrNotInstalled", err)
+	noCLI := newTestProvider(t, cli, func(c *Config) { c.FindCLI = func() string { return "" } })
+	if _, err := noCLI.Catalog(context.Background(), ""); !errors.Is(err, cloud.ErrNotInstalled) {
+		t.Fatalf("Catalog without CLI = %v, want ErrNotInstalled", err)
 	}
 
-	// Not signed in -> ErrNotSignedIn.
+	// No key: signed in only if the CLI itself holds a login.
 	t.Setenv(EnvAPIKey, "")
-	if _, err := p.Catalog(context.Background(), ""); !errors.Is(err, cloud.ErrNotSignedIn) {
-		t.Fatalf("Catalog signed out err = %v, want ErrNotSignedIn", err)
+	out := notLoggedIn
+	cli2 := newFakeCLI(t, func(_ context.Context, _ string, _ []string, args ...string) ([]byte, []byte, error) {
+		if slices.Equal(args, []string{"status", "--json"}) {
+			return []byte(out), nil, nil
+		}
+		return nil, nil, errors.New("unexpected")
+	})
+	p2 := newTestProvider(t, cli2, nil)
+	if _, err := p2.Catalog(context.Background(), ""); !errors.Is(err, cloud.ErrNotSignedIn) {
+		t.Fatalf("Catalog signed out = %v, want ErrNotSignedIn", err)
+	}
+	out = loggedIn
+	if _, err := p2.Catalog(context.Background(), ""); err != nil {
+		t.Fatalf("Catalog with CLI login = %v", err)
 	}
 }
 
+func TestParseSimulatorsAndPick(t *testing.T) {
+	sims, err := parseSimulators([]byte(simDevices))
+	if err != nil {
+		t.Fatalf("parseSimulators: %v", err)
+	}
+	var names []string
+	for _, s := range sims {
+		names = append(names, s.Name+"@"+s.OSVersion)
+	}
+	want := []string{"iPad Pro 13-inch (M4)@18.2", "iPhone 16 Pro@18.2", "iPhone 15@17.5"}
+	if !slices.Equal(names, want) {
+		t.Fatalf("simulators = %v, want %v (unavailable and non-iOS dropped)", names, want)
+	}
+	for _, bad := range []string{`{}`, `not json`, `{"devices":null}`} {
+		if _, err := parseSimulators([]byte(bad)); err == nil {
+			t.Errorf("parseSimulators(%q) succeeded", bad)
+		}
+	}
+
+	for _, tc := range []struct {
+		name              string
+		model, os, udid   string
+		wantUDID, wantErr string
+	}{
+		{name: "no selector prefers a phone", wantUDID: udidIPhone16Pro},
+		{name: "model, any case", model: "iphone 15", wantUDID: udidIPhone15},
+		{name: "os prefix", os: "iOS 17", wantUDID: udidIPhone15},
+		{name: "os exact", os: "18.2", model: "iPad Pro 13-inch (M4)", wantUDID: udidIPad},
+		{name: "udid", udid: udidIPad, wantUDID: udidIPad},
+		{name: "model and os disagree", model: "iPhone 16 Pro", os: "17", wantErr: "no simulator"},
+		{name: "unknown udid", udid: testUDID2, wantErr: "no simulator"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := pickSimulator(sims, tc.model, tc.os, tc.udid)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("pickSimulator = %+v, %v; want error %q", got, err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil || got.UDID != tc.wantUDID {
+				t.Fatalf("pickSimulator = %+v, %v; want %s", got, err, tc.wantUDID)
+			}
+		})
+	}
+
+	booted := slices.Clone(sims)
+	for i := range booted {
+		if booted[i].UDID == udidIPhone15 {
+			booted[i].State = "Booted"
+		}
+	}
+	if got, _ := pickSimulator(booted, "", "", ""); got.UDID != udidIPhone15 {
+		t.Fatalf("with no selector a booted simulator should win, got %+v", got)
+	}
+}
+
+// acquire takes no model, OS, UDID or scope. loupe must not send them.
+func TestAcquireArgsCarryNoSelectors(t *testing.T) {
+	args := acquireArgs()
+	if args[0] != "acquire" || argValue(args, "--platform") != "ios" || !slices.Contains(args, "--json") {
+		t.Fatalf("acquireArgs = %v", args)
+	}
+	for _, banned := range []string{"--model", "--os-version", "--udid", "--scope", "cloud"} {
+		if slices.Contains(args, banned) {
+			t.Fatalf("acquireArgs carries %s: %v", banned, args)
+		}
+	}
+	if err := validateArgv(args); err != nil {
+		t.Fatalf("the real CLI would reject acquireArgs: %v", err)
+	}
+	// The CLI waits shorter than loupe does, so its own timeout message wins.
+	if secs := argValue(args, "--timeout"); secs == "" {
+		t.Fatal("acquire has no --timeout")
+	}
+}
+
+func TestParseAcquireOutput(t *testing.T) {
+	l, err := parseAcquireOutput([]byte(`{"lease_id":"lease-1"}`))
+	if err != nil || l.LeaseID != "lease-1" || l.UDID != "" {
+		t.Fatalf("machine lease = %+v, %v (a lease with no UDID is valid: the simulator is chosen after)", l, err)
+	}
+	l, err = parseAcquireOutput([]byte(`{"leaseId":"lease-2","udid":"` + testUDID + `","model":"iPhone 16","os_version":"18.2","expires_at":"2099-01-02T03:04:05Z"}`))
+	if err != nil || l.LeaseID != "lease-2" || l.UDID != testUDID || l.Model != "iPhone 16" || l.OSVersion != "18.2" || l.ExpiresAt.Year() != 2099 {
+		t.Fatalf("full lease = %+v, %v", l, err)
+	}
+	if l, err := parseAcquireOutput([]byte(`{"lease_id":"lease-3","udid":"nope"}`)); err == nil || l.LeaseID != "lease-3" {
+		t.Fatalf("bad UDID = %+v, %v; want an error that still carries the lease ID", l, err)
+	}
+	for _, bad := range []string{`not json`, `{}`, `{"lease_id":"../x"}`, `{"lease_id":42}`} {
+		if l, err := parseAcquireOutput([]byte(bad)); err == nil || l.LeaseID != "" {
+			t.Errorf("parseAcquireOutput(%q) = %+v, %v", bad, l, err)
+		}
+	}
+}
+
+// The whole start, in the real grammar: login check, acquire with no
+// selectors, simulator chosen from `simctl list devices -j` on the leased
+// machine, boot by bootstatus -b, release by --lease.
 func TestLifecycleAcquireBootDecorateRelease(t *testing.T) {
+	clearKeyEnv(t)
 	t.Setenv(EnvAPIKey, testAPIKey)
 	statePath := filepath.Join(t.TempDir(), "argent-state.json")
-
 	acquireGate := make(chan struct{})
 	var regMu sync.Mutex
 	var registered []target.Target
 	var unregistered []string
 
-	cli := &fakeCLI{
-		handler: func(_ context.Context, _ string, env []string, args ...string) ([]byte, []byte, error) {
-			if len(args) >= 2 && args[0] == "cloud" && args[1] == "acquire" {
-				<-acquireGate
-				return []byte(`{
-					"lease_id": "lease-abc-123",
-					"udid": "` + testUDID + `",
-					"model": "iPhone 16 Pro",
-					"os_version": "18.2",
-					"viewer_url": "https://viewer.argent.dev/leases/lease-abc-123",
-					"stream_url": "wss://viewer.argent.dev/leases/lease-abc-123/stream",
-					"expires_at": "2026-12-11T21:00:00Z",
-					"width": 1206,
-					"height": 2622
-				}`), nil, nil
+	cli := newFakeCLI(t, func(ctx context.Context, _ string, _ []string, args ...string) ([]byte, []byte, error) {
+		switch {
+		case isStatus(args):
+			return []byte(loggedIn), nil, nil
+		case isAcquire(args):
+			select {
+			case <-acquireGate:
+			case <-ctx.Done():
+				return nil, nil, ctx.Err()
 			}
-			if slices.Equal(args, []string{"cloud", "simctl", "bootstatus", testUDID, "-b"}) {
-				return []byte("Booted\n"), nil, nil
+			return []byte(`{"lease_id":"lease-abc-123","expires_at":"2099-12-11T21:00:00Z"}`), nil, nil
+		case isSimList(args):
+			return []byte(simDevices), nil, nil
+		case isBootstatus(args):
+			if args[2] != udidIPhone16Pro {
+				return nil, []byte("wrong simulator " + args[2]), errors.New("exit status 1")
 			}
-			if slices.Equal(args, []string{"cloud", "release", "lease-abc-123"}) {
-				return []byte(`{"released":true}`), nil, nil
-			}
-			return nil, []byte("unexpected: " + strings.Join(args, " ")), errors.New("unexpected")
-		},
-	}
-
-	p, err := NewProvider(Config{
-		FindCLI:   func() string { return "/fake/argent" },
-		StatePath: statePath,
-		RunCLI:    cli.run,
-		Register: func(tgt target.Target) {
+			return []byte("Booted\n"), nil, nil
+		case releaseOf(args) == "lease-abc-123":
+			return []byte(`{"released":true}`), nil, nil
+		}
+		return nil, []byte("unexpected: " + strings.Join(args, " ")), errors.New("unexpected")
+	})
+	p := newTestProvider(t, cli, func(c *Config) {
+		c.StatePath = statePath
+		c.Register = func(tgt target.Target) {
 			regMu.Lock()
 			registered = append(registered, tgt)
 			regMu.Unlock()
-		},
-		Unregister: func(id, reason string) {
+		}
+		c.Unregister = func(id, reason string) {
 			regMu.Lock()
 			unregistered = append(unregistered, id+":"+reason)
 			regMu.Unlock()
-		},
+		}
 	})
-	if err != nil {
-		t.Fatalf("NewProvider: %v", err)
-	}
 
 	ctx := context.Background()
-	resp, err := p.Start(ctx, cloud.StartRequest{
-		Platform:  "ios",
-		Model:     "iPhone 16 Pro",
-		OSVersion: "18.2",
-	})
+	resp, err := p.Start(ctx, cloud.StartRequest{Platform: "ios", Model: "iPhone 16 Pro", OSVersion: "18.2"})
 	if err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	if resp.Key == "" {
-		t.Fatal("Start returned empty key")
-	}
-
-	// While starting, Decorations returns PlaceholderRow.
 	decs := p.Decorations()
 	if len(decs) != 1 || decs[0].Placeholder == nil {
 		t.Fatalf("starting Decorations = %+v, want 1 placeholder", decs)
 	}
 	ph := decs[0].Placeholder
-	if ph.ID != "argent-starting:"+resp.Key || ph.Kind != "cloud" || ph.OS != "ios" || ph.State != cloud.StateStarting {
+	if ph.ID != "argent-starting:"+resp.Key || ph.Kind != "cloud" || ph.OS != "ios" || ph.State != cloud.StateStarting || ph.Label != "Argent iPhone 16 Pro" {
 		t.Fatalf("Placeholder = %+v", ph)
 	}
-
-	// SignOut must refuse with ErrConflict while lease is starting.
 	if _, err := p.SignOut(ctx); !errors.Is(err, cloud.ErrConflict) {
 		t.Fatalf("SignOut while starting err = %v, want ErrConflict", err)
 	}
 
-	// Allow acquire + bootstatus to complete.
 	close(acquireGate)
-
 	waitUntil(t, 3*time.Second, func() bool {
 		regMu.Lock()
 		defer regMu.Unlock()
 		return len(registered) == 1
 	}, "target registration")
-
 	regMu.Lock()
 	tgt := registered[0]
 	regMu.Unlock()
 	if tgt.ID() != "argent:lease-abc-123" || tgt.Kind() != target.KindCloud || tgt.Label() != "Argent iPhone 16 Pro" {
 		t.Fatalf("registered target = (%q, %q, %q)", tgt.ID(), tgt.Kind(), tgt.Label())
 	}
+	if at, ok := tgt.(*Target); !ok || at.Lease().UDID != udidIPhone16Pro || at.Lease().OSVersion != "18.2" {
+		t.Fatalf("lease = %+v", tgt)
+	}
 
-	// Once active, Decorations returns MatchTargetID + Info with ViewerURL.
+	// The order, and that acquire carried no selector.
+	var verbs []string
+	for _, c := range cli.snapshot() {
+		verbs = append(verbs, strings.Join(c.Args[:min(2, len(c.Args))], " "))
+		if isAcquire(c.Args) && !slices.Equal(c.Args, acquireArgs()) {
+			t.Fatalf("acquire = %v, want %v", c.Args, acquireArgs())
+		}
+	}
+	if want := []string{"status --json", "acquire --platform", "simctl list", "simctl bootstatus"}; !slices.Equal(verbs, want) {
+		t.Fatalf("CLI calls = %v, want %v", verbs, want)
+	}
+
 	decs = p.Decorations()
 	if len(decs) != 1 || decs[0].Placeholder != nil {
 		t.Fatalf("active Decorations = %+v, want 1 MatchTargetID", decs)
 	}
-	if decs[0].MatchTargetID != "argent:lease-abc-123" ||
-		decs[0].Info.Provider != "argent" ||
-		decs[0].Info.SessionID != "lease-abc-123" ||
-		decs[0].Info.ViewerURL != "https://viewer.argent.dev/leases/lease-abc-123" {
+	if decs[0].MatchTargetID != "argent:lease-abc-123" || decs[0].Info.Provider != "argent" || decs[0].Info.SessionID != "lease-abc-123" {
 		t.Fatalf("active decoration = %+v", decs[0])
 	}
-
-	// SignOut must refuse with ErrConflict while lease is active.
+	if decs[0].Info.ViewerURL != "" {
+		t.Fatalf("ViewerURL = %q: argent-cloud has no web viewer", decs[0].Info.ViewerURL)
+	}
 	if _, err := p.SignOut(ctx); !errors.Is(err, cloud.ErrConflict) {
 		t.Fatalf("SignOut while active err = %v, want ErrConflict", err)
 	}
 
-	// Stop releases the lease and unregisters with "shutDown".
 	remaining, err := p.Stop(ctx, "argent:lease-abc-123")
 	if err != nil {
 		t.Fatalf("Stop: %v", err)
@@ -577,142 +577,305 @@ func TestLifecycleAcquireBootDecorateRelease(t *testing.T) {
 	gotUnreg := append([]string(nil), unregistered...)
 	regMu.Unlock()
 	if !slices.Equal(gotUnreg, []string{"argent:lease-abc-123:shutDown"}) {
-		t.Fatalf("unregistered = %v, want [argent:lease-abc-123:shutDown]", gotUnreg)
+		t.Fatalf("unregistered = %v", gotUnreg)
+	}
+	var rel [][]string
+	for _, c := range cli.snapshot() {
+		if isRelease(c.Args) {
+			rel = append(rel, c.Args)
+		}
+	}
+	if len(rel) != 1 || !slices.Equal(rel[0], []string{"release", "--lease", "lease-abc-123"}) {
+		t.Fatalf("release calls = %v, want one `release --lease lease-abc-123`", rel)
+	}
+}
+
+// No model asked and no UDID on the lease: the provider still has to pick a
+// simulator from the machine.
+func TestStartWithoutSelectorsPicksFromTheMachine(t *testing.T) {
+	clearKeyEnv(t)
+	t.Setenv(EnvAPIKey, testAPIKey)
+	var regMu sync.Mutex
+	var got *Target
+	cli := newFakeCLI(t, func(_ context.Context, _ string, _ []string, args ...string) ([]byte, []byte, error) {
+		switch {
+		case isStatus(args):
+			return []byte(loggedIn), nil, nil
+		case isAcquire(args):
+			return []byte(`{"lease_id":"lease-m1"}`), nil, nil
+		case isSimList(args):
+			return []byte(simDevices), nil, nil
+		case isBootstatus(args):
+			return []byte("Booted\n"), nil, nil
+		}
+		return nil, nil, errors.New("unexpected: " + strings.Join(args, " "))
+	})
+	p := newTestProvider(t, cli, func(c *Config) {
+		c.Register = func(tgt target.Target) {
+			regMu.Lock()
+			got, _ = tgt.(*Target)
+			regMu.Unlock()
+		}
+	})
+	// The catalog's one entry is passed back as the model.
+	if _, err := p.Start(context.Background(), cloud.StartRequest{Platform: "ios", Model: anyModel}); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, 3*time.Second, func() bool { regMu.Lock(); defer regMu.Unlock(); return got != nil }, "registration")
+	if l := got.Lease(); l.UDID != udidIPhone16Pro || l.Model != "iPhone 16 Pro" {
+		t.Fatalf("lease = %+v, want the first phone", l)
+	}
+}
+
+func TestStartWithNoMatchingSimulatorReleasesLease(t *testing.T) {
+	clearKeyEnv(t)
+	t.Setenv(EnvAPIKey, testAPIKey)
+	var released atomic.Bool
+	cli := newFakeCLI(t, func(_ context.Context, _ string, _ []string, args ...string) ([]byte, []byte, error) {
+		switch {
+		case isStatus(args):
+			return []byte(loggedIn), nil, nil
+		case isAcquire(args):
+			return []byte(`{"lease_id":"lease-nomatch"}`), nil, nil
+		case isSimList(args):
+			return []byte(simDevices), nil, nil
+		case releaseOf(args) == "lease-nomatch":
+			released.Store(true)
+			return []byte(`{}`), nil, nil
+		}
+		return nil, nil, errors.New("unexpected: " + strings.Join(args, " "))
+	})
+	p := newTestProvider(t, cli, nil)
+	resp, err := p.Start(context.Background(), cloud.StartRequest{Platform: "ios", Model: "iPhone 99"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, 3*time.Second, released.Load, "release of the lease with no matching simulator")
+	waitUntil(t, 3*time.Second, func() bool {
+		s, ok := sessionByKey(p, resp.Key)
+		return ok && s.State == cloud.StateFailed
+	}, "failed session")
+	s, _ := sessionByKey(p, resp.Key)
+	if !strings.Contains(s.Error, "no simulator") {
+		t.Fatalf("session error = %q", s.Error)
+	}
+	if cli.count(isBootstatus) != 0 {
+		t.Fatal("booted a simulator that was never picked")
+	}
+}
+
+// acquire needs the daemon to hold a login. When it does not, loupe logs in
+// with the key in the environment and never in argv.
+func TestStartLogsInWithKeyInEnvOnly(t *testing.T) {
+	clearKeyEnv(t)
+	t.Setenv(EnvAPIKey, testAPIKey)
+	var loggedInNow atomic.Bool
+	var regCount atomic.Int32
+	cli := newFakeCLI(t, func(_ context.Context, _ string, _ []string, args ...string) ([]byte, []byte, error) {
+		switch {
+		case isStatus(args):
+			if loggedInNow.Load() {
+				return []byte(loggedIn), nil, nil
+			}
+			return []byte(notLoggedIn), nil, nil
+		case isLogin(args):
+			loggedInNow.Store(true)
+			return []byte("ok\n"), nil, nil
+		case isAcquire(args):
+			if !loggedInNow.Load() {
+				return nil, []byte("not logged in"), errors.New("exit status 1")
+			}
+			return []byte(`{"lease_id":"lease-login","udid":"` + testUDID + `"}`), nil, nil
+		case isBootstatus(args):
+			return []byte("Booted\n"), nil, nil
+		}
+		return nil, nil, errors.New("unexpected: " + strings.Join(args, " "))
+	})
+	p := newTestProvider(t, cli, func(c *Config) { c.Register = func(target.Target) { regCount.Add(1) } })
+	if _, err := p.Start(context.Background(), cloud.StartRequest{Platform: "ios"}); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, 3*time.Second, func() bool { return regCount.Load() == 1 }, "active lease")
+
+	loginAt, acquireAt := -1, -1
+	for i, c := range cli.snapshot() {
+		for _, a := range c.Args {
+			if strings.Contains(a, testAPIKey) {
+				t.Fatalf("API key in argv: %v", c.Args)
+			}
+		}
+		if isLogin(c.Args) {
+			loginAt = i
+			if !slices.Equal(c.Args, []string{"login", "--api-key"}) {
+				t.Fatalf("login argv = %v", c.Args)
+			}
+			for _, name := range keyEnvNames {
+				if c.envVal(name) != testAPIKey {
+					t.Fatalf("login env %s = %q, want the key", name, c.envVal(name))
+				}
+			}
+		}
+		if isAcquire(c.Args) && acquireAt < 0 {
+			acquireAt = i
+			if c.envVal(EnvAPIKey) != "" {
+				t.Fatal("acquire carries the key: only login should")
+			}
+		}
+	}
+	if loginAt < 0 || acquireAt < loginAt {
+		t.Fatalf("login at %d, acquire at %d: login must come first", loginAt, acquireAt)
+	}
+}
+
+func TestStartAndSignInRefuseScope(t *testing.T) {
+	clearKeyEnv(t)
+	t.Setenv(EnvAPIKey, testAPIKey)
+	cli := newFakeCLI(t, nil)
+	p := newTestProvider(t, cli, nil)
+	if _, err := p.Start(context.Background(), cloud.StartRequest{Platform: "ios", Scope: "team"}); !errors.Is(err, cloud.ErrBadRequest) {
+		t.Fatalf("Start(scope) = %v, want ErrBadRequest", err)
+	}
+	if n := len(cli.snapshot()); n != 0 {
+		t.Fatalf("CLI ran %d times for a refused start", n)
+	}
+}
+
+func TestStartErrorsRedactSecrets(t *testing.T) {
+	clearKeyEnv(t)
+	t.Setenv(EnvAPIKey, testAPIKey)
+	cli := newFakeCLI(t, func(_ context.Context, _ string, _ []string, args ...string) ([]byte, []byte, error) {
+		switch {
+		case isStatus(args):
+			return []byte(loggedIn), nil, nil
+		case isAcquire(args):
+			return nil, []byte("HTTP 500 for https://cloud.argent.dev/s/1?token=tok123 with Bearer " + testAPIKey + " " + EnvAPIKey + "=" + testAPIKey), errors.New("exit status 1")
+		}
+		return nil, nil, errors.New("unexpected")
+	})
+	p := newTestProvider(t, cli, nil)
+	resp, err := p.Start(context.Background(), cloud.StartRequest{Platform: "ios"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, 3*time.Second, func() bool {
+		s, ok := sessionByKey(p, resp.Key)
+		return ok && s.State == cloud.StateFailed
+	}, "failed start")
+	s, _ := sessionByKey(p, resp.Key)
+	for _, leak := range []string{testAPIKey, "tok123"} {
+		if strings.Contains(s.Error, leak) {
+			t.Fatalf("session error leaks %q: %s", leak, s.Error)
+		}
 	}
 }
 
 func TestBootFailureReleasesLease(t *testing.T) {
+	clearKeyEnv(t)
 	t.Setenv(EnvAPIKey, testAPIKey)
 	var released atomic.Bool
-	cli := &fakeCLI{
-		handler: func(_ context.Context, _ string, _ []string, args ...string) ([]byte, []byte, error) {
-			switch {
-			case len(args) >= 2 && args[0] == "cloud" && args[1] == "acquire":
-				return []byte(`{"lease_id":"lease-boot-fail","udid":"` + testUDID + `","model":"iPhone 16"}`), nil, nil
-			case len(args) >= 3 && args[1] == "simctl" && args[2] == "bootstatus":
-				return nil, []byte("simulator failed to boot"), errors.New("exit status 1")
-			case slices.Equal(args, []string{"cloud", "release", "lease-boot-fail"}):
-				released.Store(true)
-				return []byte(`{"ok":true}`), nil, nil
-			default:
-				return nil, nil, errors.New("unexpected")
-			}
-		},
-	}
-
-	p, err := NewProvider(Config{
-		FindCLI: func() string { return "/fake/argent" },
-		RunCLI:  cli.run,
+	cli := newFakeCLI(t, func(_ context.Context, _ string, _ []string, args ...string) ([]byte, []byte, error) {
+		switch {
+		case isStatus(args):
+			return []byte(loggedIn), nil, nil
+		case isAcquire(args):
+			return []byte(`{"lease_id":"lease-boot-fail","udid":"` + testUDID + `","model":"iPhone 16"}`), nil, nil
+		case isBootstatus(args):
+			return nil, []byte("simulator failed to boot"), errors.New("exit status 1")
+		case releaseOf(args) == "lease-boot-fail":
+			released.Store(true)
+			return []byte(`{"ok":true}`), nil, nil
+		}
+		return nil, nil, errors.New("unexpected")
 	})
-	if err != nil {
-		t.Fatalf("NewProvider: %v", err)
-	}
+	p := newTestProvider(t, cli, nil)
 	if _, err := p.Start(context.Background(), cloud.StartRequest{Platform: "ios"}); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
 	waitUntil(t, 3*time.Second, released.Load, "lease release after bootstatus failure")
+	// bootstatus -b boots the device itself: there is no separate boot step.
+	if n := cli.count(func(a []string) bool { return len(a) > 1 && a[1] == "boot" }); n != 0 {
+		t.Fatalf("ran simctl boot %d times", n)
+	}
 }
 
 func TestCrashOrphanCleanupAndStopAll(t *testing.T) {
+	clearKeyEnv(t)
 	t.Setenv(EnvAPIKey, testAPIKey)
 	statePath := filepath.Join(t.TempDir(), "argent-state.json")
-
-	// Simulate a crash-leftover active lease persisted on disk.
-	saved := []*leaseItem{
-		{
-			Key: "orphan01",
-			Lease: Lease{
-				LeaseID: "lease-orphan-999",
-				UDID:    testUDID,
-				Model:   "iPhone 16",
-			},
-			Target:    "argent:lease-orphan-999",
-			State:     cloud.StateActive,
-			StartedAt: time.Now().Add(-10 * time.Minute).UTC(),
-		},
-	}
+	saved := []*leaseItem{{
+		Key:       "orphan01",
+		Lease:     Lease{LeaseID: "lease-orphan-999", UDID: testUDID, Model: "iPhone 16"},
+		Target:    "argent:lease-orphan-999",
+		State:     cloud.StateActive,
+		StartedAt: time.Now().Add(-10 * time.Minute).UTC(),
+	}}
 	if err := cloud.SaveJSON(statePath, saved); err != nil {
 		t.Fatalf("SaveJSON: %v", err)
 	}
 
 	var orphanReleased atomic.Bool
-	var releaseInFlight atomic.Int32
-	var maxConcurrent atomic.Int32
-	var acquireCount atomic.Int32
+	var releaseInFlight, maxConcurrent, acquireCount atomic.Int32
 	releaseBarrier := make(chan struct{})
 	var barrierOnce sync.Once
-	var releasedIDsMu sync.Mutex
+	var mu sync.Mutex
 	releasedIDs := map[string]bool{}
 
-	cli := &fakeCLI{
-		handler: func(_ context.Context, _ string, _ []string, args ...string) ([]byte, []byte, error) {
-			if slices.Equal(args, []string{"cloud", "release", "lease-orphan-999"}) {
-				orphanReleased.Store(true)
-				return []byte(`{"ok":true}`), nil, nil
+	cli := newFakeCLI(t, func(_ context.Context, _ string, _ []string, args ...string) ([]byte, []byte, error) {
+		switch {
+		case isStatus(args):
+			return []byte(loggedIn), nil, nil
+		case releaseOf(args) == "lease-orphan-999":
+			orphanReleased.Store(true)
+			return []byte(`{"ok":true}`), nil, nil
+		case isAcquire(args):
+			if acquireCount.Add(1) == 1 {
+				return []byte(`{"lease_id":"lease-live-1","udid":"` + testUDID + `","model":"iPhone 16"}`), nil, nil
 			}
-			if len(args) >= 2 && args[0] == "cloud" && args[1] == "acquire" {
-				n := acquireCount.Add(1)
-				if n == 1 {
-					return []byte(`{"lease_id":"lease-live-1","udid":"` + testUDID + `","model":"iPhone 16"}`), nil, nil
+			return []byte(`{"lease_id":"lease-live-2","udid":"` + testUDID2 + `","model":"iPhone 16 Pro"}`), nil, nil
+		case isBootstatus(args):
+			return []byte("Booted\n"), nil, nil
+		case isRelease(args):
+			cur := releaseInFlight.Add(1)
+			for {
+				prev := maxConcurrent.Load()
+				if cur <= prev || maxConcurrent.CompareAndSwap(prev, cur) {
+					break
 				}
-				return []byte(`{"lease_id":"lease-live-2","udid":"` + testUDID2 + `","model":"iPhone 16 Pro"}`), nil, nil
 			}
-			if len(args) >= 3 && args[1] == "simctl" && args[2] == "bootstatus" {
-				return []byte("Booted\n"), nil, nil
+			if cur >= 2 {
+				barrierOnce.Do(func() { close(releaseBarrier) })
 			}
-			if len(args) == 3 && args[0] == "cloud" && args[1] == "release" {
-				cur := releaseInFlight.Add(1)
-				for {
-					prev := maxConcurrent.Load()
-					if cur <= prev || maxConcurrent.CompareAndSwap(prev, cur) {
-						break
-					}
-				}
-				if cur >= 2 {
-					barrierOnce.Do(func() { close(releaseBarrier) })
-				}
-				select {
-				case <-releaseBarrier:
-				case <-time.After(1 * time.Second):
-				}
-				releaseInFlight.Add(-1)
-				releasedIDsMu.Lock()
-				releasedIDs[args[2]] = true
-				releasedIDsMu.Unlock()
-				return []byte(`{"ok":true}`), nil, nil
+			select {
+			case <-releaseBarrier:
+			case <-time.After(time.Second):
 			}
-			return nil, nil, errors.New("unexpected: " + strings.Join(args, " "))
-		},
-	}
+			releaseInFlight.Add(-1)
+			mu.Lock()
+			releasedIDs[releaseOf(args)] = true
+			mu.Unlock()
+			return []byte(`{"ok":true}`), nil, nil
+		}
+		return nil, nil, errors.New("unexpected: " + strings.Join(args, " "))
+	})
 
 	var regCount atomic.Int32
-	var unregMu sync.Mutex
 	var unreg []string
-	p, err := NewProvider(Config{
-		FindCLI:   func() string { return "/fake/argent" },
-		StatePath: statePath,
-		RunCLI:    cli.run,
-		Register:  func(target.Target) { regCount.Add(1) },
-		Unregister: func(id, reason string) {
-			unregMu.Lock()
+	p := newTestProvider(t, cli, func(c *Config) {
+		c.StatePath = statePath
+		c.Register = func(target.Target) { regCount.Add(1) }
+		c.Unregister = func(id, reason string) {
+			mu.Lock()
 			unreg = append(unreg, id+":"+reason)
-			unregMu.Unlock()
-		},
+			mu.Unlock()
+		}
 	})
-	if err != nil {
-		t.Fatalf("NewProvider: %v", err)
-	}
-
-	// Orphan lease from crashed prior run is released automatically.
 	waitUntil(t, 3*time.Second, orphanReleased.Load, "orphan release")
 
-	// Start two live leases and verify StopAll releases both concurrently.
 	ctx := context.Background()
-	if _, err := p.Start(ctx, cloud.StartRequest{Platform: "ios", Model: "iPhone 16"}); err != nil {
-		t.Fatalf("Start 1: %v", err)
-	}
-	if _, err := p.Start(ctx, cloud.StartRequest{Platform: "ios", Model: "iPhone 16 Pro"}); err != nil {
-		t.Fatalf("Start 2: %v", err)
+	for i := 0; i < 2; i++ {
+		if _, err := p.Start(ctx, cloud.StartRequest{Platform: "ios"}); err != nil {
+			t.Fatalf("Start %d: %v", i+1, err)
+		}
 	}
 	waitUntil(t, 3*time.Second, func() bool { return regCount.Load() == 2 }, "two active leases")
 
@@ -723,572 +886,384 @@ func TestCrashOrphanCleanupAndStopAll(t *testing.T) {
 	if maxConcurrent.Load() < 2 {
 		t.Fatalf("StopAll max concurrent releases = %d, want >= 2", maxConcurrent.Load())
 	}
-	releasedIDsMu.Lock()
-	ok1, ok2 := releasedIDs["lease-live-1"], releasedIDs["lease-live-2"]
-	releasedIDsMu.Unlock()
-	if !ok1 || !ok2 {
-		t.Fatalf("released leases = %v, want lease-live-1 and lease-live-2", releasedIDs)
+	mu.Lock()
+	defer mu.Unlock()
+	if !releasedIDs["lease-live-1"] || !releasedIDs["lease-live-2"] {
+		t.Fatalf("released leases = %v", releasedIDs)
 	}
-	unregMu.Lock()
-	gotUnreg := append([]string(nil), unreg...)
-	unregMu.Unlock()
-	if len(gotUnreg) < 2 {
-		t.Fatalf("unregistered targets = %v, want at least 2", gotUnreg)
+	if len(unreg) < 2 {
+		t.Fatalf("unregistered targets = %v, want at least 2", unreg)
 	}
 }
 
-func TestTargetStreamingAndInputForwarding(t *testing.T) {
-	// Real SPS parameter sets from internal/h264/dimensions_test.go (480x1080 portrait and 1080x480 landscape).
-	spsPortrait := mustHex(t, "6742c0298d681e0227e59080808083c2211a80")
-	spsLandscape := mustHex(t, "6742c0298d680440f7979080808083c2211a80")
-	pps := []byte{0x68, 0xce, 0x3c, 0x80}
-	idr := []byte{0x65, 0x88, 0x84, 0x21, 0xa0}
-	pSlice := []byte{0x41, 0x9a, 0x24, 0x6c, 0x01}
-
-	annexB := func(nals ...[]byte) []byte {
-		var out []byte
-		for _, n := range nals {
-			out = append(out, 0, 0, 0, 1)
-			out = append(out, n...)
+// While a lease is active loupe pings the daemon, so the daemon's idle timeout
+// does not release a machine loupe is driving. The ping is a bare `keepalive`.
+func TestTickKeepsDaemonAlive(t *testing.T) {
+	clearKeyEnv(t)
+	t.Setenv(EnvAPIKey, testAPIKey)
+	var regCount atomic.Int32
+	cli := newFakeCLI(t, func(_ context.Context, _ string, _ []string, args ...string) ([]byte, []byte, error) {
+		switch {
+		case isStatus(args):
+			return []byte(loggedIn), nil, nil
+		case isAcquire(args):
+			return []byte(`{"lease_id":"lease-ka","udid":"` + testUDID + `"}`), nil, nil
+		case isBootstatus(args):
+			return []byte("Booted\n"), nil, nil
+		case isKeepalive(args):
+			return nil, nil, nil
 		}
-		return out
-	}
-
-	mockVS := newMockViewerStream()
-	var dialedCfg StreamConfig
-	cli := &fakeCLI{
-		handler: func(_ context.Context, _ string, env []string, args ...string) ([]byte, []byte, error) {
-			if len(args) >= 3 && args[0] == "cloud" && args[1] == "input" {
-				return []byte(`{"ok":true}`), nil, nil
-			}
-			return nil, nil, errors.New("unexpected")
-		},
-	}
-
-	tgt := &Target{
-		lease: Lease{
-			LeaseID:   "lease-stream-1",
-			UDID:      testUDID,
-			Model:     "iPhone 16 Pro",
-			OSVersion: "18.2",
-			ViewerURL: "https://viewer.argent.dev/s/1",
-			StreamURL: "wss://viewer.argent.dev/s/1/stream",
-		},
-		runCLI: func(ctx context.Context, extraEnv []string, args ...string) ([]byte, []byte, error) {
-			return cli.run(ctx, "/fake/argent", extraEnv, args...)
-		},
-		apiKey: func() string { return testAPIKey },
-		dialStream: func(_ context.Context, cfg StreamConfig) (ViewerStream, error) {
-			dialedCfg = cfg
-			return mockVS, nil
-		},
-	}
-
-	desc, err := tgt.Describe(context.Background())
-	if err != nil {
-		t.Fatalf("Describe: %v", err)
-	}
-	if desc.OS != "ios" || desc.Transport != "cloud" || desc.Form != "phone" || desc.OSVersion != "18.2" {
-		t.Fatalf("Describe = %+v", desc)
-	}
-
-	st, err := tgt.Open(context.Background(), target.DefaultOptions())
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
-	if dialedCfg.LeaseID != "lease-stream-1" || dialedCfg.APIKey != testAPIKey {
-		t.Fatalf("StreamConfig = %+v", dialedCfg)
-	}
-	if rep, ok := st.(target.InputReporter); !ok || !rep.AcceptsInput() {
-		t.Fatal("expected stream to implement InputReporter with AcceptsInput() == true")
-	}
-
-	// Push portrait SPS+PPS+IDR first, verify Meta updates to 480x1080 before
-	// sending the rotated landscape packet.
-	mockVS.push(annexB(spsPortrait, pps, idr), 10*time.Millisecond)
-
-	readFrame := func() target.Frame {
-		select {
-		case f, ok := <-st.Frames():
-			if !ok {
-				t.Fatal("frame channel closed unexpectedly")
-			}
-			return f
-		case <-time.After(2 * time.Second):
-			t.Fatal("timed out reading frame")
-			return target.Frame{}
-		}
-	}
-
-	f1 := readFrame()
-	if !f1.Config || f1.Key {
-		t.Fatalf("frame 1 = Config:%v Key:%v, want Config:true Key:false", f1.Config, f1.Key)
-	}
-	if m := st.Meta(); m.Width != 480 || m.Height != 1080 || m.Codec != "h264" {
-		t.Fatalf("Meta after portrait SPS = %+v, want 480x1080 h264", m)
-	}
-	w, h, err := tgt.ScreenSize(context.Background())
-	if err != nil || w != 480 || h != 1080 {
-		t.Fatalf("ScreenSize = (%d,%d,%v), want (480,1080,nil)", w, h, err)
-	}
-
-	f2 := readFrame()
-	if f2.Config || !f2.Key {
-		t.Fatalf("frame 2 = Config:%v Key:%v, want Config:false Key:true", f2.Config, f2.Key)
-	}
-
-	mockVS.push(annexB(pSlice), 26*time.Millisecond)
-	f3 := readFrame()
-	if f3.Config || f3.Key {
-		t.Fatalf("frame 3 = Config:%v Key:%v, want Config:false Key:false", f3.Config, f3.Key)
-	}
-
-	mockVS.push(annexB(spsLandscape, pps, idr), 42*time.Millisecond)
-	f4 := readFrame()
-	if !f4.Config {
-		t.Fatalf("frame 4 (rotation config) = Config:%v, want true", f4.Config)
-	}
-	if m := st.Meta(); m.Width != 1080 || m.Height != 480 {
-		t.Fatalf("Meta after landscape SPS = %+v, want 1080x480", m)
-	}
-
-	f5 := readFrame()
-	if !f5.Key || f5.Config {
-		t.Fatalf("frame 5 (rotation IDR) = Config:%v Key:%v, want Config:false Key:true", f5.Config, f5.Key)
-	}
-
-	// Verify direct Stream input forwarding (Touch, Scroll, Key, Text, RequestKeyframe).
-	if err := st.Touch(target.Touch{Action: target.TouchDown, PointerID: 7, X: 100, Y: 200, Pressure: 0}); err != nil {
-		t.Fatalf("Touch: %v", err)
-	}
-	if err := st.Scroll(target.Scroll{X: 100, Y: 200, HScroll: 0, VScroll: -2.5}); err != nil {
-		t.Fatalf("Scroll: %v", err)
-	}
-	if err := st.Key(target.Key{Action: target.KeyDown, Keycode: target.KeycodeHome}); err != nil {
-		t.Fatalf("Key: %v", err)
-	}
-	if err := st.(target.TextTyper).Text("hello"); err != nil {
-		t.Fatalf("Text: %v", err)
-	}
-	if err := st.RequestKeyframe(); err != nil {
-		t.Fatalf("RequestKeyframe: %v", err)
-	}
-
-	// Verify Target Actuator methods forward through live stream when open.
+		return nil, nil, errors.New("unexpected: " + strings.Join(args, " "))
+	})
+	var nowMu sync.Mutex
+	clock := time.Now()
+	now := func() time.Time { nowMu.Lock(); defer nowMu.Unlock(); return clock }
+	advance := func(d time.Duration) { nowMu.Lock(); clock = clock.Add(d); nowMu.Unlock() }
+	p := newTestProvider(t, cli, func(c *Config) {
+		c.Now = now
+		c.Register = func(target.Target) { regCount.Add(1) }
+	})
 	ctx := context.Background()
-	if err := tgt.Tap(ctx, 50, 60); err != nil {
+
+	p.tick(ctx) // nothing active: no ping
+	time.Sleep(20 * time.Millisecond)
+	if n := cli.count(isKeepalive); n != 0 {
+		t.Fatalf("keepalive with no lease: %d", n)
+	}
+
+	if _, err := p.Start(ctx, cloud.StartRequest{Platform: "ios"}); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, 3*time.Second, func() bool { return regCount.Load() == 1 }, "active lease")
+
+	p.tick(ctx)
+	waitUntil(t, 3*time.Second, func() bool { return cli.count(isKeepalive) == 1 }, "first keepalive")
+	p.tick(ctx) // inside the interval: no second ping
+	time.Sleep(20 * time.Millisecond)
+	if n := cli.count(isKeepalive); n != 1 {
+		t.Fatalf("keepalive inside the interval: %d", n)
+	}
+	advance(keepaliveEvery + time.Second)
+	p.tick(ctx)
+	waitUntil(t, 3*time.Second, func() bool { return cli.count(isKeepalive) == 2 }, "second keepalive")
+	for _, c := range cli.snapshot() {
+		if isKeepalive(c.Args) && len(c.Args) != 1 {
+			t.Fatalf("keepalive argv = %v, want bare", c.Args)
+		}
+	}
+}
+
+func TestTargetTapSwipeUseNormalizedCoordinates(t *testing.T) {
+	var shots atomic.Int32
+	var mu sync.Mutex
+	var input [][]string
+	cli := newFakeCLI(t, func(_ context.Context, _ string, _ []string, args ...string) ([]byte, []byte, error) {
+		switch {
+		case args[0] == "simctl" && args[1] == "io":
+			shots.Add(1)
+			return nil, nil, writeScreenshot(args, makeTestPNG(t, 1000, 2000))
+		case args[0] == "input":
+			mu.Lock()
+			input = append(input, append([]string(nil), args...))
+			mu.Unlock()
+			return nil, nil, nil
+		}
+		return nil, nil, errors.New("unexpected: " + strings.Join(args, " "))
+	})
+	tgt := newTestTarget(cli)
+	ctx := context.Background()
+
+	if err := tgt.Tap(ctx, 250, 1000); err != nil {
 		t.Fatalf("Tap: %v", err)
 	}
-	if err := tgt.Swipe(ctx, 10, 20, 110, 220, 200); err != nil {
+	if err := tgt.Tap(ctx, -5, 5000); err != nil { // off screen: clamped, never a negative flag
+		t.Fatalf("Tap clamp: %v", err)
+	}
+	if err := tgt.Swipe(ctx, 100, 200, 900, 1800, 0); err != nil {
 		t.Fatalf("Swipe: %v", err)
 	}
-	if err := tgt.TypeText(ctx, "world"); err != nil {
-		t.Fatalf("TypeText: %v", err)
+	if err := tgt.Swipe(ctx, 0, 0, 1000, 2000, 99999); err != nil {
+		t.Fatalf("Swipe long: %v", err)
 	}
-	if err := tgt.PressKey(ctx, target.KeycodeHome); err != nil {
-		t.Fatalf("PressKey: %v", err)
+	if got := shots.Load(); got != 1 {
+		t.Fatalf("screen size read %d times, want once and cached", got)
 	}
-
-	inputs := mockVS.recordedInputs()
-	// First event: TouchDown clamped Pressure 0 -> 1.
-	if len(inputs) < 10 {
-		t.Fatalf("recorded %d input events, want >= 10", len(inputs))
+	mu.Lock()
+	defer mu.Unlock()
+	want := [][]string{
+		{"input", "tap", testUDID, "0.25000", "0.50000"},
+		{"input", "tap", testUDID, "0.00000", "1.00000"},
+		{"input", "swipe", testUDID, "0.10000", "0.10000", "0.90000", "0.90000", "--duration-ms", "300"},
+		{"input", "swipe", testUDID, "0.00000", "0.00000", "1.00000", "1.00000", "--duration-ms", "10000"},
 	}
-	if inputs[0].Type != "touch" || inputs[0].Action != "down" || inputs[0].Pressure != 1 || inputs[0].X != 100 || inputs[0].Y != 200 {
-		t.Fatalf("inputs[0] = %+v", inputs[0])
+	if len(input) != len(want) {
+		t.Fatalf("input calls = %v", input)
 	}
-	if inputs[1].Type != "scroll" || inputs[1].VScroll != -2.5 {
-		t.Fatalf("inputs[1] = %+v", inputs[1])
-	}
-	if inputs[2].Type != "key" || inputs[2].Keycode != target.KeycodeHome {
-		t.Fatalf("inputs[2] = %+v", inputs[2])
-	}
-	if inputs[3].Type != "text" || inputs[3].Text != "hello" {
-		t.Fatalf("inputs[3] = %+v", inputs[3])
-	}
-	if inputs[4].Type != "keyframe" {
-		t.Fatalf("inputs[4] = %+v", inputs[4])
-	}
-
-	if err := st.Close(); err != nil {
-		t.Fatalf("Close: %v", err)
-	}
-	if st.Err() != nil {
-		t.Fatalf("Err after clean Close = %v, want nil", st.Err())
-	}
-
-	// Headless Actuator fallback after stream closes: typed text goes via env, NEVER argv.
-	secretTyped := "my_secret_password_42"
-	if err := tgt.TypeText(ctx, secretTyped); err != nil {
-		t.Fatalf("headless TypeText: %v", err)
-	}
-	calls := cli.snapshot()
-	if len(calls) != 1 {
-		t.Fatalf("headless CLI calls = %d, want 1", len(calls))
-	}
-	for _, a := range calls[0].Args {
-		if strings.Contains(a, secretTyped) {
-			t.Fatalf("typed text leaked into CLI argv: %v", calls[0].Args)
+	for i := range want {
+		if !slices.Equal(input[i], want[i]) {
+			t.Errorf("input[%d] = %v, want %v", i, input[i], want[i])
 		}
 	}
-	if got := calls[0].envVal(envInputText); got != secretTyped {
-		t.Fatalf("%s env = %q, want %q", envInputText, got, secretTyped)
+	if w, h, err := tgt.ScreenSize(ctx); err != nil || w != 1000 || h != 2000 {
+		t.Fatalf("ScreenSize = %d, %d, %v", w, h, err)
+	}
+}
+
+func TestFrac(t *testing.T) {
+	for _, tc := range []struct {
+		v, size int
+		want    string
+	}{
+		{0, 100, "0.00000"}, {50, 100, "0.50000"}, {100, 100, "1.00000"},
+		{-1, 100, "0.00000"}, {101, 100, "1.00000"}, {1, 3, "0.33333"},
+	} {
+		if got := frac(tc.v, tc.size); got != tc.want {
+			t.Errorf("frac(%d, %d) = %q, want %q", tc.v, tc.size, got, tc.want)
+		}
+	}
+}
+
+// argent-cloud has no `input text`, `input key` or accessibility command.
+func TestTargetTextKeyAndTreeAreUnsupported(t *testing.T) {
+	cli := newFakeCLI(t, nil)
+	tgt := newTestTarget(cli)
+	ctx := context.Background()
+	if err := tgt.TypeText(ctx, "hello"); !errors.Is(err, target.ErrNoControl) {
+		t.Fatalf("TypeText = %v, want target.ErrNoControl", err)
+	}
+	if err := tgt.PressKey(ctx, 66); !errors.Is(err, target.ErrNoControl) {
+		t.Fatalf("PressKey = %v, want target.ErrNoControl", err)
+	}
+	if err := tgt.TypeText(ctx, ""); err != nil {
+		t.Fatalf("TypeText(\"\") = %v, want nil", err)
+	}
+	if !strings.Contains(tgt.TypeText(ctx, "x").Error(), "argent-cloud") {
+		t.Fatal("the error should say which CLI lacks the command")
+	}
+	if _, ok := any(tgt).(target.Inspector); ok {
+		t.Fatal("Target still claims to be an Inspector: argent-cloud has no accessibility command")
+	}
+	if n := len(cli.snapshot()); n != 0 {
+		t.Fatalf("unsupported operations ran the CLI %d times", n)
+	}
+}
+
+func TestTargetScreenshotUsesALocalPath(t *testing.T) {
+	var path string
+	cli := newFakeCLI(t, func(_ context.Context, _ string, _ []string, args ...string) ([]byte, []byte, error) {
+		path = args[len(args)-1]
+		if !filepath.IsAbs(path) || args[0] != "simctl" || args[3] != "screenshot" {
+			return nil, nil, errors.New("unexpected: " + strings.Join(args, " "))
+		}
+		return nil, nil, writeScreenshot(args, makeTestPNG(t, 300, 600))
+	})
+	tgt := newTestTarget(cli)
+	png, err := tgt.Screenshot(context.Background())
+	if err != nil || len(png) == 0 || !strings.HasPrefix(string(png), string(target.PNGMagic)) {
+		t.Fatalf("Screenshot = %d bytes, %v", len(png), err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("temporary screenshot %s left behind: %v", path, err)
+	}
+
+	// Not a PNG, and nothing written, are both errors.
+	bad := newFakeCLI(t, func(_ context.Context, _ string, _ []string, args ...string) ([]byte, []byte, error) {
+		return nil, nil, writeScreenshot(args, []byte("<html>login</html>"))
+	})
+	if _, err := newTestTarget(bad).Screenshot(context.Background()); err == nil {
+		t.Fatal("a non-PNG screenshot was accepted")
+	}
+	none := newFakeCLI(t, func(context.Context, string, []string, ...string) ([]byte, []byte, error) { return nil, nil, nil })
+	if _, err := newTestTarget(none).Screenshot(context.Background()); err == nil {
+		t.Fatal("a screenshot with no file was accepted")
+	}
+}
+
+func TestParseStreamInfo(t *testing.T) {
+	for _, tc := range []struct {
+		name, in string
+		want     StreamInfo
+		err      bool
+	}{
+		{"flat", `{"url":"https://relay.example.com/moq","fingerprint":"ab:cd","token":"t1"}`, StreamInfo{"https://relay.example.com/moq", "ab:cd", "t1"}, false},
+		{"camel case", `{"moqUrl":"https://r.example.com/x","certFingerprint":"ff","accessToken":"t2"}`, StreamInfo{"https://r.example.com/x", "ff", "t2"}, false},
+		{"nested", `{"stream":{"relay_url":"https://r.example.com/y","jwt":"t3"}}`, StreamInfo{"https://r.example.com/y", "", "t3"}, false},
+		{"no url", `{"token":"t"}`, StreamInfo{}, true},
+		{"not json", `stream: https://x`, StreamInfo{}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := ParseStreamInfo([]byte(tc.in))
+			if (err != nil) != tc.err || got != tc.want {
+				t.Fatalf("ParseStreamInfo = %+v, %v; want %+v, err=%v", got, err, tc.want, tc.err)
+			}
+		})
+	}
+}
+
+// loupe has no MoQ client: Open says so, names the relay host and nothing
+// else of the stream, and every other operation still works.
+func TestTargetOpenReportsNoMoQClient(t *testing.T) {
+	cli := newFakeCLI(t, func(_ context.Context, _ string, _ []string, args ...string) ([]byte, []byte, error) {
+		if args[0] == "stream-info" {
+			if !slices.Equal(args, []string{"stream-info", testUDID, "--json"}) {
+				return nil, nil, errors.New("unexpected: " + strings.Join(args, " "))
+			}
+			return []byte(`{"url":"https://relay.example.com/moq/abc?jwt=zzz-secret","fingerprint":"ab:cd","token":"tok-secret"}`), nil, nil
+		}
+		return nil, nil, errors.New("unexpected: " + strings.Join(args, " "))
+	})
+	tgt := newTestTarget(cli)
+	_, err := tgt.Open(context.Background(), target.Options{})
+	if !errors.Is(err, ErrNoMoQClient) {
+		t.Fatalf("Open = %v, want ErrNoMoQClient", err)
+	}
+	for _, leak := range []string{"tok-secret", "zzz-secret", "ab:cd", "/moq/abc"} {
+		if strings.Contains(err.Error(), leak) {
+			t.Fatalf("Open error leaks %q: %v", leak, err)
+		}
+	}
+	if !strings.Contains(err.Error(), "relay.example.com") {
+		t.Fatalf("Open error should name the relay host: %v", err)
+	}
+
+	failing := newFakeCLI(t, func(context.Context, string, []string, ...string) ([]byte, []byte, error) {
+		return nil, []byte("no such lease"), errors.New("exit status 1")
+	})
+	if _, err := newTestTarget(failing).Open(context.Background(), target.Options{}); !errors.Is(err, ErrNoMoQClient) {
+		t.Fatalf("Open with failing stream-info = %v, want ErrNoMoQClient", err)
+	}
+
+	tgt.markClosed()
+	if _, err := tgt.Open(context.Background(), target.Options{}); err == nil || errors.Is(err, ErrNoMoQClient) {
+		t.Fatalf("Open after release = %v, want a released error", err)
 	}
 }
 
 func TestTargetSimctlOperations(t *testing.T) {
-	pngBytes := makeTestPNG(t, 390, 844)
-	axTreeJSON := `{
-		"role": "AXApplication",
-		"label": "DemoApp",
-		"frame": [0, 0, 390, 844],
-		"children": [
-			{
-				"role": "AXButton",
-				"label": "Sign In",
-				"id": "signin-btn",
-				"frame": [20, 400, 350, 44]
-			},
-			{
-				"role": "AXTextField",
-				"subrole": "AXSecureTextField",
-				"label": "Password",
-				"value": "••••",
-				"focused": true,
-				"frame": [20, 320, 350, 44]
-			},
-			{
-				"role": "AXCheckBox",
-				"subrole": "AXSwitch",
-				"label": "Remember Me",
-				"value": "1",
-				"frame": [20, 260, 100, 32]
+	var mu sync.Mutex
+	var calls [][]string
+	cli := newFakeCLI(t, func(_ context.Context, _ string, _ []string, args ...string) ([]byte, []byte, error) {
+		mu.Lock()
+		calls = append(calls, append([]string(nil), args...))
+		mu.Unlock()
+		switch args[1] {
+		case "install":
+			return []byte(`{"bundleId":"com.example.app"}`), nil, nil
+		case "launch":
+			if args[3] == "com.example.missing" {
+				return nil, []byte("The application is not installed"), errors.New("exit status 1")
 			}
-		]
-	}`
-
-	var returnBadPNG atomic.Bool
-	var launchNotInstalled atomic.Bool
-	var urlUnhandled atomic.Bool
-
-	cli := &fakeCLI{
-		handler: func(_ context.Context, _ string, _ []string, args ...string) ([]byte, []byte, error) {
-			switch {
-			case slices.Equal(args, []string{"cloud", "simctl", "io", testUDID, "screenshot", "-"}):
-				if returnBadPNG.Load() {
-					return []byte("not a png error message"), nil, nil
-				}
-				return pngBytes, nil, nil
-			case slices.Equal(args, []string{"cloud", "accessibility", testUDID, "--json"}):
-				return []byte(axTreeJSON), nil, nil
-			case slices.Equal(args, []string{"cloud", "simctl", "install", testUDID, "/tmp/Demo.app"}):
-				return []byte(`{"bundleId":"com.example.demo"}`), nil, nil
-			case slices.Equal(args, []string{"cloud", "simctl", "launch", testUDID, "com.example.demo"}):
-				if launchNotInstalled.Load() {
-					return nil, []byte("FBSOpenApplicationErrorDomain: found nothing to launch"), errors.New("exit status 1")
-				}
-				return []byte("com.example.demo: 4242\n"), nil, nil
-			case len(args) == 5 && args[0] == "cloud" && args[1] == "simctl" && args[2] == "openurl" && args[3] == testUDID:
-				if urlUnhandled.Load() {
-					return nil, []byte("LSApplicationWorkspaceErrorDomain: no application handles " + args[4]), errors.New("exit status 115")
-				}
-				return nil, nil, nil
-			case slices.Equal(args, []string{"cloud", "simctl", "terminate", testUDID, "com.example.demo"}):
-				return nil, nil, nil
-			default:
-				return nil, []byte("unexpected: " + strings.Join(args, " ")), errors.New("unexpected")
-			}
-		},
-	}
-
-	tgt := &Target{
-		lease: Lease{
-			LeaseID:   "lease-ops-1",
-			UDID:      testUDID,
-			Model:     "iPhone 16 Pro",
-			OSVersion: "18.2",
-			Width:     1170, // 3x scale of 390pt
-			Height:    2532, // 3x scale of 844pt
-		},
-		runCLI: func(ctx context.Context, extraEnv []string, args ...string) ([]byte, []byte, error) {
-			return cli.run(ctx, "/fake/argent", extraEnv, args...)
-		},
-		apiKey: func() string { return testAPIKey },
-	}
-
+			return []byte(args[3] + ": 4242\n"), nil, nil
+		}
+		return nil, nil, nil
+	})
+	tgt := newTestTarget(cli)
 	ctx := context.Background()
 
-	// Screenshot valid PNG.
-	gotPNG, err := tgt.Screenshot(ctx)
-	if err != nil {
-		t.Fatalf("Screenshot: %v", err)
+	res, err := tgt.InstallApp(ctx, "/tmp/Example.app")
+	if err != nil || res.BundleID != "com.example.app" {
+		t.Fatalf("InstallApp = %+v, %v", res, err)
 	}
-	if !bytes.HasPrefix(gotPNG, target.PNGMagic) {
-		t.Fatal("Screenshot did not return PNG bytes")
+	lr, err := tgt.Launch(ctx, "com.example.app", "")
+	if err != nil || lr.PID != 4242 {
+		t.Fatalf("Launch = %+v, %v", lr, err)
 	}
-
-	// Screenshot non-PNG stdout rejected.
-	returnBadPNG.Store(true)
-	if _, err := tgt.Screenshot(ctx); err == nil {
-		t.Fatal("expected error for non-PNG screenshot stdout")
+	if _, err := tgt.Launch(ctx, "com.example.missing", ""); !errors.Is(err, target.ErrAppNotInstalled) {
+		t.Fatalf("Launch missing = %v, want ErrAppNotInstalled", err)
 	}
-	returnBadPNG.Store(false)
-
-	// Inspect scales points (390x844) -> device pixels (1170x2532, scale=3).
-	ui, err := tgt.Inspect(ctx)
-	if err != nil {
-		t.Fatalf("Inspect: %v", err)
-	}
-	if ui.Width != 1170 || ui.Height != 2532 || ui.Scale != 3 {
-		t.Fatalf("UI geometry = %dx%d scale=%v, want 1170x2532 scale=3", ui.Width, ui.Height, ui.Scale)
-	}
-	if ui.Root == nil || len(ui.Root.Children) != 3 {
-		t.Fatalf("UI root = %+v", ui.Root)
-	}
-	btn := ui.Root.Children[0]
-	if btn.Class != "Button" || btn.Text != "Sign In" || btn.ID != "signin-btn" || !btn.Clickable {
-		t.Fatalf("button node = %+v", btn)
-	}
-	if btn.Bounds != [4]int{60, 1200, 1110, 1332} || btn.Center != [2]int{585, 1266} {
-		t.Fatalf("button bounds=%v center=%v", btn.Bounds, btn.Center)
-	}
-	pw := ui.Root.Children[1]
-	if !pw.Password || !pw.Focused {
-		t.Fatalf("password field = %+v, want Password=true Focused=true", pw)
-	}
-	sw := ui.Root.Children[2]
-	if !sw.Checkable || !sw.Checked {
-		t.Fatalf("switch node = %+v, want Checkable=true Checked=true", sw)
-	}
-
-	// InstallApp.
-	instRes, err := tgt.InstallApp(ctx, "/tmp/Demo.app")
-	if err != nil {
-		t.Fatalf("InstallApp: %v", err)
-	}
-	if instRes.BundleID != "com.example.demo" {
-		t.Fatalf("InstallApp BundleID = %q, want com.example.demo", instRes.BundleID)
-	}
-
-	// Launch + PID parse.
-	launchRes, err := tgt.Launch(ctx, "com.example.demo", "")
-	if err != nil {
-		t.Fatalf("Launch: %v", err)
-	}
-	if launchRes.PID != 4242 {
-		t.Fatalf("Launch PID = %d, want 4242", launchRes.PID)
-	}
-	launchNotInstalled.Store(true)
-	if _, err := tgt.Launch(ctx, "com.example.demo", ""); !errors.Is(err, target.ErrAppNotInstalled) {
-		t.Fatalf("Launch not installed err = %v, want ErrAppNotInstalled", err)
-	}
-
-	// OpenURL + unhandled mapping + secret URL token redaction.
-	if _, err := tgt.OpenURL(ctx, "https://example.com/auth?secret=topsecret"); err != nil {
+	if _, err := tgt.OpenURL(ctx, "https://example.com/path"); err != nil {
 		t.Fatalf("OpenURL: %v", err)
 	}
-	urlUnhandled.Store(true)
-	_, uerr := tgt.OpenURL(ctx, "myapp://callback?token=do_not_leak")
-	if !errors.Is(uerr, target.ErrNoURLHandler) {
-		t.Fatalf("OpenURL unhandled err = %v, want ErrNoURLHandler", uerr)
-	}
-	if strings.Contains(uerr.Error(), "do_not_leak") {
-		t.Fatalf("OpenURL error leaked query token: %v", uerr)
-	}
-
-	// Terminate.
-	if err := tgt.Terminate(ctx, "com.example.demo"); err != nil {
+	if err := tgt.Terminate(ctx, "com.example.app"); err != nil {
 		t.Fatalf("Terminate: %v", err)
 	}
-}
-
-func TestParseAccessibilityTreeXCTestArray(t *testing.T) {
-	raw := `[
-		{
-			"type": "Application",
-			"title": "Settings",
-			"frame": {"x": 0, "y": 0, "width": 402, "height": 874},
-			"children": [
-				{
-					"AXRole": "AXCell",
-					"AXLabel": "Wi-Fi",
-					"AXUniqueId": "wifi-cell",
-					"AXEnabled": false,
-					"frame": {"x": 16, "y": 100, "width": 370, "height": 44}
-				}
-			]
+	mu.Lock()
+	defer mu.Unlock()
+	want := [][]string{
+		{"simctl", "install", testUDID, "/tmp/Example.app"},
+		{"simctl", "launch", testUDID, "com.example.app"},
+		{"simctl", "launch", testUDID, "com.example.missing"},
+		{"simctl", "openurl", testUDID, "https://example.com/path"},
+		{"simctl", "terminate", testUDID, "com.example.app"},
+	}
+	if len(calls) != len(want) {
+		t.Fatalf("calls = %v", calls)
+	}
+	for i := range want {
+		if !slices.Equal(calls[i], want[i]) {
+			t.Errorf("call %d = %v, want %v", i, calls[i], want[i])
 		}
-	]`
-	ui, err := ParseAccessibilityTree([]byte(raw), 1206, 2622)
-	if err != nil {
-		t.Fatalf("ParseAccessibilityTree: %v", err)
-	}
-	if ui.Scale != 3 || len(ui.Root.Children) != 1 {
-		t.Fatalf("UI = %+v", ui)
-	}
-	cell := ui.Root.Children[0]
-	if cell.Text != "Wi-Fi" || cell.ID != "wifi-cell" || !cell.Clickable || !cell.Disabled {
-		t.Fatalf("cell = %+v", cell)
 	}
 }
 
 func TestInputValidationRejectsUnsafeArgs(t *testing.T) {
-	t.Setenv(EnvAPIKey, testAPIKey)
-
-	var invoked atomic.Bool
-	cli := &fakeCLI{
-		handler: func(_ context.Context, _ string, _ []string, _ ...string) ([]byte, []byte, error) {
-			invoked.Store(true)
-			return nil, nil, errors.New("CLI must not be called for invalid inputs")
-		},
-	}
-
-	p, err := NewProvider(Config{
-		FindCLI: func() string { return "/fake/argent" },
-		RunCLI:  cli.run,
-	})
-	if err != nil {
-		t.Fatalf("NewProvider: %v", err)
-	}
-
+	cli := newFakeCLI(t, nil)
+	tgt := newTestTarget(cli)
 	ctx := context.Background()
-
-	// Unsafe Start requests must fail before invoking CLI.
-	badStarts := []cloud.StartRequest{
-		{Platform: "android"},
-		{Platform: "ios", Model: "--inject"},
-		{Platform: "ios", Model: "iPhone; rm -rf /"},
-		{Platform: "ios", OSVersion: "18.2;id"},
-		{Platform: "ios", DeviceID: "not-a-uuid"},
-		{Platform: "ios", DeviceID: "--flag"},
-		{Platform: "ios", Scope: "../etc/passwd"},
+	if _, err := tgt.Launch(ctx, "x; rm -rf /", ""); err == nil {
+		t.Error("Launch accepted a shell-looking bundle ID")
 	}
-	for _, req := range badStarts {
-		if _, err := p.Start(ctx, req); !errors.Is(err, cloud.ErrBadRequest) {
-			t.Fatalf("Start(%+v) err = %v, want ErrBadRequest", req, err)
-		}
+	if err := tgt.Terminate(ctx, "-flag"); err == nil {
+		t.Error("Terminate accepted a flag as a bundle ID")
 	}
-
-	// Unsafe Catalog scope.
-	if _, err := p.Catalog(ctx, "--flag"); !errors.Is(err, cloud.ErrBadRequest) {
-		t.Fatalf("Catalog('--flag') err = %v, want ErrBadRequest", err)
+	if _, err := tgt.InstallApp(ctx, "-evil"); err == nil {
+		t.Error("InstallApp accepted a flag as a path")
 	}
-
-	// Unsafe Target operations must fail before invoking CLI.
-	badUDIDTarget := &Target{
-		lease: Lease{LeaseID: "lease-1", UDID: "$(whoami)"},
-		runCLI: func(ctx context.Context, extraEnv []string, args ...string) ([]byte, []byte, error) {
-			return cli.run(ctx, "/fake/argent", extraEnv, args...)
-		},
+	bad := newTestTarget(cli)
+	bad.lease.UDID = "not-a-udid"
+	if err := bad.Tap(ctx, 1, 1); err == nil {
+		t.Error("Tap ran on an invalid UDID")
 	}
-	if _, err := badUDIDTarget.Screenshot(ctx); err == nil {
-		t.Fatal("Screenshot with unsafe UDID should fail")
+	if _, err := bad.Screenshot(ctx); err == nil {
+		t.Error("Screenshot ran on an invalid UDID")
 	}
-	if _, err := badUDIDTarget.Inspect(ctx); err == nil {
-		t.Fatal("Inspect with unsafe UDID should fail")
-	}
-
-	goodTarget := &Target{
-		lease: Lease{LeaseID: "lease-1", UDID: testUDID},
-		runCLI: func(ctx context.Context, extraEnv []string, args ...string) ([]byte, []byte, error) {
-			return cli.run(ctx, "/fake/argent", extraEnv, args...)
-		},
-	}
-
-	// Bad bundle IDs & activity on Launch.
-	for _, badApp := range []string{"", "-flag", "com.example;id", "com..example", "com.example/Main"} {
-		if _, err := goodTarget.Launch(ctx, badApp, ""); !errors.Is(err, target.ErrBadLaunchName) {
-			t.Fatalf("Launch(%q) err = %v, want ErrBadLaunchName", badApp, err)
-		}
-	}
-	if _, err := goodTarget.Launch(ctx, "com.example.app", ".MainActivity"); !errors.Is(err, target.ErrBadLaunchName) {
-		t.Fatalf("Launch with activity err = %v, want ErrBadLaunchName", err)
-	}
-
-	// Bad paths on InstallApp.
-	for _, badPath := range []string{"", "-rf", "/tmp/bad\x00.app", "/tmp/bad\n.app"} {
-		if _, err := goodTarget.InstallApp(ctx, badPath); err == nil {
-			t.Fatalf("InstallApp(%q) should fail", badPath)
-		}
-	}
-
-	// Bad URLs on OpenURL.
-	for _, badURL := range []string{"", "not-a-url", "https://example.com/a b", "https://example.com/\n"} {
-		if _, err := goodTarget.OpenURL(ctx, badURL); !errors.Is(err, target.ErrBadURL) {
-			t.Fatalf("OpenURL(%q) err = %v, want ErrBadURL", badURL, err)
-		}
-	}
-
-	// Lease ID & acquire output validation.
-	for _, badLease := range []string{"", "-flag", "lease;rm", "a/../b", "lease id"} {
-		if ValidLeaseID(badLease) {
-			t.Fatalf("ValidLeaseID(%q) = true, want false", badLease)
-		}
-	}
-	if _, err := parseAcquireOutput([]byte(`{"lease_id":"--evil","udid":"`+testUDID+`"}`), cloud.StartRequest{}); err == nil {
-		t.Fatal("parseAcquireOutput should reject evil lease_id")
-	}
-	if _, err := parseAcquireOutput([]byte(`{"lease_id":"lease-ok","udid":"bad-udid"}`), cloud.StartRequest{}); err == nil {
-		t.Fatal("parseAcquireOutput should reject invalid udid")
-	}
-	if _, err := parseAcquireOutput([]byte(`{"lease_id":"lease-ok","udid":"`+testUDID+`","viewer_url":"javascript:alert(1)"}`), cloud.StartRequest{}); err == nil {
-		t.Fatal("parseAcquireOutput should reject javascript: viewer_url")
-	}
-
-	if invoked.Load() {
-		t.Fatal("CLI was invoked despite invalid input")
+	if n := len(cli.snapshot()); n != 0 {
+		t.Fatalf("rejected operations ran the CLI %d times: %v", n, cli.snapshot())
 	}
 }
 
-func TestResolveViewerWSURL(t *testing.T) {
-	cases := []struct {
-		name      string
-		streamURL string
-		viewerURL string
-		want      string
-		wantErr   bool
-	}{
-		{
-			name:      "direct stream URL wins",
-			streamURL: "wss://stream.argent.dev/v1/abc",
-			viewerURL: "https://viewer.argent.dev/abc",
-			want:      "wss://stream.argent.dev/v1/abc",
-		},
-		{
-			name:      "derive wss from https viewer URL",
-			viewerURL: "https://viewer.argent.dev/leases/123",
-			want:      "wss://viewer.argent.dev/leases/123/stream",
-		},
-		{
-			name:      "derive ws from http root URL",
-			viewerURL: "http://viewer.internal:8080",
-			want:      "ws://viewer.internal:8080/stream",
-		},
-		{
-			name:    "empty URLs rejected",
-			wantErr: true,
-		},
-		{
-			name:      "file scheme rejected",
-			streamURL: "file:///etc/passwd",
-			wantErr:   true,
-		},
+// Compares what loupe emits with the installed CLI's own --help. Skipped when
+// the CLI is absent. Only --help is run: no login, no lease, no network.
+func TestEmittedFlagsExistInRealHelp(t *testing.T) {
+	bin := FindCLI("")
+	if bin == "" || filepath.Base(bin) != "argent-cloud" {
+		t.Skip("argent-cloud is not installed")
 	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			got, err := resolveViewerWSURL(tc.streamURL, tc.viewerURL)
-			if tc.wantErr {
-				if err == nil {
-					t.Fatalf("got %q, want error", got)
-				}
-				return
+	help := func(sub ...string) string {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		out, err := exec.CommandContext(ctx, bin, append(sub, "--help")...).CombinedOutput()
+		if err != nil {
+			t.Skipf("%s %s --help: %v", bin, strings.Join(sub, " "), err)
+		}
+		return string(out)
+	}
+	for _, tc := range []struct {
+		sub   []string
+		flags []string
+	}{
+		{[]string{"acquire"}, []string{"--platform", "--timeout", "--json"}},
+		{[]string{"release"}, []string{"--lease"}},
+		{[]string{"status"}, []string{"--json"}},
+		{[]string{"login"}, []string{"--api-key"}},
+		{[]string{"stream-info"}, []string{"--json"}},
+		{[]string{"input", "swipe"}, []string{"--duration-ms"}},
+	} {
+		text := help(tc.sub...)
+		for _, f := range tc.flags {
+			if !strings.Contains(text, f) {
+				t.Errorf("`%s --help` has no %s", strings.Join(tc.sub, " "), f)
 			}
-			if err != nil {
-				t.Fatalf("unexpected err: %v", err)
-			}
-			if got != tc.want {
-				t.Fatalf("got %q, want %q", got, tc.want)
-			}
-		})
+		}
+	}
+	text := help("input")
+	for _, sub := range []string{"tap", "swipe"} {
+		if !strings.Contains(text, sub) {
+			t.Errorf("`input --help` has no %s", sub)
+		}
+	}
+	if acq := help("acquire"); strings.Contains(acq, "--model") || strings.Contains(acq, "--udid") {
+		t.Error("acquire grew selectors: loupe can pass the model again")
 	}
 }

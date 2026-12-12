@@ -1,7 +1,12 @@
 // Package argent implements the Camp 2 custom cloud device provider for
-// Software Mansion's Argent Cloud (argent cloud / sim-remote), exposing remote
-// iOS simulators as first-class loupe targets with live H.264 streaming,
-// input forwarding, accessibility inspection, screenshots, and simctl actions.
+// Software Mansion's Argent Cloud, driven through its `argent-cloud` CLI
+// (also installed as `sim-remote`). It exposes a leased remote iOS simulator
+// as a loupe target with screenshots, taps, swipes and simctl actions.
+//
+// The CLI has no text or key input, no accessibility dump and streams video
+// over MoQ, which loupe has no client for: those surfaces answer with a clear
+// error instead of a guessed command. See docs in the repo for the contract
+// this package was written against (argent-cloud 1.8.0 --help).
 package argent
 
 import (
@@ -30,23 +35,30 @@ const (
 	// It is always passed to subprocesses via Cmd.Env, never argv.
 	EnvAPIKey = "ARGENT_CLOUD_API_KEY"
 
-	// EnvAPIKeyLegacy is the sim-remote binary's name for the same key. It is
-	// read when EnvAPIKey is unset and set alongside it for the child.
+	// EnvAPIKeyLegacy and EnvAPIKeyRouter are the sim-remote and sim-router
+	// names for the same key. They are read when EnvAPIKey is unset and set
+	// alongside it for `login`, so an inherited value of either cannot outrank
+	// the key loupe resolved.
 	EnvAPIKeyLegacy = "SIM_REMOTE_API_KEY"
-
-	// envInputText carries text for headless CLI fallback typing so typed
-	// secrets never appear in argv.
-	envInputText = "ARGENT_INPUT_TEXT"
+	EnvAPIKeyRouter = "SIM_ROUTER_API_KEY"
 )
+
+// envPrefixes are the variable families the CLI reads: ARGENT_CLOUD_URL and
+// ARGENT_CLOUD_API_KEY, plus the SIM_REMOTE_* and SIM_ROUTER_* names it still
+// accepts (SIM_ROUTER_URL points it at another router).
+var envPrefixes = []string{"ARGENT_", "SIM_REMOTE_", "SIM_ROUTER_"}
+
+// keyEnvNames are the variables that carry the API key.
+var keyEnvNames = []string{EnvAPIKey, EnvAPIKeyLegacy, EnvAPIKeyRouter}
 
 // RunCLIFunc executes the argent (or sim-remote) CLI binary with extra
 // environment variables (such as ARGENT_CLOUD_API_KEY) and arguments.
 type RunCLIFunc func(ctx context.Context, bin string, env []string, args ...string) (stdout, stderr []byte, err error)
 
 // cliNames lists the binaries that front Argent Cloud, most specific first:
-// the dedicated cloud CLI, then the generic argent CLI, then the sim-remote
-// binary it grew out of.
-var cliNames = []string{"argent-cloud", "argent", "sim-remote"}
+// argent-cloud, then sim-remote, the name it was released under before.
+// The generic `argent` binary is a different tool and is never used.
+var cliNames = []string{"argent-cloud", "sim-remote"}
 
 // FindCLI locates the Argent Cloud CLI binary. It checks override first,
 // then PATH for each of cliNames in order, then the usual install
@@ -92,10 +104,9 @@ func defaultRunCLI(ctx context.Context, bin string, extraEnv []string, args ...s
 	}
 	cmd := exec.CommandContext(ctx, bin, args...)
 	env := append([]string{"NO_COLOR=1"}, extraEnv...)
-	// A minimal environment: PATH, HOME, proxies, ARGENT_* and SIM_REMOTE_*
-	// (the sim-remote binary's own variables) only, so no other provider's
-	// secrets reach the CLI.
-	cmd.Env = mergeEnv(cloud.ChildEnv([]string{"ARGENT_", "SIM_REMOTE_"}), env)
+	// A minimal environment: PATH, HOME, proxies and the CLI's own variable
+	// families only, so no other provider's secrets reach it.
+	cmd.Env = mergeEnv(cloud.ChildEnv(envPrefixes), env)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -127,7 +138,7 @@ func mergeEnv(base, overrides []string) []string {
 }
 
 func envCreds() cloud.Credentials {
-	for _, name := range []string{EnvAPIKey, EnvAPIKeyLegacy} {
+	for _, name := range keyEnvNames {
 		if key := strings.TrimSpace(os.Getenv(name)); key != "" {
 			return cloud.Credentials{APIKey: key}
 		}
@@ -143,10 +154,9 @@ var (
 	bundleIDRE  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9.-]{0,254}$`)
 	modelRE     = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9 ._()+/-]{0,127}$`)
 	osVersionRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._ -]{0,63}$`)
-	scopeRE     = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$`)
 	bearerRE    = regexp.MustCompile(`(?i)\bBearer\s+\S+`)
-	envKeyRE    = regexp.MustCompile(`(ARGENT_CLOUD_API_KEY|SIM_REMOTE_API_KEY)=\S+`)
-	rawURLRE    = regexp.MustCompile(`(?i)\b(?:https?|wss?)://\S+`)
+	envKeyRE    = regexp.MustCompile(`(ARGENT_CLOUD_API_KEY|SIM_REMOTE_API_KEY|SIM_ROUTER_API_KEY|ARGENT_CLOUD_ID_TOKEN)=\S+`)
+	rawURLRE    = regexp.MustCompile(`(?i)\b[a-z][a-z0-9+.-]*://\S+`)
 )
 
 // ValidUDID reports whether s is a canonical CoreSimulator UUID.
@@ -189,11 +199,6 @@ func ValidOSVersion(s string) bool {
 	return osVersionRE.MatchString(s)
 }
 
-// ValidScope reports whether s is a safe org/project scope selector.
-func ValidScope(s string) bool {
-	return scopeRE.MatchString(s) && !strings.Contains(s, "..")
-}
-
 // ValidAPIKey reports whether key is a syntactically valid API key: non-empty,
 // bounded length, printable non-whitespace ASCII.
 func ValidAPIKey(key string) bool {
@@ -206,20 +211,6 @@ func ValidAPIKey(key string) bool {
 		}
 	}
 	return true
-}
-
-// ValidHTTPOrWSURL checks that u is a valid http, https, ws, or wss URL.
-func ValidHTTPOrWSURL(u string) error {
-	if err := target.CheckURL(u); err != nil {
-		return err
-	}
-	scheme, _ := target.URLParts(u)
-	switch scheme {
-	case "http", "https", "ws", "wss":
-		return nil
-	default:
-		return fmt.Errorf("%w: unsupported scheme %q", target.ErrBadURL, scheme)
-	}
 }
 
 // redactSecrets scrubs API keys, bearer tokens, env assignments, and raw URLs
@@ -274,6 +265,9 @@ func looksLikeAuthError(stderr []byte, err error) bool {
 	for _, needle := range []string{
 		"unauthorized",
 		"not signed in",
+		"not logged in",
+		"log in",
+		"login required",
 		"not authenticated",
 		"authentication required",
 		"missing api key",
@@ -288,9 +282,18 @@ func looksLikeAuthError(stderr []byte, err error) bool {
 	return false
 }
 
-// ParseSimctlCatalog parses standard `simctl list devices available -j` JSON
-// output into a cloud.Catalog containing only available iOS simulators.
-func ParseSimctlCatalog(raw []byte) (cloud.Catalog, error) {
+// simulator is one entry of the remote machine's `simctl list devices -j`.
+type simulator struct {
+	UDID       string
+	Name       string
+	State      string
+	OSVersion  string
+	DeviceType string
+}
+
+// parseSimulators parses `simctl list devices -j` into the available iOS
+// simulators on the leased machine, in a stable order.
+func parseSimulators(raw []byte) ([]simulator, error) {
 	var doc struct {
 		Devices map[string][]struct {
 			UDID         string `json:"udid"`
@@ -302,13 +305,12 @@ func ParseSimctlCatalog(raw []byte) (cloud.Catalog, error) {
 		} `json:"devices"`
 	}
 	if err := json.Unmarshal(raw, &doc); err != nil {
-		return cloud.Catalog{}, fmt.Errorf("parse simctl catalog: %w", err)
+		return nil, fmt.Errorf("parse simctl devices: %w", err)
 	}
 	if doc.Devices == nil {
-		return cloud.Catalog{}, errors.New("parse simctl catalog: missing devices map")
+		return nil, errors.New("parse simctl devices: missing devices map")
 	}
-
-	var models []cloud.CatalogModel
+	var out []simulator
 	for runtime, devs := range doc.Devices {
 		version, ok := parseIOSRuntimeVersion(runtime)
 		if !ok {
@@ -322,43 +324,62 @@ func ParseSimctlCatalog(raw []byte) (cloud.Catalog, error) {
 				continue
 			}
 			name := strings.TrimSpace(d.Name)
-			if name == "" {
+			if name == "" || !ValidUDID(d.UDID) {
 				continue
 			}
-			id := strings.TrimSpace(d.UDID)
-			if id == "" {
-				id = strings.TrimSpace(d.DeviceType)
-			}
-			form := inferForm(name, d.DeviceType)
-			models = append(models, cloud.CatalogModel{
-				ID:         id,
-				Model:      name,
-				Platform:   "ios",
-				OSVersion:  version,
-				Form:       form,
-				RealDevice: false,
-				Available:  true,
-			})
+			out = append(out, simulator{UDID: d.UDID, Name: name, State: d.State, OSVersion: version, DeviceType: d.DeviceType})
 		}
 	}
-
-	sort.Slice(models, func(i, j int) bool {
-		if models[i].OSVersion != models[j].OSVersion {
-			return models[i].OSVersion > models[j].OSVersion
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].OSVersion != out[j].OSVersion {
+			return out[i].OSVersion > out[j].OSVersion
 		}
-		if models[i].Model != models[j].Model {
-			return models[i].Model < models[j].Model
+		if out[i].Name != out[j].Name {
+			return out[i].Name < out[j].Name
 		}
-		return models[i].ID < models[j].ID
+		return out[i].UDID < out[j].UDID
 	})
+	return out, nil
+}
 
-	if models == nil {
-		models = []cloud.CatalogModel{}
+// pickSimulator chooses the simulator on the leased machine that matches the
+// request. acquire takes no selectors, so model, OS and UDID are matched here,
+// after the lease. With no selector a booted simulator wins, then an iPhone.
+func pickSimulator(sims []simulator, model, osVersion, udid string) (simulator, error) {
+	osWant := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(osVersion), "iOS"))
+	var match []simulator
+	for _, s := range sims {
+		if udid != "" && !strings.EqualFold(s.UDID, udid) {
+			continue
+		}
+		if model != "" && !strings.EqualFold(s.Name, model) {
+			continue
+		}
+		if osWant != "" && s.OSVersion != osWant && !strings.HasPrefix(s.OSVersion, osWant+".") {
+			continue
+		}
+		match = append(match, s)
 	}
-	return cloud.Catalog{
-		Platforms: map[string][]cloud.CatalogModel{"ios": models},
-		Models:    models,
-	}, nil
+	if len(match) == 0 {
+		return simulator{}, errors.New("no simulator on the leased machine matches the requested model, OS version or UDID")
+	}
+	rank := func(s simulator) int {
+		r := 0
+		if s.State == "Booted" {
+			r += 2
+		}
+		if inferForm(s.Name, s.DeviceType) == "phone" {
+			r++
+		}
+		return r
+	}
+	best := match[0]
+	for _, s := range match[1:] {
+		if rank(s) > rank(best) {
+			best = s
+		}
+	}
+	return best, nil
 }
 
 // parseIOSRuntimeVersion extracts an iOS version from either a CoreSimulator

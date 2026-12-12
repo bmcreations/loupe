@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -21,6 +22,12 @@ const (
 	callTimeout    = 45 * time.Second
 	watchInterval  = 5 * time.Second
 	maxBackoff     = 5 * time.Minute
+	// keepaliveEvery is how often loupe pings the CLI daemon while a lease is
+	// active, so the daemon's idle timeout does not release the machine.
+	keepaliveEvery = time.Minute
+	// anyModel is the one catalog entry: acquire takes no model, so the
+	// simulator is whatever the leased machine offers.
+	anyModel = "Any iOS simulator"
 )
 
 // Config configures an Argent Cloud provider.
@@ -33,9 +40,8 @@ type Config struct {
 	Trace      func(map[string]any)
 
 	// Optional test hooks. When nil, production defaults are used.
-	RunCLI     RunCLIFunc
-	DialStream StreamDialer
-	Now        func() time.Time
+	RunCLI RunCLIFunc
+	Now    func() time.Time
 }
 
 type leaseItem struct {
@@ -51,7 +57,6 @@ type leaseItem struct {
 	EndedAt   time.Time `json:"endedAt,omitempty"`
 	ReqModel  string    `json:"reqModel,omitempty"`
 	ReqOS     string    `json:"reqOS,omitempty"`
-	ReqScope  string    `json:"reqScope,omitempty"`
 }
 
 // Provider implements cloud.Provider and cloud.Authenticator for Software
@@ -64,7 +69,6 @@ type Provider struct {
 	unregister func(id, reason string)
 	trace      func(map[string]any)
 	runCLI     RunCLIFunc
-	dialStream StreamDialer
 	now        func() time.Time
 
 	mu        sync.Mutex
@@ -73,6 +77,8 @@ type Provider struct {
 	stopping  map[string]bool
 	starting  sync.WaitGroup
 	releasing sync.WaitGroup
+	// lastKeepalive is when the watcher last pinged the CLI daemon.
+	lastKeepalive time.Time
 	// relAt/relWait back off release retries for Stopping leases.
 	relAt   map[string]time.Time
 	relWait map[string]time.Duration
@@ -105,10 +111,6 @@ func NewProvider(cfg Config) (*Provider, error) {
 	if runFn == nil {
 		runFn = defaultRunCLI
 	}
-	dialFn := cfg.DialStream
-	if dialFn == nil {
-		dialFn = DialWebSocketStream
-	}
 	nowFn := cfg.Now
 	if nowFn == nil {
 		nowFn = time.Now
@@ -122,7 +124,6 @@ func NewProvider(cfg Config) (*Provider, error) {
 		unregister: cfg.Unregister,
 		trace:      cfg.Trace,
 		runCLI:     runFn,
-		dialStream: dialFn,
 		now:        nowFn,
 		targets:    map[string]*Target{},
 		stopping:   map[string]bool{},
@@ -199,20 +200,30 @@ func (p *Provider) apiKey() string {
 	return creds.APIKey
 }
 
+// execCLI runs the CLI with the inherited environment only. The API key is not
+// added here: the CLI keeps its login in a background daemon, and only `login`
+// receives the key (see loginWithKey).
 func (p *Provider) execCLI(ctx context.Context, extraEnv []string, args ...string) ([]byte, []byte, error) {
 	bin := p.findCLI()
 	if bin == "" {
 		return nil, nil, cloud.ErrNotInstalled
 	}
-	env := make([]string, 0, len(extraEnv)+2)
-	if key := p.apiKey(); key != "" {
-		// Both names: the argent binaries read the first, sim-remote the
-		// second, and an inherited value of either must not outrank the key
-		// loupe resolved.
-		env = append(env, EnvAPIKey+"="+key, EnvAPIKeyLegacy+"="+key)
+	return p.runCLI(ctx, bin, extraEnv, args...)
+}
+
+// loginWithKey runs `login --api-key` with the key in the environment, never
+// argv. Every name the CLI reads is set, so an inherited value of any of them
+// cannot outrank the key loupe resolved.
+func (p *Provider) loginWithKey(ctx context.Context, key string) error {
+	env := make([]string, 0, len(keyEnvNames))
+	for _, name := range keyEnvNames {
+		env = append(env, name+"="+key)
 	}
-	env = append(env, extraEnv...)
-	return p.runCLI(ctx, bin, env, args...)
+	_, stderr, err := p.execCLI(ctx, env, "login", "--api-key")
+	if err != nil {
+		return cliError("login", stderr, err, key)
+	}
+	return nil
 }
 
 // Meta implements cloud.Provider.
@@ -236,9 +247,6 @@ func (p *Provider) Account(ctx context.Context) cloud.AccountStatus {
 	if creds.APIKey != "" {
 		acct.SignedIn = true
 		acct.AuthMethod = src
-		if creds.Scope != "" {
-			acct.Scopes = []string{creds.Scope}
-		}
 	}
 	if bin == "" {
 		return acct
@@ -267,28 +275,71 @@ func (p *Provider) Account(ctx context.Context) cloud.AccountStatus {
 }
 
 type cliAuthInfo struct {
-	Authenticated bool   `json:"authenticated"`
-	SignedIn      bool   `json:"signedIn"`
-	SignedInSnake bool   `json:"signed_in"`
-	Email         string `json:"email"`
-	Org           string `json:"org"`
+	Email string
+	Org   string
 }
 
+// statusLoggedInKeys are the booleans `status --json` may use for the login
+// state; statusLoginKeys are the fields that hold an identity when it does
+// not. The shape of `status --json` is not documented, so both lists are
+// tolerant and unverified against a live account.
+var (
+	statusLoggedInKeys = []string{"logged_in", "loggedIn", "authenticated", "signed_in", "signedIn"}
+	statusLoginKeys    = []string{"login", "user", "account", "email"}
+)
+
+// parseStatusLogin reads `status --json`: whether the CLI holds a login, and
+// the email or org when it reports them. An explicit false wins; output with
+// none of the known fields counts as not logged in.
+func parseStatusLogin(out []byte) (cliAuthInfo, bool) {
+	var doc map[string]any
+	if err := json.Unmarshal(out, &doc); err != nil {
+		return cliAuthInfo{}, false
+	}
+	info := cliAuthInfo{}
+	for _, k := range []string{"email", "user_email"} {
+		if v, ok := doc[k].(string); ok && v != "" {
+			info.Email = v
+		}
+	}
+	if v, ok := doc["org"].(string); ok {
+		info.Org = v
+	}
+	for _, k := range statusLoggedInKeys {
+		if v, ok := doc[k].(bool); ok {
+			return info, v
+		}
+	}
+	for _, k := range statusLoginKeys {
+		switch v := doc[k].(type) {
+		case string:
+			if v != "" {
+				if info.Email == "" && k == "email" {
+					info.Email = v
+				}
+				return info, true
+			}
+		case map[string]any:
+			if len(v) > 0 {
+				if e, ok := v["email"].(string); ok && info.Email == "" {
+					info.Email = e
+				}
+				return info, true
+			}
+		}
+	}
+	return info, false
+}
+
+// checkCLIAuth asks the CLI whether it already holds a login (`status --json`).
 func (p *Provider) checkCLIAuth(ctx context.Context, bin string) (cliAuthInfo, bool) {
 	actx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	out, _, err := p.runCLI(actx, bin, nil, "cloud", "auth", "status", "--json")
+	out, _, err := p.runCLI(actx, bin, nil, "status", "--json")
 	if err != nil {
 		return cliAuthInfo{}, false
 	}
-	var info cliAuthInfo
-	if err := json.Unmarshal(out, &info); err != nil {
-		return cliAuthInfo{}, false
-	}
-	if info.Authenticated || info.SignedIn || info.SignedInSnake {
-		return info, true
-	}
-	return cliAuthInfo{}, false
+	return parseStatusLogin(out)
 }
 
 // SignIn implements cloud.Authenticator. It validates and stores req.APIKey in
@@ -298,9 +349,8 @@ func (p *Provider) SignIn(ctx context.Context, req cloud.SignInRequest) (int, cl
 	if !ValidAPIKey(key) {
 		return 0, cloud.AccountStatus{}, fmt.Errorf("%w: valid apiKey is required", cloud.ErrBadRequest)
 	}
-	scope := strings.TrimSpace(req.Scope)
-	if scope != "" && !ValidScope(scope) {
-		return 0, cloud.AccountStatus{}, fmt.Errorf("%w: invalid scope", cloud.ErrBadRequest)
+	if strings.TrimSpace(req.Scope) != "" {
+		return 0, cloud.AccountStatus{}, fmt.Errorf("%w: Argent Cloud has no scopes", cloud.ErrBadRequest)
 	}
 	if p.creds == nil {
 		return 0, cloud.AccountStatus{}, fmt.Errorf("%w: credential store unavailable", cloud.ErrUpstream)
@@ -309,7 +359,7 @@ func (p *Provider) SignIn(ctx context.Context, req cloud.SignInRequest) (int, cl
 		return 0, cloud.AccountStatus{}, err
 	}
 	defer p.endAccountChange()
-	if err := p.creds.Set(ProviderID, cloud.Credentials{APIKey: key, Scope: scope}); err != nil {
+	if err := p.creds.Set(ProviderID, cloud.Credentials{APIKey: key}); err != nil {
 		return 0, cloud.AccountStatus{}, fmt.Errorf("%w: save credentials: %v", cloud.ErrUpstream, err)
 	}
 	p.record(map[string]any{"op": "sign-in", "authMethod": "stored"})
@@ -365,11 +415,14 @@ func (p *Provider) SignOut(ctx context.Context) (cloud.AccountStatus, error) {
 	return p.Account(ctx), nil
 }
 
-// Catalog implements cloud.Provider by listing available remote iOS simulators
-// via `argent cloud simctl list devices available -j`.
+// Catalog implements cloud.Provider. argent-cloud has no catalog for iOS:
+// `configs` lists Android presets only, and an iOS lease is a machine whose
+// simulators are known only after acquire. The catalog is therefore one entry
+// that stands for "whatever the machine offers"; Start treats it as no
+// selector.
 func (p *Provider) Catalog(ctx context.Context, scope string) (cloud.Catalog, error) {
-	if scope != "" && !ValidScope(scope) {
-		return cloud.Catalog{}, fmt.Errorf("%w: invalid scope", cloud.ErrBadRequest)
+	if scope != "" {
+		return cloud.Catalog{}, fmt.Errorf("%w: Argent Cloud has no scopes", cloud.ErrBadRequest)
 	}
 	bin := p.findCLI()
 	if bin == "" {
@@ -381,18 +434,11 @@ func (p *Provider) Catalog(ctx context.Context, scope string) (cloud.Catalog, er
 			return cloud.Catalog{}, cloud.ErrNotSignedIn
 		}
 	}
-	out, stderr, err := p.execCLI(ctx, nil, "cloud", "simctl", "list", "devices", "available", "-j")
-	if err != nil {
-		if looksLikeAuthError(stderr, err) {
-			return cloud.Catalog{}, fmt.Errorf("%w: %v", cloud.ErrNotSignedIn, cliError("cloud simctl list", stderr, err, creds.APIKey))
-		}
-		return cloud.Catalog{}, fmt.Errorf("%w: %v", cloud.ErrUpstream, cliError("cloud simctl list", stderr, err, creds.APIKey))
-	}
-	cat, err := ParseSimctlCatalog(out)
-	if err != nil {
-		return cloud.Catalog{}, fmt.Errorf("%w: %v", cloud.ErrUpstream, err)
-	}
-	return cat, nil
+	m := cloud.CatalogModel{ID: "any", Model: anyModel, Platform: "ios", Form: "phone", Available: true}
+	return cloud.Catalog{
+		Platforms: map[string][]cloud.CatalogModel{"ios": {m}},
+		Models:    []cloud.CatalogModel{m},
+	}, nil
 }
 
 // Sessions implements cloud.Provider.
@@ -424,12 +470,10 @@ func (p *Provider) snapshotLocked() []cloud.Session {
 			Platform:  "ios",
 			Model:     model,
 			OSVersion: osVer,
-			Scope:     it.ReqScope,
 			State:     it.State,
 			Reason:    it.Reason,
 			Error:     it.Error,
 			StopError: it.StopError,
-			ViewerURL: it.Lease.ViewerURL,
 			StartedAt: it.StartedAt,
 		}
 		if !it.Lease.ExpiresAt.IsZero() {
@@ -462,8 +506,11 @@ func (p *Provider) Start(ctx context.Context, req cloud.StartRequest) (cloud.Sta
 	if req.DeviceID != "" && !ValidUDID(req.DeviceID) {
 		return cloud.StartResponse{}, fmt.Errorf("%w: invalid deviceId UDID", cloud.ErrBadRequest)
 	}
-	if req.Scope != "" && !ValidScope(req.Scope) {
-		return cloud.StartResponse{}, fmt.Errorf("%w: invalid scope", cloud.ErrBadRequest)
+	if req.Scope != "" {
+		return cloud.StartResponse{}, fmt.Errorf("%w: Argent Cloud has no scopes", cloud.ErrBadRequest)
+	}
+	if req.Model == anyModel {
+		req.Model = ""
 	}
 
 	bin := p.findCLI()
@@ -508,7 +555,6 @@ func (p *Provider) Start(ctx context.Context, req cloud.StartRequest) (cloud.Sta
 		StartedAt: p.now().UTC(),
 		ReqModel:  req.Model,
 		ReqOS:     req.OSVersion,
-		ReqScope:  req.Scope,
 	}
 	p.items = append(p.items, it)
 	if err := p.saveLocked(); err != nil {
@@ -524,30 +570,30 @@ func (p *Provider) Start(ctx context.Context, req cloud.StartRequest) (cloud.Sta
 	return cloud.StartResponse{Key: key}, nil
 }
 
-type acquireOutput struct {
-	LeaseID    string  `json:"lease_id"`
-	LeaseIDAlt string  `json:"leaseId"`
-	SessionID  string  `json:"session_id"`
-	ID         string  `json:"id"`
-	UDID       string  `json:"udid"`
-	DeviceUDID string  `json:"device_udid"`
-	Model      string  `json:"model"`
-	DeviceName string  `json:"device_name"`
-	OSVersion  string  `json:"os_version"`
-	OSVerAlt   string  `json:"osVersion"`
-	ViewerURL  string  `json:"viewer_url"`
-	ViewerAlt  string  `json:"viewerUrl"`
-	StreamURL  string  `json:"stream_url"`
-	StreamAlt  string  `json:"streamUrl"`
-	ExpiresAt  string  `json:"expires_at"`
-	ExpiresAlt string  `json:"expiresAt"`
-	Width      int     `json:"width"`
-	Height     int     `json:"height"`
-	Scale      float64 `json:"scale"`
+// The key names `acquire --json` is read with. The output shape is not
+// documented and was not captured from a live account, so each field accepts
+// the spellings seen elsewhere in the CLI; all of them live here.
+var (
+	acquireLeaseKeys   = []string{"lease_id", "leaseId", "lease", "session_id", "id"}
+	acquireUDIDKeys    = []string{"udid", "device_udid", "deviceUdid", "simulator_udid"}
+	acquireModelKeys   = []string{"model", "device_name", "deviceName", "name"}
+	acquireOSKeys      = []string{"os_version", "osVersion"}
+	acquireExpiresKeys = []string{"expires_at", "expiresAt"}
+)
+
+// jsonString returns the first of names that holds a non-empty string.
+func jsonString(fields map[string]json.RawMessage, names []string) string {
+	for _, name := range names {
+		var v string
+		if json.Unmarshal(fields[name], &v) == nil && v != "" {
+			return v
+		}
+	}
+	return ""
 }
 
 // acquireLeaseID reads the lease ID out of acquire output on its own, before
-// any other field is decoded: a wrongly typed width or scale must not hide a
+// any other field is decoded: a wrongly typed field elsewhere must not hide a
 // lease that already exists and bills. Fields that are not strings are
 // skipped. It returns "" when raw is not a JSON object or holds no valid ID.
 func acquireLeaseID(raw []byte) string {
@@ -555,7 +601,7 @@ func acquireLeaseID(raw []byte) string {
 	if err := json.Unmarshal(raw, &fields); err != nil {
 		return ""
 	}
-	for _, name := range []string{"lease_id", "leaseId", "session_id", "id"} {
+	for _, name := range acquireLeaseKeys {
 		var id string
 		if json.Unmarshal(fields[name], &id) == nil && ValidLeaseID(id) {
 			return id
@@ -564,62 +610,86 @@ func acquireLeaseID(raw []byte) string {
 	return ""
 }
 
-// parseAcquireOutput decodes `cloud acquire --json`. The returned Lease
-// carries at least the lease ID whenever the output held a valid one, even
-// with a non-nil error, so the caller can release it.
-func parseAcquireOutput(raw []byte, req cloud.StartRequest) (Lease, error) {
+// parseAcquireOutput decodes `acquire --json`. The returned Lease carries at
+// least the lease ID whenever the output held a valid one, even with a non-nil
+// error, so the caller can release it. The UDID may be empty: an iOS lease is
+// a machine, and the simulator is chosen from `simctl list devices` after.
+func parseAcquireOutput(raw []byte) (Lease, error) {
 	leaseID := acquireLeaseID(raw)
-	// From here on the lease exists remotely: a later decoding or validation
-	// error still returns its ID so the caller can release it.
-	held := Lease{LeaseID: leaseID}
-	var out acquireOutput
-	if err := json.Unmarshal(raw, &out); err != nil {
-		if leaseID == "" {
-			return Lease{}, fmt.Errorf("parse acquire output: %w", err)
-		}
-		return held, fmt.Errorf("parse acquire output: %w", err)
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return Lease{}, fmt.Errorf("parse acquire output: %w", err)
 	}
 	if leaseID == "" {
-		bad := firstNonEmpty(out.LeaseID, out.LeaseIDAlt, out.SessionID, out.ID)
-		return Lease{}, fmt.Errorf("argent acquire: invalid or missing lease ID %q", bad)
+		return Lease{}, fmt.Errorf("argent acquire: invalid or missing lease ID %q", jsonString(fields, acquireLeaseKeys))
 	}
-	udid := firstNonEmpty(out.UDID, out.DeviceUDID, req.DeviceID)
+	// From here on the lease exists remotely: a later validation error still
+	// returns its ID so the caller can release it.
+	held := Lease{LeaseID: leaseID}
+	udid := jsonString(fields, acquireUDIDKeys)
 	if udid != "" && !ValidUDID(udid) {
 		return held, fmt.Errorf("argent acquire: invalid UDID")
 	}
-	viewerURL := firstNonEmpty(out.ViewerURL, out.ViewerAlt)
-	if viewerURL != "" {
-		if err := ValidHTTPOrWSURL(viewerURL); err != nil {
-			return held, fmt.Errorf("argent acquire: invalid viewer URL")
-		}
-	}
-	streamURL := firstNonEmpty(out.StreamURL, out.StreamAlt)
-	if streamURL != "" {
-		if err := ValidHTTPOrWSURL(streamURL); err != nil {
-			return held, fmt.Errorf("argent acquire: invalid stream URL")
-		}
-	}
 	var expiresAt time.Time
-	if expStr := firstNonEmpty(out.ExpiresAt, out.ExpiresAlt); expStr != "" {
-		if t, err := time.Parse(time.RFC3339, expStr); err == nil {
+	if exp := jsonString(fields, acquireExpiresKeys); exp != "" {
+		if t, err := time.Parse(time.RFC3339, exp); err == nil {
 			expiresAt = t.UTC()
 		}
 	}
-	model := firstNonEmpty(out.Model, out.DeviceName, req.Model)
-	osVer := firstNonEmpty(out.OSVersion, out.OSVerAlt, req.OSVersion)
-
 	return Lease{
 		LeaseID:   leaseID,
 		UDID:      udid,
-		Model:     model,
-		OSVersion: osVer,
-		ViewerURL: viewerURL,
-		StreamURL: streamURL,
+		Model:     jsonString(fields, acquireModelKeys),
+		OSVersion: jsonString(fields, acquireOSKeys),
 		ExpiresAt: expiresAt,
-		Width:     out.Width,
-		Height:    out.Height,
-		Scale:     out.Scale,
 	}, nil
+}
+
+// acquireArgs are the arguments for an iOS lease. The CLI's own wait is kept
+// shorter than loupe's context so a timeout surfaces as the CLI's message.
+func acquireArgs() []string {
+	secs := int((acquireTimeout - 10*time.Second) / time.Second)
+	return []string{"acquire", "--platform", "ios", "--json", "--timeout", strconv.Itoa(secs)}
+}
+
+// ensureLogin makes the CLI daemon hold a login before acquire: acquire needs
+// one, and the daemon forgets it when it idles out or restarts. With no stored
+// key the CLI's own login is relied on, as Start already checked.
+func (p *Provider) ensureLogin(ctx context.Context) error {
+	key := p.apiKey()
+	if key == "" {
+		return nil
+	}
+	if _, ok := p.checkCLIAuth(ctx, p.findCLI()); ok {
+		return nil
+	}
+	return p.loginWithKey(ctx, key)
+}
+
+// selectSimulator picks the simulator on the leased machine that matches req
+// and returns the lease updated with it.
+func (p *Provider) selectSimulator(ctx context.Context, lease Lease, req cloud.StartRequest) (Lease, error) {
+	if lease.UDID != "" && req.Model == "" && req.OSVersion == "" && req.DeviceID == "" {
+		return lease, nil
+	}
+	out, stderr, err := p.execCLI(ctx, nil, "simctl", "list", "devices", "-j")
+	if err != nil {
+		return lease, cliError("simctl list devices", stderr, err, p.apiKey())
+	}
+	sims, err := parseSimulators(out)
+	if err != nil {
+		return lease, err
+	}
+	want := req.DeviceID
+	if want == "" && req.Model == "" && req.OSVersion == "" {
+		want = lease.UDID
+	}
+	sim, err := pickSimulator(sims, req.Model, req.OSVersion, want)
+	if err != nil {
+		return lease, err
+	}
+	lease.UDID, lease.Model, lease.OSVersion = sim.UDID, sim.Name, sim.OSVersion
+	return lease, nil
 }
 
 func (p *Provider) runStart(key string, req cloud.StartRequest) {
@@ -632,27 +702,17 @@ func (p *Provider) runStart(key string, req cloud.StartRequest) {
 	ctx, cancel := context.WithTimeout(base, acquireTimeout)
 	defer cancel()
 
-	args := []string{"cloud", "acquire", "--platform", "ios", "--json"}
-	if req.Model != "" {
-		args = append(args, "--model", req.Model)
+	if err := p.ensureLogin(ctx); err != nil {
+		p.failStart(key, err.Error())
+		return
 	}
-	if req.OSVersion != "" {
-		args = append(args, "--os-version", req.OSVersion)
-	}
-	if req.DeviceID != "" {
-		args = append(args, "--udid", req.DeviceID)
-	}
-	if req.Scope != "" {
-		args = append(args, "--scope", req.Scope)
-	}
-
-	raw, stderr, err := p.execCLI(ctx, nil, args...)
+	raw, stderr, err := p.execCLI(ctx, nil, acquireArgs()...)
 	if err != nil {
-		msg := cliError("cloud acquire", stderr, err, p.apiKey()).Error()
+		msg := cliError("acquire", stderr, err, p.apiKey()).Error()
 		p.failStart(key, msg)
 		return
 	}
-	lease, err := parseAcquireOutput(raw, req)
+	lease, err := parseAcquireOutput(raw)
 	if err != nil {
 		msg := redactSecrets(err.Error(), p.apiKey())
 		if lease.LeaseID == "" {
@@ -686,13 +746,28 @@ func (p *Provider) runStart(key string, req cloud.StartRequest) {
 		return
 	}
 
-	// Wait for the remote simulator to finish booting if a UDID was returned.
+	// The lease is a machine: pick the simulator on it, then boot and wait.
+	picked, perr := p.selectSimulator(ctx, lease, req)
+	if perr != nil {
+		msg := redactSecrets(perr.Error(), p.apiKey())
+		p.record(map[string]any{"op": "select-failed", "key": key, "err": msg})
+		p.releaseFailedStart(key, lease, msg)
+		return
+	}
+	lease = picked
+	p.mu.Lock()
+	if it := p.findLocked(key); it != nil {
+		it.Lease = lease
+		_ = p.saveLocked()
+	}
+	p.mu.Unlock()
+
 	if lease.UDID != "" {
 		bctx, bcancel := context.WithTimeout(ctx, bootTimeout)
-		_, bstderr, berr := p.execCLI(bctx, nil, "cloud", "simctl", "bootstatus", lease.UDID, "-b")
+		_, bstderr, berr := p.execCLI(bctx, nil, "simctl", "bootstatus", lease.UDID, "-b")
 		bcancel()
 		if berr != nil {
-			msg := cliError("cloud simctl bootstatus", bstderr, berr, p.apiKey()).Error()
+			msg := cliError("simctl bootstatus", bstderr, berr, p.apiKey()).Error()
 			p.record(map[string]any{"op": "boot-failed", "key": key, "err": msg})
 			p.releaseFailedStart(key, lease, msg)
 			return
@@ -700,12 +775,11 @@ func (p *Provider) runStart(key string, req cloud.StartRequest) {
 	}
 
 	tgt := &Target{
-		lease:      lease,
-		runCLI:     p.execCLI,
-		apiKey:     p.apiKey,
-		dialStream: p.dialStream,
-		trace:      p.trace,
-		now:        p.now,
+		lease:  lease,
+		runCLI: p.execCLI,
+		apiKey: p.apiKey,
+		trace:  p.trace,
+		now:    p.now,
 	}
 
 	p.mu.Lock()
@@ -736,7 +810,7 @@ func (p *Provider) runStart(key string, req cloud.StartRequest) {
 	owned := p.targets[key] == tgt
 	p.mu.Unlock()
 	if !owned {
-		tgt.closeAllStreams()
+		tgt.markClosed()
 		if p.unregister != nil {
 			p.unregister(tgt.ID(), "shutDown")
 		}
@@ -797,7 +871,7 @@ func (p *Provider) pruneFailedLocked() {
 }
 
 // Stop implements cloud.Provider, releasing the Argent Cloud lease via
-// `argent cloud release <leaseID>` and unregistering the target with "shutDown".
+// `argent-cloud release --lease <leaseID>` and unregistering the target with "shutDown".
 func (p *Provider) Stop(ctx context.Context, keyOrTarget string) ([]cloud.Session, error) {
 	if keyOrTarget == "" {
 		return nil, fmt.Errorf("%w: key or target is required", cloud.ErrBadRequest)
@@ -925,7 +999,7 @@ func (p *Provider) releaseClaimed(ctx context.Context, key string) error {
 	p.mu.Unlock()
 
 	if tgt != nil {
-		tgt.closeAllStreams()
+		tgt.markClosed()
 	}
 	if targetID != "" && p.unregister != nil {
 		p.unregister(targetID, "shutDown")
@@ -937,10 +1011,10 @@ func (p *Provider) releaseClaimed(ctx context.Context, key string) error {
 			relErr = fmt.Errorf("argent release: invalid lease ID %q", leaseID)
 		} else {
 			cctx, cancel := context.WithTimeout(ctx, callTimeout)
-			_, stderr, err := p.execCLI(cctx, nil, "cloud", "release", leaseID)
+			_, stderr, err := p.execCLI(cctx, nil, "release", "--lease", leaseID)
 			cancel()
 			if err != nil {
-				relErr = cliError("cloud release", stderr, err, p.apiKey())
+				relErr = cliError("release", stderr, err, p.apiKey())
 			}
 		}
 	}
@@ -986,8 +1060,6 @@ func (p *Provider) Decorations() []cloud.TargetDecoration {
 			Provider:  ProviderID,
 			Key:       it.Key,
 			SessionID: it.Lease.LeaseID,
-			ViewerURL: it.Lease.ViewerURL,
-			Scope:     it.ReqScope,
 		}
 		if !it.Lease.ExpiresAt.IsZero() {
 			info.ExpiresAt = it.Lease.ExpiresAt.UTC().Format(time.RFC3339)
@@ -1040,6 +1112,7 @@ func (p *Provider) Watch(ctx context.Context) {
 func (p *Provider) tick(ctx context.Context) {
 	now := p.now()
 	var toRelease []string
+	keepalive := false
 
 	p.mu.Lock()
 	if p.closing {
@@ -1053,6 +1126,7 @@ func (p *Provider) tick(ctx context.Context) {
 				toRelease = append(toRelease, it.Key)
 			}
 		case cloud.StateActive:
+			keepalive = true
 			if !it.Lease.ExpiresAt.IsZero() && now.After(it.Lease.ExpiresAt) {
 				it.State = cloud.StateStopping
 				it.Reason = "expired"
@@ -1061,10 +1135,29 @@ func (p *Provider) tick(ctx context.Context) {
 			}
 		}
 	}
+	if keepalive && now.Sub(p.lastKeepalive) >= keepaliveEvery {
+		p.lastKeepalive = now
+	} else {
+		keepalive = false
+	}
 	p.mu.Unlock()
 
 	for _, key := range toRelease {
 		go p.releaseItem(ctx, key)
+	}
+	if keepalive {
+		go p.pingDaemon(ctx)
+	}
+}
+
+// pingDaemon sends a bare `keepalive`, which pings the CLI daemon once, so its
+// idle timeout does not release a machine loupe still drives. Whether a bare
+// ping is enough was not checked against a live lease.
+func (p *Provider) pingDaemon(ctx context.Context) {
+	cctx, cancel := context.WithTimeout(ctx, callTimeout)
+	defer cancel()
+	if _, stderr, err := p.execCLI(cctx, nil, "keepalive"); err != nil {
+		p.record(map[string]any{"op": "keepalive-failed", "err": cliError("keepalive", stderr, err, p.apiKey()).Error()})
 	}
 }
 

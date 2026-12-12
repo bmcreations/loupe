@@ -7,9 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"image/png"
-	"math"
+	"os"
 	"os/exec"
-	"slices"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -18,33 +18,31 @@ import (
 	"github.com/bmcreations/loupe/internal/target"
 )
 
-// Lease describes one acquired Argent Cloud remote iOS simulator slot.
+// Lease describes one acquired Argent Cloud lease: an iOS machine and the
+// simulator on it that loupe drives.
 type Lease struct {
 	LeaseID   string    `json:"leaseId"`
 	UDID      string    `json:"udid,omitempty"`
 	Model     string    `json:"model,omitempty"`
 	OSVersion string    `json:"osVersion,omitempty"`
-	ViewerURL string    `json:"viewerUrl,omitempty"`
-	StreamURL string    `json:"streamUrl,omitempty"`
 	ExpiresAt time.Time `json:"expiresAt,omitempty"`
-	Width     int       `json:"width,omitempty"`
-	Height    int       `json:"height,omitempty"`
-	Scale     float64   `json:"scale,omitempty"`
 }
 
 // Target is one leased Argent Cloud iOS simulator exposed as a loupe target.
+// Every operation goes through the argent-cloud CLI.
 type Target struct {
-	lease      Lease
-	runCLI     func(ctx context.Context, extraEnv []string, args ...string) ([]byte, []byte, error)
-	apiKey     func() string
-	dialStream StreamDialer
-	trace      func(map[string]any)
-	now        func() time.Time
+	lease  Lease
+	runCLI func(ctx context.Context, extraEnv []string, args ...string) ([]byte, []byte, error)
+	apiKey func() string
+	trace  func(map[string]any)
+	now    func() time.Time
 
-	mu      sync.Mutex
-	streams []*argentStream
+	mu sync.Mutex
 	// closed is set once the lease is released: no stream opens after that.
 	closed bool
+	// width and height are the simulator's pixel size, read from a screenshot.
+	// The CLI takes tap and swipe coordinates as fractions of it.
+	width, height int
 }
 
 var (
@@ -53,7 +51,6 @@ var (
 	_ target.Actuator      = (*Target)(nil)
 	_ target.ScreenSizer   = (*Target)(nil)
 	_ target.Screenshotter = (*Target)(nil)
-	_ target.Inspector     = (*Target)(nil)
 	_ target.AppInstaller  = (*Target)(nil)
 	_ target.Launcher      = (*Target)(nil)
 	_ target.URLOpener     = (*Target)(nil)
@@ -87,79 +84,31 @@ func (t *Target) Describe(_ context.Context) (target.Description, error) {
 	}, nil
 }
 
-// Open implements target.Target, opening a live H.264 ViewerStream to the
-// remote Argent Cloud iOS simulator.
-//
-// Open never closes a stream opened earlier. An adaptive-bitrate relaunch
-// opens the next stream while the current one still feeds viewers, and the
-// session closes the old one itself once the swap is committed; closing it
-// here would end the session's frame pump before there is anything to swap
-// to. Input follows the newest stream, so it moves over on its own.
-func (t *Target) Open(ctx context.Context, opts target.Options) (target.Stream, error) {
-	dial := t.dialStream
-	if dial == nil {
-		dial = DialWebSocketStream
-	}
-	var key string
-	if t.apiKey != nil {
-		key = t.apiKey()
-	}
-	vs, err := dial(ctx, StreamConfig{
-		LeaseID:   t.lease.LeaseID,
-		UDID:      t.lease.UDID,
-		StreamURL: t.lease.StreamURL,
-		ViewerURL: t.lease.ViewerURL,
-		APIKey:    key,
-		Name:      t.Label(),
-		Options:   opts,
-		Width:     t.lease.Width,
-		Height:    t.lease.Height,
-	})
-	if err != nil {
-		return nil, err
-	}
+// Open implements target.Target. Argent Cloud streams over MoQ, which loupe
+// cannot read, so no live stream opens: Open reports where the stream is and
+// why it cannot be played, and every other operation keeps working.
+func (t *Target) Open(ctx context.Context, _ target.Options) (target.Stream, error) {
 	t.mu.Lock()
-	if t.closed {
-		t.mu.Unlock()
-		_ = vs.Close()
+	closed := t.closed
+	t.mu.Unlock()
+	if closed {
 		return nil, errors.New("argent: device was released")
 	}
-	// Registered under the same hold as the closed check, before the reader
-	// starts, so a reader that exits at once still finds itself in the list.
-	st := newArgentStream(vs, t, t.Label(), t.lease.Width, t.lease.Height, t.now)
-	t.streams = append(t.streams, st)
-	t.mu.Unlock()
-	return st, nil
-}
-
-func (t *Target) forgetStream(st *argentStream) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	for i, s := range t.streams {
-		if s == st {
-			t.streams = slices.Delete(t.streams, i, i+1)
-			return
-		}
+	info, err := t.StreamInfo(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("%w (stream-info: %v)", ErrNoMoQClient, err)
 	}
-}
-
-func (t *Target) liveStream() *argentStream {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if n := len(t.streams); n > 0 {
-		return t.streams[n-1]
+	if host := streamHost(info.URL); host != "" {
+		return nil, fmt.Errorf("%w (stream at %s)", ErrNoMoQClient, host)
 	}
-	return nil
+	return nil, ErrNoMoQClient
 }
 
-func (t *Target) closeAllStreams() {
+// markClosed stops the target from opening anything once its lease is gone.
+func (t *Target) markClosed() {
 	t.mu.Lock()
 	t.closed = true
-	list := append([]*argentStream(nil), t.streams...)
 	t.mu.Unlock()
-	for _, st := range list {
-		_ = st.Close()
-	}
 }
 
 func (t *Target) requireUDID() (string, error) {
@@ -176,56 +125,66 @@ func (t *Target) currentAPIKey() string {
 	return ""
 }
 
-// ScreenSize implements target.ScreenSizer. It reports the active stream's
-// dimensions when streaming, else the lease's reported dimensions, falling back
-// to reading PNG header dimensions from Screenshot.
+// ScreenSize implements target.ScreenSizer. The CLI reports no size, so it is
+// read once from a screenshot's PNG header and kept.
 func (t *Target) ScreenSize(ctx context.Context) (int, int, error) {
-	if st := t.liveStream(); st != nil {
-		if m := st.Meta(); m.Width > 0 && m.Height > 0 {
-			return m.Width, m.Height, nil
-		}
+	t.mu.Lock()
+	w, h := t.width, t.height
+	t.mu.Unlock()
+	if w > 0 && h > 0 {
+		return w, h, nil
 	}
-	if t.lease.Width > 0 && t.lease.Height > 0 {
-		return t.lease.Width, t.lease.Height, nil
-	}
-	raw, err := t.Screenshot(ctx)
-	if err != nil {
+	if _, err := t.Screenshot(ctx); err != nil {
 		return 0, 0, err
 	}
-	cfg, err := png.DecodeConfig(bytes.NewReader(raw))
-	if err != nil {
-		return 0, 0, fmt.Errorf("argent screen size: decode png: %w", err)
-	}
-	if cfg.Width <= 0 || cfg.Height <= 0 {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.width <= 0 || t.height <= 0 {
 		return 0, 0, errors.New("argent screen size: empty dimensions")
 	}
-	return cfg.Width, cfg.Height, nil
+	return t.width, t.height, nil
 }
 
-// Tap implements target.Actuator.
+// frac formats v/size as the fraction the CLI's input commands take: clamped
+// to 0..1, fixed-point (never an exponent, never a leading minus that would
+// read as a flag).
+func frac(v, size int) string {
+	f := float64(v) / float64(size)
+	if f < 0 {
+		f = 0
+	}
+	if f > 1 {
+		f = 1
+	}
+	return strconv.FormatFloat(f, 'f', 5, 64)
+}
+
+// Tap implements target.Actuator via `input tap <udid> <x> <y>` with x and y
+// as fractions of the screen.
 func (t *Target) Tap(ctx context.Context, x, y int) error {
 	if err := ctx.Err(); err != nil {
 		return err
-	}
-	if st := t.liveStream(); st != nil {
-		tx, ty := clamp32(x), clamp32(y)
-		if err := st.Touch(target.Touch{Action: target.TouchDown, PointerID: 1, X: tx, Y: ty, Pressure: 1}); err != nil {
-			return err
-		}
-		return st.Touch(target.Touch{Action: target.TouchUp, PointerID: 1, X: tx, Y: ty})
 	}
 	udid, err := t.requireUDID()
 	if err != nil {
 		return err
 	}
-	_, stderr, err := t.runCLI(ctx, nil, "cloud", "input", "tap", udid, strconv.Itoa(x), strconv.Itoa(y))
+	w, h, err := t.ScreenSize(ctx)
 	if err != nil {
-		return cliError("cloud input tap", stderr, err, t.currentAPIKey())
+		return err
+	}
+	_, stderr, err := t.runCLI(ctx, nil, "input", "tap", udid, frac(x, w), frac(y, h))
+	if err != nil {
+		return cliError("input tap", stderr, err, t.currentAPIKey())
 	}
 	return nil
 }
 
-// Swipe implements target.Actuator.
+// maxSwipeMS is the longest swipe the CLI accepts.
+const maxSwipeMS = 10000
+
+// Swipe implements target.Actuator via
+// `input swipe <udid> <fx> <fy> <tx> <ty> --duration-ms <ms>`.
 func (t *Target) Swipe(ctx context.Context, x1, y1, x2, y2, ms int) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -233,61 +192,40 @@ func (t *Target) Swipe(ctx context.Context, x1, y1, x2, y2, ms int) error {
 	if ms <= 0 {
 		ms = 300
 	}
-	if st := t.liveStream(); st != nil {
-		// Intermediate moves are spread over ms, about one per 16ms, so a
-		// scroll or a fling sees the gesture speed that was asked for.
-		steps := min(max(ms/16, 4), 30)
-		interval := time.Duration(ms) * time.Millisecond / time.Duration(steps)
-		cancel := func() {
-			_ = st.Touch(target.Touch{Action: target.TouchCancel, PointerID: 1, X: clamp32(x2), Y: clamp32(y2)})
-		}
-		if err := st.Touch(target.Touch{Action: target.TouchDown, PointerID: 1, X: clamp32(x1), Y: clamp32(y1), Pressure: 1}); err != nil {
-			return err
-		}
-		for i := 1; i <= steps; i++ {
-			if err := sleepCtx(ctx, interval); err != nil {
-				cancel()
-				return err
-			}
-			frac := float64(i) / float64(steps)
-			mx := int(math.Round(float64(x1) + frac*float64(x2-x1)))
-			my := int(math.Round(float64(y1) + frac*float64(y2-y1)))
-			if err := st.Touch(target.Touch{Action: target.TouchMove, PointerID: 1, X: clamp32(mx), Y: clamp32(my), Pressure: 1}); err != nil {
-				return err
-			}
-		}
-		return st.Touch(target.Touch{Action: target.TouchUp, PointerID: 1, X: clamp32(x2), Y: clamp32(y2)})
-	}
+	ms = min(ms, maxSwipeMS)
 	udid, err := t.requireUDID()
 	if err != nil {
 		return err
 	}
+	w, h, err := t.ScreenSize(ctx)
+	if err != nil {
+		return err
+	}
 	_, stderr, err := t.runCLI(ctx, nil,
-		"cloud", "input", "swipe", udid,
-		strconv.Itoa(x1), strconv.Itoa(y1),
-		strconv.Itoa(x2), strconv.Itoa(y2),
-		"--duration", strconv.Itoa(ms),
+		"input", "swipe", udid,
+		frac(x1, w), frac(y1, h), frac(x2, w), frac(y2, h),
+		"--duration-ms", strconv.Itoa(ms),
 	)
 	if err != nil {
-		return cliError("cloud input swipe", stderr, err, t.currentAPIKey())
+		return cliError("input swipe", stderr, err, t.currentAPIKey())
 	}
 	return nil
 }
 
-// sleepCtx waits d or until ctx is done, whichever comes first.
-func sleepCtx(ctx context.Context, d time.Duration) error {
-	tm := time.NewTimer(d)
-	defer tm.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-tm.C:
-		return nil
-	}
-}
+// unsupportedErr is an operation argent-cloud has no command for. It matches
+// target.ErrNoControl, so callers that branch on a target that takes no such
+// input treat it the same way.
+type unsupportedErr string
 
-// TypeText implements target.Actuator. Typed text is never placed in CLI argv
-// or traced; headless CLI fallback passes it via ARGENT_INPUT_TEXT in env.
+func (e unsupportedErr) Error() string   { return string(e) }
+func (unsupportedErr) Is(err error) bool { return err == target.ErrNoControl }
+
+const (
+	errNoText = unsupportedErr("argent: the argent-cloud CLI cannot type text; its input command has only tap, swipe, custom, pinch and rotate")
+	errNoKey  = unsupportedErr("argent: the argent-cloud CLI cannot press keys; its input command has only tap, swipe, custom, pinch and rotate")
+)
+
+// TypeText implements target.Actuator. argent-cloud has no text input.
 func (t *Target) TypeText(ctx context.Context, s string) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -295,84 +233,52 @@ func (t *Target) TypeText(ctx context.Context, s string) error {
 	if s == "" {
 		return nil
 	}
-	if st := t.liveStream(); st != nil {
-		return st.Text(s)
-	}
-	udid, err := t.requireUDID()
-	if err != nil {
-		return err
-	}
-	_, stderr, err := t.runCLI(ctx, []string{envInputText + "=" + s}, "cloud", "input", "text", udid, "--text-env", envInputText)
-	if err != nil {
-		return cliError("cloud input text", stderr, err, t.currentAPIKey(), s)
-	}
-	return nil
+	return errNoText
 }
 
-// PressKey implements target.Actuator.
-func (t *Target) PressKey(ctx context.Context, keycode int) error {
+// PressKey implements target.Actuator. argent-cloud has no key input.
+func (t *Target) PressKey(ctx context.Context, _ int) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if st := t.liveStream(); st != nil {
-		kc := clamp32(keycode)
-		if err := st.Key(target.Key{Action: target.KeyDown, Keycode: kc}); err != nil {
-			return err
-		}
-		return st.Key(target.Key{Action: target.KeyUp, Keycode: kc})
-	}
-	udid, err := t.requireUDID()
-	if err != nil {
-		return err
-	}
-	_, stderr, err := t.runCLI(ctx, nil, "cloud", "input", "key", udid, strconv.Itoa(keycode))
-	if err != nil {
-		return cliError("cloud input key", stderr, err, t.currentAPIKey())
-	}
-	return nil
+	return errNoKey
 }
 
-// Screenshot implements target.Screenshotter via
-// `argent cloud simctl io <udid> screenshot -`.
+// Screenshot implements target.Screenshotter. The CLI handles the screenshot
+// subcommand of `simctl io` itself, so it takes a local file path; "-" is not
+// documented. The image is written to a temporary directory and read back.
 func (t *Target) Screenshot(ctx context.Context) ([]byte, error) {
 	udid, err := t.requireUDID()
 	if err != nil {
 		return nil, err
 	}
-	out, stderr, err := t.runCLI(ctx, nil, "cloud", "simctl", "io", udid, "screenshot", "-")
+	dir, err := os.MkdirTemp("", "loupe-argent-")
 	if err != nil {
-		return nil, cliError("cloud simctl io screenshot", stderr, err, t.currentAPIKey())
+		return nil, fmt.Errorf("argent screenshot: %w", err)
+	}
+	defer os.RemoveAll(dir)
+	path := filepath.Join(dir, "screen.png")
+	_, stderr, err := t.runCLI(ctx, nil, "simctl", "io", udid, "screenshot", path)
+	if err != nil {
+		return nil, cliError("simctl io screenshot", stderr, err, t.currentAPIKey())
+	}
+	out, err := os.ReadFile(path)
+	if err != nil {
+		return nil, errors.New("argent simctl io screenshot: no image written")
 	}
 	if !bytes.HasPrefix(out, target.PNGMagic) {
-		return nil, fmt.Errorf("argent cloud simctl io screenshot: output is not PNG (%d bytes)", len(out))
+		return nil, fmt.Errorf("argent simctl io screenshot: output is not PNG (%d bytes)", len(out))
+	}
+	if cfg, err := png.DecodeConfig(bytes.NewReader(out)); err == nil && cfg.Width > 0 && cfg.Height > 0 {
+		t.mu.Lock()
+		t.width, t.height = cfg.Width, cfg.Height
+		t.mu.Unlock()
 	}
 	return out, nil
 }
 
-// Inspect implements target.Inspector by fetching the remote iOS simulator's
-// accessibility tree JSON and converting it into a *target.UI in device pixels.
-func (t *Target) Inspect(ctx context.Context) (*target.UI, error) {
-	udid, err := t.requireUDID()
-	if err != nil {
-		return nil, err
-	}
-	out, stderr, err := t.runCLI(ctx, nil, "cloud", "accessibility", udid, "--json")
-	if err != nil {
-		return nil, cliError("cloud accessibility", stderr, err, t.currentAPIKey())
-	}
-	var screenW, screenH int
-	if st := t.liveStream(); st != nil {
-		m := st.Meta()
-		screenW, screenH = m.Width, m.Height
-	}
-	if screenW <= 0 || screenH <= 0 {
-		screenW, screenH = t.lease.Width, t.lease.Height
-	}
-	return ParseAccessibilityTree(out, screenW, screenH)
-}
-
 // InstallApp implements target.AppInstaller via
-// `argent cloud simctl install <udid> <path>`.
+// `argent-cloud simctl install <udid> <path>`.
 func (t *Target) InstallApp(ctx context.Context, archive string) (*target.AppInstallResult, error) {
 	udid, err := t.requireUDID()
 	if err != nil {
@@ -381,7 +287,7 @@ func (t *Target) InstallApp(ctx context.Context, archive string) (*target.AppIns
 	if !ValidPath(archive) {
 		return nil, fmt.Errorf("argent simctl install: invalid archive path")
 	}
-	out, stderr, err := t.runCLI(ctx, nil, "cloud", "simctl", "install", udid, archive)
+	out, stderr, err := t.runCLI(ctx, nil, "simctl", "install", udid, archive)
 	text := strings.TrimSpace(redactSecrets(string(out), t.currentAPIKey()))
 	if err != nil {
 		if ctx.Err() != nil {
@@ -399,7 +305,7 @@ func (t *Target) InstallApp(ctx context.Context, archive string) (*target.AppIns
 				Output: errOut,
 			}
 		}
-		return nil, cliError("cloud simctl install", stderr, err, t.currentAPIKey())
+		return nil, cliError("simctl install", stderr, err, t.currentAPIKey())
 	}
 	var meta struct {
 		BundleID string `json:"bundleId"`
@@ -428,7 +334,7 @@ func (t *Target) CheckLaunch(app, activity string) error {
 }
 
 // Launch implements target.Launcher via
-// `argent cloud simctl launch <udid> <bundleID>`.
+// `argent-cloud simctl launch <udid> <bundleID>`.
 func (t *Target) Launch(ctx context.Context, app, activity string) (*target.LaunchResult, error) {
 	if err := t.CheckLaunch(app, activity); err != nil {
 		return nil, err
@@ -437,7 +343,7 @@ func (t *Target) Launch(ctx context.Context, app, activity string) (*target.Laun
 	if err != nil {
 		return nil, err
 	}
-	out, stderr, err := t.runCLI(ctx, nil, "cloud", "simctl", "launch", udid, app)
+	out, stderr, err := t.runCLI(ctx, nil, "simctl", "launch", udid, app)
 	if err != nil {
 		combined := strings.ToLower(string(stderr) + " " + string(out))
 		if strings.Contains(combined, "not installed") ||
@@ -445,7 +351,7 @@ func (t *Target) Launch(ctx context.Context, app, activity string) (*target.Laun
 			strings.Contains(combined, "fbsopenapplicationerrordomain") {
 			return nil, fmt.Errorf("%w: %s", target.ErrAppNotInstalled, app)
 		}
-		return nil, cliError("cloud simctl launch", stderr, err, t.currentAPIKey())
+		return nil, cliError("simctl launch", stderr, err, t.currentAPIKey())
 	}
 	return &target.LaunchResult{PID: parseSimctlLaunchPID(string(out), app)}, nil
 }
@@ -454,7 +360,7 @@ func (t *Target) Launch(ctx context.Context, app, activity string) (*target.Laun
 func (t *Target) CheckURL(u string) error { return target.CheckURL(u) }
 
 // OpenURL implements target.URLOpener via
-// `argent cloud simctl openurl <udid> <url>`.
+// `argent-cloud simctl openurl <udid> <url>`.
 func (t *Target) OpenURL(ctx context.Context, u string) (*target.LaunchResult, error) {
 	if err := target.CheckURL(u); err != nil {
 		return nil, err
@@ -463,7 +369,7 @@ func (t *Target) OpenURL(ctx context.Context, u string) (*target.LaunchResult, e
 	if err != nil {
 		return nil, err
 	}
-	_, stderr, err := t.runCLI(ctx, nil, "cloud", "simctl", "openurl", udid, u)
+	_, stderr, err := t.runCLI(ctx, nil, "simctl", "openurl", udid, u)
 	if err != nil {
 		var exitErr *exec.ExitError
 		lower := strings.ToLower(string(stderr))
@@ -472,13 +378,13 @@ func (t *Target) OpenURL(ctx context.Context, u string) (*target.LaunchResult, e
 			strings.Contains(lower, "no application") {
 			return nil, fmt.Errorf("%w: %s", target.ErrNoURLHandler, target.RedactURL(u))
 		}
-		return nil, target.RedactErr(cliError("cloud simctl openurl", stderr, err, t.currentAPIKey()), u)
+		return nil, target.RedactErr(cliError("simctl openurl", stderr, err, t.currentAPIKey()), u)
 	}
 	return &target.LaunchResult{}, nil
 }
 
 // Terminate implements target.Terminator via
-// `argent cloud simctl terminate <udid> <bundleID>`.
+// `argent-cloud simctl terminate <udid> <bundleID>`.
 func (t *Target) Terminate(ctx context.Context, app string) error {
 	if !ValidBundleID(app) {
 		return fmt.Errorf("%w: %q is not a bundle ID", target.ErrBadLaunchName, app)
@@ -487,9 +393,9 @@ func (t *Target) Terminate(ctx context.Context, app string) error {
 	if err != nil {
 		return err
 	}
-	_, stderr, err := t.runCLI(ctx, nil, "cloud", "simctl", "terminate", udid, app)
+	_, stderr, err := t.runCLI(ctx, nil, "simctl", "terminate", udid, app)
 	if err != nil {
-		return cliError("cloud simctl terminate", stderr, err, t.currentAPIKey())
+		return cliError("simctl terminate", stderr, err, t.currentAPIKey())
 	}
 	return nil
 }
@@ -529,277 +435,6 @@ func firstUsefulLine(out string) string {
 	return ""
 }
 
-func clamp32(v int) int32 {
-	if v < 0 {
-		return 0
-	}
-	if v > math.MaxInt32 {
-		return math.MaxInt32
-	}
-	return int32(v)
-}
-
-// Accessibility tree JSON parsing.
-//
-// Supports both simcap/AXPTranslator-style nodes (role/subrole/label/value/id
-// with frame: [x,y,w,h]) and XCTest/idb-style nodes (AXRole/type/AXLabel/title/
-// AXUniqueId/AXValue with frame: {"x":..,"y":..,"width":..,"height":..}),
-// whether delivered as a single root object or an array of root elements.
-
-type rawAXFrame struct {
-	X, Y, W, H float64
-	Valid      bool
-}
-
-func (f *rawAXFrame) UnmarshalJSON(b []byte) error {
-	b = bytes.TrimSpace(b)
-	if len(b) == 0 || bytes.Equal(b, []byte("null")) {
-		return nil
-	}
-	if b[0] == '[' {
-		var arr []float64
-		if err := json.Unmarshal(b, &arr); err != nil {
-			return err
-		}
-		if len(arr) == 4 {
-			f.X, f.Y, f.W, f.H, f.Valid = arr[0], arr[1], arr[2], arr[3], true
-		}
-		return nil
-	}
-	if b[0] == '{' {
-		var obj struct {
-			X      float64 `json:"x"`
-			Y      float64 `json:"y"`
-			Width  float64 `json:"width"`
-			Height float64 `json:"height"`
-			W      float64 `json:"w"`
-			H      float64 `json:"h"`
-		}
-		if err := json.Unmarshal(b, &obj); err != nil {
-			return err
-		}
-		w, h := obj.Width, obj.Height
-		if w == 0 {
-			w = obj.W
-		}
-		if h == 0 {
-			h = obj.H
-		}
-		f.X, f.Y, f.W, f.H, f.Valid = obj.X, obj.Y, w, h, true
-		return nil
-	}
-	return nil
-}
-
-type rawAXNode struct {
-	Role       string       `json:"role"`
-	AXRole     string       `json:"AXRole"`
-	Type       string       `json:"type"`
-	Subrole    string       `json:"subrole"`
-	AXSubrole  string       `json:"AXSubrole"`
-	Label      string       `json:"label"`
-	AXLabel    string       `json:"AXLabel"`
-	Title      string       `json:"title"`
-	Value      any          `json:"value"`
-	AXValue    any          `json:"AXValue"`
-	ID         string       `json:"id"`
-	AXUniqueID string       `json:"AXUniqueId"`
-	Identifier string       `json:"identifier"`
-	Frame      rawAXFrame   `json:"frame"`
-	AXFrame    rawAXFrame   `json:"AXFrame"`
-	Enabled    *bool        `json:"enabled"`
-	AXEnabled  *bool        `json:"AXEnabled"`
-	Focused    bool         `json:"focused"`
-	Disabled   bool         `json:"disabled"`
-	Selected   bool         `json:"selected"`
-	Occluded   bool         `json:"occluded"`
-	Children   []*rawAXNode `json:"children"`
-}
-
-var axClickableRoles = map[string]bool{
-	"AXButton": true, "Button": true,
-	"AXLink": true, "Link": true,
-	"AXCell": true, "Cell": true,
-	"AXTextField": true, "TextField": true,
-	"AXSecureTextField": true, "SecureTextField": true,
-	"AXTextArea": true, "TextArea": true,
-	"AXCheckBox": true, "CheckBox": true,
-	"AXSwitch": true, "Switch": true,
-	"AXRadioButton": true, "RadioButton": true,
-	"AXPopUpButton": true, "PopUpButton": true,
-	"AXMenuItem": true, "MenuItem": true,
-	"AXTab": true, "Tab": true,
-	"AXSlider": true, "Slider": true,
-	"AXIncrementor": true, "Incrementor": true,
-	"AXSegmentedControl": true, "SegmentedControl": true,
-}
-
-// ParseAccessibilityTree converts iOS accessibility tree JSON into loupe's
-// *target.UI in device pixels. If screenW and screenH are non-zero, coordinates
-// in points are scaled by round(screenW / root.Width).
-func ParseAccessibilityTree(raw []byte, screenW, screenH int) (*target.UI, error) {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 {
-		return nil, errors.New("parse accessibility tree: empty input")
-	}
-
-	var root *rawAXNode
-	switch trimmed[0] {
-	case '[':
-		var list []*rawAXNode
-		if err := json.Unmarshal(trimmed, &list); err != nil {
-			return nil, fmt.Errorf("parse accessibility tree: %w", err)
-		}
-		if len(list) == 0 {
-			return nil, errors.New("parse accessibility tree: empty element list")
-		}
-		if len(list) == 1 {
-			root = list[0]
-		} else {
-			root = &rawAXNode{
-				Role:     "AXApplication",
-				Frame:    unionAXFrames(list),
-				Children: list,
-			}
-		}
-	case '{':
-		// Support optional {"tree": ...} or {"root": ...} wrapper as well as a
-		// bare root node object.
-		var env struct {
-			Tree *rawAXNode `json:"tree"`
-			Root *rawAXNode `json:"root"`
-		}
-		if err := json.Unmarshal(trimmed, &env); err == nil && (env.Tree != nil || env.Root != nil) {
-			if env.Tree != nil {
-				root = env.Tree
-			} else {
-				root = env.Root
-			}
-		} else {
-			var node rawAXNode
-			if err := json.Unmarshal(trimmed, &node); err != nil {
-				return nil, fmt.Errorf("parse accessibility tree: %w", err)
-			}
-			root = &node
-		}
-	default:
-		return nil, errors.New("parse accessibility tree: expected JSON object or array")
-	}
-
-	rf := pickFrame(root)
-	if !rf.Valid || rf.W <= 0 || rf.H <= 0 {
-		return nil, errors.New("parse accessibility tree: root element has no valid frame")
-	}
-
-	scale := 1.0
-	if screenW > 0 {
-		scale = math.Round(float64(screenW) / rf.W)
-		if scale < 1 {
-			scale = 1
-		}
-	}
-	w, h := screenW, screenH
-	if w <= 0 {
-		w = int(math.Round(rf.W * scale))
-	}
-	if h <= 0 {
-		h = int(math.Round(rf.H * scale))
-	}
-
-	return &target.UI{
-		Width:  w,
-		Height: h,
-		Root:   convertAXNode(root, scale),
-		Scale:  scale,
-	}, nil
-}
-
-func pickFrame(n *rawAXNode) rawAXFrame {
-	if n.Frame.Valid {
-		return n.Frame
-	}
-	return n.AXFrame
-}
-
-func unionAXFrames(nodes []*rawAXNode) rawAXFrame {
-	var maxX, maxY float64
-	valid := false
-	for _, n := range nodes {
-		f := pickFrame(n)
-		if !f.Valid {
-			continue
-		}
-		valid = true
-		if f.X+f.W > maxX {
-			maxX = f.X + f.W
-		}
-		if f.Y+f.H > maxY {
-			maxY = f.Y + f.H
-		}
-	}
-	return rawAXFrame{X: 0, Y: 0, W: maxX, H: maxY, Valid: valid}
-}
-
-func convertAXNode(a *rawAXNode, scale float64) *target.Node {
-	role := firstNonEmpty(a.Role, a.AXRole, a.Type)
-	subrole := firstNonEmpty(a.Subrole, a.AXSubrole)
-	label := firstNonEmpty(a.Label, a.AXLabel, a.Title)
-	id := firstNonEmpty(a.ID, a.AXUniqueID, a.Identifier)
-	val := stringifyAXValue(a.Value)
-	if val == "" {
-		val = stringifyAXValue(a.AXValue)
-	}
-
-	disabled := a.Disabled
-	if a.Enabled != nil && !*a.Enabled {
-		disabled = true
-	}
-	if a.AXEnabled != nil && !*a.AXEnabled {
-		disabled = true
-	}
-
-	checkable := role == "AXCheckBox" || role == "CheckBox" ||
-		role == "AXSwitch" || role == "Switch" ||
-		subrole == "AXSwitch"
-	password := role == "AXSecureTextField" || role == "SecureTextField" ||
-		subrole == "AXSecureTextField"
-	scrollable := role == "AXScrollArea" || role == "ScrollView" ||
-		role == "AXTable" || role == "Table" ||
-		role == "AXCollectionView" || role == "CollectionView"
-
-	n := &target.Node{
-		Class:      strings.TrimPrefix(role, "AX"),
-		ID:         id,
-		Text:       label,
-		Value:      val,
-		Clickable:  axClickableRoles[role],
-		Scrollable: scrollable,
-		Checkable:  checkable,
-		Selected:   a.Selected,
-		Focused:    a.Focused,
-		Password:   password,
-		Disabled:   disabled,
-		Occluded:   a.Occluded,
-	}
-	if n.Checkable {
-		n.Checked = val == "1" || strings.EqualFold(val, "true") || strings.EqualFold(val, "on")
-	}
-	if f := pickFrame(a); f.Valid {
-		x1 := int(math.Round(f.X * scale))
-		y1 := int(math.Round(f.Y * scale))
-		x2 := int(math.Round((f.X + f.W) * scale))
-		y2 := int(math.Round((f.Y + f.H) * scale))
-		n.Bounds = [4]int{x1, y1, x2, y2}
-		n.Center = [2]int{(x1 + x2) / 2, (y1 + y2) / 2}
-	}
-	for _, c := range a.Children {
-		if c != nil {
-			n.Children = append(n.Children, convertAXNode(c, scale))
-		}
-	}
-	return n
-}
-
 func firstNonEmpty(vals ...string) string {
 	for _, v := range vals {
 		if v != "" {
@@ -807,26 +442,4 @@ func firstNonEmpty(vals ...string) string {
 		}
 	}
 	return ""
-}
-
-func stringifyAXValue(v any) string {
-	if v == nil {
-		return ""
-	}
-	switch x := v.(type) {
-	case string:
-		return x
-	case float64:
-		if x == math.Trunc(x) {
-			return strconv.FormatInt(int64(x), 10)
-		}
-		return strconv.FormatFloat(x, 'f', -1, 64)
-	case bool:
-		if x {
-			return "1"
-		}
-		return "0"
-	default:
-		return fmt.Sprint(x)
-	}
 }
