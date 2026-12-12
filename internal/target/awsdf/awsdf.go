@@ -16,14 +16,23 @@
 // `aws devicefarm stop-remote-access-session` does. Remote access is public
 // pay-as-you-go Android 9+ devices in us-west-2 only.
 //
+// `device list` starts a bridge when none runs, and the bridge takes the adb
+// port: cleanup therefore asks `bridge status --json` (which only reports)
+// before it lists. While a bridge may run, the provider registers it with
+// android.RegisterExternalADBBridge so loupe's adb recovery does not
+// kill-server through it, and Preflight refuses to start one while other
+// local adb devices are attached.
+//
 // Not verified against a live account: the `device add` output line, the
 // `device list --json` shape (devices[].serial, devices[].sessionArn), the
-// error wording of `device remove` and `bridge stop` on a stopped bridge,
-// whether one bridge serves several sessions at once, and whether NO_VIDEO
-// sessions work with the bridge.
+// `bridge status --json` shape while a bridge runs (only {"running":false,
+// "devices":[]} is observed), the error wording of `device remove` and
+// `bridge stop` on a stopped bridge, whether one bridge serves several
+// sessions at once, and whether NO_VIDEO sessions work with the bridge.
 package awsdf
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -34,9 +43,11 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/bmcreations/loupe/internal/cloud"
+	"github.com/bmcreations/loupe/internal/target/android"
 )
 
 const (
@@ -111,13 +122,16 @@ type Config struct {
 	AWSCLI    string
 	// DeviceConnectCLI overrides discovery of the devicefarm-connect binary.
 	DeviceConnectCLI string
-	Region           string
-	Profile          string
-	DefaultScope     string
-	Presence         func(id string) string
-	EndTarget        func(id, reason string)
-	Trace            func(map[string]any)
-	Now              func() time.Time
+	// ADBBin is the adb loupe runs, as android.ADB.Path takes it: empty means
+	// adb on PATH. Preflight and Connect list local devices with it.
+	ADBBin       string
+	Region       string
+	Profile      string
+	DefaultScope string
+	Presence     func(id string) string
+	EndTarget    func(id, reason string)
+	Trace        func(map[string]any)
+	Now          func() time.Time
 
 	// Optional overrides for testing; nil uses real CLI discovery and execution.
 	RunCLI         RunFunc
@@ -126,6 +140,11 @@ type Config struct {
 	Getenv         func(string) string
 	PollInterval   time.Duration
 	ConnectTimeout time.Duration
+	// LocalADBDevices lists the serials adb reports now; nil runs ADBBin.
+	LocalADBDevices func(ctx context.Context) ([]string, error)
+	// RegisterBridge registers the bridge with loupe's adb recovery; nil uses
+	// android.RegisterExternalADBBridge.
+	RegisterBridge func(name string, active func() bool) (unregister func())
 }
 
 // Driver implements cloud.ADBTunnelDriver and cloud.Authenticator for AWS
@@ -144,7 +163,33 @@ type Driver struct {
 	// shared by every session, so an add and its serial lookup must not
 	// interleave with another session's remove and bridge stop.
 	connectMu sync.Mutex
+
+	localADB       func(ctx context.Context) ([]string, error)
+	registerBridge func(name string, active func() bool) func()
+	// bridgeMayRun is what loupe's adb recovery reads (through the
+	// registration) to leave the adb port alone. It is an atomic, never
+	// connectMu, which is held across CLI calls.
+	bridgeMayRun atomic.Bool
+	unregMu      sync.Mutex
+	unregister   func()
 }
+
+// defaultLocalADB builds the lister used when Config.LocalADBDevices is nil.
+// A variable for the same reason as defaultRegisterBridge.
+var defaultLocalADB = newADBLister
+
+// defaultRegisterBridge is loupe's process-wide registry. A variable so the
+// package's tests, which run drivers by the dozen, do not share it.
+var defaultRegisterBridge = android.RegisterExternalADBBridge
+
+// bridgeRegName names the bridge in loupe's adb recovery logs and trace.
+const bridgeRegName = "devicefarm-connect"
+
+// ErrLocalADBDevices is returned when a start or attach is refused because
+// other adb devices are attached to loupe's adb server: the bridge replaces
+// that server, so those devices would vanish from loupe. It wraps
+// cloud.ErrConflict.
+var ErrLocalADBDevices = fmt.Errorf("%w: local adb devices are attached", cloud.ErrConflict)
 
 var (
 	_ cloud.ADBTunnelDriver = (*Driver)(nil)
@@ -175,6 +220,14 @@ func NewDriver(cfg Config) *Driver {
 	if d.getenv == nil {
 		d.getenv = os.Getenv
 	}
+	d.localADB = cfg.LocalADBDevices
+	if d.localADB == nil {
+		d.localADB = defaultLocalADB(cfg.ADBBin)
+	}
+	d.registerBridge = cfg.RegisterBridge
+	if d.registerBridge == nil {
+		d.registerBridge = defaultRegisterBridge
+	}
 	if d.pollInterval <= 0 {
 		d.pollInterval = defaultPollInterval
 	}
@@ -189,7 +242,7 @@ func NewDriver(cfg Config) *Driver {
 // and target decoration.
 func NewProvider(cfg Config) (*cloud.ADBTunnelManager, error) {
 	drv := NewDriver(cfg)
-	return cloud.NewADBTunnelManager(cloud.ADBTunnelConfig{
+	mgr, err := cloud.NewADBTunnelManager(cloud.ADBTunnelConfig{
 		Driver:    drv,
 		StatePath: cfg.StatePath,
 		Presence:  cfg.Presence,
@@ -197,6 +250,68 @@ func NewProvider(cfg Config) (*cloud.ADBTunnelManager, error) {
 		Trace:     cfg.Trace,
 		Now:       cfg.Now,
 	})
+	if mgr != nil {
+		sessions, _ := mgr.Sessions(context.Background(), false)
+		drv.seedBridge(len(sessions) > 0)
+	}
+	return mgr, err
+}
+
+// newADBLister lists the serials of the adb at path (empty: adb on PATH).
+func newADBLister(path string) func(ctx context.Context) ([]string, error) {
+	return func(ctx context.Context) ([]string, error) {
+		devs, err := android.ADB{Path: path}.Devices(ctx)
+		if err != nil {
+			return nil, err
+		}
+		serials := make([]string, 0, len(devs))
+		for _, dev := range devs {
+			serials = append(serials, dev.Serial)
+		}
+		return serials, nil
+	}
+}
+
+// markBridge records whether the bridge may be running and keeps loupe's adb
+// recovery informed: it registers the bridge while one may run and drops the
+// registration once a stop or a "not running" answer confirms it is gone.
+func (d *Driver) markBridge(mayRun bool) {
+	d.bridgeMayRun.Store(mayRun)
+	d.unregMu.Lock()
+	defer d.unregMu.Unlock()
+	switch {
+	case mayRun && d.unregister == nil:
+		d.unregister = d.registerBridge(bridgeRegName, d.bridgeMayRun.Load)
+	case !mayRun && d.unregister != nil:
+		d.unregister()
+		d.unregister = nil
+	}
+}
+
+// seedBridge re-registers the bridge after a loupe restart. The bridge is a
+// background process that outlives loupe, and a saved session means this
+// provider may have started it, so it is registered at once. A `bridge status
+// --json` probe then drops the registration when it confirms no bridge runs.
+// The probe takes connectMu so it cannot interleave with a cleanup or a
+// connect that is deciding the same thing.
+func (d *Driver) seedBridge(hasSavedSessions bool) {
+	if !hasSavedSessions {
+		return
+	}
+	dcBin := d.findConnect(d.cfg.DeviceConnectCLI)
+	if dcBin == "" {
+		return
+	}
+	d.markBridge(true)
+	go func() {
+		d.connectMu.Lock()
+		defer d.connectMu.Unlock()
+		ctx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
+		defer cancel()
+		if running, err := d.bridgeRunning(ctx, dcBin, nil); err == nil && !running {
+			d.markBridge(false)
+		}
+	}()
 }
 
 // Meta describes the AWS Device Farm provider to clients.
@@ -635,7 +750,7 @@ func (d *Driver) validateStart(req cloud.StartRequest, rc resolvedConfig) (scope
 // cannot succeed before any session exists. A bad request (platform other
 // than android, missing or malformed ARNs) is ErrBadRequest; a missing aws or
 // devicefarm-connect binary is ErrNotInstalled.
-func (d *Driver) Preflight(_ context.Context, req cloud.StartRequest) error {
+func (d *Driver) Preflight(ctx context.Context, req cloud.StartRequest) error {
 	rc := d.resolveConfig()
 	if _, _, err := d.validateStart(req, rc); err != nil {
 		return err
@@ -646,7 +761,24 @@ func (d *Driver) Preflight(_ context.Context, req cloud.StartRequest) error {
 	if d.findConnect(d.cfg.DeviceConnectCLI) == "" {
 		return fmt.Errorf("%w: devicefarm-connect binary not found", cloud.ErrNotInstalled)
 	}
-	return nil
+	return d.guardLocalADB(ctx)
+}
+
+// guardLocalADB refuses to start a bridge while other adb devices are attached
+// to loupe's adb server. The bridge takes the adb port, so those devices would
+// vanish from loupe the moment it starts. It passes when a bridge of ours may
+// already run (its device list is then the bridge's) and when adb cannot be
+// listed: the guard is a courtesy, not a gate on a broken adb.
+func (d *Driver) guardLocalADB(ctx context.Context) error {
+	if d.bridgeMayRun.Load() {
+		return nil
+	}
+	serials, err := d.localADB(ctx)
+	if err != nil || len(serials) == 0 {
+		return nil
+	}
+	return fmt.Errorf("%w (%s): the AWS bridge takes over the adb port and would hide them; disconnect them or release them first",
+		ErrLocalADBDevices, strings.Join(serials, ", "))
 }
 
 // regionFromARN returns the region of a Device Farm ARN
@@ -890,6 +1022,13 @@ func (d *Driver) Connect(ctx context.Context, res cloud.TunnelReservation) (clou
 	d.connectMu.Lock()
 	defer d.connectMu.Unlock()
 
+	if err := d.guardLocalADB(ctx); err != nil {
+		return cloud.TunnelHandle{}, err
+	}
+	// From here a bridge may run: tell loupe's adb recovery before `device
+	// add` can start one, so it never restarts the adb server under it.
+	d.markBridge(true)
+
 	addCtx, cancel := context.WithTimeout(ctx, d.connectTimeout)
 	stdout, stderr, err := d.run(addCtx, dcBin, []string{"device", "add", "--session-arn", res.SessionID}, rc.env())
 	cancel()
@@ -997,12 +1136,22 @@ func parseDeviceList(out string) ([]attachedDevice, error) {
 		return nil, err
 	}
 	var rows []map[string]json.RawMessage
+	found := false
 	for k, raw := range top {
 		if normKey(k) == deviceListKey {
+			if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+				return nil, fmt.Errorf("device list has a null %q field", deviceListKey)
+			}
 			if err := json.Unmarshal(raw, &rows); err != nil {
 				return nil, err
 			}
+			found = true
 		}
+	}
+	// A missing field is a bad response, not an empty list: cleanup stops the
+	// bridge on an empty list, so a truncated or changed output must not pass.
+	if !found {
+		return nil, fmt.Errorf("device list has no %q field", deviceListKey)
 	}
 	devs := make([]attachedDevice, 0, len(rows))
 	for _, row := range rows {
@@ -1089,10 +1238,40 @@ func isNothingToDetach(stdout, stderr string) bool {
 	return false
 }
 
+// bridgeRunning asks `bridge status --json` whether a bridge runs. Unlike
+// `device list` it never starts one. Output that does not carry a boolean
+// "running" is an error, not an answer.
+func (d *Driver) bridgeRunning(ctx context.Context, dcBin string, env []string) (bool, error) {
+	stdout, stderr, err := d.run(ctx, dcBin, []string{"bridge", "status", "--json"}, env)
+	if err != nil {
+		return false, fmt.Errorf("bridge status: %s", cliFailure(stdout, stderr, err))
+	}
+	i, j := strings.Index(stdout, "{"), strings.LastIndex(stdout, "}")
+	if i < 0 || j < i {
+		return false, fmt.Errorf("bridge status: no JSON object in output")
+	}
+	var st struct {
+		Running *bool `json:"running"`
+	}
+	if err := json.Unmarshal([]byte(stdout[i:j+1]), &st); err != nil {
+		return false, fmt.Errorf("bridge status: %w", err)
+	}
+	if st.Running == nil {
+		return false, fmt.Errorf("bridge status: no running field")
+	}
+	return *st.Running, nil
+}
+
 // detachLocked detaches sessionARN's device from the bridge and stops the
 // bridge when no device remains, so loupe does not leave adb hijacked. The
 // caller holds connectMu. It is idempotent: a stopped bridge or an already
 // detached device is not an error. It never touches the billed session.
+//
+// `device list` starts a bridge when none runs, so it only runs once a bridge
+// is known to be up: a `device remove` that succeeded, or a `bridge status
+// --json` that says running after one that failed. When that cannot be
+// established the bridge is left alone (and stays registered with loupe's adb
+// recovery) for a retry.
 func (d *Driver) detachLocked(dcBin string, rc resolvedConfig, sessionARN string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), localCleanupTimeout)
 	defer cancel()
@@ -1107,16 +1286,28 @@ func (d *Driver) detachLocked(dcBin string, rc resolvedConfig, sessionARN string
 	stdout, stderr, err := d.run(ctx, dcBin, []string{"device", "remove", "--session-arn", sessionARN}, rc.env())
 	if err != nil {
 		if isNothingToDetach(stdout, stderr) && isBridgeDown(stdout, stderr) {
+			d.markBridge(false)
 			return nil
 		}
+		// A failed remove proves nothing about the bridge, whatever wording it
+		// used. Ask without starting one.
 		if !isNothingToDetach(stdout, stderr) {
 			note("detach AWS Device Farm device", stdout, stderr, err)
 		}
+		running, serr := d.bridgeRunning(ctx, dcBin, rc.env())
+		if serr != nil {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("%w: %v", cloud.ErrUpstream, serr)
+			}
+			return firstErr
+		}
+		if !running {
+			d.markBridge(false)
+			return firstErr
+		}
 	}
 
-	// The bridge is shared: stop it only once nothing is attached. Listing
-	// starts a bridge when none runs, but a remove that succeeded or found
-	// the device gone implies one is up.
+	// The bridge is up. It is shared: stop it only once nothing is attached.
 	stdout, stderr, err = d.run(ctx, dcBin, []string{"device", "list", "--json"}, rc.env())
 	if err != nil {
 		note("list attached devices", stdout, stderr, err)
@@ -1133,7 +1324,9 @@ func (d *Driver) detachLocked(dcBin string, rc resolvedConfig, sessionARN string
 	stdout, stderr, err = d.run(ctx, dcBin, []string{"bridge", "stop"}, rc.env())
 	if err != nil && !isNothingToDetach(stdout, stderr) {
 		note("stop devicefarm-connect bridge", stdout, stderr, err)
+		return firstErr
 	}
+	d.markBridge(false)
 	return firstErr
 }
 

@@ -18,6 +18,7 @@ func init() {
 			Presence:  d.Presence,
 			EndTarget: d.Unregister,
 			Trace:     d.Trace,
+			ADBBin:    d.ADBBin,
 		})
 		if p == nil {
 			// A nil *ADBTunnelManager must not become a non-nil interface.

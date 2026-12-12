@@ -1017,6 +1017,12 @@ type bridgeFake struct {
 	stopStderr   string // when set, `bridge stop` fails with it
 	awsStops     []cliCall
 	sessionPoll  int
+
+	// bridge status behaviour: statusOut overrides the output (nil = the real
+	// {"running":bool,"devices":[...]} shape), statusStderr fails the call.
+	statusOut    *string
+	statusStderr string
+	statusCalls  int
 }
 
 func (f *bridgeFake) record(bin string, args, env []string) {
@@ -1121,11 +1127,13 @@ func (f *bridgeFake) runDC(args, env []string) (string, string, error) {
 		if err != nil {
 			return bad(err)
 		}
-		if !f.bridgeUp {
-			return "", "devicefarm-connect: error: bridge is not running\ncause: no bridge process found\nfix: run `devicefarm-connect bridge start`", errors.New("exit status 1")
-		}
+		// A failure that is not "bridge is not running" (a timeout, a
+		// crash) happens whether or not a bridge runs.
 		if f.removeStderr != "" {
 			return "", f.removeStderr, errors.New("exit status 1")
+		}
+		if !f.bridgeUp {
+			return "", "devicefarm-connect: error: bridge is not running\ncause: no bridge process found\nfix: run `devicefarm-connect bridge start`", errors.New("exit status 1")
 		}
 		if arn, ok := fl["--session-arn"]; ok {
 			kept := f.devices[:0:0]
@@ -1149,7 +1157,16 @@ func (f *bridgeFake) runDC(args, env []string) (string, string, error) {
 		if _, err := parseFlags([]string{"--json"}, nil); err != nil {
 			return bad(err)
 		}
-		return "{}\n", "", nil
+		// Observed against devicefarm-connect v1.0.0: with no bridge this prints
+		// {"running":false,"devices":[]} and exits 0. It never starts one.
+		f.statusCalls++
+		if f.statusStderr != "" {
+			return "", f.statusStderr, errors.New("exit status 1")
+		}
+		if f.statusOut != nil {
+			return *f.statusOut, "", nil
+		}
+		return fmt.Sprintf(`{"running":%t,"devices":%s}`, f.bridgeUp, strings.TrimSuffix(strings.TrimPrefix(listREADME(f.devices), `{"devices":`), "}\n")) + "\n", "", nil
 	case "bridge stop":
 		if _, err := parseFlags(nil, nil); err != nil {
 			return bad(err)
@@ -2053,7 +2070,9 @@ func TestOrphanReleaseAfterRestartUsesReservedProfile(t *testing.T) {
 	}
 	waitFor(t, "orphan bridge cleanup", func() bool { up, _ := f2.state(); return !up })
 	for _, c := range f2.snapshot() {
-		if c.bin == fakeDCBin && !envHas(c.env, "AWS_PROFILE=profile-a") {
+		// `bridge status` is the restart probe (seedBridge): it carries no
+		// credentials because it never talks to AWS.
+		if c.bin == fakeDCBin && !contains(c.args, "status") && !envHas(c.env, "AWS_PROFILE=profile-a") {
 			t.Fatalf("devicefarm-connect %v ran with env %v, want profile-a", c.args, c.env)
 		}
 	}
