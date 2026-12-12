@@ -258,7 +258,10 @@ func (d *Driver) startOrch(ctx context.Context, cli string, creds cloud.Credenti
 
 // dropHolder releases holder's claim on the orchestrator. When the last
 // holder goes and the orchestrator is ours, it is stopped with a plain `stop`
-// (which, unlike `stop --device-id`, ends the orchestrator itself).
+// (which, unlike `stop --device-id`, ends the orchestrator itself, and with it
+// every session on it). A release whose remote stop failed must therefore keep
+// its holder instead of dropping it, and one that never reached ensureOrch
+// must use dropHeldHolder.
 func (d *Driver) dropHolder(holder string) {
 	o := &d.orch
 	o.mu.Lock()
@@ -279,5 +282,18 @@ func (d *Driver) dropHolder(holder string) {
 	select {
 	case <-run.done:
 	case <-time.After(5 * time.Second):
+	}
+}
+
+// dropHeldHolder is dropHolder for a holder that may not be held. A release
+// that never reached ensureOrch holds nothing, and dropHolder with no holders
+// left would issue the plain `stop` that ends every session.
+func (d *Driver) dropHeldHolder(holder string) {
+	o := &d.orch
+	o.mu.Lock()
+	_, held := o.holders[holder]
+	o.mu.Unlock()
+	if held {
+		d.dropHolder(holder)
 	}
 }

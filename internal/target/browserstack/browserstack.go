@@ -63,6 +63,7 @@ const (
 	metaKeyDeviceID           = "deviceId"
 	metaKeySerial             = "serial"
 	metaKeySyntheticSessionID = "syntheticSessionId"
+	metaKeyReplaces           = "replaces"
 	maxCLIArgLen              = 128
 )
 
@@ -73,7 +74,7 @@ type Config struct {
 	// CLIOverride is an explicit path to the browserstack binary.
 	CLIOverride string
 	// StatePath persists active reservations across restarts for orphan
-	// cleanup. The driver keeps its device-ownership file beside it.
+	// cleanup. The manager owns the file; the driver writes nothing beside it.
 	StatePath string
 	// Presence reports adb's state for a serial ("device", "offline", "missing", "").
 	Presence func(id string) string
@@ -111,11 +112,9 @@ type Driver struct {
 
 	mu      sync.Mutex
 	tunnels map[string]*activeTunnel
-	// owners maps a device to the session that owns it now. It is persisted
-	// beside the manager's state file; see owners.go.
-	ownMu      sync.Mutex
-	owners     map[string]ownerRec
-	ownersPath string
+	// own tracks the live sessions this process started; it is memory only.
+	// See owners.go.
+	own ownership
 
 	orch orchestrator
 }
@@ -160,12 +159,7 @@ func NewDriver(cfg Config) *Driver {
 		lookPath:    lookPath,
 		now:         now,
 		tunnels:     map[string]*activeTunnel{},
-		owners:      map[string]ownerRec{},
 	}
-	if cfg.StatePath != "" {
-		d.ownersPath = cfg.StatePath + ".owners"
-	}
-	d.loadOwners()
 	return d
 }
 
@@ -607,9 +601,22 @@ func (s tunnelSelector) connectArgs() []string {
 	return dt("connect", "--device-name", deviceNameFor(s.model, s.osVersion), "--platform", "android")
 }
 
-// keys are the owner-map keys for the device this spec asks for.
-func (s startSpec) keys(deviceID string) []string {
-	return deviceKeys(firstNonEmpty(deviceID, s.sel.deviceID), s.sel.model, s.sel.osVersion)
+// liveRec is what the ownership registry keeps about a session of this spec.
+func (s startSpec) liveRec(deviceID string) liveRec {
+	return liveRec{
+		deviceID: firstNonEmpty(deviceID, s.sel.deviceID),
+		name:     deviceNameFor(s.sel.model, s.sel.osVersion),
+	}
+}
+
+// markReplaces records on res the session it replaced. It is lineage for
+// whoever reads the state file; recovery never skips a release because of it.
+func markReplaces(res cloud.TunnelReservation, old string) cloud.TunnelReservation {
+	if old == "" || old == res.SessionID {
+		return res
+	}
+	res.Metadata[metaKeyReplaces] = old
+	return res
 }
 
 // startSpec is a validated start request: what to ask the CLI for and what
@@ -747,6 +754,11 @@ func (d *Driver) Reserve(ctx context.Context, req cloud.StartRequest) (cloud.Tun
 	if err != nil {
 		return cloud.TunnelReservation{}, err
 	}
+	// A device holds one session. Asking for one a live reservation owns would
+	// reattach to that session; refuse before running connect at all.
+	if d.own.deviceLive(spec.sel.deviceID) {
+		return cloud.TunnelReservation{}, fmt.Errorf("%w: device %s already has a live BrowserStack reservation", cloud.ErrConflict, spec.sel.deviceID)
+	}
 
 	holder := tmpHolder()
 	if err := d.ensureOrch(ctx, creds, holder); err != nil {
@@ -754,16 +766,29 @@ func (d *Driver) Reserve(ctx context.Context, req cloud.StartRequest) (cloud.Tun
 		return cloud.TunnelReservation{}, err
 	}
 
+	var cl claimState
 	at, parsed, err := d.startTunnel(ctx, creds, spec.sel.connectArgs(), func(p ParsedTunnel) error {
-		if err := cloud.RecordReservation(ctx, spec.reservation(p.SessionID, "", p.DeviceID)); err != nil {
+		// Claimed before it is recorded: a session another reservation owns
+		// must never reach the manager's state as a second row.
+		undo, err := d.own.claim(p.SessionID, spec.liveRec(p.DeviceID), "")
+		if err != nil {
 			return err
 		}
+		if err := cloud.RecordReservation(ctx, spec.reservation(p.SessionID, "", p.DeviceID)); err != nil {
+			undo()
+			return err
+		}
+		cl.set(p.SessionID, undo)
 		d.renameHolder(holder, p.SessionID)
-		// Best effort: a failed write leaves the in-memory owner in place.
-		_ = d.claimDevice(p.SessionID, spec.keys(p.DeviceID)...)
 		return nil
 	}, d.serialFromListing)
 	if err != nil {
+		if errors.Is(err, errDuplicateOwner) {
+			// The session is another reservation's: return nothing for the
+			// manager to release. startTunnel already ended our connect process.
+			d.dropHolder(holder)
+			return cloud.TunnelReservation{}, err
+		}
 		if parsed.SessionID != "" {
 			d.renameHolder(holder, parsed.SessionID)
 			return spec.reservation(parsed.SessionID, parsed.Serial, parsed.DeviceID), err
@@ -776,11 +801,28 @@ func (d *Driver) Reserve(ctx context.Context, req cloud.StartRequest) (cloud.Tun
 	if sessionID == "" {
 		sessionID = syntheticSessionID()
 	}
-	d.renameHolder(holder, sessionID)
-	_ = d.claimDevice(sessionID, spec.keys(parsed.DeviceID)...)
+	if !cl.has(sessionID) {
+		undo, cerr := d.own.claim(sessionID, spec.liveRec(parsed.DeviceID), "")
+		if cerr != nil {
+			_ = at.stop()
+			d.dropHolder(holder)
+			return cloud.TunnelReservation{}, cerr
+		}
+		cl.set(sessionID, undo)
+	}
+	d.own.setDevice(sessionID, parsed.DeviceID)
+
 	d.mu.Lock()
+	if prev := d.tunnels[sessionID]; prev != nil && prev != at {
+		d.mu.Unlock()
+		cl.rollback()
+		_ = at.stop()
+		d.dropHolder(holder)
+		return cloud.TunnelReservation{}, errDuplicateOwner
+	}
 	d.tunnels[sessionID] = at
 	d.mu.Unlock()
+	d.renameHolder(holder, sessionID)
 
 	return spec.reservation(sessionID, parsed.Serial, parsed.DeviceID), nil
 }
@@ -853,41 +895,59 @@ func (d *Driver) Reconnect(ctx context.Context, old cloud.TunnelReservation) (cl
 	}
 	d.disconnect(ctx, creds, spec.sel)
 
+	var cl claimState
 	at, parsed, err := d.startTunnel(ctx, creds, spec.sel.connectArgs(), func(p ParsedTunnel) error {
 		if p.SessionID == old.SessionID {
 			return nil
 		}
-		// Recorded before ownership moves: a crash between the two leaves the
-		// replacement tracked, and releasing both by device is harmless.
-		if err := cloud.RecordReservation(ctx, spec.reservation(p.SessionID, "", p.DeviceID)); err != nil {
+		// Claimed first, so a session another reservation owns is refused
+		// before it is recorded, and the replacement takes old's place in
+		// memory only once its row is written.
+		undo, err := d.own.claim(p.SessionID, spec.liveRec(p.DeviceID), old.SessionID)
+		if err != nil {
 			return err
 		}
+		if err := cloud.RecordReservation(ctx, markReplaces(spec.reservation(p.SessionID, "", p.DeviceID), old.SessionID)); err != nil {
+			undo()
+			return err
+		}
+		cl.set(p.SessionID, undo)
 		d.renameHolder("", p.SessionID)
-		// Not best effort: if this marker is not on disk, a restart now would
-		// release old by device and end the replacement.
-		return d.claimDevice(p.SessionID, spec.keys(p.DeviceID)...)
+		return nil
 	}, d.serialFromListing)
 	if err != nil {
+		if errors.Is(err, errDuplicateOwner) {
+			return cloud.TunnelHandle{}, nil, err
+		}
 		if parsed.SessionID != "" && parsed.SessionID != old.SessionID {
 			d.renameHolder("", parsed.SessionID)
-			partial := spec.reservation(parsed.SessionID, parsed.Serial, parsed.DeviceID)
+			partial := markReplaces(spec.reservation(parsed.SessionID, parsed.Serial, parsed.DeviceID), old.SessionID)
 			return cloud.TunnelHandle{}, &partial, err
 		}
 		return cloud.TunnelHandle{}, nil, err
 	}
-	at.mu.Lock()
-	at.claimed = true
-	at.mu.Unlock()
 
 	key := old.SessionID
 	var repl *cloud.TunnelReservation
 	if parsed.SessionID != "" && parsed.SessionID != old.SessionID {
 		key = parsed.SessionID
-		r := spec.reservation(key, parsed.Serial, parsed.DeviceID)
+		if !cl.has(key) {
+			undo, cerr := d.own.claim(key, spec.liveRec(parsed.DeviceID), old.SessionID)
+			if cerr != nil {
+				_ = at.stop()
+				return cloud.TunnelHandle{}, nil, cerr
+			}
+			cl.set(key, undo)
+		}
+		d.own.setDevice(key, parsed.DeviceID)
+		r := markReplaces(spec.reservation(key, parsed.Serial, parsed.DeviceID), old.SessionID)
 		repl = &r
 	}
 	// Otherwise the CLI named no new session (or the same one): old is still
 	// the live session, now behind a new local serial.
+	at.mu.Lock()
+	at.claimed = true
+	at.mu.Unlock()
 
 	d.mu.Lock()
 	var stale []*activeTunnel
@@ -1035,10 +1095,13 @@ func (d *Driver) stopRemote(ctx context.Context, res cloud.TunnelReservation, cr
 }
 
 // Release stops the local connect process and runs `device-tunnel stop` for
-// the device to release the remote session. A reservation that no longer owns
-// its device (a reconnect handed the device to a replacement session) only
-// has its local state cleaned: a stop is keyed by device and would end the
-// replacement.
+// the device to release the remote session. A session a reconnect in this
+// process replaced is only cleaned up locally: the device holds the
+// replacement now, and a stop by device would end it.
+//
+// A failed remote stop keeps the session's hold on the orchestrator and its
+// place in the registry, so the retry still has an orchestrator to talk to and
+// nothing issues a plain `stop`, which would end every other session too.
 func (d *Driver) Release(ctx context.Context, res cloud.TunnelReservation) error {
 	d.mu.Lock()
 	at := d.tunnels[res.SessionID]
@@ -1051,13 +1114,24 @@ func (d *Driver) Release(ctx context.Context, res cloud.TunnelReservation) error
 	if res.SessionID == "" {
 		return nil
 	}
-	defer d.dropHolder(res.SessionID)
+	finish := func() {
+		d.dropHeldHolder(res.SessionID)
+		d.own.done(res.SessionID)
+	}
 
-	if d.supersededBy(res) {
+	if d.own.isReplaced(res.SessionID) {
+		finish()
 		return nil
 	}
-	if stopArgs(res) == nil {
+	tgt, ok := stopTargetFor(res)
+	if !ok {
+		finish()
 		return nil
+	}
+	// A stop by name ends whichever same-named device a session holds, so it
+	// cannot tell two sessions apart. Wait until the others are gone.
+	if tgt.flag == "--device-name" && d.own.shareName(res.SessionID, tgt.value) {
+		return fmt.Errorf("%w: another live session was requested as %s and has no device ID, so a stop by name could end it; retrying", cloud.ErrUnavailable, tgt.value)
 	}
 
 	creds, _ := d.resolveCreds()
@@ -1071,7 +1145,11 @@ func (d *Driver) Release(ctx context.Context, res cloud.TunnelReservation) error
 	if err := d.ensureOrch(ctx, creds, res.SessionID); err != nil {
 		return err
 	}
-	return d.stopRemote(ctx, res, creds)
+	if err := d.stopRemote(ctx, res, creds); err != nil {
+		return err
+	}
+	finish()
+	return nil
 }
 
 func validUsername(s string) bool {
