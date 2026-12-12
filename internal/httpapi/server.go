@@ -18,6 +18,7 @@ import (
 
 	"github.com/bmcreations/loupe/internal/awake"
 	"github.com/bmcreations/loupe/internal/clipshare"
+	"github.com/bmcreations/loupe/internal/cloud"
 	"github.com/bmcreations/loupe/internal/pairing"
 	"github.com/bmcreations/loupe/internal/peer"
 	"github.com/bmcreations/loupe/internal/record"
@@ -119,6 +120,9 @@ type Server struct {
 	// revyl starts Revyl cloud devices through the user's revyl CLI
 	// (revyl.go). Nil answers 404 on /api/revyl*.
 	revyl *RevylDevices
+	// cloud holds all registered cloud device providers served under
+	// /api/cloud/* (including adapters for remote and revyl when set).
+	cloud *cloud.Registry
 	// devs creates AVDs through avdmanager and simulators through simctl
 	// from what is installed. Nil when neither can, and /api/devices then
 	// answers 404.
@@ -353,6 +357,13 @@ var routes = []route{
 	{"/api/revyl/billing", []string{http.MethodGet}, (*Server).handleRevylBilling, ""},
 	{"/api/revyl/cli", []string{http.MethodPost}, (*Server).handleRevylCLI, ""},
 	{"/api/revyl/targets", []string{http.MethodGet}, (*Server).handleRevylTargets, ""},
+	{"/api/cloud/providers", []string{http.MethodGet}, (*Server).handleCloudProviders, ""},
+	{"/api/cloud/{provider}/sessions", []string{http.MethodGet, http.MethodPost, http.MethodDelete}, (*Server).handleCloudSessions, ""},
+	{"/api/cloud/{provider}/sessions/extend", []string{http.MethodPost}, (*Server).handleCloudSessionsExtend, ""},
+	{"/api/cloud/{provider}/catalog", []string{http.MethodGet}, (*Server).handleCloudCatalog, ""},
+	{"/api/cloud/{provider}/account", []string{http.MethodGet, http.MethodPost, http.MethodDelete}, (*Server).handleCloudAccount, ""},
+	{"/api/cloud/{provider}/cli", []string{http.MethodPost}, (*Server).handleCloudCLI, ""},
+	{"/api/cloud/{provider}/billing", []string{http.MethodGet}, (*Server).handleCloudBilling, ""},
 	{"/api/devices/options", []string{http.MethodGet}, (*Server).handleDeviceOptions, ""},
 	{"/api/devices/shutdown", []string{http.MethodPost}, (*Server).handleDeviceShutdown, ""},
 	{"/api/devices/boot", []string{http.MethodGet, http.MethodPost}, (*Server).handleDeviceBoot, ""},
@@ -507,7 +518,7 @@ func (s *Server) handleTargets(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Query().Get("local") == "1" {
 		rows = s.mgr.LocalTargets
 	}
-	targets := s.revyl.decorate(s.remote.decorate(s.slot.withCreation(rows(r.Context()))))
+	targets := s.decorateCloud(s.revyl.decorate(s.remote.decorate(s.slot.withCreation(rows(r.Context())))))
 	s.claims.decorate(targets)
 	ids := make([]string, 0, len(targets))
 	for _, t := range targets {

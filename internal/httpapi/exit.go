@@ -4,6 +4,8 @@ import (
 	"context"
 	"sync"
 	"time"
+
+	"github.com/bmcreations/loupe/internal/cloud"
 )
 
 // ExitStopBudget is how long exit gives the billed-device stops, counted
@@ -40,4 +42,13 @@ func StopBilledDevices(ctx context.Context, rd *RemoteDevices, rv *RevylDevices)
 	case <-done:
 	case <-ctx.Done():
 	}
+}
+
+// StopBilledCloud ends billed sessions across every cloud device provider in
+// reg concurrently, returning once all finish or ctx expires.
+func StopBilledCloud(ctx context.Context, reg *cloud.Registry) {
+	if reg == nil {
+		return
+	}
+	reg.StopAll(ctx)
 }

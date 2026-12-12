@@ -365,7 +365,9 @@ CLI.
 
 ### Sessions
 
-- `POST /api/revyl` starts one device at a time; another start answers 409.
+- `POST /api/revyl` starts one device at a time; another start answers 409,
+  as does a start once `LOUPE_CLOUD_MAX_SESSIONS` sessions loupe started are
+  active or stopping.
   While it starts, `/api/targets` has a `revyl-starting:<key>` row with state
   `starting` and transport `cloud`. The start waits for Revyl's queue, up to
   6 minutes.
@@ -401,9 +403,15 @@ CLI.
   or not the client waits for the answer, so a client that hangs up or times
   out does not leave the device billing. Until the CLI confirms, the device
   stays in `/api/revyl` as `stopping` and keeps its target, and a second
-  `DELETE` answers 409. A stop that fails or runs out of time answers 502
-  and puts the device back to `active` with `stopError`, so it can be
-  stopped again. Exit waits for a stop in progress, within its 10 seconds.
+  `DELETE` while that stop runs answers 409. A stop that fails or runs out of time answers 502
+  and leaves the device `stopping` with `stopError`. loupe retries the stop
+  5 s later, doubling up to 5 minutes, until Revyl confirms it or the session
+  is gone from the account, and a `DELETE` meanwhile retries at once. Exit
+  retries it too. Exit waits for a stop in progress, within its 10 seconds.
+  A device that never stops counts toward `LOUPE_CLOUD_MAX_SESSIONS` and keeps
+  the account from signing out; `DELETE /api/cloud/revyl/sessions?key=…&force=1`
+  tries the stop once more and drops the row either way, with a `warning` that
+  the session may still be billed.
 - Until loupe has read the account's sessions once, it does not know a
   device left running before it restarted. Until then, a `DELETE /api/revyl`
   for a device it does not know runs `revyl device list` first, so that one is

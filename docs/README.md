@@ -12,6 +12,7 @@ The top-level `README.md` says what loupe does. Start with
 | [targets.md](targets.md) | AVDs (boot, pause, idle shutdown, reset, New device), the Android phone keyboard, the clipboard, device frames |
 | [ios.md](ios.md) | iOS simulators through simcap, and physical iPhones and iPads |
 | [security.md](security.md) | What the token protects and what it doesn't, pairing a device, sessions and revoking them |
+| [cloud.md](cloud.md) | Cloud device providers: session limits, stops and forced drops, what a provider author hooks into, and per-provider notes |
 | [ci.md](ci.md) | loupe and a device on a GitHub-hosted runner: which device runs where, the limits, measured boot times |
 | [../action/README.md](../action/README.md) | The GitHub Action that installs a PR's APK and links the PR to the device |
 | [../action/setup/README.md](../action/setup/README.md) | The GitHub Action that starts loupe and a device on a hosted runner |

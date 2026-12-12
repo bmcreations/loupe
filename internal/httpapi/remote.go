@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/bmcreations/loupe/internal/cloud"
 	"github.com/bmcreations/loupe/internal/target/firebase"
 )
 
@@ -136,6 +137,12 @@ type RemoteDevices struct {
 	reconnecting map[string]bool
 	retryAt      map[string]time.Time
 	retryWait    map[string]time.Duration
+	// relAt is when a releasing row whose release failed may be tried
+	// again, and relWait how long the next failure waits. retrying counts
+	// the retries RetryReleases has running, so ReleaseAll can wait for them.
+	relAt    map[string]time.Time
+	relWait  map[string]time.Duration
+	retrying sync.WaitGroup
 }
 
 // NewRemoteDevices takes the CLI lookup, not a path: the CLI may be installed
@@ -159,8 +166,14 @@ func (r *RemoteDevices) Installed() bool {
 // install.
 func (r *RemoteDevices) SetAndroidTools(t *AndroidTools) { r.tools = t }
 
-// SetRemoteDevices enables /api/remote. Nil leaves its routes answering 404.
-func (s *Server) SetRemoteDevices(r *RemoteDevices) { s.remote = r }
+// SetRemoteDevices enables /api/remote and registers Firebase in the unified
+// /api/cloud/firebase registry. Nil leaves /api/remote answering 404.
+func (s *Server) SetRemoteDevices(r *RemoteDevices) {
+	s.remote = r
+	if r != nil {
+		s.ensureCloudRegistry().Register(firebaseCloudAdapter{rd: r})
+	}
+}
 
 func (r *RemoteDevices) exec(ctx context.Context, args ...string) ([]byte, []byte, error) {
 	if r.run != nil {
@@ -269,11 +282,21 @@ func (r *RemoteDevices) Reserve(project, codename string, api int, model string)
 		r.mu.Unlock()
 		return "", errClosing
 	}
+	held := 0
 	for _, it := range r.items {
 		if it.State == remoteReserving {
 			r.mu.Unlock()
 			return "", errBusy
 		}
+		if it.State == remoteActive || it.State == remoteReleasing {
+			held++
+		}
+	}
+	// Read at call time, so a test's Setenv and a restart-free change apply.
+	// A releasing row still bills until Google confirms it, so it counts.
+	if limit := cloud.MaxSessions(); held >= limit {
+		r.mu.Unlock()
+		return "", capErr(errBusy, held, limit)
 	}
 	it := &RemoteReservation{
 		Key: newRemoteKey(), Project: project, Codename: codename, API: api, Model: model,
@@ -292,6 +315,24 @@ var (
 	errBusy    = errors.New("another reservation is being made")
 	errClosing = errors.New("loupe is shutting down")
 )
+
+// capError is a refusal at LOUPE_CLOUD_MAX_SESSIONS. It reads as the cap,
+// not as base's own message, and still matches base with errors.Is, so the
+// handlers answer it 409 as they do base.
+type capError struct {
+	base        error
+	held, limit int
+}
+
+func (e *capError) Error() string {
+	return fmt.Sprintf("%d cloud sessions are already held, the most %s allows (%d); stop one first", e.held, cloud.EnvMaxSessions, e.limit)
+}
+
+func (e *capError) Unwrap() error { return e.base }
+
+func capErr(base error, held, limit int) error {
+	return &capError{base: base, held: held, limit: limit}
+}
 
 var errHolding = errors.New("release the reserved device before signing out")
 
@@ -612,7 +653,7 @@ func (r *RemoteDevices) ExpireDue() {
 	}
 }
 
-// Watch runs ExpireDue and ReconnectLost until ctx ends.
+// Watch runs ExpireDue, RetryReleases and ReconnectLost until ctx ends.
 func (r *RemoteDevices) Watch(ctx context.Context) {
 	t := time.NewTicker(5 * time.Second)
 	defer t.Stop()
@@ -622,8 +663,72 @@ func (r *RemoteDevices) Watch(ctx context.Context) {
 			return
 		case <-t.C:
 			r.ExpireDue()
+			r.RetryReleases()
 			r.ReconnectLost()
 		}
+	}
+}
+
+const (
+	// remoteReleaseRetryFirst and remoteReleaseRetryMax bound the wait
+	// between automatic retries of a release Google has not confirmed. A
+	// releasing row may still bill, so the first retry comes soon.
+	remoteReleaseRetryFirst = 5 * time.Second
+	remoteReleaseRetryMax   = 5 * time.Minute
+)
+
+// RetryReleases tries again each releasing row whose release failed, with
+// backoff, so a device Google did not let go of is not left billing until
+// someone presses Release again or loupe restarts. A row whose release is
+// in the CLI right now is skipped, and nothing starts once ReleaseAll has.
+func (r *RemoteDevices) RetryReleases() {
+	r.mu.Lock()
+	if r.closing {
+		r.mu.Unlock()
+		return
+	}
+	now := r.now()
+	var due []string
+	for _, it := range r.items {
+		if it.State != remoteReleasing || r.releasing[it.Key] || now.Before(r.relAt[it.Key]) {
+			continue
+		}
+		due = append(due, it.Key)
+	}
+	// Under the lock while not closing, so ReleaseAll's wait sees each one.
+	r.retrying.Add(len(due))
+	r.mu.Unlock()
+	for _, key := range due {
+		go func() {
+			defer r.retrying.Done()
+			err := r.release(context.Background(), key)
+			if errors.Is(err, errReleaseRunning) {
+				return
+			}
+			r.mu.Lock()
+			it := r.findLocked(key)
+			if err == nil || it == nil || it.State != remoteReleasing {
+				delete(r.relAt, key)
+				delete(r.relWait, key)
+			} else {
+				if r.relAt == nil {
+					r.relAt, r.relWait = map[string]time.Time{}, map[string]time.Duration{}
+				}
+				r.relWait[key] = cloud.NextBackoff(r.relWait[key], remoteReleaseRetryFirst, remoteReleaseRetryMax)
+				r.relAt[key] = r.now().Add(r.relWait[key])
+			}
+			var rec map[string]any
+			if it != nil {
+				rec = map[string]any{"action": "release-retry", "reservation": it.Reservation, "project": it.Project}
+			} else {
+				rec = map[string]any{"action": "release-retry"}
+			}
+			r.mu.Unlock()
+			if err != nil {
+				rec["error"] = err.Error()
+			}
+			r.record(rec)
+		}()
 	}
 }
 
@@ -774,7 +879,9 @@ func (r *RemoteDevices) ReleaseAll(ctx context.Context) {
 	// now would leave the device billing until it expired. If ctx ends
 	// first, the next start's Load releases what it made.
 	done := make(chan struct{})
-	go func() { r.creating.Wait(); close(done) }()
+	// An automatic release retry in flight holds its row: end would answer
+	// errReleaseRunning and skip it, so wait for it to settle first.
+	go func() { r.creating.Wait(); r.retrying.Wait(); close(done) }()
 	select {
 	case <-done:
 	case <-ctx.Done():

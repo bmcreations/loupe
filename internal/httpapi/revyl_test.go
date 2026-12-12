@@ -21,7 +21,9 @@ import (
 
 // fakeRevylScript stands in for the revyl CLI. It logs argv, prints
 // <cmd>-<sub>.json from its directory, fails with <cmd>-<sub>.fail, and
-// waits for a <cmd>-<sub>.hold file to go away first. `auth login` prints
+// waits for a <cmd>-<sub>.hold file to go away first, then logs to
+// finished.log. A failing command prints <cmd>-<sub>.out first, as a
+// `device start` that brought a device up and then failed does. `auth login` prints
 // what revyl-cli v0.2.27 prints (cmd/revyl/auth.go:370-373) to stderr and
 // then waits for "approve", as the real one waits for the browser.
 //
@@ -46,6 +48,9 @@ fi
 printf '%s\037' "$@" >> "$dir/argv.log"
 printf '\n' >> "$dir/argv.log"
 while [ -f "$dir/$1-$2.hold" ]; do sleep 0.02; done
+# Only a run that outlived its hold gets here, so a test can tell a command
+# that finished from one that was killed while held.
+echo "$1 $2" >> "$dir/finished.log"
 if [ "$1 $2" = "device tunnel" ] && [ ! -f "$dir/device-tunnel.fail" ]; then
   echo "Tunnel active" >&2
   exec sleep 60
@@ -60,7 +65,10 @@ if [ "$1 $2" = "auth login" ]; then
   cp "$dir/auth-status.json.signed-in" "$dir/auth-status.json"
   exit 0
 fi
-if [ -f "$dir/$1-$2.fail" ]; then cat "$dir/$1-$2.fail" >&2; exit 1; fi
+if [ -f "$dir/$1-$2.fail" ]; then
+  [ -f "$dir/$1-$2.out" ] && cat "$dir/$1-$2.out"
+  cat "$dir/$1-$2.fail" >&2; exit 1
+fi
 [ -f "$dir/$1-$2.json" ] && cat "$dir/$1-$2.json"
 exit 0
 `
@@ -82,6 +90,9 @@ func revylServer(t *testing.T) *revylRig {
 		t.Fatal(err)
 	}
 	rig := &revylRig{t: t, dir: dir}
+	// What the CLI prints for a stop that went through; CLI.Stop counts
+	// nothing else as one.
+	rig.file("device-stop.json", `{"stopped":true}`)
 	// The registry, as NewServer makes one, so SetRevylDevices wires
 	// extension expiry to the tunnels.
 	s := &Server{mgr: NewManager(target.Options{}), exts: newExtensionRegistry()}
@@ -835,7 +846,7 @@ func (r *revylRig) started() RevylDevice {
 }
 
 // A stop that fails leaves the device billing, so it must stay where a
-// client can see it and stop it again.
+// client can see it, still stopping, and stop it again.
 func TestRevylAFailedStopKeepsTheDeviceForARetry(t *testing.T) {
 	rig := revylServer(t)
 	dev := rig.started()
@@ -844,7 +855,7 @@ func TestRevylAFailedStopKeepsTheDeviceForARetry(t *testing.T) {
 		t.Fatalf("failed stop = %d %s", rec.Code, rec.Body)
 	}
 	l := rig.list()
-	if len(l) != 1 || l[0].State != revylActive || !strings.Contains(l[0].StopError, "network unreachable") {
+	if len(l) != 1 || l[0].State != revylStopping || !strings.Contains(l[0].StopError, "network unreachable") {
 		t.Fatalf("list after a failed stop = %+v", l)
 	}
 	if _, ok := targetRow(t, rig.s, dev.Target); !ok {

@@ -59,6 +59,9 @@ func (s *Server) authed(next http.Handler) http.Handler {
 		// -no-auth: every caller holds what the master token would give,
 		// pairing included.
 		if s.token == "" {
+			if strings.HasPrefix(r.URL.Path, "/api/cloud/") && !allowNoAuthCloud(w, r) {
+				return
+			}
 			next.ServeHTTP(w, withCred(r, credential{method: credMaster}))
 			return
 		}
