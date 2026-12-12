@@ -385,14 +385,19 @@ func TestDirWalkRealShell(t *testing.T) {
 	}
 	outside := t.TempDir()
 	const secret = "OUTSIDE-SECRET"
-	os.WriteFile(filepath.Join(outside, "s"), []byte(secret), 0o644)
-
-	write := func(rel, data string) {
-		p := filepath.Join(root, rel)
-		os.MkdirAll(filepath.Dir(p), 0o755)
-		if err := os.WriteFile(p, []byte(data), 0o644); err != nil {
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
 			t.Fatal(err)
 		}
+	}
+	must(os.WriteFile(filepath.Join(outside, "s"), []byte(secret), 0o644))
+
+	write := func(rel, data string) {
+		t.Helper()
+		p := filepath.Join(root, rel)
+		must(os.MkdirAll(filepath.Dir(p), 0o755))
+		must(os.WriteFile(p, []byte(data), 0o644))
 	}
 	files := map[string]string{
 		"a.txt": "hello", "empty": "", "sub/nested/deep.txt": "deep",
@@ -403,18 +408,20 @@ func TestDirWalkRealShell(t *testing.T) {
 	for rel, data := range files {
 		write(rel, data)
 	}
-	os.Mkdir(filepath.Join(root, "emptydir"), 0o755)
+	must(os.Mkdir(filepath.Join(root, "emptydir"), 0o755))
 	write(`back\slash`, "10")
 	write("new\nline", secret)
 	write("SWAPME-file", secret)
 	write("SWAPME-dir/inner", secret)
-	os.Symlink(filepath.Join(outside, "s"), filepath.Join(root, "filelink"))
-	os.Symlink(outside, filepath.Join(root, "dirlink"))
-	write("locked", secret)
-	os.Chmod(filepath.Join(root, "locked"), 0)
+	must(os.Symlink(filepath.Join(outside, "s"), filepath.Join(root, "filelink")))
+	must(os.Symlink(outside, filepath.Join(root, "dirlink")))
+	const lockedData = "LOCKED-BYTES"
+	write("locked", lockedData)
+	must(os.Chmod(filepath.Join(root, "locked"), 0))
 	skipped := 7 // backslash, newline, two links, two swaps, locked
-	if os.Geteuid() == 0 {
-		files["locked"] = secret // root opens a mode-000 file
+	asRoot := os.Geteuid() == 0
+	if asRoot {
+		files["locked"] = lockedData // root opens a mode-000 file
 		skipped = 6
 	}
 
@@ -447,12 +454,34 @@ case $out in *SWAPME*) echo /elsewhere ;; *) printf '%s\n' "$out" ;; esac`)
 			if strings.Contains(out, secret) {
 				t.Errorf("the stream holds bytes it must not read:\n%q", out)
 			}
+			if !asRoot && strings.Contains(out, lockedData) {
+				t.Errorf("the stream holds the mode-000 file's bytes:\n%q", out)
+			}
+
+			// Each swap is refused by its own check: the file by the
+			// readlink of its open fd/0, the folder by the readlink of
+			// /proc/self/cwd after the cd. Neither is listed or read.
+			lines := map[string]bool{}
+			for _, l := range strings.Split(out, "\n") {
+				lines[l] = true
+			}
+			for _, want := range []string{"LOUPE_X=SWAPME-file", "LOUPE_X=SWAPME-dir", "LOUPE_L=filelink", "LOUPE_L=dirlink"} {
+				if !lines[want] {
+					t.Errorf("no %q record in the stream:\n%q", want, out)
+				}
+			}
+			if !asRoot && !lines["LOUPE_U=locked"] {
+				t.Errorf("no LOUPE_U=locked record in the stream:\n%q", out)
+			}
+			if strings.Contains(out, "|SWAPME-") || strings.Contains(out, "SWAPME-dir/") {
+				t.Errorf("a swapped entry was listed or entered:\n%q", out)
+			}
 		})
 	}
 
 	// The root reached through a link fails its own check: no output.
 	link := filepath.Join(t.TempDir(), "root")
-	os.Symlink(root, link)
+	must(os.Symlink(root, link))
 	for _, shell := range listShells() {
 		if out := runWalk(t, shell, bin, link); out != "" {
 			t.Errorf("%s: root through a link printed %q", shell, out)
