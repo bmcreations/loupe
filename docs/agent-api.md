@@ -641,7 +641,8 @@ Macrobenchmark traces without `adb pull`. It never writes to the device. A
 file comes back as its bytes (`application/octet-stream`, with
 `Content-Length`). A folder comes back as a tar (`application/x-tar`) of the
 folders and regular files in it, each named under the folder's own name.
-Symlinks, hard links and anything else are left out. `X-Loupe-Path` names
+Symlinks, hard links and anything else are left out, except that a hard
+link in an app's data folder comes through as a file. `X-Loupe-Path` names
 the path that was read, after links are resolved.
 
 Where a pull may read depends on the target:
@@ -657,7 +658,12 @@ Where a pull may read depends on the target:
   app's `databases` folder rather than one `.db` file to get its `-wal` and
   `-shm` files with it. The path is resolved on the device with
   `readlink -f`, and the resolved path is what is read. A folder's files the
-  shell user can't read are missing from the tar. A read through `run-as`
+  shell user can't read are missing from the tar. An app's data folder is
+  read one file at a time, each checked once it is open, at roughly 10 ms
+  a file: an entry the app can't read, one swapped or removed during the
+  pull, and one with a newline in its name are left out. A file that
+  changes size while it is read is cut or padded with zeros to the size it
+  had when it was opened. A read through `run-as`
   must resolve inside that app's data folder: a symlink in `files/` that
   points at `/sdcard` or another app's data answers 403, even where the
   shell user could read the target by its own path, or the app can't
@@ -691,7 +697,7 @@ the allowed set is refused before anything reaches the device. Unlike the other 
 marked hands off or claimed by another agent, since it reaches into the
 device's storage, not only its screen. A person at the phone doesn't hold it
 off. The trace records `pull` with the package, path, bytes, entries left out
-and time.
+(`skipped`) and time.
 
 #### Listing a folder: `list=1`
 
