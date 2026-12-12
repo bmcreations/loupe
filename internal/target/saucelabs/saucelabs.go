@@ -7,9 +7,11 @@
 // serial via Sauce Labs' `access-api-connect` CLI so internal/target/android
 // streams and controls it like any local device.
 //
-// Note: `access-api-connect` also supports `usbmuxd` tunneling for private
-// real iOS devices, which can bridge into internal/target/ios in a future
-// Phase 2 integration.
+// Android only. `access-api-connect` can also forward an iOS device through
+// usbmuxd, but that takes over /var/run/usbmuxd and needs root, which loupe does
+// not run as. The CLI listens on a fixed 127.0.0.1:7001 and never runs
+// `adb connect`, so loupe runs it and allows one Sauce session per host (see the
+// constants in cli.go).
 package saucelabs
 
 import (
@@ -19,10 +21,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -33,8 +37,14 @@ const (
 	// ProviderID is the stable registry identifier for Sauce Labs.
 	ProviderID = "saucelabs"
 
+	// Loupe's region names are the REST API host labels. The CLI spells them
+	// US, US_EAST and EU (cliRegions), and those spellings are accepted as
+	// input too.
+	//
 	// RegionUSWest1 is the US West Sauce Labs data center (default).
 	RegionUSWest1 = "us-west-1"
+	// RegionUSEast4 is the US East Sauce Labs data center.
+	RegionUSEast4 = "us-east-4"
 	// RegionEUCentral1 is the EU Central Sauce Labs data center.
 	RegionEUCentral1 = "eu-central-1"
 
@@ -45,6 +55,8 @@ const (
 	EnvUsername  = "SAUCE_USERNAME"
 	EnvAccessKey = "SAUCE_ACCESS_KEY"
 	EnvRegion    = "SAUCE_REGION"
+	// EnvAPIURL overrides the CLI's region. Loupe never forwards it.
+	EnvAPIURL = "SAUCE_API_URL"
 
 	// CLIBinaryName is the Sauce Labs Real Device Access tunnel CLI.
 	CLIBinaryName = "access-api-connect"
@@ -55,15 +67,35 @@ const (
 )
 
 var (
-	supportedRegions = []string{RegionUSWest1, RegionEUCentral1}
+	supportedRegions = []string{RegionUSWest1, RegionUSEast4, RegionEUCentral1}
 
 	regionAPIBaseURLs = map[string]string{
 		RegionUSWest1:    "https://api.us-west-1.saucelabs.com",
+		RegionUSEast4:    "https://api.us-east-4.saucelabs.com",
 		RegionEUCentral1: "https://api.eu-central-1.saucelabs.com",
 	}
 
+	// cliRegions maps a loupe region to the only SAUCE_REGION values
+	// access-api-connect accepts (access-api-connect --help).
+	cliRegions = map[string]string{
+		RegionUSWest1:    "US",
+		RegionUSEast4:    "US_EAST",
+		RegionEUCentral1: "EU",
+	}
+
+	// regionAliases are the CLI's spellings, lowercased, accepted as input so
+	// a SAUCE_REGION set up for the real CLI works unchanged.
+	regionAliases = map[string]string{
+		"us":      RegionUSWest1,
+		"us_east": RegionUSEast4,
+		"eu":      RegionEUCentral1,
+	}
+
+	// regionViewerBaseURLs: the us-east-4 host is UNVERIFIED (not seen in the
+	// CLI or in a live account); an unknown region falls back to the default.
 	regionViewerBaseURLs = map[string]string{
 		RegionUSWest1:    "https://app.saucelabs.com",
+		RegionUSEast4:    "https://app.us-east-4.saucelabs.com",
 		RegionEUCentral1: "https://app.eu-central-1.saucelabs.com",
 	}
 )
@@ -76,11 +108,15 @@ var (
 )
 
 // NormalizeRegion trims and lowercases region, defaulting empty input to
-// DefaultRegion ("us-west-1"), and rejects unknown regions with cloud.ErrBadRequest.
+// DefaultRegion ("us-west-1"), maps the CLI's spellings (US, US_EAST, EU) to
+// loupe's, and rejects unknown regions with cloud.ErrBadRequest.
 func NormalizeRegion(region string) (string, error) {
 	r := strings.ToLower(strings.TrimSpace(region))
 	if r == "" {
 		return DefaultRegion, nil
+	}
+	if a, ok := regionAliases[r]; ok {
+		r = a
 	}
 	if _, ok := regionAPIBaseURLs[r]; !ok {
 		return "", fmt.Errorf("%w: unsupported Sauce Labs region %q (supported: %s)",
@@ -114,6 +150,9 @@ type Config struct {
 	StatePath string
 	// CLIBin optionally overrides the path to the access-api-connect binary.
 	CLIBin string
+	// ADBBin optionally overrides the path to adb, which Connect runs to
+	// `adb connect` the tunnel (the CLI does not).
+	ADBBin string
 	// Presence reports adb's state for a serial ("device", "offline", "missing", "").
 	Presence func(id string) string
 	// EndTarget closes any open loupe session and removes the target row.
@@ -124,22 +163,38 @@ type Config struct {
 	Now func() time.Time
 
 	// Injectable hooks for tests (production defaults are used when nil).
-	Transport    http.RoundTripper
-	StartTunnel  TunnelStarter
-	FindCLI      func(override string) string
+	Transport   http.RoundTripper
+	StartTunnel TunnelStarter
+	FindCLI     func(override string) string
+	FindADB     func(override string) string
+	RunADB      ADBRunner
+	// ProbePort reports whether the tunnel's fixed address can be bound.
+	ProbePort    func(addr string) error
 	Getenv       func(string) string
 	PollInterval time.Duration
+	// ReadyGrace and ADBRetryDelay shorten the Connect waits in tests.
+	ReadyGrace    time.Duration
+	StartTimeout  time.Duration
+	ADBRetryDelay time.Duration
 }
 
 // Driver implements cloud.ADBTunnelDriver and cloud.Authenticator for Sauce Labs.
 type Driver struct {
 	creds        *cloud.CredStore
 	cliBin       string
+	adbBin       string
 	httpClient   *http.Client
 	startTunnel  TunnelStarter
 	findCLI      func(override string) string
+	findADB      func(override string) string
+	runADB       ADBRunner
+	probePort    func(addr string) error
 	getenv       func(string) string
 	pollInterval time.Duration
+
+	readyGrace    time.Duration
+	startTimeout  time.Duration
+	adbRetryDelay time.Duration
 }
 
 // NewDriver constructs a Sauce Labs ADB-tunnel driver.
@@ -160,6 +215,30 @@ func NewDriver(cfg Config) *Driver {
 	if getenvFn == nil {
 		getenvFn = os.Getenv
 	}
+	findADBFn := cfg.FindADB
+	if findADBFn == nil {
+		findADBFn = FindADB
+	}
+	runADBFn := cfg.RunADB
+	if runADBFn == nil {
+		runADBFn = defaultRunADB
+	}
+	probeFn := cfg.ProbePort
+	if probeFn == nil {
+		probeFn = probeTunnelPort
+	}
+	grace := cfg.ReadyGrace
+	if grace <= 0 {
+		grace = defaultReadyGrace
+	}
+	startTimeout := cfg.StartTimeout
+	if startTimeout <= 0 {
+		startTimeout = defaultStartTimeout
+	}
+	adbRetry := cfg.ADBRetryDelay
+	if adbRetry <= 0 {
+		adbRetry = defaultADBRetry
+	}
 	poll := cfg.PollInterval
 	if poll <= 0 {
 		poll = defaultPollInterval
@@ -167,15 +246,27 @@ func NewDriver(cfg Config) *Driver {
 	return &Driver{
 		creds:        cfg.Creds,
 		cliBin:       cfg.CLIBin,
+		adbBin:       cfg.ADBBin,
 		httpClient:   &http.Client{Transport: transport, Timeout: defaultHTTPTimeout, CheckRedirect: apiOrigins.CheckRedirect},
 		startTunnel:  startFn,
 		findCLI:      findFn,
+		findADB:      findADBFn,
+		runADB:       runADBFn,
+		probePort:    probeFn,
 		getenv:       getenvFn,
 		pollInterval: poll,
+
+		readyGrace:    grace,
+		startTimeout:  startTimeout,
+		adbRetryDelay: adbRetry,
 	}
 }
 
 // NewProvider constructs a Sauce Labs cloud.Provider backed by cloud.ADBTunnelManager.
+//
+// The manager is capped at one session whatever LOUPE_CLOUD_MAX_SESSIONS says:
+// access-api-connect listens on a fixed port with no flag to change it, so a
+// second tunnel on the same host cannot start.
 func NewProvider(cfg Config) (*cloud.ADBTunnelManager, error) {
 	drv := NewDriver(cfg)
 	return cloud.NewADBTunnelManager(cloud.ADBTunnelConfig{
@@ -185,6 +276,8 @@ func NewProvider(cfg Config) (*cloud.ADBTunnelManager, error) {
 		EndTarget: cfg.EndTarget,
 		Trace:     cfg.Trace,
 		Now:       cfg.Now,
+
+		MaxSessions: 1,
 	})
 }
 
@@ -493,12 +586,21 @@ func (d *Driver) Preflight(_ context.Context, req cloud.StartRequest) error {
 	if d.findCLI(d.cliBin) == "" {
 		return fmt.Errorf("%w: %s CLI not found", cloud.ErrNotInstalled, CLIBinaryName)
 	}
+	if d.findADB(d.adbBin) == "" {
+		return fmt.Errorf("%w: adb not found (needed to connect the Sauce Labs tunnel)", cloud.ErrNotInstalled)
+	}
 	auth, err := d.requireAuth()
 	if err != nil {
 		return err
 	}
 	if _, _, err := resolveRegionURL(req.Scope, auth.region); err != nil {
 		return err
+	}
+	// The CLI's port is fixed, so a holder (a stale tunnel, another tool) makes
+	// the start fail after a paid session is reserved. Say so before that.
+	if err := d.probePort(net.JoinHostPort(TunnelHost, strconv.Itoa(TunnelPort))); err != nil {
+		return fmt.Errorf("%w: %s:%d is in use, and %s listens only there, so one Sauce Labs session per host: %s",
+			cloud.ErrBusy, TunnelHost, TunnelPort, CLIBinaryName, err)
 	}
 	return nil
 }
@@ -662,9 +764,10 @@ func isTerminalFailureState(state string) bool {
 	}
 }
 
-// Connect launches `access-api-connect` for a reserved session with credentials
-// passed strictly via subprocess environment variables (never on argv) and
-// parses the resulting local ADB serial (localhost:<port>).
+// Connect launches `access-api-connect <sessionId>` with credentials passed
+// strictly via subprocess environment variables (never on argv), waits for it to
+// be ready, and runs `adb connect` for its fixed local address, which the CLI
+// does not do itself. The returned serial is exactly the string given to adb.
 func (d *Driver) Connect(ctx context.Context, res cloud.TunnelReservation) (cloud.TunnelHandle, error) {
 	if !validSessionID(res.SessionID) {
 		return cloud.TunnelHandle{}, fmt.Errorf("%w: invalid sessionId", cloud.ErrBadRequest)
@@ -682,11 +785,16 @@ func (d *Driver) Connect(ctx context.Context, res cloud.TunnelReservation) (clou
 	if bin == "" {
 		return cloud.TunnelHandle{}, fmt.Errorf("%w: %s CLI not found", cloud.ErrNotInstalled, CLIBinaryName)
 	}
+	adb := d.findADB(d.adbBin)
+	if adb == "" {
+		return cloud.TunnelHandle{}, fmt.Errorf("%w: adb not found (needed to connect the Sauce Labs tunnel)", cloud.ErrNotInstalled)
+	}
 
-	// Credentials are passed exclusively via subprocess environment variables,
-	// never on argv.
-	args := []string{"--session-id", res.SessionID}
-	env := buildTunnelEnv(cloud.ChildEnv([]string{"SAUCE_"}), auth.username, auth.accessKey, region)
+	// The session id is the one positional argument and must come last: Go's
+	// flag package stops parsing at the first non-flag. Credentials go in the
+	// environment, never on argv.
+	args := []string{res.SessionID}
+	env := buildTunnelEnv(cloud.ChildEnv([]string{"SAUCE_"}), auth.username, auth.accessKey, cliRegions[region])
 
 	proc, err := d.startTunnel(ctx, bin, args, env)
 	if err != nil {
@@ -694,8 +802,8 @@ func (d *Driver) Connect(ctx context.Context, res cloud.TunnelReservation) (clou
 			cloud.ErrUpstream, CLIBinaryName, auth.sanitize(err.Error()))
 	}
 
-	serial, lastLine, scanErr := waitForTunnelSerial(ctx, proc)
-	if serial == "" {
+	port, lastLine, scanErr := waitForTunnel(ctx, proc, d.readyGrace, d.startTimeout)
+	if port == 0 {
 		if proc.Close != nil {
 			_ = proc.Close()
 		}
@@ -704,24 +812,30 @@ func (d *Driver) Connect(ctx context.Context, res cloud.TunnelReservation) (clou
 		}
 		msg := auth.sanitize(firstNonEmpty(lastLine, errString(scanErr)))
 		if msg == "" {
-			msg = CLIBinaryName + " exited before exposing an ADB serial"
+			msg = CLIBinaryName + " exited before it was ready"
 		}
 		return cloud.TunnelHandle{}, fmt.Errorf("%w: %s", cloud.ErrUpstream, msg)
 	}
 
-	// Drain remaining output in the background so the long-lived tunnel process
-	// never blocks on a full stdout/stderr pipe.
-	go func() {
-		if proc.Output != nil {
-			_, _ = io.Copy(io.Discard, proc.Output)
-			_ = proc.Output.Close()
+	serial := net.JoinHostPort(TunnelHost, strconv.Itoa(port))
+	if err := d.adbConnect(ctx, adb, serial); err != nil {
+		if proc.Close != nil {
+			_ = proc.Close()
 		}
-	}()
+		if ctx.Err() != nil {
+			return cloud.TunnelHandle{}, ctx.Err()
+		}
+		return cloud.TunnelHandle{}, fmt.Errorf("%w: %s", cloud.ErrUpstream, auth.sanitize(err.Error()))
+	}
 
-	return cloud.TunnelHandle{
-		Serial: serial,
-		Close:  proc.Close,
-	}, nil
+	closeFn := func() error {
+		d.adbDisconnect(adb, serial)
+		if proc.Close != nil {
+			return proc.Close()
+		}
+		return nil
+	}
+	return cloud.TunnelHandle{Serial: serial, Close: closeFn}, nil
 }
 
 // Release terminates the remote Sauce Labs RDC session.

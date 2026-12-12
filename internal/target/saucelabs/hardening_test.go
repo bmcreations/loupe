@@ -134,14 +134,14 @@ func TestConnectEnvDropsUnrelatedVars(t *testing.T) {
 	cs := newTestCredStore(t)
 	_ = cs.Set(ProviderID, cloud.Credentials{Username: "u", AccessKey: "k123", Region: "us-west-1"})
 	var gotEnv []string
-	drv := NewDriver(Config{
+	drv := NewDriver((&fakeADB{}).config(Config{
 		Creds: cs, Getenv: mapGetenv(nil),
 		FindCLI: func(string) string { return "/bin/true" },
 		StartTunnel: func(_ context.Context, _ string, _ []string, env []string) (*TunnelProcess, error) {
 			gotEnv = env
-			return &TunnelProcess{Output: io.NopCloser(strings.NewReader("ready on 127.0.0.1:15555\n")), Close: func() error { return nil }}, nil
+			return &TunnelProcess{Output: io.NopCloser(strings.NewReader("listening on 127.0.0.1:7001\nReady.\n")), Close: func() error { return nil }}, nil
 		},
-	})
+	}))
 	if _, err := drv.Connect(context.Background(), cloud.TunnelReservation{SessionID: "s1"}); err != nil {
 		t.Fatalf("Connect: %v", err)
 	}
@@ -246,10 +246,20 @@ func TestPreflight(t *testing.T) {
 		{"not signed in", newTestCredStore, withCLI, cloud.StartRequest{}, cloud.ErrNotSignedIn},
 		{"ios platform", signedIn, withCLI, cloud.StartRequest{Platform: "ios"}, cloud.ErrBadRequest},
 		{"bad scope", signedIn, withCLI, cloud.StartRequest{Scope: "mars-1"}, cloud.ErrBadRequest},
+		{"adb missing", signedIn, withCLI, cloud.StartRequest{}, cloud.ErrNotInstalled},
+		{"tunnel port held", signedIn, withCLI, cloud.StartRequest{}, cloud.ErrBusy},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			drv := NewDriver(Config{Creds: tc.creds(t), Getenv: mapGetenv(nil), FindCLI: tc.cli, Transport: transport})
+			adb := &fakeADB{}
+			cfg := adb.config(Config{Creds: tc.creds(t), Getenv: mapGetenv(nil), FindCLI: tc.cli, Transport: transport})
+			switch tc.name {
+			case "adb missing":
+				cfg.FindADB = func(string) string { return "" }
+			case "tunnel port held":
+				cfg.ProbePort = func(string) error { return errors.New("address already in use") }
+			}
+			drv := NewDriver(cfg)
 			err := drv.Preflight(context.Background(), tc.req)
 			if tc.want == nil {
 				if err != nil {
