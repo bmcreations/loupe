@@ -107,6 +107,7 @@ type fakeCLI struct {
 	stopText          string // stop fails with this text
 	orchStartText     string // start fails with this text
 	devicesNeedOrch   bool   // devices fails unless the orchestrator is up
+	devicesText       string // devices fails with this text
 	// report receives grammar violations instead of t.Errorf, for the test
 	// that proves the fake rejects what the real CLI rejects.
 	report func(string)
@@ -438,6 +439,9 @@ func (f *fakeCLI) exec(c cliCall) cliResult {
 		return cliResult{stdout: b.String()}
 
 	case "devices":
+		if f.devicesText != "" {
+			return cliResult{stderr: f.devicesText + "\n", fail: true}
+		}
 		if f.devicesNeedOrch && !f.orchOn {
 			return cliResult{stderr: "Error: orchestrator is not running\n", fail: true}
 		}
