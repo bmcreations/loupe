@@ -1275,6 +1275,8 @@ func watchDevices(ctx context.Context, adb android.ADB, names func(context.Conte
 					// one restart per interval, so this prints at that rate.
 					rec["action"] = "restart-skipped"
 					fmt.Printf("adb: left the server alone after %d failures: %v\n", v.Failures, rerr)
+				} else if rerr != nil && pid == 0 {
+					fmt.Printf("adb: could not restart the server after %d failures: %v\n", v.Failures, rerr)
 				} else {
 					fmt.Printf("adb: restarted the server after %d failures (killed pid %d, err %v)\n", v.Failures, pid, rerr)
 				}
