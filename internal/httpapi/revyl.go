@@ -111,6 +111,10 @@ type RevylDevice struct {
 	stopDone  chan struct{}
 	retryAt   time.Time
 	retryWait time.Duration
+	// failOnStop marks the session a failed start left running: once its
+	// stop goes through, the row shows the start's failure instead of
+	// going.
+	failOnStop bool
 }
 
 // RevylListResponse is GET /api/revyl.
@@ -414,17 +418,28 @@ func (r *RevylDevices) start(ctx context.Context, cancel context.CancelFunc, don
 	case sess.SessionID != "" && (err != nil || r.closing || it == nil):
 		// The device came up, but the start was cut short, loupe is
 		// exiting, or the row is gone. Nothing will hold it, so stop it
-		// rather than leave it billing until it idles out.
-		leftover = sess.SessionID
-		r.stopped[leftover] = time.Now()
+		// rather than leave it billing until it idles out. Until Revyl
+		// confirms the stop the row stays stopping, like any other: it
+		// counts toward the cap, keeps Sync from adopting the session, and
+		// RetryStops tries again if this stop fails. It never gets a
+		// target.
 		msg := errRevylClosing.Error()
 		if err != nil {
 			msg = err.Error()
 		}
-		if it != nil {
-			it.State, it.Error = revylFailed, msg
+		if it == nil {
+			// Forgotten while starting: a row again, as the session bills.
+			it = &RevylDevice{Key: newRevylKey(), Platform: req.Platform, Model: req.Model, OSVersion: req.OSVersion, StartedAt: time.Now()}
+			r.items = append(r.items, it)
+		} else {
+			it.failOnStop = true
 		}
-		rec["error"], rec["target"] = msg, "revyl:"+leftover
+		it.State, it.Error, it.SessionID = revylStopping, msg, sess.SessionID
+		it.activated = time.Now()
+		// The stop below runs now; RetryStops leaves the row to it.
+		it.retryAt = it.activated.Add(revylStopRetryFirst)
+		leftover = it.Key
+		rec["error"], rec["target"] = msg, "revyl:"+sess.SessionID
 	case it == nil:
 		// Forgotten while starting; nothing to attach the session to.
 	case err != nil:
@@ -450,15 +465,7 @@ func (r *RevylDevices) start(ctx context.Context, cancel context.CancelFunc, don
 		defer cancel()
 		stopCtx = c
 	}
-	stop := map[string]any{"action": "stop", "target": "revyl:" + leftover}
-	if err := cli.Stop(stopCtx, leftover); err != nil {
-		stop["error"] = err.Error()
-	} else {
-		r.mu.Lock()
-		r.dropBillingLocked()
-		r.mu.Unlock()
-	}
-	r.record(stop)
+	_ = r.Stop(stopCtx, leftover)
 }
 
 func (r *RevylDevices) findLocked(key string) *RevylDevice {
@@ -536,7 +543,7 @@ func (r *RevylDevices) Stop(ctx context.Context, key string) error {
 
 	cli, _ := r.cli()
 	err := cli.Stop(ctx, sessionID)
-	rec := map[string]any{"action": "stop", "target": tid}
+	rec := map[string]any{"action": "stop", "target": "revyl:" + sessionID}
 	r.mu.Lock()
 	it.stopDone = nil
 	if err != nil {
@@ -547,15 +554,14 @@ func (r *RevylDevices) Stop(ctx context.Context, key string) error {
 		it.retryAt = time.Now().Add(it.retryWait)
 		rec["error"] = err.Error()
 	} else {
-		r.removeLocked(it)
-		r.stopped[sessionID] = time.Now()
+		r.endStoppedLocked(it)
 		r.dropBillingLocked()
 	}
 	r.mu.Unlock()
 	if err == nil {
 		r.tunnels.StopSession(sessionID)
 	}
-	if err == nil && r.unregister != nil {
+	if err == nil && r.unregister != nil && tid != "" {
 		r.unregister(tid, "stopped")
 	}
 	r.record(rec)
@@ -614,14 +620,27 @@ func (r *RevylDevices) Abandon(ctx context.Context, key string) (string, error) 
 	r.releasing[sessionID] = true
 	r.mu.Unlock()
 	r.tunnels.StopSession(sessionID)
-	if r.unregister != nil {
+	if r.unregister != nil && tid != "" {
 		r.unregister(tid, "abandoned")
 	}
 	r.mu.Lock()
 	delete(r.releasing, sessionID)
 	r.mu.Unlock()
-	r.record(map[string]any{"action": "abandon", "target": tid, "error": err.Error()})
+	r.record(map[string]any{"action": "abandon", "target": "revyl:" + sessionID, "error": err.Error()})
 	return fmt.Sprintf("dropped the local record after a failed stop; the Revyl session %s may still be running and billed, so check the Revyl dashboard", cloud.Sanitize(sessionID)), nil
+}
+
+// endStoppedLocked settles a row whose session Revyl has stopped or no
+// longer lists: the row goes, or for a failed start's leftover it shows the
+// start's failure.
+func (r *RevylDevices) endStoppedLocked(it *RevylDevice) {
+	r.stopped[it.SessionID] = time.Now()
+	if it.failOnStop {
+		it.State, it.SessionID, it.StopError = revylFailed, "", ""
+		it.failOnStop, it.retryAt, it.retryWait = false, time.Time{}, 0
+		return
+	}
+	r.removeLocked(it)
 }
 
 func (r *RevylDevices) removeLocked(it *RevylDevice) {
@@ -668,7 +687,8 @@ func (r *RevylDevices) sync(ctx context.Context) error {
 		}
 	}
 	var adopt []target.Target
-	var ended []*RevylDevice
+	type endedRow struct{ session, target string }
+	var ended []endedRow
 	r.mu.Lock()
 	skipped := false
 	for id, at := range r.stopped {
@@ -685,9 +705,8 @@ func (r *RevylDevices) sync(ctx context.Context) error {
 			// session, the device has ended and there is nothing to retry.
 			fresh := it.activated.After(began) || (!it.Adopted && time.Since(it.activated) < r.listGrace)
 			if _, ok := live[it.SessionID]; !ok && it.stopDone == nil && !fresh {
-				r.removeLocked(it)
-				r.stopped[it.SessionID] = time.Now()
-				ended = append(ended, it)
+				ended = append(ended, endedRow{it.SessionID, it.Target})
+				r.endStoppedLocked(it)
 			}
 			continue
 		}
@@ -700,7 +719,7 @@ func (r *RevylDevices) sync(ctx context.Context) error {
 		fresh := it.activated.After(began) || (!it.Adopted && time.Since(it.activated) < r.listGrace)
 		if _, ok := live[it.SessionID]; !ok && !fresh {
 			r.removeLocked(it)
-			ended = append(ended, it)
+			ended = append(ended, endedRow{it.SessionID, it.Target})
 		}
 	}
 	for id, s := range live {
@@ -729,12 +748,12 @@ func (r *RevylDevices) sync(ctx context.Context) error {
 		r.listed = true
 	}
 	r.mu.Unlock()
-	for _, it := range ended {
-		r.tunnels.StopSession(it.SessionID)
-		if r.unregister != nil {
-			r.unregister(it.Target, "ended")
+	for _, e := range ended {
+		r.tunnels.StopSession(e.session)
+		if r.unregister != nil && e.target != "" {
+			r.unregister(e.target, "ended")
 		}
-		r.record(map[string]any{"action": "ended", "target": it.Target})
+		r.record(map[string]any{"action": "ended", "target": "revyl:" + e.session})
 	}
 	for _, t := range adopt {
 		if r.register != nil {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -146,5 +147,61 @@ func TestRevylStopAllRetriesAFailedStop(t *testing.T) {
 	rig.rv.RetryStops(t.Context())
 	if n := rig.stops(); n != 2 {
 		t.Errorf("stops after exit = %d, want 2", n)
+	}
+}
+
+// A start that fails after Revyl brought a device up leaves a session that
+// bills. Its stop goes through the same lifecycle as any other: while it
+// fails the row stays stopping, counts toward the cap and is retried, and
+// once Revyl confirms it the row shows the start's failure.
+func TestRevylFailedStartsLeftoverIsRetriedUntilItStops(t *testing.T) {
+	t.Setenv(cloud.EnvMaxSessions, "1")
+	rig := revylServer(t)
+	rig.file("device-start.out", revylStartJSON)
+	rig.file("device-start.fail", "Error: device did not connect\n")
+	rig.file("device-stop.fail", "Error: network unreachable\n")
+
+	key, err := rig.rv.Start(StartRevylRequest{Platform: "android"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rig.waitFor("the start and its cleanup stop", func() bool {
+		rig.rv.mu.Lock()
+		defer rig.rv.mu.Unlock()
+		it := rig.rv.findLocked(key)
+		return !rig.rv.starting && rig.stops() == 1 && it != nil && it.stopDone == nil
+	})
+	retained := func(stops int) {
+		t.Helper()
+		if n := rig.stops(); n != stops {
+			t.Fatalf("stops = %d, want %d", n, stops)
+		}
+		l := rig.list()
+		if len(l) != 1 || l[0].State != revylStopping || l[0].StopError == "" || l[0].SessionID != "6f1c2a8e-3b4d-4e5f-9a0b-1c2d3e4f5a6b" {
+			t.Fatalf("list = %+v, want the leftover session stopping with its stop error", l)
+		}
+		if _, err := rig.rv.Start(StartRevylRequest{Platform: "android"}); !errors.Is(err, errRevylBusy) {
+			t.Fatalf("start with the leftover unstopped = %v, want errRevylBusy", err)
+		}
+	}
+	retained(1)
+
+	rig.dueNow()
+	rig.rv.RetryStops(t.Context())
+	retained(2)
+
+	rig.remove("device-stop.fail")
+	rig.file("device-stop.json", `{"stopped":true}`)
+	rig.dueNow()
+	rig.rv.RetryStops(t.Context())
+	if n := rig.stops(); n != 3 {
+		t.Fatalf("stops = %d, want 3", n)
+	}
+	l := rig.list()
+	if len(l) != 1 || l[0].State != revylFailed || !strings.Contains(l[0].Error, "device did not connect") || l[0].SessionID != "" {
+		t.Fatalf("list = %+v, want the start's failure once the stop went through", l)
+	}
+	if rig.rv.holding(true) {
+		t.Error("the stopped leftover still holds a slot")
 	}
 }
