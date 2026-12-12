@@ -139,7 +139,8 @@ var errWalk = errors.New("walker stream")
 // no entries, which CopySafeTar reports as errNoEntries.
 //
 // end, when set, runs once r is at EOF and before the tar trailer is
-// written; its error fails the walk, so the reader never sees a whole tar.
+// written. After a non-empty stream its error fails the walk, so the reader
+// never sees a whole tar; after an empty one it is ignored.
 func walkTar(w io.Writer, r io.Reader, end func() error) error {
 	br := bufio.NewReaderSize(r, 64<<10)
 	tw := tar.NewWriter(w)
@@ -147,7 +148,13 @@ func walkTar(w io.Writer, r io.Reader, end func() error) error {
 	for n := 1; ; n++ {
 		line, err := readWalkLine(br)
 		if err == io.EOF && n == 1 {
-			return finish(tw, end)
+			// An empty stream is the root check refusing or run-as
+			// failing. Its answer is the clean empty tar, whatever adb's
+			// exit says; end still runs, so adb is reaped.
+			if end != nil {
+				end()
+			}
+			return tw.Close()
 		}
 		fault := func(format string, a ...any) error {
 			return fmt.Errorf("%w: record %d: %s", errWalk, n, fmt.Sprintf(format, a...))
@@ -260,8 +267,8 @@ func walkTar(w io.Writer, r io.Reader, end func() error) error {
 	}
 }
 
-// finish ends a walk that read its whole stream: end first, then the
-// trailer.
+// finish ends a walk that read a whole non-empty stream: end first, then
+// the trailer.
 func finish(tw *tar.Writer, end func() error) error {
 	if end != nil {
 		if err := end(); err != nil {

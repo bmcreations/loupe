@@ -153,26 +153,35 @@ esac
 	}
 }
 
-// end runs after EOF and before the trailer; its error ends the walk with
-// no trailer written.
+// end runs after EOF and before the trailer. After a whole stream its
+// error ends the walk with no trailer written. After an empty stream it
+// still runs, but the walk ends with the clean empty tar, which
+// CopySafeTar reports as no entries.
 func TestWalkTarEndFails(t *testing.T) {
 	errEnd := errors.New("adb failed")
-	for name, stream := range map[string]string{
-		"whole": "LOUPE_D=1|.\nLOUPE_END=\n",
-		"empty": "",
-	} {
-		t.Run(name, func(t *testing.T) {
-			var buf bytes.Buffer
-			calls := 0
-			err := walkTar(&buf, strings.NewReader(stream), func() error { calls++; return errEnd })
-			if !errors.Is(err, errEnd) || calls != 1 {
-				t.Fatalf("walkTar = %v after %d end calls; want errEnd after one", err, calls)
-			}
-			if bytes.HasSuffix(buf.Bytes(), make([]byte, 1024)) {
-				t.Error("the tar trailer was written before end failed")
-			}
-		})
-	}
+	t.Run("whole", func(t *testing.T) {
+		var buf bytes.Buffer
+		calls := 0
+		err := walkTar(&buf, strings.NewReader("LOUPE_D=1|.\nLOUPE_END=\n"), func() error { calls++; return errEnd })
+		if !errors.Is(err, errEnd) || calls != 1 {
+			t.Fatalf("walkTar = %v after %d end calls; want errEnd after one", err, calls)
+		}
+		if bytes.HasSuffix(buf.Bytes(), make([]byte, 1024)) {
+			t.Error("the tar trailer was written before end failed")
+		}
+	})
+	t.Run("empty", func(t *testing.T) {
+		var buf bytes.Buffer
+		calls := 0
+		err := walkTar(&buf, strings.NewReader(""), func() error { calls++; return errEnd })
+		if err != nil || calls != 1 {
+			t.Fatalf("walkTar = %v after %d end calls; want a clean empty tar after one", err, calls)
+		}
+		_, err = target.CopySafeTar(io.Discard, &buf, "pkg")
+		if err == nil || !strings.Contains(err.Error(), "no tar entries") {
+			t.Errorf("CopySafeTar = %v; want no entries", err)
+		}
+	})
 }
 
 type failAfter struct {
