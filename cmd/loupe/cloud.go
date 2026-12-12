@@ -10,12 +10,13 @@ import (
 	"sync"
 
 	"github.com/bmcreations/loupe/internal/cloud"
+	"github.com/bmcreations/loupe/internal/httpapi"
 	"github.com/bmcreations/loupe/internal/target"
 )
 
 // cloudDeps is what a cloud device provider gets from the server when it is
-// built: where to keep its state, the shared credential store, and the
-// manager hooks for the targets it adds and removes.
+// built: where to keep its state, the shared credential store, the manager
+// hooks for the targets it adds and removes, and the adb loupe runs.
 type cloudDeps struct {
 	Dir        string
 	Creds      *cloud.CredStore
@@ -23,6 +24,23 @@ type cloudDeps struct {
 	Unregister func(id, reason string)
 	Presence   func(id string) string
 	Trace      func(map[string]any)
+	// ADBBin is the -adb flag as given, as android.ADB.Path takes it: empty
+	// means adb on PATH. A provider that runs adb itself uses this one, so it
+	// talks to the same adb server as loupe.
+	ADBBin string
+}
+
+// newCloudDeps builds the deps main hands every self-registered provider.
+func newCloudDeps(dir string, creds *cloud.CredStore, mgr *httpapi.Manager, trace func(map[string]any), adbBin string) cloudDeps {
+	return cloudDeps{
+		Dir:        dir,
+		Creds:      creds,
+		Register:   mgr.Register,
+		Unregister: mgr.UnregisterAs,
+		Presence:   mgr.Presence,
+		Trace:      trace,
+		ADBBin:     adbBin,
+	}
 }
 
 // cloudFactory builds one provider. It may return a usable provider together

@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/bmcreations/loupe/internal/cloud"
+	"github.com/bmcreations/loupe/internal/httpapi"
+	"github.com/bmcreations/loupe/internal/target"
 )
 
 // fakeCloudProvider implements only what registration touches; the embedded
@@ -108,4 +110,25 @@ func TestAddCloudProviderRejectsDuplicates(t *testing.T) {
 		}
 	}()
 	addCloudProvider(name, fn)
+}
+
+// A provider that drives adb gets the -adb binary main runs, so a custom
+// adb is not swapped for whatever adb is first on PATH.
+func TestCloudDepsCarryTheADBFlag(t *testing.T) {
+	mgr := httpapi.NewManager(target.Options{})
+	creds, _ := cloud.NewCredStore("")
+	deps := newCloudDeps(t.TempDir(), creds, mgr, func(map[string]any) {}, "/opt/sdk/platform-tools/adb")
+
+	var got cloudDeps
+	factories := map[string]cloudFactory{"adbuser": func(d cloudDeps) (cloud.Provider, error) {
+		got = d
+		return nil, nil
+	}}
+	registerCloudFactories(t.Context(), cloud.NewRegistry(), deps, factories, &strings.Builder{})
+	if got.ADBBin != "/opt/sdk/platform-tools/adb" {
+		t.Errorf("ADBBin = %q", got.ADBBin)
+	}
+	if got.Creds != creds || got.Register == nil || got.Unregister == nil || got.Presence == nil || got.Trace == nil || got.Dir == "" {
+		t.Errorf("deps = %+v, want every field set", got)
+	}
 }

@@ -780,14 +780,7 @@ func main() {
 	api.SetCloudRegistry(cloudReg)
 	// Providers that self-register from cmd/loupe/cloud_*.go (addCloudProvider).
 	// Firebase and Revyl are wired below and run their own Watch loops.
-	registerCloudProviders(ctx, cloudReg, cloudDeps{
-		Dir:        cloudDir,
-		Creds:      credStore,
-		Register:   mgr.Register,
-		Unregister: mgr.UnregisterAs,
-		Presence:   mgr.Presence,
-		Trace:      tracer.Record,
-	})
+	registerCloudProviders(ctx, cloudReg, newCloudDeps(cloudDir, credStore, mgr, tracer.Record, *adbPath))
 	// Firebase remote devices, reserved through the same CLI. Independent of
 	// where AVDs live. Whatever a previous run left reserved is released now.
 	// The CLI is looked up per call: one installed later needs no restart.
