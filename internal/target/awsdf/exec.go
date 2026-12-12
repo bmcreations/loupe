@@ -13,6 +13,10 @@ import (
 
 // RunFunc executes a CLI binary with args and optional extra environment
 // variables ("KEY=VALUE") and returns captured stdout, stderr, and any error.
+// An env entry without "=" names a variable to remove from the child's
+// environment instead: loupe's own AWS_ variables are forwarded to the child,
+// and a session reserved under the default credential chain must not pick up
+// an AWS_PROFILE that was set later.
 type RunFunc func(ctx context.Context, bin string, args []string, env []string) (stdout, stderr string, err error)
 
 // Binary names of the AWS Device Farm Device Connect CLI, in discovery order.
@@ -112,11 +116,38 @@ func defaultRunCLI(ctx context.Context, bin string, args []string, extraEnv []st
 	defer cleanupTemp(errF)
 
 	cmd := exec.CommandContext(ctx, bin, args...)
-	cmd.Env = cloud.ChildEnv(childEnvPrefixes, extraEnv...)
+	cmd.Env = buildChildEnv(extraEnv)
 	cmd.Stdout = outF
 	cmd.Stderr = errF
 	runErr := cmd.Run()
 	return readCapped(outF), readCapped(errF), runErr
+}
+
+// buildChildEnv is the environment a CLI child runs with: loupe's base and
+// AWS_ variables, the KEY=VALUE entries of extra on top, and without any
+// variable extra names bare (see RunFunc).
+func buildChildEnv(extra []string) []string {
+	var set []string
+	remove := map[string]bool{}
+	for _, e := range extra {
+		if strings.Contains(e, "=") {
+			set = append(set, e)
+		} else if e != "" {
+			remove[e] = true
+		}
+	}
+	env := cloud.ChildEnv(childEnvPrefixes, set...)
+	if len(remove) == 0 {
+		return env
+	}
+	out := env[:0:0]
+	for _, kv := range env {
+		k, _, _ := strings.Cut(kv, "=")
+		if !remove[k] {
+			out = append(out, kv)
+		}
+	}
+	return out
 }
 
 func cleanupTemp(f *os.File) {

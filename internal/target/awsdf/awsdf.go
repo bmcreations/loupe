@@ -217,7 +217,15 @@ type resolvedConfig struct {
 	region       string
 	defaultScope string
 	authMethod   string
+	// defaultChain marks a profile that is empty on purpose: a reservation
+	// recorded under the default credential chain. The AWS CLI reads its
+	// profile from the environment too, so such a session is driven with the
+	// inherited profile variables removed.
+	defaultChain bool
 }
+
+// profileEnvVars are the variables the AWS CLI and SDKs read a profile from.
+var profileEnvVars = []string{"AWS_PROFILE", "AWS_DEFAULT_PROFILE"}
 
 func (d *Driver) resolveConfig() resolvedConfig {
 	var stored cloud.Credentials
@@ -230,7 +238,11 @@ func (d *Driver) resolveConfig() resolvedConfig {
 		authMethod: "cli",
 	}
 
-	if envProf := strings.TrimSpace(d.getenv("AWS_PROFILE")); envProf != "" {
+	envProf := strings.TrimSpace(d.getenv("AWS_PROFILE"))
+	if envProf == "" {
+		envProf = strings.TrimSpace(d.getenv("AWS_DEFAULT_PROFILE"))
+	}
+	if envProf != "" {
 		rc.profile = envProf
 		rc.authMethod = "env"
 	} else if p := strings.TrimSpace(stored.Profile); p != "" {
@@ -278,12 +290,26 @@ func (rc resolvedConfig) withProfile(args ...string) []string {
 	return out
 }
 
+// env is the extra environment for devicefarm-connect, which has no region or
+// profile flag. A default-chain reservation removes the inherited profile
+// variables (see RunFunc) so the bridge cannot run under a later profile.
 func (rc resolvedConfig) env() []string {
 	env := []string{"AWS_REGION=" + rc.region}
 	if rc.profile != "" {
 		env = append(env, "AWS_PROFILE="+rc.profile)
+	} else if rc.defaultChain {
+		env = append(env, profileEnvVars...)
 	}
 	return env
+}
+
+// awsEnv is the extra environment for aws CLI calls, whose region and profile
+// are flags: only the removal for a default-chain reservation.
+func (rc resolvedConfig) awsEnv() []string {
+	if rc.profile == "" && rc.defaultChain {
+		return append([]string(nil), profileEnvVars...)
+	}
+	return nil
 }
 
 // Account reports CLI installation status, active AWS caller identity, and
@@ -667,6 +693,7 @@ func (d *Driver) forReservation(res cloud.TunnelReservation) resolvedConfig {
 	rc := d.resolveConfig().forSession(res.SessionID)
 	if p, ok := res.Metadata[metaProfile]; ok {
 		rc.profile = strings.TrimSpace(p)
+		rc.defaultChain = rc.profile == ""
 	}
 	return rc
 }
@@ -817,7 +844,7 @@ func (d *Driver) bestEffortStop(awsBin string, rc resolvedConfig, sessionARN str
 		"--arn", sessionARN,
 		"--output", "json",
 	)
-	_, _, _ = d.run(stopCtx, awsBin, args, nil)
+	_, _, _ = d.run(stopCtx, awsBin, args, rc.awsEnv())
 }
 
 func isTerminalSessionStatus(status string) bool {
@@ -1144,7 +1171,7 @@ func (d *Driver) Release(ctx context.Context, res cloud.TunnelReservation) error
 		"--arn", res.SessionID,
 		"--output", "json",
 	)
-	stdout, stderr, stopErr := d.run(ctx, awsBin, args, nil)
+	stdout, stderr, stopErr := d.run(ctx, awsBin, args, rc.awsEnv())
 
 	// Local cleanup runs whatever the stop returned: a retry after a failed
 	// stop must not leave the bridge holding a dead session.
