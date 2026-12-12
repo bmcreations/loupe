@@ -389,3 +389,65 @@ func TestManagerReconnectReplacesSessionAndStopsItOnce(t *testing.T) {
 		t.Fatalf("device stops = %d (%v), want 1", n, sigs(cli.stopCalls()))
 	}
 }
+
+// A reconnect whose connect prints the replacement session and then fails:
+// the manager releases that replacement itself, so the device ends with no
+// session and was stopped once, by device, and the original row is not
+// stopped a second time on top of it.
+func TestManagerFailedReconnectReleasesTheReplacementOnce(t *testing.T) {
+	cli := newFakeCLI(t)
+	var offline atomic.Bool
+	mgr := managerWith(t, cli, filepath.Join(t.TempDir(), "bs-state.json"), func(c *Config) {
+		c.Presence = func(string) string {
+			if offline.Load() {
+				return "offline"
+			}
+			return "device"
+		}
+		c.Now = func() time.Time { return time.Now().Add(time.Hour) }
+	})
+
+	_, err := mgr.Start(context.Background(), s23Request())
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	waitFor(t, "active", func() bool {
+		ss := activeSessions(mgr)
+		return len(ss) == 1 && ss[0].State == cloud.StateActive
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); mgr.Watch(ctx) }()
+	defer func() { cancel(); <-done }()
+
+	cli.mu.Lock()
+	cli.expireOnReconnect = true
+	cli.failAfterSession = true
+	cli.mu.Unlock()
+	offline.Store(true)
+
+	deadline := time.Now().Add(20 * time.Second)
+	for len(cli.stoppedDevices()) == 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("the failed reconnect's replacement was never released: %v", sigs(cli.allCalls()))
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	offline.Store(false)
+	cancel()
+	<-done
+
+	mgr.StopAll(context.Background())
+	waitFor(t, "drained", drained(mgr))
+
+	if got := cli.sessionsSnapshot(); len(got) != 0 {
+		t.Fatalf("sessions left on the fake: %v", got)
+	}
+	if got, want := cli.stoppedDevices(), []string{s23ID + "/sess-2"}; !slices.Equal(got, want) {
+		t.Fatalf("stopped = %v, want %v: one effective stop, of the replacement", got, want)
+	}
+	if calls := sigs(cli.stopCalls()); len(calls) == 0 || calls[0] == "stop" {
+		t.Fatalf("stop calls = %v, want a device stop before any plain stop", calls)
+	}
+}
