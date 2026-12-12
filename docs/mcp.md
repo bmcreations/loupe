@@ -43,7 +43,7 @@ A client holds the executable open for its whole session, so pointing it at
 `./loupe` makes the next `make build` fail with ETXTBSY.
 
 Any other MCP client takes the same command, `~/.local/bin/loupe mcp`, with
-`-url` if the server is not on `https://localhost:18456`.
+`-url` (or `LOUPE_URL`) if the server is not on `https://localhost:18456`.
 
 ## Tools
 
@@ -179,7 +179,7 @@ other people's agents run, prefer a webhook to a thread.
 
 | Flag | Default | |
 |---|---|---|
-| `-url` | `https://localhost:18456` | The loupe server. |
+| `-url` | `LOUPE_URL`, then `https://localhost:18456` | The loupe server. |
 | `-token` | `LOUPE_TOKEN`, then the server's token file | `loupe mcp` never writes one. |
 | `-agent` | `claude` | Name shown in the trace and on the viewer's pill. |
 | `-target` | `LOUPE_TARGET` | The target a device tool drives when its call leaves `target` out. Unset, a call without one drives the only device that is up; with several up it fails and lists them. `targets`, `flags`, `flag`, `boot`, `boot_status`, `submit_feedback`, `edit_source`, `list_extensions`, `call_extension`, `presets` and the `record_*` tools other than `record_start` never get a default. |
