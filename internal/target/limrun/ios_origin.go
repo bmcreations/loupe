@@ -2,7 +2,6 @@ package limrun
 
 import (
 	"fmt"
-	"net"
 	"net/url"
 	"strings"
 
@@ -30,53 +29,32 @@ func signalingURLFrom(apiURL string) string {
 	return u.JoinPath("signaling").String()
 }
 
-// notPublicSuffixes are name endings that never belong to Limrun's cloud, so
-// an apiUrl pointing at one is refused before the control token goes anywhere.
-var notPublicSuffixes = []string{".local", ".localhost", ".internal", ".lan", ".home.arpa", ".corp", ".intranet"}
-
-// instanceOrigin builds the policy the control token is dialed under: exactly
-// the host of this instance's own apiUrl, nothing wider.
+// instanceOrigin builds the policy the control token is dialed under. The
+// token goes only to a host that is both a Limrun vendor host (streamOrigins:
+// limrun.com, .app, .net, .dev and their subdomains) and the instance's own
+// apiUrl host: the policy it returns names exactly that host, so a redirect
+// to a sibling is refused too.
 //
-// The host comes from the CLI's own JSON for the instance (status.apiUrl) and
-// is not a fixed Limrun suffix because the real apiUrl hosts have not been
-// observed from a live account. What it must be is a public DNS name over
-// TLS: no userinfo, no IP literal, one label is not enough, and none of the
-// private-network endings. Loopback is admitted only when streamOrigins allows
-// it, which only tests set.
+// The apiUrl comes from the CLI's JSON for the instance, which is data from
+// the network, so it cannot widen the set of hosts the token may reach: a
+// foreign public name, an IP literal, userinfo, or plain http/ws (loopback
+// only when streamOrigins allows it, which only tests set) is refused here,
+// before anything is dialed. A real apiUrl host outside those suffixes has
+// not been observed (no account was available); it fails closed and the
+// suffix list is the place to extend.
 func instanceOrigin(endpoint string) (cloud.OriginPolicy, error) {
 	u, err := url.Parse(endpoint)
 	if err != nil || u.Host == "" {
 		return cloud.OriginPolicy{}, fmt.Errorf("%w: unparsable iOS control endpoint", cloud.ErrBadRequest)
 	}
-	host := strings.ToLower(u.Hostname())
 	pol := cloud.OriginPolicy{AllowLoopback: streamOrigins.AllowLoopback}
 	if u.User != nil {
 		return pol, fmt.Errorf("%w: iOS control endpoint carries userinfo", cloud.ErrBadRequest)
 	}
-	if streamOrigins.AllowLoopback && isLoopback(host) {
-		pol.Suffixes = []string{host}
-		return pol, pol.Check(endpoint)
+	// The vendor allowlist: https/wss to a Limrun host, or loopback in tests.
+	if err := streamOrigins.Check(endpoint); err != nil {
+		return pol, err
 	}
-	switch {
-	case host == "" || net.ParseIP(host) != nil:
-		return pol, fmt.Errorf("%w: iOS control endpoint host is not a DNS name", cloud.ErrBadRequest)
-	case !strings.Contains(host, "."):
-		return pol, fmt.Errorf("%w: iOS control endpoint host %q is a single label", cloud.ErrBadRequest, host)
-	}
-	for _, s := range notPublicSuffixes {
-		if strings.HasSuffix(host, s) {
-			return pol, fmt.Errorf("%w: iOS control endpoint host %q is not a public name", cloud.ErrBadRequest, host)
-		}
-	}
-	pol.Suffixes = []string{host}
-	// Check enforces https/wss.
+	pol.Suffixes = []string{strings.ToLower(u.Hostname())}
 	return pol, pol.Check(endpoint)
-}
-
-func isLoopback(host string) bool {
-	if host == "localhost" {
-		return true
-	}
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
 }

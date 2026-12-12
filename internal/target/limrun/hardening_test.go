@@ -480,13 +480,23 @@ func TestInstallOutputSanitized(t *testing.T) {
 	}
 }
 
-// The iOS stream token goes only to Limrun hosts over TLS.
+// The iOS stream token goes only to Limrun hosts over TLS, and a refusal
+// happens before any connection: nothing reaches the transport.
 func TestIOSStreamRefusesUnapprovedOrigins(t *testing.T) {
+	var dials atomic.Int32
+	saved := dialTransport
+	dialTransport = roundTripFunc(func(*http.Request) (*http.Response, error) {
+		dials.Add(1)
+		return nil, errors.New("recorder: no network")
+	})
+	t.Cleanup(func() { dialTransport = saved })
+
 	for _, u := range []string{
 		"ws://ios.limrun.dev/v1/stream",
 		"wss://ios.limrun.dev.evil.example/v1/stream",
 		"wss://evil.example/v1/stream",
 		"ws://127.0.0.1:1/v1/stream",
+		"wss://u:p@ios.limrun.dev/v1/stream",
 	} {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 		_, err := DialWSConn(ctx, u, hardeningKey)
@@ -494,16 +504,41 @@ func TestIOSStreamRefusesUnapprovedOrigins(t *testing.T) {
 		if err == nil {
 			t.Fatalf("DialWSConn(%q) succeeded", u)
 		}
+		if !errors.Is(err, cloud.ErrBadRequest) {
+			t.Fatalf("DialWSConn(%q) = %v, want a policy refusal (ErrBadRequest), not a dial failure", u, err)
+		}
 		if strings.Contains(err.Error(), hardeningKey) {
 			t.Fatalf("error leaks the token: %v", err)
 		}
 	}
+	if n := dials.Load(); n != 0 {
+		t.Fatalf("%d request(s) left the process for refused origins", n)
+	}
+
+	// Control: an approved host does reach the transport, so the recorder works.
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if _, err := DialWSConn(ctx, "wss://ios.limrun.dev/v1/stream", hardeningKey); err == nil {
+		t.Fatal("recorder transport should have failed the dial")
+	} else if errors.Is(err, cloud.ErrBadRequest) {
+		t.Fatalf("an approved Limrun host was refused: %v", err)
+	}
+	if n := dials.Load(); n != 1 {
+		t.Fatalf("approved host made %d request(s), want 1", n)
+	}
 }
 
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
 func TestIOSStreamRefusesCrossHostRedirect(t *testing.T) {
+	var hits atomic.Int32
 	var leaked atomic.Bool
 	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != "" {
+		hits.Add(1)
+		// The control token travels as the `token` query parameter.
+		if r.Header.Get("Authorization") != "" || r.URL.Query().Get("token") != "" || strings.Contains(r.URL.RawQuery, hardeningKey) {
 			leaked.Store(true)
 		}
 		http.Error(w, "nope", http.StatusTeapot)
@@ -511,7 +546,8 @@ func TestIOSStreamRefusesCrossHostRedirect(t *testing.T) {
 	defer other.Close()
 	redirect := strings.Replace(other.URL, "127.0.0.1", "localhost", 1)
 	first := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.Redirect(w, r, redirect+"/s", http.StatusFound)
+		// Like a hostile host: forward the request's own query, token included.
+		http.Redirect(w, r, redirect+"/s?"+r.URL.RawQuery, http.StatusFound)
 	}))
 	defer first.Close()
 
@@ -526,6 +562,9 @@ func TestIOSStreamRefusesCrossHostRedirect(t *testing.T) {
 		t.Fatal("dial followed a cross-host redirect")
 	} else if strings.Contains(err.Error(), hardeningKey) {
 		t.Fatalf("error leaks the token: %v", err)
+	}
+	if n := hits.Load(); n != 0 {
+		t.Fatalf("the redirect target received %d request(s), want 0", n)
 	}
 	if leaked.Load() {
 		t.Fatal("token reached the redirect target")

@@ -325,15 +325,14 @@ func (t *IOSTarget) tapAction(x, y int) map[string]any {
 // Tap injects a tap at device-pixel coordinates (x, y).
 func (t *IOSTarget) Tap(ctx context.Context, x, y int) error {
 	return t.dispatch(ctx, []map[string]any{t.tapAction(x, y)}, func(ctx context.Context) error {
-		// `ios tap X Y` takes points, and a negative number would parse as
-		// a flag, so clamp: no screen has a point left of 0.
-		px, py := math.Max(0, t.pointX(x)), math.Max(0, t.pointY(y))
-		_, err := t.execCLI(ctx, t.iosArgs("tap", []string{fmtNum(px), fmtNum(py)})...)
+		// `ios tap X Y` takes integer points (oclif Args.integer), and a
+		// negative number would parse as a flag, so round and clamp: no
+		// screen has a point left of 0.
+		px, py := int(math.Max(0, math.Round(t.pointX(x)))), int(math.Max(0, math.Round(t.pointY(y))))
+		_, err := t.execCLI(ctx, t.iosArgs("tap", []string{strconv.Itoa(px), strconv.Itoa(py)})...)
 		return err
 	})
 }
-
-func fmtNum(v float64) string { return strconv.FormatFloat(v, 'f', -1, 64) }
 
 // swipeSteps is how many intermediate moves a swipe is drawn with.
 const swipeSteps = 4
@@ -510,7 +509,42 @@ func (t *IOSTarget) Inspect(ctx context.Context) (*target.UI, error) {
 	if err != nil {
 		return nil, fmt.Errorf("limrun ios ax tree: %w", err)
 	}
+	if t.orientationConflict(ui) {
+		// The pixel size we hold (create response or a stream that has not
+		// reported since the rotation) and the tree disagree about which way
+		// is up. A per-axis scale cannot fix that: the tree's rectangles are
+		// laid out for the other orientation. With no stream open, re-read
+		// the pixel size from a full screenshot, which is the device as it is
+		// now. With a stream open its size is the space the viewer addresses,
+		// and a native-size screenshot would replace it with a larger one, so
+		// leave it for the stream to report after the rotation. Either way,
+		// refuse the tree if they still disagree: the device may be
+		// mid-rotation.
+		if t.activeStream() == nil {
+			if png, err := t.Screenshot(ctx); err == nil {
+				if cfg, _, err := image.DecodeConfig(bytes.NewReader(png)); err == nil && cfg.Width > 0 && cfg.Height > 0 {
+					t.setDimensions(cfg.Width, cfg.Height, 0)
+				}
+			}
+		}
+		if t.orientationConflict(ui) {
+			return nil, errors.New("limrun: the accessibility tree and the screen disagree about orientation (the device may be rotating); retry")
+		}
+	}
 	return t.toPixelUI(ui), nil
+}
+
+// orientationConflict reports whether the tree is landscape where the known
+// pixel size is portrait, or the reverse. With either size unknown there is
+// nothing to disagree with.
+func (t *IOSTarget) orientationConflict(ui *target.UI) bool {
+	t.mu.Lock()
+	w, h := t.width, t.height
+	t.mu.Unlock()
+	if w <= 0 || h <= 0 || ui.Width <= 0 || ui.Height <= 0 {
+		return false
+	}
+	return (w >= h) != (ui.Width >= ui.Height)
 }
 
 // toPixelUI converts an accessibility tree from Limrun points to device
@@ -613,7 +647,9 @@ func (t *IOSTarget) Launch(ctx context.Context, app, activity string) (*target.L
 	if t.runCLI == nil {
 		return nil, errors.New("limrun: CLI unavailable for launch")
 	}
-	out, err := t.execCLI(ctx, t.iosArgs("launch-app", []string{app}, "--json")...)
+	// --detach: without it launch-app streams the app's logs until the app
+	// exits, so a successful launch would sit until the call timed out.
+	out, err := t.execCLI(ctx, t.iosArgs("launch-app", []string{app}, "--json", "--detach")...)
 	if err != nil {
 		if strings.Contains(strings.ToLower(err.Error()), "not installed") {
 			return nil, fmt.Errorf("%w: %v", target.ErrAppNotInstalled, err)
