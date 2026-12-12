@@ -15,6 +15,9 @@ func init() {
 			Presence:  d.Presence,
 			EndTarget: d.Unregister,
 			Trace:     d.Trace,
+			// Connect and Preflight run adb themselves; use the -adb binary
+			// main runs so they share its adb server.
+			ADBBin: d.ADBBin,
 		})
 		if p == nil {
 			// Avoid a typed-nil cloud.Provider; err says why.
