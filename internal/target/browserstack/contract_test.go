@@ -194,6 +194,26 @@ func TestParseTunnelOutputFormats(t *testing.T) {
 			input:   `{"tunnel_id":"t-json-7","port":5566}` + "\n",
 			wantSer: "localhost:5566", wantSess: "t-json-7",
 		},
+		{
+			name:    "json device_id is kept",
+			input:   `{"session_id":"s-1","device_id":"R5CT12345","port":5566}` + "\n",
+			wantSer: "localhost:5566", wantSess: "s-1", wantDev: "R5CT12345",
+		},
+		{
+			name:    "json deviceId is kept",
+			input:   `{"sessionId":"s-2","deviceId":"PX8-UDID","adb_port":5567}` + "\n",
+			wantSer: "localhost:5567", wantSess: "s-2", wantDev: "PX8-UDID",
+		},
+		{
+			name:    "json udid is kept",
+			input:   `{"id":"s-3","udid":"UDID-3","local_port":5568}` + "\n",
+			wantSer: "localhost:5568", wantSess: "s-3", wantDev: "UDID-3",
+		},
+		{
+			name:    "json line that only names the device still reports it",
+			input:   `{"device_id":"R5CT12345"}` + "\n",
+			wantDev: "R5CT12345",
+		},
 		{name: "invalid port ignored", input: "localhost:99999\nlocalhost:0\n"},
 	}
 	for _, tc := range cases {
@@ -327,6 +347,32 @@ func TestFakeCLIEnforcesRealGrammar(t *testing.T) {
 	}
 	if len(violations) == 0 {
 		t.Fatal("no violations recorded")
+	}
+}
+
+// A plain `stop` ends the orchestrator and every session on it (captured help,
+// cli-contracts/browserstack.md). A fake that only flipped the orchestrator
+// flag would hide a driver that issues one while other sessions are live.
+func TestFakeCLIPlainStopEndsEverySession(t *testing.T) {
+	r := newRig(t)
+	if _, _, err := r.reserve(s23Request()); err != nil {
+		t.Fatalf("Reserve A: %v", err)
+	}
+	if _, _, err := r.reserve(cloud.StartRequest{Platform: "android", Model: "Google Pixel 8", OSVersion: "14.0"}); err != nil {
+		t.Fatalf("Reserve B: %v", err)
+	}
+	env := credEnv(cloud.Credentials{Username: testUser, AccessKey: testSecret})
+	if _, _, err := r.cli.Run(context.Background(), "/bin/browserstack", dt("stop"), env); err != nil {
+		t.Fatalf("plain stop: %v", err)
+	}
+	if got := r.cli.sessionsSnapshot(); len(got) != 0 {
+		t.Fatalf("sessions after a plain stop = %v, want none", got)
+	}
+	if r.cli.isOrchOn() {
+		t.Fatal("orchestrator still on after a plain stop")
+	}
+	if got, want := r.cli.stoppedDevices(), []string{"PX8-UDID/sess-2", s23ID + "/sess-1"}; !slices.Equal(got, want) {
+		t.Fatalf("stopped = %v, want %v", got, want)
 	}
 }
 

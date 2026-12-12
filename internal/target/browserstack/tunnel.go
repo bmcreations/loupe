@@ -209,7 +209,13 @@ func ParseTunnelLine(line string) ParsedTunnel {
 					break
 				}
 			}
-			if out.Serial != "" || out.SessionID != "" {
+			for _, id := range []string{obj.DeviceID, obj.DeviceIDCamel, obj.UDID} {
+				if id = strings.TrimSpace(id); id != "" {
+					out.DeviceID = id
+					break
+				}
+			}
+			if out.Serial != "" || out.SessionID != "" || out.DeviceID != "" {
 				return out
 			}
 		}
