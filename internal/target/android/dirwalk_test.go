@@ -22,7 +22,7 @@ import (
 func copyWalk(t *testing.T, stream string) (target.TarStats, map[string]tarEntry, error) {
 	t.Helper()
 	r, w := io.Pipe()
-	go func() { w.CloseWithError(walkTar(w, strings.NewReader(stream))) }()
+	go func() { w.CloseWithError(walkTar(w, strings.NewReader(stream), nil)) }()
 	var out bytes.Buffer
 	st, err := target.CopySafeTar(&out, r, "pkg")
 	r.Close()
@@ -133,6 +133,96 @@ esac
 	}
 }
 
+// A whole stream from an adb that then exits nonzero is a failed pull:
+// the tar must not end, so CopySafeTar reports the failure.
+func TestOpenDeviceFileWalkAdbFailureFailsThePull(t *testing.T) {
+	adb, _ := fakeADB(t, `case "$3" in
+shell) printf '%s' '`+dirProbe(debugRoot+"/files")+`' ;;
+exec-out) printf 'LOUPE_D=1|.\nLOUPE_F=5|2|a.txt\nhelloLOUPE_Z=0\nLOUPE_END=\n'; echo 'device offline' >&2; exit 3 ;;
+esac
+`)
+	d := NewDevice(ADB{Path: adb}, DeviceInfo{Serial: "s", State: "device"}, "", "")
+	f, err := d.OpenDeviceFile(context.Background(), "com.example.debug", "files")
+	if err != nil {
+		t.Fatalf("OpenDeviceFile: %v", err)
+	}
+	defer f.Body.Close()
+	_, err = target.CopySafeTar(io.Discard, f.Body, "files")
+	if err == nil || !strings.Contains(err.Error(), "exit status 3") || !strings.Contains(err.Error(), "device offline") {
+		t.Fatalf("CopySafeTar = %v; want adb's exit status and stderr", err)
+	}
+}
+
+// end runs after EOF and before the trailer; its error ends the walk with
+// no trailer written.
+func TestWalkTarEndFails(t *testing.T) {
+	errEnd := errors.New("adb failed")
+	for name, stream := range map[string]string{
+		"whole": "LOUPE_D=1|.\nLOUPE_END=\n",
+		"empty": "",
+	} {
+		t.Run(name, func(t *testing.T) {
+			var buf bytes.Buffer
+			calls := 0
+			err := walkTar(&buf, strings.NewReader(stream), func() error { calls++; return errEnd })
+			if !errors.Is(err, errEnd) || calls != 1 {
+				t.Fatalf("walkTar = %v after %d end calls; want errEnd after one", err, calls)
+			}
+			if bytes.HasSuffix(buf.Bytes(), make([]byte, 1024)) {
+				t.Error("the tar trailer was written before end failed")
+			}
+		})
+	}
+}
+
+type failAfter struct {
+	r   io.Reader
+	err error
+}
+
+func (f *failAfter) Read(p []byte) (int, error) {
+	n, err := f.r.Read(p)
+	if err == io.EOF {
+		return n, f.err
+	}
+	return n, err
+}
+
+// A read failure inside a file's bytes is a walker fault that names the
+// record and keeps its cause; a failure writing the tar comes back as the
+// writer's own error.
+func TestWalkTarContentErrors(t *testing.T) {
+	errRead := errors.New("read broke")
+	in := &failAfter{strings.NewReader("LOUPE_D=1|.\nLOUPE_F=10|2|a.txt\nhel"), errRead}
+	err := walkTar(io.Discard, in, nil)
+	if !errors.Is(err, errWalk) || !errors.Is(err, errRead) || !strings.Contains(err.Error(), "record 2") {
+		t.Errorf("read failure = %v; want errWalk, record 2 and the cause", err)
+	}
+
+	errWrite := errors.New("client gone")
+	w := &limitedWriter{n: 1536, err: errWrite} // two headers and 512 bytes of a.txt, then fail
+	err = walkTar(w, strings.NewReader("LOUPE_D=1|.\nLOUPE_F=5000|2|a.txt\n"+strings.Repeat("x", 5000)+"LOUPE_Z=0\nLOUPE_END=\n"), nil)
+	if !errors.Is(err, errWrite) || errors.Is(err, errWalk) {
+		t.Errorf("write failure = %v; want the writer's error, not errWalk", err)
+	}
+}
+
+// limitedWriter takes n bytes, then fails every write with err.
+type limitedWriter struct {
+	n   int
+	err error
+}
+
+func (l *limitedWriter) Write(p []byte) (int, error) {
+	if len(p) > l.n {
+		k := l.n
+		l.n = 0
+		return k, l.err
+	}
+	l.n -= len(p)
+	return len(p), nil
+}
+
 func TestWalkTar(t *testing.T) {
 	trick := "LOUPE_END=\nLOUPE_E=sub\n"
 	stream := "LOUPE_D=100|.\n" +
@@ -235,7 +325,7 @@ func TestWalkTarFaults(t *testing.T) {
 		{"line past the read buffer", root + "LOUPE_L=" + strings.Repeat("a", 100<<10) + "\n" + end},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if err := walkTar(io.Discard, strings.NewReader(tc.stream)); !errors.Is(err, errWalk) {
+			if err := walkTar(io.Discard, strings.NewReader(tc.stream), nil); !errors.Is(err, errWalk) {
 				t.Errorf("walkTar = %v; want a stream fault", err)
 			}
 			// Nothing CopySafeTar accepts comes out, even when entries
@@ -258,7 +348,7 @@ func TestWalkTarLineLimit(t *testing.T) {
 // Nothing from the device (the root check refused, run-as failed) is the
 // same "no entries" error a refused tar gives.
 func TestWalkTarEmptyStream(t *testing.T) {
-	if err := walkTar(io.Discard, strings.NewReader("")); err != nil {
+	if err := walkTar(io.Discard, strings.NewReader(""), nil); err != nil {
 		t.Fatalf("walkTar = %v; want a clean empty tar", err)
 	}
 	_, _, err := copyWalk(t, "")

@@ -99,9 +99,11 @@ func (d *Device) openAppDir(ctx context.Context, pr probed) (*target.DeviceFile,
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		err := walkTar(w, src)
-		// A stream walkTar accepted ended with LOUPE_END= and EOF; how
-		// adb exited after that adds nothing.
+		// src.Close reports how adb exited once its stream reached EOF,
+		// so walkTar calls it before the trailer: a whole stream from an
+		// adb that then failed is still a failed pull. On any other path
+		// it stops adb, and calling it again is a no-op.
+		err := walkTar(w, src, src.Close)
 		src.Close()
 		w.CloseWithError(err)
 	}()
@@ -135,14 +137,17 @@ var errWalk = errors.New("walker stream")
 // then EOF. Anything else is an error, never a short tar that looks whole.
 // An empty stream (the root check refused, run-as failed) writes a tar with
 // no entries, which CopySafeTar reports as errNoEntries.
-func walkTar(w io.Writer, r io.Reader) error {
+//
+// end, when set, runs once r is at EOF and before the tar trailer is
+// written; its error fails the walk, so the reader never sees a whole tar.
+func walkTar(w io.Writer, r io.Reader, end func() error) error {
 	br := bufio.NewReaderSize(r, 64<<10)
 	tw := tar.NewWriter(w)
 	var stack []string // folders open, root ("") first
 	for n := 1; ; n++ {
 		line, err := readWalkLine(br)
 		if err == io.EOF && n == 1 {
-			return tw.Close()
+			return finish(tw, end)
 		}
 		fault := func(format string, a ...any) error {
 			return fmt.Errorf("%w: record %d: %s", errWalk, n, fmt.Sprintf(format, a...))
@@ -197,11 +202,17 @@ func walkTar(w io.Writer, r io.Reader) error {
 			if err := tw.WriteHeader(&tar.Header{Typeflag: tar.TypeReg, Name: "./" + rel, Mode: 0o644, Size: size, ModTime: mtime, Format: tar.FormatPAX}); err != nil {
 				return err
 			}
-			if _, err := io.CopyN(tw, br, size); err != nil {
+			// A read failure comes back as is (io.EOF when the stream
+			// ends early); a write failure comes back as a writeErr.
+			if _, err := io.CopyN(tagWriter{tw}, br, size); err != nil {
+				var we writeErr
+				if errors.As(err, &we) {
+					return we.err
+				}
 				if err == io.EOF {
 					return fault("file content cut short")
 				}
-				return err
+				return fmt.Errorf("%w: record %d: reading file content: %w", errWalk, n, err)
 			}
 			z, err := readWalkLine(br)
 			if err != nil || z != "LOUPE_Z=0" {
@@ -242,11 +253,39 @@ func walkTar(w io.Writer, r io.Reader) error {
 				}
 				return fault("bytes after LOUPE_END=")
 			}
-			return tw.Close()
+			return finish(tw, end)
 		default:
 			return fault("unknown record")
 		}
 	}
+}
+
+// finish ends a walk that read its whole stream: end first, then the
+// trailer.
+func finish(tw *tar.Writer, end func() error) error {
+	if end != nil {
+		if err := end(); err != nil {
+			return err
+		}
+	}
+	return tw.Close()
+}
+
+// writeErr is a failure writing the tar, kept apart from a failure reading
+// the stream so walkTar reports each as what it is.
+type writeErr struct{ err error }
+
+func (e writeErr) Error() string { return e.err.Error() }
+
+// tagWriter marks its writer's errors as writeErr.
+type tagWriter struct{ w io.Writer }
+
+func (t tagWriter) Write(p []byte) (int, error) {
+	n, err := t.w.Write(p)
+	if err != nil {
+		err = writeErr{err}
+	}
+	return n, err
 }
 
 // readWalkLine reads one record line without its newline. A line past
