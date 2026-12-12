@@ -159,7 +159,11 @@ func TestValidation(t *testing.T) {
 	}
 
 	for s, want := range map[string]bool{
-		"12345DFDEVICE": true, "emulator-5554": true, "localhost:5555": true,
+		"12345DFDEVICE": true, "emulator-5554": true, "a.b_c-1": true,
+		// The bridge reports a plain serial, never host:port (aws.md: "It is
+		// not localhost:<port>"); a ':' or a leading '.'/'-'/'_' is refused.
+		"localhost:5555": false, "127.0.0.1:7001": false, "a:b": false,
+		".hidden": false, "_x": false, strings.Repeat("a", 65): false,
 		"": false, "-s": false, "--flag": false, "a b": false, "a;b": false, "x$(id)": false,
 	} {
 		if got := ValidADBSerial(s); got != want {

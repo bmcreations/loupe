@@ -83,8 +83,9 @@ var (
 	validSessionARNRE = regexp.MustCompile(`^arn:aws(?:-[a-z0-9-]+)?:devicefarm:[a-z]{2}(?:-[a-z0-9]+)+-[0-9]+:[0-9]{12}:(?:session|remote-access-session):[A-Za-z0-9_-]{1,128}(?:/[A-Za-z0-9_-]{1,128})?$`)
 
 	// An adb serial reaches `adb -s`, so it starts alphanumeric. Device Farm
-	// serials look like 12345DFDEVICE; host:port forms stay valid.
-	validADBSerialRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$`)
+	// serials look like 12345DFDEVICE, never host:port (the bridge is not a
+	// TCP-connected device), so ':' is not accepted.
+	validADBSerialRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
 	// `devicefarm-connect listening on port 5037 with connected device: <name>`
 	reListeningPort = regexp.MustCompile(`listening on port ([0-9]{1,5})\b`)
 )
