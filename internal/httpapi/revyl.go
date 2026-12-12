@@ -74,6 +74,7 @@ var (
 	errRevylHolding  = errors.New("stop the Revyl devices loupe started before signing out")
 	errRevylClosing  = errors.New("loupe is shutting down")
 	errRevylStopping = errors.New("the device is already stopping")
+	errRevylNotStuck = errors.New("only a device whose stop failed can be force-dropped; stop it first")
 	errRevylUnread   = errors.New("loupe has not read the account's Revyl devices while one starts; try again once it is up")
 )
 
@@ -555,6 +556,58 @@ func (r *RevylDevices) Stop(ctx context.Context, key string) error {
 	}
 	r.record(rec)
 	return err
+}
+
+// Abandon gives up on a device stuck stopping: one whose stop keeps failing
+// and so counts toward LOUPE_CLOUD_MAX_SESSIONS and blocks signing out. It
+// tries the stop once more; if Revyl still does not confirm, the row and its
+// target are dropped anyway and the returned warning says the session may
+// still be running and billed. Only a stopping row whose last stop failed
+// qualifies: a stop in flight is errRevylStopping, and any other state is
+// errRevylNotStuck. A dropped session Revyl still lists is adopted again by
+// the next sync, as an adopted row that does not count toward the cap.
+func (r *RevylDevices) Abandon(ctx context.Context, key string) (string, error) {
+	r.mu.Lock()
+	it := r.stopRowLocked(key)
+	switch {
+	case it == nil:
+		r.mu.Unlock()
+		return "", errRevylNoDevice
+	case it.State != revylStopping:
+		r.mu.Unlock()
+		return "", errRevylNotStuck
+	case it.stopDone != nil:
+		r.mu.Unlock()
+		return "", errRevylStopping
+	}
+	rowKey, sessionID, tid := it.Key, it.SessionID, it.Target
+	r.mu.Unlock()
+
+	err := r.Stop(ctx, rowKey)
+	switch {
+	case err == nil, errors.Is(err, errRevylNoDevice):
+		// Revyl confirmed it, or the row ended meanwhile.
+		return "", nil
+	case errors.Is(err, errRevylStopping), errors.Is(err, errRevylStarting), errors.Is(err, errRevylUnread):
+		return "", err
+	}
+
+	r.mu.Lock()
+	cur := r.findLocked(rowKey)
+	if cur == nil || cur != it || cur.State != revylStopping || cur.stopDone != nil {
+		// Another stop took the row while ours ran; leave it to that.
+		r.mu.Unlock()
+		return "", errRevylStopping
+	}
+	r.removeLocked(cur)
+	r.dropBillingLocked()
+	r.mu.Unlock()
+	r.tunnels.StopSession(sessionID)
+	if r.unregister != nil {
+		r.unregister(tid, "abandoned")
+	}
+	r.record(map[string]any{"action": "abandon", "target": tid, "error": err.Error()})
+	return fmt.Sprintf("dropped the local record after a failed stop; the Revyl session %s may still be running and billed, so check the Revyl dashboard", cloud.Sanitize(sessionID)), nil
 }
 
 func (r *RevylDevices) removeLocked(it *RevylDevice) {

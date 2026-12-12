@@ -200,7 +200,9 @@ func (s *Server) handleCloudSessions(w http.ResponseWriter, r *http.Request) {
 		if id == "" {
 			id = r.URL.Query().Get("target")
 		}
-		if r.URL.Query().Get("force") == "true" {
+		// force=1 and force=true force; anything else, force=0 included, is
+		// an ordinary stop.
+		if f := r.URL.Query().Get("force"); f == "1" || f == "true" {
 			ab, ok := p.(cloud.Abandoner)
 			if !ok {
 				writeJSON(w, http.StatusNotImplemented, ErrorResponse{Error: "provider does not support force-dropping a stuck session"})
@@ -772,6 +774,28 @@ func (a revylCloudAdapter) Stop(ctx context.Context, keyOrTarget string) ([]clou
 		}
 	}
 	return revylSessions(a.rv.List()), nil
+}
+
+var _ cloud.Abandoner = revylCloudAdapter{}
+
+// Abandon is DELETE ...?force=1 on a device stuck stopping: one more stop,
+// then the row is dropped whatever the answer.
+func (a revylCloudAdapter) Abandon(ctx context.Context, keyOrTarget string) ([]cloud.Session, string, error) {
+	if keyOrTarget == "" {
+		return nil, "", cloud.Errorf(http.StatusBadRequest, "key or target is required")
+	}
+	warning, err := a.rv.Abandon(ctx, keyOrTarget)
+	if err != nil {
+		switch {
+		case errors.Is(err, errRevylNoDevice):
+			return nil, "", cloud.Errorf(http.StatusNotFound, "%v", err)
+		case errors.Is(err, errRevylStarting), errors.Is(err, errRevylStopping), errors.Is(err, errRevylNotStuck), errors.Is(err, errRevylUnread):
+			return nil, "", cloud.Errorf(http.StatusConflict, "%v", err)
+		default:
+			return nil, "", cloud.Errorf(http.StatusBadGateway, "%v", err)
+		}
+	}
+	return revylSessions(a.rv.List()), warning, nil
 }
 
 func (a revylCloudAdapter) SignIn(ctx context.Context, _ cloud.SignInRequest) (int, cloud.AccountStatus, error) {
