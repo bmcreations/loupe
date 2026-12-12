@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -57,6 +58,10 @@ type leaseItem struct {
 	EndedAt   time.Time `json:"endedAt,omitempty"`
 	ReqModel  string    `json:"reqModel,omitempty"`
 	ReqOS     string    `json:"reqOS,omitempty"`
+	// OwnerKeyID is the ID (a hash, never the key) of the API key the lease
+	// was acquired with, empty when it was acquired on the CLI's own login.
+	// A release checks the daemon's login against it.
+	OwnerKeyID string `json:"ownerKeyId,omitempty"`
 }
 
 // Provider implements cloud.Provider and cloud.Authenticator for Software
@@ -83,6 +88,10 @@ type Provider struct {
 	relAt   map[string]time.Time
 	relWait map[string]time.Duration
 	closing bool
+	// loginMu serializes checks and changes of the CLI daemon's login, and
+	// guards memLogin, the login record kept when there is no state file.
+	loginMu  sync.Mutex
+	memLogin loginRecord
 	// accountBusy is held while SignIn or SignOut changes the credentials, so
 	// no start can begin on a key that is being replaced or removed, and no
 	// credential change can begin once a start has been admitted.
@@ -655,20 +664,6 @@ func acquireArgs() []string {
 	return []string{"acquire", "--platform", "ios", "--json", "--timeout", strconv.Itoa(secs)}
 }
 
-// ensureLogin makes the CLI daemon hold a login before acquire: acquire needs
-// one, and the daemon forgets it when it idles out or restarts. With no stored
-// key the CLI's own login is relied on, as Start already checked.
-func (p *Provider) ensureLogin(ctx context.Context) error {
-	key := p.apiKey()
-	if key == "" {
-		return nil
-	}
-	if _, ok := p.checkCLIAuth(ctx, p.findCLI()); ok {
-		return nil
-	}
-	return p.loginWithKey(ctx, key)
-}
-
 // selectSimulator picks the simulator on the leased machine that matches req
 // and returns the lease updated with it.
 func (p *Provider) selectSimulator(ctx context.Context, lease Lease, req cloud.StartRequest) (Lease, error) {
@@ -733,6 +728,7 @@ func (p *Provider) runStart(key string, req cloud.StartRequest) {
 	var saveErr error
 	if it := p.findLocked(key); it != nil {
 		it.Lease = lease
+		it.OwnerKeyID = keyID(p.apiKey())
 		if closing {
 			it.State = cloud.StateStopping
 			it.Reason = "shutdown"
@@ -843,6 +839,7 @@ func (p *Provider) releaseFailedStart(key string, lease Lease, msg string) {
 	if it := p.findLocked(key); it != nil {
 		if it.Lease.LeaseID == "" {
 			it.Lease = lease
+			it.OwnerKeyID = keyID(p.apiKey())
 		}
 		it.State = cloud.StateStopping
 		if it.Reason != "shutdown" {
@@ -915,6 +912,9 @@ func (p *Provider) Stop(ctx context.Context, keyOrTarget string) ([]cloud.Sessio
 		p.mu.Lock()
 		out := p.snapshotLocked()
 		p.mu.Unlock()
+		if errors.Is(err, ErrDaemonIdentity) {
+			return out, fmt.Errorf("%w: %w", cloud.ErrConflict, err)
+		}
 		return out, fmt.Errorf("%w: %v", cloud.ErrUpstream, err)
 	}
 	p.mu.Lock()
@@ -996,6 +996,7 @@ func (p *Provider) releaseClaimed(ctx context.Context, key string) error {
 		return nil
 	}
 	leaseID := it.Lease.LeaseID
+	owner := it.OwnerKeyID
 	targetID := it.Target
 	tgt := p.targets[key]
 	delete(p.targets, key)
@@ -1012,6 +1013,10 @@ func (p *Provider) releaseClaimed(ctx context.Context, key string) error {
 	if leaseID != "" {
 		if !ValidLeaseID(leaseID) {
 			relErr = fmt.Errorf("argent release: invalid lease ID %q", leaseID)
+		} else if err := p.ensureReleaseIdentity(ctx, leaseID, owner); err != nil {
+			// Not the daemon that holds this lease: a release now could end
+			// another account's lease or fail on this one. Retried later.
+			relErr = err
 		} else {
 			cctx, cancel := context.WithTimeout(ctx, callTimeout)
 			_, stderr, err := p.execCLI(cctx, nil, "release", "--lease", leaseID)

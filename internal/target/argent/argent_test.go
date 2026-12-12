@@ -206,6 +206,7 @@ func TestAccountReadsStatus(t *testing.T) {
 		}
 		return nil, nil, errors.New("unexpected")
 	})
+	cli.daemon = nil // this test scripts status itself
 	p := newTestProvider(t, cli, nil)
 	acct := p.Account(context.Background())
 	if !acct.CLIInstalled || !acct.SignedIn || acct.AuthMethod != "cli" || acct.Email != "dev@example.com" || acct.CLIVersion != "argent-cloud 1.8.0" {
@@ -352,6 +353,7 @@ func TestCatalogIsStatic(t *testing.T) {
 		}
 		return nil, nil, errors.New("unexpected")
 	})
+	cli2.daemon = nil
 	p2 := newTestProvider(t, cli2, nil)
 	if _, err := p2.Catalog(context.Background(), ""); !errors.Is(err, cloud.ErrNotSignedIn) {
 		t.Fatalf("Catalog signed out = %v, want ErrNotSignedIn", err)
@@ -548,7 +550,8 @@ func TestLifecycleAcquireBootDecorateRelease(t *testing.T) {
 			t.Fatalf("acquire = %v, want %v", c.Args, acquireArgs())
 		}
 	}
-	if want := []string{"status --json", "acquire --platform", "simctl list", "simctl bootstatus"}; !slices.Equal(verbs, want) {
+	// The daemon starts signed out, so loupe signs it in and reads the login back first.
+	if want := []string{"status --json", "login --api-key", "status --json", "acquire --platform", "simctl list", "simctl bootstatus"}; !slices.Equal(verbs, want) {
 		t.Fatalf("CLI calls = %v, want %v", verbs, want)
 	}
 
@@ -691,6 +694,7 @@ func TestStartLogsInWithKeyInEnvOnly(t *testing.T) {
 		}
 		return nil, nil, errors.New("unexpected: " + strings.Join(args, " "))
 	})
+	cli.daemon = nil // this test scripts its own login state
 	p := newTestProvider(t, cli, func(c *Config) { c.Register = func(target.Target) { regCount.Add(1) } })
 	if _, err := p.Start(context.Background(), cloud.StartRequest{Platform: "ios"}); err != nil {
 		t.Fatal(err)
@@ -858,6 +862,9 @@ func TestCrashOrphanCleanupAndStopAll(t *testing.T) {
 		return nil, nil, errors.New("unexpected: " + strings.Join(args, " "))
 	})
 
+	// A state file from before owner keys were recorded: the daemon proves it
+	// holds the lease through `list`.
+	cli.daemon.hold("lease-orphan-999", testAPIKey)
 	var regCount atomic.Int32
 	var unreg []string
 	p := newTestProvider(t, cli, func(c *Config) {

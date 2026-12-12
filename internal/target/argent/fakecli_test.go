@@ -57,15 +57,134 @@ type fakeCLI struct {
 	calls      []cliCall
 	violations []string
 	handler    func(ctx context.Context, bin string, env []string, args ...string) ([]byte, []byte, error)
+	// daemon answers status, login and list the way the real CLI daemon does:
+	// one login, shared, kept until it is logged out. Tests that need their own
+	// status answers set it to nil.
+	daemon *fakeDaemon
+}
+
+// fakeDaemon is the argent-cloud background daemon: it holds one login and
+// answers `status`, `login` and `list` from it. Each API key is its own
+// account unless accounts maps it to a shared one. The fake has no `logout`:
+// the grammar check refuses it, so a provider that calls it fails the test.
+type fakeDaemon struct {
+	mu       sync.Mutex
+	key      string // the key the daemon is signed in with, "" when signed out
+	accounts map[string]string
+	leases   map[string]string // lease ID -> account that holds it
+	logins   int
+	// violations are calls the real daemon would not make sense of, such as a
+	// login over an existing login.
+	violations []string
+}
+
+func newFakeDaemon() *fakeDaemon {
+	return &fakeDaemon{accounts: map[string]string{}, leases: map[string]string{}}
+}
+
+func (d *fakeDaemon) accountOf(key string) string {
+	if a, ok := d.accounts[key]; ok {
+		return a
+	}
+	return "acct-" + key
+}
+
+// loginAs signs the daemon in directly, as a user running `argent-cloud login`.
+func (d *fakeDaemon) loginAs(key string) {
+	d.mu.Lock()
+	d.key = key
+	d.mu.Unlock()
+}
+
+// logOut signs the daemon out, as an idle timeout or a restart does.
+func (d *fakeDaemon) logOut() {
+	d.mu.Lock()
+	d.key = ""
+	d.mu.Unlock()
+}
+
+// hold records that account (the account of key) holds lease.
+func (d *fakeDaemon) hold(leaseID, key string) {
+	d.mu.Lock()
+	d.leases[leaseID] = d.accountOf(key)
+	d.mu.Unlock()
+}
+
+func (d *fakeDaemon) loggedInKey() string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.key
+}
+
+func (d *fakeDaemon) loginCount() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.logins
+}
+
+// canRelease is what the real CLI enforces: the login's account holds the lease.
+func (d *fakeDaemon) canRelease(leaseID string) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	acct, held := d.leases[leaseID]
+	return d.key != "" && (!held || acct == d.accountOf(d.key))
+}
+
+// handle answers the commands the daemon owns; ok is false for the rest.
+func (d *fakeDaemon) handle(env []string, args ...string) (out []byte, err error, ok bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	switch {
+	case isStatus(args):
+		if d.key == "" {
+			return []byte(notLoggedIn), nil, true
+		}
+		// The shape of the loggedIn fixture, with the account in `email`.
+		return []byte(`{"logged_in":true,"email":"` + d.accountOf(d.key) + `@example.com"}`), nil, true
+	case isLogin(args):
+		key := ""
+		for _, name := range keyEnvNames {
+			if v := (cliCall{Env: env}).envVal(name); v != "" {
+				key = v
+				break
+			}
+		}
+		if key == "" {
+			return nil, errors.New("exit status 1"), true
+		}
+		if d.key != "" {
+			d.violations = append(d.violations, "login over an existing login")
+		}
+		d.key = key
+		d.logins++
+		return []byte(`{}`), nil, true
+	case isList(args):
+		if d.key == "" {
+			return nil, errors.New("exit status 1"), true
+		}
+		var held []string
+		for id, acct := range d.leases {
+			if acct == d.accountOf(d.key) {
+				held = append(held, `{"lease_id":"`+id+`","mine":true}`)
+			}
+		}
+		return []byte(`{"leases":[` + strings.Join(held, ",") + `]}`), nil, true
+	}
+	return nil, nil, false
 }
 
 // newFakeCLI returns a strict fake and fails t if any call broke the grammar.
 func newFakeCLI(t *testing.T, h func(ctx context.Context, bin string, env []string, args ...string) ([]byte, []byte, error)) *fakeCLI {
 	t.Helper()
-	f := &fakeCLI{handler: h}
+	f := &fakeCLI{handler: h, daemon: newFakeDaemon()}
 	t.Cleanup(func() {
 		f.mu.Lock()
 		defer f.mu.Unlock()
+		if f.daemon != nil {
+			f.daemon.mu.Lock()
+			f.violations = append(f.violations, f.daemon.violations...)
+			f.daemon.mu.Unlock()
+		}
 		if len(f.violations) > 0 {
 			t.Errorf("calls the real argent-cloud would reject:\n  %s", strings.Join(f.violations, "\n  "))
 		}
@@ -82,12 +201,21 @@ func (f *fakeCLI) run(ctx context.Context, bin string, env []string, args ...str
 	f.mu.Lock()
 	f.calls = append(f.calls, call)
 	h := f.handler
+	d := f.daemon
 	f.mu.Unlock()
 	if err := validateArgv(args); err != nil {
 		f.mu.Lock()
 		f.violations = append(f.violations, strings.Join(args, " ")+": "+err.Error())
 		f.mu.Unlock()
 		return nil, []byte("error: " + err.Error() + "\n\nFor more information, try '--help'."), errors.New("exit status 2")
+	}
+	if d != nil {
+		if out, err, ok := d.handle(env, args...); ok {
+			if err != nil {
+				return nil, []byte("error: " + err.Error()), err
+			}
+			return out, nil, nil
+		}
 	}
 	if h == nil {
 		return nil, nil, errors.New("unexpected CLI call: " + strings.Join(args, " "))
@@ -306,7 +434,7 @@ func isBootstatus(a []string) bool {
 func isSimList(a []string) bool {
 	return len(a) > 1 && a[0] == "simctl" && a[1] == "list"
 }
-func isList(a []string) bool   { return len(a) > 0 && a[0] == "list" }
+func isList(a []string) bool      { return len(a) > 0 && a[0] == "list" }
 func isKeepalive(a []string) bool { return len(a) > 0 && a[0] == "keepalive" }
 
 // releaseOf returns the lease a `release --lease <id>` call names, or "".
