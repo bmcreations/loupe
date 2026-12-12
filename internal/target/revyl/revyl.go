@@ -276,7 +276,9 @@ func (c CLI) List(ctx context.Context) ([]Session, error) {
 
 // Stop ends a session, from `revyl device stop --json`: {"stopped":true},
 // or stopped false with stop_requested true while it winds down
-// (cmd/revyl/device.go, deviceStopCmd).
+// (cmd/revyl/device.go, deviceStopCmd). Only those two count: output that
+// is not that JSON, or says neither, is an error, so the caller keeps a
+// session that may still bill and tries again.
 func (c CLI) Stop(ctx context.Context, sessionID string) error {
 	out, err := c.Run(ctx, nil, "device", "stop", "--session-id", sessionID, "--json")
 	if err != nil {
@@ -287,10 +289,16 @@ func (c CLI) Stop(ctx context.Context, sessionID string) error {
 		StopRequested bool   `json:"stop_requested"`
 		Error         string `json:"error"`
 	}
-	if json.Unmarshal(out, &r) == nil && !r.Stopped && !r.StopRequested && r.Error != "" {
-		return fmt.Errorf("revyl device stop: %s", clip(r.Error, 300))
+	if json.Unmarshal(out, &r) != nil {
+		return errors.New("revyl device stop: unrecognized response")
 	}
-	return nil
+	switch {
+	case r.Stopped || r.StopRequested:
+		return nil
+	case strings.TrimSpace(r.Error) != "":
+		return fmt.Errorf("revyl device stop: %s", clip(revylURL.ReplaceAllString(strings.TrimSpace(r.Error), "<url>"), 300))
+	}
+	return errors.New("revyl device stop: not confirmed")
 }
 
 // Auth is `revyl auth status --json` (cmd/revyl/auth.go:629). The

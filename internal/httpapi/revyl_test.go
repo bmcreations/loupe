@@ -22,7 +22,8 @@ import (
 // fakeRevylScript stands in for the revyl CLI. It logs argv, prints
 // <cmd>-<sub>.json from its directory, fails with <cmd>-<sub>.fail, and
 // waits for a <cmd>-<sub>.hold file to go away first, then logs to
-// finished.log. `auth login` prints
+// finished.log. A failing command prints <cmd>-<sub>.out first, as a
+// `device start` that brought a device up and then failed does. `auth login` prints
 // what revyl-cli v0.2.27 prints (cmd/revyl/auth.go:370-373) to stderr and
 // then waits for "approve", as the real one waits for the browser.
 //
@@ -64,7 +65,10 @@ if [ "$1 $2" = "auth login" ]; then
   cp "$dir/auth-status.json.signed-in" "$dir/auth-status.json"
   exit 0
 fi
-if [ -f "$dir/$1-$2.fail" ]; then cat "$dir/$1-$2.fail" >&2; exit 1; fi
+if [ -f "$dir/$1-$2.fail" ]; then
+  [ -f "$dir/$1-$2.out" ] && cat "$dir/$1-$2.out"
+  cat "$dir/$1-$2.fail" >&2; exit 1
+fi
 [ -f "$dir/$1-$2.json" ] && cat "$dir/$1-$2.json"
 exit 0
 `
@@ -86,6 +90,9 @@ func revylServer(t *testing.T) *revylRig {
 		t.Fatal(err)
 	}
 	rig := &revylRig{t: t, dir: dir}
+	// What the CLI prints for a stop that went through; CLI.Stop counts
+	// nothing else as one.
+	rig.file("device-stop.json", `{"stopped":true}`)
 	// The registry, as NewServer makes one, so SetRevylDevices wires
 	// extension expiry to the tunnels.
 	s := &Server{mgr: NewManager(target.Options{}), exts: newExtensionRegistry()}
