@@ -1425,8 +1425,19 @@ func TestFullLifecycleViaADBTunnelManager(t *testing.T) {
 	if f.count("device remove --session-arn "+testSessionARN) < 1 {
 		t.Fatalf("no device remove by session ARN: %v", f.dcCalls())
 	}
-	if f.count("bridge stop") < 1 {
-		t.Fatalf("no bridge stop: %v", f.dcCalls())
+	// Stop = Close (remove, list, bridge stop) then Release (remove finds the
+	// bridge down and returns). A list after that would restart the bridge
+	// and bounce loupe's adb server, so exactly one stop and a fixed sequence.
+	wantDC := []string{
+		"device add --session-arn " + testSessionARN,
+		"device list --json",
+		"device remove --session-arn " + testSessionARN,
+		"device list --json",
+		"bridge stop",
+		"device remove --session-arn " + testSessionARN,
+	}
+	if got := f.dcCalls(); !reflect.DeepEqual(got, wantDC) {
+		t.Fatalf("devicefarm-connect calls = %v\nwant %v", got, wantDC)
 	}
 	if up, devs := f.state(); up || len(devs) != 0 {
 		t.Fatalf("bridge left running=%v devices=%v", up, devs)
@@ -1769,6 +1780,13 @@ func TestRelease(t *testing.T) {
 		}
 		if len(f.awsStopsSnapshot()) != 1 {
 			t.Fatal("aws stop did not run")
+		}
+		// `device list` would start a bridge on loupe's adb port: never ask.
+		if got := f.dcCalls(); !reflect.DeepEqual(got, []string{"device remove --session-arn " + testSessionARN}) {
+			t.Fatalf("devicefarm-connect calls = %v, want only the remove", got)
+		}
+		if up, _ := f.state(); up {
+			t.Fatal("Release started a bridge")
 		}
 	})
 
