@@ -10,9 +10,11 @@ import (
 	"image"
 	"image/color"
 	"image/png"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -64,6 +66,10 @@ type mockIOSConn struct {
 	written []mockWSFrame
 	closed  bool
 	closeCh chan struct{}
+
+	// replyFn, when set, answers each written JSON frame. Its result gets the
+	// request's id and goes back as a text frame; nil means no reply.
+	replyFn func(req map[string]any) map[string]any
 }
 
 type mockWSFrame struct {
@@ -108,7 +114,65 @@ func (c *mockIOSConn) Write(_ context.Context, typ WSMessageType, data []byte) e
 		return errors.New("write on closed connection")
 	}
 	c.written = append(c.written, mockWSFrame{typ: typ, data: append([]byte(nil), data...)})
+	if c.replyFn != nil && typ == WSMessageText {
+		var req map[string]any
+		if json.Unmarshal(data, &req) == nil {
+			if rep := c.replyFn(req); rep != nil {
+				rep["id"] = req["id"]
+				b, _ := json.Marshal(rep)
+				go func() {
+					select {
+					case c.inbound <- mockWSFrame{typ: WSMessageText, data: b}:
+					case <-c.closeCh:
+					}
+				}()
+			}
+		}
+	}
 	return nil
+}
+
+// sdkReplier answers like a healthy instance: every action of a
+// performActions batch succeeds, and deviceInfo reports the given geometry.
+func sdkReplier(info map[string]any) func(map[string]any) map[string]any {
+	return func(req map[string]any) map[string]any {
+		switch req["type"] {
+		case "performActions":
+			acts, _ := req["actions"].([]any)
+			res := make([]any, 0, len(acts))
+			for _, a := range acts {
+				m, _ := a.(map[string]any)
+				res = append(res, map[string]any{"type": m["type"]})
+			}
+			return map[string]any{"type": "performActionsResult", "results": res}
+		case "deviceInfo":
+			rep := map[string]any{"type": "deviceInfoResult"}
+			for k, v := range info {
+				rep[k] = v
+			}
+			return rep
+		}
+		return nil
+	}
+}
+
+// actionTypes lists the action types of every performActions frame, in order.
+func (c *mockIOSConn) actionTypes(t *testing.T) [][]string {
+	t.Helper()
+	var out [][]string
+	for _, m := range c.writtenJSON(t) {
+		if m["type"] != "performActions" {
+			continue
+		}
+		var types []string
+		acts, _ := m["actions"].([]any)
+		for _, a := range acts {
+			am, _ := a.(map[string]any)
+			types = append(types, fmt.Sprint(am["type"]))
+		}
+		out = append(out, types)
+	}
+	return out
 }
 
 func (c *mockIOSConn) Close() error {
@@ -157,34 +221,36 @@ func TestMetaAndCatalog(t *testing.T) {
 		t.Fatalf("SupportsAdopt = false, want true")
 	}
 
-	// Offline defaults cover both Android 14/15 and iOS simulators.
-	cat, err := p.Catalog(context.Background(), "")
-	if err != nil {
-		t.Fatalf("Catalog offline: %v", err)
-	}
-	if len(cat.Platforms["android"]) < 2 || len(cat.Platforms["ios"]) < 2 {
-		t.Fatalf("Catalog defaults = %+v", cat.Platforms)
-	}
-
-	// Online catalog from CLI overrides defaults.
-	pOnline, err := NewProvider(Config{
+	// lim 0.78 has no `catalog` command, so the catalog is static and the CLI
+	// is never consulted, signed in or not.
+	var calls atomic.Int32
+	pCLI, err := NewProvider(Config{
 		FindCLI: func() string { return "/usr/local/bin/lim" },
-		RunCLI: func(_ context.Context, _ []string, args ...string) ([]byte, error) {
-			if len(args) >= 2 && args[0] == "catalog" {
-				return []byte(`{"models":[{"id":"a15","model":"Pixel 9 Pro","platform":"android","osVersion":"15","api":35,"available":true}]}`), nil
-			}
-			return nil, errors.New("unexpected")
+		RunCLI: func(context.Context, []string, ...string) ([]byte, error) {
+			calls.Add(1)
+			return nil, errors.New("catalog must not call the CLI")
 		},
 	})
 	if err != nil {
-		t.Fatalf("NewProvider online: %v", err)
+		t.Fatalf("NewProvider: %v", err)
 	}
-	cat2, err := pOnline.Catalog(context.Background(), "")
-	if err != nil {
-		t.Fatalf("Catalog online: %v", err)
+	for _, prov := range []*Provider{p, pCLI} {
+		cat, err := prov.Catalog(context.Background(), "")
+		if err != nil {
+			t.Fatalf("Catalog: %v", err)
+		}
+		if got, want := len(cat.Platforms["android"]), len(androidOSVersions)*len(androidModels); got != want || want != 12 {
+			t.Fatalf("android catalog = %d entries, want %d (4 OS x 3 models)", got, want)
+		}
+		if got, want := len(cat.Platforms["ios"]), len(iosOSVersions)*len(iosModels); got != want || want != 32 {
+			t.Fatalf("ios catalog = %d entries, want %d (4 OS x 8 models)", got, want)
+		}
+		if len(cat.Models) != 44 {
+			t.Fatalf("flat catalog = %d entries, want 44", len(cat.Models))
+		}
 	}
-	if len(cat2.Models) != 1 || cat2.Models[0].Model != "Pixel 9 Pro" {
-		t.Fatalf("Catalog online = %+v", cat2.Models)
+	if n := calls.Load(); n != 0 {
+		t.Fatalf("Catalog ran the CLI %d times", n)
 	}
 }
 
@@ -347,6 +413,7 @@ func TestAndroidADBTunnelStartDecorateReconnectAndStop(t *testing.T) {
 		tunnelClosed  int
 		deletedIDs    []string
 		unregistered  []string
+		gotCreate     []string
 		presentStatus atomic.Value
 	)
 	presentStatus.Store("device")
@@ -360,14 +427,17 @@ func TestAndroidADBTunnelStartDecorateReconnectAndStop(t *testing.T) {
 			unregistered = append(unregistered, id+":"+reason)
 			mu.Unlock()
 		},
-		RunCLI: func(ctx context.Context, _ []string, args ...string) ([]byte, error) {
+		RunCLI: strictRun(t, func(ctx context.Context, _ []string, args ...string) ([]byte, error) {
 			if len(args) >= 2 && args[0] == "android" && args[1] == "create" {
+				mu.Lock()
+				gotCreate = append([]string(nil), args...)
+				mu.Unlock()
 				select {
 				case <-createGate:
 				case <-ctx.Done():
 					return nil, ctx.Err()
 				}
-				return []byte(`{"id":"and_42","model":"Pixel 9","os_version":"15"}`), nil
+				return []byte(`{"metadata":{"id":"and_42"},"status":{"state":"ready"}}`), nil
 			}
 			if len(args) >= 3 && args[0] == "android" && args[1] == "delete" {
 				mu.Lock()
@@ -376,7 +446,7 @@ func TestAndroidADBTunnelStartDecorateReconnectAndStop(t *testing.T) {
 				return []byte(`{"deleted":true}`), nil
 			}
 			return nil, fmt.Errorf("unexpected cli %v", args)
-		},
+		}),
 		StartTunnel: func(_ context.Context, _ []string, instanceID string) (string, func() error, error) {
 			if instanceID != "and_42" {
 				return "", nil, fmt.Errorf("unexpected instanceID %q", instanceID)
@@ -399,7 +469,7 @@ func TestAndroidADBTunnelStartDecorateReconnectAndStop(t *testing.T) {
 
 	resp, err := p.Start(context.Background(), cloud.StartRequest{
 		Platform:  "android",
-		Model:     "Pixel 9",
+		Model:     "phone",
 		OSVersion: "15",
 		API:       35,
 	})
@@ -452,6 +522,10 @@ func TestAndroidADBTunnelStartDecorateReconnectAndStop(t *testing.T) {
 
 	mu.Lock()
 	defer mu.Unlock()
+	// L2: the API level never reaches the CLI; the OS major version does.
+	if want := []string{"android", "create", "--json", "--no-open", "--model", "phone", "--os-version", "15"}; !slices.Equal(gotCreate, want) {
+		t.Fatalf("create argv = %v, want %v", gotCreate, want)
+	}
 	if connectCalls != 2 {
 		t.Fatalf("connectCalls = %d, want 2", connectCalls)
 	}
@@ -471,12 +545,19 @@ func TestIOSCustomTargetLifecycleStreamAndOperations(t *testing.T) {
 	createGate := make(chan struct{})
 	pngBytes := makeTestPNG(t)
 	mockConn := newMockIOSConn()
+	// The device is 393x852 points; the stream below is 480x1080 pixels, so
+	// the two axes scale by different factors (1.2214 and 1.2676).
+	mockConn.replyFn = sdkReplier(map[string]any{
+		"screenWidth": 393, "screenHeight": 852,
+		"displayWidth": 393, "displayHeight": 852, "orientation": "portrait",
+	})
 
 	var (
 		mu           sync.Mutex
 		registered   []target.Target
 		unregistered []string
 		deletedIDs   []string
+		gotCreate    []string
 		cliCalls     [][]string
 		dialEndpoint string
 		dialToken    string
@@ -502,27 +583,29 @@ func TestIOSCustomTargetLifecycleStreamAndOperations(t *testing.T) {
 			mu.Unlock()
 			return mockConn, nil
 		},
-		RunCLI: func(ctx context.Context, _ []string, args ...string) ([]byte, error) {
+		RunCLI: strictRun(t, func(ctx context.Context, _ []string, args ...string) ([]byte, error) {
 			mu.Lock()
 			cliCalls = append(cliCalls, append([]string(nil), args...))
 			mu.Unlock()
 			if len(args) >= 2 && args[0] == "ios" {
 				switch args[1] {
 				case "create":
+					mu.Lock()
+					gotCreate = append([]string(nil), args...)
+					mu.Unlock()
 					select {
 					case <-createGate:
 					case <-ctx.Done():
 						return nil, ctx.Err()
 					}
+					// The nested shape of the SDK's InstanceInfo.
 					return []byte(`{
-						"id": "ios_99",
-						"model": "iPhone 16 Pro",
-						"os_version": "18.2",
-						"ws_url": "wss://ios.limrun.dev/v1/stream/ios_99",
-						"token": "tok_secret_ios_99",
-						"width": 393,
-						"height": 852,
-						"scale": 3
+						"metadata": {"id": "ios_99"},
+						"status": {
+							"state": "ready",
+							"token": "tok_secret_ios_99",
+							"apiUrl": "https://ios-99.limrun.app"
+						}
 					}`), nil
 				case "delete":
 					mu.Lock()
@@ -530,9 +613,9 @@ func TestIOSCustomTargetLifecycleStreamAndOperations(t *testing.T) {
 					mu.Unlock()
 					return []byte(`{"deleted":true}`), nil
 				case "screenshot":
-					// Return raw PNG bytes directly via stdout.
+					// Raw PNG bytes on stdout; nothing is written to the path.
 					return pngBytes, nil
-				case "accessibility":
+				case "ax":
 					return []byte(`{
 						"width": 393,
 						"height": 852,
@@ -561,17 +644,15 @@ func TestIOSCustomTargetLifecycleStreamAndOperations(t *testing.T) {
 					}`), nil
 				case "install":
 					return []byte(`{"bundleId":"com.example.demo","output":"installed"}`), nil
-				case "launch":
-					if len(args) >= 4 && args[3] == "com.example.missing" {
+				case "launch-app":
+					if len(args) >= 3 && args[2] == "com.example.missing" {
 						return nil, errors.New("app com.example.missing is not installed")
 					}
 					return []byte(`{"pid":4321}`), nil
-				case "tap":
-					return []byte(`{}`), nil
 				}
 			}
 			return nil, fmt.Errorf("unexpected cli %v", args)
-		},
+		}),
 	})
 	if err != nil {
 		t.Fatalf("NewProvider: %v", err)
@@ -579,8 +660,8 @@ func TestIOSCustomTargetLifecycleStreamAndOperations(t *testing.T) {
 
 	resp, err := p.Start(context.Background(), cloud.StartRequest{
 		Platform:  "ios",
-		Model:     "iPhone 16 Pro",
-		OSVersion: "18.2",
+		Model:     "iphone-16-pro-max",
+		OSVersion: "26",
 	})
 	if err != nil {
 		t.Fatalf("Start iOS: %v", err)
@@ -601,12 +682,17 @@ func TestIOSCustomTargetLifecycleStreamAndOperations(t *testing.T) {
 
 	mu.Lock()
 	tgt := registered[0]
+	// L3: the create line is exactly the real one, with no positional
+	// (the optional [XCODEID] is the Xcode build to install).
+	if want := []string{"ios", "create", "--json", "--no-open", "--model", "iphone-16-pro-max", "--os-version", "26"}; !slices.Equal(gotCreate, want) {
+		t.Fatalf("create argv = %v, want %v", gotCreate, want)
+	}
 	mu.Unlock()
 	iosTgt, ok := tgt.(*IOSTarget)
 	if !ok {
 		t.Fatalf("registered target type = %T, want *IOSTarget", tgt)
 	}
-	if iosTgt.ID() != "limrun:ios_99" || iosTgt.Kind() != target.KindCloud || iosTgt.Label() != "Limrun iPhone 16 Pro" {
+	if iosTgt.ID() != "limrun:ios_99" || iosTgt.Kind() != target.KindCloud || iosTgt.Label() != "Limrun iphone-16-pro-max" {
 		t.Fatalf("IOSTarget identity = (%q, %q, %q)", iosTgt.ID(), iosTgt.Kind(), iosTgt.Label())
 	}
 
@@ -630,20 +716,28 @@ func TestIOSCustomTargetLifecycleStreamAndOperations(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Describe: %v", err)
 	}
-	if desc.OS != "ios" || desc.Transport != "cloud" || desc.OSVersion != "18.2" || desc.Form != "phone" {
+	if desc.OS != "ios" || desc.Transport != "cloud" || desc.OSVersion != "26" || desc.Form != "phone" {
 		t.Fatalf("Describe = %+v", desc)
 	}
 
-	// Open multiplexed stream.
+	// Open the control stream.
 	st, err := iosTgt.Open(context.Background(), target.Options{MaxSize: 1080, MaxFPS: 60, BitRate: 4_000_000})
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
 	mu.Lock()
-	if dialEndpoint != "wss://ios.limrun.dev/v1/stream/ios_99" || dialToken != "tok_secret_ios_99" {
+	// L7: <status.apiUrl>/signaling, and the token as given (the query
+	// parameter is added by DialWSConn, not here).
+	if dialEndpoint != "wss://ios-99.limrun.app/signaling" || dialToken != "tok_secret_ios_99" {
 		t.Fatalf("dial args = (%q, %q)", dialEndpoint, dialToken)
 	}
 	mu.Unlock()
+	// Open asks the instance for its size in points, once.
+	waitFor(t, "point size learned", func() bool {
+		iosTgt.mu.Lock()
+		defer iosTgt.mu.Unlock()
+		return iosTgt.havePointsLocked()
+	})
 
 	// Feed H.264 Annex B frames:
 	// 1. SPS (480x1080) + PPS config-only packet
@@ -711,7 +805,10 @@ func TestIOSCustomTargetLifecycleStreamAndOperations(t *testing.T) {
 	if err := st.Touch(target.Touch{Action: target.TouchDown, PointerID: 1, X: 100, Y: 200}); err != nil {
 		t.Fatalf("Touch: %v", err)
 	}
-	if err := st.Scroll(target.Scroll{X: 100, Y: 200, HScroll: 0, VScroll: -50}); err != nil {
+	if err := st.Touch(target.Touch{Action: target.TouchDown, PointerID: 0, X: 100, Y: 200}); err != nil {
+		t.Fatalf("Touch: %v", err)
+	}
+	if err := st.Scroll(target.Scroll{X: 100, Y: 200, HScroll: 0, VScroll: -1}); err != nil {
 		t.Fatalf("Scroll: %v", err)
 	}
 	if err := st.Key(target.Key{Action: target.KeyDown, Keycode: target.KeycodeHome, Mods: target.ModMeta}); err != nil {
@@ -731,7 +828,7 @@ func TestIOSCustomTargetLifecycleStreamAndOperations(t *testing.T) {
 		t.Fatalf("RequestKeyframe: %v", err)
 	}
 
-	// Actuator calls while stream is open travel over the multiplexed WebSocket.
+	// Actuator calls while the stream is open travel over the same socket.
 	if err := iosTgt.Tap(context.Background(), 50, 60); err != nil {
 		t.Fatalf("Tap: %v", err)
 	}
@@ -745,14 +842,53 @@ func TestIOSCustomTargetLifecycleStreamAndOperations(t *testing.T) {
 		t.Fatalf("PressKey: %v", err)
 	}
 
+	// L8: every frame is {type, id, ...}; input is performActions; no
+	// invented message types (stream.start, touch, tap, swipe, key, text).
 	msgs := mockConn.writtenJSON(t)
-	var types []string
-	for _, m := range msgs {
-		types = append(types, fmt.Sprint(m["type"]))
+	seen := map[string]bool{}
+	for i, m := range msgs {
+		id, _ := m["id"].(string)
+		if id == "" || seen[id] {
+			t.Fatalf("frame %d has a missing or repeated id: %v", i, m)
+		}
+		seen[id] = true
+		if m["type"] != "performActions" && m["type"] != "deviceInfo" {
+			t.Fatalf("frame %d type = %v, want performActions or deviceInfo", i, m["type"])
+		}
 	}
-	wantTypes := []string{"stream.start", "touch", "scroll", "key", "text", "keyframe", "tap", "swipe", "text", "key", "key"}
-	if !slices.Equal(types, wantTypes) {
-		t.Fatalf("written control types = %v, want %v", types, wantTypes)
+	if len(msgs) == 0 || msgs[0]["type"] != "deviceInfo" {
+		t.Fatalf("first frame = %v, want deviceInfo (nothing starts a stream)", msgs)
+	}
+	wantActs := [][]string{
+		{"touchDown"}, // pointer 1 is ignored; pointer 0 goes through
+		{"scroll"},
+		{"buttonDown"},
+		{"typeText"},
+		{"tap"},
+		{"touchDown", "wait", "touchMove", "wait", "touchMove", "wait", "touchMove", "wait", "touchMove", "touchUp"},
+		{"typeText"},
+		{"buttonDown", "buttonUp"},
+	}
+	if got := mockConn.actionTypes(t); !reflect.DeepEqual(got, wantActs) {
+		t.Fatalf("action batches = %v, want %v", got, wantActs)
+	}
+	// Non-uniform scaling on the wire: 100 px of 480 over 393 pt, 200 px of
+	// 1080 over 852 pt.
+	first := msgs[1]["actions"].([]any)[0].(map[string]any)
+	if x, y := first["x"].(float64), first["y"].(float64); math.Abs(x-81.88) > 0.02 || math.Abs(y-157.78) > 0.02 {
+		t.Fatalf("touchDown at (%v, %v), want about (81.88, 157.78)", x, y)
+	}
+	// The tap carries pixels plus the pixel space they are in.
+	var tapAct map[string]any
+	for _, m := range msgs {
+		if acts, _ := m["actions"].([]any); len(acts) == 1 {
+			if a := acts[0].(map[string]any); a["type"] == "tap" {
+				tapAct = a
+			}
+		}
+	}
+	if tapAct == nil || tapAct["x"] != float64(50) || tapAct["y"] != float64(60) || tapAct["screenWidth"] != float64(480) || tapAct["screenHeight"] != float64(1080) {
+		t.Fatalf("tap action = %v, want x=50 y=60 screenWidth=480 screenHeight=1080", tapAct)
 	}
 
 	// Clean Close closes Frames() and leaves Err() == nil.
@@ -774,20 +910,21 @@ func TestIOSCustomTargetLifecycleStreamAndOperations(t *testing.T) {
 		t.Fatalf("Screenshot missing PNG magic")
 	}
 
-	// Inspect parses accessibility tree JSON into *target.UI.
+	// Inspect parses the accessibility tree into *target.UI, in stream pixels.
 	ui, err := iosTgt.Inspect(context.Background())
 	if err != nil {
 		t.Fatalf("Inspect: %v", err)
 	}
-	// Inspect reports the stream pixel space: 480x1080 over a 393x852 pt tree, so k = 1080/852 (the stream, not the reported scale 3, is the reference).
-	if ui.Width != 480 || ui.Height != 1080 || ui.Scale < 1.26 || ui.Scale > 1.27 || ui.Root == nil {
+	// 480x1080 px over 393x852 pt: x scales by 1.2214, y by 1.2676. A single
+	// factor would put the y of the button off by 3% (about 14 px).
+	if ui.Width != 480 || ui.Height != 1080 || ui.Root == nil {
 		t.Fatalf("Inspect UI header = %+v", ui)
 	}
 	if len(ui.Root.Children) != 2 {
 		t.Fatalf("Inspect children = %d, want 2", len(ui.Root.Children))
 	}
 	btn := ui.Root.Children[0]
-	if btn.Class != "Button" || btn.ID != "login_btn" || btn.Text != "Sign In" || !btn.Clickable || btn.Center != [2]int{249, 537} {
+	if btn.Class != "Button" || btn.ID != "login_btn" || btn.Text != "Sign In" || !btn.Clickable || btn.Bounds != [4]int{24, 507, 456, 568} || btn.Center != [2]int{240, 537} {
 		t.Fatalf("button node = %+v", btn)
 	}
 	pass := ui.Root.Children[1]
@@ -835,6 +972,7 @@ func TestIOSCustomTargetLifecycleStreamAndOperations(t *testing.T) {
 	if !slices.Equal(unregistered, []string{"limrun:ios_99:shutDown"}) {
 		t.Fatalf("unregistered = %v, want [limrun:ios_99:shutDown]", unregistered)
 	}
+	_ = cliCalls
 }
 
 func TestOrphanCleanupOnReloadAndStopAllOnExit(t *testing.T) {
@@ -857,7 +995,7 @@ func TestOrphanCleanupOnReloadAndStopAllOnExit(t *testing.T) {
 	p, err := NewProvider(Config{
 		FindCLI:   func() string { return "/usr/local/bin/lim" },
 		StatePath: statePath,
-		RunCLI: func(_ context.Context, _ []string, args ...string) ([]byte, error) {
+		RunCLI: strictRun(t, func(_ context.Context, _ []string, args ...string) ([]byte, error) {
 			if len(args) >= 3 && args[1] == "delete" {
 				mu.Lock()
 				deleted = append(deleted, args[0]+":"+args[2])
@@ -866,12 +1004,12 @@ func TestOrphanCleanupOnReloadAndStopAllOnExit(t *testing.T) {
 			}
 			if len(args) >= 2 && args[1] == "create" {
 				if args[0] == "android" {
-					return []byte(`{"id":"and_live_1","model":"Pixel 8"}`), nil
+					return []byte(`{"metadata":{"id":"and_live_1"},"status":{"state":"ready"}}`), nil
 				}
-				return []byte(`{"id":"ios_live_2","model":"iPhone 16","ws_url":"wss://ios.limrun.dev/live"}`), nil
+				return []byte(`{"metadata":{"id":"ios_live_2"},"status":{"state":"ready","token":"tok_live_2","apiUrl":"https://ios-live-2.limrun.app"}}`), nil
 			}
 			return nil, fmt.Errorf("unexpected cli %v", args)
-		},
+		}),
 		StartTunnel: func(_ context.Context, _ []string, _ string) (string, func() error, error) {
 			return "localhost:5560", func() error { return nil }, nil
 		},
@@ -894,10 +1032,10 @@ func TestOrphanCleanupOnReloadAndStopAllOnExit(t *testing.T) {
 	mu.Unlock()
 
 	// Start both an Android and an iOS owned session, plus track an adopted one.
-	if _, err := p.Start(context.Background(), cloud.StartRequest{Platform: "android", Model: "Pixel 8"}); err != nil {
+	if _, err := p.Start(context.Background(), cloud.StartRequest{Platform: "android", Model: "phone", OSVersion: "15"}); err != nil {
 		t.Fatalf("Start android: %v", err)
 	}
-	if _, err := p.Start(context.Background(), cloud.StartRequest{Platform: "ios", Model: "iPhone 16"}); err != nil {
+	if _, err := p.Start(context.Background(), cloud.StartRequest{Platform: "ios", Model: "iphone", OSVersion: "18"}); err != nil {
 		t.Fatalf("Start ios: %v", err)
 	}
 	waitFor(t, "both live sessions active", func() bool {

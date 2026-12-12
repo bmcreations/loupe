@@ -23,14 +23,16 @@ import (
 	"github.com/bmcreations/loupe/internal/target/ios"
 )
 
-// IOSTarget is a Limrun cloud iOS simulator delivered over Limrun's multiplexed
-// WebSocket protocol and `lim ios` CLI commands.
+// IOSTarget is a Limrun cloud iOS simulator driven over the instance's
+// signaling socket (the SDK's JSON request protocol) and `lim ios` commands.
 type IOSTarget struct {
 	instanceID string
 	model      string
 	osVersion  string
-	endpoint   string
-	token      string
+	// endpoint is `<status.apiUrl>/signaling` as wss; token is status.token,
+	// sent as the `token` query parameter.
+	endpoint string
+	token    string
 
 	runCLI func(ctx context.Context, env []string, args ...string) ([]byte, error)
 	envFn  func() []string
@@ -41,16 +43,16 @@ type IOSTarget struct {
 	mu sync.Mutex
 	// width and height are the pixel space agents and viewers address: the
 	// open stream's size once its SPS has been read, else the size from the
-	// create response. ScreenSize and /api/ui report it. Limrun's tap,
-	// swipe and accessibility frames are in points, so every coordinate
-	// that crosses the boundary is converted with pxPerPoint.
+	// create response. ScreenSize and /api/ui report it. Limrun's touch,
+	// scroll and accessibility coordinates are in points, so every
+	// coordinate that crosses the boundary is converted per axis with
+	// scalesLocked.
 	width, height int
-	// ptWidth and ptHeight are the logical size in points, learned from the
-	// accessibility root.
-	ptWidth, ptHeight int
+	// ptWidth and ptHeight are the logical size in points, learned from
+	// deviceInfo or the accessibility root.
+	ptWidth, ptHeight float64
 	// scale is the native pixels per point Limrun reported, 0 if unknown. It
-	// is only a fallback: a stream downscaled by MaxSize is smaller than
-	// native, so the ratio of stream to point size is preferred.
+	// is only a fallback, used when no point size is known.
 	scale float64
 	// ptProbed is set once the point size has been requested in the
 	// background, so a stream opened before any Inspect still learns it.
@@ -83,14 +85,19 @@ func (t *IOSTarget) Label() string {
 	return "Limrun " + strings.TrimSpace(t.model)
 }
 
-// Open dials the multiplexed WebSocket stream, negotiates stream options, and
-// returns a live target.Stream.
-func (t *IOSTarget) Open(ctx context.Context, opts target.Options) (target.Stream, error) {
+func (t *IOSTarget) dialConn(ctx context.Context) (IOSConn, error) {
 	dial := t.dial
 	if dial == nil {
 		dial = DialWSConn
 	}
-	conn, err := dial(ctx, t.endpoint, t.token)
+	return dial(ctx, t.endpoint, t.token)
+}
+
+// Open dials the signaling socket and returns a live target.Stream. Nothing is
+// sent to start a stream: the control protocol has no such request, and
+// whether video arrives at all is UNVERIFIED (see videoVerified).
+func (t *IOSTarget) Open(ctx context.Context, opts target.Options) (target.Stream, error) {
+	conn, err := t.dialConn(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -98,17 +105,6 @@ func (t *IOSTarget) Open(ctx context.Context, opts target.Options) (target.Strea
 	codec := opts.VideoCodec
 	if codec == "" {
 		codec = "h264"
-	}
-	startMsg, _ := json.Marshal(wsStreamStartMsg{
-		Type:    "stream.start",
-		Codec:   codec,
-		MaxSize: opts.MaxSize,
-		MaxFPS:  opts.MaxFPS,
-		BitRate: opts.BitRate,
-	})
-	if err := conn.Write(ctx, WSMessageText, startMsg); err != nil {
-		_ = conn.Close()
-		return nil, fmt.Errorf("limrun: start iOS stream: %s", redactSecrets(err.Error(), t.token))
 	}
 
 	t.mu.Lock()
@@ -120,19 +116,18 @@ func (t *IOSTarget) Open(ctx context.Context, opts target.Options) (target.Strea
 	}
 	s := newIOSStream(conn, t, meta, t.token, t.now)
 	t.stream = s
-	probe := t.ptWidth == 0 && !t.ptProbed && t.runCLI != nil
+	probe := !t.havePointsLocked() && !t.ptProbed
 	if probe {
 		t.ptProbed = true
 	}
 	t.mu.Unlock()
+	if !videoVerified && t.trace != nil {
+		t.trace(map[string]any{"kind": "cloud", "provider": "limrun", "op": "ios-video-unverified"})
+	}
 	if probe {
 		// Learn the size in points now, so touches from a viewer that never
 		// calls Inspect still land where they were aimed.
-		go func() {
-			pctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-			defer cancel()
-			_, _ = t.Inspect(pctx)
-		}()
+		go t.learnPoints(s)
 	}
 
 	// A previous stream is not closed here. The session swaps in the stream
@@ -140,6 +135,44 @@ func (t *IOSTarget) Open(ctx context.Context, opts target.Options) (target.Strea
 	// the viewer session that is still reading from it.
 	return s, nil
 }
+
+// learnPoints asks the instance for its size in points: deviceInfo on the
+// open socket first, then `ios info`, then the accessibility tree.
+func (t *IOSTarget) learnPoints(s *iosStream) {
+	ctx, cancel := context.WithTimeout(s.ctx, 20*time.Second)
+	defer cancel()
+	if r, err := s.deviceInfo(ctx); err == nil && t.setPointsFrom(r) {
+		return
+	}
+	if t.runCLI == nil {
+		return
+	}
+	if out, err := t.execCLI(ctx, t.iosArgs("info", nil, "--json")...); err == nil {
+		var r wsReply
+		if json.Unmarshal(out, &r) == nil && t.setPointsFrom(r) {
+			return
+		}
+	}
+	_, _ = t.Inspect(ctx)
+}
+
+// setPointsFrom records the point size from a deviceInfo-shaped reply,
+// preferring the orientation-aware display size over the screen size.
+func (t *IOSTarget) setPointsFrom(r wsReply) bool {
+	w, h := r.DisplayWidth, r.DisplayHeight
+	if w <= 0 || h <= 0 {
+		w, h = r.ScreenWidth, r.ScreenHeight
+	}
+	if w <= 0 || h <= 0 {
+		return false
+	}
+	t.mu.Lock()
+	t.ptWidth, t.ptHeight = w, h
+	t.mu.Unlock()
+	return true
+}
+
+func (t *IOSTarget) havePointsLocked() bool { return t.ptWidth > 0 && t.ptHeight > 0 }
 
 func (t *IOSTarget) activeStream() *iosStream {
 	t.mu.Lock()
@@ -173,38 +206,58 @@ func (t *IOSTarget) setDimensions(w, h int, scale float64) {
 	t.mu.Unlock()
 }
 
-// pxPerPoint is how many pixels of the stream (or create-response) space make
-// one Limrun point: the long side of that space over the long side of the
-// accessibility root in points, which holds for a downscaled stream and
-// across rotation; else the scale Limrun reported; else 1 (nothing known, so
-// coordinates pass through).
-func (t *IOSTarget) pxPerPoint() float64 {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	return t.pxPerPointLocked()
-}
-
-func (t *IOSTarget) pxPerPointLocked() float64 {
+// scalesLocked is how many pixels of the stream (or create-response) space
+// make one Limrun point, per axis: width over point width, height over point
+// height. The two differ whenever the stream's aspect ratio is not the
+// screen's (a stream sized to a MaxSize box, or one rounded to even
+// dimensions), and a single factor taken from the long side drifts the short
+// axis. If the stream and the point size disagree about orientation (the
+// device rotated after one of them was read) the point size is swapped, so
+// the factors pair width with width. With no point size, the scale Limrun
+// reported is used for both; with nothing known, 1 (coordinates pass
+// through).
+func (t *IOSTarget) scalesLocked() (sx, sy float64) {
 	sane := func(k float64) bool { return k >= 0.25 && k <= 8 }
-	if t.ptWidth > 0 && t.ptHeight > 0 && t.width > 0 && t.height > 0 {
-		k := float64(max(t.width, t.height)) / float64(max(t.ptWidth, t.ptHeight))
-		if sane(k) {
-			return k
+	if t.havePointsLocked() && t.width > 0 && t.height > 0 {
+		pw, ph := t.ptWidth, t.ptHeight
+		if (t.width >= t.height) != (pw >= ph) {
+			pw, ph = ph, pw
+		}
+		sx, sy = float64(t.width)/pw, float64(t.height)/ph
+		if sane(sx) && sane(sy) {
+			return sx, sy
 		}
 	}
 	if sane(t.scale) {
-		return t.scale
+		return t.scale, t.scale
 	}
-	return 1
+	return 1, 1
 }
 
-// toPoints converts a coordinate in the stream's pixel space to Limrun points.
-func (t *IOSTarget) toPoints(px int) int {
-	k := t.pxPerPoint()
-	if k == 1 {
-		return px
+func (t *IOSTarget) scales() (float64, float64) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.scalesLocked()
+}
+
+func round2(v float64) float64 { return math.Round(v*100) / 100 }
+
+// pointX and pointY convert a coordinate in the stream's pixel space to
+// Limrun points, each by its own axis factor.
+func (t *IOSTarget) pointX(px int) float64 {
+	sx, _ := t.scales()
+	if sx == 1 {
+		return float64(px)
 	}
-	return int(math.Round(float64(px) / k))
+	return round2(float64(px) / sx)
+}
+
+func (t *IOSTarget) pointY(px int) float64 {
+	_, sy := t.scales()
+	if sy == 1 {
+		return float64(px)
+	}
+	return round2(float64(px) / sy)
 }
 
 // Describe reports the iOS simulator metadata.
@@ -221,7 +274,9 @@ func (t *IOSTarget) Describe(context.Context) (target.Description, error) {
 	}, nil
 }
 
-// ScreenSize returns the simulator's screen dimensions in device pixels.
+// ScreenSize returns the simulator's screen dimensions in device pixels: the
+// stream's, else the create response's, else the size of a full-resolution
+// screenshot. (`ios info` and deviceInfo report points, not pixels.)
 func (t *IOSTarget) ScreenSize(ctx context.Context) (int, int, error) {
 	t.mu.Lock()
 	w, h := t.width, t.height
@@ -230,53 +285,82 @@ func (t *IOSTarget) ScreenSize(ctx context.Context) (int, int, error) {
 		return w, h, nil
 	}
 	if t.runCLI != nil {
-		out, err := t.execCLI(ctx, "ios", "info", t.instanceID, "--json")
-		if err == nil {
-			var info limInstanceInfo
-			if json.Unmarshal(out, &info) == nil {
-				iw, ih := info.dimensions()
-				if iw > 0 && ih > 0 {
-					t.setDimensions(iw, ih, info.Scale)
-					return iw, ih, nil
-				}
+		if png, err := t.Screenshot(ctx); err == nil {
+			if cfg, _, err := image.DecodeConfig(bytes.NewReader(png)); err == nil && cfg.Width > 0 && cfg.Height > 0 {
+				t.setDimensions(cfg.Width, cfg.Height, 0)
+				return cfg.Width, cfg.Height, nil
 			}
 		}
 	}
 	return 0, 0, errors.New("limrun: iOS screen size not known yet")
 }
 
+// iosArgs is a `lim ios` command for this instance. --id is always passed:
+// without it the CLI targets the workspace's most recent instance, which is
+// not necessarily this one. --no-create stops a missing instance from being
+// replaced with a new, billed one.
+func (t *IOSTarget) iosArgs(verb string, positional []string, flags ...string) []string {
+	args := append([]string{"ios", verb}, positional...)
+	args = append(args, "--id", t.instanceID, "--no-create")
+	return append(args, flags...)
+}
+
+// tapAction is a tap at device-pixel coordinates. The wire tap is in points.
+// With a known stream size, screenWidth and screenHeight name the pixel
+// space the coordinates are in, so the server converts with the screen's own
+// geometry. Without one (video is unverified, so a live instance may never
+// report a size) the coordinates are converted here with whatever scale is
+// known, like every other input, and no pixel space is named: a tap is never
+// left in pixels that the server would read as points.
+func (t *IOSTarget) tapAction(x, y int) map[string]any {
+	t.mu.Lock()
+	w, h := t.width, t.height
+	t.mu.Unlock()
+	if w > 0 && h > 0 {
+		return map[string]any{"type": "tap", "x": x, "y": y, "screenWidth": w, "screenHeight": h}
+	}
+	return map[string]any{"type": "tap", "x": t.pointX(x), "y": t.pointY(y)}
+}
+
 // Tap injects a tap at device-pixel coordinates (x, y).
 func (t *IOSTarget) Tap(ctx context.Context, x, y int) error {
-	x, y = t.toPoints(x), t.toPoints(y)
-	if s := t.activeStream(); s != nil {
-		return s.tap(x, y)
-	}
-	if t.runCLI != nil {
-		_, err := t.execCLI(ctx, "ios", "tap", t.instanceID, "--x", strconv.Itoa(x), "--y", strconv.Itoa(y))
+	return t.dispatch(ctx, []map[string]any{t.tapAction(x, y)}, func(ctx context.Context) error {
+		// `ios tap X Y` takes points, and a negative number would parse as
+		// a flag, so clamp: no screen has a point left of 0.
+		px, py := math.Max(0, t.pointX(x)), math.Max(0, t.pointY(y))
+		_, err := t.execCLI(ctx, t.iosArgs("tap", []string{fmtNum(px), fmtNum(py)})...)
 		return err
+	})
+}
+
+func fmtNum(v float64) string { return strconv.FormatFloat(v, 'f', -1, 64) }
+
+// swipeSteps is how many intermediate moves a swipe is drawn with.
+const swipeSteps = 4
+
+// swipeActions is a drag as touchDown, interpolated touchMoves with waits,
+// and touchUp, in points. There is no swipe action.
+func (t *IOSTarget) swipeActions(x1, y1, x2, y2, ms int) []map[string]any {
+	ax, ay := t.pointX(x1), t.pointY(y1)
+	bx, by := t.pointX(x2), t.pointY(y2)
+	step := 0
+	if ms > 0 {
+		step = ms / swipeSteps
 	}
-	return t.sendOneShot(ctx, wsTapMsg{Type: "tap", X: x, Y: y})
+	acts := []map[string]any{{"type": "touchDown", "x": ax, "y": ay}}
+	for i := 1; i <= swipeSteps; i++ {
+		f := float64(i) / swipeSteps
+		if step > 0 {
+			acts = append(acts, map[string]any{"type": "wait", "durationMs": step})
+		}
+		acts = append(acts, map[string]any{"type": "touchMove", "x": round2(ax + (bx-ax)*f), "y": round2(ay + (by-ay)*f)})
+	}
+	return append(acts, map[string]any{"type": "touchUp", "x": bx, "y": by})
 }
 
 // Swipe drags from (x1, y1) to (x2, y2) over ms milliseconds.
 func (t *IOSTarget) Swipe(ctx context.Context, x1, y1, x2, y2 int, ms int) error {
-	x1, y1, x2, y2 = t.toPoints(x1), t.toPoints(y1), t.toPoints(x2), t.toPoints(y2)
-	if s := t.activeStream(); s != nil {
-		return s.swipe(x1, y1, x2, y2, ms)
-	}
-	if t.runCLI != nil {
-		args := []string{
-			"ios", "swipe", t.instanceID,
-			"--x1", strconv.Itoa(x1), "--y1", strconv.Itoa(y1),
-			"--x2", strconv.Itoa(x2), "--y2", strconv.Itoa(y2),
-		}
-		if ms > 0 {
-			args = append(args, "--duration", strconv.Itoa(ms))
-		}
-		_, err := t.execCLI(ctx, args...)
-		return err
-	}
-	return t.sendOneShot(ctx, wsSwipeMsg{Type: "swipe", X1: x1, Y1: y1, X2: x2, Y2: y2, DurationMs: ms})
+	return t.dispatch(ctx, t.swipeActions(x1, y1, x2, y2, ms), nil)
 }
 
 // TypeText types text into the currently focused field on the simulator.
@@ -284,54 +368,73 @@ func (t *IOSTarget) TypeText(ctx context.Context, text string) error {
 	if text == "" {
 		return nil
 	}
-	if s := t.activeStream(); s != nil {
-		return s.Text(text)
-	}
-	if t.runCLI != nil {
-		env := append(t.cliEnv(), "LIMRUN_INPUT_TEXT="+text)
-		_, err := t.runCLI(ctx, env, "ios", "type", t.instanceID, "--text-env", "LIMRUN_INPUT_TEXT")
-		return redactTextError(err, text)
-	}
-	return redactTextError(t.sendOneShot(ctx, wsTextMsg{Type: "text", Text: text}), text)
+	err := t.dispatch(ctx, []map[string]any{{"type": "typeText", "text": text}}, nil)
+	return redactTextError(err, text)
 }
 
 // PressKey presses a hardware or navigation key on the simulator.
 func (t *IOSTarget) PressKey(ctx context.Context, keycode int) error {
-	name, ok := iosKeyName(keycode)
-	if !ok {
-		return fmt.Errorf("limrun: keycode %d not supported on iOS: %w", keycode, target.ErrNoControl)
-	}
-	if s := t.activeStream(); s != nil {
-		return s.pressKey(keycode)
-	}
-	if t.runCLI != nil {
-		_, err := t.execCLI(ctx, "ios", "key", t.instanceID, name)
+	acts, err := pressActions(keycode)
+	if err != nil {
 		return err
 	}
-	if err := t.sendOneShot(ctx, wsKeyMsg{Type: "key", Action: "down", Key: name, Keycode: int32(keycode)}); err != nil {
-		return err
-	}
-	return t.sendOneShot(ctx, wsKeyMsg{Type: "key", Action: "up", Key: name, Keycode: int32(keycode)})
+	name, isKey := iosKeyName(keycode)
+	return t.dispatch(ctx, acts, func(ctx context.Context) error {
+		if isKey {
+			_, err := t.execCLI(ctx, t.iosArgs("press-key", []string{name})...)
+			return err
+		}
+		return t.performFile(ctx, acts)
+	})
 }
 
-func (t *IOSTarget) sendOneShot(ctx context.Context, v any) error {
-	dial := t.dial
-	if dial == nil {
-		dial = DialWSConn
+// dispatch runs actions on the open stream; failing that through the CLI
+// (viaCLI if given, else `ios perform -f`); failing that over a connection
+// opened for the purpose.
+func (t *IOSTarget) dispatch(ctx context.Context, actions []map[string]any, viaCLI func(context.Context) error) error {
+	if s := t.activeStream(); s != nil {
+		return s.perform(ctx, actions...)
 	}
-	conn, err := dial(ctx, t.endpoint, t.token)
+	if t.runCLI != nil {
+		if viaCLI != nil {
+			return viaCLI(ctx)
+		}
+		return t.performFile(ctx, actions)
+	}
+	return t.oneShot(ctx, actions)
+}
+
+// oneShot sends a batch over a connection of its own and waits for the reply,
+// so an error from the instance reaches the caller.
+func (t *IOSTarget) oneShot(ctx context.Context, actions []map[string]any) error {
+	conn, err := t.dialConn(ctx)
 	if err != nil {
 		return err
 	}
-	defer conn.Close()
-	b, err := json.Marshal(v)
+	s := newStream(conn, t, target.Meta{}, t.token, t.now, true)
+	defer s.Close()
+	return s.perform(ctx, actions...)
+}
+
+// performFile runs a batch with `ios perform -f`. The actions go in a file,
+// not argv: typed text must stay out of the process list, and a leading "-"
+// in it would otherwise parse as a flag.
+func (t *IOSTarget) performFile(ctx context.Context, actions []map[string]any) error {
+	dir, err := os.MkdirTemp("", "loupe-limrun-perform-")
 	if err != nil {
 		return err
 	}
-	if err := conn.Write(ctx, WSMessageText, b); err != nil {
-		return fmt.Errorf("limrun: send control message: %s", redactSecrets(err.Error(), t.token))
+	defer os.RemoveAll(dir)
+	path := filepath.Join(dir, "actions.json")
+	b, err := json.Marshal(actions)
+	if err != nil {
+		return err
 	}
-	return nil
+	if err := os.WriteFile(path, b, 0o600); err != nil {
+		return err
+	}
+	_, err = t.execCLI(ctx, t.iosArgs("perform", nil, "--file", path, "--json")...)
+	return err
 }
 
 // Screenshot captures a PNG screenshot from the Limrun iOS simulator.
@@ -346,7 +449,8 @@ func (t *IOSTarget) Screenshot(ctx context.Context) ([]byte, error) {
 	defer os.RemoveAll(dir)
 	outPath := filepath.Join(dir, "screen.png")
 
-	stdout, err := t.execCLI(ctx, "ios", "screenshot", t.instanceID, "--out", outPath)
+	// --size full is native pixels, the space /api/input is addressed in.
+	stdout, err := t.execCLI(ctx, t.iosArgs("screenshot", []string{outPath}, "--format", "png", "--size", "full")...)
 	if err != nil {
 		return nil, err
 	}
@@ -392,59 +496,66 @@ func asPNG(b []byte) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
-// Inspect returns the simulator's current accessibility tree as *target.UI.
+// Inspect returns the simulator's current accessibility tree as *target.UI,
+// in device pixels.
 func (t *IOSTarget) Inspect(ctx context.Context) (*target.UI, error) {
 	if t.runCLI == nil {
 		return nil, errors.New("limrun: CLI unavailable for inspect")
 	}
-	out, err := t.execCLI(ctx, "ios", "accessibility", t.instanceID, "--json")
+	out, err := t.execCLI(ctx, t.iosArgs("ax", []string{"tree"}, "--json")...)
 	if err != nil {
 		return nil, err
 	}
 	ui, err := parseIOSHierarchy(out)
 	if err != nil {
-		return nil, fmt.Errorf("limrun ios accessibility: %w", err)
+		return nil, fmt.Errorf("limrun ios ax tree: %w", err)
 	}
 	return t.toPixelUI(ui), nil
 }
 
 // toPixelUI converts an accessibility tree from Limrun points to device
 // pixels, so /api/ui and /api/input agree with the stream and screenshots.
+// Each axis uses its own factor.
 func (t *IOSTarget) toPixelUI(ui *target.UI) *target.UI {
 	t.mu.Lock()
 	if ui.Width > 0 && ui.Height > 0 {
-		t.ptWidth, t.ptHeight = ui.Width, ui.Height
+		t.ptWidth, t.ptHeight = float64(ui.Width), float64(ui.Height)
 	}
 	if ui.Scale > 0 && t.scale == 0 {
 		t.scale = ui.Scale
 	}
-	k := t.pxPerPointLocked()
+	sx, sy := t.scalesLocked()
 	sw, sh := t.width, t.height
 	t.mu.Unlock()
 
-	if k != 1 {
-		scaleNode(ui.Root, k)
-		ui.Width = int(math.Round(float64(ui.Width) * k))
-		ui.Height = int(math.Round(float64(ui.Height) * k))
+	if sx != 1 || sy != 1 {
+		scaleNode(ui.Root, sx, sy)
+		ui.Width = int(math.Round(float64(ui.Width) * sx))
+		ui.Height = int(math.Round(float64(ui.Height) * sy))
 	}
 	// The header is the space the nodes were just scaled into.
 	if sw > 0 && sh > 0 && ui.Width > 0 && ((ui.Width >= ui.Height) == (sw >= sh)) {
 		ui.Width, ui.Height = sw, sh
 	}
-	ui.Scale = k
+	ui.Scale = sx
 	return ui
 }
 
-func scaleNode(n *target.Node, k float64) {
+// scaleNode scales a node's bounds: x edges by sx, y edges by sy.
+func scaleNode(n *target.Node, sx, sy float64) {
 	if n == nil {
 		return
 	}
 	for i := range n.Bounds {
+		k := sx
+		if i%2 == 1 {
+			k = sy
+		}
 		n.Bounds[i] = int(math.Round(float64(n.Bounds[i]) * k))
 	}
 	n.Center = [2]int{(n.Bounds[0] + n.Bounds[2]) / 2, (n.Bounds[1] + n.Bounds[3]) / 2}
 	for _, c := range n.Children {
-		scaleNode(c, k)
+		scaleNode(c, sx, sy)
 	}
 }
 
@@ -453,10 +564,14 @@ func (t *IOSTarget) InstallApp(ctx context.Context, archive string) (*target.App
 	if strings.TrimSpace(archive) == "" {
 		return nil, errors.New("limrun ios install: archive path is required")
 	}
+	if strings.HasPrefix(archive, "-") {
+		// The path is a positional; a leading "-" would parse as a flag.
+		return nil, errors.New("limrun ios install: archive path must not start with '-'")
+	}
 	if t.runCLI == nil {
 		return nil, errors.New("limrun: CLI unavailable for install")
 	}
-	out, err := t.execCLI(ctx, "ios", "install", t.instanceID, archive, "--json")
+	out, err := t.execCLI(ctx, t.iosArgs("install", []string{archive}, "--json")...)
 	if err != nil {
 		msg := err.Error()
 		lower := strings.ToLower(msg)
@@ -498,7 +613,7 @@ func (t *IOSTarget) Launch(ctx context.Context, app, activity string) (*target.L
 	if t.runCLI == nil {
 		return nil, errors.New("limrun: CLI unavailable for launch")
 	}
-	out, err := t.execCLI(ctx, "ios", "launch", t.instanceID, app, "--json")
+	out, err := t.execCLI(ctx, t.iosArgs("launch-app", []string{app}, "--json")...)
 	if err != nil {
 		if strings.Contains(strings.ToLower(err.Error()), "not installed") {
 			return nil, fmt.Errorf("%w: %v", target.ErrAppNotInstalled, err)

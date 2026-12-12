@@ -526,45 +526,10 @@ func (p *Provider) SignOut(ctx context.Context) (cloud.AccountStatus, error) {
 	return p.Account(ctx), nil
 }
 
-// Catalog returns startable Limrun Android emulator and iOS simulator models,
-// querying `lim` when available and falling back to built-in defaults offline.
-func (p *Provider) Catalog(ctx context.Context, _ string) (cloud.Catalog, error) {
-	if p.cliAvailable() {
-		if models, ok := p.fetchCLICatalog(ctx); ok && len(models) > 0 {
-			return buildCatalog(models), nil
-		}
-	}
-	return buildCatalog(defaultCatalogModels()), nil
-}
-
-func (p *Provider) fetchCLICatalog(ctx context.Context) ([]cloud.CatalogModel, bool) {
-	cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
-	out, err := p.runCLI(cctx, p.cliEnv(), "catalog", "--json")
-	if err != nil || len(bytes.TrimSpace(out)) == 0 {
-		return nil, false
-	}
-	var wrapped struct {
-		Models []cloud.CatalogModel `json:"models"`
-	}
-	if json.Unmarshal(out, &wrapped) == nil && len(wrapped.Models) > 0 {
-		return wrapped.Models, true
-	}
-	var list []cloud.CatalogModel
-	if json.Unmarshal(out, &list) == nil && len(list) > 0 {
-		return list, true
-	}
-	return nil, false
-}
-
-func defaultCatalogModels() []cloud.CatalogModel {
-	return []cloud.CatalogModel{
-		{ID: "android-15-pixel9", Model: "Pixel 9", Platform: "android", OSVersion: "15", API: 35, Form: "phone", Available: true},
-		{ID: "android-14-pixel8", Model: "Pixel 8", Platform: "android", OSVersion: "14", API: 34, Form: "phone", Available: true},
-		{ID: "ios-18-iphone16pro", Model: "iPhone 16 Pro", Platform: "ios", OSVersion: "18.2", Form: "phone", Available: true},
-		{ID: "ios-18-iphone16", Model: "iPhone 16", Platform: "ios", OSVersion: "18.2", Form: "phone", Available: true},
-		{ID: "ios-17-iphone15", Model: "iPhone 15", Platform: "ios", OSVersion: "17.5", Form: "phone", Available: true},
-	}
+// Catalog returns the Limrun models loupe can start. `lim` has no catalog
+// command, so the list is static: the enums its create commands accept.
+func (p *Provider) Catalog(context.Context, string) (cloud.Catalog, error) {
+	return staticCatalog(), nil
 }
 
 func buildCatalog(models []cloud.CatalogModel) cloud.Catalog {
@@ -629,7 +594,7 @@ func parseInstanceList(out []byte) (list []limInstanceInfo, ok bool) {
 func (p *Provider) syncAdopted(ctx context.Context) {
 	for _, plat := range []string{"android", "ios"} {
 		cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-		out, err := p.runCLI(cctx, p.cliEnv(), plat, "list", "--json")
+		out, err := p.runCLI(cctx, p.cliEnv(), plat, "list", "--json", "--all")
 		cancel()
 		if err != nil {
 			continue
@@ -642,7 +607,10 @@ func (p *Provider) syncAdopted(ctx context.Context) {
 		p.mu.Lock()
 		for _, inst := range list {
 			id := inst.instanceID()
-			if !validInstanceID(id) {
+			// --all lists terminated and still-provisioning instances too.
+			// Only a ready one is a device loupe can drive, and an adopted
+			// row whose instance is no longer ready is dropped below.
+			if !validInstanceID(id) || !inst.ready() {
 				continue
 			}
 			seen[id] = true
@@ -729,6 +697,11 @@ func (p *Provider) Start(_ context.Context, req cloud.StartRequest) (cloud.Start
 		return cloud.StartResponse{}, fmt.Errorf("%w: unsupported Limrun platform %q (want android or ios)", cloud.ErrBadRequest, req.Platform)
 	}
 	req.Platform = plat
+	ca, err := resolveCreate(req)
+	if err != nil {
+		return cloud.StartResponse{}, err
+	}
+	req.Model, req.OSVersion = ca.Model, ca.OSVersion
 
 	p.mu.Lock()
 	if p.closing {
@@ -778,12 +751,6 @@ type limInstanceInfo struct {
 	Model        string  `json:"model"`
 	OSVersion    string  `json:"os_version"`
 	OSVersionCC  string  `json:"osVersion"`
-	WSURL        string  `json:"ws_url"`
-	WSURLCC      string  `json:"wsUrl"`
-	StreamURL    string  `json:"stream_url"`
-	StreamURLCC  string  `json:"streamUrl"`
-	Endpoint     string  `json:"endpoint"`
-	URL          string  `json:"url"`
 	Token        string  `json:"token"`
 	AuthToken    string  `json:"auth_token"`
 	AccessToken  string  `json:"access_token"`
@@ -811,10 +778,18 @@ type limMetadata struct {
 }
 
 type limStatus struct {
+	// State is unknown|creating|assigned|ready|terminating|terminated.
+	State string `json:"state"`
+	// Token authorizes the instance's control API. StreamToken opens the
+	// screen-streaming WebSocket and nothing else (least privilege), and
+	// SignedStreamURL carries it pre-signed.
 	Token                string `json:"token"`
+	StreamToken          string `json:"streamToken"`
+	SignedStreamURL      string `json:"signedStreamUrl"`
 	EndpointWebSocketURL string `json:"endpointWebSocketUrl"`
 	APIURL               string `json:"apiUrl"`
 	ConsoleURL           string `json:"consoleUrl"`
+	ErrorMessage         string `json:"errorMessage"`
 }
 
 // UnmarshalJSON accepts any JSON value: a flat-shape response may carry
@@ -845,10 +820,22 @@ func (i limInstanceInfo) osVersion() string {
 	return firstNonEmpty(i.OSVersion, i.OSVersionCC)
 }
 
-func (i limInstanceInfo) wsEndpoint() string {
-	return firstNonEmpty(i.Status.EndpointWebSocketURL, i.WSURL, i.WSURLCC, i.StreamURL, i.StreamURLCC, i.Endpoint, i.URL)
+// ready reports whether the instance can be driven: status.state is "ready".
+// An instance listed with --all in any other state (creating, assigned,
+// terminating, terminated) is not a device.
+func (i limInstanceInfo) ready() bool { return i.Status.State == "ready" }
+
+// signalingURL is where the iOS control socket is dialed: status.apiUrl with
+// the scheme moved to wss and "/signaling" appended. The token is not part of
+// it; DialWSConn adds it as a query parameter. Empty when the instance has no
+// apiUrl. Whether the host is one the token may be sent to is decided at dial
+// time, by instanceOrigin.
+func (i limInstanceInfo) signalingURL() string {
+	return signalingURLFrom(i.Status.APIURL)
 }
 
+// authToken is the instance control token (status.token). It authorizes the
+// signaling socket's performActions and deviceInfo requests.
 func (i limInstanceInfo) authToken() string {
 	return firstNonEmpty(i.Status.Token, i.Token, i.AuthToken, i.AccessToken)
 }
@@ -861,14 +848,6 @@ func (i limInstanceInfo) viewerURL() string {
 		if limrunURLAllowed(u) {
 			return u
 		}
-	}
-	return ""
-}
-
-// apiURL is status.apiUrl when it is https on a Limrun host, else "".
-func (i limInstanceInfo) apiURL() string {
-	if limrunURLAllowed(i.Status.APIURL) {
-		return i.Status.APIURL
 	}
 	return ""
 }
@@ -943,15 +922,15 @@ func (p *Provider) runStart(key string, req cloud.StartRequest) {
 	ctx, cancel := context.WithTimeout(base, startTimeout)
 	defer cancel()
 
-	args := []string{req.Platform, "create", "--json"}
+	// --no-open: without it `lim create` opens the console in a browser on the
+	// host once the instance is ready. Start already resolved Model and
+	// OSVersion to the CLI's enums, and there is no --api flag.
+	args := []string{req.Platform, "create", "--json", "--no-open"}
 	if req.Model != "" {
 		args = append(args, "--model", req.Model)
 	}
 	if req.OSVersion != "" {
 		args = append(args, "--os-version", req.OSVersion)
-	}
-	if req.API > 0 && req.Platform == "android" {
-		args = append(args, "--api", strconv.Itoa(req.API))
 	}
 
 	out, err := p.runCLI(ctx, p.cliEnv(), args...)
@@ -1001,6 +980,14 @@ func (p *Provider) runStart(key string, req cloud.StartRequest) {
 		p.releaseFailedStart(key, errors.New("limrun: could not read the create response; the instance is being released"))
 		return
 	}
+	if st := info.Status.State; st != "" && st != "ready" {
+		got, err := p.waitReady(ctx, req.Platform, instanceID)
+		if err != nil {
+			p.releaseFailedStart(key, err)
+			return
+		}
+		info = got
+	}
 	p.mu.Lock()
 	if it := p.findLocked(key); it != nil {
 		if info.Model != "" {
@@ -1027,6 +1014,39 @@ func (p *Provider) runStart(key string, req cloud.StartRequest) {
 		p.finishStartAndroid(ctx, key, instanceID)
 	} else {
 		p.finishStartIOS(key, instanceID, info)
+	}
+}
+
+// readyPollInterval is how often waitReady re-reads an instance that was not
+// ready when create returned. Tests shorten it.
+var readyPollInterval = 2 * time.Second
+
+// waitReady polls `lim <platform> get` until status.state is "ready". A
+// terminating or terminated instance, or one with an errorMessage, ends the
+// wait with an error.
+func (p *Provider) waitReady(ctx context.Context, plat, id string) (limInstanceInfo, error) {
+	for {
+		out, err := p.runCLI(ctx, p.cliEnv(), plat, "get", id, "--json")
+		if err == nil {
+			var info limInstanceInfo
+			if json.Unmarshal(out, &info) == nil {
+				switch {
+				case info.ready():
+					return info, nil
+				case info.Status.State == "terminating" || info.Status.State == "terminated":
+					return info, fmt.Errorf("limrun: instance is %s before it became ready", info.Status.State)
+				case info.Status.ErrorMessage != "":
+					return info, fmt.Errorf("limrun: instance failed to start: %s", cloud.Sanitize(info.Status.ErrorMessage))
+				}
+			}
+		} else if ctx.Err() != nil {
+			return limInstanceInfo{}, fmt.Errorf("limrun: waiting for the instance to be ready: %w", ctx.Err())
+		}
+		select {
+		case <-ctx.Done():
+			return limInstanceInfo{}, fmt.Errorf("limrun: waiting for the instance to be ready: %w", ctx.Err())
+		case <-time.After(readyPollInterval):
+		}
 	}
 }
 
@@ -1133,7 +1153,7 @@ func (p *Provider) finishStartIOS(key, instanceID string, info limInstanceInfo) 
 		instanceID: instanceID,
 		model:      model,
 		osVersion:  osVer,
-		endpoint:   info.wsEndpoint(),
+		endpoint:   info.signalingURL(),
 		token:      info.authToken(),
 		runCLI:     p.runCLI,
 		envFn:      p.cliEnv,
@@ -1186,6 +1206,14 @@ func (p *Provider) finishStartIOS(key, instanceID string, info limInstanceInfo) 
 	p.record(map[string]any{"op": "active", "key": key, "platform": "ios", "target": tgt.ID(), "sessionId": instanceID})
 }
 
+// androidConnectArgs is `lim android connect --id <id> --no-detach`. The
+// instance is a flag, not a positional, and the command detaches into a
+// background daemon unless told not to; loupe owns the process so closing the
+// tunnel is killing it.
+func androidConnectArgs(instanceID string) []string {
+	return []string{"android", "connect", "--id", instanceID, "--no-detach"}
+}
+
 var adbSerialPattern = regexp.MustCompile(`\b(?:localhost|127\.0\.0\.1):(\d{2,5})\b`)
 
 // connectAndroid opens the ADB tunnel and refuses any serial that is not a
@@ -1210,7 +1238,7 @@ func (p *Provider) openADBTunnel(ctx context.Context, instanceID string) (string
 		return p.startTunnelFn(ctx, env, instanceID)
 	}
 	if p.runCLIHook != nil {
-		out, err := p.runCLI(ctx, env, "android", "connect", instanceID)
+		out, err := p.runCLI(ctx, env, androidConnectArgs(instanceID)...)
 		if err != nil {
 			return "", nil, err
 		}
@@ -1226,7 +1254,7 @@ func (p *Provider) openADBTunnel(ctx context.Context, instanceID string) (string
 		return "", nil, cloud.ErrNotInstalled
 	}
 	tunnelCtx, cancel := context.WithCancel(context.Background())
-	cmd := exec.CommandContext(tunnelCtx, bin, "android", "connect", instanceID)
+	cmd := exec.CommandContext(tunnelCtx, bin, androidConnectArgs(instanceID)...)
 	cmd.Env = childEnv(env)
 
 	pr, pw := io.Pipe()
