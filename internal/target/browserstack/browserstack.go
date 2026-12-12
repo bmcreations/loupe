@@ -1,11 +1,18 @@
 // Package browserstack implements the BrowserStack cloud device provider
 // (Camp 1: ADB-tunnel) for loupe.
 //
-// Authentication uses BrowserStack username + access key from the environment
-// (BROWSERSTACK_USERNAME / BROWSERSTACK_ACCESS_KEY) or loupe's 0600 credential
-// store. Device sessions are forwarded as local ADB serials (localhost:<port>)
-// via BrowserStack's `device-tunnel` CLI with credentials supplied exclusively
-// through subprocess environment variables.
+// It drives BrowserStack's Custom Device Lab: dedicated or private devices
+// reached through the `device-tunnel` subcommand of the multi-command
+// `browserstack` binary (v1.29.0). That binary does not dispatch on argv[0],
+// so every call is `<bin> device-tunnel <command>`. One persistent
+// orchestrator (`device-tunnel start`) serves all sessions; each session is a
+// `connect --device-id <UDID>` (or `--device-name`) and ends with
+// `stop --device-id <UDID>`. Credentials reach the CLI only through the
+// subprocess environment (BROWSERSTACK_USERNAME / BROWSERSTACK_ACCESS_KEY).
+//
+// The public App Automate / Live real-device cloud is a different product and
+// is not reachable through this CLI, so this provider makes no REST calls to
+// it.
 package browserstack
 
 import (
@@ -13,12 +20,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -32,23 +38,31 @@ import (
 const (
 	// ProviderID is the registry identifier for the BrowserStack provider.
 	ProviderID = "browserstack"
-	// DefaultBaseURL is the default BrowserStack App Automate REST API root.
-	DefaultBaseURL = "https://api-cloud.browserstack.com"
 	// EnvUsername is the environment variable holding the BrowserStack username.
 	EnvUsername = "BROWSERSTACK_USERNAME"
 	// EnvAccessKey is the environment variable holding the BrowserStack access key.
 	EnvAccessKey = "BROWSERSTACK_ACCESS_KEY"
-	// CLIName is the BrowserStack ADB tunnel CLI binary name.
-	CLIName = "device-tunnel"
-	// CLIInstallHint is surfaced in AccountStatus.CLIUpgrade when device-tunnel is absent.
-	CLIInstallHint = "Install BrowserStack device-tunnel CLI and add it to PATH (or configure its binary path)"
+	// CLISubcommand is the subcommand of the browserstack binary that holds the
+	// device tunnel: every invocation is `<bin> device-tunnel <command>`.
+	CLISubcommand = "device-tunnel"
+	// MinCLIVersion is the oldest binary this provider was written against.
+	MinCLIVersion = "1.29.0"
+	// CLIInstallHint is surfaced in AccountStatus.CLIUpgrade when the CLI is absent.
+	CLIInstallHint = "Install the BrowserStack CLI (the multi-command `browserstack` binary, " + MinCLIVersion + " or newer, from the Custom Device Lab docs) and add it to PATH, or configure its binary path"
+	// orchestratorPort is the CLI's default orchestrator port. It is passed
+	// explicitly to start and status, the commands that document the flag;
+	// connect, disconnect and stop reach the orchestrator on the default.
+	orchestratorPort = "8080"
 )
+
+// cliNames are the binary names FindCLI looks for. The real file is the
+// multi-command `browserstack` binary, which some installs rename.
+var cliNames = []string{"browserstack", CLISubcommand}
 
 const (
 	metaKeyDeviceID           = "deviceId"
 	metaKeySerial             = "serial"
 	metaKeySyntheticSessionID = "syntheticSessionId"
-	maxAPIResponseBytes       = 8 << 20 // 8 MiB
 	maxCLIArgLen              = 128
 )
 
@@ -56,11 +70,10 @@ const (
 type Config struct {
 	// Creds is loupe's 0600 credential store. May be nil if using env vars only.
 	Creds *cloud.CredStore
-	// CLIOverride is an explicit path to the device-tunnel binary.
+	// CLIOverride is an explicit path to the browserstack binary.
 	CLIOverride string
-	// BaseURL overrides DefaultBaseURL (e.g. for custom endpoints or tests).
-	BaseURL string
-	// StatePath persists active reservations across restarts for orphan cleanup.
+	// StatePath persists active reservations across restarts for orphan
+	// cleanup. The driver keeps its device-ownership file beside it.
 	StatePath string
 	// Presence reports adb's state for a serial ("device", "offline", "missing", "").
 	Presence func(id string) string
@@ -70,36 +83,41 @@ type Config struct {
 	Trace func(map[string]any)
 	// Now overrides time.Now for tests.
 	Now func() time.Time
-	// HTTPClient overrides the HTTP client used for BrowserStack API calls.
-	// Inject a client with a custom http.RoundTripper in tests to avoid network I/O.
-	HTTPClient *http.Client
-	// Runner overrides subprocess execution for `device-tunnel` commands.
+	// Runner overrides subprocess execution for the CLI.
 	Runner CLIRunner
 	// FindCLI overrides FindCLI(CLIOverride) discovery (primarily for tests).
 	FindCLI func() string
 	// Getenv overrides os.Getenv (primarily for tests).
 	Getenv func(string) string
+	// LookPath overrides exec.LookPath for the adb check (primarily for tests).
+	LookPath func(string) (string, error)
 }
 
 // Driver implements cloud.ADBTunnelDriver and cloud.Authenticator for BrowserStack.
 type Driver struct {
 	creds       *cloud.CredStore
 	cliOverride string
-	baseURL     string
-	httpClient  *http.Client
 	runner      CLIRunner
 	findCLIFn   func() string
 	getenv      func(string) string
+	lookPath    func(string) (string, error)
+	now         func() time.Time
 
 	// Tunable timeouts for tests.
 	tunnelStartTimeout time.Duration
 	sessionIDGrace     time.Duration
+	orchPoll           time.Duration
+	orchTimeout        time.Duration
 
 	mu      sync.Mutex
 	tunnels map[string]*activeTunnel
-	// superseded holds synthetic session IDs whose remote tunnel Reconnect
-	// already stopped, so their release does not stop the replacement.
-	superseded map[string]struct{}
+	// owners maps a device to the session that owns it now. It is persisted
+	// beside the manager's state file; see owners.go.
+	ownMu      sync.Mutex
+	owners     map[string]ownerRec
+	ownersPath string
+
+	orch orchestrator
 }
 
 var (
@@ -112,19 +130,6 @@ var (
 
 // NewDriver constructs a BrowserStack Driver from cfg.
 func NewDriver(cfg Config) *Driver {
-	baseURL := strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/")
-	if baseURL == "" {
-		baseURL = DefaultBaseURL
-	}
-	client := cfg.HTTPClient
-	if client == nil {
-		client = &http.Client{Timeout: 30 * time.Second}
-	}
-	if client.CheckRedirect == nil {
-		c := *client
-		c.CheckRedirect = apiOrigins(baseURL).CheckRedirect
-		client = &c
-	}
 	runner := cfg.Runner
 	if runner == nil {
 		runner = execRunner{}
@@ -138,17 +143,30 @@ func NewDriver(cfg Config) *Driver {
 		override := cfg.CLIOverride
 		findCLI = func() string { return FindCLI(override) }
 	}
-	return &Driver{
+	lookPath := cfg.LookPath
+	if lookPath == nil {
+		lookPath = exec.LookPath
+	}
+	now := cfg.Now
+	if now == nil {
+		now = time.Now
+	}
+	d := &Driver{
 		creds:       cfg.Creds,
 		cliOverride: cfg.CLIOverride,
-		baseURL:     baseURL,
-		httpClient:  client,
 		runner:      runner,
 		findCLIFn:   findCLI,
 		getenv:      getenv,
+		lookPath:    lookPath,
+		now:         now,
 		tunnels:     map[string]*activeTunnel{},
-		superseded:  map[string]struct{}{},
+		owners:      map[string]ownerRec{},
 	}
+	if cfg.StatePath != "" {
+		d.ownersPath = cfg.StatePath + ".owners"
+	}
+	d.loadOwners()
+	return d
 }
 
 // NewProvider constructs a cloud.ADBTunnelManager backed by a BrowserStack Driver.
@@ -164,26 +182,40 @@ func NewProvider(cfg Config) (*cloud.ADBTunnelManager, error) {
 	})
 }
 
-// FindCLI locates the BrowserStack `device-tunnel` binary. It checks override
-// first, then common installation paths, PATH, and loupe's private bin dir.
-// Returns "" if not found.
+// FindCLI locates the BrowserStack CLI. It checks override first, then the
+// common install locations (including the copy the BrowserStack SDK keeps in
+// ~/.browserstack/cli), PATH, and loupe's private bin dir. The file may be
+// named browserstack or device-tunnel; either way it is the multi-command
+// binary and is run as `<bin> device-tunnel <command>`. Returns "" if not found.
 func FindCLI(override string) string {
 	cands := []string{strings.TrimSpace(override)}
-	if home, err := os.UserHomeDir(); err == nil {
-		cands = append(cands,
-			filepath.Join(home, ".browserstack", "bin", CLIName),
-			filepath.Join(home, ".local", "bin", CLIName),
-		)
+	var dirs []string
+	home, homeErr := os.UserHomeDir()
+	if homeErr == nil {
+		dirs = append(dirs, filepath.Join(home, ".browserstack", "bin"), filepath.Join(home, ".local", "bin"))
 	}
-	cands = append(cands,
-		filepath.Join("/opt/homebrew/bin", CLIName),
-		filepath.Join("/usr/local/bin", CLIName),
-	)
-	if p, err := exec.LookPath(CLIName); err == nil {
-		cands = append(cands, p)
+	dirs = append(dirs, "/opt/homebrew/bin", "/usr/local/bin")
+	for _, dir := range dirs {
+		for _, name := range cliNames {
+			cands = append(cands, filepath.Join(dir, name))
+		}
+	}
+	if homeErr == nil {
+		// The SDK's own copy: binary-macos-arm64, binary-linux-x64, ...
+		if m, err := filepath.Glob(filepath.Join(home, ".browserstack", "cli", "binary-*")); err == nil {
+			sort.Strings(m)
+			cands = append(cands, m...)
+		}
+	}
+	for _, name := range cliNames {
+		if p, err := exec.LookPath(name); err == nil {
+			cands = append(cands, p)
+		}
 	}
 	if cfgDir, err := os.UserConfigDir(); err == nil {
-		cands = append(cands, filepath.Join(cfgDir, "loupe", "bin", CLIName))
+		for _, name := range cliNames {
+			cands = append(cands, filepath.Join(cfgDir, "loupe", "bin", name))
+		}
 	}
 	for _, c := range cands {
 		if c == "" {
@@ -203,6 +235,11 @@ func (d *Driver) findCLI() string {
 	return FindCLI(d.cliOverride)
 }
 
+// dt builds the argument list for a device-tunnel command.
+func dt(command string, rest ...string) []string {
+	return append([]string{CLISubcommand, command}, rest...)
+}
+
 func (d *Driver) envCreds() cloud.Credentials {
 	u := strings.TrimSpace(d.getenv(EnvUsername))
 	k := strings.TrimSpace(d.getenv(EnvAccessKey))
@@ -220,6 +257,15 @@ func (d *Driver) resolveCreds() (cloud.Credentials, string) {
 		return cloud.Credentials{}, ""
 	}
 	return c, src
+}
+
+// credEnv is the only way credentials reach the CLI: its environment, never
+// its arguments.
+func credEnv(creds cloud.Credentials) []string {
+	return []string{
+		EnvUsername + "=" + creds.Username,
+		EnvAccessKey + "=" + creds.AccessKey,
+	}
 }
 
 // Meta describes the BrowserStack provider to clients.
@@ -252,9 +298,11 @@ func (d *Driver) Account(_ context.Context) cloud.AccountStatus {
 	return st
 }
 
-// SignIn validates username and accessKey against the BrowserStack API over
-// HTTP Basic Auth, persists them to the 0600 CredStore on success, and returns
-// HTTP 200 with updated AccountStatus. AccessKey is never logged or returned.
+// SignIn validates username and accessKey by listing the account's Custom
+// Device Lab devices through the CLI (credentials in its environment only),
+// persists them to the 0600 CredStore on success, and returns HTTP 200 with
+// updated AccountStatus. AccessKey is never logged or returned. It needs the
+// CLI installed: the CLI is the only supported way into the device lab.
 func (d *Driver) SignIn(ctx context.Context, req cloud.SignInRequest) (int, cloud.AccountStatus, error) {
 	username := strings.TrimSpace(req.Username)
 	accessKey := strings.TrimSpace(req.AccessKey)
@@ -272,7 +320,7 @@ func (d *Driver) SignIn(ctx context.Context, req cloud.SignInRequest) (int, clou
 	}
 
 	creds := cloud.Credentials{Username: username, AccessKey: accessKey}
-	if err := d.verifyCredentials(ctx, creds); err != nil {
+	if _, err := d.listDevices(ctx, creds); err != nil {
 		return 0, cloud.AccountStatus{}, err
 	}
 	if err := d.creds.Set(ProviderID, creds); err != nil {
@@ -289,32 +337,52 @@ func (d *Driver) SignOut(ctx context.Context) (cloud.AccountStatus, error) {
 	return d.Account(ctx), nil
 }
 
-func (d *Driver) verifyCredentials(ctx context.Context, creds cloud.Credentials) error {
-	status, body, err := d.apiGet(ctx, "/app-automate/plan.json", creds)
-	if err != nil {
-		return fmt.Errorf("%w: BrowserStack verification request failed: %s", cloud.ErrUpstream, redactCreds(err.Error(), creds))
-	}
-	// If plan.json is unavailable on a custom endpoint, fall back to the v2 devices API.
-	if status == http.StatusNotFound {
-		status, body, err = d.apiGet(ctx, "/app-automate/api/v2/devices", creds)
-		if err != nil {
-			return fmt.Errorf("%w: BrowserStack verification request failed: %s", cloud.ErrUpstream, redactCreds(err.Error(), creds))
+// cliFailure turns a failed CLI run into a typed error.
+func cliFailure(stdout, stderr []byte, runErr error, creds cloud.Credentials) error {
+	var lines []string
+	for _, b := range [][]byte{stderr, stdout} {
+		for _, l := range strings.Split(string(b), "\n") {
+			if l = strings.TrimSpace(reANSI.ReplaceAllString(l, "")); l != "" {
+				lines = append(lines, l)
+			}
 		}
 	}
-	return checkAPIStatus("credential verification", status, body, creds)
+	return classifyTunnelError(lines, runErr, creds)
 }
 
-// Catalog fetches available Android real devices from BrowserStack's v2 devices API.
+// listDevices runs `device-tunnel devices --json --platform android` and
+// returns its stdout. Whether `devices` needs a running orchestrator is not
+// known: it is tried without one, and retried once with one when the CLI's
+// complaint names the orchestrator.
+func (d *Driver) listDevices(ctx context.Context, creds cloud.Credentials) ([]byte, error) {
+	cli := d.findCLI()
+	if cli == "" {
+		return nil, fmt.Errorf("%w: %s", cloud.ErrNotInstalled, CLIInstallHint)
+	}
+	args := dt("devices", "--json", "--platform", "android")
+	stdout, stderr, err := d.runner.Run(ctx, cli, args, credEnv(creds))
+	if err != nil && strings.Contains(strings.ToLower(string(stdout)+string(stderr)), "orchestrator") {
+		const holder = "catalog"
+		if oerr := d.ensureOrch(ctx, creds, holder); oerr != nil {
+			return nil, oerr
+		}
+		defer d.dropHolder(holder)
+		stdout, stderr, err = d.runner.Run(ctx, cli, args, credEnv(creds))
+	}
+	if err != nil {
+		return nil, cliFailure(stdout, stderr, err, creds)
+	}
+	return stdout, nil
+}
+
+// Catalog lists the account's Custom Device Lab Android devices.
 func (d *Driver) Catalog(ctx context.Context, _ string) (cloud.Catalog, error) {
 	creds, _ := d.resolveCreds()
 	if creds.Username == "" || creds.AccessKey == "" {
 		return cloud.Catalog{}, cloud.ErrNotSignedIn
 	}
-	status, body, err := d.apiGet(ctx, "/app-automate/api/v2/devices", creds)
+	body, err := d.listDevices(ctx, creds)
 	if err != nil {
-		return cloud.Catalog{}, fmt.Errorf("%w: fetch BrowserStack devices: %s", cloud.ErrUpstream, redactCreds(err.Error(), creds))
-	}
-	if err := checkAPIStatus("devices catalog", status, body, creds); err != nil {
 		return cloud.Catalog{}, err
 	}
 	models, err := parseDevicesCatalog(body)
@@ -327,60 +395,12 @@ func (d *Driver) Catalog(ctx context.Context, _ string) (cloud.Catalog, error) {
 	}, nil
 }
 
-func (d *Driver) apiGet(ctx context.Context, path string, creds cloud.Credentials) (int, []byte, error) {
-	if err := apiOrigins(d.baseURL).Check(d.baseURL + path); err != nil {
-		return 0, nil, err
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, d.baseURL+path, nil)
-	if err != nil {
-		return 0, nil, err
-	}
-	req.SetBasicAuth(creds.Username, creds.AccessKey)
-	req.Header.Set("Accept", "application/json")
-
-	resp, err := d.httpClient.Do(req)
-	if err != nil {
-		return 0, nil, err
-	}
-	defer resp.Body.Close()
-
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxAPIResponseBytes))
-	if err != nil {
-		return resp.StatusCode, nil, err
-	}
-	return resp.StatusCode, body, nil
-}
-
-func checkAPIStatus(op string, status int, body []byte, creds cloud.Credentials) error {
-	if status >= 200 && status < 300 {
-		return nil
-	}
-	detail := sanitizeBody(body, creds)
-	switch status {
-	case http.StatusUnauthorized:
-		return cloud.Errorf(http.StatusUnauthorized, "BrowserStack rejected credentials (HTTP 401): check username and access key")
-	case http.StatusForbidden:
-		lower := strings.ToLower(detail)
-		if isPlanGatedText(lower) {
-			return &cloud.StatusError{
-				Code: http.StatusForbidden,
-				Err:  fmt.Errorf("%w: %s", ErrPlanUnsupported, detail),
-			}
-		}
-		if detail != "" {
-			return cloud.Errorf(http.StatusForbidden, "BrowserStack %s forbidden (HTTP 403): %s", op, detail)
-		}
-		return cloud.Errorf(http.StatusForbidden, "BrowserStack %s forbidden (HTTP 403)", op)
-	default:
-		if detail != "" {
-			return fmt.Errorf("%w: BrowserStack %s failed (HTTP %d): %s", cloud.ErrUpstream, op, status, detail)
-		}
-		return fmt.Errorf("%w: BrowserStack %s failed (HTTP %d)", cloud.ErrUpstream, op, status)
-	}
-}
-
+// apiDevice is one entry of `device-tunnel devices --json`. The real field
+// names are unverified (they need an account), so every plausible spelling is
+// accepted.
 type apiDevice struct {
 	OS            string `json:"os"`
+	Platform      string `json:"platform"`
 	OSVersion     string `json:"os_version"`
 	OSVersionAlt  string `json:"osVersion"`
 	Device        string `json:"device"`
@@ -402,14 +422,25 @@ type apiDevice struct {
 	Status        string `json:"status"`
 }
 
+// jsonStart returns body from its first JSON token, so a banner line printed
+// before the JSON does not break parsing.
+func jsonStart(body []byte) []byte {
+	s := strings.TrimSpace(string(body))
+	if i := strings.IndexAny(s, "[{"); i > 0 {
+		s = s[i:]
+	}
+	return []byte(s)
+}
+
 func parseDevicesCatalog(body []byte) ([]cloud.CatalogModel, error) {
-	trimmed := bytesTrimSpace(body)
+	trimmed := jsonStart(body)
 	if len(trimmed) == 0 {
 		return nil, errors.New("empty response body")
 	}
 
 	var raw []apiDevice
-	defaultOS := ""
+	// `devices` is asked for android only, so an entry that names no OS is one.
+	defaultOS := "android"
 
 	switch trimmed[0] {
 	case '[':
@@ -430,7 +461,6 @@ func parseDevicesCatalog(body []byte) ([]cloud.CatalogModel, error) {
 			raw = wrapped.Devices
 		case wrapped.Android != nil:
 			raw = wrapped.Android
-			defaultOS = "android"
 		case wrapped.Data != nil:
 			raw = wrapped.Data
 		default:
@@ -444,7 +474,7 @@ func parseDevicesCatalog(body []byte) ([]cloud.CatalogModel, error) {
 	seen := make(map[string]struct{}, len(raw))
 
 	for _, d := range raw {
-		osName := strings.TrimSpace(d.OS)
+		osName := firstNonEmpty(d.OS, d.Platform)
 		if osName == "" {
 			osName = defaultOS
 		}
@@ -454,7 +484,13 @@ func parseDevicesCatalog(body []byte) ([]cloud.CatalogModel, error) {
 		if !isRealDevice(d) {
 			continue
 		}
+		osVer := firstNonEmpty(d.OSVersion, d.OSVersionAlt)
 		modelName := firstNonEmpty(d.Device, d.DeviceName, d.DeviceNameAlt, d.Name, d.Model)
+		// Names read "Google Pixel 7 Pro-13.0": the OS version is part of the
+		// name connect --device-name takes, and deviceNameFor puts it back.
+		if osVer != "" {
+			modelName = strings.TrimSuffix(modelName, "-"+osVer)
+		}
 		if modelName == "" {
 			continue
 		}
@@ -462,7 +498,6 @@ func parseDevicesCatalog(body []byte) ([]cloud.CatalogModel, error) {
 		if strings.Contains(lowerModel, "emulator") || strings.Contains(lowerModel, "simulator") {
 			continue
 		}
-		osVer := firstNonEmpty(d.OSVersion, d.OSVersionAlt)
 		id := firstNonEmpty(d.UDID, d.DeviceID, d.DeviceIDAlt, d.ID)
 		form := strings.ToLower(firstNonEmpty(d.FormFactor, d.FormFactorAlt))
 
@@ -471,7 +506,7 @@ func parseDevicesCatalog(body []byte) ([]cloud.CatalogModel, error) {
 			avail = *d.Available
 		} else if st := strings.ToLower(strings.TrimSpace(d.Status)); st != "" {
 			switch st {
-			case "offline", "unavailable", "busy", "in_use", "in-use", "maintenance":
+			case "offline", "unavailable", "busy", "in_use", "in-use", "maintenance", "blocked":
 				avail = false
 			}
 		}
@@ -546,8 +581,39 @@ func compareVersionDesc(a, b string) bool {
 	return a > b
 }
 
-// startSpec is a validated start request: what to ask device-tunnel for and
-// what the reservation records about it.
+// tunnelSelector is which device a connect asks for.
+type tunnelSelector struct {
+	model     string
+	osVersion string
+	deviceID  string
+}
+
+// deviceNameFor is the name `connect --device-name` takes: the model and its
+// OS version joined as "Google Pixel 7 Pro-13.0". Isolated here because the
+// exact form is only known from the CLI's help example.
+func deviceNameFor(model, osVersion string) string {
+	if osVersion == "" || strings.HasSuffix(model, "-"+osVersion) {
+		return model
+	}
+	return model + "-" + osVersion
+}
+
+// connectArgs is the `connect` invocation for sel. --device-id and
+// --device-name are mutually exclusive in the CLI, so an explicit UDID wins.
+func (s tunnelSelector) connectArgs() []string {
+	if s.deviceID != "" {
+		return dt("connect", "--device-id", s.deviceID)
+	}
+	return dt("connect", "--device-name", deviceNameFor(s.model, s.osVersion), "--platform", "android")
+}
+
+// keys are the owner-map keys for the device this spec asks for.
+func (s startSpec) keys(deviceID string) []string {
+	return deviceKeys(firstNonEmpty(deviceID, s.sel.deviceID), s.sel.model, s.sel.osVersion)
+}
+
+// startSpec is a validated start request: what to ask the CLI for and what
+// the reservation records about it.
 type startSpec struct {
 	sel   tunnelSelector
 	scope string
@@ -580,32 +646,73 @@ func validateStart(req cloud.StartRequest) (startSpec, error) {
 	return startSpec{sel: sel, scope: strings.TrimSpace(req.Scope)}, nil
 }
 
+var reVersion = regexp.MustCompile(`\b(\d+)\.(\d+)\.(\d+)\b`)
+
+// versionAtLeast reports whether v ("1.29.0", possibly with surrounding text)
+// is at least min.
+func versionAtLeast(v, min string) bool {
+	m := reVersion.FindStringSubmatch(v)
+	n := reVersion.FindStringSubmatch(min)
+	if m == nil || n == nil {
+		return false
+	}
+	for i := 1; i <= 3; i++ {
+		a, _ := strconv.Atoi(m[i])
+		b, _ := strconv.Atoi(n[i])
+		if a != b {
+			return a > b
+		}
+	}
+	return true
+}
+
+// checkCLI runs `<bin> version` and rejects a binary that is not the
+// BrowserStack CLI or is older than MinCLIVersion.
+func (d *Driver) checkCLI(ctx context.Context, cli string) error {
+	stdout, stderr, err := d.runner.Run(ctx, cli, []string{"version"}, nil)
+	out := strings.TrimSpace(string(stdout) + " " + string(stderr))
+	if err != nil || reVersion.FindString(out) == "" {
+		return fmt.Errorf("%w: %s did not report a BrowserStack CLI version (`version`); %s", cloud.ErrNotInstalled, cli, CLIInstallHint)
+	}
+	if !versionAtLeast(out, MinCLIVersion) {
+		return fmt.Errorf("%w: BrowserStack CLI %s is older than %s; %s", cloud.ErrNotInstalled, reVersion.FindString(out), MinCLIVersion, CLIInstallHint)
+	}
+	return nil
+}
+
 var _ cloud.ADBTunnelPreflight = (*Driver)(nil)
 
 // Preflight checks a start's prerequisites before anything is reserved: the
-// device-tunnel CLI is installed, credentials are present, and the request
-// names an Android device. It reserves nothing and runs no subprocess.
-func (d *Driver) Preflight(_ context.Context, req cloud.StartRequest) error {
-	if d.findCLI() == "" {
+// CLI is installed and recent enough, adb is on PATH (the tunnel is handed to
+// adb as a serial), credentials are present, and the request names an
+// Android device. It reserves nothing and starts no tunnel.
+func (d *Driver) Preflight(ctx context.Context, req cloud.StartRequest) error {
+	cli := d.findCLI()
+	if cli == "" {
 		return fmt.Errorf("%w: %s", cloud.ErrNotInstalled, CLIInstallHint)
 	}
 	if creds, _ := d.resolveCreds(); creds.Username == "" || creds.AccessKey == "" {
 		return cloud.ErrNotSignedIn
 	}
-	_, err := validateStart(req)
-	return err
+	if _, err := validateStart(req); err != nil {
+		return err
+	}
+	if _, err := d.lookPath("adb"); err != nil {
+		return fmt.Errorf("%w: adb is not on PATH; the BrowserStack tunnel is exposed to loupe as an adb serial", cloud.ErrNotInstalled)
+	}
+	return d.checkCLI(ctx, cli)
 }
 
-// reservation builds the reservation for sessionID. serial may be empty
-// while the CLI has not yet printed it; the early record made on the first
-// session ID line has none.
-func (spec startSpec) reservation(sessionID, serial string) cloud.TunnelReservation {
+// reservation builds the reservation for sessionID. serial and deviceID may be
+// empty while the CLI has not yet printed them; the early record made on the
+// first session ID line has no serial.
+func (spec startSpec) reservation(sessionID, serial, deviceID string) cloud.TunnelReservation {
 	meta := map[string]string{}
 	if serial != "" {
 		meta[metaKeySerial] = serial
 	}
-	if spec.sel.deviceID != "" {
-		meta[metaKeyDeviceID] = spec.sel.deviceID
+	if deviceID = firstNonEmpty(deviceID, spec.sel.deviceID); deviceID != "" {
+		meta[metaKeyDeviceID] = deviceID
 	}
 	if strings.HasPrefix(sessionID, syntheticPrefix) {
 		meta[metaKeySyntheticSessionID] = "true"
@@ -620,15 +727,17 @@ func (spec startSpec) reservation(sessionID, serial string) cloud.TunnelReservat
 	}
 }
 
-// Reserve validates the request, starts BrowserStack's `device-tunnel start`
-// subprocess with credentials passed solely in subprocess env, parses the
-// forwarded localhost:<port> serial and session/tunnel ID, and returns a
-// cloud.TunnelReservation.
+// Reserve makes sure the orchestrator is up, runs `device-tunnel connect`
+// for the requested device with credentials solely in the subprocess env,
+// parses the forwarded localhost:<port> serial, the device ID and the session
+// ID from its banner, and returns a cloud.TunnelReservation.
 //
 // The session ID is recorded with cloud.RecordReservation the moment the CLI
-// prints it. A start that fails afterwards (timeout, cancellation, a CLI that
-// exits) returns the partial reservation with the error, so the manager
-// releases the session instead of losing it.
+// prints it. A connect that fails afterwards (timeout, cancellation, a CLI
+// that exits) returns the partial reservation with the error, so the manager
+// releases the session instead of losing it. Nothing is recorded or returned
+// before the banner names a session: devices are shared, and a device-keyed
+// stop of a connect that never succeeded could end somebody else's session.
 func (d *Driver) Reserve(ctx context.Context, req cloud.StartRequest) (cloud.TunnelReservation, error) {
 	creds, _ := d.resolveCreds()
 	if creds.Username == "" || creds.AccessKey == "" {
@@ -639,13 +748,27 @@ func (d *Driver) Reserve(ctx context.Context, req cloud.StartRequest) (cloud.Tun
 		return cloud.TunnelReservation{}, err
 	}
 
-	at, parsed, err := d.startTunnel(ctx, creds, spec.sel, func(id string) error {
-		return cloud.RecordReservation(ctx, spec.reservation(id, ""))
-	})
+	holder := tmpHolder()
+	if err := d.ensureOrch(ctx, creds, holder); err != nil {
+		d.dropHolder(holder)
+		return cloud.TunnelReservation{}, err
+	}
+
+	at, parsed, err := d.startTunnel(ctx, creds, spec.sel.connectArgs(), func(p ParsedTunnel) error {
+		if err := cloud.RecordReservation(ctx, spec.reservation(p.SessionID, "", p.DeviceID)); err != nil {
+			return err
+		}
+		d.renameHolder(holder, p.SessionID)
+		// Best effort: a failed write leaves the in-memory owner in place.
+		_ = d.claimDevice(p.SessionID, spec.keys(p.DeviceID)...)
+		return nil
+	}, d.serialFromListing)
 	if err != nil {
 		if parsed.SessionID != "" {
-			return spec.reservation(parsed.SessionID, parsed.Serial), err
+			d.renameHolder(holder, parsed.SessionID)
+			return spec.reservation(parsed.SessionID, parsed.Serial, parsed.DeviceID), err
 		}
+		d.dropHolder(holder)
 		return cloud.TunnelReservation{}, err
 	}
 
@@ -653,11 +776,13 @@ func (d *Driver) Reserve(ctx context.Context, req cloud.StartRequest) (cloud.Tun
 	if sessionID == "" {
 		sessionID = syntheticSessionID()
 	}
+	d.renameHolder(holder, sessionID)
+	_ = d.claimDevice(sessionID, spec.keys(parsed.DeviceID)...)
 	d.mu.Lock()
 	d.tunnels[sessionID] = at
 	d.mu.Unlock()
 
-	return spec.reservation(sessionID, parsed.Serial), nil
+	return spec.reservation(sessionID, parsed.Serial, parsed.DeviceID), nil
 }
 
 // Connect attaches to the tunnel Reserve started for res and returns its
@@ -686,6 +811,7 @@ func (d *Driver) Connect(_ context.Context, res cloud.TunnelReservation) (cloud.
 var _ cloud.ADBTunnelReconnector = (*Driver)(nil)
 
 // specFromReservation rebuilds the start spec a reservation was made from.
+// The device ID the banner reported, when there is one, outranks the name.
 func specFromReservation(res cloud.TunnelReservation) (startSpec, error) {
 	req := cloud.StartRequest{
 		Model:     res.Model,
@@ -702,13 +828,17 @@ func isSyntheticReservation(res cloud.TunnelReservation) bool {
 	return res.Metadata[metaKeySyntheticSessionID] == "true" && strings.HasPrefix(res.SessionID, syntheticPrefix)
 }
 
-// Reconnect re-opens the tunnel for old after its adb serial went away by
-// starting a fresh `device-tunnel start`. BrowserStack may hand out a new
-// remote session for it. When it does, that session is recorded as soon as
-// the CLI prints its ID and returned as the replacement, so the manager
-// tracks and releases the old and the new one independently and keeps the new
-// one's own serial and metadata. A nil replacement means old is still the
-// live session.
+// Reconnect re-opens the tunnel for old after its adb serial went away: it
+// drops the stale tunnel with `disconnect`, then runs `connect` for the same
+// device, which reattaches to the device's running session. It never stops
+// old first: a stop is keyed by device, so it would end the very session the
+// reconnect is about to reattach to.
+//
+// BrowserStack may still hand out a new remote session (the old one expired).
+// When the banner names one, it is recorded as soon as it is printed and
+// returned as the replacement, and ownership of the device moves to it, so a
+// later release of old is a no-op instead of ending the replacement (see
+// owners.go). A nil replacement means old is still the live session.
 func (d *Driver) Reconnect(ctx context.Context, old cloud.TunnelReservation) (cloud.TunnelHandle, *cloud.TunnelReservation, error) {
 	creds, _ := d.resolveCreds()
 	if creds.Username == "" || creds.AccessKey == "" {
@@ -718,26 +848,29 @@ func (d *Driver) Reconnect(ctx context.Context, old cloud.TunnelReservation) (cl
 	if err != nil {
 		return cloud.TunnelHandle{}, nil, fmt.Errorf("%w: reservation cannot be reconnected: %v", cloud.ErrBadRequest, err)
 	}
-
-	// A synthetic session has no ID of its own: it is stopped by device, which
-	// would end the replacement too once that is up on the same device. Free
-	// the device first and make the later release of old a no-op.
-	oldSynthetic := isSyntheticReservation(old)
-	if oldSynthetic {
-		if err := d.stopRemote(ctx, old, creds); err != nil {
-			return cloud.TunnelHandle{}, nil, err
-		}
+	if err := d.ensureOrch(ctx, creds, old.SessionID); err != nil {
+		return cloud.TunnelHandle{}, nil, err
 	}
+	d.disconnect(ctx, creds, spec.sel)
 
-	at, parsed, err := d.startTunnel(ctx, creds, spec.sel, func(id string) error {
-		if id == old.SessionID {
+	at, parsed, err := d.startTunnel(ctx, creds, spec.sel.connectArgs(), func(p ParsedTunnel) error {
+		if p.SessionID == old.SessionID {
 			return nil
 		}
-		return cloud.RecordReservation(ctx, spec.reservation(id, ""))
-	})
+		// Recorded before ownership moves: a crash between the two leaves the
+		// replacement tracked, and releasing both by device is harmless.
+		if err := cloud.RecordReservation(ctx, spec.reservation(p.SessionID, "", p.DeviceID)); err != nil {
+			return err
+		}
+		d.renameHolder("", p.SessionID)
+		// Not best effort: if this marker is not on disk, a restart now would
+		// release old by device and end the replacement.
+		return d.claimDevice(p.SessionID, spec.keys(p.DeviceID)...)
+	}, d.serialFromListing)
 	if err != nil {
 		if parsed.SessionID != "" && parsed.SessionID != old.SessionID {
-			partial := spec.reservation(parsed.SessionID, parsed.Serial)
+			d.renameHolder("", parsed.SessionID)
+			partial := spec.reservation(parsed.SessionID, parsed.Serial, parsed.DeviceID)
 			return cloud.TunnelHandle{}, &partial, err
 		}
 		return cloud.TunnelHandle{}, nil, err
@@ -750,7 +883,7 @@ func (d *Driver) Reconnect(ctx context.Context, old cloud.TunnelReservation) (cl
 	var repl *cloud.TunnelReservation
 	if parsed.SessionID != "" && parsed.SessionID != old.SessionID {
 		key = parsed.SessionID
-		r := spec.reservation(key, parsed.Serial)
+		r := spec.reservation(key, parsed.Serial, parsed.DeviceID)
 		repl = &r
 	}
 	// Otherwise the CLI named no new session (or the same one): old is still
@@ -765,9 +898,6 @@ func (d *Driver) Reconnect(ctx context.Context, old cloud.TunnelReservation) (cl
 		delete(d.tunnels, k)
 	}
 	d.tunnels[key] = at
-	if oldSynthetic && repl != nil {
-		d.superseded[old.SessionID] = struct{}{}
-	}
 	d.mu.Unlock()
 	for _, prev := range stale {
 		_ = prev.stop()
@@ -789,54 +919,112 @@ func (d *Driver) makeHandle(sessionID string, at *activeTunnel, serial string) c
 	}
 }
 
-// stopArgs is the `device-tunnel stop` invocation for res: by session ID when
-// the CLI named one, else by the device it was started for. It returns nil
-// when res names neither.
-func stopArgs(res cloud.TunnelReservation) []string {
-	if res.SessionID != "" && !isSyntheticReservation(res) {
-		return []string{"stop", "--session-id", res.SessionID}
+// disconnect drops the local tunnel for sel with `device-tunnel disconnect`
+// (the device stays allocated and its session keeps running). It is best
+// effort: a tunnel that is already gone is the usual reason it fails.
+func (d *Driver) disconnect(ctx context.Context, creds cloud.Credentials, sel tunnelSelector) {
+	cli := d.findCLI()
+	if cli == "" {
+		return
 	}
+	var args []string
+	if sel.deviceID != "" {
+		args = dt("disconnect", "--device-id", sel.deviceID)
+	} else {
+		args = dt("disconnect", "--device-name", deviceNameFor(sel.model, sel.osVersion), "--platform", "android")
+	}
+	_, _, _ = d.runner.Run(ctx, cli, args, credEnv(creds))
+}
+
+// serialFromListing is the fallback for a connect that exited cleanly without
+// printing the local port: `device-tunnel list-tunnels` names every active
+// tunnel, and the line mentioning this device or session carries its port.
+// The listing's format is unverified, so any line that names either and holds
+// a localhost:<port> counts.
+func (d *Driver) serialFromListing(p ParsedTunnel) string {
+	creds, _ := d.resolveCreds()
+	cli := d.findCLI()
+	if cli == "" || (p.DeviceID == "" && p.SessionID == "") {
+		return ""
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	stdout, _, err := d.runner.Run(ctx, cli, dt("list-tunnels"), credEnv(creds))
+	if err != nil {
+		return ""
+	}
+	for _, line := range strings.Split(string(stdout), "\n") {
+		lower := strings.ToLower(line)
+		if (p.DeviceID != "" && strings.Contains(lower, strings.ToLower(p.DeviceID))) ||
+			(p.SessionID != "" && strings.Contains(lower, strings.ToLower(p.SessionID))) {
+			if s := ParseTunnelLine(line).Serial; s != "" {
+				return s
+			}
+		}
+	}
+	return ""
+}
+
+// stopTarget is how a stop names its device or session.
+type stopTarget struct {
+	flag  string
+	value string
+}
+
+// stopTargetFor picks how to stop res: by device ID (the CLI's documented
+// per-device stop), else by the legacy session ID when the CLI named one,
+// else by device name. ok is false when res names none of them.
+func stopTargetFor(res cloud.TunnelReservation) (stopTarget, bool) {
 	if id := strings.TrimSpace(res.Metadata[metaKeyDeviceID]); id != "" {
-		return []string{"stop", "--device-id", id}
+		return stopTarget{"--device-id", id}, true
+	}
+	if res.SessionID != "" && !isSyntheticReservation(res) {
+		return stopTarget{"--session-id", res.SessionID}, true
 	}
 	if name := strings.TrimSpace(res.Model); name != "" {
-		return []string{"stop", "--device-name", name}
+		return stopTarget{"--device-name", deviceNameFor(name, strings.TrimSpace(res.OSVersion))}, true
 	}
-	return nil
+	return stopTarget{}, false
+}
+
+// stopArgs is the `device-tunnel stop` invocation for res, or nil when res
+// names no device or session. Plain `stop` would stop the whole orchestrator.
+func stopArgs(res cloud.TunnelReservation) []string {
+	t, ok := stopTargetFor(res)
+	if !ok {
+		return nil
+	}
+	args := dt("stop", t.flag, t.value)
+	if t.flag == "--device-name" {
+		args = append(args, "--platform", "android")
+	}
+	return args
 }
 
 // stopRemote runs `device-tunnel stop` for res. A CLI that says the session is
 // already gone counts as stopped; any other failure is returned so the release
 // is retried.
 func (d *Driver) stopRemote(ctx context.Context, res cloud.TunnelReservation, creds cloud.Credentials) error {
-	args := stopArgs(res)
-	if args == nil {
+	tgt, ok := stopTargetFor(res)
+	if !ok {
 		return nil
 	}
-	if !validCLIArg(args[2]) {
-		return fmt.Errorf("%w: invalid sessionId", cloud.ErrBadRequest)
+	if !validCLIArg(tgt.value) {
+		return fmt.Errorf("%w: invalid device or session id", cloud.ErrBadRequest)
 	}
 	cliPath := d.findCLI()
 	if cliPath == "" {
 		return fmt.Errorf("%w: %s", cloud.ErrNotInstalled, CLIInstallHint)
 	}
-	extraEnv := []string{
-		EnvUsername + "=" + creds.Username,
-		EnvAccessKey + "=" + creds.AccessKey,
-	}
-	stdout, stderr, err := d.runner.Run(ctx, cliPath, args, extraEnv)
+	stdout, stderr, err := d.runner.Run(ctx, cliPath, stopArgs(res), credEnv(creds))
 	if err == nil {
 		return nil
 	}
 	combined := strings.TrimSpace(string(stderr) + "\n" + string(stdout))
 	lower := strings.ToLower(combined)
-	// A CLI that rejects a flag itself ("unknown option --session-id") has
+	// A CLI that rejects a flag itself ("unknown option --device-id") has
 	// stopped nothing: keep the release retryable.
-	stoppedID := ""
-	if args[1] == "--session-id" {
-		stoppedID = args[2]
-	}
-	if isAlreadyStoppedText(lower, stoppedID) && !isUsageErrorText(lower) {
+	if isAlreadyStoppedText(lower, tgt.value) && !isUsageErrorText(lower) {
 		return nil
 	}
 	detail := redactCreds(combined, creds)
@@ -846,30 +1034,26 @@ func (d *Driver) stopRemote(ctx context.Context, res cloud.TunnelReservation, cr
 	return fmt.Errorf("%w: device-tunnel stop failed: %s", cloud.ErrUpstream, detail)
 }
 
-// Release cleanly stops any active device-tunnel subprocess and invokes
-// `device-tunnel stop` to release the remote session.
+// Release stops the local connect process and runs `device-tunnel stop` for
+// the device to release the remote session. A reservation that no longer owns
+// its device (a reconnect handed the device to a replacement session) only
+// has its local state cleaned: a stop is keyed by device and would end the
+// replacement.
 func (d *Driver) Release(ctx context.Context, res cloud.TunnelReservation) error {
 	d.mu.Lock()
 	at := d.tunnels[res.SessionID]
 	delete(d.tunnels, res.SessionID)
-	_, superseded := d.superseded[res.SessionID]
 	d.mu.Unlock()
 
-	stoppedLocal := false
 	if at != nil {
 		_ = at.stop()
-		stoppedLocal = true
 	}
-
 	if res.SessionID == "" {
 		return nil
 	}
-	if superseded {
-		// Reconnect already stopped this synthetic session; stopping it again
-		// by device would end its replacement.
-		d.mu.Lock()
-		delete(d.superseded, res.SessionID)
-		d.mu.Unlock()
+	defer d.dropHolder(res.SessionID)
+
+	if d.supersededBy(res) {
 		return nil
 	}
 	if stopArgs(res) == nil {
@@ -878,16 +1062,14 @@ func (d *Driver) Release(ctx context.Context, res cloud.TunnelReservation) error
 
 	creds, _ := d.resolveCreds()
 	if d.findCLI() == "" {
-		if stoppedLocal {
-			return nil
-		}
 		return fmt.Errorf("%w: %s", cloud.ErrNotInstalled, CLIInstallHint)
 	}
 	if creds.Username == "" || creds.AccessKey == "" {
-		if stoppedLocal {
-			return nil
-		}
 		return cloud.ErrNotSignedIn
+	}
+	// After a restart there is no orchestrator child; the stop needs one.
+	if err := d.ensureOrch(ctx, creds, res.SessionID); err != nil {
+		return err
 	}
 	return d.stopRemote(ctx, res, creds)
 }
@@ -916,12 +1098,15 @@ func validSecret(s string) bool {
 	return true
 }
 
+// validCLIArg accepts a value that is safe as one CLI argument. A comma is
+// refused: --device-id and --device-name take comma-separated lists, so a
+// comma would connect or stop several devices.
 func validCLIArg(s string) bool {
 	if s == "" || len(s) > maxCLIArgLen || strings.HasPrefix(s, "-") {
 		return false
 	}
 	for _, r := range s {
-		if r < 0x20 || r == 0x7f {
+		if r < 0x20 || r == 0x7f || r == ',' {
 			return false
 		}
 	}
@@ -933,39 +1118,6 @@ func redactCreds(s string, creds cloud.Credentials) string {
 	return cloud.SanitizeCreds(s, creds)
 }
 
-// apiOrigins is where BrowserStack credentials may be sent: browserstack.com
-// over https, plus the exact host of a Config.BaseURL override, a test-only
-// hook that production never sets.
-func apiOrigins(baseURL string) cloud.OriginPolicy {
-	p := cloud.OriginPolicy{Suffixes: []string{"browserstack.com"}}
-	if baseURL != DefaultBaseURL {
-		if u, err := url.Parse(baseURL); err == nil && u.Hostname() != "" {
-			p.Suffixes = append(p.Suffixes, u.Hostname())
-			p.AllowLoopback = true
-		}
-	}
-	return p
-}
-
-func sanitizeBody(body []byte, creds cloud.Credentials) string {
-	s := strings.TrimSpace(string(body))
-	if s == "" {
-		return ""
-	}
-	var obj struct {
-		Message string `json:"message"`
-		Error   string `json:"error"`
-		Detail  string `json:"detail"`
-	}
-	if json.Unmarshal(body, &obj) == nil {
-		if msg := firstNonEmpty(obj.Message, obj.Error, obj.Detail); msg != "" {
-			s = msg
-		}
-	}
-	s = strings.Join(strings.Fields(s), " ")
-	return clip(redactCreds(s, creds), 240)
-}
-
 func firstNonEmpty(vals ...string) string {
 	for _, v := range vals {
 		if v = strings.TrimSpace(v); v != "" {
@@ -973,8 +1125,4 @@ func firstNonEmpty(vals ...string) string {
 		}
 	}
 	return ""
-}
-
-func bytesTrimSpace(b []byte) []byte {
-	return []byte(strings.TrimSpace(string(b)))
 }
