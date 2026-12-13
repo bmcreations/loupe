@@ -95,6 +95,11 @@ func TestIOSStreamResolutionRampDoesNotMoveNativeSpace(t *testing.T) {
 		downs = actionsOf(t, conn, "touchDown")
 		last := downs[len(downs)-1]
 		s.touchX, s.touchY = last["x"].(float64), last["y"].(float64)
+		// Lift, so the next step's touch is a new finger rather than a
+		// second one the stream ignores.
+		if err := st.Touch(target.Touch{Action: target.TouchUp, X: int32(mw / 2), Y: int32(mh / 2)}); err != nil {
+			t.Fatalf("%s: Touch up: %v", step, err)
+		}
 		return s
 	}
 

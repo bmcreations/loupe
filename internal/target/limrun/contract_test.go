@@ -399,20 +399,26 @@ func TestIOSTouchMapping(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
+	// Viewer pointer ids are not 0-based (pane.js numbers them from 1), so the
+	// stream follows whichever id goes down first.
 	for _, tc := range []target.Touch{
-		{Action: target.TouchDown, X: 5, Y: 6},
-		{Action: target.TouchMove, X: 7, Y: 8},
-		{Action: target.TouchCancel, X: 7, Y: 8},
-		{Action: target.TouchDown, PointerID: 1, X: 50, Y: 60}, // a second finger: ignored
-		{Action: target.TouchUp, PointerID: 1, X: 50, Y: 60},
-		{Action: target.TouchUp, X: 9, Y: 10},
+		{Action: target.TouchDown, PointerID: 7, X: 5, Y: 6},
+		{Action: target.TouchMove, PointerID: 7, X: 7, Y: 8},
+		{Action: target.TouchCancel, PointerID: 7, X: 7, Y: 8},
+		{Action: target.TouchDown, PointerID: 8, X: 50, Y: 60}, // a new finger after the lift
+		{Action: target.TouchDown, PointerID: 9, X: 51, Y: 61}, // a second finger: ignored
+		{Action: target.TouchMove, PointerID: 9, X: 52, Y: 62}, // not the tracked finger
+		{Action: target.TouchUp, PointerID: 9, X: 52, Y: 62},   // lifting it changes nothing
+		{Action: target.TouchUp, PointerID: 8, X: 9, Y: 10},
+		{Action: target.TouchMove, PointerID: 8, X: 9, Y: 10}, // nothing is down
+		{Action: target.TouchUp, PointerID: 8, X: 9, Y: 10},   // nothing is down
 	} {
 		if err := st.Touch(tc); err != nil {
 			t.Fatal(err)
 		}
 	}
-	waitFor(t, "four frames", func() bool { return len(conn.actionTypes(t)) == 4 })
-	want := [][]string{{"touchDown"}, {"touchMove"}, {"touchUp"}, {"touchUp"}}
+	waitFor(t, "five frames", func() bool { return len(conn.actionTypes(t)) == 5 })
+	want := [][]string{{"touchDown"}, {"touchMove"}, {"touchUp"}, {"touchDown"}, {"touchUp"}}
 	if got := conn.actionTypes(t); !equalBatches(got, want) {
 		t.Fatalf("batches = %v, want %v", got, want)
 	}
