@@ -23,6 +23,7 @@ import (
 	"github.com/bmcreations/loupe/internal/record"
 	"github.com/bmcreations/loupe/internal/session"
 	"github.com/bmcreations/loupe/internal/t3"
+	"github.com/bmcreations/loupe/internal/target/ios"
 	"github.com/bmcreations/loupe/internal/trace"
 	"github.com/bmcreations/loupe/internal/wsx"
 	"github.com/quic-go/webtransport-go"
@@ -198,6 +199,7 @@ func NewServer(mgr *Manager, web fs.FS, tracer *trace.Writer) *Server {
 	s.flags = newFlagStore()
 	mgr.SetTrace(tracer)
 	mgr.useClaims(s.claims)
+	mgr.SetHandsOff(s.claims.isHandsOff)
 	s.build, s.indexHTML, s.js = stampIndex(web)
 	return s
 }
@@ -712,6 +714,12 @@ func setNoStore(w http.ResponseWriter) {
 func (s *Server) Build() string { return s.build }
 
 func writeJSON(w http.ResponseWriter, status int, body any) {
+	// A simulator that would not thaw is the device failing, whatever status
+	// the handler picked for its own errors. Most handlers flatten the error
+	// with %v, so the text is all that survives to here.
+	if e, ok := body.(ErrorResponse); ok && status >= 400 && strings.Contains(e.Error, ios.ErrNotThawed.Error()) {
+		status = http.StatusBadGateway
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(body)

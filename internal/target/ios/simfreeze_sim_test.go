@@ -1,0 +1,305 @@
+package ios
+
+import (
+	"context"
+	"io"
+	"os"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/bmcreations/loupe/internal/target"
+)
+
+// simAnswers stands in for simctl: the hub flag reads as hub, a listing
+// says udid is Booted, and every call is kept.
+type simAnswers struct {
+	mu    sync.Mutex
+	calls []string
+	hub   string
+	// onCall runs on every call before it answers.
+	onCall func(args []string)
+}
+
+func answerSimctl(t *testing.T, udid, hub string) *simAnswers {
+	t.Helper()
+	a := &simAnswers{hub: hub}
+	simctl = func(_ context.Context, args ...string) ([]byte, error) {
+		a.mu.Lock()
+		a.calls = append(a.calls, strings.Join(args, " "))
+		on := a.onCall
+		hub := a.hub
+		a.mu.Unlock()
+		if on != nil {
+			on(args)
+		}
+		switch {
+		case len(args) > 0 && args[0] == "list":
+			return []byte(`{"devices":{"r":[{"udid":"` + udid + `","state":"Booted"}]}}`), nil
+		case len(args) > 2 && args[0] == "spawn" && args[2] == "notifyutil":
+			return []byte(hubFlag + " " + hub + "\n"), nil
+		}
+		return nil, nil
+	}
+	return a
+}
+
+func (a *simAnswers) called(prefix string) int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	n := 0
+	for _, c := range a.calls {
+		if strings.HasPrefix(c, prefix) {
+			n++
+		}
+	}
+	return n
+}
+
+func bootedSimulator(udid string) *Simulator {
+	s := NewSimulator(SimInfo{UDID: udid, Name: "freeze", State: "Booted"}, "")
+	s.booted.Store(true)
+	return s
+}
+
+func usedAt(t *testing.T, udid string) time.Time {
+	t.Helper()
+	st, err := os.Stat(freezeFile(udid, ".used"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return st.ModTime()
+}
+
+func waitFor(t *testing.T, what string, ok func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+		if ok() {
+			return
+		}
+	}
+	t.Fatalf("timed out waiting for %s", what)
+}
+
+func TestFreezeSkipsWhileABootRuns(t *testing.T) {
+	f := newFakeProcs(t, twoSims()...)
+	answerSimctl(t, udidA, "0")
+	readyToFreeze(t, udidA, 100)
+	s := bootedSimulator(udidA)
+
+	s.boot.begin()
+	if froze, _ := s.FreezeIfIdle(context.Background(), time.Minute); froze {
+		t.Fatal("froze while a boot was in flight")
+	}
+	s.boot.end()
+	if froze, _ := s.FreezeIfIdle(context.Background(), time.Minute); froze {
+		t.Fatal("froze after a boot whose wait has not finished")
+	}
+	if len(f.signalled()) != 0 {
+		t.Fatalf("signals sent: %v", f.signalled())
+	}
+	s.boot.finish()
+	if froze, err := s.FreezeIfIdle(context.Background(), time.Minute); !froze || err != nil {
+		t.Fatalf("FreezeIfIdle after the boot = %v, %v", froze, err)
+	}
+}
+
+func TestHubReadNeitherWakesNorStamps(t *testing.T) {
+	newFakeProcs(t, twoSims()...)
+	a := answerSimctl(t, udidA, "1")
+	readyToFreeze(t, udidA, 100)
+	before := usedAt(t, udidA)
+	s := bootedSimulator(udidA)
+
+	if froze, _ := s.FreezeIfIdle(context.Background(), time.Minute); froze {
+		t.Fatal("froze while Device Hub held the simulator")
+	}
+	a.mu.Lock()
+	a.hub = "0"
+	a.mu.Unlock()
+	if froze, err := s.FreezeIfIdle(context.Background(), time.Minute); !froze || err != nil {
+		t.Fatalf("FreezeIfIdle with the hub free = %v, %v", froze, err)
+	}
+	if n := a.called("spawn " + udidA + " notifyutil -g " + hubFlag); n != 2 {
+		t.Errorf("hub reads = %d, want 2", n)
+	}
+	if got := usedAt(t, udidA); !got.Equal(before) {
+		t.Errorf("hub reads stamped a use: .used moved from %v to %v", before, got)
+	}
+}
+
+func TestStopIfIdleThawsBeforeTheShutdown(t *testing.T) {
+	f := newFakeProcs(t, twoSims()...)
+	a := answerSimctl(t, udidA, "0")
+	readyToFreeze(t, udidA, 100)
+	mustFreeze(t, udidA, minute)
+	hubBefore := a.called("spawn")
+
+	var statAtShutdown string
+	a.onCall = func(args []string) {
+		if args[0] == "shutdown" {
+			statAtShutdown = f.stat(100)
+		}
+	}
+	s := bootedSimulator(udidA)
+	stopped, err := s.StopIfIdle(context.Background(), time.Minute)
+	if !stopped || err != nil {
+		t.Fatalf("StopIfIdle = %v, %v", stopped, err)
+	}
+	if statAtShutdown != "S" {
+		t.Errorf("launchd_sim was %q when the shutdown ran, want thawed (S)", statAtShutdown)
+	}
+	if a.called("spawn") != hubBefore {
+		t.Error("read the hub flag inside a frozen simulator")
+	}
+	if Paused(udidA) {
+		t.Error("marker kept after the shutdown")
+	}
+}
+
+func TestBootStatusOnAFrozenSimulatorStaysQuiet(t *testing.T) {
+	newFakeProcs(t, twoSims()...)
+	readyToFreeze(t, udidA, 100)
+	mustFreeze(t, udidA, minute)
+	before := usedAt(t, udidA)
+	a := answerSimctl(t, udidA, "0")
+
+	st := bootedSimulator(udidA).BootStatus(context.Background())
+	if st.State != "up" || !st.Paused || st.SimState != "Booted" {
+		t.Errorf("BootStatus = %+v, want up and paused", st)
+	}
+	if a.called("bootstatus") != 0 {
+		t.Error("ran bootstatus on a frozen simulator")
+	}
+	if !Paused(udidA) {
+		t.Error("a status read thawed the simulator")
+	}
+	if got := usedAt(t, udidA); !got.Equal(before) {
+		t.Errorf("a status read stamped a use: %v to %v", before, got)
+	}
+}
+
+func TestOutsideBootThawsEveryFrozenSimulator(t *testing.T) {
+	f := newFakeProcs(t, twoSims()...)
+	readyToFreeze(t, udidB, 200)
+	mustFreeze(t, udidB, minute)
+
+	// Booting, not Booted: the first sign of an outside boot, and it starts
+	// no camera sync to outlive the test's seams.
+	s := NewSimulator(SimInfo{UDID: udidA, Name: "other", State: "Shutdown"}, "")
+	s.UpdateListed(SimInfo{UDID: udidA, Name: "other", State: "Booting"}, time.Now())
+	waitFor(t, "the frozen simulator to thaw", func() bool { return !Paused(udidB) })
+	if f.stat(200) != "S" || f.stat(201) != "S" {
+		t.Errorf("B's tree = %q %q, want running", f.stat(200), f.stat(201))
+	}
+}
+
+func TestCallsThawWithThePauseOff(t *testing.T) {
+	SetFreezeEnabled(false)
+	f := newFakeProcs(t, twoSims()...)
+	readyToFreeze(t, udidB, 200)
+	mustFreeze(t, udidB, minute)
+	before := usedAt(t, udidB)
+
+	if _, err := simctlOn(context.Background(), udidB, "getenv", udidB, "HOME"); err != nil {
+		t.Fatal(err)
+	}
+	if Paused(udidB) || f.stat(200) != "S" {
+		t.Errorf("paused %v, root %q after a call with the pause off", Paused(udidB), f.stat(200))
+	}
+	if got := usedAt(t, udidB); !got.After(before) {
+		t.Error("the call did not stamp a use")
+	}
+}
+
+func TestInputHelperKeptWarmWhileFreezeManaged(t *testing.T) {
+	bin, _ := fakeSimcap(t)
+	old := simInputWarmCheck
+	simInputWarmCheck = 10 * time.Millisecond
+	t.Cleanup(func() { simInputWarmCheck = old })
+	var warm atomic.Bool
+	warm.Store(true)
+	in := &simInput{bin: bin, udid: "u", keepWarm: warm.Load}
+	defer in.close()
+	if _, err := in.do(context.Background(), 0, "size"); err != nil {
+		t.Fatal(err)
+	}
+	running := func() bool {
+		in.mu.Lock()
+		defer in.mu.Unlock()
+		return in.proc != nil
+	}
+
+	in.idleClose()
+	time.Sleep(5 * simInputWarmCheck)
+	if !running() {
+		t.Fatal("the idle close stopped a helper kept warm")
+	}
+	warm.Store(false)
+	waitFor(t, "the helper to close once no longer kept warm", func() bool { return !running() })
+
+	cold := &simInput{bin: bin, udid: "u"}
+	defer cold.close()
+	if _, err := cold.do(context.Background(), 0, "size"); err != nil {
+		t.Fatal(err)
+	}
+	cold.idleClose()
+	cold.mu.Lock()
+	gone := cold.proc == nil
+	cold.mu.Unlock()
+	if !gone {
+		t.Error("the idle close left a helper with no keepWarm running")
+	}
+}
+
+func TestKeepWarmFollowsThePauseSetting(t *testing.T) {
+	newFakeProcs(t, twoSims()...)
+	readyToFreeze(t, udidA, 100)
+	in := bootedSimulator(udidA).input()
+	t.Cleanup(func() { SetFreezeEnabled(false) })
+
+	SetFreezeEnabled(true)
+	if !in.keepWarm() {
+		t.Error("a slim-booted simulator with the pause on is not kept warm")
+	}
+	os.Remove(freezeFile(udidA, ".booted"))
+	if in.keepWarm() {
+		t.Error("a simulator loupe did not boot slim is kept warm")
+	}
+	readyToFreeze(t, udidA, 100)
+	SetFreezeEnabled(false)
+	if in.keepWarm() {
+		t.Error("kept warm with the pause off")
+	}
+}
+
+func TestLogFollowHoldsUntilClosed(t *testing.T) {
+	newFakeProcs(t, twoSims()...)
+	old := simLogStart
+	simLogStart = func(context.Context, string, []string) (io.ReadCloser, error) {
+		return io.NopCloser(strings.NewReader("")), nil
+	}
+	t.Cleanup(func() { simLogStart = old })
+	readyToFreeze(t, udidA, 100)
+	before := usedAt(t, udidA)
+
+	lc, err := bootedSimulator(udidA).Logcat(context.Background(), target.LogcatQuery{Follow: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := freezeOf(udidA).holds.Load(); n != 1 {
+		t.Fatalf("holds while following = %d, want 1", n)
+	}
+	if froze, _ := freezeIfIdle(context.Background(), udidA, minute); froze {
+		t.Fatal("froze during a log follow")
+	}
+	lc.Close()
+	if n := freezeOf(udidA).holds.Load(); n != 0 {
+		t.Errorf("holds after close = %d, want 0", n)
+	}
+	if !usedAt(t, udidA).After(before) {
+		t.Error("closing the follow did not stamp a use")
+	}
+}

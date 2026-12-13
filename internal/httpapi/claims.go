@@ -1376,6 +1376,13 @@ func (b *claimBook) list() []ClaimInfo {
 }
 
 // held reports whether id has a live claim. It does not renew it.
+// isHandsOff reports whether the person marked id hands off.
+func (b *claimBook) isHandsOff(id string) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.handsOff[id]
+}
+
 func (b *claimBook) held(id string) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -1635,6 +1642,9 @@ func (s *Server) claimTaken(w http.ResponseWriter, r *http.Request, id string, g
 	// a paused VM hangs. Best effort; the pause pass never starts on a claimed
 	// emulator, so a failed resume is not a claim failure.
 	s.mgr.WakeEmulator(r.Context(), id)
+	// The same for a frozen simulator, and its idle clock restarts: an
+	// agent's raw simctl call does not pass through loupe's thaw.
+	s.mgr.WakeSimulator(r.Context(), id)
 	// A claim that lapsed before this one left its settings to put back.
 	s.settleSettings(id)
 	if sess, ok := s.mgr.Session(id); ok {

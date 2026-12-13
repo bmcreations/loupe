@@ -78,6 +78,10 @@ func (s *Simulator) syncCameraEnv(ctx context.Context) error {
 // syncCameraEnvSoon runs syncCameraEnv off the caller's path, for the
 // listing, which must not wait on simctl.
 func (s *Simulator) syncCameraEnvSoon() {
+	// A frozen simulator gets it after the next thaw; this must not wake it.
+	if deferUntilThaw(s.UDID(), s.syncCameraEnvSoon) {
+		return
+	}
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()

@@ -1054,11 +1054,12 @@ once that passes 2 minutes and only while adb still lists it so), `bootCompleted
 paused) and `logPath`, the file the emulator's stdout and stderr go to
 (`~/Library/Caches/loupe/emulator-<name>.log`). For a simulator it has
 `simState` (simctl's word: `Shutdown`, `Booting`, `Booted`, `Shutting Down`),
-`processAlive` (simctl says `Booting` or `Booted`) and `bootCompleted` (`state`
-is `up`); it has no `avd`, `pid`, `serial`, `adbState` or `logPath`. A
+`processAlive` (simctl says `Booting` or `Booted`), `bootCompleted` (`state`
+is `up`) and `paused` (frozen; see below); it has no `avd`, `pid`, `serial`, `adbState` or `logPath`. A
 simulator is `up` once simctl lists it `Booted` and `simctl bootstatus`
 returns within 1s, `booting` while it is `Booting`, `Booted` without that, or a
-boot loupe started is in flight, and `stopped` otherwise. `elapsedMs` counts
+boot loupe started is in flight, and `stopped` otherwise. A frozen simulator
+reads `up` with `paused: true`, without running `bootstatus` or thawing it. `elapsedMs` counts
 from the boot loupe started, while it is `booting`. A target that is neither
 an AVD nor a simulator answers 422 `notSupported`.
 
@@ -1857,6 +1858,14 @@ A detached one is listed like a shut-down AVD, so only the direct
 `POST /api/devices/shutdown` stops it. A `lastError` on a row clears when a
 boot or shutdown of that AVD succeeds and when the device list shows it attach or
 stop; a boot canceled by its caller records none.
+
+A claim keeps a simulator awake the same way when `simulatorPauseSec` or
+`simulatorShutdownSec` is set: the freeze and the idle shutdown skip a
+claimed simulator, and taking a claim thaws a frozen one. Raw `simctl` or
+Xcode against a frozen simulator hangs, so claim it first. `/api/targets`
+reports `paused: true` on a frozen simulator, and a call whose thaw fails
+answers 502 `simulator did not thaw`. See
+[ios.md](ios.md#idle-freeze-and-shutdown).
 
 While a claim lasts, any other agent's input on the target answers 409
 `code: "claimedBy"` with the holder in `claim`, before anything reaches the

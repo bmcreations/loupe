@@ -267,6 +267,8 @@ func main() {
 		emuShutSec    = flag.Int("emulator-shutdown", def.EmulatorShutdownSec, "seconds a headless emulator goes unused before it is shut down; 0 never shuts one down")
 		emuKeepFlag   = flag.Bool("emulator-keep-state", def.EmulatorKeepState, "save an emulator's state into its snapshot before shutting it down, so the next boot resumes it")
 		simSlimFlag   = flag.Bool("simulator-slim", def.SimulatorSlim, "boot simulators with background daemons disabled, which frees most of their memory")
+		simPauseSec   = flag.Int("simulator-pause", def.SimulatorPauseSec, "seconds a simulator this server booted slim goes unused before it is frozen; 0 never freezes")
+		simShutSec    = flag.Int("simulator-shutdown", def.SimulatorShutdownSec, "seconds a simulator this server booted slim goes unused before it is shut down; 0 never shuts one down")
 		shareClipFlag = flag.Bool("shared-clipboard", def.SharedClipboard, "share one clipboard across every open target and this Mac's pasteboard")
 		emuWindowFlag = flag.Bool("emulator-window", def.EmulatorWindow, "open the emulator's window when booting an AVD; off runs it headless with no audio")
 		tracePath     = flag.String("trace", "", "write a JSON-lines trace of per-second stream metrics to this file")
@@ -340,6 +342,12 @@ func main() {
 	if !pinned["emulatorShutdownSec"] {
 		*emuShutSec = cfg.EmulatorShutdownSec
 	}
+	if !pinned["simulatorPauseSec"] {
+		*simPauseSec = cfg.SimulatorPauseSec
+	}
+	if !pinned["simulatorShutdownSec"] {
+		*simShutSec = cfg.SimulatorShutdownSec
+	}
 	// Read at each boot, so a PUT reaches the next AVD this server starts.
 	var emuWindow atomic.Bool
 	emuWindow.Store(*emuWindowFlag)
@@ -408,6 +416,8 @@ func main() {
 	mgr.SetEmulatorShutdown(time.Duration(*emuShutSec) * time.Second)
 	mgr.SetAdaptiveBitRate(*adaptive)
 	mgr.SetSimulatorSlim(*simSlimFlag)
+	mgr.SetSimulatorPause(time.Duration(*simPauseSec) * time.Second)
+	mgr.SetSimulatorShutdown(time.Duration(*simShutSec) * time.Second)
 	// Off until sharedClipboard is: the Mac's pasteboard can hold passwords.
 	share := clipshare.New()
 	share.SetEnabled(*shareClipFlag)
@@ -593,6 +603,10 @@ func main() {
 	// listing worked: the poller retries it (simstart.go).
 	var simcapBin string
 	if !*noSimulators && runtime.GOOS == "darwin" {
+		// A server killed with a simulator frozen left it stopped; thaw it
+		// before the first listing asks simctl about it.
+		ios.SetFreezeHooks(*addr, tracer.Record)
+		ios.SweepAtStart(ctx)
 		var n int
 		simcapBin, n = startSimulators(ctx, mgr, *simcapPath, ios.CheckSimcap, ios.ListSimulators, newSimListLog())
 		registered += n
@@ -646,26 +660,28 @@ func main() {
 	// the file: a flag pins its setting for the life of the process, so the
 	// two diverge the moment the API writes one that a flag already holds.
 	inForce := config.Config{
-		Addr:                *addr,
-		MaxSize:             *maxSize,
-		MaxFPS:              *maxFPS,
-		BitRate:             *bitrate,
-		VideoCodec:          *videoCodec,
-		KeyframeIntervalSec: *keyframeSecs,
-		MaxBufferMs:         *maxBufferMs,
-		HumanHoldMs:         *humanHoldMs,
-		AdaptiveBitRate:     *adaptive,
-		EmulatorWindow:      *emuWindowFlag,
-		EmulatorPauseSec:    *emuPauseSec,
-		EmulatorShutdownSec: *emuShutSec,
-		EmulatorKeepState:   *emuKeepFlag,
-		SimulatorSlim:       *simSlimFlag,
-		SharedClipboard:     *shareClipFlag,
-		TLSCert:             *tlsCert,
-		TLSKey:              *tlsKey,
-		TracePath:           *tracePath,
-		T3Projects:          *t3Projects,
-		FeedbackRelay:       relaySetting,
+		Addr:                 *addr,
+		MaxSize:              *maxSize,
+		MaxFPS:               *maxFPS,
+		BitRate:              *bitrate,
+		VideoCodec:           *videoCodec,
+		KeyframeIntervalSec:  *keyframeSecs,
+		MaxBufferMs:          *maxBufferMs,
+		HumanHoldMs:          *humanHoldMs,
+		AdaptiveBitRate:      *adaptive,
+		EmulatorWindow:       *emuWindowFlag,
+		EmulatorPauseSec:     *emuPauseSec,
+		EmulatorShutdownSec:  *emuShutSec,
+		EmulatorKeepState:    *emuKeepFlag,
+		SimulatorSlim:        *simSlimFlag,
+		SimulatorPauseSec:    *simPauseSec,
+		SimulatorShutdownSec: *simShutSec,
+		SharedClipboard:      *shareClipFlag,
+		TLSCert:              *tlsCert,
+		TLSKey:               *tlsKey,
+		TracePath:            *tracePath,
+		T3Projects:           *t3Projects,
+		FeedbackRelay:        relaySetting,
 	}
 
 	api := httpapi.NewServer(mgr, web.FS, tracer)
@@ -826,6 +842,8 @@ func main() {
 		share.SetEnabled(c.SharedClipboard)
 		mgr.SetEmulatorPause(time.Duration(c.EmulatorPauseSec) * time.Second)
 		mgr.SetEmulatorShutdown(time.Duration(c.EmulatorShutdownSec) * time.Second)
+		mgr.SetSimulatorPause(time.Duration(c.SimulatorPauseSec) * time.Second)
+		mgr.SetSimulatorShutdown(time.Duration(c.SimulatorShutdownSec) * time.Second)
 	}).WithFeedbackEnv(feedbackEnv))
 	fmt.Printf("config: %s\n", cfgPath)
 	fmt.Printf("feedback relay: %s\n", config.ResolveFeedbackRelay(relaySetting, feedbackEnv).Reason)
@@ -946,6 +964,13 @@ func main() {
 	<-sig
 
 	fmt.Println("\nshutting down")
+	// A simulator this server froze would stay stopped once it exits, so
+	// thaw them before anything else on the way out.
+	if !*noSimulators && runtime.GOOS == "darwin" {
+		thawCtx, thawCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		ios.ThawMine(thawCtx)
+		thawCancel()
+	}
 	// Cloud devices bill until they stop, and launchd SIGKILLs loupe a few
 	// seconds after its SIGTERM, so their stops start first, alongside the
 	// HTTP shutdown, and finish before sessions close.

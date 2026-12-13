@@ -215,7 +215,7 @@ func TestSimctlDoorCatchesBypasses(t *testing.T) {
 var _ = []any{simctl, defaultSimctl, simLaunchctl, simctlLaunch, xcrunSimctl}
 
 // TestSimctlDoorWakeError checks a failed wake stops every guarded door before
-// anything runs, and that the list doors run without waking. A stub xcrun
+// anything runs, and that the list and peek doors run without waking. A stub xcrun
 // logs each run.
 func TestSimctlDoorWakeError(t *testing.T) {
 	dir := t.TempDir()
@@ -248,12 +248,18 @@ func TestSimctlDoorWakeError(t *testing.T) {
 	if _, err := os.Stat(runs); !os.IsNotExist(err) {
 		t.Fatalf("xcrun ran after wake failed (stat: %v)", err)
 	}
+	woke = ""
 	for name, list := range map[string]func(context.Context, ...string) ([]byte, error){"simctlList": simctlList, "simctlListSeam": simctlListSeam} {
 		if out, err := list(ctx, "-j", "devices"); err != nil || strings.TrimSpace(string(out)) != "listed" {
 			t.Errorf("%s with wake failing: %q, %v", name, out, err)
 		}
 	}
-	if raw, _ := os.ReadFile(runs); string(raw) != "simctl list -j devices\nsimctl list -j devices\n" {
+	// The peek door runs without waking: the hub check and boot-status
+	// read must not count as a use.
+	if out, err := simctlPeek(ctx, "peek", "spawn", "peek", "notifyutil"); err != nil || strings.TrimSpace(string(out)) != "listed" || woke != "" {
+		t.Errorf("simctlPeek with wake failing: %q, %v, woke %q", out, err, woke)
+	}
+	if raw, _ := os.ReadFile(runs); string(raw) != "simctl list -j devices\nsimctl list -j devices\nsimctl spawn peek notifyutil\n" {
 		t.Errorf("xcrun runs: %q", raw)
 	}
 }

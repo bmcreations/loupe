@@ -96,6 +96,9 @@ func (s *Simulator) BootUnfinished() bool { return s.boot.unfinished() }
 // bootstatus` once simctl says Booted. up here is what a POST waits for.
 func (s *Simulator) BootStatus(ctx context.Context) target.BootStatus {
 	st := target.BootStatus{Target: s.ID(), State: "stopped"}
+	// A poll is a read, not a use: it holds off a freeze while it runs,
+	// so the marker check below stays true for the call, and stamps nothing.
+	defer holdQuiet(s.UDID())()
 	inFlight, since := s.boot.snapshot()
 	readAt := time.Now()
 	state, err := s.probeState(ctx)
@@ -104,10 +107,15 @@ func (s *Simulator) BootStatus(ctx context.Context) target.BootStatus {
 		if inFlight {
 			st.State = "booting"
 		}
+	case state == "Booted" && Paused(s.UDID()):
+		// Frozen after a boot that finished: bootstatus would hang on it,
+		// and a status read must not wake it.
+		st.State = "up"
+		st.Paused = true
 	case state == "Booted":
 		st.State = "booting"
 		bctx, cancel := context.WithTimeout(ctx, simBootProbe)
-		_, berr := simctlOn(bctx, s.UDID(), "bootstatus", s.UDID())
+		_, berr := simctlPeek(bctx, s.UDID(), "bootstatus", s.UDID())
 		cancel()
 		if berr == nil {
 			st.State = "up"

@@ -1,0 +1,279 @@
+package httpapi
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/bmcreations/loupe/internal/target"
+	"github.com/bmcreations/loupe/internal/target/ios"
+)
+
+// psCalls is the file the fake ps appends a line to on each run.
+var psCalls string
+
+// TestMain keeps the freeze code off the real machine: its shared directory
+// is a temporary one, and `ps` is a script that lists no process, so a pass
+// here can never find or signal a real simulator.
+func TestMain(m *testing.M) {
+	dir, err := os.MkdirTemp("", "loupe-httpapi-freeze-")
+	if err != nil {
+		panic(err)
+	}
+	os.Setenv("LOUPE_SIMFREEZE_DIR", filepath.Join(dir, "simfreeze"))
+	bin := filepath.Join(dir, "bin")
+	if err := os.MkdirAll(bin, 0o755); err != nil {
+		panic(err)
+	}
+	psCalls = filepath.Join(dir, "ps-calls")
+	script := "#!/bin/sh\necho ps >> \"" + psCalls + "\"\n"
+	if err := os.WriteFile(filepath.Join(bin, "ps"), []byte(script), 0o755); err != nil {
+		panic(err)
+	}
+	os.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	restore := fakeAndroidProcesses()
+	code := m.Run()
+	restore()
+	os.RemoveAll(dir)
+	os.Exit(code)
+}
+
+func freezeFile(t *testing.T, udid, ext string) string {
+	t.Helper()
+	dir := os.Getenv("LOUPE_SIMFREEZE_DIR")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return filepath.Join(dir, udid+ext)
+}
+
+func bootedSim(t *testing.T, m *Manager, udid string) *ios.Simulator {
+	t.Helper()
+	sim := ios.NewSimulator(ios.SimInfo{UDID: udid, Name: "Test " + udid, State: "Booted", OSVersion: "27.0", Form: "phone"}, "")
+	m.Register(sim)
+	t.Cleanup(func() {
+		for _, ext := range []string{".used", ".frozen", ".booted", ".awake", ".lock"} {
+			os.Remove(freezeFile(t, udid, ext))
+		}
+	})
+	return sim
+}
+
+// A viewer or a claim on this server restarts a simulator's idle clock on
+// every pass, even with the freeze off here: another server that freezes
+// reads the same clock.
+func TestSimulatorPassStampsHoldersWithPauseOff(t *testing.T) {
+	m := NewManager(target.Options{})
+	watched := bootedSim(t, m, "SIM-WATCHED")
+	claimed := bootedSim(t, m, "SIM-CLAIMED")
+	idle := bootedSim(t, m, "SIM-IDLE")
+	m.SetSimulatorPause(0)
+	m.mu.Lock()
+	m.sessions[watched.ID()] = nil
+	m.mu.Unlock()
+	m.SetClaimed(func(id string) bool { return id == claimed.ID() })
+
+	m.pauseIdleSimulators(context.Background())
+
+	now := time.Now()
+	for _, sim := range []*ios.Simulator{watched, claimed} {
+		if d, ok := sim.IdleFor(now); !ok || d > time.Minute {
+			t.Errorf("%s: idle %v ok=%v, want just stamped", sim.ID(), d, ok)
+		}
+	}
+	if d, ok := idle.IdleFor(now); ok {
+		t.Errorf("%s: stamped (idle %v) with nothing holding it", idle.ID(), d)
+	}
+}
+
+// The listing reads the marker file and nothing else: a frozen simulator
+// answers no simctl call, and the process table is not needed for a row.
+func TestTargetsReportsAFrozenSimulatorWithoutAsking(t *testing.T) {
+	m := NewManager(target.Options{})
+	frozen := bootedSim(t, m, "SIM-FROZEN")
+	awake := bootedSim(t, m, "SIM-AWAKE")
+	if err := os.WriteFile(freezeFile(t, "SIM-FROZEN", ".frozen"), []byte(`{"root":1}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	os.Remove(psCalls)
+
+	start := time.Now()
+	rows := m.Targets(context.Background())
+	if took := time.Since(start); took > time.Second {
+		t.Errorf("listing took %v", took)
+	}
+	got := map[string]bool{}
+	for _, r := range rows {
+		got[r.ID] = r.Paused
+	}
+	if !got[frozen.ID()] || got[awake.ID()] {
+		t.Errorf("paused %v, want only %s", got, frozen.ID())
+	}
+	if _, err := os.Stat(psCalls); err == nil {
+		t.Error("listing read the process table")
+	}
+	if _, err := os.Stat(freezeFile(t, "SIM-FROZEN", ".frozen")); err != nil {
+		t.Errorf("listing thawed the simulator: %v", err)
+	}
+}
+
+// Taking a claim thaws a frozen simulator, as it resumes a paused emulator,
+// so the holder's first call does not pay for the thaw.
+func TestAClaimThawsAFrozenSimulator(t *testing.T) {
+	m := NewManager(target.Options{})
+	sim := bootedSim(t, m, "SIM-CLAIM")
+	s := &Server{mgr: m, claims: newClaimBook(nil)}
+	marker := freezeFile(t, "SIM-CLAIM", ".frozen")
+	if err := os.WriteFile(marker, []byte(`{"root":1}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	rec := claimReq(s, http.MethodPost, "target="+sim.ID(), "", map[string]string{HeaderAgent: "claude", HeaderSession: "s1"})
+	if rec.Code != http.StatusOK && rec.Code != http.StatusCreated {
+		t.Fatalf("claim: %d %s", rec.Code, rec.Body.String())
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Errorf("marker still there after the claim: %v", err)
+	}
+	if d, ok := sim.IdleFor(time.Now()); !ok || d > time.Minute {
+		t.Errorf("idle %v ok=%v after the claim, want just stamped", d, ok)
+	}
+}
+
+// A simulator that would not thaw answers 502 with the reason, whatever
+// status the handler chose for its own errors.
+func TestNotThawedAnswers502(t *testing.T) {
+	for _, status := range []int{http.StatusBadRequest, http.StatusInternalServerError, http.StatusBadGateway} {
+		w := httptest.NewRecorder()
+		writeJSON(w, status, ErrorResponse{Error: "simctl launch: " + ios.ErrNotThawed.Error() + ": 1 of 4 processes still stopped"})
+		if w.Code != http.StatusBadGateway {
+			t.Errorf("handler status %d answered %d, want 502", status, w.Code)
+		}
+	}
+	w := httptest.NewRecorder()
+	writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: "bad body"})
+	if w.Code != http.StatusBadRequest {
+		t.Errorf("an unrelated error answered %d, want 400", w.Code)
+	}
+}
+
+// passActions replaces the pass's freeze and stop with a record of which
+// simulator each went to, and the deadline the freeze was given.
+func passActions(t *testing.T) (frozen, stopped func() []string, budget func() time.Duration) {
+	t.Helper()
+	var mu sync.Mutex
+	var f, s []string
+	var b time.Duration
+	oldF, oldS := freezeSim, stopSim
+	freezeSim = func(ctx context.Context, sim *ios.Simulator, _ time.Duration) {
+		mu.Lock()
+		defer mu.Unlock()
+		f = append(f, sim.ID())
+		if dl, ok := ctx.Deadline(); ok {
+			b = time.Until(dl)
+		}
+	}
+	stopSim = func(_ context.Context, sim *ios.Simulator, _ time.Duration) {
+		mu.Lock()
+		defer mu.Unlock()
+		s = append(s, sim.ID())
+	}
+	t.Cleanup(func() { freezeSim, stopSim = oldF, oldS })
+	get := func(p *[]string) func() []string {
+		return func() []string {
+			mu.Lock()
+			defer mu.Unlock()
+			return append([]string(nil), (*p)...)
+		}
+	}
+	return get(&f), get(&s), func() time.Duration {
+		mu.Lock()
+		defer mu.Unlock()
+		return b
+	}
+}
+
+// idleSince backdates a simulator's last use.
+func idleSince(t *testing.T, udid string, d time.Duration) {
+	t.Helper()
+	p := freezeFile(t, udid, ".used")
+	if err := os.WriteFile(p, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	at := time.Now().Add(-d)
+	if err := os.Chtimes(p, at, at); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A viewer or recording (both are sessions), a claim, the hands-off mark, a
+// shutdown or boot in flight here: each keeps an idle simulator from the
+// freeze. The rest of the rules sit in ios.FreezeIfIdle.
+func TestSimulatorPassSkipsHeldSimulators(t *testing.T) {
+	frozen, _, budget := passActions(t)
+	m := NewManager(target.Options{})
+	sims := map[string]*ios.Simulator{}
+	for _, name := range []string{"FREE", "SESSION", "CLAIM", "HANDSOFF", "STOPPING", "BUSY"} {
+		sims[name] = bootedSim(t, m, "SIM-"+name)
+		idleSince(t, "SIM-"+name, 10*time.Minute)
+	}
+	m.SetSimulatorPause(5 * time.Minute)
+	t.Cleanup(func() { m.SetSimulatorPause(0) })
+	m.SetClaimed(func(id string) bool { return id == sims["CLAIM"].ID() })
+	m.SetHandsOff(func(id string) bool { return id == sims["HANDSOFF"].ID() })
+	m.mu.Lock()
+	m.sessions[sims["SESSION"].ID()] = nil
+	m.shutAt[sims["STOPPING"].ID()] = endedAt{pending: true}
+	m.lifeBusy[sims["BUSY"].ID()] = true
+	m.mu.Unlock()
+
+	m.pauseIdleSimulators(context.Background())
+
+	if got := frozen(); len(got) != 1 || got[0] != sims["FREE"].ID() {
+		t.Errorf("froze %v, want only %s", got, sims["FREE"].ID())
+	}
+	if b := budget(); b <= 0 || b > pauseBudget {
+		t.Errorf("freeze deadline %v away, want within %v", b, pauseBudget)
+	}
+}
+
+// Under the threshold nothing happens; past it the simulator freezes; past
+// the shutdown it is shut down instead; with both 0 neither runs.
+func TestSimulatorPassThresholds(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		idle            time.Duration
+		pause, shutdown time.Duration
+		freeze, stop    bool
+	}{
+		{"under", 4 * time.Minute, 5 * time.Minute, 30 * time.Minute, false, false},
+		{"pause", 6 * time.Minute, 5 * time.Minute, 30 * time.Minute, true, false},
+		{"shutdown", 31 * time.Minute, 5 * time.Minute, 30 * time.Minute, false, true},
+		{"shutdown only", 31 * time.Minute, 0, 30 * time.Minute, false, true},
+		{"off", 48 * time.Hour, 0, 0, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			frozen, stopped, _ := passActions(t)
+			m := NewManager(target.Options{})
+			bootedSim(t, m, "SIM-T")
+			idleSince(t, "SIM-T", tc.idle)
+			m.SetSimulatorPause(tc.pause)
+			m.SetSimulatorShutdown(tc.shutdown)
+			t.Cleanup(func() { m.SetSimulatorPause(0) })
+
+			m.pauseIdleSimulators(context.Background())
+
+			if got := len(frozen()) > 0; got != tc.freeze {
+				t.Errorf("froze=%v, want %v", got, tc.freeze)
+			}
+			if got := len(stopped()) > 0; got != tc.stop {
+				t.Errorf("stopped=%v, want %v", got, tc.stop)
+			}
+		})
+	}
+}

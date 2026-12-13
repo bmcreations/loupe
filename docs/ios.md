@@ -179,6 +179,65 @@ not a smoothness one.
   and `honoured`. `honoured` is read back from the simulator and is the only
   evidence a slim boot took.
 
+### Idle freeze and shutdown
+
+A simulator nobody is using can be frozen, then shut down. Both ship off:
+
+| Setting | Default | Flag | Effect |
+| --- | --- | --- | --- |
+| `simulatorPauseSec` | 0 | `-simulator-pause` | Seconds unused before the simulator is frozen; 0 never freezes |
+| `simulatorShutdownSec` | 0 | `-simulator-shutdown` | Seconds unused before the simulator is shut down; 0 never |
+
+Each takes 0 or 60 to 86400. With both set, the shutdown must come after the
+pause. Both are in the config file and `/api/config`, and apply immediately.
+The design was tested at 300 and 1800.
+
+Freezing stops the simulator's `launchd_sim` and every process under it with
+SIGSTOP. In the spike behind this feature, a freeze took 209 ms at most and a
+thaw 176 ms, over trees of 73 to 96 processes.
+
+Only a simulator a loupe server booted slim (`simulatorSlim`) is frozen. One
+booted from Xcode or a terminal, one with Simulator.app open, and one the
+Device Hub holds are left alone.
+
+A simulator counts as in use while it has a session (a viewer or a
+recording), a `/api/logcat?follow=1`, a live claim, or the hands-off mark, and
+for any call that reaches it. Every loupe server on the host shares the last
+use, so a simulator another server is driving is not frozen.
+
+- **Frozen** means nothing in the simulator runs. The next call that reaches
+  it, an open, or taking a claim thaws it first. `/api/targets` and
+  `GET /api/devices/boot` never thaw one: they report `paused: true`. A
+  thaw that fails answers 502 `simulator did not thaw` and the next call tries
+  again.
+- **Shut down** counts from the last use, so a frozen simulator keeps ageing
+  and is thawed only to be shut down.
+- Booting any simulator thaws every frozen one first, since a boot beside a
+  frozen simulator stalls. They stay awake for one `simulatorPauseSec`.
+- A server that exits thaws what it froze, and one that starts thaws what a
+  crashed server left frozen.
+- Each freeze, thaw and idle shutdown is traced as `kind: "sim-pause"` with
+  `action` (`freeze`, `thaw`, `thaw-all`, `shutdown`), `tookMs` and `procs`.
+
+Only loupe thaws a frozen simulator. `xcrun simctl launch`, `install`,
+`spawn`, `io` and `openurl`, Xcode's Run and Test, and the Device Hub hang
+against one until a loupe call thaws it, and `simctl list` still shows it
+`Booted`. Such a hung call may leave CoreSimulatorService degraded for the
+whole host, so avoid them:
+
+- Claim the simulator first (`POST /api/claims`). Taking a claim thaws it and
+  a live claim keeps it awake. The lease lapses 10 minutes after the holder's
+  last call, so an `xcodebuild test` longer than that must keep calling loupe
+  (any `?target=` call), or the simulator freezes `simulatorPauseSec` later.
+- Check `paused: true` in `/api/targets`; any loupe call on the target thaws
+  it.
+- `simulatorPauseSec` 0 turns the freeze off.
+- Booting a simulator outside loupe while others are frozen can give the new
+  one a slow first input, up to 5 s, until the next listing thaws the others.
+- A loupe build from before this feature, such as a spare server from an
+  older worktree, is an outside caller too: it neither records use nor thaws.
+  Do not run one against simulators while a newer server has the freeze on.
+
 ### Device Hub and buttons
 
 Xcode 27 replaced Simulator.app with Device Hub. While it holds a simulator

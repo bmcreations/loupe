@@ -99,6 +99,12 @@ type Manager struct {
 	// emulatorShutdown is how long one goes unused before it is shut down,
 	// or 0 for never.
 	emulatorShutdown time.Duration
+	// simulatorPause and simulatorShutdown are the same for simulators a
+	// loupe server booted slim. See simpause.go.
+	simulatorPause, simulatorShutdown time.Duration
+	// handsOff reports whether the person marked a target hands off. Nil
+	// means none is. A hands-off simulator is never frozen or shut down.
+	handsOff func(id string) bool
 	// iosSimcap is the simcap physical iPhones stream through, or "".
 	iosSimcap string
 	// xcrunner is the built XCUITest runner phones below iOS 27 take
@@ -465,11 +471,24 @@ func (m *Manager) SyncSimulatorsAt(listedAt time.Time, sims []ios.SimInfo, simca
 			m.setPresence(id, "missing")
 			continue
 		}
+		// Deleted or gone without loupe: nothing is left to thaw later.
+		go ios.Forget(context.Background(), t.(*ios.Simulator).UDID())
 		delete(m.targets, id)
 		delete(m.presence, id)
 		delete(m.lastErr, id)
 		delete(m.shutAt, id)
 		m.gone[id] = time.Now()
+	}
+	// Simulator.app may show any simulator, frozen ones included, so its
+	// start thaws them. The process table is read only while one is frozen.
+	if ios.AnyFrozen() {
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), pauseBudget)
+			defer cancel()
+			if ios.SimulatorAppRunning(ctx) {
+				ios.ThawAll(ctx, "simulator-app")
+			}
+		}()
 	}
 }
 
@@ -925,6 +944,10 @@ func (m *Manager) targetRows(ctx context.Context, withPeers bool) []TargetInfo {
 	for i := range out {
 		if e, ok := targets[out[i].ID].(*android.Emulator); ok && !out[i].BootsOnOpen {
 			out[i].Paused = e.Paused()
+		}
+		// One stat each: a listing must not wake a frozen simulator.
+		if sim, ok := targets[out[i].ID].(*ios.Simulator); ok {
+			out[i].Paused = sim.Paused()
 		}
 	}
 	// After the local rows and not sorted in with them: a peer's rows keep

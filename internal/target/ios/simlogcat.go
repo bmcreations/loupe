@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -87,11 +88,14 @@ func (s *Simulator) Logcat(ctx context.Context, q target.LogcatQuery) (*target.L
 	}
 	out := &target.Logcat{PID: pid, Package: pkg}
 	if q.Follow {
+		// A follow keeps the simulator from freezing until it closes.
+		release := holdSim(s.UDID())
 		r, err := simLogStart(ctx, s.UDID(), simLogArgs(q, pid, 0))
 		if err != nil {
+			release()
 			return nil, err
 		}
-		out.ReadCloser = simLogReader(r, q)
+		out.ReadCloser = &releaseOnClose{ReadCloser: simLogReader(r, q), release: release}
 		return out, nil
 	}
 	b, cut, err := simLogTail(ctx, s.UDID(), q, pid)
@@ -523,4 +527,17 @@ func parseNDJSON(line []byte) target.LogLine {
 		l.Tags = []string{path.Base(e.SenderImagePath)}
 	}
 	return l
+}
+
+// releaseOnClose runs release once, when the stream closes.
+type releaseOnClose struct {
+	io.ReadCloser
+	once    sync.Once
+	release func()
+}
+
+func (r *releaseOnClose) Close() error {
+	err := r.ReadCloser.Close()
+	r.once.Do(r.release)
+	return err
 }

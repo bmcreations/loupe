@@ -333,3 +333,36 @@ func TestHumanHoldMsIsValidated(t *testing.T) {
 		}
 	}
 }
+
+func TestSimulatorPauseIsValidated(t *testing.T) {
+	for _, tc := range []struct {
+		pause, shut int
+		want        bool
+	}{
+		{0, 0, true},
+		{59, 0, false},
+		{60, 0, true},
+		{86_400, 0, true},
+		{86_401, 0, false},
+		{0, 59, false},
+		{0, 60, true},
+		{0, 86_400, true},
+		{0, 86_401, false},
+		{300, 1800, true},
+		{300, 300, false},
+		{1800, 300, false},
+	} {
+		c := Default()
+		c.SimulatorPauseSec, c.SimulatorShutdownSec = tc.pause, tc.shut
+		if err := c.Validate(); (err == nil) != tc.want {
+			t.Errorf("pause %d shutdown %d: accepted=%v want %v (err=%v)", tc.pause, tc.shut, err == nil, tc.want, err)
+		}
+	}
+}
+
+func TestSimulatorPauseShipsOff(t *testing.T) {
+	c := Default()
+	if c.SimulatorPauseSec != 0 || c.SimulatorShutdownSec != 0 {
+		t.Errorf("defaults pause %d shutdown %d, want 0 and 0", c.SimulatorPauseSec, c.SimulatorShutdownSec)
+	}
+}

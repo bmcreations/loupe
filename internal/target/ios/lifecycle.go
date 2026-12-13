@@ -17,6 +17,7 @@ func (s *Simulator) Stop(ctx context.Context) error {
 	// inputOnce, and reading it bare races that write. An unstarted input
 	// process closes as a no-op.
 	s.input().close()
+	Forget(ctx, udid)
 	s.setBooted(false)
 	info := s.Info()
 	info.State = "Shutdown"
@@ -32,5 +33,6 @@ func (s *Simulator) Delete(ctx context.Context) error {
 	if out, err := simctlOn(ctx, s.UDID(), "delete", s.UDID()); err != nil {
 		return fmt.Errorf("simctl delete: %v: %s", err, strings.TrimSpace(string(out)))
 	}
+	forgetDeleted(s.UDID())
 	return nil
 }
