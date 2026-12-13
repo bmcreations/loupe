@@ -42,6 +42,7 @@ Common refusals on routes that change a device:
 | `GET /api/screenshot` | One PNG |
 | `POST /api/input` | Tap, swipe, text, keys, buttons, launch, open URL, wait |
 | `GET /api/app` | The foreground app, or a named app's process ID |
+| `GET /api/apps` | The apps installed on an apksim simulator |
 | `PUT`, `GET /api/app-file` | Write or read one file in a physical iPhone app's data container |
 | `GET /api/files` | Read a file or folder off the device: what `adb pull` reads on Android plus a debuggable app's private data, an app container on iOS. `list=1` lists one level of an Android folder as JSON |
 | `POST /api/sequence` | Several input steps in one request |
@@ -596,6 +597,12 @@ The foreground app on an Android target: package, resumed activity, and best
 effort `versionName`, `versionCode`, `pid` and `apkPath`. A simulator answers
 501 here.
 
+An apksim simulator answers with `package` and `activity` only, from the
+engine's shown window or else the last launch Loupe sent. Running with no app
+started (no engine yet), it answers 200 `{"package":"","activity":""}`.
+Stopped, it answers 502, as a stopped emulator does. The read does not count
+as use, so polling it does not hold off the idle stop.
+
 `?package=<name>` asks for one app's process ID instead, in front or not:
 
 ```
@@ -615,6 +622,23 @@ It is a read and needs no claim.
 | 409 | `appNotRunning` | The app has no process, including when it isn't installed. Launching it changes the answer. |
 | 501 | | The target cannot look one up: a physical iPhone, Revyl, synthetic, or a target on another Mac. |
 | 502 | | The lookup itself failed. |
+
+### `GET /api/apps?target=<id>`
+
+The apps installed on an apksim simulator, sorted by package, read from its
+sandbox's `data/system/packages.json`, so it answers with the simulator
+stopped too. The framework package `android` is left out. `launchable` is
+true when the app has a MAIN activity, which a launch with only `package`
+starts. It is a read and needs no claim.
+
+```
+GET /api/apps?target=apksim:phone
+
+{"apps":[{"package":"run.handset.porchlight","label":"Porchlight","versionName":"1.0","versionCode":1,"launchable":true}]}
+```
+
+With nothing installed, `apps` is `[]`. Other targets answer 501; 502 means
+the list could not be read.
 
 ### `PUT /api/app-file?target=<id>&package=<bundle>&path=<path>`, `GET` the same
 
@@ -1112,11 +1136,13 @@ it claims one. Both are omitted on every other kind.
 | `noVideo` | Present only while a capability check has failed; screenshots and input still work |
 
 A call an apksim simulator cannot make answers 501: long press, pinch,
-rotate, terminate, open URL, clipboard, a key with modifiers, uninstall, and a
-launch with a package but no activity.
+rotate, terminate, open URL, clipboard, a key with modifiers, and uninstall.
 
-A launch with an activity runs `am start -n <package>/<activity>`, so the
-result names the component and carries no pid. It goes through adb while the
+A launch runs `am start -n <package>/<activity>`, so the result names the
+component and carries no pid. With no `activity`, Loupe takes the app's MAIN
+LAUNCHER activity, else its first MAIN one, from the simulator's
+`packages.json`: 404 `notInstalled` when the package is not listed, 422
+`noLaunchActivity` when it has no MAIN activity. It goes through adb while the
 simulator's engine is not running, and over the engine's control connection
 once it is. It answers 501, with the reason in `error`, when making it could
 start a second engine for the simulator;

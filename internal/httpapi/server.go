@@ -329,6 +329,7 @@ var routes = []route{
 	{"/api/config", []string{http.MethodGet, http.MethodPut}, (*Server).handleConfig, ""},
 	{"/api/events", []string{http.MethodGet}, (*Server).handleEvents, "GET only"},
 	{"/api/app", []string{http.MethodGet}, (*Server).handleApp, ""},
+	{"/api/apps", []string{http.MethodGet}, (*Server).handleApps, ""},
 	{"/api/app-file", []string{http.MethodGet, http.MethodPut}, (*Server).handleAppFile, ""},
 	{"/api/files", []string{http.MethodGet}, (*Server).handleFiles, ""},
 	{"/api/settings", []string{http.MethodGet, http.MethodPut}, (*Server).handleSettings, ""},

@@ -582,16 +582,9 @@ func (a *Target) Logcat(ctx context.Context, q target.LogcatQuery) (*target.Logc
 }
 
 // CheckLaunch implements target.Launcher. A launch without an activity is
-// refused as unsupported: the launcher-activity lookup Android targets use
-// (`cmd package resolve-activity`) is broken on apksim.
+// allowed: Launch reads the launcher activity from packages.json.
 func (a *Target) CheckLaunch(app, activity string) error {
-	if err := android.CheckLaunch(app, activity); err != nil {
-		return err
-	}
-	if activity == "" {
-		return fmt.Errorf("%w: an apksim launch needs an activity", target.ErrNoControl)
-	}
-	return nil
+	return android.CheckLaunch(app, activity)
 }
 
 // apksimStream is a simulator's picture with input over the control

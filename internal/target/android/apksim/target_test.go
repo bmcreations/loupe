@@ -420,8 +420,8 @@ func TestAPKSimLaunch(t *testing.T) {
 		}
 	}
 
-	if err := a.CheckLaunch("com.example", ""); !errors.Is(err, target.ErrNoControl) {
-		t.Fatalf("package only: %v, want ErrNoControl (501)", err)
+	if err := a.CheckLaunch("com.example", ""); err != nil {
+		t.Fatalf("package only: %v, want it allowed", err)
 	}
 	if err := a.CheckLaunch("com.example; reboot", ".Main"); !errors.Is(err, target.ErrBadLaunchName) {
 		t.Fatalf("bad package: %v", err)

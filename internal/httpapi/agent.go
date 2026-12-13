@@ -543,9 +543,8 @@ func (s *Server) handleInput(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if err := ln.CheckLaunch(req.Package, req.Activity); err != nil {
-			// A launch the target has no way to make, such as an apksim
-			// simulator's without an activity, is 501 like any other
-			// call it cannot make; a bad name is the caller's 400.
+			// A launch the target has no way to make is 501 like any
+			// other call it cannot make; a bad name is the caller's 400.
 			status := http.StatusBadRequest
 			if errors.Is(err, target.ErrNoControl) {
 				status = http.StatusNotImplemented

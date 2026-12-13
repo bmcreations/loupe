@@ -43,6 +43,28 @@ type apksimLaunchState struct {
 	mu sync.Mutex
 	// lost is the run whose adb launch failed without am refusing it.
 	lost *apksimRun
+	// sentRun and sent are the last component a launch sent and the run it
+	// was sent to. ForegroundApp names it while the engine cannot say which
+	// app it runs.
+	sentRun *apksimRun
+	sent    string
+}
+
+// send records that a launch of component is going to run's engine.
+func (st *apksimLaunchState) send(run *apksimRun, component string) {
+	st.mu.Lock()
+	st.sentRun, st.sent = run, component
+	st.mu.Unlock()
+}
+
+// lastSent is the component last sent to run, or "" when none was.
+func (st *apksimLaunchState) lastSent(run *apksimRun) string {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.sentRun != run {
+		return ""
+	}
+	return st.sent
 }
 
 // apksimLaunchStates holds an apksimLaunchState per *Process. It is
@@ -104,6 +126,10 @@ func (st *apksimLaunchState) found(run *apksimRun) {
 // gets the component through android.ShellQuote; the engine splits a control command
 // on spaces and gets it bare.
 //
+// With no activity, the launcher activity comes from the simulator's
+// packages.json (see launcherActivity), because `cmd package
+// resolve-activity` is broken on apksim.
+//
 // No -W is sent and no pidof asked, neither of which has been checked on
 // apksim, so the result names the component asked for and no pid.
 func (a *Target) Launch(ctx context.Context, app, activity string) (*target.LaunchResult, error) {
@@ -122,6 +148,12 @@ func (a *Target) Launch(ctx context.Context, app, activity string) (*target.Laun
 	run := a.proc.current()
 	if run == nil {
 		return nil, fmt.Errorf("%w: %s", ErrNotRunning, a.name)
+	}
+	if activity == "" {
+		var err error
+		if activity, err = a.launcherActivity(app); err != nil {
+			return nil, err
+		}
 	}
 	component := app + "/" + activity
 	// A failed read is not read as "no engine": that would send the launch
@@ -168,6 +200,7 @@ func (a *Target) launchOverControl(ctx context.Context, run *apksimRun, pid int,
 		case <-time.After(apksimLaunchPoll):
 		}
 	}
+	apksimLaunchStateOf(a.proc).send(run, component)
 	out, err := ctl.Do(ctx, "am start -n "+component)
 	var reply *ReplyError
 	if errors.As(err, &reply) {
@@ -214,6 +247,7 @@ func (a *Target) launchOverADB(ctx context.Context, st *apksimLaunchState, run *
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	st.send(run, component)
 	out, err := a.rt.cfg.ADB.Shell(ctx, d.Info().Serial, "am", "start", "-n", android.ShellQuote(component))
 	res, err := android.ParseAmStarting(component, out, err)
 	if err != nil && !amRefused(out) {

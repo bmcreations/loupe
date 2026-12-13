@@ -82,3 +82,44 @@ func (s *Server) appPID(w http.ResponseWriter, r *http.Request, t target.Target,
 		writeJSON(w, http.StatusOK, AppPIDResponse{Package: name, PID: pid})
 	}
 }
+
+// AppsResponse is the body of GET /api/apps.
+type AppsResponse struct {
+	// Apps are the installed apps, sorted by package; empty, not null,
+	// when there are none.
+	Apps []target.InstalledApp `json:"apps"`
+}
+
+// handleApps lists a target's installed apps: 501 for a target that cannot
+// list them, 502 when the list cannot be read.
+func (s *Server) handleApps(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", "GET")
+		writeJSON(w, http.StatusMethodNotAllowed, ErrorResponse{Error: "method not allowed"})
+		return
+	}
+	t, ok := s.agentTarget(w, r)
+	if !ok {
+		return
+	}
+	al, ok := t.(target.AppLister)
+	if !ok {
+		writeJSON(w, http.StatusNotImplemented, ErrorResponse{
+			Error: fmt.Sprintf("target %q cannot list its apps", t.ID()),
+		})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), agentTimeout)
+	defer cancel()
+	apps, err := al.InstalledApps(ctx)
+	if err != nil {
+		s.traceAgent(r, t.ID(), "apps", err)
+		writeJSON(w, http.StatusBadGateway, ErrorResponse{Error: err.Error()})
+		return
+	}
+	if apps == nil {
+		apps = []target.InstalledApp{}
+	}
+	s.traceAgent(r, t.ID(), "apps", nil)
+	writeJSON(w, http.StatusOK, AppsResponse{Apps: apps})
+}

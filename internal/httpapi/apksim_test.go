@@ -3,6 +3,8 @@ package httpapi
 import (
 	"encoding/json"
 	"net/http"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -107,17 +109,65 @@ func TestAPKSimDeviceActions(t *testing.T) {
 	}
 }
 
-// A launch without an activity is one an apksim simulator cannot make, so it
-// is 501 before arbitration, not a 400 the caller could fix by retrying.
-func TestAPKSimLaunchWithoutActivityIs501(t *testing.T) {
+// A launch with only a package gets past CheckLaunch: Launch reads the
+// launcher activity from packages.json. This simulator is stopped, so it
+// fails as not running, not as unsupported.
+func TestAPKSimLaunchPackageOnly(t *testing.T) {
 	s, _ := newAPKSimServer(t, "pixel", "phone")
 	w := serveOn(s, http.MethodPost, "/api/input?target=apksim:pixel", `{"action":"launch","package":"com.example.app"}`, nil)
-	if w.Code != http.StatusNotImplemented {
+	if w.Code == http.StatusNotImplemented || w.Code == http.StatusBadRequest || !strings.Contains(w.Body.String(), "not running") {
 		t.Fatalf("status = %d: %s", w.Code, w.Body)
 	}
 	w = serveOn(s, http.MethodPost, "/api/input?target=apksim:pixel", `{"action":"launch","package":"not a package","activity":".Main"}`, nil)
 	if w.Code != http.StatusBadRequest {
 		t.Fatalf("bad name: status = %d: %s", w.Code, w.Body)
+	}
+}
+
+// A stopped simulator answers /api/app with 502, as a stopped AVD does.
+func TestAPKSimAppStopped(t *testing.T) {
+	s, _ := newAPKSimServer(t, "pixel", "phone")
+	w := serveOn(s, http.MethodGet, "/api/app?target=apksim:pixel", "", nil)
+	if w.Code != http.StatusBadGateway || !strings.Contains(w.Body.String(), "not running") {
+		t.Fatalf("status = %d: %s", w.Code, w.Body)
+	}
+}
+
+// /api/apps reads the sandbox's packages.json, so it answers with the
+// simulator stopped: sorted by package, without the framework package.
+func TestAPKSimApps(t *testing.T) {
+	s, store := newAPKSimServer(t, "pixel", "phone")
+	w := serveOn(s, http.MethodGet, "/api/apps?target=apksim:pixel", "", nil)
+	if w.Code != http.StatusOK || strings.TrimSpace(w.Body.String()) != `{"apps":[]}` {
+		t.Fatalf("no packages.json: status = %d: %s", w.Code, w.Body)
+	}
+
+	dir := filepath.Join(store.SandboxDir("pixel"), "data", "system")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	pkgs := `{"version":1,"packages":[
+		{"packageName":"run.handset.porchlight","versionCode":1,"versionName":"1.0","label":"Porchlight",
+		 "activities":[{"name":"run.handset.porchlight.MainActivity","main":true,"launcher":true}]},
+		{"packageName":"android","activities":[]},
+		{"packageName":"com.example.lib","activities":[]}]}`
+	if err := os.WriteFile(filepath.Join(dir, "packages.json"), []byte(pkgs), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	w = serveOn(s, http.MethodGet, "/api/apps?target=apksim:pixel", "", nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d: %s", w.Code, w.Body)
+	}
+	var got AppsResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	want := []target.InstalledApp{
+		{Package: "com.example.lib"},
+		{Package: "run.handset.porchlight", Label: "Porchlight", VersionName: "1.0", VersionCode: 1, Launchable: true},
+	}
+	if !slices.Equal(got.Apps, want) {
+		t.Errorf("apps = %+v, want %+v", got.Apps, want)
 	}
 }
 

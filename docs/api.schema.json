@@ -90,6 +90,9 @@
     "GET /api/app ?package=": {
       "$ref": "#/$defs/httpapi.AppPIDResponse"
     },
+    "GET /api/apps": {
+      "$ref": "#/$defs/httpapi.AppsResponse"
+    },
     "GET /api/auth": {
       "$ref": "#/$defs/httpapi.AuthResponse"
     },
@@ -916,6 +919,20 @@
       "required": [
         "package",
         "pid"
+      ],
+      "type": "object"
+    },
+    "httpapi.AppsResponse": {
+      "properties": {
+        "apps": {
+          "items": {
+            "$ref": "#/$defs/target.InstalledApp"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "apps"
       ],
       "type": "object"
     },
@@ -7496,6 +7513,30 @@
       "required": [
         "name",
         "label"
+      ],
+      "type": "object"
+    },
+    "target.InstalledApp": {
+      "properties": {
+        "label": {
+          "type": "string"
+        },
+        "launchable": {
+          "type": "boolean"
+        },
+        "package": {
+          "type": "string"
+        },
+        "versionCode": {
+          "type": "integer"
+        },
+        "versionName": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "package",
+        "launchable"
       ],
       "type": "object"
     },

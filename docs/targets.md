@@ -455,10 +455,12 @@ So read a simulator's size from its screenshot or the app, not from `wm`.
 
 ### Calls that differ on apksim
 
-- **Launch.** `POST /api/input` with `{"action":"launch"}` needs an
-  `activity` as well as the `package`. Loupe starts it with
-  `am start -n <package>/<activity>`, so the result names the component and
-  has no pid. A launch with only a package answers 501.
+- **Launch.** `POST /api/input` with `{"action":"launch"}` starts the app
+  with `am start -n <package>/<activity>`, so the result names the component
+  and has no pid. With only a package, Loupe reads the activity from the
+  sandbox's `data/system/packages.json` (the MAIN LAUNCHER activity, else the
+  first MAIN one), because `cmd package resolve-activity` does not work on
+  apksim.
 
   The first launch after a boot goes through adb, which starts the engine.
   While the engine runs, a launch goes over the engine's control connection.
@@ -473,6 +475,10 @@ So read a simulator's size from its screenshot or the app, not from `wm`.
   simulator, the engine does not accept on its control socket within 5 s, or
   an earlier adb launch ended without `am`'s answer and no engine shows yet.
   Shutting the simulator down and booting it again clears all three.
+- **Apps.** `GET /api/apps` lists the installed apps from the same
+  `packages.json`, running or stopped. `GET /api/app` names the shown
+  window's activity, and answers `{"package":"","activity":""}` while the
+  simulator runs with no app started.
 - **Logcat.** `GET /api/logcat` returns a dump of the engine's log buffer,
   read over the engine's control connection: the last 500 lines by default,
   at most 20000 with `lines`. `since`, `tag` and `text` filter on the host
