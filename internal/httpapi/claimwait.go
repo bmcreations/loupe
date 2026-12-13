@@ -106,12 +106,14 @@ func (b *claimBook) prune(id string) {
 
 // grantWaiters gives each free target with a waiter to the first in line
 // still waiting, and reports whether it granted any. A hands-off target goes
-// to nobody. Called with mu held and the files locked, from update.
+// to nobody, and one a server is stopping (reserveStop) to nobody until the
+// stop ends: its waiters keep their places. Called with mu held and the files
+// locked, from update.
 func (b *claimBook) grantWaiters() bool {
 	granted := false
 	for id := range b.queues {
 		b.prune(id)
-		if b.claims[id] != nil || b.handsOff[id] {
+		if b.claims[id] != nil || b.handsOff[id] || b.stoppingNow(id) {
 			continue
 		}
 		line := b.queues[id]
@@ -121,7 +123,7 @@ func (b *claimBook) grantWaiters() bool {
 		}
 		q := line[i]
 		now := b.now()
-		c := &claim{agent: q.agent, session: q.session, link: q.link, since: now, seen: now, via: b.self, provisional: true, token: b.newToken()}
+		c := &claim{agent: q.agent, session: q.session, link: q.link, since: now, seen: now, via: b.self}
 		b.claims[id] = c
 		delete(b.lapsed, lapseKey{id, c.key()})
 		b.queues[id] = slices.Delete(line, i, i+1)
@@ -130,9 +132,7 @@ func (b *claimBook) grantWaiters() bool {
 		}
 		b.trace(map[string]any{"action": "claimGranted", "target": id, "agent": q.agent, "session": q.session, "waitedMs": now.Sub(q.since).Milliseconds(), "after": b.freed[id]})
 		delete(b.freed, id)
-		got := b.info(id, c)
-		got.fresh = true
-		q.done <- waitEnd{got: got}
+		q.done <- waitEnd{got: b.info(id, c)}
 		granted = true
 	}
 	return granted

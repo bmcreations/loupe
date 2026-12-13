@@ -22,3 +22,7 @@ func tryLockFile(f *os.File) (bool, error) {
 func unlockFile(f *os.File) error {
 	return windows.UnlockFileEx(windows.Handle(f.Fd()), 0, 1, 0, new(windows.Overlapped))
 }
+
+// pidAlive reports every process as alive: a stop reservation left by a
+// server that died ends at its Until instead.
+func pidAlive(pid int) bool { return true }

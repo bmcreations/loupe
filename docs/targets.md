@@ -102,7 +102,8 @@ that is paused. A claim lapses 10 minutes after its holder's last call.
   is shut down without a resume. The next open boots from `loupe-warm`, so
   whatever changed since the boot is gone unless `emulatorKeepState` is on.
 - A Shut Down from the picker during an idle shutdown answers 409 `busy`, and
-  so does a new claim (`POST /api/claims`); claim again once it has ended. An
+  so does a new claim (`POST /api/claims`) through any loupe server on the
+  Mac; claim again once it has ended. An
   open while the idle shutdown runs is refused instead of booting into it.
 - An attached emulator that adb lists as `offline`, `authorizing` or
   `unauthorized` is neither paused nor shut down here, unless loupe had
