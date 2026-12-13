@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"sync"
 	"time"
 )
 
@@ -16,14 +15,12 @@ import (
 // and a caller that gives up leaves it running for the next caller to join.
 // Stop, Delete and turning apksim off still cancel it through Boot's cancel.
 
+// apksimBootFlight is one detached boot, held in ApksimProcess.bootFlight
+// while it runs.
 type apksimBootFlight struct {
 	done chan struct{}
-	err  error
+	err  error // read after done is closed
 }
-
-// apksimBoots holds the detached boot in flight per process. It lives here
-// rather than on ApksimProcess so the process code stays as it is.
-var apksimBoots sync.Map // *ApksimProcess → *apksimBootFlight
 
 // bootDetached boots p and returns once adb lists its serial as a device (see
 // waitReady). While the engine pack is missing, the boot runs detached from
@@ -39,19 +36,23 @@ func (p *ApksimProcess) bootDetached(ctx context.Context, booted func()) error {
 		}
 		return err
 	}
-	f := &apksimBootFlight{done: make(chan struct{})}
-	if v, loaded := apksimBoots.LoadOrStore(p, f); loaded {
-		f = v.(*apksimBootFlight)
-	} else {
+	p.mu.Lock()
+	f := p.bootFlight
+	if f == nil {
+		f = &apksimBootFlight{done: make(chan struct{})}
+		p.bootFlight = f
 		go func() {
 			f.err = p.bootReady(context.WithoutCancel(ctx))
-			apksimBoots.CompareAndDelete(p, f)
+			p.mu.Lock()
+			p.bootFlight = nil
+			p.mu.Unlock()
 			close(f.done)
 			if f.err == nil && booted != nil {
 				booted()
 			}
 		}()
 	}
+	p.mu.Unlock()
 	select {
 	case <-f.done:
 		return f.err
@@ -65,8 +66,9 @@ func (p *ApksimProcess) bootDetached(ctx context.Context, booted func()) error {
 
 // apksimBootInFlight reports whether a detached boot of p is running.
 func apksimBootInFlight(p *ApksimProcess) bool {
-	_, ok := apksimBoots.Load(p)
-	return ok
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.bootFlight != nil
 }
 
 // adbd prints its listening line before adb has connected to it: on the wear

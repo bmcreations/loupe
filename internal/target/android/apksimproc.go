@@ -229,6 +229,7 @@ type ApksimProcess struct {
 
 	mu         sync.Mutex
 	bootCancel context.CancelCauseFunc // set while Boot runs
+	bootFlight *apksimBootFlight       // the detached first boot, while it runs
 	run        *apksimRun
 	serial     string
 	adb        DeviceInfo
