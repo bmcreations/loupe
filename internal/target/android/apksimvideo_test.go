@@ -587,6 +587,9 @@ func TestApksimRealFrameCheckMotion(t *testing.T) {
 		{"still corruption", "100x200:000000:10:ffffff", stillScreen, "differ", false, ""},
 		{"other size while moving", "100x150:000000", movingScreen, "100x150", false, ""},
 		{"match after motion", "100x200:000000,100x200:000000,100x200:000000:10:ffffff", movingScreen, "", true, "passed for pack /packs/1/apksim on attempt 3"},
+		// The screen rotates after the first screenshot, then animates at the
+		// new size: everything moved, so nothing is decided.
+		{"screen resized, then moving", "100x150:000000", "100x200:000000,100x150:ffffff,100x150:ff0000", "", false, "the screen moved"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f, v, cfg := newApksimVideoTest(t)

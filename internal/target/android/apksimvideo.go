@@ -606,8 +606,8 @@ func (v *ApksimVideo) realFrameCheck(ctx context.Context, dir, packDir string, s
 		switch {
 		case !haveShots:
 			moved, haveShots = make(apksimMask, (screen.w*screen.h+63)/64), true
-		case !screen.sameSize(prev):
-			resized = true
+		case resized || !screen.sameSize(prev):
+			resized = true // moved no longer fits every screenshot
 		default:
 			d, _ := apksimDiff(prev, screen)
 			for k := range moved {
