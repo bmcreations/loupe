@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image/png"
 	"io"
 	"log"
 	"math"
@@ -114,11 +115,12 @@ type ApksimVideo struct {
 	filesErr error
 	caps     map[string]bool
 	noVideo  map[string]string // pack path → why
+	verified map[string]bool   // packs whose picture matched a screenshot
 }
 
 // NewApksimVideo returns video state with no check run yet.
 func NewApksimVideo() *ApksimVideo {
-	return &ApksimVideo{noVideo: map[string]string{}}
+	return &ApksimVideo{noVideo: map[string]string{}, verified: map[string]bool{}}
 }
 
 // CheckFiles runs the files check: both files exist, `-caps` answers and
@@ -395,38 +397,169 @@ func sleepCtx(ctx context.Context, d time.Duration) {
 	}
 }
 
-// loadCheck is the load check, run once the engine is up: within
-// apksimLoadBound of engineAt, -health must find a ring with a live engine
-// behind it. The engine, and so the ring, starts with the first app, not with
-// the listening line. A ring is this boot's because the runtime removed any
-// earlier one first. The first frame, if one is there by then, also takes the
-// size check.
-func (v *ApksimVideo) loadCheck(ctx context.Context, dir, packDir string, p ApksimProfile, engineAt time.Time) {
+// loadCheck is the load check and the size half of the real-frame check, run
+// once the engine is up. Within apksimLoadBound of engineAt, -health must find
+// a ring with a live engine behind it. The engine, and so the ring, starts
+// with the first app, not with the listening line. A ring is this boot's
+// because the runtime removed any earlier one first. It then waits for the
+// boot's first frame, however late, and checks its size. It reports whether
+// that frame came and has the profile's size; a failure turns video off for
+// the pack, and so does a failure another check recorded meanwhile.
+func (v *ApksimVideo) loadCheck(ctx context.Context, dir, packDir string, p ApksimProfile, engineAt time.Time) bool {
 	enc, _, _ := v.paths()
 	if enc == "" {
-		return
+		return false
 	}
+	var wait time.Duration
 	for {
-		h, err := apksimHealth(ctx, enc, dir, 0)
+		asked := time.Now()
+		h, err := apksimHealth(ctx, enc, dir, wait)
 		if ctx.Err() != nil {
-			return
+			return false
 		}
 		if err != nil {
 			log.Printf("apksim: load check on %s: %v", dir, err)
-			return
+			return false
 		}
 		verdict, why := apksimJudge(h, p, engineAt, time.Now())
 		switch verdict {
 		case apksimFail:
 			v.MarkNoVideo(packDir, why)
-			return
+			return false
 		case apksimUnknown:
 			log.Printf("apksim: load check on %s: %s", dir, why)
-			return
-		case apksimFrame, apksimEmpty, apksimGone:
-			return // a gone engine is its own exit's business
+			return false
+		case apksimGone:
+			return false // a gone engine is its own exit's business
+		case apksimFrame:
+			return true
+		case apksimEmpty:
+			wait = apksimHealthWait // the load check passed; wait for the first frame
+		case apksimWait:
+			wait = 0
 		}
-		sleepCtx(ctx, 100*time.Millisecond)
+		if v.NoVideo(packDir) != "" {
+			return false
+		}
+		if time.Since(asked) < 50*time.Millisecond {
+			sleepCtx(ctx, 100*time.Millisecond)
+		}
+	}
+}
+
+// The full real-frame check: up to apksimRealFrameTries compares of the
+// ring's newest frame with the engine's screenshot, passing when at least
+// apksimRealFrameMatch of the pixels are equal.
+const (
+	apksimRealFrameTries = 3
+	apksimRealFrameMatch = 0.99
+)
+
+// apksimSnapshotWait is the -wait a -snapshot call passes.
+var apksimSnapshotWait = 2 * time.Second
+
+// apksimSnapshot runs `-snapshot -ring dir -wait`, the ring's newest frame as
+// a PNG.
+func apksimSnapshot(ctx context.Context, enc, dir string, wait time.Duration) ([]byte, error) {
+	cctx, cancel := context.WithTimeout(ctx, wait+5*time.Second)
+	defer cancel()
+	var stdout, stderr bytes.Buffer
+	cmd := exec.CommandContext(cctx, enc, "-snapshot", "-ring", dir, "-wait", strconv.FormatInt(wait.Milliseconds(), 10))
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if err := cmd.Run(); err != nil {
+		return nil, fmt.Errorf("%s -snapshot: %w%s", enc, err, encErrorSuffix(stderr.Bytes()))
+	}
+	if !bytes.HasPrefix(stdout.Bytes(), target.PNGMagic) {
+		return nil, fmt.Errorf("%s -snapshot: output is not a PNG", enc)
+	}
+	return stdout.Bytes(), nil
+}
+
+// apksimSamePicture compares a ring frame with a screenshot, both PNG. It
+// reports whether they match and, when they do not, how they differ. An error
+// means a picture could not be read, which decides nothing.
+func apksimSamePicture(ring, shot []byte) (bool, string, error) {
+	a, err := png.Decode(bytes.NewReader(ring))
+	if err != nil {
+		return false, "", fmt.Errorf("ring frame: %w", err)
+	}
+	b, err := png.Decode(bytes.NewReader(shot))
+	if err != nil {
+		return false, "", fmt.Errorf("screenshot: %w", err)
+	}
+	ab, bb := a.Bounds(), b.Bounds()
+	if ab.Dx() != bb.Dx() || ab.Dy() != bb.Dy() {
+		return false, fmt.Sprintf("ring frame is %dx%d, screenshot is %dx%d", ab.Dx(), ab.Dy(), bb.Dx(), bb.Dy()), nil
+	}
+	total := ab.Dx() * ab.Dy()
+	if total == 0 {
+		return false, "", errors.New("empty picture")
+	}
+	equal := 0
+	for y := 0; y < ab.Dy(); y++ {
+		for x := 0; x < ab.Dx(); x++ {
+			r1, g1, b1, _ := a.At(ab.Min.X+x, ab.Min.Y+y).RGBA()
+			r2, g2, b2, _ := b.At(bb.Min.X+x, bb.Min.Y+y).RGBA()
+			if r1>>8 == r2>>8 && g1>>8 == g2>>8 && b1>>8 == b2>>8 {
+				equal++
+			}
+		}
+	}
+	if float64(equal) >= apksimRealFrameMatch*float64(total) {
+		return true, "", nil
+	}
+	return false, fmt.Sprintf("%.1f%% of pixels differ from the screenshot", 100*float64(total-equal)/float64(total)), nil
+}
+
+// realFrameCheck is the full real-frame check, run on the first frame after
+// the pack changes and before a stream holds the ring: the ring's newest
+// frame must match the engine's screenshot. shot takes that screenshot. A
+// match is remembered for the pack, for as long as loupe runs. Video turns
+// off for the pack only when every try compared two pictures and found them
+// different; a try that could not get or read a picture decides nothing, and
+// the next first frame tries again. It does nothing without a helper that
+// has -snapshot.
+func (v *ApksimVideo) realFrameCheck(ctx context.Context, dir, packDir string, shot func(context.Context) ([]byte, error)) {
+	enc, _, caps := v.paths()
+	if enc == "" || packDir == "" || shot == nil || !caps["snapshot"] {
+		return
+	}
+	v.mu.Lock()
+	done := v.verified[packDir]
+	v.mu.Unlock()
+	if done || v.NoVideo(packDir) != "" {
+		return
+	}
+	differ, last := 0, ""
+	for i := 0; i < apksimRealFrameTries && ctx.Err() == nil; i++ {
+		ring, err := apksimSnapshot(ctx, enc, dir, apksimSnapshotWait)
+		if err != nil {
+			last = err.Error()
+			continue
+		}
+		screen, err := shot(ctx)
+		if err != nil {
+			last = "screenshot: " + err.Error()
+			continue
+		}
+		same, why, err := apksimSamePicture(ring, screen)
+		switch {
+		case err != nil:
+			last = err.Error()
+		case same:
+			v.mu.Lock()
+			v.verified[packDir] = true
+			v.mu.Unlock()
+			return
+		default:
+			differ++
+			last = why
+		}
+	}
+	if differ == apksimRealFrameTries {
+		v.MarkNoVideo(packDir, "real frame check: "+last)
+	} else if ctx.Err() == nil {
+		log.Printf("apksim: real frame check on %s decided nothing: %s", dir, last)
 	}
 }
 
@@ -449,6 +582,9 @@ type ApksimStreamConfig struct {
 	// up yet. The load bound counts from then. Nil counts as up when Open is
 	// called.
 	EngineUp func() time.Time
+	// BeforeStart runs once the ring holds a frame, before the stream helper
+	// starts, for the real-frame check. Nil skips it.
+	BeforeStart func(context.Context)
 }
 
 // ApksimVideoStream is a simulator's H.264 picture from loupe-apksim-enc.
@@ -546,6 +682,13 @@ ask:
 		}
 		if time.Since(asked) < 50*time.Millisecond {
 			sleepCtx(ctx, 100*time.Millisecond)
+		}
+	}
+
+	if cfg.BeforeStart != nil {
+		cfg.BeforeStart(ctx)
+		if why := v.NoVideo(cfg.PackDir); why != "" {
+			return nil, apksimNoVideoErr(cfg.PackDir, why)
 		}
 	}
 

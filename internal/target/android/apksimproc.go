@@ -570,7 +570,34 @@ func (p *ApksimProcess) watchEngine(ctx context.Context, run *apksimRun) {
 	if videoErr != nil {
 		return
 	}
-	p.rt.cfg.Video.loadCheck(ctx, dir, packDir, profile, engineAt)
+	if !p.rt.cfg.Video.loadCheck(ctx, dir, packDir, profile, engineAt) {
+		return
+	}
+	// The boot's first frame came at the profile's size. A new pack also takes
+	// the full real-frame check now, unless a stream open holds videoMu: that
+	// open runs the check before it starts its helper.
+	if !p.videoMu.TryLock() {
+		return
+	}
+	defer p.videoMu.Unlock()
+	p.checkRealFrame(ctx, run)
+}
+
+// checkRealFrame runs the full real-frame check for run's pack while no
+// stream holds the ring, which -snapshot needs to itself. The screenshot
+// comes from the engine over run's control connection. Called with videoMu
+// held.
+func (p *ApksimProcess) checkRealFrame(ctx context.Context, run *apksimRun) {
+	p.mu.Lock()
+	if p.run != run || run.stream != nil || run.ctl == nil {
+		p.mu.Unlock()
+		return
+	}
+	dir, packDir, ctl := run.dir, run.packDir, run.ctl
+	p.mu.Unlock()
+	p.rt.cfg.Video.realFrameCheck(ctx, dir, packDir, func(ctx context.Context) ([]byte, error) {
+		return ctl.Do(ctx, "screenshot")
+	})
 }
 
 // engineUp is when run's engine first accepted on its socket, zero before.
@@ -893,7 +920,8 @@ func (p *ApksimProcess) OpenVideo(ctx context.Context, opts target.Options, fore
 	s, err := p.rt.cfg.Video.OpenApksimStream(ctx, ApksimStreamConfig{
 		Dir: dir, PackDir: packDir, Profile: profile, Name: p.name,
 		Foreground: foreground, OnError: p.setLastError,
-		EngineUp: func() time.Time { return p.engineUp(run) },
+		EngineUp:    func() time.Time { return p.engineUp(run) },
+		BeforeStart: func(ctx context.Context) { p.checkRealFrame(ctx, run) },
 	}, opts)
 	if err != nil {
 		return nil, err

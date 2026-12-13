@@ -366,14 +366,19 @@ func TestApksimLoadCheck(t *testing.T) {
 	for _, tc := range []struct {
 		health  string
 		noVideo string // a substring, "" for video still on
+		frame   bool   // loadCheck reports a first frame of the right size
 	}{
-		{"frames:1080x2400", ""},
-		{"frames:1080x1920", "1080x1920"},
-		{"no_frames", ""},
-		{"producer_gone", ""},
-		{"no_ring,no_ring,frames:1080x2400", ""},
-		{"no_ring", "no ring"},
-		{"bad_dir", "not 0700"},
+		{"frames:1080x2400", "", true},
+		{"frames:1080x1920", "1080x1920", false},
+		// An empty ring is a pass for the load check; the size check still
+		// waits for the first frame, however late it comes.
+		{"no_frames", "", false},
+		{"no_frames,no_frames,frames:1080x2400", "", true},
+		{"no_frames,no_frames,frames:1080x1920", "1080x1920", false},
+		{"producer_gone", "", false},
+		{"no_ring,no_ring,frames:1080x2400", "", true},
+		{"no_ring", "no ring", false},
+		{"bad_dir", "not 0700", false},
 	} {
 		t.Run(tc.health, func(t *testing.T) {
 			_, v, _ := newApksimVideoTest(t)
@@ -381,12 +386,84 @@ func TestApksimLoadCheck(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Setenv("LOUPE_APKSIM_FAKE_HEALTH", tc.health)
-			v.loadCheck(context.Background(), t.TempDir(), "/pack", p, time.Now())
+			ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+			defer cancel()
+			frame := v.loadCheck(ctx, t.TempDir(), "/pack", p, time.Now())
 			got := v.NoVideo("/pack")
 			if tc.noVideo == "" && got != "" || tc.noVideo != "" && !strings.Contains(got, tc.noVideo) {
 				t.Errorf("NoVideo = %q, want %q", got, tc.noVideo)
 			}
+			if frame != tc.frame {
+				t.Errorf("loadCheck = %v, want %v", frame, tc.frame)
+			}
 		})
+	}
+}
+
+// shotOf is an engine screenshot that answers with fakePNG(spec).
+func shotOf(spec string) func(context.Context) ([]byte, error) {
+	return func(context.Context) ([]byte, error) { return fakePNG(spec), nil }
+}
+
+func TestApksimRealFrameCheck(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		snapshot  string // LOUPE_APKSIM_FAKE_SNAPSHOT, "" for no snapshot cap
+		shot      string
+		noVideo   string // a substring, "" for video still on
+		snapshots int    // -snapshot calls in the check
+		verified  bool   // a second check skips the compare
+	}{
+		{"same picture", "100x200:000000:20:ffffff", "100x200:000000:20:ffffff", "", 1, true},
+		{"under 1% differs", "100x200:000000:1:ffffff", "100x200:000000", "", 1, true},
+		{"over 1% differs", "100x200:000000:5:ffffff", "100x200:000000", "differ", 3, false},
+		{"wrong picture", "100x200:000000", "100x200:ff0000", "differ", 3, false},
+		{"other size", "100x200:000000", "100x150:000000", "100x150", 3, false},
+		{"screen changed once", "100x200:ffffff,100x200:000000", "100x200:000000", "", 2, true},
+		{"no frame to compare", "exit4", "100x200:000000", "", 3, false},
+		{"helper without snapshot", "", "100x200:ff0000", "", 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, v, cfg := newApksimVideoTest(t)
+			if tc.snapshot != "" {
+				t.Setenv("LOUPE_APKSIM_FAKE_SNAPSHOT", tc.snapshot)
+			}
+			if err := v.CheckFiles(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			v.realFrameCheck(context.Background(), cfg.Dir, cfg.PackDir, shotOf(tc.shot))
+			got := v.NoVideo(cfg.PackDir)
+			if tc.noVideo == "" && got != "" || tc.noVideo != "" && !strings.Contains(got, tc.noVideo) {
+				t.Errorf("NoVideo = %q, want %q", got, tc.noVideo)
+			}
+			if n := f.count("enc.log", "snapshot"); n != tc.snapshots {
+				t.Errorf("%d snapshots, want %d", n, tc.snapshots)
+			}
+			if tc.noVideo != "" {
+				return
+			}
+			before := f.count("enc.log", "snapshot")
+			v.realFrameCheck(context.Background(), cfg.Dir, cfg.PackDir, shotOf(tc.shot))
+			again := f.count("enc.log", "snapshot") > before
+			if tc.verified && again {
+				t.Error("a verified pack was compared again")
+			}
+			if !tc.verified && tc.snapshots > 0 && !again {
+				t.Error("an unverified pack was not compared again")
+			}
+		})
+	}
+}
+
+func TestApksimOpenStopsWhenBeforeStartTurnsVideoOff(t *testing.T) {
+	f, v, cfg := newApksimVideoTest(t)
+	cfg.BeforeStart = func(context.Context) { v.MarkNoVideo(cfg.PackDir, "real frame check: pictures differ") }
+	_, err := v.OpenApksimStream(context.Background(), cfg, target.Options{})
+	if !errors.Is(err, ErrApksimNoVideo) || !strings.Contains(err.Error(), "pictures differ") {
+		t.Fatalf("Open = %v, want the real frame check's failure", err)
+	}
+	if n := f.count("enc.log", "stream"); n != 0 {
+		t.Errorf("%d stream helpers started after the check failed", n)
 	}
 }
 

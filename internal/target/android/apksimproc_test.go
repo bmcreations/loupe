@@ -652,6 +652,48 @@ func TestApksimAdoptRemovesStaleSocket(t *testing.T) {
 	}
 }
 
+func TestApksimOpenVideoComparesANewPacksPicture(t *testing.T) {
+	t.Setenv("LOUPE_APKSIM_FAKE_SNAPSHOT", "100x200:000000")
+	t.Setenv("LOUPE_APKSIM_FAKE_SCREENSHOT", "100x200:ff0000")
+	e := newApksimTestEnv(t, "listen")
+	p := e.rt.Process("phone")
+	if err := p.Boot(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	killOnCleanup(t, e.f.cliRecord(t).PID)
+	_, err := p.OpenVideo(context.Background(), target.Options{}, nil)
+	if !errors.Is(err, ErrApksimNoVideo) || !strings.Contains(err.Error(), "differ") {
+		t.Fatalf("OpenVideo = %v, want the real frame check's failure", err)
+	}
+	if n := e.f.count("enc.log", "stream"); n != 0 {
+		t.Errorf("%d stream helpers started on a pack whose picture is wrong", n)
+	}
+	if n := e.f.count("enc.log", "snapshot"); n != 3 {
+		t.Errorf("%d snapshots, want 3 tries", n)
+	}
+}
+
+func TestApksimOpenVideoComparesAPackOnce(t *testing.T) {
+	t.Setenv("LOUPE_APKSIM_FAKE_SNAPSHOT", "100x200:000000")
+	t.Setenv("LOUPE_APKSIM_FAKE_SCREENSHOT", "100x200:000000")
+	e := newApksimTestEnv(t, "listen")
+	p := e.rt.Process("phone")
+	if err := p.Boot(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	killOnCleanup(t, e.f.cliRecord(t).PID)
+	for i := 0; i < 2; i++ {
+		s, err := p.OpenVideo(context.Background(), target.Options{}, nil)
+		if err != nil {
+			t.Fatalf("OpenVideo %d = %v", i, err)
+		}
+		_ = s.Close()
+	}
+	if n := e.f.count("enc.log", "snapshot"); n != 1 {
+		t.Errorf("%d snapshots, want 1 for the pack", n)
+	}
+}
+
 func TestApksimDeleteStopsAndRemoves(t *testing.T) {
 	e := newApksimTestEnv(t, "listen")
 	p := e.rt.Process("phone")
