@@ -6668,6 +6668,12 @@
         "lastError": {
           "type": "string"
         },
+        "limitations": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "os": {
           "type": "string"
         },
@@ -6676,6 +6682,9 @@
         },
         "paused": {
           "type": "boolean"
+        },
+        "profile": {
+          "type": "string"
         },
         "reason": {
           "type": "string"

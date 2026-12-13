@@ -325,8 +325,9 @@ func apksimEnv(base []string, capLib, config string) []string {
 // Boot starts the simulator and returns once adbd prints its listening line
 // with the serial loupe reserved. An engine for this instance that loupe lost
 // track of is adopted instead of started twice. Boot returns nil at once when
-// the simulator already runs.
-func (p *ApksimProcess) Boot(ctx context.Context) error {
+// the simulator already runs. A boot that fails on its own, not because ctx
+// ended or Stop cancelled it, leaves its error as Status's LastError.
+func (p *ApksimProcess) Boot(ctx context.Context) (err error) {
 	p.opMu.Lock()
 	defer p.opMu.Unlock()
 	if p.current() != nil {
@@ -337,12 +338,25 @@ func (p *ApksimProcess) Boot(ctx context.Context) error {
 	ctx, cancelBoot := context.WithCancelCause(ctx)
 	p.mu.Lock()
 	p.bootCancel = cancelBoot
+	p.lastErr = ""
 	p.mu.Unlock()
 	defer func() {
 		p.mu.Lock()
 		p.bootCancel = nil
 		p.mu.Unlock()
 		cancelBoot(nil)
+	}()
+	// Runs before the cancel above. A process that started and exited has
+	// already recorded its own cause.
+	defer func() {
+		if err == nil || context.Cause(ctx) != nil {
+			return
+		}
+		p.mu.Lock()
+		if p.lastErr == "" {
+			p.lastErr = err.Error()
+		}
+		p.mu.Unlock()
 	}()
 	cfg := p.rt.cfg
 	sim, err := cfg.Store.Get(p.name)

@@ -823,6 +823,13 @@ type TargetInfo struct {
 	Kind   string `json:"kind"`
 	Label  string `json:"label"`
 	Active bool   `json:"active"`
+	// Profile is the device profile an apksim simulator was created with,
+	// such as phone or tablet. Omitted for every other kind.
+	Profile string `json:"profile,omitempty"`
+	// Limitations lists what an agent cannot do on this target, as fixed
+	// codes it can read before claiming it (an apksim simulator has no long
+	// press or pinch, for one). Omitted when there are none.
+	Limitations []string `json:"limitations,omitempty"`
 	// BootsOnOpen is true for a registered AVD that ensureBooted has never
 	// seen attached, so opening it will boot the emulator rather than join
 	// something already running. Omitted (rather than false) for every target
@@ -937,6 +944,14 @@ func (m *Manager) targetRows(ctx context.Context, withPeers bool) []TargetInfo {
 		}
 		if e, ok := t.(*android.Emulator); ok {
 			info.Serial = e.Serial()
+		}
+		if a, ok := t.(*android.APKSim); ok {
+			info.Profile = a.Profile()
+			info.Limitations = a.Limitations()
+			info.Serial = a.Serial()
+			if info.LastError == "" {
+				info.LastError = a.LastError()
+			}
 		}
 		out = append(out, info)
 	}
@@ -1113,7 +1128,7 @@ func kindRank(k string) int {
 		return 0
 	case target.KindIOSDevice:
 		return 1
-	case target.KindEmulator:
+	case target.KindEmulator, target.KindAPKSim:
 		return 2
 	case target.KindSimulator:
 		return 3
