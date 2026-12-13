@@ -1,7 +1,6 @@
 package httpapi
 
 import (
-	"encoding/json"
 	"io"
 	"net/http"
 	"sync"
@@ -203,8 +202,9 @@ func (s *ConfigStore) put(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: err.Error()})
 		return
 	}
-	inForce := s.inForce(next)
-	if err := config.SimulatorIdle(inForce.SimulatorPauseSec, inForce.SimulatorShutdownSec); err != nil {
+	applied := next
+	applied.SimulatorPauseSec, applied.SimulatorShutdownSec = s.simulatorIdleInForce(next)
+	if err := config.SimulatorIdle(applied.SimulatorPauseSec, applied.SimulatorShutdownSec); err != nil {
 		s.mu.Unlock()
 		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: "with the flags in force: " + err.Error()})
 		return
@@ -217,7 +217,7 @@ func (s *ConfigStore) put(w http.ResponseWriter, r *http.Request) {
 	s.cur = next
 	s.mu.Unlock()
 
-	s.apply(inForce)
+	s.apply(applied)
 
 	applies := map[string]config.Apply{}
 	for _, f := range config.Fields() {
@@ -247,25 +247,20 @@ func (s *ConfigStore) put(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
-// inForce is c with each flag-pinned field set to the flag's value, which is
-// what the process runs with whatever the file says.
-func (s *ConfigStore) inForce(c config.Config) config.Config {
-	if len(s.pinned) == 0 {
-		return c
+// simulatorIdleInForce is the simulator pause and shutdown the process runs
+// with after c is saved: a timer a flag pins keeps the flag's value whatever
+// the file says. The two are checked as a pair, so a PUT cannot set a pause
+// at or past a pinned shutdown, and applied as that pair. Every other field
+// is applied as written.
+func (s *ConfigStore) simulatorIdleInForce(c config.Config) (pause, shutdown int) {
+	pause, shutdown = c.SimulatorPauseSec, c.SimulatorShutdownSec
+	if s.pinned["simulatorPauseSec"] {
+		pause = s.startup.SimulatorPauseSec
 	}
-	m, flags := c.Values(), s.startup.Values()
-	for name := range s.pinned {
-		if v, ok := flags[name]; ok {
-			m[name] = v
-		}
+	if s.pinned["simulatorShutdownSec"] {
+		shutdown = s.startup.SimulatorShutdownSec
 	}
-	// A fresh value, not a copy of c: decoding into a copy would write
-	// through any pointer field it shares with c.
-	var out config.Config
-	if b, err := json.Marshal(m); err != nil || json.Unmarshal(b, &out) != nil {
-		return c
-	}
-	return out
+	return pause, shutdown
 }
 
 // SetConfig attaches a settings store. Without one, /api/config answers 404
