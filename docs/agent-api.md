@@ -663,7 +663,8 @@ Where a pull may read depends on the target:
   a file: an entry the app can't read, one swapped or removed during the
   pull, and one with a newline in its name are left out. A file that
   changes size while it is read is cut or padded with zeros to the size it
-  had when it was opened. A read through `run-as`
+  had when it was opened. An entry dated before 1970 or after the year
+  9999 is pulled with the date 1970-01-01. A read through `run-as`
   must resolve inside that app's data folder: a symlink in `files/` that
   points at `/sdcard` or another app's data answers 403, even where the
   shell user could read the target by its own path, or the app can't

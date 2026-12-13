@@ -21,7 +21,10 @@ import (
 // and read only if the kernel's name for that descriptor, readlink
 // /proc/self/fd/0 <&3, is exactly $R/<rel>; stat, cat and head use the same
 // descriptor. Each folder is entered with cd ./name in a subshell and walked
-// only if readlink /proc/self/cwd is exactly its expected path. A symlink
+// only if readlink /proc/self/cwd is exactly its expected path. Each compare
+// is "$(readlink X; echo .)" against "$expected$nl.": $(...) strips every
+// trailing newline, and without the . a kernel name "P<newline>" would
+// equal "P". A symlink
 // anywhere on the way, or an entry swapped, moved or deleted, changes that
 // name, and the entry is left out. pwd -P and the [ -f/-d/-L ] tests are
 // never the check: they only pick the branch, and mksh's pwd -P re-resolves
@@ -37,21 +40,21 @@ import (
 // The text ran on an API 36 and an API 29 emulator under run-as; change it
 // only with a device run on both.
 const walkScript = `exec 2>/dev/null
-cd -- "$R" && [ "$(readlink /proc/self/cwd)" = "$R" ] || exit 0
-if [ -n "$KSH_VERSION" ]; then p() { print -r -- "$1"; }; else p() { printf '%s\n' "$1"; }; fi
 nl=$(echo; echo .); nl=${nl%.}
+cd -- "$R" && [ "$(readlink /proc/self/cwd; echo .)" = "$R$nl." ] || exit 0
+if [ -n "$KSH_VERSION" ]; then p() { print -r -- "$1"; }; else p() { printf '%s\n' "$1"; }; fi
 w() {
   for f in ..?* .[!.]* *; do
     case $f in *"$nl"*) { [ -e "./$f" ] || [ -L "./$f" ]; } && p 'LOUPE_N='; continue;; esac
     if [ -L "./$f" ]; then p "LOUPE_L=$2$f"
     elif [ -d "./$f" ]; then
-      ( cd -- "./$f" && [ "$(readlink /proc/self/cwd)" = "$1/$f" ] || { p "LOUPE_X=$2$f"; exit 0; }
+      ( cd -- "./$f" && [ "$(readlink /proc/self/cwd; echo .)" = "$1/$f$nl." ] || { p "LOUPE_X=$2$f"; exit 0; }
         set -- "$1/$f" "$2$f"
         p "LOUPE_D=$(stat -c %Y .)|$2"; w "$1" "$2/"; p "LOUPE_E=$2" )
     elif [ -f "./$f" ]; then
       o=0
       { o=1
-        if [ "$(readlink /proc/self/fd/0 <&3)" = "$1/$f" ]; then
+        if [ "$(readlink /proc/self/fd/0 <&3; echo .)" = "$1/$f$nl." ]; then
           m=$(stat -L -c '%s %Y %F' /proc/self/fd/0 <&3); s=${m%% *}; r=${m#* }
           case ${r#* } in
           'regular file'|'regular empty file')
@@ -340,10 +343,25 @@ func splitSize(s string) (int64, string, bool) {
 	return int64(n), rest, true
 }
 
-// splitNum splits "<mtime>|rest", mtime in Unix seconds.
+// maxMtime is the last second of the year 9999, the latest mtime a walk
+// keeps.
+const maxMtime = 253402300799
+
+// splitNum splits "<mtime>|rest", mtime in Unix seconds: digits with an
+// optional leading -. An mtime before 1970 (an app can touch -d 1960 a
+// file) or past maxMtime, int64 overflow included, is dated 0 rather than
+// failing the pull; anything that is not a number is still a fault.
 func splitNum(s string) (time.Time, string, bool) {
-	n, rest, ok := splitSize(s)
-	return time.Unix(n, 0), rest, ok
+	num, rest, ok := strings.Cut(s, "|")
+	digits := strings.TrimPrefix(num, "-")
+	if !ok || digits == "" || strings.Trim(digits, "0123456789") != "" {
+		return time.Time{}, "", false
+	}
+	n, err := strconv.ParseInt(num, 10, 64)
+	if err != nil || n < 0 || n > maxMtime {
+		n = 0
+	}
+	return time.Unix(n, 0), rest, true
 }
 
 // skipEntry writes an entry CopySafeTar will skip and count.

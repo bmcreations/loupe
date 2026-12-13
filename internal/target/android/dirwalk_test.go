@@ -64,12 +64,13 @@ func TestDirWalkCommandText(t *testing.T) {
 	if n := strings.Count(cmd, real); n != 1 {
 		t.Errorf("root appears %d times; want once, through shellQuote", n)
 	}
-	for _, want := range []string{"readlink /proc/self/cwd", "readlink /proc/self/fd/0 <&3", "LOUPE_END="} {
+	for _, want := range []string{"readlink /proc/self/cwd; echo .)", "readlink /proc/self/fd/0 <&3; echo .)", `$nl."`, "LOUPE_END="} {
 		if !strings.Contains(cmd, want) {
 			t.Errorf("command lacks %q", want)
 		}
 	}
-	for _, bad := range []string{"tar -cf", "pwd -P", "cd ..", "#*|", "%%*|"} {
+	// A bare $(readlink ...) compare drops trailing newlines from the name.
+	for _, bad := range []string{"tar -cf", "pwd -P", "cd ..", "#*|", "%%*|", `/proc/self/cwd)"`, `<&3)"`} {
 		if strings.Contains(cmd, bad) {
 			t.Errorf("command holds %q", bad)
 		}
@@ -327,7 +328,11 @@ func TestWalkTarFaults(t *testing.T) {
 		{"non-numeric size", root + "LOUPE_F=x|1|a\n" + end},
 		{"negative size", root + "LOUPE_F=-1|1|a\nLOUPE_Z=0\n" + end},
 		{"signed size", root + "LOUPE_F=+1|1|a\nxLOUPE_Z=0\n" + end},
-		{"negative mtime", root + "LOUPE_D=-1|a\nLOUPE_E=a\n" + end},
+		{"non-numeric mtime", root + "LOUPE_D=x|a\nLOUPE_E=a\n" + end},
+		{"empty mtime", root + "LOUPE_D=|a\nLOUPE_E=a\n" + end},
+		{"bare minus mtime", root + "LOUPE_F=1|-|a\nxLOUPE_Z=0\n" + end},
+		{"signed mtime", root + "LOUPE_F=1|+1|a\nxLOUPE_Z=0\n" + end},
+		{"double minus mtime", root + "LOUPE_D=--1|a\nLOUPE_E=a\n" + end},
 		{"missing mtime", root + "LOUPE_F=1|a\nxLOUPE_Z=0\n" + end},
 		{"size past int64", root + "LOUPE_F=9223372036854775808|1|a\n" + end},
 		{"line over maxWalkLine", root + "LOUPE_L=" + strings.Repeat("a", maxWalkLine) + "\n" + end},
@@ -343,6 +348,40 @@ func TestWalkTarFaults(t *testing.T) {
 				t.Error("CopySafeTar accepted the archive")
 			}
 		})
+	}
+}
+
+// An mtime before 1970 or past maxMtime, int64 overflow included, is dated
+// 0 and the pull goes on; it is not a fault that loses the whole folder.
+func TestWalkTarClampsMtime(t *testing.T) {
+	stream := "LOUPE_D=-1|.\n" +
+		"LOUPE_F=1|-315619200|old\naLOUPE_Z=0\n" +
+		"LOUPE_F=1|253402300800|future\nbLOUPE_Z=0\n" +
+		"LOUPE_F=1|99999999999999999999|huge\ncLOUPE_Z=0\n" +
+		"LOUPE_F=1|-99999999999999999999|hugeneg\ndLOUPE_Z=0\n" +
+		"LOUPE_F=1|253402300799|last\neLOUPE_Z=0\n" +
+		"LOUPE_D=-0|sub\nLOUPE_E=sub\n" +
+		"LOUPE_END=\n"
+	_, got, err := copyWalk(t, stream)
+	if err != nil {
+		t.Fatalf("CopySafeTar: %v", err)
+	}
+	want := map[string]tarEntry{
+		"pkg/":        {tar.TypeDir, 0, ""},
+		"pkg/old":     {tar.TypeReg, 0, "a"},
+		"pkg/future":  {tar.TypeReg, 0, "b"},
+		"pkg/huge":    {tar.TypeReg, 0, "c"},
+		"pkg/hugeneg": {tar.TypeReg, 0, "d"},
+		"pkg/last":    {tar.TypeReg, maxMtime, "e"},
+		"pkg/sub/":    {tar.TypeDir, 0, ""},
+	}
+	for name, w := range want {
+		if g, ok := got[name]; !ok || g != w {
+			t.Errorf("%q = %+v, %v; want %+v", name, g, ok, w)
+		}
+	}
+	if len(got) != len(want) {
+		t.Errorf("got %d entries; want %d", len(got), len(want))
 	}
 }
 
@@ -422,23 +461,28 @@ func TestDirWalkRealShell(t *testing.T) {
 	write("new\nline", secret)
 	write("SWAPME-file", secret)
 	write("SWAPME-dir/inner", secret)
+	write("NLNAME-file", secret)
+	write("NLNAME-dir/inner", secret)
 	must(os.Symlink(filepath.Join(outside, "s"), filepath.Join(root, "filelink")))
 	must(os.Symlink(outside, filepath.Join(root, "dirlink")))
 	const lockedData = "LOCKED-BYTES"
 	write("locked", lockedData)
 	must(os.Chmod(filepath.Join(root, "locked"), 0))
-	skipped := 7 // backslash, newline, two links, two swaps, locked
+	skipped := 9 // backslash, newline, two links, two swaps, two newline-suffixed names, locked
 	asRoot := os.Geteuid() == 0
 	if asRoot {
 		files["locked"] = lockedData // root opens a mode-000 file
-		skipped = 6
+		skipped = 8
 	}
 
 	// readlink answers another path for SWAPME names, as if the entry was
-	// swapped for a link between the walker's test and its open or cd.
+	// swapped for a link between the walker's test and its open or cd. For
+	// NLNAME names it answers the path with a newline after it, as if the
+	// entry was swapped for a link to a sibling named "<name><newline>":
+	// $(readlink) alone strips that newline and would pass the check.
 	bin := t.TempDir()
 	writeStub(t, bin, "readlink", `out=$('`+realReadlink+`' "$@") || exit 1
-case $out in *SWAPME*) echo /elsewhere ;; *) printf '%s\n' "$out" ;; esac`)
+case $out in *SWAPME*) echo /elsewhere ;; *NLNAME*) printf '%s\n\n' "$out" ;; *) printf '%s\n' "$out" ;; esac`)
 
 	for _, shell := range listShells() {
 		t.Run(filepath.Base(shell), func(t *testing.T) {
@@ -474,7 +518,7 @@ case $out in *SWAPME*) echo /elsewhere ;; *) printf '%s\n' "$out" ;; esac`)
 			for _, l := range strings.Split(out, "\n") {
 				lines[l] = true
 			}
-			for _, want := range []string{"LOUPE_X=SWAPME-file", "LOUPE_X=SWAPME-dir", "LOUPE_L=filelink", "LOUPE_L=dirlink"} {
+			for _, want := range []string{"LOUPE_X=SWAPME-file", "LOUPE_X=SWAPME-dir", "LOUPE_X=NLNAME-file", "LOUPE_X=NLNAME-dir", "LOUPE_L=filelink", "LOUPE_L=dirlink"} {
 				if !lines[want] {
 					t.Errorf("no %q record in the stream:\n%q", want, out)
 				}
@@ -482,7 +526,7 @@ case $out in *SWAPME*) echo /elsewhere ;; *) printf '%s\n' "$out" ;; esac`)
 			if !asRoot && !lines["LOUPE_U=locked"] {
 				t.Errorf("no LOUPE_U=locked record in the stream:\n%q", out)
 			}
-			if strings.Contains(out, "|SWAPME-") || strings.Contains(out, "SWAPME-dir/") {
+			if strings.Contains(out, "|SWAPME-") || strings.Contains(out, "SWAPME-dir/") || strings.Contains(out, "|NLNAME-") || strings.Contains(out, "NLNAME-dir/") {
 				t.Errorf("a swapped entry was listed or entered:\n%q", out)
 			}
 		})
@@ -491,9 +535,24 @@ case $out in *SWAPME*) echo /elsewhere ;; *) printf '%s\n' "$out" ;; esac`)
 	// The root reached through a link fails its own check: no output.
 	link := filepath.Join(t.TempDir(), "root")
 	must(os.Symlink(root, link))
+	// So does a root whose kernel name has a newline after the expected one.
+	// Through the real readlink the same root walks, so the empty output is
+	// the newline's doing.
+	nlParent, err := filepath.EvalSymlinks(t.TempDir())
+	must(err)
+	nlRoot := filepath.Join(nlParent, "NLNAME-root")
+	must(os.Mkdir(nlRoot, 0o755))
+	must(os.WriteFile(filepath.Join(nlRoot, "s"), []byte(secret), 0o644))
+	noStubs := t.TempDir()
 	for _, shell := range listShells() {
+		if out := runWalk(t, shell, noStubs, nlRoot); !strings.Contains(out, "LOUPE_END=") {
+			t.Errorf("%s: NLNAME-root through the real readlink printed %q", shell, out)
+		}
 		if out := runWalk(t, shell, bin, link); out != "" {
 			t.Errorf("%s: root through a link printed %q", shell, out)
+		}
+		if out := runWalk(t, shell, bin, nlRoot); out != "" {
+			t.Errorf("%s: root with a newline-suffixed kernel name printed %q", shell, out)
 		}
 	}
 }
