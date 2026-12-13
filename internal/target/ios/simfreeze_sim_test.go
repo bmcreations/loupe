@@ -130,6 +130,28 @@ func TestHubReadNeitherWakesNorStamps(t *testing.T) {
 	}
 }
 
+// simcap's CoreDevice route starts dtuhidd inside the simulator, which raises
+// the hub flag for the rest of the boot, even after the helper exits. A flag
+// raised by this server's own helper must not block a freeze.
+func TestHubFlagFromOwnHelperDoesNotBlock(t *testing.T) {
+	newFakeProcs(t, twoSims()...)
+	a := answerSimctl(t, udidA, "1")
+	readyToFreeze(t, udidA, 100)
+	s := bootedSimulator(udidA)
+
+	s.input().viaHub.Store(false)
+	if froze, _ := s.FreezeIfIdle(context.Background(), time.Minute); froze {
+		t.Fatal("froze with the hub flag set and the helper on the legacy route")
+	}
+	s.input().viaHub.Store(true)
+	if froze, err := s.FreezeIfIdle(context.Background(), time.Minute); !froze || err != nil {
+		t.Fatalf("FreezeIfIdle with our helper on the CoreDevice route = %v, %v", froze, err)
+	}
+	if n := a.called("spawn " + udidA + " notifyutil -g " + hubFlag); n != 1 {
+		t.Errorf("hub reads = %d, want 1 (none once our helper took the CoreDevice route)", n)
+	}
+}
+
 func TestStopIfIdleThawsBeforeTheShutdown(t *testing.T) {
 	f := newFakeProcs(t, twoSims()...)
 	a := answerSimctl(t, udidA, "0")

@@ -840,9 +840,17 @@ func (s *Simulator) bootBusy() bool {
 
 // idleRules are the checks only a Simulator can make: Device Hub's flag,
 // read without waking or stamping.
+//
+// simcap's CoreDevice route starts dtuhidd inside the simulator, and dtuhidd
+// raises the flag for the rest of the boot, after the helper exits too. Once
+// this server's helper has taken that route, the flag is its own and says
+// nothing about Device Hub, as in checkHub, so it is not read.
 func (s *Simulator) idleRules(idle time.Duration) freezeChecks {
 	udid := s.UDID()
 	return freezeChecks{idle: idle, hub: func(ctx context.Context) (bool, error) {
+		if s.input().viaHub.Load() {
+			return false, nil
+		}
 		out, err := simctlPeek(ctx, udid, "spawn", udid, "notifyutil", "-g", hubFlag)
 		if err != nil {
 			return false, err
