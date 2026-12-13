@@ -8,7 +8,9 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -264,7 +266,7 @@ func TestAPKSimLaunchWaitsForControl(t *testing.T) {
 	})
 }
 
-// TestAPKSimLaunchNoAdbRetry: an adb launch that ended without am's answer
+// TestAPKSimLaunchNoAdbRetry: an adb launch that failed without am refusing it
 // may still start an engine, and no engine shows yet. A second adb launch
 // would start another, so launches are refused until the simulator boots
 // again.
@@ -328,20 +330,86 @@ func TestAPKSimLaunchNoAdbRetry(t *testing.T) {
 		})
 	}
 
-	// am answered, so the launch is over and started nothing more.
-	t.Run("am refused the activity", func(t *testing.T) {
-		a, _ := newTestAPKSim(t, amReply)
-		log := withFakeADB(t, a, "Starting: Intent { cmp=com.example/.Nope }\nError type 3\n"+
-			"Error: Activity class {com.example/com.example.Nope} does not exist.\n", 1)
-		for i := 1; i <= 2; i++ {
-			if _, err := a.Launch(context.Background(), "com.example", ".Nope"); !errors.Is(err, ErrNoSuchActivity) {
-				t.Fatalf("launch %d = %v, want ErrNoSuchActivity", i, err)
+	// am's Error line is its answer, so the launch is over and started
+	// nothing more, whatever adb's exit says.
+	for _, exit := range []int{1, 0} {
+		t.Run("am refused the activity, exit "+strconv.Itoa(exit), func(t *testing.T) {
+			a, _ := newTestAPKSim(t, amReply)
+			log := withFakeADB(t, a, "Starting: Intent { cmp=com.example/.Nope }\nError type 3\n"+
+				"Error: Activity class {com.example/com.example.Nope} does not exist.\n", exit)
+			for i := 1; i <= 2; i++ {
+				if _, err := a.Launch(context.Background(), "com.example", ".Nope"); !errors.Is(err, ErrNoSuchActivity) {
+					t.Fatalf("launch %d = %v, want ErrNoSuchActivity", i, err)
+				}
 			}
-		}
-		if got := amStarts(t, log); len(got) != 2 {
-			t.Fatalf("adb am start ran %d times, want twice: %q", len(got), got)
-		}
-	})
+			if got := amStarts(t, log); len(got) != 2 {
+				t.Fatalf("adb am start ran %d times, want twice: %q", len(got), got)
+			}
+		})
+	}
+}
+
+// TestAPKSimAmbiguousFirstLaunch: an adb launch that printed no answer, or
+// only the Starting line before adb failed, may still be starting the
+// engine. A launch queued behind it finds no engine yet and is refused
+// instead of going to adb; once the engine shows, launches go over control.
+func TestAPKSimAmbiguousFirstLaunch(t *testing.T) {
+	for _, tc := range []struct {
+		name, out string
+		exit      int
+	}{
+		{"exit 0 with no output", "", 0},
+		{"Starting line, then adb failed", "Starting: Intent { cmp=com.example/.Main }\n", 1},
+		{"part of the Starting line, then adb failed", "Starting: Intent {", 255},
+		// Only an Error line is taken as am's refusal. An exception after
+		// the Starting line is not known to end what adbd started.
+		{"Starting line, then an exception", "Starting: Intent { cmp=com.example/.Main }\n" +
+			"java.lang.SecurityException: Permission Denial: starting Intent\n", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, srv := newTestAPKSim(t, amReply)
+			log := withFakeADB(t, a, tc.out, tc.exit)
+			gate := filepath.Join(t.TempDir(), "gate")
+			t.Setenv("FAKE_AM_GATE", gate)
+			var mu sync.Mutex
+			engines := []int(nil)
+			apksimEngineTable(t, a, func() ([]int, error) {
+				mu.Lock()
+				defer mu.Unlock()
+				return engines, nil
+			})
+
+			first := launchAsync(a, "com.example", ".Main")
+			waitFor(t, "the first adb am start", func() bool { return len(amStarts(t, log)) == 1 })
+			queued := launchAsync(a, "com.example", ".Still")
+			if err := os.WriteFile(gate, nil, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if o := <-first; o.err == nil || errors.Is(o.err, target.ErrNoControl) {
+				t.Fatalf("the ambiguous launch = %+v, %v, want a plain failure", o.res, o.err)
+			}
+			if o := <-queued; !errors.Is(o.err, ErrApksimLaunchRefused) || !errors.Is(o.err, target.ErrNoControl) {
+				t.Fatalf("the queued launch = %+v, %v, want a refusal the API answers with 501", o.res, o.err)
+			}
+			if got := amStarts(t, log); len(got) != 1 {
+				t.Fatalf("adb am start ran %d times, want once: %q", len(got), got)
+			}
+
+			// The engine the first launch started shows late.
+			mu.Lock()
+			engines = []int{4242}
+			mu.Unlock()
+			engineIsUp(a)
+			res, err := a.Launch(context.Background(), "com.example", ".Still")
+			launchOutcome{res, err}.check(t, "com.example/.Still")
+			if got := amStarts(t, log); len(got) != 1 {
+				t.Fatalf("adb am start ran %d times after the engine showed, want once: %q", len(got), got)
+			}
+			if got, want := srv.commands(), []string{"am start -n com.example/.Still"}; !reflect.DeepEqual(got, want) {
+				t.Fatalf("control commands = %q, want %q", got, want)
+			}
+		})
+	}
 }
 
 // TestAPKSimLostLaunchEndsWithItsEngine: once the engine shows, the lost adb

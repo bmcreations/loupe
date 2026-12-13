@@ -40,7 +40,7 @@ type apksimLaunchState struct {
 	turn chan struct{} // held by the one launch in progress
 
 	mu sync.Mutex
-	// lost is the run whose adb launch ended without am's answer.
+	// lost is the run whose adb launch failed without am refusing it.
 	lost *apksimRun
 }
 
@@ -93,8 +93,8 @@ func (st *apksimLaunchState) found(run *apksimRun) {
 //
 // So adb is used only while the process table shows no engine of this
 // simulator, one launch runs at a time, and a launch that failed over control
-// is not tried again through adb. An adb launch that ended without am's
-// answer may still be starting the engine, so until one shows, or the
+// is not tried again through adb. An adb launch that failed without am's
+// "Error:" line may still be starting the engine, so until one shows, or the
 // simulator boots again, further launches are refused. Refusals are
 // ErrApksimLaunchRefused. The adb launch ends with the simulator's adbd, so
 // a stop does not wait for it.
@@ -138,7 +138,7 @@ func (a *APKSim) Launch(ctx context.Context, app, activity string) (*target.Laun
 		return a.launchOverControl(ctx, run, scan.own[0], component)
 	}
 	if st.lostRun() == run {
-		return nil, refuseApksimLaunch("apksim %s: an adb launch ended without am's answer and may still be starting the engine, so a second adb launch could start another. A launch goes through once the engine is up.",
+		return nil, refuseApksimLaunch("apksim %s: an adb launch failed without am refusing it and may still be starting the engine, so a second adb launch could start another. A launch goes through once the engine is up.",
 			a.name)
 	}
 	return a.launchOverADB(ctx, st, run, component)
@@ -214,18 +214,22 @@ func (a *APKSim) launchOverADB(ctx context.Context, st *apksimLaunchState, run *
 		return nil, err
 	}
 	out, err := d.adb.Shell(ctx, d.info.Serial, "am", "start", "-n", shellQuote(component))
-	if err != nil && !amAnswered(out) {
+	res, err := parseAmStarting(component, out, err)
+	if err != nil && !amRefused(out) {
 		st.lose(run)
 	}
-	return parseAmStarting(component, out, err)
+	return res, err
 }
 
-// amAnswered reports whether out holds a line am prints once the engine has
-// taken the launch, so the launch is over whatever adb's exit says.
-func amAnswered(out string) bool {
+// amRefused reports whether out holds am's "Error:" line, its answer that
+// the launch did not happen, so the launch is over whatever adb's exit says.
+// Any other failed launch is not known to be over: am prints its Starting
+// line before it fails, so that line followed by adb failing, or by
+// nothing, does not say whether the engine is still starting, and neither
+// does empty output with exit 0.
+func amRefused(out string) bool {
 	for _, line := range strings.Split(out, "\n") {
-		line = strings.TrimSpace(line)
-		if strings.HasPrefix(line, "Error:") || strings.HasPrefix(line, "Starting: Intent {") {
+		if strings.HasPrefix(strings.TrimSpace(line), "Error:") {
 			return true
 		}
 	}
