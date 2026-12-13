@@ -329,8 +329,9 @@ loupe started is adopted when the rows list.
 
 New device offers the platform `apksim`, labelled "Android Simulator
 (apksim)", with the one OS `37` (Android 17) and six devices: `phone`
-(1080 × 2400), `phone-small` (720 × 1280), `foldable` (2208 × 1840),
-`tablet` (2560 × 1600), `tv` (1920 × 1080) and `wear` (454 × 454). A device
+(1080 × 2400, 420 dpi), `phone-small` (720 × 1280, 320 dpi), `foldable`
+(2208 × 1840, 420 dpi), `tablet` (2560 × 1600, 320 dpi), `tv` (1920 × 1080,
+320 dpi) and `wear` (454 × 454, 320 dpi). A device
 whose profile file the installed pack lacks is left out.
 `existingNames.apksim` lists the simulators' names.
 
@@ -384,17 +385,16 @@ before it claims one:
 
 On Android CLI `1.1.17205650`, `wm size` and `wm density` report 1080 × 2400
 at 420 dpi for all six profiles, whatever the profile is. The app-visible
-window, the screenshots and `densityDpi` matched the profile table above for
-all six, measured through Loupe `a9666ac7`. So read a simulator's size from
-its screenshot or the app, not from `wm`. This is the only check behind the
-table; it says nothing about other CLI versions.
+window, the screenshots and `densityDpi` matched the sizes and densities
+listed under New device above for all six, measured through Loupe `a9666ac7`.
+So read a simulator's size from its screenshot or the app, not from `wm`.
 
 ### Calls that differ on apksim
 
-- **Launch.** `POST /api/launch` needs an activity (`package` plus
-  `activity`). Loupe starts it with `am start -n <package>/<activity>`, so the
-  result names the component and has no pid. A launch with only a package
-  answers 501.
+- **Launch.** `POST /api/input` with `{"action":"launch"}` needs an
+  `activity` as well as the `package`. Loupe starts it with
+  `am start -n <package>/<activity>`, so the result names the component and
+  has no pid. A launch with only a package answers 501.
 - **Logcat.** `GET /api/logcat` returns a dump of the engine's log buffer, the
   last 20000 lines, read over the engine's control connection. `since`, `tag`
   and `text` filter on the host side. `follow`, `pid`, `package`,
@@ -406,9 +406,9 @@ table; it says nothing about other CLI versions.
   [apksim limitations](agent-api.md#apksim-limitations).
 - **Streams.** A viewer that opens a stopped simulator boots it. A simulator
   with a stream or a call in flight is not shut down for being idle. This page
-  makes no frame-rate or latency claim for the stream; none has been measured.
+  makes no frame-rate or latency claim for the stream.
 - **Shutdown.** Shutting down a simulator sends SIGTERM, then SIGKILL after a
-  5 s grace. At Loupe `a9666ac7`, `l7-phone`'s detached `apksim_engine` was
+  5 s grace. At Loupe `a9666ac7`, a simulator's detached `apksim_engine` was
   still running after a shutdown answered 200 and a delete answered 204, so
   check `ps` for a stray `apksim_engine` after deleting one. A shutdown of a
   stopped simulator answers 422. There is no pause.

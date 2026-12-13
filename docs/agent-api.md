@@ -1096,8 +1096,9 @@ and have not yet run against a live simulator.
 
 `wm size` and `wm density` report 1080 × 2400 at 420 dpi on all six profiles
 (Android CLI `1.1.17205650`). The app-visible window, the screenshots and
-`densityDpi` matched each profile's size in New device for all six, measured
-through Loupe `a9666ac7`; read a simulator's size from a screenshot or the app
+`densityDpi` matched each profile's size and density in
+[targets.md](targets.md#apksim-simulators) for all six, measured through
+Loupe `a9666ac7`; read a simulator's size from a screenshot or the app
 instead of `wm`. [Setting up apksim](targets.md#setting-up-apksim) covers the
 opt-in, the engine pack download and the video helpers.
 
@@ -1175,7 +1176,7 @@ Returns the device log as plain text.
 | `tag` | Only entries with this tag. Exact, ignoring case. See the table below for what a tag is on each target. |
 | `text` | Only entries whose message holds this text on any of its lines, ignoring case. The header (time, pid, tag) is not searched. |
 | `follow=1` | Keeps the response open and flushes each read. |
-| `format=ndjson` | Simulators only. One JSON object per entry (`application/x-ndjson`). |
+| `format=ndjson` | iOS simulators only. One JSON object per entry (`application/x-ndjson`). |
 
 An apksim simulator takes only `lines`, `since`, `tag` and `text`, and answers
 a dump; see [apksim limitations](#apksim-limitations).
@@ -1258,6 +1259,7 @@ Per platform:
 | Android | `logcat -v threadtime` | `format=ndjson` is 422. |
 | iOS simulator | Unified log at Default and Info, with errors and faults. `package` is a bundle ID. | No Debug lines. `since` with `follow` is 422 `notSupported`. |
 | Physical iPhone | The device's syslog relay, over USB or Wi-Fi | Text only. `format=ndjson`, `since`, `package` and `foreground` are 422 `notSupported`. A dump waits for the backlog to go quiet, up to 3 seconds. An unlisted phone is 502. |
+| apksim simulator | The engine's log buffer, dumped over its control connection | Dump only; see [apksim limitations](#apksim-limitations). |
 | Synthetic | | 501 |
 
 A shut-down AVD answers 502 "open it in the viewer to boot it".
