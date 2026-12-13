@@ -629,10 +629,12 @@ func TestNoFreezeDuringABoot(t *testing.T) {
 	readyToFreeze(t, udidA, 100)
 	s, f := bootSim(t, udidB, "Shutdown")
 	var froze atomic.Bool
+	var tried atomic.Int32
 	// Only the boot's own wait: the fake simctl is shared, so a bootstatus
 	// from anything else must not freeze A behind the check below.
 	f.ctxHook = func(_ context.Context, args []string) error {
 		if strings.Join(args, " ") == "bootstatus "+udidB+" -b" {
+			tried.Add(1)
 			ok, _ := freezeIfIdle(context.Background(), udidA, minute)
 			froze.Store(ok)
 		}
@@ -640,6 +642,10 @@ func TestNoFreezeDuringABoot(t *testing.T) {
 	}
 	if err := s.Boot(t.Context()); err != nil {
 		t.Fatal(err)
+	}
+	// Without this the test passes when the boot never reached its wait.
+	if n := tried.Load(); n != 1 {
+		t.Fatalf("freeze tried %d times during the boot's bootstatus -b, want 1 (simctl calls %q)", n, f.all())
 	}
 	if froze.Load() || Paused(udidA) || len(procs.signalled()) != 0 {
 		t.Fatalf("froze %v, marker %v, signals %v during a boot", froze.Load(), Paused(udidA), procs.signalled())
