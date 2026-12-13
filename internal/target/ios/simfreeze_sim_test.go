@@ -645,7 +645,14 @@ func TestNoFreezeDuringABoot(t *testing.T) {
 		t.Fatalf("froze %v, marker %v, signals %v during a boot", froze.Load(), Paused(udidA), procs.signalled())
 	}
 	if froze, err := freezeIfIdle(context.Background(), udidA, minute); !froze || err != nil {
-		t.Fatalf("freeze after the boot = %v, %v (paused %v, simctl calls %q)", froze, err, Paused(udidA), f.all())
+		unboots, bootsFree := tryFreezeBoots()
+		if bootsFree {
+			unboots()
+		}
+		now := time.Now()
+		t.Fatalf("freeze after the boot = %v, %v (paused %v, holds %d, used fresh %v, awake fresh %v, stopping %v, boots free %v, simctl calls %q)",
+			froze, err, Paused(udidA), freezeOf(udidA).holds.Load(), freshFile(freezeFile(udidA, ".used"), time.Minute, now),
+			freshFile(freezeFile(udidA, ".awake"), time.Minute, now), stopping(udidA), bootsFree, f.all())
 	}
 }
 
