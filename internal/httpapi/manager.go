@@ -471,22 +471,29 @@ func (m *Manager) SyncSimulatorsAt(listedAt time.Time, sims []ios.SimInfo, simca
 			m.setPresence(id, "missing")
 			continue
 		}
-		// Deleted or gone without loupe: nothing is left to thaw later.
-		go ios.ForgetDeleted(context.Background(), t.(*ios.Simulator).UDID())
+		// Deleted or gone without loupe, or a listing missed it. Nothing
+		// holds this object after the delete, so its input helper goes
+		// now; the freeze files go only once that is shown safe.
+		sim := t.(*ios.Simulator)
+		go func() {
+			sim.Drop()
+			ios.ForgetDeleted(context.Background(), sim.UDID(), listedAt)
+		}()
 		delete(m.targets, id)
 		delete(m.presence, id)
 		delete(m.lastErr, id)
 		delete(m.shutAt, id)
 		m.gone[id] = time.Now()
 	}
-	// Simulator.app may show any simulator, frozen ones included, so its
-	// start thaws them. The process table is read only while one is frozen.
+	// Simulator.app and Device Hub may show any simulator, frozen ones
+	// included, so either one's start thaws them. The process table is read
+	// only while one is frozen.
 	if ios.AnyFrozen() {
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), pauseBudget)
 			defer cancel()
-			if ios.SimulatorAppRunning(ctx) {
-				ios.ThawAll(ctx, "simulator-app")
+			if app := ios.ViewerApp(ctx); app != "" {
+				ios.ThawAll(ctx, app)
 			}
 		}()
 	}

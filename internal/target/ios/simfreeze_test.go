@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"path/filepath"
 	"slices"
 	"sync"
 	"syscall"
@@ -376,8 +377,10 @@ func TestFreezeNeedsLoupeSlimBoot(t *testing.T) {
 
 func TestFreezeBlockedByProcessTable(t *testing.T) {
 	for name, extra := range map[string]proc{
-		"Simulator.app": {400, 1, "S", "/Applications/Xcode.app/Contents/Developer/Applications/Simulator.app/Contents/MacOS/Simulator"},
-		"simctl call":   {401, 1, "S", "/Applications/Xcode.app/Contents/Developer/usr/bin/simctl spawn " + udidA + " launchctl list"},
+		"Simulator.app":         {400, 1, "S", "/Applications/Xcode.app/Contents/Developer/Applications/Simulator.app/Contents/MacOS/Simulator"},
+		"simctl call":           {401, 1, "S", "/Applications/Xcode.app/Contents/Developer/usr/bin/simctl spawn " + udidA + " launchctl list"},
+		"Device Hub":            {403, 1, "S", "/Applications/Xcode.app/Contents/Applications/DeviceHub.app/Contents/MacOS/DeviceHub"},
+		"Device Hub trampoline": {404, 1, "S", "/Applications/Xcode.app/Contents/Applications/DeviceHub.app/Contents/MacOS/DevicesTrampoline"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			newFakeProcs(t, append(twoSims(), extra)...)
@@ -542,28 +545,170 @@ func TestDeferredWorkRunsAfterThaw(t *testing.T) {
 	}
 }
 
+// shutDown takes udid's launchd_sim and its tree out of the table.
+func (f *fakeProcs) shutDown(udid string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	gone := map[int]bool{}
+	for _, p := range f.procs {
+		if p.cmd == rootCmd(udid) || gone[p.ppid] {
+			gone[p.pid] = true
+		}
+	}
+	f.procs = slices.DeleteFunc(f.procs, func(p proc) bool { return gone[p.pid] })
+}
+
+// deviceDirAt points deviceDir at a temporary directory, which exists only
+// while the simulator does.
+func deviceDirAt(t *testing.T, exists bool) {
+	t.Helper()
+	dir := t.TempDir()
+	old := deviceDir
+	t.Cleanup(func() { deviceDir = old })
+	deviceDir = func(udid string) string { return filepath.Join(dir, udid) }
+	if exists {
+		if err := os.Mkdir(filepath.Join(dir, udidA), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func freezeFilesLeft(udid string) []string {
+	var left []string
+	for _, ext := range []string{".frozen", ".booted", ".used", ".awake"} {
+		if _, err := os.Stat(freezeFile(udid, ext)); err == nil {
+			left = append(left, ext)
+		}
+	}
+	return left
+}
+
 func TestForgetClearsState(t *testing.T) {
-	newFakeProcs(t, twoSims()...)
+	f := newFakeProcs(t, twoSims()...)
 	readyToFreeze(t, udidA, 100)
 	mustFreeze(t, udidA, minute)
+	f.shutDown(udidA)
 	Forget(context.Background(), udidA)
-	if Paused(udidA) {
-		t.Fatal("marker left")
+	if got := freezeFilesLeft(udidA); !slices.Equal(got, []string{".used"}) {
+		t.Fatalf("left %v, want only .used", got)
 	}
-	if _, ok := readBootRecord(udidA); ok {
-		t.Fatal("boot record left")
+}
+
+// A shutdown seen late, or a listing that missed a running simulator, must
+// not take the files of the boot that is running now: the marker of a tree
+// that is still stopped, or the boot record that lets it freeze.
+func TestForgetLeavesARunningSimulator(t *testing.T) {
+	for name, frozen := range map[string]bool{"frozen": true, "awake": false} {
+		t.Run(name, func(t *testing.T) {
+			f := newFakeProcs(t, twoSims()...)
+			deviceDirAt(t, false)
+			readyToFreeze(t, udidA, 100)
+			if frozen {
+				mustFreeze(t, udidA, minute)
+			}
+			setAwake(udidA)
+			want := freezeFilesLeft(udidA)
+			Forget(context.Background(), udidA)
+			ForgetDeleted(context.Background(), udidA, time.Now())
+			if got := freezeFilesLeft(udidA); !slices.Equal(got, want) {
+				t.Fatalf("left %v, want %v", got, want)
+			}
+			if frozen && f.stat(100) != "T" {
+				t.Fatal("forget touched the frozen tree")
+			}
+		})
+	}
+}
+
+func TestForgetChangesNothingWithoutAProcessTable(t *testing.T) {
+	f := newFakeProcs(t, twoSims()...)
+	deviceDirAt(t, false)
+	readyToFreeze(t, udidA, 100)
+	mustFreeze(t, udidA, minute)
+	f.shutDown(udidA)
+	psTable = func(context.Context) ([]proc, error) { return nil, errors.New("ps failed") }
+	want := freezeFilesLeft(udidA)
+	Forget(context.Background(), udidA)
+	ForgetDeleted(context.Background(), udidA, time.Now())
+	if got := freezeFilesLeft(udidA); !slices.Equal(got, want) {
+		t.Fatalf("left %v, want %v", got, want)
 	}
 }
 
 func TestForgetDeletedClearsUseStamps(t *testing.T) {
-	newFakeProcs(t, twoSims()...)
+	f := newFakeProcs(t, twoSims()...)
+	deviceDirAt(t, false)
 	readyToFreeze(t, udidA, 100)
 	mustFreeze(t, udidA, minute)
 	setAwake(udidA)
-	ForgetDeleted(context.Background(), udidA)
-	for _, ext := range []string{".frozen", ".booted", ".used", ".awake"} {
-		if _, err := os.Stat(freezeFile(udidA, ext)); err == nil {
-			t.Errorf("%s left after the simulator was deleted", ext)
+	f.shutDown(udidA)
+	ForgetDeleted(context.Background(), udidA, time.Now().Add(time.Second))
+	if got := freezeFilesLeft(udidA); len(got) != 0 {
+		t.Fatalf("left %v after the simulator was deleted", got)
+	}
+}
+
+// One listing can miss a simulator that still exists. Its use stamps stay,
+// so the next boot does not start out idle and freeze at once.
+func TestForgetDeletedOnAMissedListingKeepsUse(t *testing.T) {
+	f := newFakeProcs(t, twoSims()...)
+	deviceDirAt(t, true)
+	readyToFreeze(t, udidA, 100)
+	setAwake(udidA)
+	f.shutDown(udidA)
+	ForgetDeleted(context.Background(), udidA, time.Now().Add(time.Second))
+	if got := freezeFilesLeft(udidA); !slices.Equal(got, []string{".used", ".awake"}) {
+		t.Fatalf("left %v, want .used and .awake", got)
+	}
+}
+
+// A use stamped after the listing began came from a simulator that exists.
+func TestForgetDeletedKeepsStampsNewerThanTheListing(t *testing.T) {
+	f := newFakeProcs(t, twoSims()...)
+	deviceDirAt(t, false)
+	readyToFreeze(t, udidA, 100)
+	f.shutDown(udidA)
+	listedAt := time.Now().Add(-time.Second)
+	stampUsed(udidA, true)
+	setAwake(udidA)
+	ForgetDeleted(context.Background(), udidA, listedAt)
+	if got := freezeFilesLeft(udidA); !slices.Equal(got, []string{".used", ".awake"}) {
+		t.Fatalf("left %v, want .used and .awake", got)
+	}
+}
+
+// recordBoot takes the lock, so a forget that saw no launchd_sim cannot
+// remove the record of a boot that finished while it ran.
+func TestRecordBootWaitsForTheLock(t *testing.T) {
+	newFakeProcs(t, twoSims()...)
+	readyToFreeze(t, udidA, 100)
+	os.Remove(freezeFile(udidA, ".booted"))
+	unlock, err := lockSim(context.Background(), udidA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() { recordBoot(context.Background(), udidA, true); close(done) }()
+	time.Sleep(50 * time.Millisecond)
+	if _, ok := readBootRecord(udidA); ok {
+		unlock()
+		t.Fatal("recordBoot wrote under another holder's lock")
+	}
+	unlock()
+	<-done
+	if r, ok := readBootRecord(udidA); !ok || r.Root != 100 || !r.Slim {
+		t.Fatalf("boot record = %+v, %v", r, ok)
+	}
+}
+
+func TestViewerApp(t *testing.T) {
+	for cmd, want := range map[string]string{
+		"/Applications/Xcode.app/Contents/Developer/Applications/Simulator.app/Contents/MacOS/Simulator": "simulator-app",
+		"/Applications/Xcode.app/Contents/Applications/DeviceHub.app/Contents/MacOS/DeviceHub":           "device-hub",
+		"/Applications/Other.app/Contents/MacOS/Other":                                                   "",
+	} {
+		if got := viewerApp(append(twoSims(), proc{400, 1, "S", cmd})); got != want {
+			t.Errorf("viewerApp(%q) = %q, want %q", cmd, got, want)
 		}
 	}
 }

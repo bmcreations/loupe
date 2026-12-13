@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -167,15 +168,21 @@ func simTree(ps []proc, udid string) []proc {
 	return tree
 }
 
-// simulatorAppRunning reports whether Simulator.app is open: a person may be
-// looking at any simulator in it.
-func simulatorAppRunning(ps []proc) bool {
+// viewerApp names the open app a person may be looking at any simulator in,
+// or "" when neither is open: Simulator.app, or Device Hub, which replaced it
+// in Xcode 27. Device Hub's process is the one sign of it that this server's
+// own input helper cannot fake: simcap's CoreDevice route raises the same
+// flag inside the simulator that Device Hub does.
+func viewerApp(ps []proc) string {
 	for _, p := range ps {
-		if strings.Contains(p.cmd, "/Simulator.app/Contents/MacOS/Simulator") {
-			return true
+		switch {
+		case strings.Contains(p.cmd, "/Simulator.app/Contents/MacOS/Simulator"):
+			return "simulator-app"
+		case strings.Contains(p.cmd, "/DeviceHub.app/Contents/MacOS/"):
+			return "device-hub"
 		}
 	}
-	return false
+	return ""
 }
 
 // simctlInFlight reports whether any simctl process names udid, ours or
@@ -405,8 +412,15 @@ type bootRecord struct {
 	Slim bool `json:"slim"`
 }
 
-// recordBoot writes the boot record for a boot this server just ran.
+// recordBoot writes the boot record for a boot this server just ran. It
+// takes the lock so a late forget, which removes the record only when no
+// launchd_sim runs, cannot remove it after this write.
 func recordBoot(ctx context.Context, udid string, slim bool) {
+	unlock, err := lockSim(ctx, udid)
+	if err != nil {
+		return
+	}
+	defer unlock()
 	ps, err := psTable(ctx)
 	if err != nil {
 		return
@@ -471,7 +485,7 @@ func idleChecks(ctx context.Context, udid string, c freezeChecks) (proc, int, bo
 		return proc{}, 0, false, err
 	}
 	root, ok := simRoot(ps, udid)
-	if !ok || !eligible(ps, udid) || simulatorAppRunning(ps) || simctlInFlight(ps, udid) {
+	if !ok || !eligible(ps, udid) || viewerApp(ps) != "" || simctlInFlight(ps, udid) {
 		return proc{}, 0, false, nil
 	}
 	// Device Hub's flag lives inside the simulator, so it cannot be read
@@ -755,21 +769,59 @@ func SweepStopped(ctx context.Context) {
 	}
 }
 
-// Forget clears udid's freeze state after it shut down or disappeared
-// without loupe: thaw anything left, then drop the marker and boot record.
-func Forget(ctx context.Context, udid string) {
-	if Paused(udid) {
-		_ = thawSim(ctx, udid, "gone", false)
-		os.Remove(freezeFile(udid, ".frozen"))
-	}
-	os.Remove(freezeFile(udid, ".booted"))
+// Forget drops udid's marker and boot record after it shut down without
+// loupe. See forget for what it leaves alone.
+func Forget(ctx context.Context, udid string) { forget(ctx, udid, time.Time{}) }
+
+// ForgetDeleted is Forget for a simulator missing from a listing that began
+// at listedAt. Its use stamps go too, as Delete's do, but only once its
+// device directory is gone: one missed listing does not prove a deletion.
+func ForgetDeleted(ctx context.Context, udid string, listedAt time.Time) {
+	forget(ctx, udid, listedAt)
 }
 
-// ForgetDeleted is Forget for a simulator that left the listing, deleted
-// without loupe: its use stamps go too, as Delete's do.
-func ForgetDeleted(ctx context.Context, udid string) {
-	Forget(ctx, udid)
-	forgetDeleted(udid)
+// deviceDir is udid's directory in the default device set. A var for tests.
+var deviceDir = func(udid string) string {
+	home, _ := os.UserHomeDir()
+	return filepath.Join(home, "Library", "Developer", "CoreSimulator", "Devices", udid)
+}
+
+// forget runs off the listing, so it can land after the simulator booted
+// again, and the files then belong to that boot. Under udid's lock, it
+// changes nothing while a launchd_sim runs for udid or when it cannot tell:
+// a lost marker leaves a tree stopped, and a lost stamp freezes a simulator
+// in use, while a file left behind costs nothing. With no launchd_sim there
+// is nothing frozen to thaw, so the marker can go.
+func forget(ctx context.Context, udid string, deletedBy time.Time) {
+	unlock, err := lockSim(ctx, udid)
+	if err != nil {
+		return
+	}
+	defer unlock()
+	ps, err := psTable(ctx)
+	if err != nil {
+		return
+	}
+	if _, running := simRoot(ps, udid); running {
+		return
+	}
+	if Paused(udid) {
+		os.Remove(freezeFile(udid, ".frozen"))
+		traceFreeze(map[string]any{"action": "thaw", "target": "sim:" + udid, "procs": 0, "reason": "gone"})
+	}
+	os.Remove(freezeFile(udid, ".booted"))
+	if deletedBy.IsZero() {
+		return
+	}
+	if _, err := os.Stat(deviceDir(udid)); !errors.Is(err, fs.ErrNotExist) {
+		return
+	}
+	for _, ext := range []string{".used", ".awake"} {
+		path := freezeFile(udid, ext)
+		if st, err := os.Stat(path); err == nil && !st.ModTime().After(deletedBy) {
+			os.Remove(path)
+		}
+	}
 }
 
 // forgetDeleted removes what a deleted simulator left in the freeze
@@ -781,10 +833,14 @@ func forgetDeleted(udid string) {
 	}
 }
 
-// SimulatorAppRunning reports whether Simulator.app is open.
-func SimulatorAppRunning(ctx context.Context) bool {
+// ViewerApp names the open Simulator.app or Device Hub, as viewerApp does,
+// or "" when neither is open or the process table cannot be read.
+func ViewerApp(ctx context.Context) string {
 	ps, err := psTable(ctx)
-	return err == nil && simulatorAppRunning(ps)
+	if err != nil {
+		return ""
+	}
+	return viewerApp(ps)
 }
 
 // Paused reports whether the simulator is frozen, by any server. One stat.

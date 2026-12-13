@@ -496,7 +496,12 @@ func (in *simInput) close() {
 // invalidate marks every helper started so far as stale and returns the epoch
 // closeBefore takes. A caller that decides a shutdown under its own lock calls
 // this there, so a helper a newer listing starts afterwards is not stale.
-func (in *simInput) invalidate() uint64 { return in.epoch.Add(1) }
+// The route stale helpers took goes with them: a viaHub left true from the
+// last boot would skip the flag read on one where only Device Hub raised it.
+func (in *simInput) invalidate() uint64 {
+	in.viaHub.Store(false)
+	return in.epoch.Add(1)
+}
 
 // closeBefore stops the helper running now if it began before epoch e, without
 // waiting for a command in flight to give up the lock. A helper started after

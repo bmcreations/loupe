@@ -25,6 +25,11 @@ func (s *Simulator) Stop(ctx context.Context) error {
 	return nil
 }
 
+// Drop stops the input helper of a simulator the manager no longer lists.
+// While freezes are on, the idle close keeps a helper open, so one left on a
+// dropped object would run for as long as the boot does.
+func (s *Simulator) Drop() { s.input().close() }
+
 // Delete shuts the simulator down and deletes it.
 func (s *Simulator) Delete(ctx context.Context) error {
 	if err := s.Stop(ctx); err != nil {

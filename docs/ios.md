@@ -73,7 +73,10 @@ and simcap has only been run against iPhones.
 - **Shut Down and Delete** in the picker stop a simulator and remove it. A
   stopped simulator refuses a reopen while the stop runs and for 10s after
   it. A deleted simulator is
-  dropped from the list at once, not left as a dimmed `missing` row.
+  dropped from the list at once, not left as a dimmed `missing` row. One
+  deleted outside loupe is dropped at the next refresh, and its freeze state
+  goes once its device directory is gone and no `launchd_sim` runs for it, so
+  a listing that misses a simulator for one refresh keeps its last use.
 
 ### What works
 
@@ -197,16 +200,18 @@ SIGSTOP. In the spike behind this feature, a freeze took 209 ms at most and a
 thaw 176 ms, over trees of 73 to 96 processes.
 
 Only a simulator a loupe server booted slim (`simulatorSlim`) is frozen. One
-booted from Xcode or a terminal, one with Simulator.app open, and one the
-Device Hub holds are left alone. The Device Hub check reads the flag in
+booted from Xcode or a terminal is left alone, and nothing is frozen while
+Simulator.app or Device Hub is open; either one starting thaws every frozen
+simulator. The Device Hub check also reads the flag in
 [Device Hub and buttons](#device-hub-and-buttons). loupe's own input helper
 raises that flag when it sends input through CoreDevice, and the flag stays up
 until the simulator shuts down. Once this server's helper has taken that
-route, the flag is not read, so a Device Hub hold on such a simulator goes
-unseen. After a server restart, a simulator with the flag up freezes only once
-that server has started its input helper for it, which a tap, swipe, key,
-button or clipboard call does. A `launch` or `terminate` runs through `simctl`
-and does not count.
+route, the flag is not read, and Device Hub's process is what keeps such a
+simulator awake. After a server restart, a simulator with the flag up freezes
+only once that server has started its input helper for it. Any call through
+the helper does that: `/api/ui`, a tap, swipe, key, button, rotation or
+posture change, and the clipboard. A `launch`, `terminate` or screenshot runs
+through `simctl` and does not count. The idle check never starts the helper.
 
 A simulator counts as in use while it has a session (a viewer or a
 recording), a `/api/logcat?follow=1`, a live claim, or the hands-off mark, and

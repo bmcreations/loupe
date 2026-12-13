@@ -2,6 +2,7 @@ package ios
 
 import (
 	"context"
+	"errors"
 	"io"
 	"os"
 	"strings"
@@ -324,4 +325,155 @@ func TestLogFollowHoldsUntilClosed(t *testing.T) {
 	if !usedAt(t, udidA).After(before) {
 		t.Error("closing the follow did not stamp a use")
 	}
+}
+
+// A flag read that fails says nothing about Device Hub, so it blocks.
+func TestHubReadErrorBlocksFreeze(t *testing.T) {
+	f := newFakeProcs(t, twoSims()...)
+	readyToFreeze(t, udidA, 100)
+	simctl = func(_ context.Context, args ...string) ([]byte, error) {
+		if len(args) > 2 && args[0] == "spawn" && args[2] == "notifyutil" {
+			return []byte("launchd failed"), errors.New("exit status 1")
+		}
+		return nil, nil
+	}
+	if froze, _ := bootedSimulator(udidA).FreezeIfIdle(context.Background(), time.Minute); froze {
+		t.Fatal("froze when the hub flag could not be read")
+	}
+	if len(f.signalled()) != 0 {
+		t.Fatalf("signals sent: %v", f.signalled())
+	}
+}
+
+// Once our helper took the CoreDevice route the flag is not read, so Device
+// Hub's own process is what keeps a simulator it shows from freezing.
+func TestDeviceHubBlocksFreezeWhenOurHelperRaisedTheFlag(t *testing.T) {
+	newFakeProcs(t, append(twoSims(), proc{400, 1, "S", "/Applications/Xcode.app/Contents/Applications/DeviceHub.app/Contents/MacOS/DeviceHub"})...)
+	answerSimctl(t, udidA, "1")
+	readyToFreeze(t, udidA, 100)
+	s := bootedSimulator(udidA)
+	s.input().viaHub.Store(true)
+	if froze, _ := s.FreezeIfIdle(context.Background(), time.Minute); froze {
+		t.Fatal("froze while Device Hub was open")
+	}
+}
+
+// After a restart nothing says whose the raised flag is, so the simulator
+// stays awake until a call through the helper learns the route. /api/ui is
+// one: its tree comes from the helper.
+func TestUIReadLearnsTheRouteAfterARestart(t *testing.T) {
+	newFakeProcs(t, twoSims()...)
+	answerSimctl(t, udidA, "1")
+	readyToFreeze(t, udidA, 100)
+	bin, _ := fakeSimcapRoute(t, "hub")
+	s := NewSimulator(SimInfo{UDID: udidA, Name: "freeze", State: "Booted"}, bin)
+	s.booted.Store(true)
+	defer s.input().close()
+
+	if froze, _ := s.FreezeIfIdle(context.Background(), time.Minute); froze {
+		t.Fatal("froze on a raised flag no helper of ours has explained")
+	}
+	if _, err := s.dumpTree(context.Background(), 1206, 2622); err != nil {
+		t.Fatal(err)
+	}
+	if !s.input().viaHub.Load() {
+		t.Fatal("the ui read did not record the CoreDevice route")
+	}
+	touch(freezeFile(udidA, ".used"), time.Now().Add(-time.Hour))
+	if froze, err := s.FreezeIfIdle(context.Background(), time.Minute); !froze || err != nil {
+		t.Fatalf("FreezeIfIdle after the ui read = %v, %v", froze, err)
+	}
+}
+
+func TestInvalidateForgetsTheRoute(t *testing.T) {
+	in := &simInput{}
+	in.viaHub.Store(true)
+	in.invalidate()
+	if in.viaHub.Load() {
+		t.Fatal("a route from a stale helper survived invalidate")
+	}
+}
+
+// The idle pass reads the route its helper last took and never starts one.
+func TestIdlePassStartsNoHelper(t *testing.T) {
+	newFakeProcs(t, twoSims()...)
+	answerSimctl(t, udidA, "0")
+	readyToFreeze(t, udidA, 100)
+	bin, logPath := fakeSimcapRoute(t, "hub")
+	s := NewSimulator(SimInfo{UDID: udidA, Name: "freeze", State: "Booted"}, bin)
+	s.booted.Store(true)
+	if froze, err := s.FreezeIfIdle(context.Background(), time.Minute); !froze || err != nil {
+		t.Fatalf("FreezeIfIdle = %v, %v", froze, err)
+	}
+	if stopped, err := s.StopIfIdle(context.Background(), time.Minute); !stopped || err != nil {
+		t.Fatalf("StopIfIdle = %v, %v", stopped, err)
+	}
+	in := s.input()
+	in.mu.Lock()
+	started := in.proc != nil || in.gone != nil
+	in.mu.Unlock()
+	if _, err := os.Stat(logPath); started || err == nil {
+		t.Fatal("the idle pass started the input helper")
+	}
+}
+
+func TestDropClosesAWarmHelper(t *testing.T) {
+	newFakeProcs(t, twoSims()...)
+	readyToFreeze(t, udidA, 100)
+	SetFreezeEnabled(true)
+	t.Cleanup(func() { SetFreezeEnabled(false) })
+	bin, _ := fakeSimcap(t)
+	s := NewSimulator(SimInfo{UDID: udidA, Name: "freeze", State: "Booted"}, bin)
+	s.booted.Store(true)
+	in := s.input()
+	if _, err := in.do(context.Background(), 0, "size"); err != nil {
+		t.Fatal(err)
+	}
+	if !in.keepWarm() {
+		t.Fatal("not kept warm; the test proves nothing")
+	}
+	s.Drop()
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	if in.proc != nil {
+		t.Fatal("Drop left the helper running")
+	}
+}
+
+// The pause setting changes from the settings handler while helper timers
+// ask keepWarm on their own goroutines. Run under -race.
+func TestPauseSettingRacesTheWarmCheck(t *testing.T) {
+	newFakeProcs(t, twoSims()...)
+	readyToFreeze(t, udidA, 100)
+	t.Cleanup(func() { SetFreezeEnabled(false) })
+	old := simInputWarmCheck
+	simInputWarmCheck = time.Millisecond
+	t.Cleanup(func() { simInputWarmCheck = old })
+	bin, _ := fakeSimcap(t)
+	s := NewSimulator(SimInfo{UDID: udidA, Name: "freeze", State: "Booted"}, bin)
+	in := s.input()
+	defer in.close()
+	SetFreezeEnabled(true)
+	if _, err := in.do(context.Background(), 0, "size"); err != nil {
+		t.Fatal(err)
+	}
+	in.idleClose()
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range 200 {
+				SetFreezeEnabled(i%2 == 0)
+				_ = freezeManaged(udidA)
+			}
+		}()
+	}
+	wg.Wait()
+	SetFreezeEnabled(false)
+	waitFor(t, "the helper to close with the pause off", func() bool {
+		in.mu.Lock()
+		defer in.mu.Unlock()
+		return in.proc == nil
+	})
 }
