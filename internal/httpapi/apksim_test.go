@@ -163,3 +163,33 @@ func TestAPKSimDeleteRemovesItsFileAndRow(t *testing.T) {
 		t.Error("simulator file still there after delete")
 	}
 }
+
+// Each call docs/agent-api.md lists as one an apksim simulator cannot make is
+// refused before anything boots it: none of these may come back as the
+// runtime's "android CLI was not found".
+func TestAPKSimUnsupportedCallsAreRefusedBeforeABoot(t *testing.T) {
+	s, _ := newAPKSimServer(t, "pixel", "phone")
+	cases := []struct {
+		name, method, path, body string
+		want                     int
+	}{
+		{"long press", http.MethodPost, "/api/input", `{"action":"longPress","x":10,"y":10}`, http.StatusNotImplemented},
+		{"pinch", http.MethodPost, "/api/input", `{"action":"pinch","x":10,"y":10,"scale":2}`, http.StatusNotImplemented},
+		{"rotate", http.MethodPost, "/api/input", `{"action":"rotate"}`, http.StatusNotImplemented},
+		{"terminate", http.MethodPost, "/api/input", `{"action":"terminate","package":"com.example.app"}`, http.StatusNotImplemented},
+		{"open URL", http.MethodPost, "/api/input", `{"action":"openURL","url":"https://example.com"}`, http.StatusNotImplemented},
+		{"modifier key", http.MethodPost, "/api/input", `{"action":"key","keycode":29,"modifiers":["ctrl"]}`, http.StatusNotImplemented},
+		{"clipboard", http.MethodGet, "/api/clipboard", "", http.StatusNotImplemented},
+		{"uninstall", http.MethodDelete, "/api/install", "", http.StatusBadRequest},
+	}
+	for _, c := range cases {
+		path := c.path + "?target=apksim:pixel"
+		if c.name == "uninstall" {
+			path += "&package=com.example.app"
+		}
+		w := serveOn(s, c.method, path, c.body, nil)
+		if w.Code != c.want || strings.Contains(w.Body.String(), "CLI was not found") {
+			t.Errorf("%s: status = %d %s; want %d without a boot", c.name, w.Code, w.Body, c.want)
+		}
+	}
+}

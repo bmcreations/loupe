@@ -1081,8 +1081,9 @@ it claims one. Both are omitted on every other kind.
 | `noVideo` | Present only while a capability check has failed; screenshots and input still work |
 
 A call an apksim simulator cannot make answers 501: long press, pinch,
-rotate, terminate, uninstall, open URL, clipboard, a key with modifiers, and a
-launch with a package but no activity.
+rotate, terminate, open URL, clipboard, a key with modifiers, and a launch
+with a package but no activity. Uninstall answers 400 `unsupported`, as it does
+on every target that is not an adb device.
 
 ## Revyl cloud devices
 

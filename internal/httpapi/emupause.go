@@ -80,16 +80,17 @@ func (m *Manager) pauseIdle(ctx context.Context) {
 	m.mu.Lock()
 	pause, shutdown := m.emulatorPause, m.emulatorShutdown
 	var candidates []*android.Emulator
-	var sims []*android.APKSim
+	var sims []idleSim
 	for id, t := range m.targets {
-		if a, ok := t.(*android.APKSim); ok {
-			if m.idleCandidate(id, a) {
+		e, ok := t.(*android.Emulator)
+		if !ok {
+			// An emulator has these methods too, so it is ruled out first.
+			if a, ok := t.(idleSim); ok && m.idleCandidate(id, a) {
 				sims = append(sims, a)
 			}
 			continue
 		}
-		e, ok := t.(*android.Emulator)
-		if !ok || e.Serial() == "" {
+		if e.Serial() == "" {
 			continue
 		}
 		if _, open := m.sessions[id]; open {
@@ -161,7 +162,7 @@ func (m *Manager) pauseIdle(ctx context.Context) {
 // idleCandidate is pauseIdle's check for one running apksim simulator, with
 // m.mu held: a session or a claim restarts its clock, and a shutdown or
 // delete in flight leaves it alone.
-func (m *Manager) idleCandidate(id string, a *android.APKSim) bool {
+func (m *Manager) idleCandidate(id string, a idleSim) bool {
 	if a.Serial() == "" {
 		return false
 	}
@@ -186,6 +187,18 @@ type idleStopper interface {
 	// using it, checking again under its own lock.
 	StopIfIdle(ctx context.Context, idle time.Duration) (bool, error)
 }
+
+// idleSim is a target with no pause that pauseIdle shuts down for being
+// idle: an apksim simulator. Serial is "" while it is not running.
+type idleSim interface {
+	idleStopper
+	Serial() string
+	MarkUsed()
+	InUse() bool
+	IdleFor(now time.Time) time.Duration
+}
+
+var _ idleSim = (*android.APKSim)(nil)
 
 // stopIdle shuts down one idle emulator or apksim simulator. It claims the target as a picker
 // Shut Down does, so the two cannot stop it at once, and arms the reopen
