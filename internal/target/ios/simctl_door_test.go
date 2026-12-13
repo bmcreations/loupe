@@ -201,84 +201,46 @@ func TestSimctlDoorCatchesBypasses(t *testing.T) {
 	}
 }
 
-// TestSimctlDoorWakes checks that each guarded door calls wake and that the
-// list doors never do.
-func TestSimctlDoorWakes(t *testing.T) {
-	f, err := parser.ParseFile(token.NewFileSet(), doorFile, nil, parser.SkipObjectResolution)
-	if err != nil {
+// doorRaw must name what simctl.go declares, or the checker guards nothing.
+var _ = []any{simctl, defaultSimctl, simLaunchctl, simctlLaunch, xcrunSimctl}
+
+// TestSimctlDoorWakeError checks a failed wake stops every guarded door before
+// anything runs, and that the list doors run without waking. A stub xcrun
+// logs each run.
+func TestSimctlDoorWakeError(t *testing.T) {
+	dir := t.TempDir()
+	runs := filepath.Join(dir, "runs")
+	stub := "#!/bin/sh\necho \"$@\" >> " + runs + "\necho listed\n"
+	if err := os.WriteFile(filepath.Join(dir, "xcrun"), []byte(stub), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	wakes := map[string]bool{}
-	declared := map[string]bool{}
-	for _, d := range f.Decls {
-		switch d := d.(type) {
-		case *ast.FuncDecl:
-			ast.Inspect(d.Body, func(n ast.Node) bool {
-				if c, ok := n.(*ast.CallExpr); ok {
-					if id, ok := c.Fun.(*ast.Ident); ok && id.Name == "wake" {
-						wakes[d.Name.Name] = true
-					}
-				}
-				return true
-			})
-			declared[d.Name.Name] = true
-		case *ast.GenDecl:
-			for _, s := range d.Specs {
-				if v, ok := s.(*ast.ValueSpec); ok {
-					for _, n := range v.Names {
-						declared[n.Name] = true
-					}
-				}
-			}
-		}
-	}
-	for _, name := range []string{"simctlCmd", "simctlArgv", "simctlOn", "launchctlOn", "simctlLaunchOn"} {
-		if !wakes[name] {
-			t.Errorf("%s does not call wake", name)
-		}
-	}
-	for _, name := range []string{"simctlList", "simctlListSeam"} {
-		if !declared[name] || wakes[name] {
-			t.Errorf("%s must exist and must not wake", name)
-		}
-	}
-	for _, name := range append([]string{"wake"}, doorRaw...) {
-		if !declared[name] {
-			t.Errorf("%s is not declared in %s", name, doorFile)
-		}
-	}
-}
-
-// TestSimctlDoorWakeError checks a failed wake comes back from every guarded
-// door before simctl runs.
-func TestSimctlDoorWakeError(t *testing.T) {
+	t.Setenv("PATH", dir)
 	errWake := errors.New("wake failed")
 	defer func(w func(context.Context, string) error) { wake = w }(wake)
 	wake = func(context.Context, string) error { return errWake }
-	defer func(f func(context.Context, ...string) ([]byte, error)) { simctl = f }(simctl)
-	ran := false
-	simctl = func(context.Context, ...string) ([]byte, error) { ran = true; return nil, nil }
 
 	ctx := context.Background()
-	if _, err := simctlOn(ctx, "u", "boot", "u"); !errors.Is(err, errWake) {
-		t.Errorf("simctlOn: %v", err)
+	guarded := map[string]func() error{
+		"simctlOn":       func() error { _, err := simctlOn(ctx, "u", "boot", "u"); return err },
+		"launchctlOn":    func() error { _, err := launchctlOn(ctx, "u", "list"); return err },
+		"simctlLaunchOn": func() error { _, err := simctlLaunchOn(ctx, "u", nil, "launch", "u", "b"); return err },
+		"simctlArgv":     func() error { _, err := simctlArgv(ctx, "u", "spawn", "u", "log"); return err },
+		"simctlCmd":      func() error { return simctlCmd(ctx, "u", "getenv", "u", "HOME").Run() },
 	}
-	if _, err := launchctlOn(ctx, "u", "list"); !errors.Is(err, errWake) {
-		t.Errorf("launchctlOn: %v", err)
+	for name, run := range guarded {
+		if err := run(); !errors.Is(err, errWake) {
+			t.Errorf("%s: got %v, want the wake error", name, err)
+		}
 	}
-	if _, err := simctlLaunchOn(ctx, "u", nil, "launch", "u", "b"); !errors.Is(err, errWake) {
-		t.Errorf("simctlLaunchOn: %v", err)
+	if _, err := os.Stat(runs); !os.IsNotExist(err) {
+		t.Fatalf("xcrun ran after wake failed (stat: %v)", err)
 	}
-	if _, err := simctlArgv(ctx, "u", "spawn", "u", "log"); !errors.Is(err, errWake) {
-		t.Errorf("simctlArgv: %v", err)
+	for name, list := range map[string]func(context.Context, ...string) ([]byte, error){"simctlList": simctlList, "simctlListSeam": simctlListSeam} {
+		if out, err := list(ctx, "-j", "devices"); err != nil || strings.TrimSpace(string(out)) != "listed" {
+			t.Errorf("%s with wake failing: %q, %v", name, out, err)
+		}
 	}
-	if _, err := simctlCmd(ctx, "u", "getenv", "u", "HOME").Output(); !errors.Is(err, errWake) {
-		t.Errorf("simctlCmd: %v", err)
-	}
-	if ran {
-		t.Error("simctl ran after wake failed")
-	}
-	if _, err := simctlListSeam(ctx, "-j", "devices"); err != nil || !ran {
-		t.Errorf("simctlListSeam woke or failed: %v", err)
+	if raw, _ := os.ReadFile(runs); string(raw) != "simctl list -j devices\nsimctl list -j devices\n" {
+		t.Errorf("xcrun runs: %q", raw)
 	}
 }
