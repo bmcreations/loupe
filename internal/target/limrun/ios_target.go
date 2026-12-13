@@ -130,18 +130,33 @@ func (t *IOSTarget) Open(ctx context.Context, opts target.Options) (target.Strea
 		Height: t.height,
 		Name:   t.Label(),
 	}
+	t.mu.Unlock()
 	s := newIOSStream(conn, t, meta, t.token, t.now)
+
+	// Video is part of what Open promises: a viewer stream with no picture
+	// has nothing to show. A failure here ends only this new stream. It does
+	// not touch the headless control path (Tap, Swipe, Inspect, Screenshot),
+	// which runs over the CLI or a connection of its own while no stream is
+	// registered, so t.stream is set only once video is up.
+	if t.videoEndpoint != "" {
+		r, err := t.startVideo(ctx, s)
+		if err != nil {
+			t.traceVideo("ios-video-error", err)
+			_ = s.Close()
+			return nil, err
+		}
+		go t.watchVideo(s, r)
+	} else if t.trace != nil {
+		t.trace(map[string]any{"kind": "cloud", "provider": "limrun", "op": "ios-no-video-endpoint"})
+	}
+
+	t.mu.Lock()
 	t.stream = s
 	probe := !t.havePointsLocked() && !t.ptProbed
 	if probe {
 		t.ptProbed = true
 	}
 	t.mu.Unlock()
-	if t.videoEndpoint != "" {
-		go t.startVideo(ctx, s)
-	} else if t.trace != nil {
-		t.trace(map[string]any{"kind": "cloud", "provider": "limrun", "op": "ios-no-video-endpoint"})
-	}
 	if probe {
 		// Learn the size in points now, so touches from a viewer that never
 		// calls Inspect still land where they were aimed.
@@ -154,36 +169,54 @@ func (t *IOSTarget) Open(ctx context.Context, opts target.Options) (target.Strea
 	return s, nil
 }
 
-// startVideo opens the WebRTC receiver for s and feeds its pictures to the
-// stream. It ends the stream with an error if the receiver cannot start or
-// later stops: a viewer with no video has nothing to show, and the session
-// will reopen it.
-func (t *IOSTarget) startVideo(ctx context.Context, s *iosStream) {
+// startVideo opens the WebRTC receiver for s and attaches it, so its pictures
+// feed the stream. It returns once the answer is applied; a later failure
+// arrives through watchVideo.
+func (t *IOSTarget) startVideo(ctx context.Context, s *iosStream) (*rtcReceiver, error) {
 	dial := t.dial
 	if dial == nil {
 		dial = DialWSConn
 	}
 	conn, err := dial(ctx, t.videoEndpoint, t.videoToken)
 	if err != nil {
-		s.fail(err)
-		return
+		return nil, fmt.Errorf("limrun: iOS video: %s", scrubToken(err.Error(), t.videoToken))
 	}
 	r, err := startRTC(ctx, conn, t.videoToken, newReqID(), s.feedVideo, t.trace, t.rtc)
 	if err != nil {
-		s.fail(err)
-		return
+		return nil, fmt.Errorf("limrun: iOS video: %s", scrubToken(err.Error(), t.videoToken))
 	}
 	if !s.attachVideo(r) {
 		_ = r.Close()
-		return
+		return nil, errors.New("limrun: iOS video: stream closed during setup")
 	}
+	return r, nil
+}
+
+// watchVideo follows the receiver after Open returned. A TURN or ICE failure
+// usually lands here, well after setup. It ends only the viewer stream: the
+// stream is detached first, so Tap, Swipe, Inspect and Screenshot take the
+// headless path from the next call on, and the session reopens the stream.
+func (t *IOSTarget) watchVideo(s *iosStream, r *rtcReceiver) {
 	select {
 	case <-r.Done():
 		if err := r.Err(); err != nil {
+			t.traceVideo("ios-video-error", err)
+			t.forgetStream(s)
 			s.fail(err)
+			_ = s.Close()
 		}
 	case <-s.ctx.Done():
 	}
+}
+
+func (t *IOSTarget) traceVideo(op string, err error) {
+	if t.trace == nil || err == nil {
+		return
+	}
+	t.trace(map[string]any{
+		"kind": "cloud", "provider": "limrun", "op": op,
+		"err": scrubToken(err.Error(), t.videoToken),
+	})
 }
 
 // learnPoints asks the instance for its size in points: deviceInfo on the
@@ -519,7 +552,12 @@ func (t *IOSTarget) PressKey(ctx context.Context, keycode int) error {
 // opened for the purpose.
 func (t *IOSTarget) dispatch(ctx context.Context, actions []map[string]any, viaCLI func(context.Context) error) error {
 	if s := t.activeStream(); s != nil {
-		return s.perform(ctx, actions...)
+		err := s.perform(ctx, actions...)
+		if !errors.Is(err, errStreamNotSent) {
+			return err
+		}
+		// The stream ended before the batch was written (its video failed, or
+		// the viewer left), so the headless path can still send it.
 	}
 	if t.runCLI != nil {
 		if viaCLI != nil {
