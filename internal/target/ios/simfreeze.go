@@ -210,11 +210,10 @@ var (
 	freezeOwner atomic.Pointer[string]
 	// freezeTrace records freeze and thaw events.
 	freezeTrace atomic.Pointer[func(map[string]any)]
-	// exitMu puts every freeze before or after ThawMine: a freeze holds it
-	// shared while it decides and stops the tree, and once ThawMine has
-	// set exiting, none starts.
-	exitMu  sync.RWMutex
-	exiting bool
+	// exiting is set by ThawMine. A freeze checks it after writing its
+	// marker and before each stop round, and rolls back once it is set, so
+	// every marker of this process is either seen by ThawMine or removed.
+	exiting atomic.Bool
 )
 
 func freezeOf(udid string) *freezeState {
@@ -527,9 +526,7 @@ func freezeOnce(ctx context.Context, udid string, c freezeChecks, waited time.Du
 		return false, err
 	}
 	defer unlock()
-	exitMu.RLock()
-	defer exitMu.RUnlock()
-	if exiting || Paused(udid) || freshFile(freezeFile(udid, ".awake"), c.idle, time.Now()) {
+	if exiting.Load() || Paused(udid) || freshFile(freezeFile(udid, ".awake"), c.idle, time.Now()) {
 		return false, nil
 	}
 	f := freezeOf(udid)
@@ -547,14 +544,27 @@ func freezeOnce(ctx context.Context, udid string, c freezeChecks, waited time.Du
 		return false, err
 	}
 	// A use that stamped before the marker landed is seen here; one after it
-	// sees the marker and waits on the lock to thaw.
-	if f.holds.Load() > 0 || freshFile(freezeFile(udid, ".used"), c.idle, time.Now()) {
+	// sees the marker and waits on the lock to thaw. ThawMine sets exiting
+	// before it lists markers, so it sees this one or this sees exiting.
+	if exiting.Load() || f.holds.Load() > 0 || freshFile(freezeFile(udid, ".used"), c.idle, time.Now()) {
 		os.Remove(freezeFile(udid, ".frozen"))
 		return false, nil
 	}
-	n, err := stopTree(ctx, udid)
+	// A boot holds this from before its thaw-all until it is up: either it
+	// started first and this backs off, or its thaw-all waits for the stop
+	// and finds this marker.
+	unboots, ok := tryFreezeBoots()
+	if !ok {
+		os.Remove(freezeFile(udid, ".frozen"))
+		return false, nil
+	}
+	defer unboots()
+	n, err := stopTree(ctx, udid, root.pid)
 	if err != nil {
-		_, cerr := contTree(ctx, udid)
+		// The caller's context may be the reason, so the rollback gets its own.
+		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), thawWithin)
+		_, _, cerr := contTree(rctx, udid, root.pid)
+		cancel()
 		if cerr == nil {
 			os.Remove(freezeFile(udid, ".frozen"))
 		}
@@ -566,16 +576,36 @@ func freezeOnce(ctx context.Context, udid string, c freezeChecks, waited time.Du
 	return true, nil
 }
 
-// stopTree sends SIGSTOP to udid's launchd_sim and then its descendants,
-// rescanning until none is left running. It returns the tree's size.
-func stopTree(ctx context.Context, udid string) (int, error) {
-	deadline := time.Now().Add(freezeWithin)
+// ourTree is udid's process tree, root first, while its launchd_sim is
+// still root: another pid there is another boot, which a freeze did not
+// decide on and a thaw must not touch. ok is false for that other boot,
+// and the tree is empty when no launchd_sim runs.
+func ourTree(ps []proc, udid string, root int) ([]proc, bool) {
+	tree := simTree(ps, udid)
+	if len(tree) > 0 && tree[0].pid != root {
+		return nil, false
+	}
+	return tree, true
+}
+
+// stopTree sends SIGSTOP to udid's launchd_sim, which must still be root,
+// and then its descendants, rescanning until none is left running, within
+// freezeWithin. It returns the tree's size.
+func stopTree(ctx context.Context, udid string, root int) (int, error) {
+	ctx, cancel := context.WithTimeout(ctx, freezeWithin)
+	defer cancel()
 	for round := 0; ; round++ {
+		if exiting.Load() {
+			return 0, errors.New("server exiting")
+		}
 		ps, err := psTable(ctx)
 		if err != nil {
 			return 0, err
 		}
-		tree := simTree(ps, udid)
+		tree, ours := ourTree(ps, udid, root)
+		if !ours {
+			return 0, errors.New("launchd_sim changed")
+		}
 		if len(tree) == 0 {
 			return 0, errors.New("launchd_sim is gone")
 		}
@@ -588,7 +618,7 @@ func stopTree(ctx context.Context, udid string) (int, error) {
 		if len(todo) == 0 {
 			return len(tree), nil
 		}
-		if round == freezeRounds || time.Now().After(deadline) {
+		if round == freezeRounds || ctx.Err() != nil {
 			return len(tree), fmt.Errorf("%d of %d processes still running after %d rounds", len(todo), len(tree), round)
 		}
 		// todo keeps the tree's order, so the root is stopped first and
@@ -601,15 +631,21 @@ func stopTree(ctx context.Context, udid string) (int, error) {
 }
 
 // contTree sends SIGCONT to udid's launchd_sim and then each stopped
-// descendant, until none is stopped. A tree that is gone counts as thawed.
-func contTree(ctx context.Context, udid string) (int, error) {
-	deadline := time.Now().Add(thawWithin)
+// descendant, until none is stopped, within thawWithin. A tree that is gone,
+// or whose root is no longer root, counts as thawed: stale reports the
+// second, whose processes are left alone.
+func contTree(ctx context.Context, udid string, root int) (n int, stale bool, err error) {
+	ctx, cancel := context.WithTimeout(ctx, thawWithin)
+	defer cancel()
 	for round := 0; ; round++ {
 		ps, err := psTable(ctx)
 		if err != nil {
-			return 0, err
+			return 0, false, err
 		}
-		tree := simTree(ps, udid)
+		tree, ours := ourTree(ps, udid, root)
+		if !ours {
+			return 0, true, nil
+		}
 		var todo []proc
 		for _, p := range tree {
 			if p.stopped() {
@@ -617,10 +653,10 @@ func contTree(ctx context.Context, udid string) (int, error) {
 			}
 		}
 		if len(todo) == 0 {
-			return len(tree), nil
+			return len(tree), false, nil
 		}
-		if round == thawRounds || time.Now().After(deadline) {
-			return len(tree), fmt.Errorf("%d of %d processes still stopped after %d rounds", len(todo), len(tree), round)
+		if round == thawRounds || ctx.Err() != nil {
+			return len(tree), false, fmt.Errorf("%d of %d processes still stopped after %d rounds", len(todo), len(tree), round)
 		}
 		for _, p := range todo {
 			_ = signalPID(p.pid, sigCont)
@@ -631,7 +667,9 @@ func contTree(ctx context.Context, udid string) (int, error) {
 
 // thawSim thaws udid under its lock and removes the marker. hold says
 // whether to start the awake hold, for a thaw nobody asked for. A thaw that
-// fails keeps the marker, so the next call tries again rather than run.
+// fails keeps the marker, so the next call tries again rather than run. Only
+// the marker's launchd_sim is signalled: a marker left from an earlier boot
+// is dropped, and a debugger's stopped process in the new one stays stopped.
 func thawSim(ctx context.Context, udid, reason string, hold bool) error {
 	unlock, err := lockSim(ctx, udid)
 	if err != nil {
@@ -642,8 +680,12 @@ func thawSim(ctx context.Context, udid, reason string, hold bool) error {
 		return nil
 	}
 	started := time.Now()
-	n, err := contTree(ctx, udid)
+	m, _ := readMarker(udid)
+	n, stale, err := contTree(ctx, udid, m.Root)
 	rec := map[string]any{"action": "thaw", "target": "sim:" + udid, "tookMs": time.Since(started).Milliseconds(), "procs": n, "reason": reason}
+	if stale {
+		rec["stale"] = true
+	}
 	if err != nil {
 		unlock()
 		rec["error"] = err.Error()
@@ -708,11 +750,12 @@ func AnyFrozen() bool { return len(frozenUDIDs()) > 0 }
 
 // ThawAll thaws every frozen simulator, whoever froze it, and starts each
 // one's awake hold without stamping a use: a boot beside a frozen simulator
-// stalls, so this runs before any boot. It returns how many it thawed.
-func ThawAll(ctx context.Context, reason string) int {
+// stalls, so this runs before any boot. It returns how many it thawed, and
+// an error naming each that stayed frozen.
+func ThawAll(ctx context.Context, reason string) (int, error) {
 	udids := frozenUDIDs()
 	if len(udids) == 0 {
-		return 0
+		return 0, nil
 	}
 	started := time.Now()
 	n := 0
@@ -727,23 +770,57 @@ func ThawAll(ctx context.Context, reason string) int {
 	rec := map[string]any{"action": "thaw-all", "tookMs": time.Since(started).Milliseconds(), "procs": n, "reason": reason}
 	if len(errs) > 0 {
 		rec["error"] = strings.Join(errs, "; ")
+		traceFreeze(rec)
+		return n, fmt.Errorf("%w: %s", ErrNotThawed, strings.Join(errs, "; "))
 	}
 	traceFreeze(rec)
-	return n
+	return n, nil
+}
+
+// holdBoots marks a boot in progress on this Mac until the returned func
+// runs. Boots share the hold; a freeze needs it alone (freezeOnce), so none
+// lands between a boot's thaw-all and the simulator coming up.
+func holdBoots(ctx context.Context) (func(), error) {
+	unlock, err := lockFile(ctx, filepath.Join(freezeDir(), "boot.lock"), false, lockWait)
+	if err != nil {
+		return nil, err
+	}
+	var once sync.Once
+	return func() { once.Do(unlock) }, nil
+}
+
+// tryFreezeBoots takes the boot hold alone without waiting; ok false means a
+// boot is in progress.
+func tryFreezeBoots() (func(), bool) {
+	path := filepath.Join(freezeDir(), "boot.lock")
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, false
+	}
+	if ok, _ := tryFlock(f, true); !ok {
+		f.Close()
+		return nil, false
+	}
+	return func() { funlock(f); f.Close() }, true
 }
 
 // ThawMine thaws the simulators this process froze, for a graceful exit,
-// after the last freeze in flight, and no freeze starts after it.
+// all at once within ctx. No freeze starts after it, and one in flight rolls
+// back.
 func ThawMine(ctx context.Context) {
-	exitMu.Lock()
-	exiting = true
-	exitMu.Unlock()
+	exiting.Store(true)
 	me := os.Getpid()
+	var wg sync.WaitGroup
 	for _, u := range frozenUDIDs() {
 		if m, ok := readMarker(u); ok && m.Owner == me {
-			_ = thawSim(ctx, u, "exit", false)
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				_ = thawSim(ctx, u, "exit", false)
+			}()
 		}
 	}
+	wg.Wait()
 }
 
 // SweepAtStart thaws what a server that died left frozen: markers whose
@@ -759,16 +836,19 @@ func SweepAtStart(ctx context.Context) {
 }
 
 // SweepStopped thaws each simulator whose launchd_sim is stopped with no
-// marker. A freeze writes its marker before the first SIGSTOP, so such a
-// tree is left over from a freeze that crashed. Only the root decides: a
-// stopped child under a running root may be someone's debugger.
+// marker and is the one a boot record in this freezeDir names. A freeze
+// writes its marker before the first SIGSTOP, so such a tree is left over
+// from a freeze that crashed. Any other stopped root is not this
+// namespace's: a server with its own freezeDir, a debugger, or a person.
+// Only the root decides: a stopped child under a running root may be
+// someone's debugger.
 func SweepStopped(ctx context.Context) {
 	ps, err := psTable(ctx)
 	if err != nil {
 		return
 	}
 	for udid, root := range simRoots(ps) {
-		if !root.stopped() || Paused(udid) {
+		if r, ok := readBootRecord(udid); !root.stopped() || !ok || !r.Slim || r.Root != root.pid || Paused(udid) {
 			continue
 		}
 		unlock, err := lockSim(ctx, udid)
@@ -777,7 +857,7 @@ func SweepStopped(ctx context.Context) {
 		}
 		if !Paused(udid) {
 			started := time.Now()
-			n, err := contTree(ctx, udid)
+			n, _, err := contTree(ctx, udid, root.pid)
 			rec := map[string]any{"action": "thaw", "target": "sim:" + udid, "tookMs": time.Since(started).Milliseconds(), "procs": n, "reason": "unmarked"}
 			if err != nil {
 				rec["error"] = err.Error()
@@ -904,11 +984,11 @@ func (s *Simulator) stopOnce(ctx context.Context, c freezeChecks, waited time.Du
 	if err != nil {
 		return false, err
 	}
-	_, idleSec, ok, err := idleChecks(ctx, udid, c)
+	root, idleSec, ok, err := idleChecks(ctx, udid, c)
 	if ok && err == nil && Paused(udid) {
 		// Thawed under the same lock, so nothing freezes it again before
 		// the shutdown, which would hang on a frozen simulator.
-		if _, err = contTree(ctx, udid); err == nil {
+		if _, _, err = contTree(ctx, udid, root.pid); err == nil {
 			os.Remove(freezeFile(udid, ".frozen"))
 		}
 	}

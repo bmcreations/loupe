@@ -377,3 +377,33 @@ func TestSimulatorPassRechecksAfterAWait(t *testing.T) {
 		tc.clear(old.ID())
 	}
 }
+
+// A simulator first listed already up was booted outside loupe, so frozen
+// simulators thaw before that boot stalls beside them. The first listing
+// finds every simulator up and thaws nothing.
+func TestSimulatorFirstListedBootedThawsFrozenOnes(t *testing.T) {
+	const frozen = "SIM-FROZEN-ARRIVAL"
+	marker := freezeFile(t, frozen, ".frozen")
+	if err := os.WriteFile(marker, []byte(`{"root":4242,"owner":1}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Remove(marker) })
+	m := NewManager(target.Options{})
+	t0 := time.Now()
+	up := ios.SimInfo{UDID: "SIM-UP-AT-START", Name: "up", State: "Booted"}
+	m.SyncSimulatorsAt(t0, []ios.SimInfo{up}, "")
+	time.Sleep(200 * time.Millisecond)
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatalf("the first listing thawed: %v", err)
+	}
+	arrived := ios.SimInfo{UDID: "SIM-BOOTED-OUTSIDE", Name: "outside", State: "Booting"}
+	m.SyncSimulatorsAt(t0.Add(time.Second), []ios.SimInfo{up, arrived}, "")
+	for deadline := time.Now().Add(3 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		if _, err := os.Stat(marker); os.IsNotExist(err) {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("a simulator first listed Booting left the frozen one marked")
+		}
+	}
+}

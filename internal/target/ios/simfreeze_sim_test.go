@@ -477,3 +477,120 @@ func TestPauseSettingRacesTheWarmCheck(t *testing.T) {
 		return in.proc == nil
 	})
 }
+
+// bootSim is a Shutdown simulator whose simctl is the fake boot, listing it.
+func bootSim(t *testing.T, udid string, states ...string) (*Simulator, *fakeBoot) {
+	t.Helper()
+	f := installFakeBoot(t, states...)
+	f.listOut = func(state string) string {
+		return `{"devices":{"r":[{"udid":"` + udid + `","state":"` + state + `"}]}}`
+	}
+	s := NewSimulator(SimInfo{UDID: udid, Name: "freeze", State: "Shutdown"}, "")
+	return s, f
+}
+
+// The slim preference alone proves nothing: a boot that did not come up
+// with its slim labels disabled is recorded as a full boot.
+func TestBootRecordsSlimOnlyWhenTheBootConfirmsIt(t *testing.T) {
+	newFakeProcs(t, twoSims()...)
+	readyToFreeze(t, udidA, 100)
+	os.Remove(freezeFile(udidA, ".booted"))
+	s, _ := bootSim(t, udidA, "Shutdown")
+	s.SetBootHooks(func() bool { return true }, nil)
+
+	if err := s.Boot(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	r, ok := readBootRecord(udidA)
+	if !ok || r.Root != 100 {
+		t.Fatalf("boot record %+v, %v; want loupe's boot of root 100", r, ok)
+	}
+	if r.Slim {
+		t.Fatal("recorded slim with no slim label confirmed")
+	}
+}
+
+// A Boot that waits out an earlier Boot's timed-out bootstatus still records
+// the boot as loupe's own.
+func TestBootRecordSurvivesATimedOutWait(t *testing.T) {
+	newFakeProcs(t, twoSims()...)
+	readyToFreeze(t, udidA, 100)
+	os.Remove(freezeFile(udidA, ".booted"))
+	s, f := bootSim(t, udidA, "Shutdown", "Booting")
+	h := holdBootstatus(f)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	if err := s.Boot(ctx); err == nil {
+		t.Fatal("Boot with a held bootstatus returned no error")
+	}
+	f.setStates("Booting")
+	h.let()
+	if err := s.Boot(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := readBootRecord(udidA); !ok {
+		t.Fatal("the boot loupe started has no boot record after the retry")
+	}
+}
+
+// The use is stamped before the probe, so another server's freeze during it
+// sees a fresh use rather than finding the simulator idle.
+func TestBootStampsAUseBeforeTheProbe(t *testing.T) {
+	newFakeProcs(t, twoSims()...)
+	readyToFreeze(t, udidA, 100)
+	s, f := bootSim(t, udidA, "Booted")
+	s.Update(SimInfo{UDID: udidA, Name: "freeze", State: "Booted"})
+	var fresh, probed atomic.Bool
+	f.hook = func(verb string) {
+		if verb == "list" && !probed.Swap(true) {
+			fresh.Store(freshFile(freezeFile(udidA, ".used"), time.Minute, time.Now()))
+		}
+	}
+	if err := s.Boot(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if !fresh.Load() {
+		t.Fatal("the probe ran with no use stamped")
+	}
+}
+
+// No freeze lands while a boot runs anywhere on the Mac: the boot's thaw-all
+// has already passed, and a simulator stopped now stalls the boot.
+func TestNoFreezeDuringABoot(t *testing.T) {
+	procs := newFakeProcs(t, twoSims()...)
+	readyToFreeze(t, udidA, 100)
+	s, f := bootSim(t, udidB, "Shutdown")
+	var froze atomic.Bool
+	f.hook = func(verb string) {
+		if verb == "bootstatus" {
+			ok, _ := freezeIfIdle(context.Background(), udidA, minute)
+			froze.Store(ok)
+		}
+	}
+	if err := s.Boot(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if froze.Load() || Paused(udidA) || len(procs.signalled()) != 0 {
+		t.Fatalf("froze %v, marker %v, signals %v during a boot", froze.Load(), Paused(udidA), procs.signalled())
+	}
+	if froze, err := freezeIfIdle(context.Background(), udidA, minute); !froze || err != nil {
+		t.Fatalf("freeze after the boot = %v, %v", froze, err)
+	}
+}
+
+// A frozen simulator that will not thaw fails the boot before simctl boot,
+// which would stall beside it.
+func TestBootFailsWhenAFrozenSimulatorStaysStopped(t *testing.T) {
+	procs := newFakeProcs(t, twoSims()...)
+	readyToFreeze(t, udidA, 100)
+	mustFreeze(t, udidA, minute)
+	procs.deaf[sent{100, sigCont}] = true
+	s, f := bootSim(t, udidB, "Shutdown")
+	if err := s.Boot(t.Context()); err == nil {
+		t.Fatal("Boot went ahead beside a simulator that stayed frozen")
+	}
+	if n := f.count("boot"); n != 0 {
+		t.Fatalf("simctl boot ran %d times beside a frozen simulator", n)
+	}
+}

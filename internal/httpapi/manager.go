@@ -439,7 +439,9 @@ func (m *Manager) SyncSimulatorsAt(listedAt time.Time, sims []ios.SimInfo, simca
 	if listedAt.Before(m.simListedAt) {
 		return
 	}
+	first := m.simListedAt.IsZero()
 	m.simListedAt = listedAt
+	arrivedUp := false
 
 	seen := map[string]bool{}
 	for _, info := range sims {
@@ -460,8 +462,19 @@ func (m *Manager) SyncSimulatorsAt(listedAt time.Time, sims []ios.SimInfo, simca
 			sim := ios.NewSimulator(info, simcap)
 			sim.SetBootHooks(m.simSlim.Load, func(r map[string]any) { m.trace.Record(r) })
 			m.targets[id] = sim
+			// Booted outside loupe since the last listing: a boot beside a
+			// frozen simulator stalls, so thaw them. The first listing
+			// finds every simulator already up, and thaws nothing.
+			arrivedUp = arrivedUp || !first && (info.State == "Booting" || info.State == "Booted")
 		}
 		m.setPresence(id, "device")
+	}
+	if arrivedUp && ios.AnyFrozen() {
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), pauseBudget)
+			defer cancel()
+			ios.ThawAll(ctx, "outside-boot")
+		}()
 	}
 	for id, t := range m.targets {
 		if _, ok := t.(*ios.Simulator); !ok || seen[id] {

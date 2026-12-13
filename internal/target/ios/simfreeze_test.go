@@ -28,6 +28,7 @@ func TestMain(m *testing.M) {
 const (
 	udidA = "AAAAAAAA-0000-0000-0000-000000000001"
 	udidB = "BBBBBBBB-0000-0000-0000-000000000002"
+	udidC = "CCCCCCCC-0000-0000-0000-000000000003"
 )
 
 func rootCmd(udid string) string {
@@ -62,7 +63,11 @@ func newFakeProcs(t *testing.T, procs ...proc) *fakeProcs {
 	})
 	simctl = func(context.Context, ...string) ([]byte, error) { return nil, nil }
 	simLaunchctl = func(context.Context, string, ...string) ([]byte, error) { return nil, nil }
-	psTable = func(context.Context) ([]proc, error) {
+	psTable = func(ctx context.Context) ([]proc, error) {
+		// Real ps runs under exec.CommandContext.
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		f.mu.Lock()
 		defer f.mu.Unlock()
 		return slices.Clone(f.procs), nil
@@ -128,9 +133,7 @@ func twoSims() []proc {
 // hour, booted slim by loupe with root as its launchd_sim.
 func readyToFreeze(t *testing.T, udid string, root int) {
 	t.Helper()
-	exitMu.Lock()
-	exiting = false // a ThawMine in an earlier test
-	exitMu.Unlock()
+	exiting.Store(false) // a ThawMine in an earlier test
 	for _, ext := range []string{".used", ".frozen", ".booted", ".awake"} {
 		os.Remove(freezeFile(udid, ext))
 	}
@@ -489,15 +492,130 @@ func TestSweepStoppedOnlyUnmarkedRoots(t *testing.T) {
 	procs[2].stat = "T"  // A's launchd_sim, no marker: a crashed freeze
 	procs[3].stat = "T"  // and a child
 	procs[7].stat = "T+" // B's SpringBoard alone, under a running root
+	// C: stopped, but no boot record here names it. A server with its own
+	// freezeDir froze it, or a person stopped it.
+	procs = append(procs, proc{400, 1, "T", rootCmd(udidC)}, proc{401, 400, "T", "/Library/.../SpringBoard"})
 	f := newFakeProcs(t, procs...)
-	os.Remove(freezeFile(udidA, ".frozen"))
-	os.Remove(freezeFile(udidB, ".frozen"))
+	readyToFreeze(t, udidA, 100)
+	readyToFreeze(t, udidB, 200)
+	for _, ext := range []string{".frozen", ".booted"} {
+		os.Remove(freezeFile(udidC, ext))
+	}
 	SweepStopped(context.Background())
 	if f.stat(100) != "S" || f.stat(101) != "S" {
 		t.Fatal("unmarked stopped tree left stopped")
 	}
 	if f.stat(201) != "T+" {
 		t.Fatal("swept a stopped child under a running root")
+	}
+	if f.stat(400) != "T" || f.stat(401) != "T" {
+		t.Fatal("swept a stopped tree this freezeDir never booted")
+	}
+}
+
+// The hub probe runs between the eligibility check and the first SIGSTOP. A
+// simulator that reboots inside it has a new launchd_sim, which the freeze
+// never decided on and must not stop.
+func TestFreezeRefusesARootReplacedDuringTheProbe(t *testing.T) {
+	f := newFakeProcs(t, twoSims()...)
+	readyToFreeze(t, udidA, 100)
+	hub := func(context.Context) (bool, error) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		f.procs[2].pid, f.procs[3].ppid, f.procs[5].ppid = 110, 110, 110
+		return false, nil
+	}
+	if froze, err := freezeIfIdle(context.Background(), udidA, freezeChecks{idle: time.Minute, hub: hub}); froze || err == nil {
+		t.Fatalf("freezeIfIdle = %v, %v; want false and an error", froze, err)
+	}
+	for _, s := range f.signalled() {
+		t.Errorf("signalled %d with %v", s.pid, s.sig)
+	}
+	if Paused(udidA) {
+		t.Error("marker left after the refused freeze")
+	}
+}
+
+// A caller whose context ends after the first SIGSTOP still gets the tree
+// rolled back: the rollback has its own context.
+func TestFreezeRollsBackAfterTheCallerCancels(t *testing.T) {
+	f := newFakeProcs(t, twoSims()...)
+	readyToFreeze(t, udidA, 100)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	f.deaf[sent{101, sigStop}] = true // so a second round is needed
+	f.onSignal = func(_ *fakeProcs, s sent) {
+		if s.sig == sigStop {
+			cancel()
+		}
+	}
+	if froze, err := freezeIfIdle(ctx, udidA, minute); froze || err == nil {
+		t.Fatalf("freezeIfIdle = %v, %v; want false and an error", froze, err)
+	}
+	for _, pid := range []int{100, 101, 102, 103} {
+		if st := f.stat(pid); st == "T" {
+			t.Errorf("pid %d left stopped", pid)
+		}
+	}
+	if Paused(udidA) {
+		t.Error("marker left after a rollback that worked")
+	}
+}
+
+// ThawMine starts on a server's exit grace at once: a freeze stuck in its
+// hub probe on one simulator neither delays the thaw of another nor freezes
+// once ThawMine has run.
+func TestThawMineDoesNotWaitForAFreezeInFlight(t *testing.T) {
+	f := newFakeProcs(t, twoSims()...)
+	readyToFreeze(t, udidB, 200)
+	mustFreeze(t, udidB, minute)
+	readyToFreeze(t, udidA, 100)
+	inHub, release := make(chan struct{}), make(chan struct{})
+	hub := func(context.Context) (bool, error) {
+		close(inHub)
+		<-release
+		return false, nil
+	}
+	done := make(chan bool)
+	go func() {
+		froze, _ := freezeIfIdle(context.Background(), udidA, freezeChecks{idle: time.Minute, hub: hub})
+		done <- froze
+	}()
+	<-inHub
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	started := time.Now()
+	ThawMine(ctx)
+	if took := time.Since(started); took > time.Second || Paused(udidB) || f.stat(200) != "S" {
+		t.Fatalf("ThawMine took %v, B paused %v stat %q; want B thawed at once", took, Paused(udidB), f.stat(200))
+	}
+	close(release)
+	if <-done || Paused(udidA) || f.stat(100) != "Ss" {
+		t.Fatal("froze after ThawMine")
+	}
+}
+
+// A marker whose launchd_sim is not the one running is from an earlier
+// boot. The thaw drops it and signals nothing: a stopped process in the new
+// boot belongs to a debugger.
+func TestThawDropsAStaleMarkerWithoutSignalling(t *testing.T) {
+	f := newFakeProcs(t, twoSims()...)
+	readyToFreeze(t, udidA, 100)
+	mustFreeze(t, udidA, minute)
+	n := len(f.signalled())
+	f.mu.Lock()
+	f.procs[2] = proc{110, 1, "Ss", rootCmd(udidA)}
+	f.procs[3] = proc{111, 110, "T", "/Library/.../debugged app"}
+	f.procs[4].ppid, f.procs[5].ppid = 999, 999
+	f.mu.Unlock()
+	if err := wakeSim(context.Background(), udidA); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.signalled()[n:]; len(got) != 0 {
+		t.Errorf("signalled %v after a reboot", got)
+	}
+	if Paused(udidA) || f.stat(111) != "T" {
+		t.Errorf("paused %v, debugged process %q; want marker gone, process stopped", Paused(udidA), f.stat(111))
 	}
 }
 
@@ -506,8 +624,8 @@ func TestThawAllSetsHoldNotUse(t *testing.T) {
 	readyToFreeze(t, udidA, 100)
 	mustFreeze(t, udidA, minute)
 	idleBefore, _ := IdleFor(udidA, time.Now())
-	if n := ThawAll(context.Background(), "boot"); n != 1 {
-		t.Fatalf("ThawAll = %d, want 1", n)
+	if n, err := ThawAll(context.Background(), "boot"); n != 1 || err != nil {
+		t.Fatalf("ThawAll = %d, %v; want 1, nil", n, err)
 	}
 	if Paused(udidA) {
 		t.Fatal("still frozen")
