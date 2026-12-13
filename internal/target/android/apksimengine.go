@@ -69,15 +69,16 @@ func (p *ApksimProcess) scanEngines() (apksimEngineScan, error) {
 		return apksimEngineScan{}, fmt.Errorf("apksim %s: read the process table: %w", p.name, err)
 	}
 	scan := apksimEngineScan{all: map[int]bool{}}
-	config, instance := p.engineConfig(), InstanceName(p.name)
+	config, instance, cli := p.engineConfig(), InstanceName(p.name), p.rt.cfg.CLI()
 	for _, pr := range ps {
+		inst, _, adbd := droidsimAdbd(pr.args, cli)
 		switch {
 		case apksimEngineOf(pr.args, config):
 			scan.own = append(scan.own, pr.pid)
 			scan.all[pr.pid] = true
 		case len(pr.args) > 0 && filepath.Base(pr.args[0]) == apksimEngineName:
 			scan.all[pr.pid] = true
-		case runsDroidsimAdbd(pr.args) && flagValue(pr.args, "--instance") == instance:
+		case adbd && inst == instance:
 			scan.adbd = true
 		}
 	}

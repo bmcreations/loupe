@@ -6,11 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -32,6 +34,9 @@ var (
 	// apksimAdoptPoll is how often an adopted engine, which is not loupe's
 	// child, is checked for exit.
 	apksimAdoptPoll = 500 * time.Millisecond
+	// apksimAdoptVerify is how often a watch of an adopted engine also reads
+	// the process table, to tell its pids from processes that took them over.
+	apksimAdoptVerify = 5 * time.Second
 	// apksimEnginePoll is how often a run looks for its engine's control
 	// socket. adbd runs from the listening line, but the engine behind it,
 	// with its socket and ring, starts only when the first app launches.
@@ -105,6 +110,20 @@ type ApksimRuntime struct {
 	synced   chan struct{}
 	syncOnce sync.Once
 	noSync   atomic.Bool
+
+	// onAdopt runs after a Boot adopts an engine. Under mu.
+	onAdopt func()
+}
+
+// OnAdopt sets f to run after a Boot adopts an engine a previous loupe
+// started, before the Boot returns and with no lock of the simulator held.
+// adb dropped the engine's serial while nothing owned it and sends no new
+// listing for it, so f passes adb's last listing through the device sync
+// again. Nil means nothing runs.
+func (r *ApksimRuntime) OnAdopt(f func()) {
+	r.mu.Lock()
+	r.onAdopt = f
+	r.mu.Unlock()
 }
 
 // ErrApksimOff is returned by Boot while the apksim setting is off.
@@ -333,6 +352,11 @@ type ApksimStatus struct {
 	// Port is the console port; adbd listens on Port+1.
 	Port    int
 	Adopted bool
+	// Ready is whether a running simulator takes adb calls: it was adopted,
+	// adb lists its serial as a device, or its boot's wait for adb settled
+	// without an error. A boot whose caller stopped waiting is running but
+	// not ready until then.
+	Ready bool
 	// ADB is adb's entry for Serial and Listed whether adb lists it, from the
 	// last device sync.
 	ADB       DeviceInfo
@@ -350,6 +374,7 @@ func (p *ApksimProcess) Status() ApksimStatus {
 		if r.listening {
 			st.State = "running"
 		}
+		st.Ready = r.adopted || r.adbReady || r.readyWait.settledOK()
 	}
 	return st
 }
@@ -396,10 +421,27 @@ func apksimEnv(base []string, capLib, config string) []string {
 
 // Boot starts the simulator and returns once adbd prints its listening line
 // with the serial loupe reserved. An engine for this instance that loupe lost
-// track of is adopted instead of started twice. Boot returns nil at once when
+// track of is adopted instead of started twice, and the runtime's OnAdopt
+// runs before Boot returns. Boot returns nil at once when
 // the simulator already runs. A boot that fails on its own, not because ctx
 // ended or Stop cancelled it, leaves its error as Status's LastError.
-func (p *ApksimProcess) Boot(ctx context.Context) (err error) {
+func (p *ApksimProcess) Boot(ctx context.Context) error {
+	var adopted bool
+	err := p.boot(ctx, &adopted)
+	if adopted && err == nil {
+		p.rt.mu.Lock()
+		f := p.rt.onAdopt
+		p.rt.mu.Unlock()
+		if f != nil {
+			f()
+		}
+	}
+	return err
+}
+
+// boot is Boot under opMu. It sets *adopted when it adopted an engine rather
+// than starting one.
+func (p *ApksimProcess) boot(ctx context.Context, adopted *bool) (err error) {
 	p.opMu.Lock()
 	defer p.opMu.Unlock()
 	if p.current() != nil {
@@ -444,6 +486,7 @@ func (p *ApksimProcess) Boot(ctx context.Context) (err error) {
 		return errors.New("apksim: the android CLI was not found")
 	}
 	if ok, err := p.adoptLocked(ctx); ok || err != nil {
+		*adopted = ok
 		return err
 	}
 	dir, err := cfg.Store.PrepareInstanceDir(p.name)
@@ -738,9 +781,50 @@ func (p *ApksimProcess) signalRun(run *apksimRun, sig syscall.Signal) {
 		_ = target.SignalGroup(run.cmd.Process.Pid, sig)
 		return
 	}
-	for _, pid := range run.pids {
+	// An adopted pid may have exited and gone to another process since the
+	// last look, so each signal goes only to a pid a fresh read of the table
+	// still shows running this simulator's adbd. A table that cannot be read
+	// signals nothing.
+	pids, err := p.adoptedPids(run)
+	if err != nil {
+		log.Printf("apksim %s: not signalling adopted engine %v: %v", p.name, run.pids, err)
+	}
+	for _, pid := range pids {
 		_ = target.SignalPID(pid, sig)
 	}
+}
+
+// videoState is the current run's pack and video error, read under the
+// lock the listening line writes them under. Both are zero with no run.
+func (p *ApksimProcess) videoState() (packDir string, videoErr error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.run == nil {
+		return "", nil
+	}
+	return p.run.packDir, p.run.videoErr
+}
+
+// adoptedPids reads the process table and returns the pids of the adopted
+// run whose rows still parse as this simulator's adbd on the run's port.
+func (p *ApksimProcess) adoptedPids(run *apksimRun) ([]int, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	ps, err := apksimProcesses(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("read the process table: %w", err)
+	}
+	instance, cli := InstanceName(p.name), p.rt.cfg.CLI()
+	var live []int
+	for _, pr := range ps {
+		if !slices.Contains(run.pids, pr.pid) {
+			continue
+		}
+		if inst, port, ok := droidsimAdbd(pr.args, cli); ok && inst == instance && port == run.port+1 {
+			live = append(live, pr.pid)
+		}
+	}
+	return live, nil
 }
 
 // stopRun sends adbd and the detached engine SIGTERM, then SIGKILL after the
@@ -841,20 +925,18 @@ func (p *ApksimProcess) adoptLocked(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("apksim %s: read the process table: %w", p.name, err)
 	}
-	instance, engineConfig := InstanceName(p.name), p.engineConfig()
+	instance, engineConfig, cli := InstanceName(p.name), p.engineConfig(), cfg.CLI()
 	var pids []int
-	port := 0
+	adbPorts := map[int]bool{}
 	orphan := false
 	for _, pr := range ps {
 		if apksimEngineOf(pr.args, engineConfig) {
 			orphan = true
 		}
-		if !runsDroidsimAdbd(pr.args) || flagValue(pr.args, "--instance") != instance {
-			continue
-		}
-		pids = append(pids, pr.pid)
-		if n, err := strconv.Atoi(flagValue(pr.args, "--port")); err == nil && n > 1 {
-			port = n - 1
+		// The launcher and the front end it runs both match, on one port.
+		if inst, n, ok := droidsimAdbd(pr.args, cli); ok && inst == instance {
+			pids = append(pids, pr.pid)
+			adbPorts[n] = true
 		}
 	}
 	sock := cfg.Store.ControlSocket(p.name)
@@ -872,7 +954,14 @@ func (p *ApksimProcess) adoptLocked(ctx context.Context) (bool, error) {
 		}
 		return false, nil
 	}
-	if port == 0 {
+	if len(adbPorts) > 1 {
+		return false, fmt.Errorf("apksim %s: adbd processes %v serve different ports %v, so none is adopted", p.name, pids, slices.Sorted(maps.Keys(adbPorts)))
+	}
+	port := 0
+	for n := range adbPorts {
+		port = n - 1
+	}
+	if port <= 0 {
 		return false, fmt.Errorf("apksim %s: engine %v runs without --port, so its serial is unknown", p.name, pids)
 	}
 	sim, err := cfg.Store.Get(p.name)
@@ -936,10 +1025,14 @@ func (p *ApksimProcess) adoptLocked(ctx context.Context) (bool, error) {
 }
 
 // watchAdopted polls an adopted engine, which is not loupe's child, until
-// none of its processes is left.
+// none of its processes is left. A pid can outlive its process by going to
+// another one, so every apksimAdoptVerify the table is read as well, and a pid
+// whose row no longer runs the adbd counts as gone. A table that cannot be
+// read counts the pids as still running.
 func (p *ApksimProcess) watchAdopted(run *apksimRun) {
 	t := time.NewTicker(apksimAdoptPoll)
 	defer t.Stop()
+	var verified time.Time
 	for range t.C {
 		alive := false
 		for _, pid := range run.pids {
@@ -947,6 +1040,12 @@ func (p *ApksimProcess) watchAdopted(run *apksimRun) {
 				alive = true
 				break
 			}
+		}
+		if alive && time.Since(verified) >= apksimAdoptVerify {
+			if pids, err := p.adoptedPids(run); err == nil {
+				alive = len(pids) > 0
+			}
+			verified = time.Now()
 		}
 		if !alive {
 			close(run.done)

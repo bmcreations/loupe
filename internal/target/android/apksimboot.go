@@ -92,6 +92,20 @@ type apksimReadyWait struct {
 	err   error         // written before done is closed
 }
 
+// settledOK reports whether the wait has settled without an error. A nil
+// wait has not settled.
+func (w *apksimReadyWait) settledOK() bool {
+	if w == nil {
+		return false
+	}
+	select {
+	case <-w.done:
+		return w.err == nil
+	default:
+		return false
+	}
+}
+
 // sawSync records that the manager's device sync reaches this runtime. Its
 // callers are OwnedSerial and SyncSerial, which only that sync calls: once
 // per adb listing, and never in a loupe that runs without adb.

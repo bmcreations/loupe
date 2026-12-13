@@ -88,10 +88,14 @@ func NewAPKSimHost(ctx context.Context, rt *android.ApksimRuntime, offered func(
 }
 
 // OnAdopt sets f to run after each adoption pass, whatever it adopted, with
-// the host's lock released. main passes adb's last listing through the device
-// sync again: an adopted engine's serial was dropped as a droidsim instance
-// nothing owned, and adb sends no new listing for it. Call before SetAPKSim.
-func (h *APKSimHost) OnAdopt(f func()) { h.onAdopt = f }
+// the host's lock released, and after each boot that adopts an engine. main
+// passes adb's last listing through the device sync again: an adopted
+// engine's serial was dropped as a droidsim instance nothing owned, and adb
+// sends no new listing for it. Call before SetAPKSim.
+func (h *APKSimHost) OnAdopt(f func()) {
+	h.onAdopt = f
+	h.rt.OnAdopt(f)
+}
 
 // SetAPKSimHost enables apksim rows and the apksim platform. Call SetAPKSim
 // after to apply the setting.

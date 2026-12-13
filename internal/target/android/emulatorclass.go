@@ -67,38 +67,52 @@ func listedAsDroidsim(d DeviceInfo) bool {
 
 // droidsimAdbdOnPort reports whether a process in ps is an apksim adbd
 // serving port, which is the console port of its emulator-<port-1> serial
-// plus one. This works while adb still lists the serial offline.
-//
-// It is started as `android apksim -- adbd --port N`, and the pack's front
-// end, bin/apksim, takes `adbd [--port N] ...` itself. So any argv with an
-// apksim or droidsim program and a later adbd subcommand counts. Without
+// plus one. This works while adb still lists the serial offline. Without
 // --port, adbd picks its own port and this cannot say which serial it is;
 // the listing and getprop still can.
 func droidsimAdbdOnPort(ps []process, port int) bool {
-	want := strconv.Itoa(port)
 	for _, p := range ps {
-		if !runsDroidsimAdbd(p.args) {
-			continue
-		}
-		if flagValue(p.args, "--port") == want {
+		if _, n, ok := droidsimAdbd(p.args, ""); ok && n == port {
 			return true
 		}
 	}
 	return false
 }
 
-func runsDroidsimAdbd(args []string) bool {
-	front := false
-	for _, a := range args {
-		base := filepath.Base(a)
-		switch {
-		case base == "apksim" || base == droidsimName:
-			front = true
-		case front && a == "adbd":
-			return true
-		}
+// droidsimAdbd reads the --instance and --port of an apksim adbd out of one
+// process row's argv. port is 0 when argv has none. Two shapes count:
+//
+//	android apksim -- adbd [flags]   the launcher loupe starts
+//	.../bin/apksim adbd [flags]      the pack's front end it runs
+//
+// with the program first and the subcommand right after it. ps prints argv
+// joined by spaces and the row is split on them again, so a shell or a grep
+// whose command text holds the whole launch line reads as the same words;
+// only the positions tell them apart. The launcher is the android CLI, by
+// its file name or as cli, the path this loupe runs it from. A CLI at a path
+// with a space in it splits into other words and does not match.
+func droidsimAdbd(args []string, cli string) (instance string, port int, ok bool) {
+	var flags []string
+	switch {
+	case len(args) >= 4 && androidLauncher(args[0], cli) && args[1] == "apksim" && args[2] == "--" && args[3] == "adbd":
+		flags = args[4:]
+	case len(args) >= 2 && (filepath.Base(args[0]) == "apksim" || filepath.Base(args[0]) == droidsimName) && args[1] == "adbd":
+		flags = args[2:]
+	default:
+		return "", 0, false
 	}
-	return false
+	port, _ = strconv.Atoi(flagValue(flags, "--port"))
+	return flagValue(flags, "--instance"), max(port, 0), true
+}
+
+// androidLauncher reports whether exe is the android CLI: a file named
+// android or android-cli, or cli itself.
+func androidLauncher(exe, cli string) bool {
+	if cli != "" && exe == cli {
+		return true
+	}
+	base := filepath.Base(exe)
+	return base == "android" || base == "android-cli"
 }
 
 // flagValue returns the value of flag in args, as `flag v` or `flag=v`.

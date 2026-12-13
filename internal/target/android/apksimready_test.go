@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -474,6 +475,145 @@ func TestAPKSimBootOfAnAdoptedSimulatorDoesNotWaitForAdb(t *testing.T) {
 	go func() { booted <- a.Boot(context.Background()) }()
 	if err := bootResult(t, booted); err != nil {
 		t.Fatalf("Boot of an adopted simulator = %v", err)
+	}
+	if err := a.Stop(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A listing reads the limitations while a boot runs. The listening line sets
+// the run's pack under the process lock, so the read takes that lock too.
+// Run with -race.
+func TestAPKSimLimitationsReadDuringBootDoNotRace(t *testing.T) {
+	e := newApksimTestEnv(t, "gated")
+	sim, err := e.store.Get("phone")
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := NewAPKSim(e.rt, sim)
+	booted := make(chan error, 1)
+	go func() { booted <- a.Boot(context.Background()) }()
+	killOnCleanup(t, e.f.cliRecord(t).PID)
+	// Several readers, so one is likely between its locks when the line comes.
+	stop := make(chan struct{})
+	var polled sync.WaitGroup
+	for range 8 {
+		polled.Go(func() {
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					_ = a.Limitations()
+				}
+			}
+		})
+	}
+	if err := os.WriteFile(e.f.dir+"/go", nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	apksimWaitFor(t, func() bool { return a.proc.Status().State == "running" })
+	close(stop)
+	polled.Wait()
+	a.SyncSerial(DeviceInfo{Serial: procSerial(a.proc), State: "device"}, true)
+	if err := bootResult(t, booted); err != nil {
+		t.Fatalf("Boot = %v", err)
+	}
+	_ = a.Stop(context.Background())
+}
+
+// A boot whose caller stopped waiting (POST boot with wait=0) has printed its
+// listening line, but adb does not list the serial yet. Until it does, the
+// status says booting: an install sent then is refused, and the boot can
+// still run out and stop the simulator.
+func TestAPKSimStatusSaysBootingUntilAdbListsTheSerial(t *testing.T) {
+	e, a := newReadyAPKSim(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	booted, _, serial := startBoot(t, e, a, func() error { return a.Boot(ctx) })
+	cancel()
+	if err := bootResult(t, booted); err == nil {
+		t.Fatal("Boot with a cancelled context = nil, want the wait's error")
+	}
+
+	bs := a.BootStatus(context.Background())
+	if bs.State != "booting" || bs.BootCompleted || !bs.ProcessAlive {
+		t.Errorf("before adb lists %s: BootStatus = %+v, want booting, process alive, boot not completed", serial, bs)
+	}
+	if !a.BootUnfinished() {
+		t.Errorf("before adb lists %s: BootUnfinished = false, want true", serial)
+	}
+
+	a.SyncSerial(DeviceInfo{Serial: serial, State: "device"}, true)
+	apksimWaitFor(t, func() bool { return !a.BootUnfinished() })
+	if bs := a.BootStatus(context.Background()); bs.State != "up" || !bs.BootCompleted {
+		t.Errorf("after adb lists %s: BootStatus = %+v, want up", serial, bs)
+	}
+	if err := a.Stop(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// adb listed the engine's serial while nothing owned it (a startup adoption
+// failed), and its feed has been quiet since. A boot that adopts the engine
+// replays adb's listing before it returns, with the simulator's locks
+// released, or adb calls fail until adb's state changes.
+func TestAPKSimBootThatAdoptsReplaysAdbsListing(t *testing.T) {
+	e, a := newReadyAPKSim(t)
+	oldPoll, oldPS := apksimAdoptPoll, apksimProcesses
+	apksimAdoptPoll = 20 * time.Millisecond
+	t.Cleanup(func() {
+		_ = e.rt.StopAll(context.Background())
+		apksimAdoptPoll, apksimProcesses = oldPoll, oldPS
+	})
+	adbdArgs := []string{e.f.cli, "apksim", "--", "adbd", "--instance", "loupe-phone", "--port", "6193"}
+	cmd := execFake(t, e.f.cli, adbdArgs[1:]...)
+	go func() { _ = cmd.Wait() }()
+	sock := e.store.ControlSocket("phone")
+	apksimWaitFor(t, func() bool { _, err := os.Stat(sock); return err == nil })
+	t.Cleanup(func() { releasePort(6192) })
+	apksimProcesses = func(context.Context) ([]process, error) {
+		if syscall.Kill(cmd.Process.Pid, 0) != nil {
+			return nil, nil
+		}
+		return []process{{pid: cmd.Process.Pid, args: adbdArgs}}, nil
+	}
+	const serial = "emulator-6192"
+	// The listing that came while nothing owned the serial: dropped.
+	a.SyncSerial(DeviceInfo{Serial: serial, State: "device"}, true)
+
+	var replays int
+	e.rt.OnAdopt(func() {
+		replays++
+		if !a.proc.opMu.TryLock() {
+			t.Error("replay ran with the simulator's op lock held")
+		} else {
+			a.proc.opMu.Unlock()
+		}
+		if !a.proc.mu.TryLock() {
+			t.Error("replay ran with the simulator's lock held")
+		} else {
+			a.proc.mu.Unlock()
+		}
+		a.SyncSerial(DeviceInfo{Serial: serial, State: "device"}, true)
+	})
+	booted := make(chan error, 1)
+	go func() { booted <- a.Boot(context.Background()) }()
+	if err := bootResult(t, booted); err != nil {
+		t.Fatalf("Boot that adopts = %v", err)
+	}
+	if st := a.proc.Status(); !st.Adopted || st.Serial != serial {
+		t.Fatalf("after Boot: adopted %v serial %q, want adopted %s", st.Adopted, st.Serial, serial)
+	}
+	if replays != 1 {
+		t.Errorf("replays = %d, want 1", replays)
+	}
+	if _, err := a.adbDevice(); err != nil {
+		t.Errorf("adb device after Boot returned = %v", err)
+	}
+	// A boot of a simulator that already runs adopts nothing and replays
+	// nothing.
+	if err := a.Boot(context.Background()); err != nil || replays != 1 {
+		t.Errorf("second Boot = %v, replays %d, want nil, 1", err, replays)
 	}
 	if err := a.Stop(context.Background()); err != nil {
 		t.Fatal(err)

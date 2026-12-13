@@ -120,20 +120,20 @@ func (a *APKSim) noVideo() bool {
 	if v.FilesErr() != nil {
 		return true
 	}
-	packDir := a.lastPackDir()
-	if run := a.proc.current(); run != nil && run.videoErr != nil {
+	runPack, videoErr := a.proc.videoState()
+	if videoErr != nil {
 		return true
 	}
+	packDir := a.lastPackDir(runPack)
 	return packDir != "" && v.NoVideo(packDir) != ""
 }
 
 // lastPackDir is the running pack, remembered for when the run ends.
-func (a *APKSim) lastPackDir() string {
-	run := a.proc.current()
+func (a *APKSim) lastPackDir(runPack string) string {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if run != nil && run.packDir != "" {
-		a.packDir = run.packDir
+	if runPack != "" {
+		a.packDir = runPack
 	}
 	return a.packDir
 }
@@ -187,7 +187,10 @@ func (a *APKSim) BootStatus(context.Context) target.BootStatus {
 	}
 	switch st.State {
 	case "running":
-		bs.State, bs.ProcessAlive, bs.BootCompleted = "up", true, true
+		bs.State, bs.ProcessAlive, bs.BootCompleted = "up", true, st.Ready
+		if !st.Ready {
+			bs.State = "booting"
+		}
 	case "booting":
 		bs.State, bs.ProcessAlive = "booting", true
 	}
@@ -816,4 +819,11 @@ func (in *apksimInput) close() {
 		_, _ = in.ctl.Do(context.Background(), fmt.Sprintf("input cancel %d %d", in.sentX, in.sentY))
 		in.sentDown = false
 	}
+}
+
+// BootUnfinished reports whether the simulator runs but its boot still waits
+// for adb, so a boot request waits for it as for a stopped simulator.
+func (a *APKSim) BootUnfinished() bool {
+	st := a.proc.Status()
+	return st.State == "running" && !st.Ready
 }
