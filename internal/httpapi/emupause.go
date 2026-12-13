@@ -30,6 +30,36 @@ func (m *Manager) SetClaimed(f func(id string) bool) {
 	m.claimed = f
 }
 
+// useClaims wires the Manager to the claims book every server on the machine
+// shares: a claim holds an emulator off the idle clock, an automatic stop
+// reserves its target in the book, and an open is refused while any server
+// stops the target.
+func (m *Manager) useClaims(b *claimBook) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.claimed = b.held
+	m.stopReserver = func(id string) (func(), error) { return b.reserveStop(id, stopOpts) }
+	m.stopping = b.isStopping
+}
+
+// reserveStop reserves id for an automatic stop, or reports false when it
+// may not stop it now: a claim holds it, another stop runs, or the claims
+// lock is busy. The next pass tries again. With no reserver set it reserves
+// nothing and goes ahead. Called without mu held.
+func (m *Manager) reserveStop(id string) (release func(), ok bool) {
+	m.mu.Lock()
+	f := m.stopReserver
+	m.mu.Unlock()
+	if f == nil {
+		return func() {}, true
+	}
+	release, err := f(id)
+	if err != nil {
+		return nil, false
+	}
+	return release, true
+}
+
 // WakeEmulator resumes the emulator behind id if it is paused and restarts
 // its idle clock, or restarts an apksim simulator's. It does nothing for any
 // other target.
@@ -64,15 +94,24 @@ func (m *Manager) PauseIdleEmulators(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			m.pauseIdle(ctx)
+			m.idleTick(ctx, time.Now())
 		}
 	}
+}
+
+// idleTick is one pass of both timers: the idle pause and shutdown, then the
+// unready watchdog. The watchdog is not inside pauseIdle, which returns early
+// with both settings at 0: the unready report must still run then.
+func (m *Manager) idleTick(ctx context.Context, now time.Time) {
+	m.pauseIdle(ctx)
+	m.checkUnready(ctx, now)
 }
 
 // pauseIdle is one pass. An emulator is paused or shut down only when it
 // runs headless, so one with its window on the Mac, which someone may be
 // looking at, never is; when no session is open on it, which covers viewers
-// and recordings; when no agent holds a claim on it; and when nothing else has reached it for the setting. An
+// and recordings; when no agent holds a claim on it; when adb lists it as
+// ready, or loupe paused it; and when nothing else has reached it for the setting. An
 // emulator with a session has its clock restarted instead, so nothing
 // happens to it the moment the session closes. Both settings count from the
 // last use, so a paused emulator keeps ageing towards the shutdown.
@@ -107,6 +146,15 @@ func (m *Manager) pauseIdle(ctx context.Context) {
 		}
 		// A shutdown or delete in flight is about to kill it anyway.
 		if ended, ok := m.shutAt[id]; ok && ended.pending {
+			continue
+		}
+		// One adb lists as not ready is checkUnready's. Paused here it would
+		// lose its unready mark, and stopped here it would be saved first,
+		// which writes a wedged guest over loupe-warm. Its idle clock keeps
+		// running, so it is paused as usual once adb lists it as ready. A VM
+		// loupe paused can be listed the same way without being wedged, and
+		// keeps ageing towards the shutdown.
+		if unreadyADB(m.adbStates[e.Serial()]) && !e.Paused() {
 			continue
 		}
 		candidates = append(candidates, e)
@@ -145,6 +193,11 @@ func (m *Manager) pauseIdle(ctx context.Context) {
 	headless := headlessAVDs(pctx)
 	for _, e := range toPause {
 		if !headless[e.AVD()] {
+			continue
+		}
+		// A claim taken since the candidates were picked, here or through
+		// another server, holds the emulator awake.
+		if m.isClaimed(e.ID()) {
 			continue
 		}
 		// PauseIfIdle checks again under the lock a wake takes, so a call
@@ -212,12 +265,26 @@ func (m *Manager) stopIdle(ctx context.Context, e idleStopper, idle time.Duratio
 	if !ok {
 		return
 	}
-	defer m.lifeEnd(id)
-	defer m.ClearEnded(id, armed)
+	// The reservation reads the claims under the lock a claim is taken
+	// under, so a claim through any server either lands first and stops
+	// this, or is refused until the stop ends.
+	unreserve, ok := m.reserveStop(id)
+	if !ok {
+		m.ClearEnded(id, armed)
+		m.lifeEnd(id)
+		return
+	}
+	defer func() {
+		m.ClearEnded(id, armed)
+		m.lifeEnd(id)
+		unreserve()
+	}()
 	sctx, cancel := context.WithTimeout(ctx, deviceLifeTimeout)
 	defer cancel()
 	// StopIfIdle checks again under the lock a wake takes.
-	_, _ = e.StopIfIdle(sctx, idle)
+	if stopped, err := e.StopIfIdle(sctx, idle); stopped && err == nil {
+		m.clearLastErr(id)
+	}
 }
 
 // armIdleStop claims the target and arms its reopen guard, in the same
@@ -229,13 +296,18 @@ func (m *Manager) armIdleStop(id string) (time.Time, bool) {
 	if _, open := m.sessions[id]; open {
 		return time.Time{}, false
 	}
-	if _, ok := m.shutAt[id]; ok {
-		return time.Time{}, false
+	now := time.Now()
+	if ended, ok := m.shutAt[id]; ok {
+		// A guard still pending or inside its grace refuses; one that has
+		// expired is stale bookkeeping and is replaced.
+		if ended.refuses(now) {
+			return time.Time{}, false
+		}
+		delete(m.shutAt, id)
 	}
 	if m.lifeBusy[id] {
 		return time.Time{}, false
 	}
-	now := time.Now()
 	m.lifeBusy[id] = true
 	m.shutAt[id] = endedAt{armed: now, at: now, reason: "shutDown", pending: true}
 	return now, true

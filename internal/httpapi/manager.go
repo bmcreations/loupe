@@ -50,6 +50,18 @@ type Manager struct {
 	// claimed reports whether a target has a live claim. Nil means none do.
 	// A claimed emulator is never paused or shut down by the idle clock.
 	claimed func(id string) bool
+	// stopReserver reserves a target for a stop in the claims book every
+	// server on the machine reads, so no claim is granted on it until the
+	// returned release runs; see claimBook.reserveStop. Nil reserves nothing,
+	// for a Manager with no claims. Called without mu held: the book's lock
+	// comes after the Manager's, never before.
+	stopReserver func(id string) (release func(), err error)
+	// stopping reports whether a server on the machine, this one included,
+	// holds a stop reservation on a target (claimBook.isStopping). Acquire
+	// refuses to open one: another server's shutdown or delete arms no guard
+	// in this Manager's shutAt. Nil means none is. Called without mu held,
+	// since the book may wait on another server's claims lock.
+	stopping func(id string) bool
 	// rescanAVDs re-reads the AVD directory and registers any AVD not yet a
 	// target, so one made by avdmanager or Android Studio appears without a
 	// restart. Nil means no rescan. rescanAt throttles a lookup's rescan and
@@ -144,6 +156,11 @@ type Manager struct {
 	// it: a WebSocket that fails before upgrading reports only that it closed,
 	// so the client asks for it here instead.
 	lastErr map[string]string
+	// adbStates is adb's word for each serial in the latest SyncDevices
+	// listing, replaced on each call, and adbSynced is when that was: zero
+	// until the first one. checkUnready reads both.
+	adbStates map[string]string
+	adbSynced time.Time
 	// adbDown is why adb is unreachable, or "" while it answers. While it is
 	// set, every adb device and every AVD without a live session is
 	// unavailable with that reason, rather than failing at the jar push or
@@ -228,6 +245,7 @@ func NewManager(opts target.Options) *Manager {
 		missingAt:      make(map[string]time.Time),
 		pendingSerials: make(map[string]bool),
 		lastErr:        make(map[string]string),
+		adbStates:      make(map[string]string),
 		shutAt:         make(map[string]endedAt),
 		lifeBusy:       make(map[string]bool),
 		gone:           make(map[string]time.Time),
@@ -364,8 +382,14 @@ func (m *Manager) SyncDevices(devices []android.DeviceInfo, build func(android.D
 	running := map[string]bool{}
 	seen := map[string]bool{}
 	listed := map[string]bool{}
+	// Every serial's state is recorded first in the loop: one a simulator of
+	// loupe's owns, an attached AVD's that went offline and a pending one each
+	// end in `continue`, and checkUnready needs their states too.
+	m.adbStates = make(map[string]string, len(devices))
+	m.adbSynced = time.Now()
 	for _, d := range devices {
 		listed[d.Serial] = true
+		m.adbStates[d.Serial] = d.State
 		if o := owners[d.Serial]; o != nil {
 			m.dropSerialRow(d.Serial, &stale)
 			m.settlePending(d.Serial, "loupe's own simulator")
@@ -384,6 +408,9 @@ func (m *Manager) SyncDevices(devices []android.DeviceInfo, build func(android.D
 				e.Attach(d)
 				if was != d.Serial {
 					m.traceAVD(e, "running", d.Serial)
+					// An error about the emulator that was there before
+					// is not about this one.
+					delete(m.lastErr, e.ID())
 				}
 			}
 			// A serial target from before its name was known.
@@ -436,6 +463,7 @@ func (m *Manager) SyncDevices(devices []android.DeviceInfo, build func(android.D
 		if !running[name] && e.Serial() != "" {
 			m.traceAVD(e, "stopped", e.Serial())
 			e.Detach()
+			delete(m.lastErr, e.ID())
 		}
 	}
 	for s, o := range owners {
@@ -741,6 +769,14 @@ func (m *Manager) setPresence(id, state string) {
 	})
 }
 
+// clearLastErr forgets why the last open of id failed, for when that is no
+// longer true: the target was shut down, booted, or changed state.
+func (m *Manager) clearLastErr(id string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.lastErr, id)
+}
+
 // SetADBDown records that adb has stopped answering, and why, or with "" that
 // it answers again. A target already streaming keeps its session: the scrcpy
 // server it runs has its own forwarded socket and does not need adb to go on.
@@ -947,6 +983,12 @@ func (m *Manager) targetRows(ctx context.Context, withPeers bool) []TargetInfo {
 		}
 		if e, ok := t.(*android.Emulator); ok {
 			info.Serial = e.Serial()
+			// Available stays true: the picker's Shut Down is how the
+			// person gets out of it. Not when adb itself is down, which is
+			// the better explanation.
+			if info.Reason == "" {
+				info.Reason = e.UnreadyNote(time.Now())
+			}
 		}
 		if a, ok := t.(*android.APKSim); ok {
 			info.Profile = a.Profile()
@@ -1165,6 +1207,23 @@ func (m *Manager) AllStats() []map[string]any {
 func (m *Manager) Acquire(ctx context.Context, targetID string) (*session.Session, error) {
 	m.mu.Lock()
 	targetID = m.canonical(targetID)
+	if stopping := m.stopping; stopping != nil {
+		if t, ok := m.targets[targetID]; ok {
+			label := t.Label()
+			m.mu.Unlock()
+			// A shutdown or delete through another server on the machine arms
+			// no guard here, only its reservation in the claims file. Refused
+			// before reusing a live session or cancelling its reaper, so no
+			// viewer or recording joins a stream about to go, nor boots the
+			// target under the stop. Asked with m.mu released: the book can
+			// wait on another server's claims lock.
+			if stopping(targetID) {
+				return nil, &refusedError{label, "shutDown"}
+			}
+			m.mu.Lock()
+			targetID = m.canonical(targetID)
+		}
+	}
 
 	// A pending teardown means a viewer left moments ago. Cancel it: this is
 	// the page-refresh case, and reusing the live session makes the reload
@@ -1225,7 +1284,13 @@ func (m *Manager) Acquire(ctx context.Context, targetID string) (*session.Sessio
 	s, err := session.Open(ctx, targetID, t, opts)
 	m.mu.Lock()
 	if err != nil {
-		m.lastErr[targetID] = err.Error()
+		// A caller that went away says nothing about the target. The test
+		// is the context, not err: a boot's error is flattened to text and
+		// no longer wraps context.Canceled. A boot that ran out of its
+		// budget (a deadline) is still recorded.
+		if !errors.Is(ctx.Err(), context.Canceled) {
+			m.lastErr[targetID] = err.Error()
+		}
 	} else {
 		delete(m.lastErr, targetID)
 	}

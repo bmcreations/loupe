@@ -7337,6 +7337,9 @@
         },
         "target": {
           "type": "string"
+        },
+        "unreadyForSec": {
+          "type": "integer"
         }
       },
       "required": [
@@ -7547,6 +7550,9 @@
         },
         "text": {
           "type": "string"
+        },
+        "textOnly": {
+          "type": "boolean"
         },
         "waitMs": {
           "type": "integer"

@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"io"
+	"maps"
 	"os"
 	"strings"
 	"sync"
@@ -215,6 +216,44 @@ func TestTheSimulatorThatOwnsASerialGetsItInEveryState(t *testing.T) {
 	}
 	if last := o.syncs[len(steps)]; last.listed || last.d.Serial != unknown.Serial {
 		t.Errorf("after adb stopped listing it, owner got %+v; want the serial unlisted", last)
+	}
+}
+
+// adb's state for every serial in a listing is kept for checkUnready and
+// pauseIdle, including a serial handed to its owner and one held pending, which
+// both leave the loop early. A listing replaces the last one rather than
+// adding to it, so a serial adb dropped keeps no state.
+func TestSyncDevicesRecordsTheStateOfEveryListedSerial(t *testing.T) {
+	m := NewManager(target.Options{})
+	m.Register(&ownerTarget{serial: "emulator-5562"})
+	owned := android.DeviceInfo{Serial: "emulator-5562", State: "offline", Emulator: true}
+	held := unknown
+	held.State = "offline"
+	phone := android.DeviceInfo{Serial: "R5CT", State: "unauthorized"}
+
+	if got := m.SyncDevices([]android.DeviceInfo{owned, held, phone}, buildADB); got != 1 {
+		t.Fatalf("SyncDevices pending = %d, want 1 (the unclassified emulator)", got)
+	}
+	m.mu.Lock()
+	states, synced, pending := maps.Clone(m.adbStates), m.adbSynced, m.pendingSerials[held.Serial]
+	m.mu.Unlock()
+	want := map[string]string{owned.Serial: "offline", held.Serial: "offline", phone.Serial: "unauthorized"}
+	if !maps.Equal(states, want) {
+		t.Errorf("adbStates = %v, want %v", states, want)
+	}
+	if synced.IsZero() {
+		t.Error("adbSynced is zero after a listing")
+	}
+	if !pending {
+		t.Errorf("%s is not held pending", held.Serial)
+	}
+
+	m.SyncDevices([]android.DeviceInfo{phone}, buildADB)
+	m.mu.Lock()
+	states = maps.Clone(m.adbStates)
+	m.mu.Unlock()
+	if want := map[string]string{phone.Serial: "unauthorized"}; !maps.Equal(states, want) {
+		t.Errorf("after a listing without the emulators, adbStates = %v, want %v", states, want)
 	}
 }
 

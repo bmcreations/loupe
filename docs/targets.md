@@ -33,6 +33,19 @@ started from Android Studio is the same target as one this server booted.
   (`-emulator-window`) shows the window from the next boot. An emulator started
   from Android Studio keeps its window.
 
+An emulator whose process runs while adb lists it `offline` (or `authorizing`)
+is not attached by a device sync, so it usually has no target to open and
+nothing else times it. One that was attached while ready can stay attached
+with its last known info after adb moves the same serial to `offline` or
+stops listing it; boot status then reports it `booting`. An attached emulator
+reads `up` while adb lists its serial as `device`, while loupe has it paused,
+and when adb gives no listing at all. Boot status and its row say that an
+emulator is not ready once that has lasted 2 minutes, and a
+boot into it fails with "shut it down with `POST /api/devices/shutdown`, then
+boot it again" instead of "wait for it to finish booting", whether it is
+attached, still ours or neither. See "Unready emulators" below for when loupe
+stops one itself.
+
 ### Opening a shut-down AVD
 
 A shut-down AVD opens from `loupe-warm`, a snapshot loupe saves on the first
@@ -88,12 +101,48 @@ that is paused. A claim lapses 10 minutes after its holder's last call.
 - **Shut down** counts from the last use, so a paused emulator keeps ageing and
   is shut down without a resume. The next open boots from `loupe-warm`, so
   whatever changed since the boot is gone unless `emulatorKeepState` is on.
-- A Shut Down from the picker during an idle shutdown answers 409 `busy`. An
+- A Shut Down from the picker during an idle shutdown answers 409 `busy`, and
+  so does a new claim (`POST /api/claims`) through any loupe server on the
+  Mac; claim again once it has ended. An
   open while the idle shutdown runs is refused instead of booting into it.
+- An attached emulator that adb lists as `offline`, `authorizing` or
+  `unauthorized` is neither paused nor shut down here, unless loupe had
+  already paused it. It is left to the stop described under "Unready
+  emulators", which saves nothing, so `emulatorKeepState` never writes a
+  wedged guest over `loupe-warm`.
 - Only loupe resumes a paused emulator. Android Studio's Run, `adb install` or
   `adb shell` from a terminal hangs on a paused emulator until a loupe call
   wakes it. Claim the emulator first (`POST /api/claims`) to keep it awake
   for that work; `emulatorPauseSec` 0 turns the pause off.
+
+### Unready emulators
+
+A wedged emulator is one whose process is alive while adb lists its serial as
+`offline`, `authorizing` or `unauthorized`. A boot that is working shows
+`device` once adb attaches; 2 minutes in the other states is treated as a hang.
+
+- After 2 minutes, `GET /api/devices/boot` carries `unreadyForSec` and the
+  AVD's row carries a `reason` that says to shut it down. The row stays
+  available and keeps its state. An attached one keeps the picker's Shut Down.
+  A detached one is listed like a shut-down AVD, so the picker offers Reset
+  and Delete, not Shut Down; `POST /api/devices/shutdown` for it is still
+  accepted, because its process is alive.
+- After 20 minutes (longer than a boot's `wait` can be, 15 minutes), loupe
+  shuts it down itself, the same way the idle shutdown does: only a headless
+  emulator, with no session, no live claim and no shutdown, delete or reset
+  already running. A windowed or claimed one is reported and left. Nothing is
+  saved first and nothing is reset; a wedged guest has no state worth keeping.
+  Before it stops one, loupe reads boot status again and goes on only for the
+  process it has been timing, still alive and still listed as not ready, and
+  then reads the claim and the session once more. A new claim made after
+  that, while the stop runs, answers 409 `busy`. The trace records the stop
+  as `offline-stop`.
+- `emulatorShutdownSec` 0 turns the stop off, and the report stays.
+- Nothing is judged before the first device sync, while adb is down, or under
+  `-no-adb`, for a serial adb does not list, or for a paused emulator. The
+  20 minutes are unbroken: the clock restarts on any pass that judges
+  nothing for one of those reasons, when adb lists the emulator ready, when
+  its process ends and when a different process takes its place.
 
 ### Shut down, delete and reset
 
@@ -109,6 +158,20 @@ and Reset and Delete on a shut-down one (see `docs/agent-api.md`). Reset in
 the picker asks first.
 
 - Shutdown took about 1.6s with a viewer attached; delete about 1.8s.
+- A shutdown waits for the emulator process to end, and gives the console
+  kill 5s and each adb state check 2s of their own, so a hung adb cannot use
+  up the request. Every boot loupe starts has `-no-snapshot-save`, so one
+  still alive 10s after the console kill returned or was skipped is killed
+  with SIGKILL. The SIGKILL goes only to the qemu process the shutdown began
+  with, or to the qemu its launcher became (the launcher's own pid, or its
+  child): a qemu that started under the same AVD name since is left alone.
+  An emulator that saves on exit is never killed hard, and the request fails
+  when its time runs out. A frozen emulator can keep `adb emu kill` waiting
+  for its 5s budget before that 10s starts. When the process is already gone
+  the console is not asked at all, and the shutdown is a clean stop as soon
+  as adb drops the serial or fails to answer, and at the latest 3s after the
+  process was seen gone. A shutdown or a boot that works, or an AVD attaching
+  or stopping, clears the row's `lastError`.
 - After a Shut Down or Delete, a plain open of that target is refused for 10s,
   so the viewer's reconnect does not boot the emulator you just stopped. An
   explicit `start=1` open lifts that after a Shut Down. A deleted target is

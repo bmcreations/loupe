@@ -110,6 +110,9 @@ type Emulator struct {
 
 	// pause is whether the VM is stopped for being idle. See emulatorpause.go.
 	pause pauseState
+	// unready is when adb first listed this AVD's live process as not ready.
+	// See unready.go.
+	unready unreadyState
 	// desc is the running device's last description, which Describe answers
 	// with while the emulator is paused and getprop would hang.
 	desc describeCache
@@ -223,6 +226,12 @@ func (e *Emulator) Boot(ctx context.Context) error {
 func (e *Emulator) ensureBooted(ctx context.Context) (*Device, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+
+	// An emulator that has sat unready past the limit is not waited on,
+	// whether it is attached from a cached listing, still ours, or neither.
+	if err := e.unreadyErr(ctx); err != nil {
+		return nil, err
+	}
 
 	if in := e.current(); in != nil && in.Info().Ready() {
 		// A paused emulator answers no getprop, so WaitForBoot and the scrcpy

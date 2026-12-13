@@ -85,16 +85,25 @@ the server.
   release build's data answers 403, and a read through `run-as` that
   resolves outside the app's own data folder answers 403 too. Unlike
   `/api/app-file`, it is refused on a target marked hands off or claimed
-  by another agent. The folder check keeps a request from reaching outside;
-  it does not hold against the app itself. A file is opened once and the
+  by another agent. The folder check keeps a request from reaching outside,
+  and a pull holds it against the app too. A file is opened once and the
   opened file's path checked, so a symlink swapped in after the check reads
-  nothing. A folder pull's `tar` checks each entry and then opens it by
-  name, so something running as the app that swaps an entry for a symlink
-  at that moment can put a file from outside the folder in the archive.
-  Only a process running as the app can make that swap, and it can read
-  that file already. A listing holds no secret: the shell keeps names with
-  a newline in them away from `stat`, so each line `stat` prints is one
-  entry and a name cannot add a line. The app can still change its folder
+  nothing. A folder pull does the same for every entry: each file is opened
+  once and read only if the kernel's name for that open file is inside the
+  folder, and each subfolder is entered first and then checked by the
+  kernel's name for the shell's working folder. An entry swapped, moved or
+  deleted during the pull is left out, and counted in the trace's
+  `skipped` unless it was gone before the walker reached it. A process running as the app can still stall a pull by
+  swapping a file for a FIFO as it is opened, until the pull times out
+  after 10 minutes; a single-file read stalls the same way. A folder
+  outside app data is still pulled with `tar`, which checks each entry and
+  then opens it by name. That crosses no boundary: the shell user it runs
+  as can name any of those files itself. A listing checks the folder it
+  enters with `pwd -P`, not by the kernel's name, so a process running as
+  the app that swaps the folder twice at the right moments can have
+  another folder's names and sizes listed. A listing holds no secret: the
+  shell keeps names with a newline in them away from `stat`, so each line
+  `stat` prints is one entry and a name cannot add a line. The app can still change its folder
   while the listing runs. The shell reads the folder's names once and
   gives `stat` only names it found there, so an entry created after that
   is usually left out, and one removed before the shell's count is left

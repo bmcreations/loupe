@@ -116,7 +116,13 @@ func (s *Server) deviceLife(w http.ResponseWriter, r *http.Request, action strin
 		})
 		return
 	}
-	defer s.lifeEnd(id)
+	// lifeBusy ends before the stop reservation, so a waiter granted the
+	// claim as the reservation ends is not refused by lifeInFlight.
+	unreserve := func() {}
+	defer func() {
+		s.lifeEnd(id)
+		unreserve()
+	}()
 	if s.recordings != nil {
 		if m, busy := s.recordings.ActiveFor(id); busy {
 			refuse(http.StatusConflict, ErrorResponse{
@@ -131,6 +137,15 @@ func (s *Server) deviceLife(w http.ResponseWriter, r *http.Request, action strin
 	if !s.arbitrate(w, r, id, action, c) {
 		return
 	}
+	// Reserved before anything is ended, so a refusal here leaves the
+	// device and its viewers as they were. The reservation is in the
+	// claims file every server reads: from here until it is released, a
+	// claim through any of them is refused 409 busy.
+	hold, ok := s.reserveLife(w, r, id, action, c, refuse)
+	if !ok {
+		return
+	}
+	unreserve = hold.release
 	if c.viewer != 0 || c.person {
 		s.lifeViewers.note(id, r.Header.Get(HeaderViewer))
 	}
@@ -146,6 +161,24 @@ func (s *Server) deviceLife(w http.ResponseWriter, r *http.Request, action strin
 
 	began := time.Now()
 	armed := s.mgr.EndSession(id, reason)
+	lifeSessionsEnded(id)
+	// Ending the sessions has no bound, so the reservation may have run out
+	// during it, and another server may have claimed the target since. The
+	// stop goes on only if the reservation still holds, renewed to cover the
+	// work from here.
+	if err := hold.renew(); err != nil {
+		s.mgr.ClearEnded(id, armed)
+		if errors.Is(err, errClaimLockBusy) {
+			s.traceInputWith(r, id, action, c, nil, map[string]any{"outcome": "refused", "code": ErrCodeClaimLockBusy})
+			lockBusy(w, err)
+			return
+		}
+		refuse(http.StatusConflict, ErrorResponse{
+			Error: fmt.Sprintf("%s: ending its sessions outlasted the %s's reservation, so the device was left running; try again", id, action),
+			Code:  ErrCodeBusy,
+		})
+		return
+	}
 	// Not the request's context: a phone that drops the connection must not
 	// leave a device half shut down.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), deviceLifeTimeout)
@@ -222,6 +255,9 @@ func (s *Server) deviceLife(w http.ResponseWriter, r *http.Request, action strin
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
+	// The action worked, so an earlier open's error is no longer news: it
+	// would otherwise outlive a shutdown and name a pid that is gone.
+	s.mgr.clearLastErr(id)
 	fresh, _ := s.mgr.Info(r.Context(), id)
 	writeJSON(w, http.StatusOK, fresh)
 }
@@ -281,11 +317,55 @@ func notSupportedReason(ti TargetInfo, id, action string) string {
 	}
 }
 
+// lifeSessionsEnded runs once deviceLife has ended the target's sessions,
+// before it renews its reservation. Tests use it to stand in for a slow end.
+var lifeSessionsEnded = func(id string) {}
+
+// reserveLife takes deviceLife's stop reservation on id (holdStop), or
+// answers the refusal and reports false. A person at a viewer or the picker
+// may stop a target an agent holds; an agent only one it holds itself or
+// nobody holds, as arbitrate already checked. A claim that landed since then
+// is answered as arbitrate answers it.
+func (s *Server) reserveLife(w http.ResponseWriter, r *http.Request, id, action string, c inputCaller, refuse func(int, ErrorResponse)) (*stopHold, bool) {
+	opts := stopReserveOpts{wait: claimLockWait}
+	if c.viewer != 0 || c.person {
+		opts.allowClaimed = true
+	} else {
+		opts.callerKey = callerKey(c.agent, c.session)
+	}
+	hold, err := s.claims.holdStop(id, opts)
+	switch {
+	case err == nil:
+		return hold, true
+	case errors.Is(err, errClaimLockBusy):
+		s.traceInputWith(r, id, action, c, nil, map[string]any{"outcome": "refused", "code": ErrCodeClaimLockBusy})
+		lockBusy(w, err)
+	case errors.Is(err, errTargetClaimed):
+		if s.arbitrate(w, r, id, action, c) {
+			// The claim ended again since the reservation read it.
+			refuse(http.StatusConflict, ErrorResponse{
+				Error: fmt.Sprintf("%s was claimed while the %s began; try again", id, action),
+				Code:  ErrCodeBusy,
+			})
+		}
+	default:
+		refuse(http.StatusConflict, ErrorResponse{
+			Error: fmt.Sprintf("%s is already being shut down or deleted", id),
+			Code:  ErrCodeBusy,
+		})
+	}
+	return nil, false
+}
+
 // lifeBegin claims the target for one shutdown or delete.
 func (s *Server) lifeBegin(id string) bool { return s.mgr.lifeBegin(id) }
 
-// lifeInFlight reports whether a shutdown or delete of the target is running.
-func (s *Server) lifeInFlight(id string) bool { return s.mgr.lifeInFlight(id) }
+// lifeInFlight reports whether a shutdown or delete of the target is running,
+// through this server or, as its stop reservation says, through another on
+// the machine.
+func (s *Server) lifeInFlight(id string) bool {
+	return s.mgr.lifeInFlight(id) || (s.claims != nil && s.claims.isStopping(id))
+}
 
 // explicitStart reports whether the request carries start=1, and if so lifts
 // the target's shut-down reopen guard. It does not lift it while a shutdown or
@@ -471,6 +551,7 @@ func (s *Server) handleDeviceBoot(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, status, ErrorResponse{Error: err.Error()})
 		return
 	}
+	s.mgr.clearLastErr(id)
 	fresh, _ := s.mgr.Info(r.Context(), id)
 	writeJSON(w, http.StatusOK, fresh)
 }
@@ -492,6 +573,8 @@ func (s *Server) bootInBackground(w http.ResponseWriter, r *http.Request, id, pl
 			outcome := "ok"
 			if err != nil {
 				outcome = "error"
+			} else {
+				s.mgr.clearLastErr(id)
 			}
 			platform := "android"
 			if strings.HasPrefix(id, "sim:") {

@@ -19,6 +19,8 @@ type fakeIdleSim struct {
 	idle         time.Duration
 	inUse        bool
 	marks, stops atomic.Int32
+	// onStop, if set, runs inside StopIfIdle.
+	onStop func()
 }
 
 func (f *fakeIdleSim) Serial() string                  { return f.serial }
@@ -28,6 +30,9 @@ func (f *fakeIdleSim) IdleFor(time.Time) time.Duration { return f.idle }
 
 func (f *fakeIdleSim) StopIfIdle(context.Context, time.Duration) (bool, error) {
 	f.stops.Add(1)
+	if f.onStop != nil {
+		f.onStop()
+	}
 	return true, nil
 }
 
@@ -55,6 +60,39 @@ func TestPauseIdleStopsAnIdleAPKSim(t *testing.T) {
 	m.mu.Unlock()
 	if guarded || busy {
 		t.Errorf("after the idle stop: reopen guard %v, busy %v; want both cleared", guarded, busy)
+	}
+}
+
+// An apksim simulator's idle stop takes the stop reservation every server on
+// the machine reads, as an emulator's does: it is skipped while another
+// server holds one, and otherwise holds its own until the stop returns.
+func TestPauseIdleReservesAnAPKSimStopInTheSharedBook(t *testing.T) {
+	a, b, _, _ := twoServers(t)
+	m, f := idleSimManager(t, "apksim:pixel")
+	wireBook(m, a)
+	m.SetEmulatorShutdown(time.Minute)
+
+	release, err := b.reserveStop(f.ID(), stopOpts)
+	if err != nil {
+		t.Fatalf("reserving through b: %v", err)
+	}
+	m.pauseIdle(t.Context())
+	if n := f.stops.Load(); n != 0 {
+		t.Fatalf("StopIfIdle called %d times under b's reservation, want 0", n)
+	}
+	release()
+
+	var reserved bool
+	f.onStop = func() { reserved = b.isStopping(f.ID()) }
+	m.pauseIdle(t.Context())
+	if n := f.stops.Load(); n != 1 {
+		t.Fatalf("StopIfIdle called %d times once b released, want 1", n)
+	}
+	if !reserved {
+		t.Error("b did not see the stop reserved while it ran")
+	}
+	if b.isStopping(f.ID()) {
+		t.Error("the reservation outlived the stop")
 	}
 }
 

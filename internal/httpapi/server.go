@@ -200,7 +200,7 @@ func NewServer(mgr *Manager, web fs.FS, tracer *trace.Writer) *Server {
 	s.exts = newExtensionRegistry()
 	s.flags = newFlagStore()
 	mgr.SetTrace(tracer)
-	mgr.SetClaimed(s.claims.held)
+	mgr.useClaims(s.claims)
 	s.build, s.indexHTML, s.js = stampIndex(web)
 	return s
 }

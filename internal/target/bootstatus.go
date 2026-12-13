@@ -26,8 +26,8 @@ type BootStatus struct {
 	// Serial is the adb serial it appears (or will appear) as.
 	Serial string `json:"serial,omitempty"`
 	// ADBState is adb's word for the serial ("device", "offline",
-	// "unauthorized"), or "absent" when adb does not list it. Empty when
-	// there is no serial yet.
+	// "unauthorized"), or "absent" when adb answered and does not list it.
+	// Empty when there is no serial yet or adb did not answer.
 	ADBState string `json:"adbState,omitempty"`
 	// BootCompleted is sys.boot_completed. Read only while adb says the
 	// device is ready and it is not paused, since getprop hangs on a
@@ -36,6 +36,11 @@ type BootStatus struct {
 	// ElapsedMs is how long this server's boot has run, 0 when it started
 	// none.
 	ElapsedMs int64 `json:"elapsedMs,omitempty"`
+	// UnreadyForSec is how long the emulator process has been alive while adb
+	// lists it as not ready ("offline", "authorizing"), once that has lasted
+	// two minutes. Absent before then, for a ready emulator, and when the
+	// time was counted for another process under the same name.
+	UnreadyForSec int `json:"unreadyForSec,omitempty"`
 	// LogPath is where the emulator's stdout and stderr go.
 	LogPath string `json:"logPath,omitempty"`
 	// Stage names a step of the boot a caller may wait through, such as an

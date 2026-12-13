@@ -31,7 +31,7 @@ Common refusals on routes that change a device:
 | 409 | `claimLapsed` | The caller's own claim ran out (no call for 10 minutes) and nobody has claimed since. Claim again. |
 | 409 | `handsOff` | The target is marked off limits. No retry time. |
 | 409 | `interrupted` | A person sent an interrupt flag the agent has not read ([flags.md](flags.md)). |
-| 503 | `claimLockBusy` | `POST` or `DELETE /api/claims`, or the holder's boot: another loupe server on the Mac held the claims lock for 5 seconds. Nothing changed. Has a `Retry-After` header. Retry. |
+| 503 | `claimLockBusy` | `POST` or `DELETE /api/claims`, the holder's boot, or a shutdown, reset or delete: another loupe server on the Mac held the claims lock for 5 seconds. Nothing changed. Has a `Retry-After` header. Retry. |
 | 503 | none | A tree read (`/api/ui`, `match`, `expect`, `scroll`) on a simulator found no app in front for 3 seconds: an app is still launching or SpringBoard is restarting. `Retry-After: 2`. Retry. |
 
 ## Routes
@@ -186,6 +186,7 @@ pulses where it last acted for 20 seconds more, then fades.
 | `id` | Resource id on Android, accessibility identifier on iOS. A bare Android name (`send`) matches any package's `:id/send`. On a simulator, a Flutter id on a `Semantics` around a button needs more than `identifier` (see below). |
 | `text` | The node's text, or the label of a node that has no text (see below). On a simulator a button's label is its `text`. |
 | `desc` | The content description. |
+| `textOnly` | `true` matches `text` against node text only, never a `desc`. Without `text` it does nothing. |
 | `contains` | `true` makes `text` and `desc` case-insensitive substring matches. Otherwise they match exactly. |
 
 A node has to satisfy every field given. Flutter and React Native put a
@@ -196,7 +197,8 @@ reports the same label as `text`. So when no node a tap can reach has matching
 always wins, with or without `contains`: a TextView reading "Search" is picked
 over an icon whose `desc` is "Search", and a node with text "Archive" and
 `desc` "Delete" never matches `text=Delete`. `desc` stays a match on `desc`
-alone.
+alone. `"textOnly":true` turns the fallback off, in `match`, `find` and
+`expect`: `text` then finds a node's text or nothing.
 
 A Flutter id can match on Android and not on an iOS simulator.
 `Semantics(identifier: 'send', child: IconButton(...))` gives Android a `View`
@@ -215,7 +217,15 @@ more than once:
   `text` would have appeared on a later one. Several found that way don't end
   it: it keeps looking, as it does for no match, because the screen on its
   way out can carry the label on icons. If the time runs out first, it answers
-  409 `ambiguous` with them, as a single look does.
+  409 `ambiguous` with them, as a single look does. A `wait` also keeps
+  looking past one such node while the last input was a tap, less than 1
+  second ago, on a point inside that node: it is the icon just tapped, on the
+  screen being left. It answers with the node once the second is up, or when
+  its `waitMs` runs out, so a control that only ever carries its label in
+  `desc` still answers. This does not apply to a `tap`, which would wait up
+  to a second on every repeated tap, or to a node found by its `text`. An icon
+  on a screen that stays more than a second, or one the tap did not touch,
+  still ends the wait: pass `textOnly` or an `id` there.
 - A scroll `find` falls back only to nodes centred in the list it scrolls.
   Until the row scrolls into view no node has its `text`, and a toolbar icon
   carrying the label as its `desc` would otherwise stop the scroll before the
@@ -270,8 +280,9 @@ node holds the point when the point is inside its bounds, right and bottom
 edges excluded. Nodes with no area and nodes a simulator marks `occluded`
 never hold it.
 
-`expect` takes the `match` fields above (`id`, `text`, `desc`, `contains`,
-with the `text` to `desc` fallback applied to the nodes on that path) and
+`expect` takes the `match` fields above (`id`, `text`, `textOnly`, `desc`,
+`contains`, with the `text` to `desc` fallback applied to the nodes on that
+path unless `textOnly` is set) and
 `waitMs`, but no `index`, since it names the node under the point rather than
 picking one of several.
 
@@ -326,7 +337,10 @@ as no movement.
 `{"action":"wait","match":{"text":"Inbox"}}` dumps until the node appears and
 answers with it, for 10 seconds unless the match sets `waitMs`. It is not
 arbitrated and not logged, so a held target does not refuse it. In a sequence
-it holds the next step until a screen has loaded.
+it holds the next step until a screen has loaded. After a tap, a wait for
+`text` does not pass on the `desc` of the icon just tapped. The hold lasts until
+one second after the tap or long press, or until `waitMs` expires, whichever
+comes first (see Tap by selector). `"textOnly":true` waits for node text alone.
 
 #### Long press
 
@@ -641,7 +655,8 @@ Macrobenchmark traces without `adb pull`. It never writes to the device. A
 file comes back as its bytes (`application/octet-stream`, with
 `Content-Length`). A folder comes back as a tar (`application/x-tar`) of the
 folders and regular files in it, each named under the folder's own name.
-Symlinks, hard links and anything else are left out. `X-Loupe-Path` names
+Symlinks, hard links and anything else are left out, except that a hard
+link in an app's data folder comes through as a file. `X-Loupe-Path` names
 the path that was read, after links are resolved.
 
 Where a pull may read depends on the target:
@@ -657,7 +672,13 @@ Where a pull may read depends on the target:
   app's `databases` folder rather than one `.db` file to get its `-wal` and
   `-shm` files with it. The path is resolved on the device with
   `readlink -f`, and the resolved path is what is read. A folder's files the
-  shell user can't read are missing from the tar. A read through `run-as`
+  shell user can't read are missing from the tar. An app's data folder is
+  read one file at a time, each checked once it is open, at roughly 10 ms
+  a file: an entry the app can't read, one swapped or removed during the
+  pull, and one with a newline in its name are left out. A file that
+  changes size while it is read is cut or padded with zeros to the size it
+  had when it was opened. An entry dated before 1970 or after the year
+  9999 is pulled with the date 1970-01-01. A read through `run-as`
   must resolve inside that app's data folder: a symlink in `files/` that
   points at `/sdcard` or another app's data answers 403, even where the
   shell user could read the target by its own path, or the app can't
@@ -691,7 +712,7 @@ the allowed set is refused before anything reaches the device. Unlike the other 
 marked hands off or claimed by another agent, since it reaches into the
 device's storage, not only its screen. A person at the phone doesn't hold it
 off. The trace records `pull` with the package, path, bytes, entries left out
-and time.
+(`skipped`) and time.
 
 #### Listing a folder: `list=1`
 
@@ -1018,7 +1039,7 @@ Other errors:
 
 | Status | `code` | Meaning |
 |---|---|---|
-| 409 | `busy` | A shutdown or delete of that target is already running. |
+| 409 | `busy` | A shutdown or delete of that target is already running, through this or another loupe server on the Mac, or a claim on the target was made and released again while this one began. Try again. |
 | 409 | `recording` | A recording is in progress (response has its `id`). It is never ended as a side effect. |
 | 400 | | `wait` is not a duration or is out of range. |
 | 502 | | The boot, stop or delete failed. |
@@ -1027,7 +1048,10 @@ Other errors:
 `BootStatus` has `target` (the id asked about), `state` (`up`, `booting`,
 `stopped`), and `elapsedMs`. For an AVD it also has `avd`, `processAlive` and
 `pid` (an emulator process for that AVD, whoever started it), `serial`,
-`adbState` (adb's word, such as `offline`, or `absent`), `bootCompleted`
+`adbState` (adb's word, such as `offline`; `absent` when adb answered without
+listing the serial; left out when adb did not answer), `unreadyForSec` (how
+long this process has been alive with adb listing it as not ready, present
+once that passes 2 minutes and only while adb still lists it so), `bootCompleted`
 (`sys.boot_completed`, read only while adb says `device` and the VM is not
 paused) and `logPath`, the file the emulator's stdout and stderr go to
 (`~/Library/Caches/loupe/emulator-<name>.log`). For a simulator it has
@@ -1039,6 +1063,12 @@ returns within 1s, `booting` while it is `Booting`, `Booted` without that, or a
 boot loupe started is in flight, and `stopped` otherwise. `elapsedMs` counts
 from the boot loupe started, while it is `booting`. A target that is neither
 an AVD nor a simulator answers 422 `notSupported`.
+
+An attached AVD is `up` while its process is alive and adb lists its serial as
+`device`. It also reads `up` while loupe has the VM paused, and when adb gives
+no listing at all, since the attachment is then all there is to go on. Once
+adb lists the serial as `offline`, or answers without listing it, the state is
+`booting` even though the target is still attached.
 
 A boot that runs past `wait` (or past the emulator's own 3-minute budget when
 no `wait` bounds it) does not kill the emulator. loupe keeps tracking the
@@ -1819,6 +1849,35 @@ agent sessions off one device. It is a lease:
 | `DELETE /api/claims?target=` | Releases it. Someone else's needs `?force=1`, which is what the picker's Release sends. Works on a target that is no longer listed; `DELETE /api/devices` releases the device's claim itself. |
 | `GET /api/claims` | Lists claims. |
 
+A new claim on a target that is being shut down, reset or deleted through any
+loupe server on the Mac answers 409 `code: "busy"`, with or without `wait`, and
+holds nothing: claim it again once that has ended. This covers
+`POST /api/devices/shutdown`, `POST /api/devices/reset`, `DELETE /api/devices`,
+the idle shutdown and the stop of an emulator stuck offline (see
+`docs/targets.md`), for as long as each runs. The server doing the stop writes
+it to `claims.json` before it stops anything, so every server refuses the same
+claims, and refuses to open a new stream of the device. The holder renewing
+its own claim is answered as usual. Agents already waiting in line keep their
+place and are granted the claim when the stop ends; a delete answers 404 to
+every agent waiting on the device, whichever server it is waiting through.
+
+A stop does not start on a target someone else holds. A shutdown, reset or
+delete from an agent that does not hold the claim answers 409 `claimedBy`,
+whichever server the claim was made through, and the idle shutdown and the
+offline stop leave a claimed emulator running. When the claims lock is busy
+before the stop starts, a shutdown, reset or delete answers 503 `claimLockBusy`
+with nothing changed, and the automatic stops wait for their next check. A
+shutdown, reset or delete that takes more than 60 seconds to end the device's
+sessions answers 409 `busy` with the device left running (viewers have already
+been disconnected), since another server may have claimed it in the meantime;
+one that ends them in time renews the reservation to a fresh 60 seconds. If the
+claims lock is busy at that renewal, the stop still goes on when at least 50
+seconds remain on the saved reservation, and otherwise answers 503
+`claimLockBusy` with the device left running; a failed write to `claims.json`
+with less than 50 seconds saved answers 409 `busy` the same way. A server that
+dies during a stop leaves the target refused for at most 60 seconds, and other
+servers drop the entry sooner once that server's process has exited.
+
 A claim as any of these show it, and as `/api/targets` and a `claimedBy` 409
 show it, carries `idleMs` and `leaseExpiresAt`: the earliest the lease lapses
 if the holder makes no further call. While a boot holds the claim, `idleMs`
@@ -1837,6 +1896,14 @@ the holder's last call to loupe, so a longer raw-adb job should keep calling
 (`GET /api/claims` renews nothing; any `?target=` call does). A boot the
 holder is waiting on holds the claim until it ends (see Device lifecycle).
 `/api/targets` reports `paused: true` on a paused emulator.
+
+`/api/targets` gives an AVD whose process has run for 2 minutes with adb
+listing it `offline`, `authorizing` or `unauthorized` a `reason` that says to
+shut it down; the row stays available, and an attached one keeps Shut Down.
+A detached one is listed like a shut-down AVD, so only the direct
+`POST /api/devices/shutdown` stops it. A `lastError` on a row clears when a
+boot or shutdown of that AVD succeeds and when the device list shows it attach or
+stop; a boot canceled by its caller records none.
 
 While a claim lasts, any other agent's input on the target answers 409
 `code: "claimedBy"` with the holder in `claim`, before anything reaches the
@@ -1869,13 +1936,14 @@ until the 10-minute lease runs out from the holder's last saved call. Claims
 are kept out of `handsoff.json`, which holds only what the person marked.
 
 A server changes `claims.json` with a lock beside it (`claims.json.lock`)
-held. A claim, a release or the holder's boot waits up to 5 seconds for
-another server to let go, which only a server stopped mid-change makes it do,
-and then answers 503 `code: "claimLockBusy"` with nothing changed, so two
-servers never give one device to two agents. While it waits, that server's
-other claim checks, input refusals and `GET /api/claims` among them, wait
-with it. Reads on other servers do not wait for the lock, and a renewal that
-cannot get it at once is saved on a later call. When the cache directory
+held. A claim, a release, the holder's boot, a shutdown, a reset or a delete
+waits up to 5 seconds for another server to let go, which only a server
+stopped mid-change makes it do, and then answers 503 `code: "claimLockBusy"`
+with nothing changed, so two servers never give one device to two agents.
+While it waits, that server's other claim checks, input refusals and
+`GET /api/claims` among them, wait with it. Reads on other servers do not
+wait for the lock, and a renewal that cannot get it at once is saved on a
+later call. When the cache directory
 cannot be written, claims still work, kept in that server's memory as they
 were before claims were shared, and other servers do not see them.
 
@@ -1913,7 +1981,8 @@ same session takes the first one's place, and the first answers 409
 | 200, the claim | The target was free, or the holder's claim ended. |
 | 409 `claimedBy` | The wait ran out, or a newer wait from the session replaced it. `claim` is the holder, with `claim.waiters`. |
 | 409 `handsOff` | The target is marked hands off, before or during the wait. |
-| 404 | The device was deleted or shut down during the wait. |
+| 409 `busy` | The target was being shut down or deleted, through this or another loupe server, when the wait began. Claim again once that has ended. Nothing is held. |
+| 404 | The device was deleted during the wait (through this or another loupe server). A shutdown keeps the line, and the claim is granted once it ends. |
 | 503, `Retry-After` | The server is shutting down. Wait again once it is back. |
 | 400 | No session, a bad `wait`, or a target on another loupe server: claim that through its own server. |
 

@@ -1027,7 +1027,10 @@ func (s *Server) handleInput(w http.ResponseWriter, r *http.Request) {
 	}
 	s.traceInputWith(r, t.ID(), req.Action, c, nil, extra)
 	acted = true
-	if movesScreen(req.Action) {
+	switch {
+	case req.Action == "tap" || req.Action == "longPress":
+		s.inputs.touchTap(t.ID(), time.Now(), req.X, req.Y)
+	case movesScreen(req.Action):
 		s.inputs.touch(t.ID(), time.Now())
 	}
 	s.agentActed(t.ID(), req.Action, c)
@@ -1045,8 +1048,18 @@ const matchPollEvery = 50 * time.Millisecond
 // again until m.WaitMs runs out while nothing matches, or while the only
 // matches are several nodes whose content-desc holds m.Text: a later dump
 // may hold the node with that text, as the screen on its way out gives way.
-// Once the time is up it answers as one look would. It writes the error
-// response itself: 404 noMatch, 409 ambiguous with the candidates, or what
+// Once the time is up it answers as one look would.
+//
+// A wait that does not act (acts false) also looks again when its one hit
+// came from a content-desc, holds the point the target was last tapped at,
+// and that tap is under tappedDescHold old: the icon just tapped is still on
+// the screen being left, and a label that lives in its description would
+// pass the wait before the next screen has drawn. A hit in node text
+// returns at once, and so does one the tap did not touch. A control whose
+// label lives only in its description, tapped and still there, is answered
+// when the hold ends or the deadline arrives. The whole dump counts as a
+// miss, not just that node, so two such icons keep polling as they always
+// have. It writes the error response itself: 404 noMatch, 409 ambiguous with the candidates, or what
 // /api/ui would answer for the dump. When the match acts on the node and t
 // took input within settleAfter, or the node was missing from an earlier
 // dump, a found node is returned only once the tree has held still for
@@ -1098,6 +1111,15 @@ func (s *Server) resolveMatch(w http.ResponseWriter, r *http.Request, t target.T
 		// A node seen while settling may drop out of one dump mid-animation,
 		// so it keeps its chance until settleBy even past a short waitMs.
 		last := time.Now().Add(matchPollEvery).After(deadline) && (settleBy.IsZero() || time.Now().After(settleBy))
+		if err == nil && !acts && inDesc && !last && s.heldUnderTap(t.ID(), n) {
+			polled = true
+			select {
+			case <-ctx.Done():
+				return n, true
+			case <-time.After(matchPollEvery):
+			}
+			continue
+		}
 		switch {
 		case err == nil && !gate && polled && !acts:
 			s.inputs.touch(t.ID(), time.Now())
@@ -1141,6 +1163,13 @@ func (s *Server) resolveMatch(w http.ResponseWriter, r *http.Request, t target.T
 		case <-time.After(matchPollEvery):
 		}
 	}
+}
+
+// heldUnderTap reports whether n, a node a wait found by its content-desc,
+// holds the point t was last tapped at, within tappedDescHold.
+func (s *Server) heldUnderTap(targetID string, n *target.Node) bool {
+	x, y, ok := s.inputs.lastTap(targetID, time.Now())
+	return ok && n.Holds(x, y)
 }
 
 // checkExpect reports whether a tap at (x, y) on t's screen reaches a node m
