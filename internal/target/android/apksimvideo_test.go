@@ -243,6 +243,23 @@ func TestApksimOpenNoRingBeforeEngineUpWaits(t *testing.T) {
 	}
 }
 
+func TestApksimOpenRingGoneAfterSeenIsNotRunning(t *testing.T) {
+	_, v, cfg := newApksimVideoTest(t)
+	shortLoadBound(t)
+	t.Setenv("LOUPE_APKSIM_FAKE_HEALTH", "no_frames,no_ring")
+	up := time.Now().Add(-time.Hour)
+	cfg.EngineUp = func() time.Time { return up }
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_, err := v.OpenApksimStream(ctx, cfg, target.Options{})
+	if !errors.Is(err, ErrApksimNotRunning) {
+		t.Fatalf("Open = %v, want ErrApksimNotRunning for a ring removed after it was seen", err)
+	}
+	if v.NoVideo(cfg.PackDir) != "" {
+		t.Errorf("a stopped engine turned video off: %q", v.NoVideo(cfg.PackDir))
+	}
+}
+
 func TestApksimOpenStopsOnAFailureCachedMeanwhile(t *testing.T) {
 	f, v, cfg := newApksimVideoTest(t)
 	t.Setenv("LOUPE_APKSIM_FAKE_HEALTH", "no_frames")
@@ -379,6 +396,10 @@ func TestApksimLoadCheck(t *testing.T) {
 		{"no_ring,no_ring,frames:1080x2400", "", true},
 		{"no_ring", "no ring", false},
 		{"bad_dir", "not 0700", false},
+		// A ring that goes away after it was seen means the engine stopped;
+		// that is the run's business, not the pack's.
+		{"no_frames,no_ring", "", false},
+		{"no_frames,bad_ring", "", false},
 	} {
 		t.Run(tc.health, func(t *testing.T) {
 			_, v, _ := newApksimVideoTest(t)
