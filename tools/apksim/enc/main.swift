@@ -62,7 +62,9 @@ let bitRate = int("-bitrate", 8_000_000, 100_000...100_000_000)
 let fps = int("-fps", 60, 1...120)  // at 240 the low-latency encoder drops every frame
 let maxSize = int("-maxsize", 0, 0...8192)
 let keyint = int("-keyint", 1, 1...60)
-let waitMs = int("-wait", 10_000, 0...600_000)
+// The stream waits 10 s by default for its first frame; -health answers at once
+// unless given -wait.
+let waitMs = int("-wait", health ? 0 : 10_000, 0...600_000)
 if !args.isEmpty { fail(2, "unknown argument \(args[0])") }
 
 func ringError(_ err: Int32) -> String {

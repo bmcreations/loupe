@@ -107,24 +107,26 @@ camfeed:
 # (tools/apksim). apksim_engine loads the dylib as its SDL2: it re-exports the
 # pack's libSDL2 and copies the engine's frames into shared memory, which the
 # helper encodes as H.264. APKSIM_OUT moves both (the tests build into a temp
-# dir). SIGN_ID signs them with that identity and the hardened runtime;
-# without it they are signed ad hoc, which the engine accepts because its
-# entitlements disable library validation.
+# dir). The dylib is arm64 and x86_64, for whichever pack loads it; the helper
+# is built for this Mac. SIGN_ID signs both with that identity and the
+# hardened runtime; without it they are signed ad hoc, which the engine
+# accepts because its entitlements disable library validation. Either way
+# each carries its own identifier.
 APKSIM_OUT ?= .build
 APKSIM_CFLAGS := -O2 -Wall -Wextra -mmacosx-version-min=13.0
-APKSIM_SIGN = codesign --force $(if $(SIGN_ID),--options runtime --sign "$(SIGN_ID)",--sign -)
+APKSIM_SIGN = codesign --force --identifier $(1) $(if $(SIGN_ID),--options runtime --sign "$(SIGN_ID)",--sign -) $(2)
 
 apksim:
 	mkdir -p $(APKSIM_OUT)
-	xcrun clang -dynamiclib $(APKSIM_CFLAGS) -fvisibility=hidden -install_name @rpath/loupe-apksim-capture.dylib \
+	xcrun clang -dynamiclib -arch arm64 -arch x86_64 $(APKSIM_CFLAGS) -fvisibility=hidden -install_name @rpath/loupe-apksim-capture.dylib \
 		-Wl,-reexport_library,tools/apksim/libSDL2.tbd tools/apksim/capture.c -o $(APKSIM_OUT)/loupe-apksim-capture.dylib.new
 	xcrun clang $(APKSIM_CFLAGS) -c tools/apksim/enc/ringread.c -o $(APKSIM_OUT)/loupe-apksim-ringread.o
 	xcrun -sdk macosx swiftc -O -import-objc-header tools/apksim/enc/ringread.h \
 		tools/apksim/enc/main.swift tools/apksim/enc/encoder.swift $(APKSIM_OUT)/loupe-apksim-ringread.o \
 		-o $(APKSIM_OUT)/loupe-apksim-enc.new
 	rm -f $(APKSIM_OUT)/loupe-apksim-ringread.o
-	$(APKSIM_SIGN) $(APKSIM_OUT)/loupe-apksim-capture.dylib.new
-	$(APKSIM_SIGN) $(APKSIM_OUT)/loupe-apksim-enc.new
+	$(call APKSIM_SIGN,dev.bmcreations.loupe.apksim-capture,$(APKSIM_OUT)/loupe-apksim-capture.dylib.new)
+	$(call APKSIM_SIGN,dev.bmcreations.loupe.apksim-enc,$(APKSIM_OUT)/loupe-apksim-enc.new)
 	mv -f $(APKSIM_OUT)/loupe-apksim-capture.dylib.new $(APKSIM_OUT)/loupe-apksim-capture.dylib
 	mv -f $(APKSIM_OUT)/loupe-apksim-enc.new $(APKSIM_OUT)/loupe-apksim-enc
 

@@ -213,6 +213,24 @@ func TestSigningAndExports(t *testing.T) {
 			t.Error(err)
 		}
 	}
+	// Handset's signing and dmg check look for these identifiers.
+	for f, id := range map[string]string{
+		built.capture: "dev.bmcreations.loupe.apksim-capture",
+		dylib:         "dev.bmcreations.loupe.apksim-capture",
+		built.enc:     "dev.bmcreations.loupe.apksim-enc",
+	} {
+		out, err := run("codesign", "-d", "--verbose=2", f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(out, "\nIdentifier="+id+"\n") {
+			t.Errorf("%s is not signed as %s:\n%s", f, id, out)
+		}
+	}
+	// arm64 for the packs seen so far; x86_64 so an Intel pack would load it.
+	if archs, err := run("xcrun", "lipo", "-archs", built.capture); err != nil || !strings.Contains(archs, "arm64") || !strings.Contains(archs, "x86_64") {
+		t.Errorf("dylib architectures %q (%v), want arm64 and x86_64", archs, err)
+	}
 	out, err := run("xcrun", "otool", "-l", built.capture)
 	if err != nil {
 		t.Fatal(err)
@@ -410,8 +428,21 @@ func TestHealthStates(t *testing.T) {
 	if h, code := health(t, dir, 0); h.State != "no_ring" || code != 4 {
 		t.Errorf("before the engine: %+v exit %d, want no_ring 4", h, code)
 	}
-	cmd, out := engine(t, built.fakeEngine, dylib, 128, 256, 4, 60, false, 1500)
-	h, code := health(t, dir, 3*time.Second)
+	// The ring appears with the engine's first ARGB8888 texture, before any
+	// frame: "loaded, nothing drawn yet".
+	cmd, out := engine(t, built.fakeEngine, dylib, 128, 256, 0, 0, false, 1500)
+	h, code := waitForRing(t, dir)
+	if h.State != "no_frames" || code != 3 || !h.Alive || h.Frames != 0 {
+		t.Errorf("texture but no frame: %+v exit %d, want no_frames 3", h, code)
+	}
+	if h, code := health(t, dir, 300*time.Millisecond); h.State != "no_frames" || code != 3 {
+		t.Errorf("texture but no frame, -wait 300: %+v exit %d, want no_frames 3", h, code)
+	}
+	engineJSON(t, cmd, out)
+	exec.Command(built.enc, "-remove", "-ring", dir).Run()
+
+	cmd, out = engine(t, built.fakeEngine, dylib, 128, 256, 4, 60, false, 1500)
+	h, code = health(t, dir, 3*time.Second)
 	if h.State != "frames" || code != 0 || !h.Alive || h.Frames < 1 || h.Width != 128 || h.Height != 256 {
 		t.Errorf("while the engine runs: %+v exit %d", h, code)
 	}
@@ -428,6 +459,19 @@ func TestHealthStates(t *testing.T) {
 	os.Chmod(dir, 0o755)
 	if h, code := health(t, dir, 0); h.State != "bad_dir" || code != 4 {
 		t.Errorf("0755 directory: %+v exit %d, want bad_dir 4", h, code)
+	}
+}
+
+// waitForRing asks -health, with no wait, until the ring exists.
+func waitForRing(t *testing.T, dir string) (healthResult, int) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		h, code := health(t, dir, 0)
+		if h.State != "no_ring" || time.Now().After(deadline) {
+			return h, code
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 }
 
@@ -730,4 +774,80 @@ func TestStreamFailures(t *testing.T) {
 	} else if ee := (*exec.ExitError)(nil); errors.As(err, &ee) && ee.ExitCode() != 2 {
 		t.Errorf("-bogus exit %d, want 2", ee.ExitCode())
 	}
+}
+
+// TestStreamStillScreen starts the helper after the engine has drawn and gone
+// still, as when a viewer opens a stream on an idle simulator: the viewer
+// still gets a configuration and a keyframe, and the last frame again every
+// 250 ms. It passes -keyint 5, as loupe does.
+func TestStreamStillScreen(t *testing.T) {
+	build(t)
+	dir, dylib := instance(t)
+	cmd, out := engine(t, built.fakeEngine, dylib, 320, 640, 3, 60, false, 2500)
+	if h, code := health(t, dir, 2*time.Second); h.State != "frames" || code != 0 {
+		t.Fatalf("health %+v exit %d", h, code)
+	}
+	time.Sleep(200 * time.Millisecond) // the engine has stopped drawing
+	e := startEncoder(t, dir, "-keyint", "5")
+	time.Sleep(1300 * time.Millisecond)
+	e.stdin.Close()
+	s, code := e.finish(t, 10*time.Second)
+	engineJSON(t, cmd, out)
+	if code != 0 {
+		t.Errorf("exit %d\n%s", code, e.stderr.String())
+	}
+	if s.header.Width != 320 || s.header.Height != 640 {
+		t.Errorf("header %+v", s.header)
+	}
+	checkWire(t, s)
+	// One for the newest frame, then about one every 250 ms.
+	if frames, _, _ := count(s); frames < 3 {
+		t.Errorf("%d frames in 1.3 s of a still screen, want at least 3\n%s", frames, e.stderr.String())
+	}
+}
+
+// TestStreamReaderLeaves closes the helper's stdout, as when loupe drops the
+// stream without closing stdin: the helper exits 0.
+func TestStreamReaderLeaves(t *testing.T) {
+	build(t)
+	dir, dylib := instance(t)
+	cmd, out := engine(t, built.fakeEngine, dylib, 320, 640, 120, 60, false, 0)
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	enc := exec.Command(built.enc, "-ring", dir)
+	enc.Stdout = pw
+	var stderr bytes.Buffer
+	enc.Stderr = &stderr
+	stdin, err := enc.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := enc.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer stdin.Close()
+	pw.Close()
+	br := bufio.NewReader(pr)
+	if _, err := scrcpy.ReadStreamHeader(br); err != nil {
+		t.Fatalf("header: %v\n%s", err, stderr.String())
+	}
+	if _, err := scrcpy.ReadPacketHeader(br); err != nil {
+		t.Fatalf("packet: %v", err)
+	}
+	pr.Close()
+	done := make(chan error, 1)
+	go func() { done <- enc.Wait() }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Errorf("exit after its reader left: %v\n%s", err, stderr.String())
+		}
+	case <-time.After(5 * time.Second):
+		enc.Process.Kill()
+		<-done
+		t.Fatalf("still running 5 s after its reader left\n%s", stderr.String())
+	}
+	engineJSON(t, cmd, out)
 }
