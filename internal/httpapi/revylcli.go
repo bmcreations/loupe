@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/bmcreations/loupe/internal/cloud"
 	"github.com/bmcreations/loupe/internal/target/revyl"
 )
 
@@ -107,13 +108,9 @@ func (in *RevylInstaller) Install(ctx context.Context) error {
 // env is the script's environment: HOME and the install directory, no
 // rc-file edits, and the CLI's own telemetry and update check off.
 func (in *RevylInstaller) env() []string {
-	var env []string
-	for _, kv := range os.Environ() {
-		if !strings.HasPrefix(kv, "HOME=") {
-			env = append(env, kv)
-		}
-	}
-	return append(env,
+	// Only what the script needs: PATH, locale, proxies and REVYL_*, so
+	// other providers' credentials never reach it.
+	return cloud.ChildEnv([]string{"REVYL_"},
 		"HOME="+in.Home,
 		"REVYL_INSTALL_DIR="+filepath.Dir(in.Path()),
 		"REVYL_NO_MODIFY_PATH=1",

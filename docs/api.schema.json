@@ -9,6 +9,12 @@
     "DELETE /api/claims 409": {
       "$ref": "#/$defs/httpapi.ErrorResponse"
     },
+    "DELETE /api/cloud/{provider}/account": {
+      "$ref": "#/$defs/cloud.AccountStatus"
+    },
+    "DELETE /api/cloud/{provider}/sessions": {
+      "$ref": "#/$defs/httpapi.CloudSessionsResponse"
+    },
     "DELETE /api/devices 409": {
       "$ref": "#/$defs/httpapi.ErrorResponse"
     },
@@ -113,6 +119,21 @@
     },
     "GET /api/clipboard/shared 409": {
       "$ref": "#/$defs/httpapi.ErrorResponse"
+    },
+    "GET /api/cloud/providers": {
+      "$ref": "#/$defs/httpapi.CloudProvidersResponse"
+    },
+    "GET /api/cloud/{provider}/account": {
+      "$ref": "#/$defs/cloud.AccountStatus"
+    },
+    "GET /api/cloud/{provider}/billing": {
+      "$ref": "#/$defs/cloud.BillingStatus"
+    },
+    "GET /api/cloud/{provider}/catalog": {
+      "$ref": "#/$defs/cloud.Catalog"
+    },
+    "GET /api/cloud/{provider}/sessions": {
+      "$ref": "#/$defs/httpapi.CloudSessionsResponse"
     },
     "GET /api/config": {
       "$ref": "#/$defs/httpapi.ConfigResponse"
@@ -293,6 +314,30 @@
     },
     "POST /api/clipboard/shared request": {
       "$ref": "#/$defs/httpapi.SharedClipboardRequest"
+    },
+    "POST /api/cloud/{provider}/account 200": {
+      "$ref": "#/$defs/cloud.AccountStatus"
+    },
+    "POST /api/cloud/{provider}/account 202": {
+      "$ref": "#/$defs/cloud.AccountStatus"
+    },
+    "POST /api/cloud/{provider}/account request": {
+      "$ref": "#/$defs/cloud.SignInRequest"
+    },
+    "POST /api/cloud/{provider}/cli 202": {
+      "$ref": "#/$defs/cloud.AccountStatus"
+    },
+    "POST /api/cloud/{provider}/sessions 202": {
+      "$ref": "#/$defs/cloud.StartResponse"
+    },
+    "POST /api/cloud/{provider}/sessions request": {
+      "$ref": "#/$defs/cloud.StartRequest"
+    },
+    "POST /api/cloud/{provider}/sessions/extend": {
+      "$ref": "#/$defs/httpapi.CloudSessionsResponse"
+    },
+    "POST /api/cloud/{provider}/sessions/extend request": {
+      "$ref": "#/$defs/cloud.ExtendRequest"
     },
     "POST /api/control/release 200": {
       "$ref": "#/$defs/session.ControlState"
@@ -616,6 +661,403 @@
         "text",
         "origin",
         "at"
+      ],
+      "type": "object"
+    },
+    "cloud.AccountStatus": {
+      "properties": {
+        "authMethod": {
+          "type": "string"
+        },
+        "canInstallCLI": {
+          "type": "boolean"
+        },
+        "cliInstallError": {
+          "type": "string"
+        },
+        "cliInstalled": {
+          "type": "boolean"
+        },
+        "cliInstalling": {
+          "type": "boolean"
+        },
+        "cliTooOld": {
+          "type": "boolean"
+        },
+        "cliUpgrade": {
+          "type": "string"
+        },
+        "cliVersion": {
+          "type": "string"
+        },
+        "email": {
+          "type": "string"
+        },
+        "loginCode": {
+          "type": "string"
+        },
+        "loginError": {
+          "type": "string"
+        },
+        "loginURL": {
+          "type": "string"
+        },
+        "minCLIVersion": {
+          "type": "string"
+        },
+        "org": {
+          "type": "string"
+        },
+        "region": {
+          "type": "string"
+        },
+        "scopes": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "signedIn": {
+          "type": "boolean"
+        },
+        "signingIn": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "cliInstalled",
+        "signedIn"
+      ],
+      "type": "object"
+    },
+    "cloud.BillingStatus": {
+      "properties": {
+        "billingURL": {
+          "type": "string"
+        },
+        "freeMinutes": {
+          "additionalProperties": {
+            "$ref": "#/$defs/cloud.PlatformMinutes"
+          },
+          "type": "object"
+        },
+        "periodEnd": {
+          "type": "string"
+        },
+        "plan": {
+          "type": "string"
+        },
+        "planName": {
+          "type": "string"
+        },
+        "summary": {
+          "type": "string"
+        },
+        "usdPerMinute": {
+          "additionalProperties": {
+            "type": "number"
+          },
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "cloud.Catalog": {
+      "properties": {
+        "models": {
+          "items": {
+            "$ref": "#/$defs/cloud.CatalogModel"
+          },
+          "type": "array"
+        },
+        "platforms": {
+          "additionalProperties": {
+            "items": {
+              "$ref": "#/$defs/cloud.CatalogModel"
+            },
+            "type": "array"
+          },
+          "type": "object"
+        }
+      },
+      "required": [
+        "models"
+      ],
+      "type": "object"
+    },
+    "cloud.CatalogModel": {
+      "properties": {
+        "api": {
+          "type": "integer"
+        },
+        "available": {
+          "type": "boolean"
+        },
+        "form": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "model": {
+          "type": "string"
+        },
+        "osVersion": {
+          "type": "string"
+        },
+        "platform": {
+          "type": "string"
+        },
+        "realDevice": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "model",
+        "platform",
+        "available"
+      ],
+      "type": "object"
+    },
+    "cloud.ExtendRequest": {
+      "properties": {
+        "key": {
+          "type": "string"
+        },
+        "minutes": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "key",
+        "minutes"
+      ],
+      "type": "object"
+    },
+    "cloud.Info": {
+      "properties": {
+        "canExtend": {
+          "type": "boolean"
+        },
+        "expiresAt": {
+          "type": "string"
+        },
+        "key": {
+          "type": "string"
+        },
+        "provider": {
+          "type": "string"
+        },
+        "scope": {
+          "type": "string"
+        },
+        "sessionId": {
+          "type": "string"
+        },
+        "viewerUrl": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "provider",
+        "key"
+      ],
+      "type": "object"
+    },
+    "cloud.PlatformMinutes": {
+      "properties": {
+        "limit": {
+          "type": "integer"
+        },
+        "remaining": {
+          "type": "integer"
+        },
+        "used": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "remaining",
+        "limit",
+        "used"
+      ],
+      "type": "object"
+    },
+    "cloud.ProviderMeta": {
+      "properties": {
+        "authModes": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "canInstallCLI": {
+          "type": "boolean"
+        },
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        },
+        "platforms": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "regions": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "scopeLabel": {
+          "type": "string"
+        },
+        "supportsAdopt": {
+          "type": "boolean"
+        },
+        "supportsBilling": {
+          "type": "boolean"
+        },
+        "supportsExtend": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "id",
+        "label",
+        "kind",
+        "platforms",
+        "authModes"
+      ],
+      "type": "object"
+    },
+    "cloud.Session": {
+      "properties": {
+        "adopted": {
+          "type": "boolean"
+        },
+        "canExtend": {
+          "type": "boolean"
+        },
+        "error": {
+          "type": "string"
+        },
+        "expiresAt": {
+          "type": "string"
+        },
+        "idleTimeoutSec": {
+          "type": "integer"
+        },
+        "key": {
+          "type": "string"
+        },
+        "model": {
+          "type": "string"
+        },
+        "osVersion": {
+          "type": "string"
+        },
+        "platform": {
+          "type": "string"
+        },
+        "provider": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "scope": {
+          "type": "string"
+        },
+        "sessionId": {
+          "type": "string"
+        },
+        "startedAt": {
+          "format": "date-time",
+          "type": "string"
+        },
+        "state": {
+          "type": "string"
+        },
+        "stopError": {
+          "type": "string"
+        },
+        "target": {
+          "type": "string"
+        },
+        "viewerUrl": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "key",
+        "provider",
+        "platform",
+        "state",
+        "startedAt"
+      ],
+      "type": "object"
+    },
+    "cloud.SignInRequest": {
+      "properties": {
+        "accessKey": {
+          "type": "string"
+        },
+        "apiKey": {
+          "type": "string"
+        },
+        "profile": {
+          "type": "string"
+        },
+        "region": {
+          "type": "string"
+        },
+        "scope": {
+          "type": "string"
+        },
+        "username": {
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "cloud.StartRequest": {
+      "properties": {
+        "api": {
+          "type": "integer"
+        },
+        "deviceId": {
+          "type": "string"
+        },
+        "model": {
+          "type": "string"
+        },
+        "osVersion": {
+          "type": "string"
+        },
+        "platform": {
+          "type": "string"
+        },
+        "scope": {
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "cloud.StartResponse": {
+      "properties": {
+        "key": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "key"
       ],
       "type": "object"
     },
@@ -1091,6 +1533,37 @@
       "required": [
         "target",
         "text"
+      ],
+      "type": "object"
+    },
+    "httpapi.CloudProvidersResponse": {
+      "properties": {
+        "providers": {
+          "items": {
+            "$ref": "#/$defs/cloud.ProviderMeta"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "providers"
+      ],
+      "type": "object"
+    },
+    "httpapi.CloudSessionsResponse": {
+      "properties": {
+        "sessions": {
+          "items": {
+            "$ref": "#/$defs/cloud.Session"
+          },
+          "type": "array"
+        },
+        "warning": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "sessions"
       ],
       "type": "object"
     },
@@ -6627,6 +7100,16 @@
           "anyOf": [
             {
               "$ref": "#/$defs/httpapi.ClaimInfo"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "cloud": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/cloud.Info"
             },
             {
               "type": "null"

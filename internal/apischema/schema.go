@@ -24,6 +24,7 @@ import (
 	"github.com/bmcreations/loupe/internal/target/android"
 
 	"github.com/bmcreations/loupe/internal/clipshare"
+	"github.com/bmcreations/loupe/internal/cloud"
 	"github.com/bmcreations/loupe/internal/config"
 	"github.com/bmcreations/loupe/internal/extmgr"
 	"github.com/bmcreations/loupe/internal/httpapi"
@@ -221,6 +222,23 @@ var endpoints = []endpoint{
 	{"GET /api/revyl/billing 409", dirResponse, httpapi.ErrorResponse{}},
 	{"GET /api/revyl/billing 501", dirResponse, httpapi.ErrorResponse{}},
 	{"GET /api/revyl/billing 502", dirResponse, httpapi.ErrorResponse{}},
+	// Unified cloud device providers (Firebase, Revyl, AWS Device Farm,
+	// BrowserStack, Sauce Labs, Limrun, Argent Cloud, ...).
+	{"GET /api/cloud/providers", dirResponse, httpapi.CloudProvidersResponse{}},
+	{"GET /api/cloud/{provider}/sessions", dirResponse, httpapi.CloudSessionsResponse{}},
+	{"POST /api/cloud/{provider}/sessions request", dirRequest, cloud.StartRequest{}},
+	{"POST /api/cloud/{provider}/sessions 202", dirResponse, cloud.StartResponse{}},
+	{"DELETE /api/cloud/{provider}/sessions", dirResponse, httpapi.CloudSessionsResponse{}},
+	{"POST /api/cloud/{provider}/sessions/extend request", dirRequest, cloud.ExtendRequest{}},
+	{"POST /api/cloud/{provider}/sessions/extend", dirResponse, httpapi.CloudSessionsResponse{}},
+	{"GET /api/cloud/{provider}/catalog", dirResponse, cloud.Catalog{}},
+	{"GET /api/cloud/{provider}/account", dirResponse, cloud.AccountStatus{}},
+	{"POST /api/cloud/{provider}/account request", dirRequest, cloud.SignInRequest{}},
+	{"POST /api/cloud/{provider}/account 200", dirResponse, cloud.AccountStatus{}},
+	{"POST /api/cloud/{provider}/account 202", dirResponse, cloud.AccountStatus{}},
+	{"DELETE /api/cloud/{provider}/account", dirResponse, cloud.AccountStatus{}},
+	{"POST /api/cloud/{provider}/cli 202", dirResponse, cloud.AccountStatus{}},
+	{"GET /api/cloud/{provider}/billing", dirResponse, cloud.BillingStatus{}},
 	{"GET /api/devices/options", dirResponse, httpapi.DeviceOptionsResponse{}},
 	{"POST /api/devices request", dirRequest, httpapi.CreateDeviceRequest{}},
 	{"POST /api/devices 202", dirResponse, httpapi.CreateDeviceResponse{}},

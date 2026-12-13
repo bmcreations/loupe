@@ -34,6 +34,7 @@ import (
 
 	"github.com/bmcreations/loupe/internal/awake"
 	"github.com/bmcreations/loupe/internal/clipshare"
+	"github.com/bmcreations/loupe/internal/cloud"
 	"github.com/bmcreations/loupe/internal/config"
 	"github.com/bmcreations/loupe/internal/extmgr"
 	"github.com/bmcreations/loupe/internal/httpapi"
@@ -752,13 +753,24 @@ func main() {
 		Trace:        tracer.Record,
 	})
 	api.SetAndroidTools(androidTools)
+	cloudDir := filepath.Dir(cfgPath)
+	cloudReg := cloud.NewRegistry()
+	credStore, err := cloud.NewCredStore(filepath.Join(cloudDir, "cloud-credentials.json"))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "warning: cloud credentials unreadable, starting with none: %v\n", err)
+		credStore, _ = cloud.NewCredStore("")
+	}
+	api.SetCloudRegistry(cloudReg)
+	// Providers that self-register from cmd/loupe/cloud_*.go (addCloudProvider).
+	// Firebase and Revyl are wired below and run their own Watch loops.
+	registerCloudProviders(ctx, cloudReg, newCloudDeps(cloudDir, credStore, mgr, tracer.Record, *adbPath))
 	// Firebase remote devices, reserved through the same CLI. Independent of
 	// where AVDs live. Whatever a previous run left reserved is released now.
 	// The CLI is looked up per call: one installed later needs no restart.
 	remoteDevs := httpapi.NewRemoteDevices(findCLI, func(id, reason string) {
 		mgr.UnregisterAs(id, reason)
 	}, tracer.Record)
-	if err := remoteDevs.Load(filepath.Join(filepath.Dir(cfgPath), "remote-devices.json")); err != nil {
+	if err := remoteDevs.Load(filepath.Join(cloudDir, "remote-devices.json")); err != nil {
 		fmt.Fprintf(os.Stderr, "warning: remote device reservations unreadable, starting with none: %v\n", err)
 	}
 	remoteDevs.SetAndroidTools(androidTools)
@@ -953,7 +965,7 @@ func main() {
 	defer billCancel()
 	billed := make(chan struct{})
 	go func() {
-		httpapi.StopBilledDevices(billCtx, remoteDevs, revylDevs)
+		httpapi.StopBilledCloud(billCtx, cloudReg)
 		close(billed)
 	}()
 	// Managed extensions stop before the HTTP server, so their removal on
@@ -1255,7 +1267,16 @@ func watchDevices(ctx context.Context, adb android.ADB, names func(context.Conte
 				if rerr != nil {
 					rec["error"] = rerr.Error()
 				}
-				fmt.Printf("adb: restarted the server after %d failures (killed pid %d, err %v)\n", v.Failures, pid, rerr)
+				if errors.Is(rerr, android.ErrExternalADBBridge) {
+					// A provider's bridge owns the port. ADBHealth allows
+					// one restart per interval, so this prints at that rate.
+					rec["action"] = "restart-skipped"
+					fmt.Printf("adb: left the server alone after %d failures: %v\n", v.Failures, rerr)
+				} else if rerr != nil && pid == 0 {
+					fmt.Printf("adb: could not restart the server after %d failures: %v\n", v.Failures, rerr)
+				} else {
+					fmt.Printf("adb: restarted the server after %d failures (killed pid %d, err %v)\n", v.Failures, pid, rerr)
+				}
 				tr.Record(rec)
 				// Try the new server straight away rather than after 30s.
 				backoff = time.Second
