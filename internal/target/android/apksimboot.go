@@ -117,7 +117,7 @@ func (p *ApksimProcess) waitReady(ctx context.Context) error {
 		p.mu.Unlock()
 		return fmt.Errorf("%w: %s stopped before adb listed it", ErrApksimNotRunning, p.name)
 	}
-	if run.adopted || run.adbReady {
+	if run.adopted {
 		p.mu.Unlock()
 		return nil
 	}
@@ -125,7 +125,13 @@ func (p *ApksimProcess) waitReady(ctx context.Context) error {
 	if w == nil {
 		w = &apksimReadyWait{ready: make(chan struct{}), done: make(chan struct{})}
 		run.readyWait = w
-		go p.settleReady(run, serial, w, apksimSyncWait, apksimReadyBound)
+		if run.adbReady {
+			// adb listed it before the listening line was read.
+			close(w.ready)
+			close(w.done)
+		} else {
+			go p.settleReady(run, serial, w, apksimSyncWait, apksimReadyBound)
+		}
 	}
 	p.mu.Unlock()
 	select {

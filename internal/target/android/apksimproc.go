@@ -276,7 +276,7 @@ type apksimRun struct {
 	stream    *ApksimVideoStream
 	videoErr  error     // set when this boot has no capture library
 	engineAt  time.Time // when the engine first accepted on its socket
-	adbReady  bool      // a device sync has listed the serial as a device
+	adbReady  bool      // adb lists the serial as a device; final once readyWait is set
 	readyWait *apksimReadyWait
 }
 
@@ -308,11 +308,18 @@ func (p *ApksimProcess) SyncSerial(d DeviceInfo, listed bool) {
 		return
 	}
 	p.adb, p.listed = d, listed
-	if run := p.run; run != nil && listed && d.Ready() && !run.adbReady {
+	run := p.run
+	if run == nil {
+		return
+	}
+	ready := listed && d.Ready()
+	if w := run.readyWait; w == nil {
+		// No boot waits yet, so the latest listing stands: one adb has
+		// since taken back says nothing about the adbd that just started.
+		run.adbReady = ready
+	} else if ready && !run.adbReady {
 		run.adbReady = true
-		if run.readyWait != nil {
-			close(run.readyWait.ready)
-		}
+		close(w.ready)
 	}
 }
 

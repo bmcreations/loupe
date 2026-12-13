@@ -137,6 +137,57 @@ func TestAPKSimBootCountsAListingFromBeforeTheListeningLine(t *testing.T) {
 	_ = a.Stop(context.Background())
 }
 
+// A listing adb has taken back by the time the listening line is read is not
+// one of the adbd that printed the line: adb can still list the serial of the
+// run before it, on the same port, for a moment after a restart.
+func TestAPKSimBootIgnoresAListingAdbTookBackBeforeTheLine(t *testing.T) {
+	e := newApksimTestEnv(t, "gated")
+	sim, err := e.store.Get("phone")
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := NewAPKSim(e.rt, sim)
+	booted := make(chan error, 1)
+	go func() { booted <- a.Boot(context.Background()) }()
+	killOnCleanup(t, e.f.cliRecord(t).PID)
+	apksimWaitFor(t, func() bool { return a.OwnedSerial() != "" })
+	serial := a.OwnedSerial()
+	a.SyncSerial(DeviceInfo{Serial: serial, State: "device"}, true)
+	a.SyncSerial(DeviceInfo{Serial: serial}, false)
+	if err := os.WriteFile(e.f.dir+"/go", nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	apksimWaitFor(t, func() bool { return a.proc.Status().State == "running" })
+	notYet(t, booted, "on a listing adb took back before the listening line")
+	a.SyncSerial(DeviceInfo{Serial: serial, State: "device"}, true)
+	if err := bootResult(t, booted); err != nil {
+		t.Fatalf("Boot = %v", err)
+	}
+	_ = a.Stop(context.Background())
+}
+
+// booted, which marks the simulator used, runs once for a boot whose pack is
+// on disk, after the wait for adb and not before it.
+func TestAPKSimBootMarksUseAfterTheAdbWait(t *testing.T) {
+	e, a := newReadyAPKSim(t)
+	var calls atomic.Int32
+	booted, _, serial := startBoot(t, e, a, func() error {
+		return a.proc.bootDetached(context.Background(), func() { calls.Add(1) })
+	})
+	notYet(t, booted, "before adb listed "+serial)
+	if calls.Load() != 0 {
+		t.Error("booted ran before adb listed the serial")
+	}
+	a.SyncSerial(DeviceInfo{Serial: serial, State: "device"}, true)
+	if err := bootResult(t, booted); err != nil {
+		t.Fatalf("Boot = %v", err)
+	}
+	if got := calls.Load(); got != 1 {
+		t.Errorf("booted ran %d times, want 1", got)
+	}
+	_ = a.Stop(context.Background())
+}
+
 // A simulator adb never lists as a device cannot take an install, so its
 // boot fails, and the failed boot leaves neither adbd nor the engine behind.
 func TestAPKSimBootStopsASimulatorAdbNeverLists(t *testing.T) {
@@ -178,20 +229,22 @@ func TestAPKSimBootStopsASimulatorAdbNeverLists(t *testing.T) {
 	}
 }
 
-// Stop, and turning apksim off, reach a boot that waits for adb: the boot
-// returns that the simulator stopped, and the stop leaves no process.
+// Stop, Delete and turning apksim off reach a boot that waits for adb: the
+// boot returns that the simulator stopped, and the stop leaves no process.
 func TestAPKSimBootStoppedWhileItWaitsForAdb(t *testing.T) {
 	stop := func(_ *apksimTestEnv, a *APKSim) error { return a.Stop(context.Background()) }
 	disable := func(e *apksimTestEnv, _ *APKSim) error {
 		e.rt.SetEnabled(false)
 		return e.rt.StopAll(context.Background())
 	}
+	del := func(_ *apksimTestEnv, a *APKSim) error { return a.Delete(context.Background()) }
 	for _, tc := range []struct {
 		name  string
 		stops []func(*apksimTestEnv, *APKSim) error
 		off   bool
 	}{
 		{"Stop", []func(*apksimTestEnv, *APKSim) error{stop}, false},
+		{"Delete", []func(*apksimTestEnv, *APKSim) error{del}, false},
 		{"disable", []func(*apksimTestEnv, *APKSim) error{disable}, true},
 		{"Stop and disable together", []func(*apksimTestEnv, *APKSim) error{stop, disable, stop}, true},
 	} {
