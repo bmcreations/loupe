@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"sync"
 	"time"
+
+	"github.com/bmcreations/loupe/internal/pairing"
 )
 
 // A held share lives exactly as long as its owner's connection. POST
@@ -152,10 +154,15 @@ func (s *Server) holdShare(w http.ResponseWriter, r *http.Request, resp ShareRes
 			}
 			return
 		case cause := <-hold.ended:
-			ev = ShareHoldEvent{Event: holdEnded, Why: cause}
+			row, ok := s.pairing.Get(resp.ID)
+			ev = ShareHoldEvent{Event: holdEnded, Why: noticedEndCause(cause, row, ok)}
 		case <-beat.C:
-			if row, ok := s.pairing.Get(resp.ID); !ok || !row.Live(time.Now()) {
-				ev = ShareHoldEvent{Event: holdEnded, Why: "revoke"}
+			row, ok := s.pairing.Get(resp.ID)
+			// After Get: it can wait on the store's lock behind a revoke,
+			// and a time read before it could predate that revoke's stamp.
+			now := time.Now()
+			if !ok || !row.Live(now) {
+				ev = ShareHoldEvent{Event: holdEnded, Why: heldEndCause(row, ok, resp.NotAfter, now)}
 			}
 		}
 		if enc.Encode(ev) != nil || rc.Flush() != nil {
@@ -167,6 +174,63 @@ func (s *Server) holdShare(w http.ResponseWriter, r *http.Request, resp ShareRes
 			return
 		}
 	}
+}
+
+// rowEndCause names a held share's end from its row's revoke stamp: a
+// revoke stamped before the share's deadline (the earlier of ExpiresAt and
+// Scope.NotAfter) is "revoke", one stamped at the deadline or after it is
+// "deadline". It is "" when the row is gone or not revoked. The heartbeat
+// and the owner connection's notice both read the cause from here, so the
+// owner hears the same cause whichever of them, the deadline timer or the
+// revoke, reaches it first.
+func rowEndCause(row pairing.Session, ok bool) string {
+	if !ok || row.RevokedAt == nil {
+		return ""
+	}
+	if row.RevokedAt.Before(rowDeadline(row)) {
+		return "revoke"
+	}
+	return "deadline"
+}
+
+func rowDeadline(row pairing.Session) time.Time {
+	if row.Scope != nil && row.Scope.NotAfter.Before(row.ExpiresAt) {
+		return row.Scope.NotAfter
+	}
+	return row.ExpiresAt
+}
+
+// noticedEndCause is the cause the owner hears for a notice on hold.ended.
+// The deadline timer and a revoke each send one and the first wins, so a
+// "deadline" or "revoke" notice yields to the row's revoke stamp. With no
+// stamp, or for any other notice, the notice stands.
+func noticedEndCause(notice string, row pairing.Session, ok bool) string {
+	if notice != "deadline" && notice != "revoke" {
+		return notice
+	}
+	if why := rowEndCause(row, ok); why != "" {
+		return why
+	}
+	return notice
+}
+
+// heldEndCause names why a held share the heartbeat found ended has ended.
+// The heartbeat can see the end before the deadline timer or the revoke
+// tells the owner connection, so the cause comes from the row's revoke
+// stamp when it has one (rowEndCause). An unrevoked share past its deadline
+// is "deadline". The store drops an expired row, so a row gone after
+// notAfter reached its deadline; one gone before it was revoked.
+func heldEndCause(row pairing.Session, ok bool, notAfter, now time.Time) string {
+	if why := rowEndCause(row, ok); why != "" {
+		return why
+	}
+	if ok {
+		notAfter = rowDeadline(row)
+	}
+	if !now.Before(notAfter) {
+		return "deadline"
+	}
+	return "revoke"
 }
 
 func (h *shareHolds) isClosed() bool {

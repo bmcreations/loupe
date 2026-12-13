@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bmcreations/loupe/internal/pairing"
 	"github.com/bmcreations/loupe/internal/session"
 	"github.com/bmcreations/loupe/internal/target"
 	"github.com/bmcreations/loupe/internal/trace"
@@ -289,6 +290,142 @@ func TestAHeldShareTellsItsOwnerHowItEnded(t *testing.T) {
 				t.Fatal("agent token still works")
 			}
 		})
+	}
+}
+
+// The heartbeat can see a share past its deadline before the deadline
+// timer tells the owner connection. It still says "deadline". Disarming
+// the timer makes the heartbeat the only one that can see the end.
+func TestAHeldShareSeenPastItsDeadlineByTheHeartbeatSaysDeadline(t *testing.T) {
+	fastBeat(t)
+	f := newShareFixture(t)
+	ts := httptest.NewServer(f.h)
+	t.Cleanup(ts.Close) // after the owner connections close
+	sh := hold(t, ts, `{"target":"dev","agent":true,"hold":true,"ttlSeconds":1}`)
+	f.s.shares.disarm(sh.ID)
+	for {
+		ev, ok := sh.next(t)
+		if !ok {
+			t.Fatal("connection closed with no ended line")
+		}
+		if ev.Event == holdEnded {
+			if ev.Why != "deadline" {
+				t.Fatalf("ended why = %q, want %q", ev.Why, "deadline")
+			}
+			break
+		}
+	}
+	if _, ok := sh.next(t); ok {
+		t.Fatal("a line after ended")
+	}
+}
+
+// The deadline timer and a revoke both tell the owner connection, and the
+// first notice wins. The owner still hears the cause the row's revoke stamp
+// gives: a revoke stamped before the deadline is "revoke" even when the
+// timer's notice comes first, and one stamped at the deadline or after it is
+// "deadline". The test sends the notice itself and finishes well inside the
+// default heartbeat interval, and the store's clock stands in for waiting out
+// the deadline.
+func TestAHeldShareNoticeTakesItsCauseFromTheRevokeStamp(t *testing.T) {
+	for _, c := range []struct {
+		name         string
+		atDeadline   bool
+		notice, want string
+	}{
+		{"revoked early, the timer's notice first", false, "deadline", "revoke"},
+		{"revoked at the deadline, the revoke's notice first", true, "revoke", "deadline"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newShareFixture(t)
+			ts := httptest.NewServer(f.h)
+			t.Cleanup(ts.Close) // after the owner connections close
+			sh := hold(t, ts, `{"target":"dev","agent":true,"hold":true}`)
+			if c.atDeadline {
+				row, _ := f.s.pairing.Get(sh.ID)
+				deadline := row.ExpiresAt
+				if row.Scope.NotAfter.Before(deadline) {
+					deadline = row.Scope.NotAfter
+				}
+				f.s.pairing.SetClock(func() time.Time { return deadline })
+			}
+			if revoked, ok, err := f.s.pairing.RevokeNow(sh.ID); !ok || err != nil || !containsID(revoked, sh.ID) {
+				t.Fatalf("revoke stamp: %v %v %v", revoked, ok, err)
+			}
+			f.s.endShare(sh.ID, c.notice)
+			for {
+				ev, ok := sh.next(t)
+				if !ok {
+					t.Fatal("connection closed with no ended line")
+				}
+				if ev.Event == holdEnded {
+					if ev.Why != c.want {
+						t.Fatalf("ended why = %q, want %q", ev.Why, c.want)
+					}
+					break
+				}
+			}
+			if _, ok := sh.next(t); ok {
+				t.Fatal("a line after ended")
+			}
+		})
+	}
+}
+
+// The cause the heartbeat reports comes from the row, not from when the
+// heartbeat looked.
+func TestAHeldShareEndCauseComesFromTheRow(t *testing.T) {
+	deadline := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	before, after := deadline.Add(-time.Minute), deadline.Add(time.Minute)
+	share := func(revokedAt *time.Time) pairing.Session {
+		return pairing.Session{ExpiresAt: deadline, RevokedAt: revokedAt,
+			Scope: &pairing.Scope{NotAfter: deadline}}
+	}
+	early, at := deadline.Add(-30*time.Second), deadline
+	cases := []struct {
+		name string
+		row  pairing.Session
+		ok   bool
+		now  time.Time
+		want string
+	}{
+		{"revoked, seen before the deadline", share(&early), true, before, "revoke"},
+		{"revoked early, seen after the deadline", share(&early), true, after, "revoke"},
+		{"revoked after the deadline", share(&after), true, after, "deadline"},
+		{"revoked at the deadline, seen before it", share(&at), true, before, "deadline"},
+		{"past the deadline", share(nil), true, after, "deadline"},
+		{"past the scope's deadline before ExpiresAt", pairing.Session{
+			ExpiresAt: after.Add(time.Hour), Scope: &pairing.Scope{NotAfter: deadline}}, true, after, "deadline"},
+		{"revoked after the scope's deadline before ExpiresAt", pairing.Session{
+			ExpiresAt: after.Add(time.Hour), RevokedAt: &after, Scope: &pairing.Scope{NotAfter: deadline}}, true, after, "deadline"},
+		{"row gone before the deadline", pairing.Session{}, false, before, "revoke"},
+		{"row gone after the deadline", pairing.Session{}, false, after, "deadline"},
+	}
+	for _, c := range cases {
+		if got := heldEndCause(c.row, c.ok, deadline, c.now); got != c.want {
+			t.Errorf("%s: cause = %q, want %q", c.name, got, c.want)
+		}
+	}
+
+	notices := []struct {
+		name, notice string
+		row          pairing.Session
+		ok           bool
+		want         string
+	}{
+		{"timer first after an early revoke", "deadline", share(&early), true, "revoke"},
+		{"revoke first, stamped at the deadline", "revoke", share(&at), true, "deadline"},
+		{"revoke first, stamped after the deadline", "revoke", share(&after), true, "deadline"},
+		{"revoke, stamped early", "revoke", share(&early), true, "revoke"},
+		{"timer, not revoked", "deadline", share(nil), true, "deadline"},
+		{"timer, row gone", "deadline", pairing.Session{}, false, "deadline"},
+		{"revoke, row gone", "revoke", pairing.Session{}, false, "revoke"},
+		{"another cause stands", "owner", share(&early), true, "owner"},
+	}
+	for _, c := range notices {
+		if got := noticedEndCause(c.notice, c.row, c.ok); got != c.want {
+			t.Errorf("notice %s: cause = %q, want %q", c.name, got, c.want)
+		}
 	}
 }
 
