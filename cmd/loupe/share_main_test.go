@@ -5,12 +5,14 @@ import (
 	"bytes"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -104,9 +106,13 @@ func (s *testServer) launch(t *testing.T) {
 	}
 }
 
-// pidRunning reports whether pid is a live process. Signal 0 only probes on
-// Unix; os.FindProcess fails for a missing pid on Windows, so both builds
-// agree (a vet-clean replacement for syscall.Kill(pid, 0)).
+// pidRunning reports whether pid is a live process. On Unix, Signal(0) probes
+// the pid: only ESRCH or os.ErrProcessDone mean it is gone, so any other error
+// (EPERM, say) still counts as running and waitGone cannot pass early. On
+// Windows, Signal(0) always fails (os/exec_windows.go), so a successful
+// os.FindProcess, which fails for a missing pid, stands in. That only keeps
+// `make windows-check` vetting; loupe does not run on Windows and these
+// tests are not run there.
 func pidRunning(pid int) bool {
 	if pid <= 0 {
 		return false
@@ -116,7 +122,17 @@ func pidRunning(pid int) bool {
 		return false
 	}
 	defer p.Release()
-	return p.Signal(syscall.Signal(0)) == nil
+	if runtime.GOOS == "windows" {
+		return true
+	}
+	err = p.Signal(syscall.Signal(0))
+	return err == nil || !(errors.Is(err, syscall.ESRCH) || errors.Is(err, os.ErrProcessDone))
+}
+
+func TestPidRunningSelf(t *testing.T) {
+	if !pidRunning(os.Getpid()) {
+		t.Fatal("pidRunning(os.Getpid()) = false, want true")
+	}
 }
 
 // killPID kills pid, ignoring a process that is already gone.
