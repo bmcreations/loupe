@@ -697,6 +697,62 @@ func TestApksimOpenVideoComparesAPackOnce(t *testing.T) {
 	}
 }
 
+// Before the first app, OpenVideo opens idle at once, and a second open (a
+// viewer reconnecting) replaces the first stream. The engine coming up
+// attaches the stream that is left, after the real-frame check, and Stop ends
+// it.
+func TestApksimOpenVideoIdleBeforeFirstApp(t *testing.T) {
+	t.Setenv("LOUPE_APKSIM_FAKE_CAPS", apksimIdleCaps)
+	t.Setenv("LOUPE_APKSIM_FAKE_HEALTH", "no_ring")
+	// The engine reads its screenshot as it starts, at Boot.
+	t.Setenv("LOUPE_APKSIM_FAKE_SNAPSHOT", "100x200:000000")
+	t.Setenv("LOUPE_APKSIM_FAKE_SCREENSHOT", "100x200:000000")
+	e := newApksimTestEnv(t, "nofirstapp")
+	p := e.rt.Process("phone")
+	if err := p.Boot(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	killOnCleanup(t, e.f.cliRecord(t).PID)
+	open := func() *VideoStream {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		s, err := p.OpenVideo(ctx, target.Options{}, nil)
+		if err != nil {
+			t.Fatalf("OpenVideo before the first app = %v", err)
+		}
+		return s
+	}
+	first := open()
+	second := open()
+	if !first.closing.Load() {
+		t.Error("the replaced stream is still open")
+	}
+	if second.holdsRing() {
+		t.Error("the stream holds the ring before the engine is up")
+	}
+
+	t.Setenv("LOUPE_APKSIM_FAKE_HEALTH", "frames:1080x2400")
+	if err := os.WriteFile(filepath.Join(e.f.dir, "go"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	apksimWaitFor(t, func() bool { return e.f.count("enc.log", "attach") == 1 })
+	if !second.holdsRing() {
+		t.Error("the attached stream does not hold the ring")
+	}
+	if err := second.Err(); err != nil {
+		t.Fatalf("attached stream: %v", err)
+	}
+	if n := e.f.count("enc.log", "snapshot"); n != 1 {
+		t.Errorf("%d snapshots, want 1 real-frame check for the pack", n)
+	}
+
+	if err := p.Stop(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	apksimWaitFor(t, func() bool { return errors.Is(second.Err(), ErrNotRunning) })
+}
+
 func TestApksimDeleteStopsAndRemoves(t *testing.T) {
 	e := newApksimTestEnv(t, "listen")
 	p := e.rt.Process("phone")

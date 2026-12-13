@@ -35,7 +35,7 @@ import (
 //
 //	LOUPE_APKSIM_FAKE_DIR      where fakes write their logs
 //	LOUPE_APKSIM_FAKE_CLI      listen | wrongport | exit | stubborn | silent |
-//	                           stalled | gated
+//	                           stalled | gated | nofirstapp
 //	LOUPE_APKSIM_FAKE_SOCK     the control socket the engine serves
 //	LOUPE_APKSIM_FAKE_HEALTH   comma list of health replies, one per call, the
 //	                           last repeated: frames:WxH, no_frames, no_ring,
@@ -134,6 +134,18 @@ func fakeApksimCLI(args []string) int {
 		}
 		fakeServe()
 		listening(port, serial)
+	case "nofirstapp":
+		// adbd listens at once; the engine serves its socket only once the
+		// test writes "go", as the first app would start it.
+		listening(port, serial)
+		gate := filepath.Join(os.Getenv("LOUPE_APKSIM_FAKE_DIR"), "go")
+		for {
+			if _, err := os.Stat(gate); err == nil {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		fakeServe()
 	}
 	for {
 		time.Sleep(time.Hour)

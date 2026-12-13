@@ -29,11 +29,12 @@ func TestApksimOpenIdleBeforeEngine(t *testing.T) {
 		return time.Time{}
 	}
 	var beforeAttach atomic.Int32
-	cfg.BeforeAttach = func(context.Context) {
+	cfg.BeforeAttach = func(_ context.Context, attach func()) {
 		if f.count("enc.log", "attach") != 0 {
 			t.Error("BeforeAttach ran after 0x82")
 		}
 		beforeAttach.Add(1)
+		attach()
 	}
 	cfg.BeforeStart = func(context.Context) { t.Error("BeforeStart ran on an idle open") }
 
@@ -138,7 +139,7 @@ func TestApksimOpenIdleEngineWithoutFramesFails(t *testing.T) {
 	up := time.Now()
 	cfg.EngineUp = func() time.Time { return up }
 	cfg.Foreground = func() bool { return true }
-	cfg.BeforeAttach = func(context.Context) { t.Error("BeforeAttach ran with no frame") }
+	cfg.BeforeAttach = func(context.Context, func()) { t.Error("BeforeAttach ran with no frame") }
 	s, err := v.OpenStream(context.Background(), cfg, target.Options{})
 	if err != nil {
 		t.Fatal(err)
@@ -189,7 +190,7 @@ func TestApksimOpenIdleCapWithFrameOpensLive(t *testing.T) {
 	t.Setenv("LOUPE_APKSIM_FAKE_CAPS", apksimIdleCaps)
 	var before atomic.Int32
 	cfg.BeforeStart = func(context.Context) { before.Add(1) }
-	cfg.BeforeAttach = func(context.Context) { t.Error("BeforeAttach ran on a live open") }
+	cfg.BeforeAttach = func(context.Context, func()) { t.Error("BeforeAttach ran on a live open") }
 	s, err := v.OpenStream(context.Background(), cfg, target.Options{})
 	if err != nil {
 		t.Fatal(err)

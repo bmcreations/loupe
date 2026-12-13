@@ -1102,10 +1102,14 @@ func (p *Process) OpenVideo(ctx context.Context, opts target.Options, foreground
 		Foreground: foreground, OnError: p.setLastError,
 		EngineUp:    func() time.Time { return p.engineUp(run) },
 		BeforeStart: func(ctx context.Context) { p.checkRealFrame(ctx, run) },
-		BeforeAttach: func(ctx context.Context) {
+		BeforeAttach: func(ctx context.Context, attach func()) {
 			p.videoMu.Lock()
 			defer p.videoMu.Unlock()
+			if ctx.Err() != nil {
+				return // a newer stream replaced this one while it waited
+			}
 			p.checkRealFrame(ctx, run)
+			attach()
 		},
 	}, opts)
 	if err != nil {

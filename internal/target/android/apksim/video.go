@@ -638,11 +638,14 @@ type StreamConfig struct {
 	// starts, for the real-frame check. Nil skips it.
 	BeforeStart func(context.Context)
 	// BeforeAttach does BeforeStart's job for a stream that opened idle: it
-	// runs once the ring holds a frame, before the helper opens the ring, on
-	// a goroutine of the stream's own. OpenStream's caller has returned by
-	// then, so it takes whatever lock BeforeStart relies on that caller to
-	// hold. Nil skips it.
-	BeforeAttach func(context.Context)
+	// runs once the ring holds a frame, on a goroutine of the stream's own.
+	// OpenStream's caller has returned by then, so it takes whatever lock
+	// BeforeStart relies on that caller to hold, and calls attach before it
+	// lets that lock go: attach marks the stream as holding the ring and
+	// tells the helper to open it, so nothing that checks holdsRing under
+	// the same lock can take the ring in between. A hook that returns
+	// without calling attach leaves the stream idle. Nil attaches at once.
+	BeforeAttach func(ctx context.Context, attach func())
 }
 
 // VideoStream is a simulator's H.264 picture from loupe-apksim-enc.
@@ -789,29 +792,39 @@ func (s *VideoStream) openIdle(ctx context.Context, w *apksimFrameWait) (*VideoS
 
 // attach is openIdle's goroutine.
 func (s *VideoStream) attach(ctx context.Context, w *apksimFrameWait) {
-	err := w.run(ctx)
-	if err == nil && s.cfg.BeforeAttach != nil {
-		s.cfg.BeforeAttach(ctx)
-		if why := s.v.NoVideo(s.cfg.PackDir); why != "" {
-			err = apksimNoVideoErr(s.cfg.PackDir, why)
-		}
+	if err := w.run(ctx); err != nil {
+		s.failAttach(ctx, err)
+		return
 	}
+	send := func() {
+		if why := s.v.NoVideo(s.cfg.PackDir); why != "" {
+			s.failAttach(ctx, apksimNoVideoErr(s.cfg.PackDir, why))
+			return
+		}
+		s.inMu.Lock()
+		defer s.inMu.Unlock()
+		if s.closing.Load() || ctx.Err() != nil {
+			return
+		}
+		s.attached.Store(true)
+		// A helper that has exited is started again by pump, now without -idle.
+		_, _ = s.helper.stdin.Write([]byte{0x82})
+	}
+	if s.cfg.BeforeAttach != nil {
+		s.cfg.BeforeAttach(ctx, send)
+		return
+	}
+	send()
+}
+
+// failAttach ends an idle stream whose checks failed, unless it is closing
+// already.
+func (s *VideoStream) failAttach(ctx context.Context, err error) {
 	if s.closing.Load() || ctx.Err() != nil {
 		return
 	}
-	if err != nil {
-		log.Printf("apksim: idle stream on %s: %v", s.cfg.Dir, err)
-		s.closeWith(err)
-		return
-	}
-	s.inMu.Lock()
-	defer s.inMu.Unlock()
-	if s.closing.Load() {
-		return
-	}
-	s.attached.Store(true)
-	// A helper that has exited is started again by pump, now without -idle.
-	_, _ = s.helper.stdin.Write([]byte{0x82})
+	log.Printf("apksim: idle stream on %s: %v", s.cfg.Dir, err)
+	s.closeWith(err)
 }
 
 // holdsRing reports whether the stream's helper has the ring, or opens it as
