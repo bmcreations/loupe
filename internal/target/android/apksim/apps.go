@@ -146,28 +146,65 @@ func (a *Target) ForegroundApp(ctx context.Context) (*target.App, error) {
 	case n > 1:
 		return nil, fmt.Errorf("apksim %s runs %d engines (pids %v); which app is on screen is not known", a.name, n, scan.own)
 	}
-	sent := apksimLaunchStateOf(a.proc).lastSent(run)
+	sent := appOf(apksimLaunchStateOf(a.proc).lastSent(run))
 	// Before the engine accepts, an adb launch holds the control turn, so
 	// asking would wait behind it.
-	if !a.proc.engineUp(run).IsZero() {
-		ctl, err := a.ctl()
-		if err != nil {
-			return nil, err
+	if a.proc.engineUp(run).IsZero() {
+		if sent != nil {
+			return sent, nil
 		}
-		out, err := ctl.Do(ctx, "windows")
-		if err != nil {
-			return nil, fmt.Errorf("apksim %s: windows: %w", a.name, err)
+		return nil, fmt.Errorf("apksim %s: an engine is starting and its app is not known yet", a.name)
+	}
+	ctl, err := a.ctl()
+	if err != nil {
+		return nil, err
+	}
+	// Background, as foreground does: the connection's own 2 s deadline
+	// bounds it, and a client that leaves mid-reply would otherwise drop the
+	// connection input and video share.
+	out, err := ctl.Do(context.Background(), "windows")
+	if err != nil {
+		return nil, fmt.Errorf("apksim %s: windows: %w", a.name, err)
+	}
+	c := windowsActivity(out)
+	if app := appOf(c); app != nil {
+		return app, nil
+	}
+	if c != "" {
+		// A bare class name: the package that lists it.
+		if app := a.appOfClass(c); app != nil {
+			return app, nil
 		}
-		if c := windowsActivity(out); c != "" {
-			if app := appOf(c); app != nil {
-				return app, nil
+	}
+	if sent != nil {
+		return sent, nil
+	}
+	if c != "" {
+		return nil, fmt.Errorf("apksim %s: the shown window's activity %q names no installed package", a.name, c)
+	}
+	return nil, fmt.Errorf("apksim %s: an engine runs with no app window shown", a.name)
+}
+
+// appOfClass finds the installed package that lists activity class, nil
+// when none or more than one does.
+func (a *Target) appOfClass(class string) *target.App {
+	pkgs, err := a.readPackages()
+	if err != nil {
+		return nil
+	}
+	var found *target.App
+	for _, p := range pkgs {
+		for _, act := range p.Activities {
+			if act.Name == class {
+				if found != nil {
+					return nil
+				}
+				found = &target.App{Package: p.PackageName, Activity: class}
+				break
 			}
 		}
 	}
-	if app := appOf(sent); app != nil {
-		return app, nil
-	}
-	return nil, fmt.Errorf("apksim %s: an engine is starting and its app is not known yet", a.name)
+	return found
 }
 
 // windowsActivity is the component of the first shown window that names an

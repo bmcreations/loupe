@@ -115,7 +115,7 @@ func TestAPKSimDeviceActions(t *testing.T) {
 func TestAPKSimLaunchPackageOnly(t *testing.T) {
 	s, _ := newAPKSimServer(t, "pixel", "phone")
 	w := serveOn(s, http.MethodPost, "/api/input?target=apksim:pixel", `{"action":"launch","package":"com.example.app"}`, nil)
-	if w.Code == http.StatusNotImplemented || w.Code == http.StatusBadRequest || !strings.Contains(w.Body.String(), "not running") {
+	if w.Code != http.StatusBadGateway || !strings.Contains(w.Body.String(), "not running") {
 		t.Fatalf("status = %d: %s", w.Code, w.Body)
 	}
 	w = serveOn(s, http.MethodPost, "/api/input?target=apksim:pixel", `{"action":"launch","package":"not a package","activity":".Main"}`, nil)

@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/bmcreations/loupe/internal/target"
 	"github.com/bmcreations/loupe/internal/target/android"
@@ -223,6 +224,45 @@ func TestForegroundAppNoWindowFallsBackToTheLaunch(t *testing.T) {
 	app, err := a.ForegroundApp(context.Background())
 	if err != nil || app.Package != "run.handset.porchlight" || app.Activity != "run.handset.porchlight.MainActivity" {
 		t.Fatalf("app = %+v, err %v", app, err)
+	}
+}
+
+// A window that names a bare class resolves through packages.json.
+func TestForegroundAppBareClass(t *testing.T) {
+	a, _ := newTestAPKSim(t, windowsReply(`{"windows":[{"activity":"run.handset.porchlight.MainActivity","shown":true}]}`))
+	withPackages(t, a, testPackages)
+	apksimEngineTable(t, a, func() ([]int, error) { return []int{4242}, nil })
+	engineIsUp(a)
+
+	app, err := a.ForegroundApp(context.Background())
+	if err != nil || app.Package != "run.handset.porchlight" || app.Activity != "run.handset.porchlight.MainActivity" {
+		t.Fatalf("app = %+v, err %v", app, err)
+	}
+}
+
+// A request context cancelled mid-reply does not reach the shared control
+// connection: the read still answers, and the connection is not redialed.
+func TestForegroundAppIgnoresACancelledRequest(t *testing.T) {
+	a, srv := newTestAPKSim(t, func(_ int, cmd string) string {
+		if cmd == "windows" {
+			time.Sleep(100 * time.Millisecond)
+			return okReply(`{"windows":[{"activity":"com.example/.Main","shown":true}]}`)
+		}
+		return okReply("")
+	})
+	apksimEngineTable(t, a, func() ([]int, error) { return []int{4242}, nil })
+	engineIsUp(a)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(20*time.Millisecond, cancel)
+	if app, err := a.ForegroundApp(ctx); err != nil || app.Package != "com.example" {
+		t.Fatalf("app = %+v, err %v", app, err)
+	}
+	if _, err := a.ForegroundApp(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if n := srv.conns.Load(); n != 1 {
+		t.Errorf("control dialed %d times, want 1", n)
 	}
 }
 
