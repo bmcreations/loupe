@@ -835,8 +835,8 @@ func TestAPKSimUnansweredHelpIsRetried(t *testing.T) {
 	e := toolsWithVersions(t)
 	e.help = ""
 	old := versionRetry
-	versionRetry = 20 * time.Millisecond
 	t.Cleanup(func() { versionRetry = old })
+	versionRetry = time.Hour // so the second GET is inside the window however slow the run
 
 	if st := androidStatus(t, e.s); st.APKSimSupported {
 		t.Fatalf("GET = %+v", st)
@@ -848,7 +848,12 @@ func TestAPKSimUnansweredHelpIsRetried(t *testing.T) {
 	e.mu.Lock()
 	e.help = helpWithAPKSim
 	e.mu.Unlock()
-	time.Sleep(40 * time.Millisecond)
+	// A new build of the CLI is a new cache key, so it is asked at once, and
+	// with no retry window left over from the first answer.
+	versionRetry = 0
+	if err := os.WriteFile(e.in.PrivatePath, append([]byte("again "), fakeCLIBin...), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	if st := androidStatus(t, e.s); !st.APKSimSupported {
 		t.Errorf("GET after the retry = %+v", st)
 	}
@@ -960,5 +965,48 @@ func TestRunCLIEnvPassesTheVariable(t *testing.T) {
 	out, _, err := runCLIEnv(context.Background(), bin, []string{apksimEnv}, "--help")
 	if err != nil || string(out) != "1|kept|--help" {
 		t.Fatalf("runCLIEnv = %q, %v", out, err)
+	}
+}
+
+// A help that hangs holds up only the GET that started it. Another GET, and
+// APKSimOffered, which row listing will call, answer false without waiting or
+// queueing, and the answer is there once the help comes.
+func TestAPKSimHungHelpDoesNotBlockOthers(t *testing.T) {
+	e := toolsWithVersions(t)
+	started, release := make(chan struct{}), make(chan struct{})
+	e.tools.runEnv = func(ctx context.Context, cli string, env []string, args ...string) ([]byte, []byte, error) {
+		close(started)
+		select {
+		case <-release:
+		case <-ctx.Done():
+		}
+		return []byte(helpWithAPKSim), nil, nil
+	}
+	e.tools.SetAPKSim(true)
+	first := make(chan AndroidCLIResponse, 1)
+	go func() { first <- androidStatus(t, e.s) }()
+	<-started
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if st := androidStatus(t, e.s); st.APKSimSupported {
+			t.Errorf("GET behind a running probe = %+v", st)
+		}
+		if e.tools.APKSimOffered() {
+			t.Error("offered while the help is still being read")
+		}
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("a GET or APKSimOffered waited on the running help")
+	}
+	close(release)
+	if st := <-first; !st.APKSimSupported {
+		t.Errorf("the GET that ran the help = %+v", st)
+	}
+	if !e.tools.APKSimOffered() {
+		t.Error("not offered once the help answered")
 	}
 }
