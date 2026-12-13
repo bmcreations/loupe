@@ -359,15 +359,16 @@ func TestReleaseRetryUnregistersTargetOnce(t *testing.T) {
 	}
 }
 
-// Finding 8, with a stream open: a downscaled stream's size is the space the
-// viewer addresses. The refresh must not overwrite it with a native-size
-// screenshot; the tree is refused until the stream reports the rotation, and
-// then returned in the stream's space.
-func TestIOSInspectWithOpenStreamKeepsStreamSpace(t *testing.T) {
+// Finding 8, with a stream open: the stream's size is a picture size, not the
+// space /api/ui and /api/input are addressed in. Those stay in native pixels
+// (this reverses the round-3 choice to follow the stream, which moved every
+// target when the picture ramped). A rotation the tree shows is reconciled
+// against a full screenshot even while a stream is open.
+func TestIOSInspectWithOpenStreamUsesNativeSpace(t *testing.T) {
 	conn := newMockIOSConn()
 	conn.replyFn = sdkReplier(portraitInfo(393, 852))
 	tgt := newTestIOSTarget(func(context.Context, string, string) (IOSConn, error) { return conn, nil })
-	tgt.width, tgt.height = 590, 1278 // half native, portrait
+	tgt.width, tgt.height = 1179, 2556 // native, portrait
 	tgt.ptWidth, tgt.ptHeight = 393, 852
 	tgt.ptProbed = true
 	var shots atomic.Int32
@@ -390,33 +391,29 @@ func TestIOSInspectWithOpenStreamKeepsStreamSpace(t *testing.T) {
 	}
 	defer st.Close()
 
-	if _, err := tgt.Inspect(context.Background()); err == nil || !strings.Contains(err.Error(), "orientation") {
-		t.Fatalf("Inspect before the stream reports the rotation = %v, want the retryable orientation error", err)
+	if w, h, err := tgt.ScreenSize(context.Background()); err != nil || w != 1179 || h != 2556 {
+		t.Fatalf("ScreenSize = %dx%d (%v), want native 1179x2556 whatever the stream is", w, h, err)
 	}
-	if n := shots.Load(); n != 0 {
-		t.Fatalf("%d screenshot(s) taken with a stream open", n)
+	// The tree is landscape, the held native size is portrait: the screenshot
+	// is the device as it is, even with a stream open.
+	ui, err := tgt.Inspect(context.Background())
+	if err != nil {
+		t.Fatalf("Inspect after rotation: %v", err)
 	}
-	if w, h, err := tgt.ScreenSize(context.Background()); err != nil || w != 590 || h != 1278 {
-		t.Fatalf("ScreenSize = %dx%d (%v), want the stream's 590x1278", w, h, err)
+	if n := shots.Load(); n != 1 {
+		t.Fatalf("%d screenshot(s), want 1 to reconcile the rotation", n)
 	}
-	if err := tgt.Tap(context.Background(), 100, 100); err != nil {
+	if ui.Width != 2556 || ui.Height != 1179 {
+		t.Fatalf("header = %dx%d, want native 2556x1179", ui.Width, ui.Height)
+	}
+	if b := ui.Root.Children[0].Bounds; b != [4]int{900, 300, 1080, 390} {
+		t.Fatalf("button bounds %v, want native [900 300 1080 390]", b)
+	}
+	if err := tgt.Tap(context.Background(), 990, 345); err != nil {
 		t.Fatal(err)
 	}
 	taps := actionsOf(t, conn, "tap")
-	if len(taps) != 1 || taps[0]["screenWidth"] != float64(590) || taps[0]["screenHeight"] != float64(1278) {
-		t.Fatalf("stream tap = %v, want the stream's 590x1278 space", taps)
-	}
-
-	// The stream reports the rotated frame, half native: now the tree fits.
-	tgt.setDimensions(1278, 590, 0)
-	ui, err := tgt.Inspect(context.Background())
-	if err != nil {
-		t.Fatalf("Inspect after the stream rotated: %v", err)
-	}
-	if ui.Width != 1278 || ui.Height != 590 {
-		t.Fatalf("header = %dx%d, want the stream's 1278x590", ui.Width, ui.Height)
-	}
-	if b := ui.Root.Children[0].Bounds; b[2] > ui.Width || b[3] > ui.Height {
-		t.Fatalf("button bounds %v fall outside the %dx%d header", b, ui.Width, ui.Height)
+	if len(taps) != 1 || taps[0]["screenWidth"] != float64(2556) || taps[0]["screenHeight"] != float64(1179) {
+		t.Fatalf("stream tap = %v, want the native 2556x1179 space", taps)
 	}
 }
