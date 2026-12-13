@@ -194,3 +194,22 @@ func TestAPKSimUnsupportedCallsAreRefusedBeforeABoot(t *testing.T) {
 		}
 	}
 }
+
+// The boot handler sends a second wait=0 to the background only when the
+// target it looked up reports an unfinished boot. An apksim simulator that
+// runs but still waits for adb is one, so its row must reach the handler as
+// a bootUnfinisher.
+func TestAPKSimTargetReportsAnUnfinishedBoot(t *testing.T) {
+	s, _ := newAPKSimServer(t, "pixel", "phone")
+	tg, ok := s.mgr.TargetContext(t.Context(), "apksim:pixel")
+	if !ok {
+		t.Fatal("apksim:pixel is not registered")
+	}
+	bu, ok := tg.(bootUnfinisher)
+	if !ok {
+		t.Fatalf("%T is not a bootUnfinisher", tg)
+	}
+	if bu.BootUnfinished() {
+		t.Error("a stopped simulator reports an unfinished boot")
+	}
+}
