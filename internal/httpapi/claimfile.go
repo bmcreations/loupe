@@ -35,6 +35,15 @@ type claimData struct {
 	// Stops are the targets a server is stopping or deleting, so no server
 	// grants a claim on one until the stop ends.
 	Stops []savedStop `json:"stops,omitempty"`
+	// Dropped are targets recently deleted on a server, so waiters queued on
+	// other servers end with 404 instead of claiming a deleted device.
+	Dropped []savedDrop `json:"dropped,omitempty"`
+}
+
+// savedDrop is a recent target deletion as the file holds it.
+type savedDrop struct {
+	Target string    `json:"target"`
+	At     time.Time `json:"at"`
 }
 
 // savedStop is a stop reservation as the file holds it. A server that dies

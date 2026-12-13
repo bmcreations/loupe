@@ -1804,10 +1804,8 @@ the idle shutdown and the stop of an emulator stuck offline (see
 it to `claims.json` before it stops anything, so every server refuses the same
 claims, and refuses to open a new stream of the device. The holder renewing
 its own claim is answered as usual. Agents already waiting in line keep their
-place and are granted the claim when the stop ends. A delete answers 404 only
-to the agents waiting through the server that did it: one waiting through
-another server is not told, and is granted a claim on the deleted device;
-`DELETE /api/claims` releases it.
+place and are granted the claim when the stop ends; a delete answers 404 to
+every agent waiting on the device, whichever server it is waiting through.
 
 A stop does not start on a target someone else holds. A shutdown, reset or
 delete from an agent that does not hold the claim answers 409 `claimedBy`,
@@ -1930,7 +1928,7 @@ same session takes the first one's place, and the first answers 409
 | 409 `claimedBy` | The wait ran out, or a newer wait from the session replaced it. `claim` is the holder, with `claim.waiters`. |
 | 409 `handsOff` | The target is marked hands off, before or during the wait. |
 | 409 `busy` | The target was being shut down or deleted, through this or another loupe server, when the wait began. Claim again once that has ended. Nothing is held. |
-| 404 | The device was deleted through this server during the wait. A wait through another server gets no 404: it is granted a claim on the deleted device (see Claims). A shutdown keeps the line, and the claim is granted once it ends. |
+| 404 | The device was deleted during the wait (through this or another loupe server). A shutdown keeps the line, and the claim is granted once it ends. |
 | 503, `Retry-After` | The server is shutting down. Wait again once it is back. |
 | 400 | No session, a bad `wait`, or a target on another loupe server: claim that through its own server. |
 

@@ -660,3 +660,41 @@ func TestAStopWhoseRenewalCannotWriteSharedFileStopsNothing(t *testing.T) {
 	wantBusy(t, "shutdown when renewal cannot persist to claims.json", w)
 	wantStoppedNothing(t, sa, la)
 }
+
+// Deleting a target through one server ends waits queued on another server
+// with 404 rather than granting a claim on the deleted device, while a later
+// wait on a recreated target with the same ID is not affected by the old
+// deletion marker.
+func TestADeleteOnOneServerEndsWaitersOnAnotherServerWith404(t *testing.T) {
+	fastWaitTick(t)
+	sa, sb, _, _, _ := lifeServers(t)
+	claimedTo(t, doRecord(sa, http.MethodPost, "/api/claims?target=avd:a", as("a", "sa")), "sa")
+
+	// Agent b waits on server B while agent a holds the claim on server A.
+	b := waitReq(t.Context(), sb, "target=avd:a&wait=1m", as("b", "sb"))
+	inLine(t, sb, "avd:a", "sb")
+
+	// Server A deletes the device.
+	if w := doRecord(sa, http.MethodDelete, "/api/devices?target=avd:a", as("a", "sa")); w.Code != http.StatusNoContent {
+		t.Fatalf("delete through a = %d %s, want 204", w.Code, w.Body.String())
+	}
+
+	// Server B's waiter must receive 404, not a claim on the deleted device.
+	rec := answer(t, b)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("wait on b during delete on a = %d %s, want 404", rec.Code, rec.Body.String())
+	}
+	if sa.claims.held("avd:a") || sb.claims.held("avd:a") {
+		t.Fatal("a deleted device was left claimed")
+	}
+
+	// Recreating a target with the same ID and waiting on it after the delete
+	// must not be killed by the earlier deletion marker.
+	claimedTo(t, doRecord(sb, http.MethodPost, "/api/claims?target=avd:a", as("c", "sc")), "sc")
+	d := waitReq(t.Context(), sb, "target=avd:a&wait=1m", as("d", "sd"))
+	inLine(t, sb, "avd:a", "sd")
+	if w := doRecord(sb, http.MethodDelete, "/api/claims?target=avd:a", as("c", "sc")); w.Code != http.StatusNoContent {
+		t.Fatalf("release c = %d %s", w.Code, w.Body.String())
+	}
+	claimedTo(t, answer(t, d), "sd")
+}

@@ -56,6 +56,10 @@ const claimLease = 10 * time.Minute
 // that never comes back leaves nothing behind.
 const claimLapsedFor = time.Hour
 
+// claimDropTTL is how long a deleted target's marker stays in claims.json so
+// waiters polling on other servers end with 404 instead of claiming it.
+const claimDropTTL = time.Minute
+
 // drivingShown matches the arbiter's agentShown: a target reads as driven for
 // this long after an agent's input went through.
 const drivingShown = 10 * time.Second
@@ -306,6 +310,10 @@ type claimBook struct {
 	// holder claims it again or claimLapsedFor passes. Guarded by mu with
 	// claims.
 	lapsed map[lapseKey]time.Time
+	// dropped remembers when a target was deleted, for claimDropTTL, so
+	// waiters queued on other servers end with 404 instead of claiming it.
+	// Guarded by mu with claims.
+	dropped map[string]time.Time
 	// stopping holds the targets a server on this machine is shutting down,
 	// deleting or stopping on its own, by target. While one lasts no claim is
 	// granted on the target, except the holder's renewal. Guarded by mu with
@@ -361,6 +369,7 @@ func newClaimBook(record func(map[string]any)) *claimBook {
 		queues:   map[string][]*queued{},
 		freed:    map[string]string{},
 		stopping: map[string]*stopRes{},
+		dropped:  map[string]time.Time{},
 		pid:      os.Getpid(),
 		pidAlive: pidAlive,
 	}
@@ -538,6 +547,23 @@ func (b *claimBook) fold(f *claimFile, d claimData) {
 			b.stopping[ss.Target] = s
 		}
 	}
+	for id, at := range b.dropped {
+		if b.fileFor(id) == f && now.Sub(at) >= claimDropTTL {
+			delete(b.dropped, id)
+		}
+	}
+	for _, sd := range d.Dropped {
+		if sd.Target == "" || b.fileFor(sd.Target) != f || now.Sub(sd.At) >= claimDropTTL {
+			continue
+		}
+		if b.dropped == nil {
+			b.dropped = map[string]time.Time{}
+		}
+		if sd.At.After(b.dropped[sd.Target]) {
+			b.dropped[sd.Target] = sd.At
+			b.endWaitsBefore(sd.Target, sd.At, waitDropped)
+		}
+	}
 }
 
 // stopLive reports whether a reservation still holds: before its until, and
@@ -702,9 +728,15 @@ func (b *claimBook) write() {
 				d.Stops = append(d.Stops, savedStop{Target: id, Until: s.until, Token: s.token, Via: s.via, PID: s.pid})
 			}
 		}
+		for id, at := range b.dropped {
+			if b.fileFor(id) == f && now.Sub(at) < claimDropTTL {
+				d.Dropped = append(d.Dropped, savedDrop{Target: id, At: at})
+			}
+		}
 		slices.SortFunc(d.Claims, func(a, b savedClaim) int { return strings.Compare(a.Target, b.Target) })
 		slices.SortFunc(d.Lapsed, func(a, b savedLapse) int { return a.At.Compare(b.At) })
 		slices.SortFunc(d.Stops, func(a, b savedStop) int { return strings.Compare(a.Target, b.Target) })
+		slices.SortFunc(d.Dropped, func(a, b savedDrop) int { return strings.Compare(a.Target, b.Target) })
 		if err := f.write(d); err != nil {
 			b.trace(map[string]any{"action": "claimSaveFailed", "error": err.Error()})
 			continue
@@ -1104,9 +1136,13 @@ func (b *claimBook) drop(id, reason string) {
 	// even when the lock is busy and the claim stays.
 	b.endWaits(id, waitDropped)
 	_ = b.update(claimLockWait, func() bool {
+		if b.dropped == nil {
+			b.dropped = map[string]time.Time{}
+		}
+		b.dropped[id] = b.now()
 		c := b.claims[id]
 		if c == nil {
-			return false
+			return b.fileFor(id) != nil
 		}
 		delete(b.claims, id)
 		delete(b.freed, id)

@@ -151,6 +151,28 @@ func (b *claimBook) endWaits(id, reason string) {
 	delete(b.queues, id)
 }
 
+// endWaitsBefore ends every wait for id that started at or before at with
+// reason, leaving any newer wait in place. Called with mu held.
+func (b *claimBook) endWaitsBefore(id string, at time.Time, reason string) {
+	now := b.now()
+	line := slices.DeleteFunc(b.queues[id], func(q *queued) bool {
+		if q.since.After(at) {
+			return false
+		}
+		if q.gone.IsZero() {
+			q.done <- waitEnd{reason: reason}
+			q.gone = now
+			b.trace(map[string]any{"action": "claimWaitEnded", "target": id, "agent": q.agent, "session": q.session, "reason": reason, "waitedMs": now.Sub(q.since).Milliseconds()})
+		}
+		return true
+	})
+	if len(line) == 0 {
+		delete(b.queues, id)
+		return
+	}
+	b.queues[id] = line
+}
+
 // EndClaimWaits ends every wait, for a server shutting down: http.Server's
 // Shutdown waits for running requests, and a wait could run for an hour.
 func (s *Server) EndClaimWaits() {
