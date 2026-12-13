@@ -74,8 +74,9 @@ type DeviceFile struct {
 	// Size is a file's size in bytes, from the device before the read. It
 	// is -1 for a folder.
 	Size int64
-	// Body is the file's bytes, or for a folder a tar of it as the device
-	// wrote it. Copy a folder's tar through CopySafeTar, never as is.
+	// Body is the file's bytes, or for a folder a tar of it, as the device
+	// wrote it or built from what the device sent. Copy a folder's tar
+	// through CopySafeTar, never as is.
 	Body io.ReadCloser
 }
 
