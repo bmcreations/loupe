@@ -328,7 +328,8 @@ var reader = openRing(until: start + UInt64(waitMs) * 1_000_000)
 var pool: CVPixelBufferPool?
 var poolSize = (0, 0)
 var lastBuffer: CVPixelBuffer?  // the frame last encoded, for a keyframe on a static screen
-var firstCapture: UInt64 = 0
+var timeBase: UInt64 = 0  // the stream's 0, on the capture clock
+var lastPts: Int64 = -1
 var lastEncode: UInt64 = 0
 var lastFrameAt = start
 var gotFirst = false
@@ -338,9 +339,18 @@ let minGap = UInt64(1_000_000_000 / fps) * 3 / 4
 let idleFloor: UInt64 = 250_000_000
 let goneAfter: UInt64 = 2_000_000_000
 
+// ptsUs puts a capture time, or the clock for a repeat, on the stream's
+// timeline. The ring keeps its newest frame, so the first one can predate the
+// stream by minutes: it counts as captured when the stream started, or the
+// next repeat would land that far after it. A frame captured before the
+// packet last sent (a repeat or keyframe taken from the clock while it was on
+// its way) goes 1 µs after that packet, so timestamps always rise.
 func ptsUs(_ ns: UInt64) -> Int64 {
-    if firstCapture == 0 { firstCapture = ns }
-    return Int64((ns &- firstCapture) / 1000)
+    let t = max(ns, start)
+    if timeBase == 0 { timeBase = t }
+    let pts = max(t > timeBase ? Int64((t - timeBase) / 1000) : 0, lastPts + 1)
+    lastPts = pts
+    return pts
 }
 
 while true {

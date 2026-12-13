@@ -1022,6 +1022,74 @@ func TestStreamStillScreen(t *testing.T) {
 	engineJSON(t, cmd, out)
 }
 
+// TestStreamTimingFromOldFrame starts the helper on a ring whose newest frame
+// was captured seconds before the stream, then sends a keyframe request and,
+// in the second case, lets fresh frames arrive between the repeats. The
+// timeline starts at the stream: the first frame is at 0, timestamps rise, and
+// none is later than the time the helper ran. Before the fix the first frame
+// kept its capture time and the 250 ms repeat used the clock, so a 5.6 s
+// recording of a still screen spanned 115 s.
+func TestStreamTimingFromOldFrame(t *testing.T) {
+	build(t)
+	for _, c := range []struct {
+		name   string
+		n, fps int
+		holdMs int
+		age    time.Duration
+		run    time.Duration
+	}{
+		{name: "still", n: 3, fps: 60, holdMs: 6000, age: 2 * time.Second, run: 1300 * time.Millisecond},
+		// Frames 2 and 3 come 1 s apart, after the stream has repeated frame 1.
+		{name: "fresh after repeats", n: 3, fps: 1, holdMs: 500, age: 700 * time.Millisecond, run: 2500 * time.Millisecond},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			dir, dylib := instance(t)
+			cmd, out := engine(t, built.fakeEngine, dylib, 320, 640, c.n, c.fps, false, c.holdMs)
+			if h, code := health(t, dir, 2*time.Second); h.State != "frames" || code != 0 {
+				t.Fatalf("health %+v exit %d", h, code)
+			}
+			time.Sleep(c.age)
+			began := time.Now()
+			e := startEncoder(t, dir, "-keyint", "5", "-wait", "1000")
+			time.Sleep(c.run / 3)
+			e.stdin.Write([]byte{17})
+			time.Sleep(c.run - c.run/3)
+			e.stdin.Close()
+			s, code := e.finish(t, 10*time.Second)
+			wall := time.Since(began)
+			if code != 0 {
+				t.Fatalf("exit %d\n%s", code, e.stderr.String())
+			}
+			checkWire(t, s)
+			var first, last time.Duration = -1, -1
+			for _, p := range s.packets {
+				if p.Config {
+					continue
+				}
+				if first < 0 {
+					first = p.PTS
+				}
+				last = p.PTS
+			}
+			if first != 0 {
+				t.Errorf("first frame at %v, want 0", first)
+			}
+			if last > wall {
+				t.Errorf("last frame at %v, after the %v the helper ran (newest frame %v old at start)\n%s", last, wall.Round(time.Millisecond), c.age, e.stderr.String())
+			}
+			frames, _, _ := count(s)
+			if frames < 3 {
+				t.Errorf("%d frames, want at least 3", frames)
+			}
+			r := engineJSON(t, cmd, out)
+			if r.FramesPublished != c.n {
+				t.Errorf("engine published %d frames, want %d", r.FramesPublished, c.n)
+			}
+			t.Logf("%d frames, first %v last %v over %v", frames, first, last, wall.Round(time.Millisecond))
+		})
+	}
+}
+
 // TestStreamReaderLeaves closes the helper's stdout, as when loupe drops the
 // stream without closing stdin: the helper exits 0.
 func TestStreamReaderLeaves(t *testing.T) {
