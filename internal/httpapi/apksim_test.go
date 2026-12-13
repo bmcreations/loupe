@@ -190,6 +190,11 @@ func TestAPKSimUnsupportedCallsAreRefusedBeforeABoot(t *testing.T) {
 		w := serveOn(s, c.method, path, c.body, nil)
 		if w.Code != c.want || strings.Contains(w.Body.String(), "CLI was not found") {
 			t.Errorf("%s: status = %d %s; want %d without a boot", c.name, w.Code, w.Body, c.want)
+			continue
+		}
+		// A bare 400 could be any refusal; uninstall's says it is unsupported.
+		if c.want == http.StatusBadRequest && errCode(t, w) != ErrCodeUnsupported {
+			t.Errorf("%s: code = %q, want %q", c.name, errCode(t, w), ErrCodeUnsupported)
 		}
 	}
 }
