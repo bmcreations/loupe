@@ -60,7 +60,7 @@ func TestApksimFilesCheck(t *testing.T) {
 		t.Fatal(err)
 	}
 	enc, capLib, caps := v.paths()
-	if enc != f.enc || capLib != f.capl || !caps["bitrate"] || !caps["resize"] {
+	if enc != f.enc || capLib != f.capl || !caps["bitrate"] || !caps["resize"] || !caps["snapshot"] {
 		t.Errorf("paths = %q %q %v", enc, capLib, caps)
 	}
 	if v.NoVideo("/p") != "" {
@@ -87,6 +87,45 @@ func TestApksimFilesCheck(t *testing.T) {
 	t.Cleanup(func() { apksimHelperPath = old })
 	if err := v.CheckFiles(context.Background()); err == nil || !strings.Contains(err.Error(), apksimCaptureName) {
 		t.Errorf("CheckFiles without a capture library = %v", err)
+	}
+}
+
+// A helper whose -caps lists no snapshot cannot run the real-frame check, so
+// the files check fails and video is off with that reason, not left on with
+// the check skipped.
+func TestApksimFilesCheckNeedsSnapshot(t *testing.T) {
+	f, v, cfg := newApksimVideoTest(t)
+	t.Setenv("LOUPE_APKSIM_FAKE_CAPS", "health remove bitrate resize")
+	err := v.CheckFiles(context.Background())
+	if err == nil || !strings.Contains(err.Error(), `"snapshot"`) {
+		t.Fatalf("CheckFiles = %v, want a missing snapshot capability", err)
+	}
+	if why := v.NoVideo(cfg.PackDir); !strings.Contains(why, `"snapshot"`) {
+		t.Errorf("NoVideo = %q, want the missing snapshot capability", why)
+	}
+	_, err = v.OpenApksimStream(context.Background(), cfg, target.Options{})
+	if !errors.Is(err, ErrApksimNoVideo) || !strings.Contains(err.Error(), `"snapshot"`) {
+		t.Errorf("Open = %v, want ErrApksimNoVideo naming snapshot", err)
+	}
+	if n := f.count("enc.log", "stream"); n != 0 {
+		t.Errorf("%d stream helpers started without a snapshot-capable helper", n)
+	}
+}
+
+// A helper known to the stream without snapshot in its caps turns video off
+// for the pack instead of skipping the real-frame check.
+func TestApksimRealFrameCheckWithoutSnapshotIsNoVideo(t *testing.T) {
+	f, v, cfg := newApksimVideoTest(t)
+	v.mu.Lock()
+	v.checked, v.encPath, v.capPath = true, f.enc, f.capl
+	v.caps = map[string]bool{"health": true, "remove": true}
+	v.mu.Unlock()
+	v.realFrameCheck(context.Background(), cfg.Dir, cfg.PackDir, shotOf(stillScreen))
+	if why := v.NoVideo(cfg.PackDir); !strings.Contains(why, `"snapshot"`) {
+		t.Errorf("NoVideo = %q, want the missing snapshot capability", why)
+	}
+	if n := f.count("enc.log", "snapshot"); n != 0 {
+		t.Errorf("%d snapshots from a helper without the capability", n)
 	}
 }
 
@@ -394,26 +433,94 @@ func TestApksimStreamRestartsOnce(t *testing.T) {
 	}
 }
 
-func TestApksimStreamRestartKeepsGoing(t *testing.T) {
-	f, v, cfg := newApksimVideoTest(t)
-	t.Setenv("LOUPE_APKSIM_FAKE_STREAM", "exit1,wait")
-	s, err := v.OpenApksimStream(context.Background(), cfg, target.Options{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	apksimWaitFor(t, func() bool { return f.count("enc.log", "stream") == 2 })
-	for i := 0; i < 4; i++ {
+// takeFrames reads n frames from s.
+func takeFrames(t *testing.T, s *ApksimVideoStream, n int) []target.Frame {
+	t.Helper()
+	var got []target.Frame
+	for i := 0; i < n; i++ {
 		select {
-		case <-s.Frames():
+		case fr, ok := <-s.Frames():
+			if !ok {
+				t.Fatalf("Frames closed after %d frames: %v", i, s.Err())
+			}
+			got = append(got, fr)
 		case <-time.After(5 * time.Second):
 			t.Fatalf("frame %d never came", i)
 		}
 	}
+	return got
+}
+
+// Each fake helper sends a parameter set at PTS 0, then key frames at 0 and
+// 1 ms. The replacement helper's clock starts at zero again, inside the same
+// stream: its media times must carry on past the first helper's, by at least
+// the wall time between the two, with the flags untouched.
+func TestApksimStreamRestartKeepsGoing(t *testing.T) {
+	f, v, cfg := newApksimVideoTest(t)
+	t.Setenv("LOUPE_APKSIM_FAKE_STREAM", "config-exit1,config-wait")
+	s, err := v.OpenApksimStream(context.Background(), cfg, target.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := takeFrames(t, s, 6)
+	apksimWaitFor(t, func() bool { return f.count("enc.log", "stream") == 2 })
 	if s.Err() != nil {
 		t.Errorf("Err = %v after one restart", s.Err())
 	}
 	_ = s.Close()
 	drain(t, s)
+
+	for i, fr := range got {
+		wantConfig := i%3 == 0
+		if fr.Config != wantConfig || fr.Key == wantConfig {
+			t.Errorf("frame %d: config %v key %v, want config %v key %v", i, fr.Config, fr.Key, wantConfig, !wantConfig)
+		}
+	}
+	var last target.Frame
+	for i, fr := range got {
+		if fr.Config {
+			continue
+		}
+		if last.Data != nil && fr.PTS <= last.PTS {
+			t.Errorf("frame %d: media PTS %s after %s", i, fr.PTS, last.PTS)
+		}
+		last = fr
+	}
+	if got[1].PTS != 0 || got[2].PTS != time.Millisecond {
+		t.Errorf("first helper's PTS = %s, %s; want 0, 1ms unchanged", got[1].PTS, got[2].PTS)
+	}
+	jump, wall := got[4].PTS-got[2].PTS, got[4].Captured.Sub(got[2].Captured)
+	if jump < wall || jump < time.Millisecond {
+		t.Errorf("PTS moved %s across the restart, wall clock %s", jump, wall)
+	}
+	if d := got[5].PTS - got[4].PTS; d != time.Millisecond {
+		t.Errorf("second helper's frames are %s apart, want its own 1ms", d)
+	}
+	if got[3].PTS < got[2].PTS {
+		t.Errorf("replacement parameter set at %s, before the last frame at %s", got[3].PTS, got[2].PTS)
+	}
+}
+
+// Without a restart the helper's timestamps pass through as they are.
+func TestApksimStreamPTSPassesThrough(t *testing.T) {
+	_, v, cfg := newApksimVideoTest(t)
+	t.Setenv("LOUPE_APKSIM_FAKE_STREAM", "config-wait")
+	s, err := v.OpenApksimStream(context.Background(), cfg, target.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := takeFrames(t, s, 3)
+	_ = s.Close()
+	drain(t, s)
+	want := []struct {
+		pts         time.Duration
+		key, config bool
+	}{{0, false, true}, {0, true, false}, {time.Millisecond, true, false}}
+	for i, w := range want {
+		if got[i].PTS != w.pts || got[i].Key != w.key || got[i].Config != w.config {
+			t.Errorf("frame %d = PTS %s key %v config %v, want %s %v %v", i, got[i].PTS, got[i].Key, got[i].Config, w.pts, w.key, w.config)
+		}
+	}
 }
 
 func TestApksimStreamDoesNotRestartWhenEngineGone(t *testing.T) {
@@ -561,15 +668,16 @@ func (l *lockedBuffer) String() string {
 
 // The screen in these cases is black with a top band of 10 rows (5% of
 // 100x200) that changes colour between screenshots, as an animation or an
-// fps counter does. The ring's newest frame and the screenshot are read at
-// different moments, so a correct ring can differ from every screenshot in
-// that band.
+// fps counter does.
 const (
 	movingScreen = "100x200:000000:10:ffffff,100x200:000000:10:ff0000,100x200:000000:10:ffffff"
 	stillScreen  = "100x200:000000"
 )
 
-func TestApksimRealFrameCheckMotion(t *testing.T) {
+// The check passes only on a compare where at least 99% of pixels have the
+// same RGB, in up to three tries. Three compares that all miss turn video off
+// however much the screen moved between screenshots or changed size.
+func TestApksimRealFrameCheckMotionIsNoExcuse(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		snapshot string // LOUPE_APKSIM_FAKE_SNAPSHOT
@@ -578,18 +686,21 @@ func TestApksimRealFrameCheckMotion(t *testing.T) {
 		verified bool
 		logged   string // a substring of the log, "" for none wanted
 	}{
-		// Every difference is in the band that moved: nothing is decided.
-		{"moving screen", stillScreen, movingScreen, "", false, "the screen moved"},
-		// A wrong picture is wrong however much the band moves.
+		// Every try misses by the 5% band, which moved.
+		{"moving screen", stillScreen, movingScreen, "5.0% of pixels differ", false, ""},
+		// A solid green ring against full-screen black, white, black: every
+		// pixel moved, and every compare misses by 100%.
+		{"wrong picture, every pixel moving", "100x200:00ff00", "100x200:000000,100x200:ffffff,100x200:000000", "100.0% of pixels differ", false, ""},
 		{"broken while moving", "100x200:00ff00", movingScreen, "differ", false, ""},
-		// Rows 10-19 differ and never moved: 5% unexplained.
 		{"differs beyond the moving band", "100x200:000000:20:ffffff", movingScreen, "differ", false, ""},
 		{"still corruption", "100x200:000000:10:ffffff", stillScreen, "differ", false, ""},
 		{"other size while moving", "100x150:000000", movingScreen, "100x150", false, ""},
 		{"match after motion", "100x200:000000,100x200:000000,100x200:000000:10:ffffff", movingScreen, "", true, "passed for pack /packs/1/apksim on attempt 3"},
 		// The screen rotates after the first screenshot, then animates at the
-		// new size: everything moved, so nothing is decided.
-		{"screen resized, then moving", "100x150:000000", "100x200:000000,100x150:ffffff,100x150:ff0000", "", false, "the screen moved"},
+		// new size, and the ring never matches.
+		{"screen resized, then moving", "100x150:000000", "100x200:000000,100x150:ffffff,100x150:ff0000", "differ", false, ""},
+		// A resize between screenshots excuses no same-size miss.
+		{"screen resized, then wrong", "100x150:00ff00", "100x200:000000,100x150:000000,100x150:000000", "differ", false, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f, v, cfg := newApksimVideoTest(t)
@@ -622,42 +733,56 @@ func TestApksimRealFrameCheckMotion(t *testing.T) {
 			if !tc.verified && strings.Contains(logs.String(), "passed") {
 				t.Errorf("log %q reports a pass without a match", logs.String())
 			}
+			if strings.Contains(logs.String(), "decided nothing") {
+				t.Errorf("log %q: three compares decided nothing", logs.String())
+			}
 		})
 	}
 }
 
-// An inconclusive check leaves the pack unverified, so the next first frame
-// compares again, and a match then verifies it.
+// A try that could not get or read a picture decides nothing, so a check with
+// one leaves the pack unverified and video on, and the next first frame
+// compares again; a match then verifies it.
 func TestApksimRealFrameCheckInconclusiveIsRetried(t *testing.T) {
-	f, v, cfg := newApksimVideoTest(t)
-	logs := captureLog(t)
-	t.Setenv("LOUPE_APKSIM_FAKE_SNAPSHOT", stillScreen)
-	if err := v.CheckFiles(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	v.realFrameCheck(context.Background(), cfg.Dir, cfg.PackDir, shotOf(movingScreen))
-	if got := v.NoVideo(cfg.PackDir); got != "" {
-		t.Fatalf("NoVideo = %q after motion alone", got)
-	}
-	v.realFrameCheck(context.Background(), cfg.Dir, cfg.PackDir, shotOf(stillScreen))
-	if n := f.count("enc.log", "snapshot"); n != 4 {
-		t.Errorf("%d snapshots, want 3 then 1", n)
-	}
-	v.mu.Lock()
-	verified := v.verified[cfg.PackDir]
-	v.mu.Unlock()
-	if !verified {
-		t.Error("a match on the second check did not verify the pack")
-	}
-	if !strings.Contains(logs.String(), "passed for pack /packs/1/apksim on attempt 1") {
-		t.Errorf("log %q has no pass on attempt 1", logs.String())
+	for _, tc := range []struct {
+		name     string
+		snapshot string // the first check's three tries
+	}{
+		{"no frame on any try", "exit4,exit4,exit4"},
+		{"misses around an unreadable try", "100x200:00ff00,exit4,100x200:00ff00"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, v, cfg := newApksimVideoTest(t)
+			logs := captureLog(t)
+			t.Setenv("LOUPE_APKSIM_FAKE_SNAPSHOT", tc.snapshot+","+stillScreen)
+			if err := v.CheckFiles(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			v.realFrameCheck(context.Background(), cfg.Dir, cfg.PackDir, shotOf(stillScreen))
+			if got := v.NoVideo(cfg.PackDir); got != "" {
+				t.Fatalf("NoVideo = %q after an unreadable try", got)
+			}
+			v.realFrameCheck(context.Background(), cfg.Dir, cfg.PackDir, shotOf(stillScreen))
+			if n := f.count("enc.log", "snapshot"); n != 4 {
+				t.Errorf("%d snapshots, want 3 then 1", n)
+			}
+			v.mu.Lock()
+			verified := v.verified[cfg.PackDir]
+			v.mu.Unlock()
+			if !verified {
+				t.Error("a match on the second check did not verify the pack")
+			}
+			if !strings.Contains(logs.String(), "passed for pack /packs/1/apksim on attempt 1") {
+				t.Errorf("log %q has no pass on attempt 1", logs.String())
+			}
+		})
 	}
 }
 
 func TestApksimRealFrameCheck(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
-		snapshot  string // LOUPE_APKSIM_FAKE_SNAPSHOT, "" for no snapshot cap
+		snapshot  string // LOUPE_APKSIM_FAKE_SNAPSHOT
 		shot      string
 		noVideo   string // a substring, "" for video still on
 		snapshots int    // -snapshot calls in the check
@@ -670,13 +795,10 @@ func TestApksimRealFrameCheck(t *testing.T) {
 		{"other size", "100x200:000000", "100x150:000000", "100x150", 3, false},
 		{"screen changed once", "100x200:ffffff,100x200:000000", "100x200:000000", "", 2, true},
 		{"no frame to compare", "exit4", "100x200:000000", "", 3, false},
-		{"helper without snapshot", "", "100x200:ff0000", "", 0, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f, v, cfg := newApksimVideoTest(t)
-			if tc.snapshot != "" {
-				t.Setenv("LOUPE_APKSIM_FAKE_SNAPSHOT", tc.snapshot)
-			}
+			t.Setenv("LOUPE_APKSIM_FAKE_SNAPSHOT", tc.snapshot)
 			if err := v.CheckFiles(context.Background()); err != nil {
 				t.Fatal(err)
 			}

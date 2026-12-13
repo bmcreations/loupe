@@ -11,7 +11,6 @@ import (
 	"io"
 	"log"
 	"math"
-	"math/bits"
 	"net"
 	"os"
 	"os/exec"
@@ -124,8 +123,8 @@ func NewApksimVideo() *ApksimVideo {
 	return &ApksimVideo{noVideo: map[string]string{}, verified: map[string]bool{}}
 }
 
-// CheckFiles runs the files check: both files exist, `-caps` answers and
-// `-check` exits 0. Run at loupe start and when the setting turns on; a
+// CheckFiles runs the files check: both files exist, `-caps` lists health,
+// remove and snapshot, and `-check` exits 0. Run at loupe start and when the setting turns on; a
 // failure is noVideo on every row. It returns the check's error.
 func (v *ApksimVideo) CheckFiles(ctx context.Context) error {
 	enc := apksimHelperPath(apksimEncName, "LOUPE_APKSIM_ENC")
@@ -163,7 +162,7 @@ func checkApksimFiles(ctx context.Context, enc, capLib string) (map[string]bool,
 	for _, c := range strings.Fields(string(out)) {
 		caps[c] = true
 	}
-	for _, need := range []string{"health", "remove"} {
+	for _, need := range []string{"health", "remove", "snapshot"} {
 		if !caps[need] {
 			return nil, fmt.Errorf("%s -caps lists no %q: %q", enc, need, strings.TrimSpace(string(out)))
 		}
@@ -523,23 +522,18 @@ func apksimDecode(b []byte) (apksimPicture, error) {
 
 func (p apksimPicture) sameSize(q apksimPicture) bool { return p.w == q.w && p.h == q.h }
 
-// apksimMask is one bit per pixel.
-type apksimMask []uint64
-
-// apksimDiff marks the pixels where two pictures of the same size differ in
-// any of R, G or B, and counts them.
-func apksimDiff(a, b apksimPicture) (apksimMask, int) {
+// apksimDiff counts the pixels where two pictures of the same size differ in
+// any of R, G or B.
+func apksimDiff(a, b apksimPicture) int {
 	n := a.w * a.h
-	m := make(apksimMask, (n+63)/64)
 	count := 0
 	for i := 0; i < n; i++ {
 		j := 3 * i
 		if a.rgb[j] != b.rgb[j] || a.rgb[j+1] != b.rgb[j+1] || a.rgb[j+2] != b.rgb[j+2] {
-			m[i/64] |= 1 << (i % 64)
 			count++
 		}
 	}
-	return m, count
+	return count
 }
 
 // apksimMatches is the real-frame rule: at least apksimRealFrameMatch of
@@ -549,23 +543,19 @@ func apksimMatches(off, total int) bool {
 }
 
 // realFrameCheck is the full real-frame check, run on the first frame after
-// the pack changes and before a stream holds the ring: the ring's newest
-// frame must match the engine's screenshot. shot takes that screenshot. A
-// match is remembered for the pack, for as long as loupe runs. A try that
-// could not get or read a picture decides nothing, and the next first frame
-// tries again. It does nothing without a helper that has -snapshot.
-//
-// The ring frame and the screenshot are read at different moments, so on a
-// screen that animates a correct ring differs from every screenshot where the
-// screen moved. When every try compared and none matched, the screenshots the
-// tries took show where it moved: the pixels that are not the same in all of
-// them. A try whose pixels are equal or moved on at least apksimRealFrameMatch
-// of the picture could have been correct, and then the check decides nothing.
-// Video turns off for the pack only when no try could have been: a still
-// screen, a picture wrong beyond what moved, or a ring frame of another size.
+// the pack changes and before a stream holds the ring: in up to
+// apksimRealFrameTries tries, the ring's newest frame must match the engine's
+// screenshot on at least apksimRealFrameMatch of its pixels, RGB for RGB.
+// shot takes that screenshot. A match is remembered for the pack, for as long
+// as loupe runs. A try that could not get or read a picture decides nothing:
+// unless another try matches, the check ends undecided and the next first
+// frame tries again. When every try compared and none matched, video turns
+// off for the pack, whatever moved on the screen between tries; a ring frame
+// of another size than the screenshot is a miss. The files check requires
+// -snapshot, so a helper without it turns video off here too.
 func (v *ApksimVideo) realFrameCheck(ctx context.Context, dir, packDir string, shot func(context.Context) ([]byte, error)) {
 	enc, _, caps := v.paths()
-	if enc == "" || packDir == "" || shot == nil || !caps["snapshot"] {
+	if enc == "" || packDir == "" || shot == nil {
 		return
 	}
 	v.mu.Lock()
@@ -574,14 +564,11 @@ func (v *ApksimVideo) realFrameCheck(ctx context.Context, dir, packDir string, s
 	if done || v.NoVideo(packDir) != "" {
 		return
 	}
+	if !caps["snapshot"] {
+		v.MarkNoVideo(packDir, fmt.Sprintf("real frame check: %s -caps lists no %q", enc, "snapshot"))
+		return
+	}
 	differ, last := 0, ""
-	var (
-		misses    []apksimMask  // each same-size try's differing pixels
-		prev      apksimPicture // the last screenshot read
-		moved     apksimMask    // pixels that differ between screenshots
-		resized   bool          // screenshots of different sizes: all moved
-		haveShots bool
-	)
 	for i := 0; i < apksimRealFrameTries && ctx.Err() == nil; i++ {
 		ringPNG, err := apksimSnapshot(ctx, enc, dir, apksimSnapshotWait)
 		if err != nil {
@@ -603,25 +590,12 @@ func (v *ApksimVideo) realFrameCheck(ctx context.Context, dir, packDir string, s
 			last = "screenshot: " + err.Error()
 			continue
 		}
-		switch {
-		case !haveShots:
-			moved, haveShots = make(apksimMask, (screen.w*screen.h+63)/64), true
-		case resized || !screen.sameSize(prev):
-			resized = true // moved no longer fits every screenshot
-		default:
-			d, _ := apksimDiff(prev, screen)
-			for k := range moved {
-				moved[k] |= d[k]
-			}
-		}
-		prev = screen
 		if !ring.sameSize(screen) {
 			differ++
 			last = fmt.Sprintf("ring frame is %dx%d, screenshot is %dx%d", ring.w, ring.h, screen.w, screen.h)
 			continue
 		}
-		d, off := apksimDiff(ring, screen)
-		total := ring.w * ring.h
+		off, total := apksimDiff(ring, screen), ring.w*ring.h
 		if apksimMatches(off, total) {
 			v.mu.Lock()
 			v.verified[packDir] = true
@@ -631,7 +605,6 @@ func (v *ApksimVideo) realFrameCheck(ctx context.Context, dir, packDir string, s
 		}
 		differ++
 		last = fmt.Sprintf("%.1f%% of pixels differ from the screenshot", 100*float64(off)/float64(total))
-		misses = append(misses, d)
 	}
 	if differ < apksimRealFrameTries {
 		if ctx.Err() == nil {
@@ -639,23 +612,7 @@ func (v *ApksimVideo) realFrameCheck(ctx context.Context, dir, packDir string, s
 		}
 		return
 	}
-	for _, d := range misses {
-		total := prev.w * prev.h
-		if resized || apksimMatches(apksimStill(d, moved), total) {
-			log.Printf("apksim: real frame check on %s decided nothing: the screen moved between screenshots, and a try differed only where it moved (%s)", dir, last)
-			return
-		}
-	}
 	v.MarkNoVideo(packDir, "real frame check: "+last)
-}
-
-// apksimStill counts the pixels set in diff and not in moved.
-func apksimStill(diff, moved apksimMask) int {
-	n := 0
-	for k := range diff {
-		n += bits.OnesCount64(diff[k] &^ moved[k])
-	}
-	return n
 }
 
 // ApksimStreamConfig is what OpenApksimStream needs about one running
@@ -930,17 +887,63 @@ func (s *ApksimVideoStream) setMeta(hdr scrcpy.StreamHeader) {
 	s.metaMu.Unlock()
 }
 
+// apksimClock keeps a stream's media timestamps going forward across a helper
+// restart. A replacement helper's clock starts at zero inside the same stream,
+// so its first media packet is placed after the last one sent by the wall time
+// between them, and its later packets keep their own spacing from there.
+// Parameter sets carry PTS 0 from the helper and are moved by the same offset;
+// one that comes before the replacement's first media packet takes the last
+// media time. Only pump's goroutine uses it.
+type apksimClock struct {
+	offset  time.Duration // added to the current helper's PTS
+	last    time.Duration // the last media PTS sent
+	lastAt  time.Time     // when that packet arrived; zero before the first
+	pending bool          // a helper was replaced and has sent no media yet
+}
+
+// apksimMinRestartGap is the least a restart moves media time on, as
+// session.minRelaunchPTSGap is for a replaced stream.
+const apksimMinRestartGap = time.Millisecond
+
+// restart notes that the next packets come from a new helper.
+func (c *apksimClock) restart() {
+	c.pending = !c.lastAt.IsZero()
+}
+
+// pts is where a packet the helper stamped pts, arriving at, goes on the
+// stream.
+func (c *apksimClock) pts(pts time.Duration, config bool, at time.Time) time.Duration {
+	if config {
+		if c.pending {
+			return c.last
+		}
+		return pts + c.offset
+	}
+	if c.pending {
+		c.pending = false
+		gap := max(at.Sub(c.lastAt), apksimMinRestartGap)
+		c.offset = c.last + gap - pts
+	}
+	out := pts + c.offset
+	if !c.lastAt.IsZero() && out <= c.last {
+		out = c.last + time.Microsecond
+	}
+	c.last, c.lastAt = out, at
+	return out
+}
+
 // pump copies packets to Frames. When a helper ends while the stream is open
 // it starts one more, unless the helper said the engine is gone (exit 6). A
 // second end closes the stream with the helper's error.
 func (s *ApksimVideoStream) pump() {
 	defer close(s.frames)
 	restarted := false
+	var clock apksimClock
 	for {
 		s.inMu.Lock()
 		h := s.helper
 		s.inMu.Unlock()
-		readErr := s.copyPackets(h.out)
+		readErr := s.copyPackets(h.out, &clock)
 		if s.closing.Load() {
 			return
 		}
@@ -974,10 +977,11 @@ func (s *ApksimVideoStream) pump() {
 		s.helper = nh
 		s.inMu.Unlock()
 		s.setMeta(hdr)
+		clock.restart()
 	}
 }
 
-func (s *ApksimVideoStream) copyPackets(out io.Reader) error {
+func (s *ApksimVideoStream) copyPackets(out io.Reader, clock *apksimClock) error {
 	for {
 		ph, err := scrcpy.ReadPacketHeader(out)
 		if err != nil {
@@ -990,8 +994,10 @@ func (s *ApksimVideoStream) copyPackets(out io.Reader) error {
 		if ph.Config {
 			s.noteConfig(buf)
 		}
+		now := time.Now()
+		pts := clock.pts(ph.PTS, ph.Config, now)
 		select {
-		case s.frames <- target.Frame{PTS: ph.PTS, Key: ph.Key, Config: ph.Config, Data: buf, Captured: time.Now()}:
+		case s.frames <- target.Frame{PTS: pts, Key: ph.Key, Config: ph.Config, Data: buf, Captured: now}:
 		case <-s.quit:
 			return net.ErrClosed
 		}

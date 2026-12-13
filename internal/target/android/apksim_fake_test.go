@@ -43,11 +43,16 @@ import (
 //	                           no_frames:pid=P:fmt=N:small=N:replaced=N for a
 //	                           live producer's counters
 //	LOUPE_APKSIM_FAKE_STREAM   comma list, one per stream helper started:
-//	                           wait | exit1 | exit6 | noheader
+//	                           wait | exit1 | exit6 | noheader, and
+//	                           config-wait | config-exit1, which send a
+//	                           parameter set at PTS 0 before the frames
 //	LOUPE_APKSIM_FAKE_SIZE     the stream header's WxH
 //	LOUPE_APKSIM_FAKE_CHECK    fail makes -check fail
 //	LOUPE_APKSIM_FAKE_SNAPSHOT comma list, one per -snapshot call: a fakePNG
-//	                           spec, or exitN; set, -caps lists snapshot
+//	                           spec, or exitN; unset, -snapshot exits 4 with
+//	                           no frame
+//	LOUPE_APKSIM_FAKE_CAPS     what -caps prints, for an older helper; unset,
+//	                           every capability loupe needs
 //	LOUPE_APKSIM_FAKE_SCREENSHOT a fakePNG spec the engine's `screenshot`
 //	                           answers with
 func TestApksimFakeProcess(t *testing.T) {
@@ -191,14 +196,18 @@ func fakeApksimEnc(args []string) int {
 	}
 	switch {
 	case has("-caps"):
-		if os.Getenv("LOUPE_APKSIM_FAKE_SNAPSHOT") != "" {
-			fmt.Println("health remove bitrate resize snapshot")
+		if c := os.Getenv("LOUPE_APKSIM_FAKE_CAPS"); c != "" {
+			fmt.Println(c)
 			return 0
 		}
-		fmt.Println("health remove bitrate resize")
+		fmt.Println("health remove bitrate resize snapshot")
 		return 0
 	case has("-snapshot"):
-		mode := fakeNext(os.Getenv("LOUPE_APKSIM_FAKE_SNAPSHOT"), "snapshot.n")
+		list := os.Getenv("LOUPE_APKSIM_FAKE_SNAPSHOT")
+		if list == "" {
+			list = "exit4"
+		}
+		mode := fakeNext(list, "snapshot.n")
 		fakeLog("enc.log", "snapshot "+mode+" ring="+flagValue(args, "-ring")+" wait="+flagValue(args, "-wait"))
 		if code, ok := strings.CutPrefix(mode, "exit"); ok {
 			n, _ := strconv.Atoi(code)
@@ -322,6 +331,14 @@ func fakeStream(args []string) int {
 	binary.BigEndian.PutUint32(meta[4:], uint32(w))
 	binary.BigEndian.PutUint32(meta[8:], uint32(h))
 	out.Write(meta[:])
+	mode, config := strings.CutPrefix(mode, "config-")
+	if config {
+		var ph [12]byte
+		binary.BigEndian.PutUint64(ph[0:], 1<<63) // a parameter set, PTS 0
+		binary.BigEndian.PutUint32(ph[8:], 4)
+		out.Write(ph[:])
+		out.Write([]byte{0, 0, 0, 0xff})
+	}
 	for i := 0; i < 2; i++ {
 		var ph [12]byte
 		binary.BigEndian.PutUint64(ph[0:], uint64(i*1000)|1<<62) // key frame

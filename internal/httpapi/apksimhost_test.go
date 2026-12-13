@@ -349,7 +349,7 @@ func TestAPKSimSettingChecksTheVideoFiles(t *testing.T) {
 		t.Fatalf("encoder missing: limitations = %q, want %s", got, android.LimitNoVideo)
 	}
 
-	script := "#!/bin/sh\ncase \"$1\" in -caps) printf 'health remove\\n' ;; esac\nexit 0\n"
+	script := "#!/bin/sh\ncase \"$1\" in -caps) printf 'health remove snapshot\\n' ;; esac\nexit 0\n"
 	if err := os.WriteFile(enc, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
