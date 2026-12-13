@@ -364,27 +364,36 @@ func (a *APKSim) Swipe(ctx context.Context, x1, y1, x2, y2, ms int) error {
 	if _, err := ctl.Do(ctx, fmt.Sprintf("input down %d %d", x1, y1)); err != nil {
 		return err
 	}
+	// Every failure from here on, including a move or up that never left the
+	// queue because ctx ended, cancels the touch the down left held.
+	if err := a.swipeFrom(ctx, ctl, x1, y1, x2, y2, ms); err != nil {
+		_ = ctl.CancelHeld(context.Background())
+		return err
+	}
+	return nil
+}
+
+// swipeFrom moves a held touch from (x1,y1) to (x2,y2) and lifts it.
+func (a *APKSim) swipeFrom(ctx context.Context, ctl *ApksimControl, x1, y1, x2, y2, ms int) error {
 	steps := ms / int(apksimSwipeStep/time.Millisecond)
 	if steps < 1 {
 		steps = 1
 	}
 	t := time.NewTicker(apksimSwipeStep)
 	defer t.Stop()
-	x, y := x1, y1
 	for i := 1; i <= steps; i++ {
 		select {
 		case <-ctx.Done():
-			_, _ = ctl.Do(context.Background(), fmt.Sprintf("input cancel %d %d", x, y))
 			return ctx.Err()
 		case <-t.C:
 		}
-		x = x1 + (x2-x1)*i/steps
-		y = y1 + (y2-y1)*i/steps
+		x := x1 + (x2-x1)*i/steps
+		y := y1 + (y2-y1)*i/steps
 		if _, err := ctl.Do(ctx, fmt.Sprintf("input move %d %d", x, y)); err != nil {
 			return err
 		}
 	}
-	_, err = ctl.Do(ctx, fmt.Sprintf("input up %d %d", x2, y2))
+	_, err := ctl.Do(ctx, fmt.Sprintf("input up %d %d", x2, y2))
 	return err
 }
 

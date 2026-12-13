@@ -244,6 +244,69 @@ func TestApksimControlCancelsHeldTouchOnReconnect(t *testing.T) {
 	}
 }
 
+// A down whose acknowledgement misses the deadline may still have reached the
+// engine, so the recovery cancels it as it would a held touch.
+func TestApksimControlCancelsAnUnacknowledgedDown(t *testing.T) {
+	shortControlTimeout(t)
+	srv := newCtlServer(t, func(_ int, cmd string) string {
+		if cmd == "input down 10 20" {
+			return ""
+		}
+		return okReply("")
+	})
+	fatal := make(chan error, 1)
+	c := NewApksimControl(srv.path, func(err error) { fatal <- err })
+	defer c.Close()
+	_, err := c.Do(context.Background(), "input down 10 20")
+	if err == nil || errors.Is(err, ErrApksimControlDown) {
+		t.Fatalf("Do = %v, want the missed deadline, recovered", err)
+	}
+	want := []string{"input down 10 20", "input cancel 10 20", "ping"}
+	if got := srv.commands(); strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Errorf("commands = %q, want %q", got, want)
+	}
+	select {
+	case err := <-fatal:
+		t.Errorf("onFatal(%v) after a recovery", err)
+	default:
+	}
+}
+
+// The engine may refuse a cancel for a touch it never applied. That is an
+// answer, not a wedge: the recovery goes on to its ping and the simulator is
+// not stopped.
+func TestApksimControlRefusedCancelIsNotFatal(t *testing.T) {
+	shortControlTimeout(t)
+	srv := newCtlServer(t, func(_ int, cmd string) string {
+		switch {
+		case cmd == "input down 10 20":
+			return ""
+		case strings.HasPrefix(cmd, "input cancel"):
+			return "ERR no touch\n"
+		}
+		return okReply("")
+	})
+	fatal := make(chan error, 1)
+	c := NewApksimControl(srv.path, func(err error) { fatal <- err })
+	defer c.Close()
+	_, err := c.Do(context.Background(), "input down 10 20")
+	if err == nil || errors.Is(err, ErrApksimControlDown) {
+		t.Fatalf("Do = %v, want the missed deadline, recovered", err)
+	}
+	want := []string{"input down 10 20", "input cancel 10 20", "ping"}
+	if got := srv.commands(); strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Errorf("commands = %q, want %q", got, want)
+	}
+	select {
+	case err := <-fatal:
+		t.Errorf("onFatal(%v) after a refused cancel", err)
+	default:
+	}
+	if err := c.Ping(context.Background()); err != nil {
+		t.Errorf("ping after the recovery: %v", err)
+	}
+}
+
 func TestApksimControlCallerDeadline(t *testing.T) {
 	srv := newCtlServer(t, func(n int, _ string) string {
 		if n == 1 {

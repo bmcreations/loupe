@@ -119,8 +119,13 @@ func (c *ApksimControl) Do(ctx context.Context, cmd string) ([]byte, error) {
 		return nil, err // the dial failed; nothing was sent
 	}
 	// The engine did not answer in time, or the caller left mid-reply: the
-	// connection's position in the reply stream is unknown.
+	// connection's position in the reply stream is unknown, and so is whether
+	// the engine applied cmd. A down it may have applied is held until the
+	// recovery cancels it.
 	c.drop()
+	if f := strings.Fields(cmd); !c.down && len(f) == 4 && f[0] == "input" && f[1] == "down" {
+		c.noteTouch(cmd)
+	}
 	if rerr := c.recover(); rerr != nil {
 		c.broken = fmt.Errorf("%w: %q missed its deadline and %v", ErrApksimControlDown, cmd, rerr)
 		if c.onFatal != nil {
@@ -132,14 +137,18 @@ func (c *ApksimControl) Do(ctx context.Context, cmd string) ([]byte, error) {
 }
 
 // recover reconnects once, cancels a held touch, then pings, each with its
-// own deadline.
+// own deadline. The engine refusing the cancel answers it: the touch it may
+// hold was never applied, so the recovery goes on.
 func (c *ApksimControl) recover() error {
 	ctx := context.Background()
 	if c.down {
 		cancel := fmt.Sprintf("input cancel %d %d", c.downX, c.downY)
 		if _, err := c.roundTrip(ctx, cancel); err != nil {
 			c.drop()
-			return fmt.Errorf("cancel the held touch: %w", err)
+			var reply *ApksimReplyError
+			if !errors.As(err, &reply) {
+				return fmt.Errorf("cancel the held touch: %w", err)
+			}
 		}
 		c.down = false
 	}
@@ -225,6 +234,25 @@ func parseOKLine(line string) (int, bool) {
 		return 0, false
 	}
 	return n, true
+}
+
+// CancelHeld cancels the touch the engine may still hold, if any: one a
+// down left held, or one a recovery could not settle. It does nothing when
+// no touch is held, so a caller can run it on every exit after a down without
+// cancelling twice.
+func (c *ApksimControl) CancelHeld(ctx context.Context) error {
+	select {
+	case c.turn <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	held, x, y := c.down, c.downX, c.downY
+	<-c.turn
+	if !held {
+		return nil
+	}
+	_, err := c.Do(ctx, fmt.Sprintf("input cancel %d %d", x, y))
+	return err
 }
 
 func (c *ApksimControl) noteTouch(cmd string) {

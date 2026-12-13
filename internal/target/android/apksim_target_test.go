@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -179,6 +180,42 @@ func TestAPKSimSwipeCancelledMidway(t *testing.T) {
 	cancelled := slices.ContainsFunc(got, func(c string) bool { return strings.HasPrefix(c, "input cancel ") })
 	if got[0] != "input down 0 0" || !cancelled || slices.Contains(got, "input up 100 0") {
 		t.Fatalf("commands = %q, want a down, a cancel and no up", got)
+	}
+}
+
+// A swipe whose context ends while its next move waits for the connection,
+// held by another caller, still cancels the touch its down left held.
+func TestAPKSimSwipeCancelledWhileQueued(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var ctl atomic.Pointer[ApksimControl]
+	uiDone := make(chan struct{})
+	a, srv := newTestAPKSim(t, func(_ int, cmd string) string {
+		switch cmd {
+		case "input down 0 0":
+			// Another caller takes the connection as soon as the down is
+			// answered, and holds it past the swipe's first tick.
+			go func() {
+				defer close(uiDone)
+				_, _ = ctl.Load().Do(context.Background(), "ui")
+			}()
+		case "ui":
+			time.Sleep(60 * time.Millisecond) // the move is queued by now
+			cancel()
+			time.Sleep(40 * time.Millisecond)
+		}
+		return okReply("")
+	})
+	c, _ := a.ctl()
+	ctl.Store(c)
+	if err := a.Swipe(ctx, 0, 0, 100, 0, 1000); err == nil {
+		t.Fatal("a cancelled swipe returned nil")
+	}
+	<-uiDone
+	got := srv.commands()
+	want := []string{"input down 0 0", "ui", "input cancel 0 0"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("commands = %q, want %q", got, want)
 	}
 }
 
