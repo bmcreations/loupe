@@ -376,13 +376,14 @@ func apksimFormatRose(prev, cur Health) bool {
 
 // apksimNoRingWait is the -wait for a health call while there is no ring:
 // up to the load bound once the engine is up, so the bound is judged on time,
-// and a short poll while it is not.
-func apksimNoRingWait(engineAt, now time.Time) time.Duration {
+// and a short poll while it is not, never past full (apksimHealthWait, read
+// once by the caller so a stream's goroutine does not read the global).
+func apksimNoRingWait(engineAt, now time.Time, full time.Duration) time.Duration {
 	w := time.Second
 	if !engineAt.IsZero() {
 		w = engineAt.Add(apksimLoadBound).Sub(now)
 	}
-	return min(max(w, 100*time.Millisecond), apksimHealthWait)
+	return min(max(w, 100*time.Millisecond), full)
 }
 
 // apksimCLIVersion is the android CLI version a pack directory belongs to,
@@ -724,7 +725,7 @@ func (v *Video) OpenStream(ctx context.Context, cfg StreamConfig, opts target.Op
 	if engineUp == nil {
 		engineUp = func() time.Time { return opened }
 	}
-	w := &apksimFrameWait{v: v, enc: enc, cfg: cfg, engineUp: engineUp, full: apksimHealthWait, wait: apksimNoRingWait(engineUp(), opened)}
+	w := &apksimFrameWait{v: v, enc: enc, cfg: cfg, engineUp: engineUp, full: apksimHealthWait, wait: apksimNoRingWait(engineUp(), opened, apksimHealthWait)}
 	s := &VideoStream{
 		v:       v,
 		cfg:     cfg,
@@ -866,8 +867,8 @@ func (w *apksimFrameWait) step(ctx context.Context) (bool, error) {
 	cfg := w.cfg
 	// fg is read only for a full apksimHealthWait, the one wait it judges.
 	// Asking `windows` waits for the control turn, which a first adb launch
-	// holds while the engine starts, so OpenStream's zero-wait probe, and the
-	// no-ring polls before it, must not ask.
+	// holds while the engine starts, so OpenStream's zero-wait probe must
+	// not ask.
 	fg := w.wait == w.full && cfg.Foreground != nil && cfg.Foreground()
 	h, err := apksimHealth(ctx, w.enc, cfg.Dir, w.wait)
 	if err != nil {
@@ -900,7 +901,7 @@ func (w *apksimFrameWait) step(ctx context.Context) (bool, error) {
 		w.ringSeen = true
 		w.wait = w.full
 	case apksimWait:
-		w.wait = apksimNoRingWait(engineAt, time.Now())
+		w.wait = apksimNoRingWait(engineAt, time.Now(), w.full)
 	}
 	if err := ctx.Err(); err != nil {
 		return false, err
