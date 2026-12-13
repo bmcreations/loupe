@@ -79,18 +79,24 @@ func (s *ConfigStore) Current() config.Config {
 // inForce is cur with each pinned setting put back to the value the command
 // line gave it: what the running server uses while the file says cur.
 func (s *ConfigStore) inForce(cur config.Config) config.Config {
+	values := cur.Values()
 	startup := s.startup.Values()
-	flags := map[string]any{}
 	for name, on := range s.pinned {
-		if v, ok := startup[name]; on && ok {
-			flags[name] = v
+		if !on {
+			continue
+		}
+		if v, ok := startup[name]; ok {
+			values[name] = v
+		} else {
+			delete(values, name) // omitempty: the flag left it unset
 		}
 	}
-	// Values round-trips the same json tags, so this overwrites exactly the
-	// pinned fields and leaves the rest as the file has them.
-	b, _ := json.Marshal(flags)
-	_ = json.Unmarshal(b, &cur)
-	return cur
+	// Decoded into a fresh value, so cur's pointers (feedbackRelay) are not
+	// written through. Values uses the same json tags, so nothing is lost.
+	var out config.Config
+	b, _ := json.Marshal(values)
+	_ = json.Unmarshal(b, &out)
+	return out
 }
 
 // configField is one setting as the API reports it.

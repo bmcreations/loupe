@@ -361,14 +361,25 @@ func TestConfigPutKeepsPinnedSettingInForce(t *testing.T) {
 	for _, flagValue := range []bool{true, false} {
 		t.Run(fmt.Sprintf("apksim=%v", flagValue), func(t *testing.T) {
 			onDisk := config.Default()
-			onDisk.APKSim = !flagValue
-			inForce := onDisk
-			inForce.APKSim = flagValue
-			st, applied := newPinnedStore(t, onDisk, inForce, "apksim")
+			onDisk.APKSim = flagValue
+			st, applied := newPinnedStore(t, onDisk, onDisk, "apksim")
 
 			body := fmt.Sprintf(`{"apksim":%v,"maxFps":30}`, !flagValue)
-			if _, err := putConfig(t, st, body); err != nil {
+			rec, err := putConfig(t, st, body)
+			if err != nil {
 				t.Fatal(err)
+			}
+			var resp PutResponse
+			if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+				t.Fatalf("decode: %v", err)
+			}
+			if len(resp.Pinned) != 1 || resp.Pinned[0] != "apksim" {
+				t.Errorf("pinned = %v, want [apksim]", resp.Pinned)
+			}
+			for _, f := range resp.Fields {
+				if f.Name == "apksim" && (f.Value != flagValue || f.FileValue != !flagValue) {
+					t.Errorf("PUT apksim value = %v fileValue = %v, want %v/%v", f.Value, f.FileValue, flagValue, !flagValue)
+				}
 			}
 			if len(*applied) != 1 {
 				t.Fatalf("applied %d times, want 1", len(*applied))
@@ -426,6 +437,38 @@ func TestConfigPutLeavesOtherFlagOverridesAlone(t *testing.T) {
 			saved.EmulatorPauseSec, saved.EmulatorShutdownSec, saved.APKSim, def.EmulatorPauseSec, def.EmulatorShutdownSec)
 	}
 	assertGetMatchesApplied(t, st, got)
+}
+
+// Working out what is in force must not write the flag's value into the file's
+// copy: feedbackRelay is a pointer, so an overlay that shares it would.
+func TestConfigPinnedPointerSettingLeavesTheFileValue(t *testing.T) {
+	onDisk := config.Default()
+	onDisk.FeedbackRelay = boolPtr(false)
+	inForce := onDisk
+	inForce.FeedbackRelay = boolPtr(true)
+	st, _ := newPinnedStore(t, onDisk, inForce, "feedbackRelay")
+
+	serveConfig(t, st, http.MethodGet, "")
+	rec, err := putConfig(t, st, `{"maxFps":30}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var resp PutResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	for _, f := range resp.Fields {
+		if f.Name == "feedbackRelay" && f.FileValue != false {
+			t.Errorf("feedbackRelay fileValue = %v, want false", f.FileValue)
+		}
+	}
+	saved, _, err := config.Load(st.Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if saved.FeedbackRelay == nil || *saved.FeedbackRelay {
+		t.Errorf("saved feedbackRelay = %v, want false", saved.FeedbackRelay)
+	}
 }
 
 // The setting is useless unless it reaches the session that will report it to
