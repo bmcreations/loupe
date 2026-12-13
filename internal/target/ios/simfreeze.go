@@ -765,6 +765,13 @@ func Forget(ctx context.Context, udid string) {
 	os.Remove(freezeFile(udid, ".booted"))
 }
 
+// ForgetDeleted is Forget for a simulator that left the listing, deleted
+// without loupe: its use stamps go too, as Delete's do.
+func ForgetDeleted(ctx context.Context, udid string) {
+	Forget(ctx, udid)
+	forgetDeleted(udid)
+}
+
 // forgetDeleted removes what a deleted simulator left in the freeze
 // directory. The lock file stays: another server may hold it, and a lock on
 // an unlinked file would no longer exclude the next one to open it.

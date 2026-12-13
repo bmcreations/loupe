@@ -555,6 +555,19 @@ func TestForgetClearsState(t *testing.T) {
 	}
 }
 
+func TestForgetDeletedClearsUseStamps(t *testing.T) {
+	newFakeProcs(t, twoSims()...)
+	readyToFreeze(t, udidA, 100)
+	mustFreeze(t, udidA, minute)
+	setAwake(udidA)
+	ForgetDeleted(context.Background(), udidA)
+	for _, ext := range []string{".frozen", ".booted", ".used", ".awake"} {
+		if _, err := os.Stat(freezeFile(udidA, ext)); err == nil {
+			t.Errorf("%s left after the simulator was deleted", ext)
+		}
+	}
+}
+
 func TestParsePS(t *testing.T) {
 	got := parsePS("  100     1 Ss   launchd_sim /a b/Devices/X/data/var/run/launchd_bootstrap.plist\n 7 1 T+ /bin/sleep 10\nbad line\n")
 	want := []proc{

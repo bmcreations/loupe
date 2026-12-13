@@ -472,7 +472,7 @@ func (m *Manager) SyncSimulatorsAt(listedAt time.Time, sims []ios.SimInfo, simca
 			continue
 		}
 		// Deleted or gone without loupe: nothing is left to thaw later.
-		go ios.Forget(context.Background(), t.(*ios.Simulator).UDID())
+		go ios.ForgetDeleted(context.Background(), t.(*ios.Simulator).UDID())
 		delete(m.targets, id)
 		delete(m.presence, id)
 		delete(m.lastErr, id)
