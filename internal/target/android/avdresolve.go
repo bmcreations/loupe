@@ -27,10 +27,12 @@ import (
 // arrives on every adb state change, so a resolved serial is not asked again
 // on the same connection: the key is the serial and adb's transport_id
 // together. A serial whose transport changed is a new emulator on a reused
-// port, possibly something else entirely, and is asked again. A pending
-// serial is never remembered, so every call tries it again. Entries for
-// serials adb no longer lists are dropped on the next call, which also covers
-// an adb too old to report transport_id.
+// port, possibly something else entirely, and is asked again. A listing with
+// no transport_id (an adb too old to report it) has nothing to tell one
+// emulator on a serial from the next, so its answer is never remembered and
+// it is asked on every call. A pending serial is never remembered either, so
+// every call tries it again, for as long as it stays unresolved. Entries for
+// serials adb no longer lists are dropped on the next call.
 //
 // A remembered answer is not the last word. adb's listing naming droidsim
 // replaces any other remembered answer for the same key, since it costs
@@ -105,13 +107,20 @@ func (r *AVDResolver) Resolve(ctx context.Context, devices []DeviceInfo) []Devic
 		if !d.Emulator {
 			continue
 		}
+		// Without a transport_id the serial alone cannot tell one emulator
+		// from the next on a reused port, so nothing is remembered for it.
+		keep := d.TransportID != ""
 		key := d.Serial + "/" + d.TransportID
-		live[key] = true
-		res, ok := r.known[key]
+		var res resolved
+		var ok bool
+		if keep {
+			live[key] = true
+			res, ok = r.known[key]
+		}
 		switch {
 		case !ok:
 			res = r.classify(ctx, d, table)
-			if res.class != EmulatorPending {
+			if keep && res.class != EmulatorPending {
 				r.known[key] = res
 			}
 		case res.class != EmulatorDroidsim && listedAsDroidsim(d):

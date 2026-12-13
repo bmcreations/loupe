@@ -416,6 +416,82 @@ func TestDroidsimListingWinsOverARememberedAnswer(t *testing.T) {
 	}
 }
 
+// Without a transport_id the serial alone cannot say whether it is the same
+// emulator, so an answer is never kept and each call classifies afresh. The
+// emulator at a serial can be replaced between two listings with no reset and
+// no listing field naming either one.
+func TestWithoutATransportIDEachCallClassifiesAfresh(t *testing.T) {
+	t.Run("droidsim, then offline with no signals, then an AVD", func(t *testing.T) {
+		withProcessTable(t, procs(packApksim+" adbd --port 5561"))
+		r := newFakeResolver()
+		r.consoleErr = errors.New("console refused")
+		if got := resolveOne(t, r, emu("emulator-5560", "offline", "")); got.Class != EmulatorDroidsim {
+			t.Fatalf("first: Class = %q, want droidsim", got.Class)
+		}
+		// droidsim is gone and its serial is offline with nothing naming it.
+		withProcessTable(t, nil)
+		if got := resolveOne(t, r, emu("emulator-5560", "offline", "")); got.Class != EmulatorPending {
+			t.Fatalf("offline, no signals: Class = %q, want pending", got.Class)
+		}
+		// An AVD takes the serial, and nothing omitted its listing or reset.
+		r.console = "Pixel_9"
+		r.consoleErr = nil
+		got := resolveOne(t, r, emu("emulator-5560", "device", ""))
+		if got.Class != EmulatorAVD || got.AVD != "Pixel_9" {
+			t.Errorf("Class, AVD = %q, %q; want avd, Pixel_9", got.Class, got.AVD)
+		}
+	})
+	t.Run("other, then offline pending, then droidsim", func(t *testing.T) {
+		withProcessTable(t, nil)
+		r := newFakeResolver()
+		r.consoleErr = errors.New("console refused")
+		r.props, r.propsOK = emulatorProps{hardware: "ranchu"}, true
+		if got := resolveOne(t, r, emu("emulator-5560", "device", "")); got.Class != EmulatorOther {
+			t.Fatalf("first: Class = %q, want other", got.Class)
+		}
+		if got := resolveOne(t, r, emu("emulator-5560", "offline", "")); got.Class != EmulatorPending {
+			t.Fatalf("offline: Class = %q, want pending, not the earlier other", got.Class)
+		}
+		withProcessTable(t, procs(packApksim+" adbd --port 5561"))
+		if got := resolveOne(t, r, emu("emulator-5560", "offline", "")); got.Class != EmulatorDroidsim {
+			t.Errorf("droidsim after pending: Class = %q, want droidsim", got.Class)
+		}
+	})
+}
+
+// A serial that never answers stays pending for as long as it is listed.
+// Nothing guesses a class from the time it has been unresolved.
+func TestAnUnresolvedSerialStaysPendingWithoutATransportID(t *testing.T) {
+	withProcessTable(t, nil)
+	r := newFakeResolver()
+	d := emu("emulator-5560", "offline", "")
+	for i := 0; i < 50; i++ {
+		if got := resolveOne(t, r, d); got.Class != EmulatorPending {
+			t.Fatalf("call %d: Class = %q, want pending", i, got.Class)
+		}
+	}
+	if len(r.known) != 0 {
+		t.Errorf("remembered %d answers for a serial that never answered", len(r.known))
+	}
+}
+
+// With a transport_id an answer is still kept: the same pair is the same
+// emulator, so a later offline reading with no signals does not undo it.
+func TestAnAnswerIsKeptForTheSameTransportID(t *testing.T) {
+	withProcessTable(t, procs(packApksim+" adbd --port 5561"))
+	r := newFakeResolver()
+	if got := resolveOne(t, r, emu("emulator-5560", "offline", "4")); got.Class != EmulatorDroidsim {
+		t.Fatalf("first: Class = %q, want droidsim", got.Class)
+	}
+	reads := withProcessTable(t, nil)
+	if got := resolveOne(t, r, emu("emulator-5560", "offline", "4")); got.Class != EmulatorDroidsim {
+		t.Errorf("same transport: Class = %q, want droidsim kept", got.Class)
+	}
+	if *reads != 0 || r.propsCalls != 0 || r.consoleCalls != 0 {
+		t.Errorf("a kept answer was asked again: ps %d, getprop %d, console %d", *reads, r.propsCalls, r.consoleCalls)
+	}
+}
+
 // Reset and Resolve run on different goroutines: the tracking loop resets,
 // the retry ticker resolves.
 func TestResetAndResolveAreSafeTogether(t *testing.T) {
