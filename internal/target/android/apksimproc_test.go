@@ -263,6 +263,59 @@ func TestApksimBootDownloadingPackStage(t *testing.T) {
 	_ = p.Stop(context.Background())
 }
 
+// Stop, StopAll and Delete end a boot still waiting for its listening line
+// instead of waiting behind it; while the pack downloads that wait is 30
+// minutes.
+func TestApksimStopWhileBooting(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		stop func(*apksimTestEnv, *ApksimProcess) error
+		want string
+	}{
+		{"Stop", func(_ *apksimTestEnv, p *ApksimProcess) error { return p.Stop(context.Background()) }, "stopped while booting"},
+		{"StopAll", func(e *apksimTestEnv, _ *ApksimProcess) error { return e.rt.StopAll(context.Background()) }, "stopped while booting"},
+		{"Delete", func(_ *apksimTestEnv, p *ApksimProcess) error { return p.Delete(context.Background()) }, "deleted while booting"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newApksimTestEnv(t, "gated")
+			e.rt.cfg.PackDir = func() string { return "" }
+			p := e.rt.Process("phone")
+			booted := make(chan error, 1)
+			go func() { booted <- p.Boot(context.Background()) }()
+			rec := e.f.cliRecord(t)
+			killOnCleanup(t, rec.PID)
+			start := time.Now()
+			if err := tc.stop(e, p); err != nil {
+				t.Fatal(err)
+			}
+			if d := time.Since(start); d > 3*time.Second {
+				t.Errorf("%s took %s behind a booting simulator", tc.name, d)
+			}
+			select {
+			case err := <-booted:
+				if err == nil || !strings.Contains(err.Error(), tc.want) {
+					t.Errorf("Boot = %v, want %q", err, tc.want)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("Boot did not return")
+			}
+			apksimWaitGone(t, rec.PID, 5*time.Second)
+			if st := p.Status(); st.State != "stopped" || st.Serial != "" || p.OwnedSerial() != "" {
+				t.Errorf("Status = %+v, OwnedSerial = %q", st, p.OwnedSerial())
+			}
+			ports.Lock()
+			held := ports.reserved[6100]
+			ports.Unlock()
+			if held {
+				t.Error("port 6100 still reserved")
+			}
+			if got := e.exitLog(); len(got) != 0 {
+				t.Errorf("OnExit for a simulator that never listened: %q", got)
+			}
+		})
+	}
+}
+
 func TestApksimStopEscalatesToKill(t *testing.T) {
 	e := newApksimTestEnv(t, "stubborn")
 	old := apksimStopGrace

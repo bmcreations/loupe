@@ -140,8 +140,16 @@ func (r *ApksimRuntime) AdoptAll(ctx context.Context) ([]string, error) {
 // StopAll stops every simulator loupe runs, as turning the setting off does.
 // Files and sandboxes stay.
 func (r *ApksimRuntime) StopAll(ctx context.Context) error {
+	// Every process, not only Running: a Boot still setting up has no run
+	// yet and would otherwise start after StopAll returns.
+	r.mu.Lock()
+	procs := make([]*ApksimProcess, 0, len(r.procs))
+	for _, p := range r.procs {
+		procs = append(procs, p)
+	}
+	r.mu.Unlock()
 	var errs []error
-	for _, p := range r.Running() {
+	for _, p := range procs {
 		if err := p.Stop(ctx); err != nil {
 			errs = append(errs, err)
 		}
@@ -174,13 +182,14 @@ type ApksimProcess struct {
 	opMu    sync.Mutex // Boot, Stop, Adopt and Delete, one at a time
 	videoMu sync.Mutex // OpenVideo, one at a time: the ring admits one encoder
 
-	mu      sync.Mutex
-	run     *apksimRun
-	serial  string
-	adb     DeviceInfo
-	listed  bool
-	stage   string
-	lastErr string
+	mu         sync.Mutex
+	bootCancel context.CancelCauseFunc // set while Boot runs
+	run        *apksimRun
+	serial     string
+	adb        DeviceInfo
+	listed     bool
+	stage      string
+	lastErr    string
 }
 
 var _ SerialOwner = (*ApksimProcess)(nil)
@@ -323,6 +332,18 @@ func (p *ApksimProcess) Boot(ctx context.Context) error {
 	if p.current() != nil {
 		return nil
 	}
+	// Stop and Delete cancel this context rather than wait behind opMu for
+	// the boot bound, which is 30 minutes while the pack downloads.
+	ctx, cancelBoot := context.WithCancelCause(ctx)
+	p.mu.Lock()
+	p.bootCancel = cancelBoot
+	p.mu.Unlock()
+	defer func() {
+		p.mu.Lock()
+		p.bootCancel = nil
+		p.mu.Unlock()
+		cancelBoot(nil)
+	}()
 	cfg := p.rt.cfg
 	sim, err := cfg.Store.Get(p.name)
 	if err != nil {
@@ -448,8 +469,9 @@ func (p *ApksimProcess) Boot(ctx context.Context) error {
 		<-run.tornDown
 		return fmt.Errorf("apksim %s: exited before listening: %s", p.name, p.Status().LastError)
 	case <-ctx.Done():
-		p.stopRun(run, ctx.Err())
-		return ctx.Err()
+		err := context.Cause(ctx)
+		p.stopRun(run, err)
+		return err
 	case <-timer.C:
 		err := fmt.Errorf("apksim %s: no listening line in %s%s", p.name, bound, tailSuffix(run.tail))
 		p.stopRun(run, err)
@@ -584,9 +606,20 @@ func (p *ApksimProcess) stopRun(run *apksimRun, cause error) {
 	<-run.tornDown
 }
 
-// Stop stops the simulator if it runs: SIGTERM, then SIGKILL after 5 s. The
+// cancelBoot ends a Boot in progress with cause.
+func (p *ApksimProcess) cancelBoot(cause error) {
+	p.mu.Lock()
+	cancel := p.bootCancel
+	p.mu.Unlock()
+	if cancel != nil {
+		cancel(cause)
+	}
+}
+
+// Stop stops the simulator if it runs, or is booting: SIGTERM, then SIGKILL after 5 s. The
 // helper ends, the port is released and the ring removed before it returns.
 func (p *ApksimProcess) Stop(ctx context.Context) error {
+	p.cancelBoot(fmt.Errorf("apksim %s: stopped while booting", p.name))
 	p.opMu.Lock()
 	defer p.opMu.Unlock()
 	if run := p.current(); run != nil {
@@ -600,6 +633,7 @@ func (p *ApksimProcess) Stop(ctx context.Context) error {
 // engine for it that does not answer is left alone and Delete fails, so a
 // sandbox is never removed under a live engine.
 func (p *ApksimProcess) Delete(ctx context.Context) error {
+	p.cancelBoot(fmt.Errorf("apksim %s: deleted while booting", p.name))
 	p.opMu.Lock()
 	defer p.opMu.Unlock()
 	if p.current() == nil {
