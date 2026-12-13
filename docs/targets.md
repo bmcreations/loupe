@@ -396,6 +396,20 @@ So read a simulator's size from its screenshot or the app, not from `wm`.
   `activity` as well as the `package`. Loupe starts it with
   `am start -n <package>/<activity>`, so the result names the component and
   has no pid. A launch with only a package answers 501.
+
+  The first launch after a boot goes through adb, which starts the engine.
+  While the engine runs, a launch goes over the engine's control connection.
+  adbd relays an adb launch to the engine over that same socket, which
+  serves one connection at a time and which Loupe holds: on Android CLI
+  `1.1.17205650` a second adb launch hung for 30 s and a second engine
+  started 45 s after it, so the picture and the input went to different
+  engines.
+
+  A launch answers 501, with the reason in `error`, when Loupe cannot make
+  it without risking a second engine: two engines already run for the
+  simulator, the engine does not accept on its control socket within 5 s, or
+  an earlier adb launch ended without `am`'s answer and no engine shows yet.
+  Shutting the simulator down and booting it again clears all three.
 - **Logcat.** `GET /api/logcat` returns a dump of the engine's log buffer,
   read over the engine's control connection: the last 500 lines by default,
   at most 20000 with `lines`. `since`, `tag` and `text` filter on the host

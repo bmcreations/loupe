@@ -32,7 +32,29 @@ func newTestAPKSim(t *testing.T, reply func(n int, cmd string) string) (*APKSim,
 	a.proc.run = &apksimRun{listening: true, port: 5600, packDir: "/packs/1"}
 	a.proc.serial = "emulator-5600"
 	a.proc.mu.Unlock()
+	// A launch reads the process table for this simulator's engine. Without
+	// this it would read the machine's own, where a real one may run.
+	apksimEngineTable(t, a, func() ([]int, error) { return nil, nil })
 	return a, srv
+}
+
+// apksimEngineTable makes the process table hold the pids engines returns
+// as a's engines, and nothing else.
+func apksimEngineTable(t *testing.T, a *APKSim, engines func() ([]int, error)) {
+	t.Helper()
+	old := apksimProcesses
+	apksimProcesses = func(context.Context) ([]process, error) {
+		pids, err := engines()
+		if err != nil {
+			return nil, err
+		}
+		var ps []process
+		for _, pid := range pids {
+			ps = append(ps, process{pid: pid, args: engineArgs(a.proc.engineConfig())})
+		}
+		return ps, nil
+	}
+	t.Cleanup(func() { apksimProcesses = old })
 }
 
 func okAll(_ int, _ string) string { return okReply("") }
@@ -322,7 +344,8 @@ const apksimAmStartWear = "Starting: Intent { cmp=dev.bmcreations.loupe.handset/
 
 // withFakeADB points a's runtime at a fake adb that logs its argv to the
 // returned file and answers `shell am start` with $FAKE_AM_OUT, exiting
-// $FAKE_AM_EXIT, and lists a's serial as a ready adb device.
+// $FAKE_AM_EXIT, and lists a's serial as a ready adb device. With
+// $FAKE_AM_GATE set, am start does not answer until that file exists.
 func withFakeADB(t *testing.T, a *APKSim, out string, exit int) string {
 	t.Helper()
 	dir := t.TempDir()
@@ -331,7 +354,9 @@ func withFakeADB(t *testing.T, a *APKSim, out string, exit int) string {
 	script := "#!/bin/sh\n" +
 		"printf '%s\\n' \"$*\" >> \"$FAKE_ADB_LOG\"\n" +
 		"case \"$*\" in\n" +
-		"  *' shell am start '*) printf '%s' \"$FAKE_AM_OUT\"; exit \"$FAKE_AM_EXIT\" ;;\n" +
+		"  *' shell am start '*)\n" +
+		"    while [ -n \"$FAKE_AM_GATE\" ] && [ ! -e \"$FAKE_AM_GATE\" ]; do sleep 0.02; done\n" +
+		"    printf '%s' \"$FAKE_AM_OUT\"; exit \"$FAKE_AM_EXIT\" ;;\n" +
 		"esac\n"
 	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
 		t.Fatal(err)

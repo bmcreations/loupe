@@ -82,6 +82,19 @@ func (c *ApksimControl) Ping(ctx context.Context) error {
 	return err
 }
 
+// Hold takes the connection's turn without sending anything: until release
+// is called no request goes out, and none dials the socket. A request that
+// arrives meanwhile waits as it would behind another request.
+func (c *ApksimControl) Hold(ctx context.Context) (release func(), err error) {
+	select {
+	case c.turn <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	var once sync.Once
+	return func() { once.Do(func() { <-c.turn }) }, nil
+}
+
 // Do sends cmd and returns the reply's payload. cmd must be one line.
 // `input down|move X Y` marks a touch held and `input up|cancel` clears it, so
 // a reconnect can cancel the touch the engine still holds.

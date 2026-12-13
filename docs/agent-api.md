@@ -1086,7 +1086,11 @@ rotate, terminate, open URL, clipboard, a key with modifiers, uninstall, and a
 launch with a package but no activity.
 
 A launch with an activity runs `am start -n <package>/<activity>`, so the
-result names the component and carries no pid.
+result names the component and carries no pid. It goes through adb while the
+simulator's engine is not running, and over the engine's control connection
+once it is. It answers 501, with the reason in `error`, when making it could
+start a second engine for the simulator;
+[targets.md](targets.md#calls-that-differ-on-apksim) lists the cases.
 
 `GET /api/logcat` on an apksim simulator is a dump of the engine's log buffer:
 the last 500 lines by default, at most 20000 with `lines`. `since`, `tag` and
