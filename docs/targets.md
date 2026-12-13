@@ -360,6 +360,59 @@ before it claims one:
 | `fakedServices` | System services are simulated |
 | `noVideo` | Present only while a capability check has failed; screenshots and input still work |
 
+### Setting up apksim
+
+- **Opt-in.** The `apksim` setting is off by default. Turn it on with the
+  setting, which applies at once, or start loupe with `-apksim`.
+- **Supported CLI.** Support is read from the installed `android` CLI, not from
+  its version: loupe runs `ANDROID_CLI_APKSIM=1 android --help` and looks for
+  the `apksim` command (`apksimSupported` in `GET /api/android/cli`). It was
+  checked against CLI `1.1.17205650`.
+- **Engine pack.** The pack is a separate download of about 277 MB. The CLI
+  fetches it the first time a simulator starts (stage `downloadingPack`), so
+  that first boot waits on the download, for up to 30 minutes. Later starts
+  reuse it, and `apksimPackInstalled` in `GET /api/android/cli` says whether
+  it is there.
+- **Video helpers.** The live stream needs two helpers that `make apksim`
+  builds: a capture library (arm64 and x86_64) and `loupe-apksim-enc`, a Swift
+  H.264 encoder on VideoToolbox. It needs no ffmpeg. Loupe finds them through
+  `LOUPE_APKSIM_ENC` and `LOUPE_APKSIM_CAPTURE`, then beside the loupe binary,
+  then in `.build/`. Without them the row carries `noVideo`; screenshots, input
+  and the other agent calls still work.
+
+### What was measured about profiles
+
+On Android CLI `1.1.17205650`, `wm size` and `wm density` report 1080 × 2400
+at 420 dpi for all six profiles, whatever the profile is. The app-visible
+window, the screenshots and `densityDpi` matched the profile table above for
+all six, measured through Loupe `a9666ac7`. So read a simulator's size from
+its screenshot or the app, not from `wm`. This is the only check behind the
+table; it says nothing about other CLI versions.
+
+### Calls that differ on apksim
+
+- **Launch.** `POST /api/launch` needs an activity (`package` plus
+  `activity`). Loupe starts it with `am start -n <package>/<activity>`, so the
+  result names the component and has no pid. A launch with only a package
+  answers 501.
+- **Logcat.** `GET /api/logcat` returns a dump of the engine's log buffer, the
+  last 20000 lines, read over the engine's control connection. `since`, `tag`
+  and `text` filter on the host side. `follow`, `pid`, `package`,
+  `foreground` and the `ndjson` format answer 422 `notSupported`. This read
+  was written from the engine's binary and has not yet been run against a live
+  simulator.
+- **Other 501s.** Long press, pinch, rotate, terminate, open URL, a modifier
+  key, the clipboard and uninstall answer 501; see
+  [apksim limitations](agent-api.md#apksim-limitations).
+- **Streams.** A viewer that opens a stopped simulator boots it. A simulator
+  with a stream or a call in flight is not shut down for being idle. This page
+  makes no frame-rate or latency claim for the stream; none has been measured.
+- **Shutdown.** Shutting down a simulator sends SIGTERM, then SIGKILL after a
+  5 s grace. At Loupe `a9666ac7`, `l7-phone`'s detached `apksim_engine` was
+  still running after a shutdown answered 200 and a delete answered 204, so
+  check `ps` for a stray `apksim_engine` after deleting one. A shutdown of a
+  stopped simulator answers 422. There is no pause.
+
 ## Extensions on Firebase devices
 
 A Firebase Device Streaming device reaches loupe over adb through the

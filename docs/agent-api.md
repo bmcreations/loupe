@@ -1085,6 +1085,22 @@ A call an apksim simulator cannot make answers 501: long press, pinch,
 rotate, terminate, open URL, clipboard, a key with modifiers, uninstall, and a
 launch with a package but no activity.
 
+A launch with an activity runs `am start -n <package>/<activity>`, so the
+result names the component and carries no pid.
+
+`GET /api/logcat` on an apksim simulator is a dump of the engine's log buffer,
+the last 20000 lines. `since`, `tag` and `text` apply on the host. `follow`,
+`pid`, `package`, `foreground` and `format=ndjson` answer 422 `notSupported`,
+not 501. The reply framing and line format were read from the engine's binary
+and have not yet run against a live simulator.
+
+`wm size` and `wm density` report 1080 × 2400 at 420 dpi on all six profiles
+(Android CLI `1.1.17205650`). The app-visible window, the screenshots and
+`densityDpi` matched each profile's size in New device for all six, measured
+through Loupe `a9666ac7`; read a simulator's size from a screenshot or the app
+instead of `wm`. [Setting up apksim](targets.md#setting-up-apksim) covers the
+opt-in, the engine pack download and the video helpers.
+
 ## Revyl cloud devices
 
 Starts and stops Revyl devices on the user's own account through the `revyl`
@@ -1160,6 +1176,9 @@ Returns the device log as plain text.
 | `text` | Only entries whose message holds this text on any of its lines, ignoring case. The header (time, pid, tag) is not searched. |
 | `follow=1` | Keeps the response open and flushes each read. |
 | `format=ndjson` | Simulators only. One JSON object per entry (`application/x-ndjson`). |
+
+An apksim simulator takes only `lines`, `since`, `tag` and `text`, and answers
+a dump; see [apksim limitations](#apksim-limitations).
 
 The pid used and the package, when there is one, come back in `X-Loupe-Pid`
 and `X-Loupe-Package`. A package with no process is 409. A follow fixes the pid
