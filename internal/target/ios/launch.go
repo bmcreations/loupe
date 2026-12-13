@@ -36,7 +36,7 @@ func (s *Simulator) Launch(ctx context.Context, bundle, activity string) (*targe
 	began := time.Now()
 	handled, out, err := s.cameraLaunch(ctx, bundle)
 	if !handled {
-		out, err = simctlLaunch(ctx, nil, "launch", s.UDID(), bundle)
+		out, err = simctlLaunchOn(ctx, s.UDID(), nil, "launch", s.UDID(), bundle)
 	}
 	if errors.Is(err, target.ErrCameraShim) {
 		return nil, err
@@ -59,14 +59,14 @@ func (s *Simulator) Terminate(ctx context.Context, bundle string) error {
 	if err := s.requireBooted(); err != nil {
 		return err
 	}
-	out, err := exec.CommandContext(ctx, "xcrun", "simctl", "terminate", s.UDID(), bundle).CombinedOutput()
+	out, err := simctlCmd(ctx, s.UDID(), "terminate", s.UDID(), bundle).CombinedOutput()
 	if err == nil {
 		return nil
 	}
 	if !nothingToTerminate(err) || ctx.Err() != nil {
 		return fmt.Errorf("simctl terminate %s: %w: %s", bundle, err, strings.TrimSpace(string(out)))
 	}
-	if appContainerMissing(exec.CommandContext(ctx, "xcrun", "simctl", "get_app_container", s.UDID(), bundle).Run()) && ctx.Err() == nil {
+	if appContainerMissing(simctlCmd(ctx, s.UDID(), "get_app_container", s.UDID(), bundle).Run()) && ctx.Err() == nil {
 		return fmt.Errorf("%w: %s", target.ErrAppNotInstalled, bundle)
 	}
 	return nil
@@ -93,7 +93,7 @@ func (s *Simulator) launchFailed(ctx context.Context, bundle string, out []byte,
 	// ENOENT for a bundle that is not installed and 0 for Settings.
 	// Any other failure of that check says nothing about the app, so the
 	// launch's own error stands.
-	if appContainerMissing(exec.CommandContext(ctx, "xcrun", "simctl", "get_app_container", s.UDID(), bundle).Run()) && ctx.Err() == nil {
+	if appContainerMissing(simctlCmd(ctx, s.UDID(), "get_app_container", s.UDID(), bundle).Run()) && ctx.Err() == nil {
 		return fmt.Errorf("%w: %s", target.ErrAppNotInstalled, bundle)
 	}
 	return fmt.Errorf("simctl launch %s: %w: %s", bundle, err, strings.TrimSpace(string(out)))
@@ -154,7 +154,7 @@ func (s *Simulator) LaunchWithOptions(ctx context.Context, bundle, activity stri
 	running := pidForApp(list, bundle) > 0
 	args := append([]string{"launch", "--terminate-running-process", s.UDID(), bundle}, o.Args...)
 	began := time.Now()
-	out, err := simctlLaunch(ctx, env, args...)
+	out, err := simctlLaunchOn(ctx, s.UDID(), env, args...)
 	if err != nil {
 		return nil, false, s.launchFailed(ctx, bundle, out, err, began)
 	}

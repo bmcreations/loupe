@@ -348,7 +348,7 @@ func simFrameGeometry(compositeW, compositeH int, ch simChrome) (*target.DeviceF
 // deviceTypeBundle finds the .simdevicetype bundle for an identifier. The
 // bundle is named for the product, not the identifier, so simctl is asked.
 func deviceTypeBundle(ctx context.Context, id string) (string, error) {
-	out, err := exec.CommandContext(ctx, "xcrun", "simctl", "list", "-j", "devicetypes").Output()
+	out, err := simctlList(ctx, "-j", "devicetypes")
 	if err != nil {
 		return "", fmt.Errorf("simctl list devicetypes: %w", err)
 	}
@@ -394,7 +394,7 @@ func parseDeviceTypeBundle(raw []byte, id string) (string, error) {
 // hardware model identifier, so the phone can wear the bezel Xcode draws for
 // that model's simulator.
 func deviceTypeForModel(ctx context.Context, productType string) (string, error) {
-	out, err := exec.CommandContext(ctx, "xcrun", "simctl", "list", "-j", "devicetypes").Output()
+	out, err := simctlList(ctx, "-j", "devicetypes")
 	if err != nil {
 		return "", fmt.Errorf("simctl list devicetypes: %w", err)
 	}
@@ -431,7 +431,7 @@ func deviceTypeForName(ctx context.Context, modelName string) (string, error) {
 	if cached, ok := modelNameTypeCache.Load(key); ok {
 		return cached.(string), nil
 	}
-	out, err := exec.CommandContext(ctx, "xcrun", "simctl", "list", "-j", "devicetypes").Output()
+	out, err := simctlList(ctx, "-j", "devicetypes")
 	if err != nil {
 		return "", fmt.Errorf("simctl list devicetypes: %w", err)
 	}

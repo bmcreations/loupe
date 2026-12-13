@@ -107,7 +107,7 @@ func (s *Simulator) BootStatus(ctx context.Context) target.BootStatus {
 	case state == "Booted":
 		st.State = "booting"
 		bctx, cancel := context.WithTimeout(ctx, simBootProbe)
-		_, berr := simctl(bctx, "bootstatus", s.UDID())
+		_, berr := simctlOn(bctx, s.UDID(), "bootstatus", s.UDID())
 		cancel()
 		if berr == nil {
 			st.State = "up"

@@ -43,7 +43,7 @@ func (s *Simulator) InstallApp(ctx context.Context, archive string) (*target.App
 
 // simctlInstall is a var so tests do not run simctl.
 var simctlInstall = func(ctx context.Context, udid, app string) ([]byte, error) {
-	return exec.CommandContext(ctx, "xcrun", "simctl", "install", udid, app).CombinedOutput()
+	return simctlCmd(ctx, udid, "install", udid, app).CombinedOutput()
 }
 
 // simctlReason is the first line of simctl's error, "An error was

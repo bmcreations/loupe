@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os/exec"
 	"strings"
 	"time"
 
@@ -47,7 +46,7 @@ const axSettle = time.Second
 // left alone: its empty root is an app still launching.
 func (s *Simulator) enableAppAccessibility(ctx context.Context) (bool, error) {
 	spawn := func(args ...string) ([]byte, error) {
-		return exec.CommandContext(ctx, "xcrun", append([]string{"simctl", "spawn", s.UDID()}, args...)...).Output()
+		return simctlCmd(ctx, s.UDID(), append([]string{"spawn", s.UDID()}, args...)...).Output()
 	}
 	changed := false
 	for _, k := range axPrefs {

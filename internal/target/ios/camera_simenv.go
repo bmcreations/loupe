@@ -3,7 +3,6 @@ package ios
 import (
 	"context"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -17,11 +16,6 @@ import (
 // nothing outside an installed app (loupecam.m's LCInstall). A reboot of the
 // simulator clears them, so they are set again whenever loupe sees it booted,
 // which includes loupe's own start.
-
-// simLaunchctl runs launchctl inside the simulator. Tests replace it.
-var simLaunchctl = func(ctx context.Context, udid string, args ...string) ([]byte, error) {
-	return exec.CommandContext(ctx, "xcrun", append([]string{"simctl", "spawn", udid, "launchctl"}, args...)...).Output()
-}
 
 // isLoupecam reports whether an insert value is one of loupe's shims.
 func isLoupecam(insert string) bool {
@@ -57,7 +51,7 @@ func cameraEnvCalls(staged, lib, current string) [][]string {
 // the staged image. It needs the simulator booted.
 func (s *Simulator) syncCameraEnv(ctx context.Context) error {
 	udid := s.UDID()
-	out, err := simLaunchctl(ctx, udid, "getenv", "DYLD_INSERT_LIBRARIES")
+	out, err := launchctlOn(ctx, udid, "getenv", "DYLD_INSERT_LIBRARIES")
 	if err != nil {
 		return err
 	}
@@ -71,7 +65,7 @@ func (s *Simulator) syncCameraEnv(ctx context.Context) error {
 	}
 	calls := cameraEnvCalls(staged, lib, current)
 	for _, c := range calls {
-		if _, err := simLaunchctl(ctx, udid, c...); err != nil {
+		if _, err := launchctlOn(ctx, udid, c...); err != nil {
 			return err
 		}
 	}
