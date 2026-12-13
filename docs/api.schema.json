@@ -72,6 +72,12 @@
     "DELETE /api/sessions/ 404": {
       "$ref": "#/$defs/httpapi.ErrorResponse"
     },
+    "DELETE /api/shares/ 200": {
+      "$ref": "#/$defs/httpapi.RevokeResponse"
+    },
+    "DELETE /api/shares/ 404": {
+      "$ref": "#/$defs/httpapi.ErrorResponse"
+    },
     "DELETE /api/transactions 200": {
       "$ref": "#/$defs/httpapi.Transaction"
     },
@@ -227,6 +233,12 @@
     },
     "GET /api/settings": {
       "$ref": "#/$defs/httpapi.SettingsResponse"
+    },
+    "GET /api/shares": {
+      "items": {
+        "$ref": "#/$defs/httpapi.ShareInfo"
+      },
+      "type": "array"
     },
     "GET /api/targets": {
       "items": {
@@ -488,6 +500,30 @@
     },
     "POST /api/servers request": {
       "$ref": "#/$defs/httpapi.ServerAddRequest"
+    },
+    "POST /api/shares 201": {
+      "$ref": "#/$defs/httpapi.ShareResponse"
+    },
+    "POST /api/shares 201 hold": {
+      "$ref": "#/$defs/httpapi.ShareHoldEvent"
+    },
+    "POST /api/shares 400": {
+      "$ref": "#/$defs/httpapi.ErrorResponse"
+    },
+    "POST /api/shares 403": {
+      "$ref": "#/$defs/httpapi.ErrorResponse"
+    },
+    "POST /api/shares 404": {
+      "$ref": "#/$defs/httpapi.ErrorResponse"
+    },
+    "POST /api/shares request": {
+      "$ref": "#/$defs/httpapi.ShareRequest"
+    },
+    "POST /api/shares/ 201": {
+      "$ref": "#/$defs/httpapi.ShareCodeResponse"
+    },
+    "POST /api/shares/ 404": {
+      "$ref": "#/$defs/httpapi.ErrorResponse"
     },
     "POST /api/transactions 200": {
       "$ref": "#/$defs/httpapi.Transaction"
@@ -918,6 +954,16 @@
         },
         "pairing": {
           "type": "boolean"
+        },
+        "scope": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/httpapi.ScopeInfo"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "session": {
           "anyOf": [
@@ -6255,6 +6301,30 @@
       ],
       "type": "object"
     },
+    "httpapi.ScopeInfo": {
+      "properties": {
+        "notAfter": {
+          "format": "date-time",
+          "type": "string"
+        },
+        "perm": {
+          "type": "string"
+        },
+        "share": {
+          "type": "string"
+        },
+        "target": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "target",
+        "perm",
+        "notAfter",
+        "share"
+      ],
+      "type": "object"
+    },
     "httpapi.SequenceRequest": {
       "properties": {
         "steps": {
@@ -6415,6 +6485,16 @@
             }
           ]
         },
+        "scope": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/httpapi.ScopeInfo"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "userAgent": {
           "type": "string"
         }
@@ -6490,6 +6570,165 @@
       },
       "required": [
         "settings"
+      ],
+      "type": "object"
+    },
+    "httpapi.ShareCodeResponse": {
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "expiresAt": {
+          "format": "date-time",
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "code",
+        "expiresAt"
+      ],
+      "type": "object"
+    },
+    "httpapi.ShareHoldEvent": {
+      "properties": {
+        "event": {
+          "type": "string"
+        },
+        "why": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "event"
+      ],
+      "type": "object"
+    },
+    "httpapi.ShareInfo": {
+      "properties": {
+        "createdAt": {
+          "format": "date-time",
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        },
+        "live": {
+          "type": "boolean"
+        },
+        "notAfter": {
+          "format": "date-time",
+          "type": "string"
+        },
+        "pendingCodes": {
+          "type": "integer"
+        },
+        "perm": {
+          "type": "string"
+        },
+        "revokedAt": {
+          "anyOf": [
+            {
+              "format": "date-time",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "sessions": {
+          "items": {
+            "$ref": "#/$defs/httpapi.SessionInfo"
+          },
+          "type": "array"
+        },
+        "target": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "target",
+        "perm",
+        "createdAt",
+        "notAfter",
+        "live",
+        "sessions",
+        "pendingCodes"
+      ],
+      "type": "object"
+    },
+    "httpapi.ShareRequest": {
+      "properties": {
+        "agent": {
+          "type": "boolean"
+        },
+        "hold": {
+          "type": "boolean"
+        },
+        "label": {
+          "type": "string"
+        },
+        "perm": {
+          "type": "string"
+        },
+        "target": {
+          "type": "string"
+        },
+        "ttlSeconds": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "target"
+      ],
+      "type": "object"
+    },
+    "httpapi.ShareResponse": {
+      "properties": {
+        "agentSession": {
+          "type": "string"
+        },
+        "agentToken": {
+          "type": "string"
+        },
+        "code": {
+          "type": "string"
+        },
+        "codeId": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        },
+        "notAfter": {
+          "format": "date-time",
+          "type": "string"
+        },
+        "perm": {
+          "type": "string"
+        },
+        "target": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "target",
+        "perm",
+        "notAfter",
+        "codeId",
+        "code"
       ],
       "type": "object"
     },

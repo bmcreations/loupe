@@ -38,6 +38,13 @@ const (
 // MsgEnded on /ws, close code 3 on /wt, QUICCloseEnded on raw QUIC.
 const EndedUnsupportedProtocol = "unsupportedProtocol"
 
+// EndedShareEnded is the ended reason for a stream opened through a share
+// (`loupe share`) whose share was revoked or reached its deadline. It ends
+// that viewer's stream only, not the session other viewers share, and
+// travels as every ended reason does. The client must not reconnect: its
+// credential is gone.
+const EndedShareEnded = "shareEnded"
+
 // NegotiateProtocol picks the version to speak with a client that sent spec,
 // either one version ("1") or an inclusive range ("1-3"). An empty spec is a
 // client from before negotiation existed, which speaks version 1. The result

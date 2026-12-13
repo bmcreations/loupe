@@ -175,9 +175,11 @@ the tools, and [docs/agent-api.md](docs/agent-api.md) every HTTP route.
 
 Anyone who can reach the port can drive every device on it, so every
 request needs the shared token or a paired session, and plain HTTP is
-refused on anything but loopback. The token and every session have full
-access; there are no scopes yet. [docs/security.md](docs/security.md) says
-what is protected and what isn't.
+refused on anything but loopback. The token and every ordinary session have
+full access. The one scoped credential is a share: `loupe share` gives one
+device to a browser link and an agent token, for a set time, and ends when
+the command does. [docs/security.md](docs/security.md) says what is
+protected and what isn't.
 
 ## Build from source
 

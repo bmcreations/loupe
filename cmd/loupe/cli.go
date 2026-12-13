@@ -609,6 +609,7 @@ usage:
   loupe <command> [args]     drive a running server
   loupe mcp                  the same commands as an MCP server on stdio
   loupe pair | sessions      pair a device, list and revoke sessions
+  loupe share [target]       share one device through a temporary public link
   loupe ext add | remove     install or remove an extension loupe runs itself
 
 commands:

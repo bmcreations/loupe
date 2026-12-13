@@ -30,6 +30,9 @@ var noDefaultTarget = map[string]bool{
 	"record_frames": true,
 	"record_delete": true,
 	"presets":       true,
+	// `loupe mcp -share`: start picks its own target the way `loupe share`
+	// does, and status and stop take none.
+	"share": true,
 }
 
 // SetDefaultTarget makes every device tool called without a target drive id,

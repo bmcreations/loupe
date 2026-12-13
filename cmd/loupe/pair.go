@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/tls"
 	"encoding/json"
 	"errors"
@@ -13,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync"
 	"text/tabwriter"
 	"time"
 
@@ -31,6 +33,9 @@ type adminClient struct {
 	// certName is the first DNS name on the server's certificate, from the
 	// last answer: the name a device off this machine reaches it by.
 	certName string
+	// mu guards base's scheme and certName, which a share's status poll
+	// and its revoke may both write.
+	mu sync.Mutex
 }
 
 func newAdminClient(rawURL, tokenFlag string) (*adminClient, error) {
@@ -52,7 +57,12 @@ func newAdminClient(rawURL, tokenFlag string) (*adminClient, error) {
 // do sends a request and decodes a 2xx JSON answer into out, which may be
 // nil. A non-2xx answer is an error carrying the server's message.
 func (c *adminClient) do(method, path string, body, out any) error {
-	status, raw, err := c.exchange(method, path, body)
+	return c.doCtx(context.Background(), method, path, body, out)
+}
+
+// doCtx is do, given up when ctx is done.
+func (c *adminClient) doCtx(ctx context.Context, method, path string, body, out any) error {
+	status, raw, err := c.exchange(ctx, method, path, body)
 	if err != nil {
 		return err
 	}
@@ -80,7 +90,7 @@ func unsupported(status int, path string, raw []byte) bool {
 
 // exchange sends a request with the master token and answers the status and
 // up to 1 MiB of the body.
-func (c *adminClient) exchange(method, path string, body any) (int, []byte, error) {
+func (c *adminClient) exchange(ctx context.Context, method, path string, body any) (int, []byte, error) {
 	var rd io.Reader
 	if body != nil {
 		b, err := json.Marshal(body)
@@ -89,7 +99,10 @@ func (c *adminClient) exchange(method, path string, body any) (int, []byte, erro
 		}
 		rd = bytes.NewReader(b)
 	}
-	req, err := http.NewRequest(method, c.base.String()+path, rd)
+	c.mu.Lock()
+	base := *c.base
+	c.mu.Unlock()
+	req, err := http.NewRequestWithContext(ctx, method, base.String()+path, rd)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -100,15 +113,19 @@ func (c *adminClient) exchange(method, path string, body any) (int, []byte, erro
 	req.Header.Set("Authorization", "Bearer "+c.token)
 	resp, err := c.http.Do(req)
 	if err != nil {
-		if mcpserver.PlainHTTPAnswered(c.base, err) {
+		if mcpserver.PlainHTTPAnswered(&base, err) {
+			c.mu.Lock()
 			c.base.Scheme = "http"
-			return c.exchange(method, path, body)
+			c.mu.Unlock()
+			return c.exchange(ctx, method, path, body)
 		}
 		return 0, nil, err
 	}
 	defer resp.Body.Close()
 	if resp.TLS != nil && len(resp.TLS.PeerCertificates) > 0 && len(resp.TLS.PeerCertificates[0].DNSNames) > 0 {
+		c.mu.Lock()
 		c.certName = resp.TLS.PeerCertificates[0].DNSNames[0]
+		c.mu.Unlock()
 	}
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	return resp.StatusCode, raw, nil
@@ -277,17 +294,29 @@ func listSessions(c *adminClient) int {
 		return 0
 	}
 	tw := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(tw, "ID\tKIND\tLABEL\tPAIRED BY\tCAN PAIR\tLAST USED\tFROM\tSTATE")
+	fmt.Fprintln(tw, "ID\tKIND\tLABEL\tPAIRED BY\tCAN PAIR\tSCOPE\tLAST USED\tFROM\tSTATE")
 	for _, r := range rows {
 		state := "expires " + r.ExpiresAt.Local().Format("2006-01-02")
+		if r.Scope != nil && !r.Scope.NotAfter.IsZero() {
+			state = "ends " + r.Scope.NotAfter.Local().Format("2006-01-02 15:04")
+		}
 		if r.RevokedAt != nil {
 			state = "revoked " + r.RevokedAt.Local().Format("2006-01-02 15:04")
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%v\t%s\t%s\t%s\n", r.ID, r.Kind, dash(r.Label), r.Parent,
-			r.CanPair, r.LastUsedAt.Local().Format("2006-01-02 15:04"), dash(r.RemoteAddr), state)
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%v\t%s\t%s\t%s\t%s\n", r.ID, r.Kind, dash(r.Label), dash(r.Parent),
+			r.CanPair, sessionScope(r.Scope), r.LastUsedAt.Local().Format("2006-01-02 15:04"), dash(r.RemoteAddr), state)
 	}
 	_ = tw.Flush()
 	return 0
+}
+
+// sessionScope is the SCOPE column: "all" for an unscoped session, else
+// the share's permission and its one target.
+func sessionScope(sc *httpapi.ScopeInfo) string {
+	if sc == nil {
+		return "all"
+	}
+	return sc.Perm + " " + sc.Target
 }
 
 func dash(s string) string {

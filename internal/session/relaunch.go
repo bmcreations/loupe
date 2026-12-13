@@ -64,6 +64,11 @@ func (s *Session) Relaunch(bitRate int) error {
 	// returns, which is minutes before a relaunch would use it.
 	ctx, cancel := context.WithTimeout(context.Background(), relaunchTimeout)
 	defer cancel()
+	if s.runningOnly {
+		// The session was opened running-only: a target that stopped since
+		// refuses the relaunch rather than booting.
+		ctx = target.WithRunningOnly(ctx)
+	}
 	next, err := s.target.Open(ctx, opts)
 
 	s.streamMu.Lock()

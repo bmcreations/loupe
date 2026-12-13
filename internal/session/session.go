@@ -245,6 +245,12 @@ type Session struct {
 	closing     bool
 	relaunching bool
 
+	// runningOnly records that Open's context carried target.WithRunningOnly
+	// (a share opened the session), so a relaunch, which cannot use that
+	// context, marks its own and never boots a stopped target. Only the flag
+	// is kept, never the context. Set once in Open.
+	runningOnly bool
+
 	// nativeEdge is the longest edge a stream opened at its native size
 	// (MaxSize 0) first encoded at, the top rung of the resize ladder.
 	// Guarded by streamMu.
@@ -435,6 +441,7 @@ func Open(ctx context.Context, id string, t target.Target, opts target.Options) 
 		stream:      stream,
 		opts:        opts,
 		openBitRate: opts.BitRate,
+		runningOnly: target.RunningOnly(ctx),
 		viewers:     make(map[uint64]*viewer),
 		events:      newEventRing(eventRingSize),
 		gestures:    make(map[uint64]*GestureAssembler),

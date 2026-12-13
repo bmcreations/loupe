@@ -56,6 +56,14 @@ func (s *Server) authed(next http.Handler) http.Handler {
 		// the page links to.
 		w.Header().Set("Referrer-Policy", "no-referrer")
 
+		// Through a share's listener: only that share's credentials, and
+		// before -no-auth, so a tunnel never carries the master token's
+		// authority even on a server that runs without one.
+		if share := r.Header.Get(HeaderShare); share != "" {
+			s.serveBound(w, r, share, next)
+			return
+		}
+
 		// -no-auth: every caller holds what the master token would give,
 		// pairing included.
 		if s.token == "" {
@@ -74,8 +82,9 @@ func (s *Server) authed(next http.Handler) http.Handler {
 		// A session sent as Bearer: a Handset install, a peer hub, a remote
 		// agent paired with `loupe pair -bearer`. It carries the master
 		// token's authority (the pairing spec's "Not in this spec": scopes).
+		// A scoped one (a share's) is held to its scope (share.go).
 		if sess := s.sessionFromBearer(r); sess != nil {
-			next.ServeHTTP(w, withCred(r, credential{method: credSession, session: sess}))
+			s.serveSession(w, r, sess, next)
 			return
 		}
 
@@ -97,8 +106,12 @@ func (s *Server) authed(next http.Handler) http.Handler {
 					forbidCrossOriginCookie(w, r)
 					return
 				}
-				s.refreshSessionCookie(w, r, sess.ID)
-				next.ServeHTTP(w, withCred(r, credential{method: credSession, session: sess}))
+				// A scoped cookie was set to end at the share's deadline
+				// and is never stretched.
+				if sess.Scope == nil {
+					s.refreshSessionCookie(w, r, sess.ID)
+				}
+				s.serveSession(w, r, sess, next)
 				return
 			}
 		}

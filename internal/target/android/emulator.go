@@ -254,6 +254,13 @@ func (e *Emulator) ensureBooted(ctx context.Context) (*Device, error) {
 		return e.Attach(d), nil
 	}
 
+	// Everything past here waits on a boot or starts one. A caller that asked
+	// for a running target only is refused under e.mu, so a stop between its
+	// own check and this lock cannot become a boot.
+	if target.RunningOnly(ctx) {
+		return nil, fmt.Errorf("%s: %w", e.cfg.AVD, target.ErrNotRunning)
+	}
+
 	// Still booting from an earlier Open that ran out of budget. Starting a
 	// second emulator for the same AVD would be refused, so wait on this one.
 	if e.proc != nil && !closed(e.exited) {

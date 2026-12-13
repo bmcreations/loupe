@@ -167,6 +167,9 @@ type Server struct {
 	// hostModel names this machine for GET /api/config (hostmodel.go). Nil
 	// leaves the field out.
 	hostModel func() string
+
+	// shares tracks scoped streams and share deadlines (share.go).
+	shares shareHub
 }
 
 // SetAAPT2 gives /api/install the aapt2 binary it reads package names with.
@@ -369,6 +372,8 @@ var routes = []route{
 	{"/api/pairings/", []string{http.MethodDelete}, (*Server).handlePairingItem, ""},
 	{"/api/sessions", []string{http.MethodGet, http.MethodDelete}, (*Server).handleSessions, ""},
 	{"/api/sessions/", []string{http.MethodDelete}, (*Server).handleSessionItem, ""},
+	{"/api/shares", []string{http.MethodGet, http.MethodPost}, (*Server).handleShares, ""},
+	{"/api/shares/", []string{http.MethodPost, http.MethodDelete}, (*Server).handleShareItem, ""},
 }
 
 // Route is one method+path pair Handler actually serves.
@@ -508,6 +513,16 @@ func (s *Server) handleTargets(w http.ResponseWriter, r *http.Request) {
 		rows = s.mgr.LocalTargets
 	}
 	targets := s.revyl.decorate(s.remote.decorate(s.slot.withCreation(rows(r.Context()))))
+	// A share sees its one target and nothing else.
+	if sc := credOf(r).scope(); sc != nil {
+		kept := targets[:0:0]
+		for _, t := range targets {
+			if t.ID == sc.Target {
+				kept = append(kept, t)
+			}
+		}
+		targets = kept
+	}
 	s.claims.decorate(targets)
 	ids := make([]string, 0, len(targets))
 	for _, t := range targets {
@@ -590,7 +605,11 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	}
 	s.trace.Record(attempt)
 
-	sess, err := s.mgr.Acquire(r.Context(), targetID)
+	// A share's setup is tracked until its stream is registered, so a revoke
+	// or the deadline cancels an open still in progress.
+	setup, setupDone := s.scopedSetup(r.Context(), credOf(r))
+	sess, err := s.acquireFor(setup, credOf(r), targetID)
+	setupDone()
 	if err != nil {
 		s.trace.Record(map[string]any{"kind": "ws-error", "stage": "acquire", "err": err.Error()})
 		if errors.Is(err, ErrJustShutDown) {
@@ -618,7 +637,7 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.recordPath("websocket", targetID, r.RemoteAddr)
-	s.serveViewerWith(targetID, sess, wsConn{c: conn}, session.ViewerOptions{Decodes: session.ParseDecode(r.URL.Query().Get("decode")), Local: isLoopbackAddr(r.RemoteAddr), Acks: r.URL.Query().Get("acks") == "1"})
+	s.serveViewerFor(credOf(r), targetID, sess, wsConn{c: conn}, session.ViewerOptions{Decodes: session.ParseDecode(r.URL.Query().Get("decode")), Local: isLoopbackAddr(r.RemoteAddr), Acks: r.URL.Query().Get("acks") == "1"})
 }
 
 // dispatch routes one decoded client message. Input errors are reported but

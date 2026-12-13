@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/bmcreations/loupe/internal/pairing"
 	"github.com/bmcreations/loupe/internal/session"
 	"github.com/quic-go/quic-go"
 )
@@ -76,10 +77,25 @@ func (s *Server) ServeQUIC(qc *quic.Conn) {
 	// The token is checked here rather than by the authed middleware, which
 	// this path never passes through. An empty server token is -no-auth. A
 	// paired device sends its lsn_ session, as it would as a Bearer.
-	if s.token != "" && !s.tokenMatches(open.Token) && s.sessionFromToken(open.Token) == nil {
-		s.trace.Record(map[string]any{"kind": "quic-error", "stage": "auth", "target": open.Target})
-		_ = qc.CloseWithError(quic.ApplicationErrorCode(session.QUICCloseUnauthorized), "unauthorized")
-		return
+	cred := credential{method: credMaster}
+	if s.token != "" && !s.tokenMatches(open.Token) {
+		sess := s.sessionFromToken(open.Token)
+		if sess == nil {
+			s.trace.Record(map[string]any{"kind": "quic-error", "stage": "auth", "target": open.Target})
+			_ = qc.CloseWithError(quic.ApplicationErrorCode(session.QUICCloseUnauthorized), "unauthorized")
+			return
+		}
+		cred = credential{method: credSession, session: sess}
+	}
+	// A share's token reaches its one target, and never lifts a shut-down
+	// target's guard: the checks serveScoped makes over HTTP.
+	if sc := cred.scope(); sc != nil {
+		if open.Target != sc.Target || !sc.Allows(pairing.PermView) {
+			s.trace.Record(map[string]any{"kind": "quic-error", "stage": "scope", "target": open.Target, "share": sc.Share})
+			_ = qc.CloseWithError(quic.ApplicationErrorCode(session.QUICCloseUnauthorized), errOutsideScope)
+			return
+		}
+		open.Start = false
 	}
 	if _, err := session.NegotiateProtocol(open.Proto); err != nil {
 		s.trace.Record(map[string]any{"kind": "quic-error", "stage": "protocol", "target": open.Target, "err": err.Error()})
@@ -93,7 +109,11 @@ func (s *Server) ServeQUIC(qc *quic.Conn) {
 	}
 	s.trace.Record(attempt)
 
-	sess, err := s.mgr.Acquire(qc.Context(), open.Target)
+	// A share's acquire is tracked until its stream is registered, so a
+	// revoke or the deadline cancels an open still in progress.
+	setup, setupDone := s.scopedSetup(qc.Context(), cred)
+	sess, err := s.acquireFor(setup, cred, open.Target)
+	setupDone()
 	if err != nil {
 		s.trace.Record(map[string]any{"kind": "quic-error", "stage": "acquire", "err": err.Error()})
 		if errors.Is(err, ErrJustShutDown) {
@@ -106,7 +126,7 @@ func (s *Server) ServeQUIC(qc *quic.Conn) {
 
 	s.trace.Record(map[string]any{"kind": "quic-open", "target": open.Target})
 	s.recordPath("quic", open.Target, qc.RemoteAddr().String())
-	s.serveViewerWith(open.Target, sess, c, session.ViewerOptions{Decodes: open.Decode, Acks: open.Acks, Local: isLoopbackAddr(qc.RemoteAddr().String())})
+	s.serveViewerFor(cred, open.Target, sess, c, session.ViewerOptions{Decodes: open.Decode, Acks: open.Acks, Local: isLoopbackAddr(qc.RemoteAddr().String())})
 }
 
 // qConn is the raw-QUIC transport. Frames go one per client-opened slot, with
