@@ -239,6 +239,10 @@ type pendingReq struct {
 	at time.Time
 }
 
+// errStreamNotSent marks an error from a stream that had already ended before
+// the request reached the wire, so the request can safely be sent another way.
+var errStreamNotSent = errors.New("request not sent")
+
 func newReqID() string {
 	var b [8]byte
 	_, _ = rand.Read(b[:])
@@ -386,7 +390,7 @@ func (s *iosStream) write(id, typ string, fields map[string]any) error {
 	closed := s.closed
 	s.mu.Unlock()
 	if closed {
-		return errors.New("limrun: iOS stream closed")
+		return fmt.Errorf("limrun: iOS stream closed: %w", errStreamNotSent)
 	}
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
@@ -405,7 +409,7 @@ func (s *iosStream) register(id string, p *pendingReq) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.dead {
-		return errors.New("limrun: iOS stream is closed")
+		return fmt.Errorf("limrun: iOS stream is closed: %w", errStreamNotSent)
 	}
 	if p.ch == nil && len(s.pending) >= maxPendingPosts {
 		cutoff := s.now().Add(-iosCallTimeout)
