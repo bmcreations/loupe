@@ -47,7 +47,12 @@ func newApksimTestEnv(t *testing.T, cliScenario string) *apksimTestEnv {
 	oldReserve, oldPS := apksimReservePort, apksimProcesses
 	apksimReservePort = func(context.Context, ADB) (int, error) { return apksimTestPort, nil }
 	apksimProcesses = func(context.Context) ([]process, error) { return nil, nil }
-	t.Cleanup(func() { apksimReservePort, apksimProcesses = oldReserve, oldPS })
+	t.Cleanup(func() {
+		// A simulator still running reads the process table as it is torn
+		// down, so it is stopped before the table goes back.
+		_ = e.rt.StopAll(context.Background())
+		apksimReservePort, apksimProcesses = oldReserve, oldPS
+	})
 
 	e.rt = NewApksimRuntime(ApksimRuntimeConfig{
 		Store:   e.store,

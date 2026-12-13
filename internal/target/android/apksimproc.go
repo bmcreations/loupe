@@ -250,10 +250,17 @@ type apksimRun struct {
 
 	grace time.Duration // apksimStopGrace when the run began
 
-	// stopMu guards stopping and stopCause: exitCause must see both or neither.
+	// stopMu guards stopping, stopCause, reapBy and engines: exitCause must
+	// see the first two or neither.
 	stopMu    sync.Mutex
 	stopping  bool
 	stopCause error
+	reapBy    time.Time // when a stop's grace ends, for adbd and the engine alike
+	engines   []int     // the engine pids the stop sent SIGTERM
+
+	// reapErr is why the detached engine could not be stopped. teardown writes
+	// it before it closes tornDown.
+	reapErr error
 
 	// Under ApksimProcess.mu.
 	listening bool
@@ -634,8 +641,9 @@ func (p *ApksimProcess) exitCause(run *apksimRun, waitErr error) error {
 }
 
 // teardown cleans up after a run, once: ends the stream and the control
-// connection, removes the ring, releases the port, clears the serial, and
-// tells OnExit. It runs after the process is gone, or before it started.
+// connection, stops the detached engine, removes the ring, releases the port,
+// clears the serial, and tells OnExit. It runs after the process is gone, or
+// before it started.
 func (p *ApksimProcess) teardown(run *apksimRun, cause error) {
 	run.once.Do(func() {
 		run.cancel()
@@ -651,6 +659,20 @@ func (p *ApksimProcess) teardown(run *apksimRun, cause error) {
 		}
 		if ctl != nil {
 			_ = ctl.Close()
+		}
+		// The run is still published here, so no boot of this simulator has
+		// started an engine that the reap could take for this run's.
+		if len(run.pids) > 0 {
+			run.stopMu.Lock()
+			termBy := run.reapBy
+			run.stopMu.Unlock()
+			if termBy.IsZero() { // adbd exited by itself
+				termBy = time.Now().Add(run.grace)
+			}
+			if err := p.reapEngine(termBy, run); err != nil {
+				run.reapErr = err
+				log.Printf("%v", err)
+			}
 		}
 		rctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		if err := p.rt.cfg.Video.RemoveRing(rctx, run.dir); err != nil {
@@ -696,18 +718,21 @@ func (p *ApksimProcess) signalRun(run *apksimRun, sig syscall.Signal) {
 	}
 }
 
-// stopRun sends SIGTERM, then SIGKILL after the run's grace, and returns once
-// the run is cleaned up.
-func (p *ApksimProcess) stopRun(run *apksimRun, cause error) {
+// stopRun sends adbd and the detached engine SIGTERM, then SIGKILL after the
+// run's grace, one grace for both, and returns once the run is cleaned up. It
+// returns the error of an engine that could not be stopped.
+func (p *ApksimProcess) stopRun(run *apksimRun, cause error) error {
 	run.stopMu.Lock()
 	if !run.stopping {
 		run.stopping, run.stopCause = true, cause
+		run.reapBy = time.Now().Add(run.grace)
 	}
 	run.stopMu.Unlock()
 	select {
 	case <-run.done:
 	default:
 		p.signalRun(run, syscall.SIGTERM)
+		p.signalEngine(run, syscall.SIGTERM)
 		select {
 		case <-run.done:
 		case <-time.After(run.grace):
@@ -716,6 +741,7 @@ func (p *ApksimProcess) stopRun(run *apksimRun, cause error) {
 		}
 	}
 	<-run.tornDown
+	return run.reapErr
 }
 
 // cancelBoot ends a Boot in progress with cause.
@@ -729,21 +755,24 @@ func (p *ApksimProcess) cancelBoot(cause error) {
 }
 
 // Stop stops the simulator if it runs, or is booting: SIGTERM, then SIGKILL after 5 s. The
-// helper ends, the port is released and the ring removed before it returns.
+// helper and the engine it started end, the port is released and the ring
+// removed before it returns. With no run it stops an engine left running with
+// no adbd. It fails when an engine is still running at the end.
 func (p *ApksimProcess) Stop(ctx context.Context) error {
 	p.cancelBoot(fmt.Errorf("apksim %s: stopped while booting", p.name))
 	p.opMu.Lock()
 	defer p.opMu.Unlock()
 	if run := p.current(); run != nil {
-		p.stopRun(run, nil)
+		return p.stopRun(run, nil)
 	}
-	return nil
+	return p.reapOrphan()
 }
 
 // Delete stops the simulator, adopting first an engine a previous loupe left
 // running, then removes its ring, file, instance directory and sandbox. An
-// engine for it that does not answer is left alone and Delete fails, so a
-// sandbox is never removed under a live engine.
+// adbd for it that does not answer is left alone and Delete fails, as it does
+// when the detached engine cannot be stopped, so a sandbox is never removed
+// under a live engine.
 func (p *ApksimProcess) Delete(ctx context.Context) error {
 	p.cancelBoot(fmt.Errorf("apksim %s: deleted while booting", p.name))
 	p.opMu.Lock()
@@ -754,7 +783,9 @@ func (p *ApksimProcess) Delete(ctx context.Context) error {
 		}
 	}
 	if run := p.current(); run != nil {
-		p.stopRun(run, nil)
+		if err := p.stopRun(run, nil); err != nil {
+			return err
+		}
 	}
 	store := p.rt.cfg.Store
 	if dir, err := filepath.EvalSymlinks(store.InstanceDir(p.name)); err == nil {
@@ -767,8 +798,9 @@ func (p *ApksimProcess) Delete(ctx context.Context) error {
 
 // Adopt takes over an engine a previous loupe started for this simulator: a
 // process with `--instance loupe-<name>` that answers ping on its socket. With
-// no such process it removes a stale socket and reports false. A process that
-// does not answer is an error and is left running.
+// no such process it stops a detached engine left without one, removes a stale
+// socket and reports false. A process that does not answer is an error and is
+// left running.
 func (p *ApksimProcess) Adopt(ctx context.Context) (bool, error) {
 	p.opMu.Lock()
 	defer p.opMu.Unlock()
@@ -784,10 +816,14 @@ func (p *ApksimProcess) adoptLocked(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("apksim %s: read the process table: %w", p.name, err)
 	}
-	instance := InstanceName(p.name)
+	instance, engineConfig := InstanceName(p.name), p.engineConfig()
 	var pids []int
 	port := 0
+	orphan := false
 	for _, pr := range ps {
+		if apksimEngineOf(pr.args, engineConfig) {
+			orphan = true
+		}
 		if !runsDroidsimAdbd(pr.args) || flagValue(pr.args, "--instance") != instance {
 			continue
 		}
@@ -798,6 +834,14 @@ func (p *ApksimProcess) adoptLocked(ctx context.Context) (bool, error) {
 	}
 	sock := cfg.Store.ControlSocket(p.name)
 	if len(pids) == 0 {
+		// The engine outlives adbd unless something stops it, and with adbd
+		// gone nothing can reach it. A boot beside it would start a second
+		// engine on the same sandbox.
+		if orphan {
+			if err := p.reapOrphan(); err != nil {
+				return false, err
+			}
+		}
 		if err := os.Remove(sock); err != nil && !errors.Is(err, os.ErrNotExist) {
 			log.Printf("apksim %s: remove stale socket: %v", p.name, err)
 		}
