@@ -106,8 +106,8 @@ An apksim simulator runs one Android 17 app natively on the Mac, with no
 emulator. It is off until you turn it on, with `-apksim` or the `apksim`
 setting, and then it needs an `android` CLI that lists the `apksim` command
 (`apksimSupported` in `GET /api/android/cli`; checked against CLI
-1.1.17205650). The engine pack is a separate download of about 277 MB, made
-the first time a simulator starts. Streaming needs two helpers, built with
+1.1.17205650). The engine pack is a separate download of about 280 MB, made
+the first time a simulator starts, and takes about 590 MB on disk. Streaming needs two helpers, built with
 `make apksim`; without them screenshots, input and the other agent calls
 still work, and the row carries `noVideo`. The stream is encoded by a helper
 that ships in this repo, so it needs no ffmpeg.

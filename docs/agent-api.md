@@ -1088,11 +1088,10 @@ launch with a package but no activity.
 A launch with an activity runs `am start -n <package>/<activity>`, so the
 result names the component and carries no pid.
 
-`GET /api/logcat` on an apksim simulator is a dump of the engine's log buffer,
-the last 20000 lines. `since`, `tag` and `text` apply on the host. `follow`,
-`pid`, `package`, `foreground` and `format=ndjson` answer 422 `notSupported`,
-not 501. The reply framing and line format were read from the engine's binary
-and have not yet run against a live simulator.
+`GET /api/logcat` on an apksim simulator is a dump of the engine's log buffer:
+the last 500 lines by default, at most 20000 with `lines`. `since`, `tag` and
+`text` apply on the host. `follow`, `pid`, `package`, `foreground` and
+`format=ndjson` answer 422 `notSupported`, not 501.
 
 `wm size` and `wm density` report 1080 × 2400 at 420 dpi on all six profiles
 (Android CLI `1.1.17205650`). The app-visible window, the screenshots and

@@ -221,7 +221,8 @@ Firebase account.
   modification time changes, and not repeated for 30s after an answer that
   never came. A CLI without the command answers false and is not asked again.
   `apksimPackInstalled` is true when `~/.android/cli/packs/<cli version>/apksim/`
-  exists. The pack is a separate download of about 277 MB, so it can be absent
+  exists. The pack is a separate download of about 280 MB (about 590 MB on
+  disk), so it can be absent
   with the command present. Both are false with no CLI. The `apksim` setting
   decides whether anything is offered; it also needs `apksimSupported`.
 - `POST` installs whatever is missing in the background and answers 202, or
@@ -369,8 +370,8 @@ before it claims one:
   its version: loupe runs `ANDROID_CLI_APKSIM=1 android --help` and looks for
   the `apksim` command (`apksimSupported` in `GET /api/android/cli`). It was
   checked against CLI `1.1.17205650`.
-- **Engine pack.** The pack is a separate download of about 277 MB. The CLI
-  fetches it the first time a simulator starts (stage `downloadingPack`), so
+- **Engine pack.** The pack is a separate download of about 280 MB, about
+  590 MB on disk. The CLI fetches it the first time a simulator starts (stage `downloadingPack`), so
   that first boot waits on the download, for up to 30 minutes. Later starts
   reuse it, and `apksimPackInstalled` in `GET /api/android/cli` says whether
   it is there.
@@ -395,12 +396,13 @@ So read a simulator's size from its screenshot or the app, not from `wm`.
   `activity` as well as the `package`. Loupe starts it with
   `am start -n <package>/<activity>`, so the result names the component and
   has no pid. A launch with only a package answers 501.
-- **Logcat.** `GET /api/logcat` returns a dump of the engine's log buffer, the
-  last 20000 lines, read over the engine's control connection. `since`, `tag`
-  and `text` filter on the host side. `follow`, `pid`, `package`,
-  `foreground` and the `ndjson` format answer 422 `notSupported`. This read
-  was written from the engine's binary and has not yet been run against a live
-  simulator.
+- **Logcat.** `GET /api/logcat` returns a dump of the engine's log buffer,
+  read over the engine's control connection: the last 500 lines by default,
+  at most 20000 with `lines`. `since`, `tag` and `text` filter on the host
+  side, and `text` is case-insensitive. `follow`, `pid`, `package`,
+  `foreground` and the `ndjson` format answer 422 `notSupported`. The dump
+  holds the app's own log lines, including those it logs at launch and on a
+  tap.
 - **Other 501s.** Long press, pinch, rotate, terminate, open URL, a modifier
   key, the clipboard and uninstall answer 501; see
   [apksim limitations](agent-api.md#apksim-limitations).
@@ -408,10 +410,13 @@ So read a simulator's size from its screenshot or the app, not from `wm`.
   with a stream or a call in flight is not shut down for being idle. This page
   makes no frame-rate or latency claim for the stream.
 - **Shutdown.** Shutting down a simulator sends SIGTERM, then SIGKILL after a
-  5 s grace. At Loupe `a9666ac7`, a simulator's detached `apksim_engine` was
-  still running after a shutdown answered 200 and a delete answered 204, so
-  check `ps` for a stray `apksim_engine` after deleting one. A shutdown of a
-  stopped simulator answers 422. There is no pause.
+  5 s grace, and also ends the detached `apksim_engine` and removes its
+  shared-memory file and video ring; nothing is left to clean up by hand.
+  A shutdown of a stopped simulator answers 422. There is no pause.
+- **Turning the setting off.** While a simulator is claimed and running,
+  setting `apksim` to false removes its row and claim, ends its engine and
+  processes, and keeps its files, so turning the setting on again lists it
+  stopped.
 
 ## Extensions on Firebase devices
 
