@@ -165,7 +165,7 @@ func TestEachAVDSignalNamesTheAVD(t *testing.T) {
 
 // An emulator process on another console port names a different serial.
 func TestAnAVDProcessOnAnotherPortDoesNotNameThisSerial(t *testing.T) {
-	withProcessTable(t, procs(qemuAarch64 + " -avd Pixel_9 -port 5554"))
+	withProcessTable(t, procs(qemuAarch64+" -avd Pixel_9 -port 5554"))
 	r := newFakeResolver()
 	got := resolveOne(t, r, emu("emulator-5560", "offline", "1"))
 	if got.Class != EmulatorPending || got.AVD != "" {
