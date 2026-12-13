@@ -84,9 +84,10 @@ for text that starts with a dash. A list field takes its flag once per item:
 extension that can serve it.
 
 `tap` takes a point, or names a node with `--text`, `--id` or `--desc`
-(plus `--contains`, `--index`, `--waitMs`) and leaves the point out. `--text`
-also finds a Flutter or React Native label on Android, which sits in `desc`;
-Tap by selector in [agent-api.md](agent-api.md) has the rule. Giving `x`
+(plus `--contains`, `--textOnly`, `--index`, `--waitMs`) and leaves the point
+out. `--text` also finds a Flutter or React Native label on Android, which
+sits in `desc`, unless `--textOnly` is set; Tap by selector in
+[agent-api.md](agent-api.md) has the rule. Giving `x`
 without `y` is still an error.
 
 `install` on a simulator or an iPhone takes the built `.app` directory and
