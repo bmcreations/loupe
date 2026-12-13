@@ -348,6 +348,12 @@ func main() {
 	if !pinned["simulatorShutdownSec"] {
 		*simShutSec = cfg.SimulatorShutdownSec
 	}
+	// The file passed Validate on its own; a flag pins one timer of the pair
+	// and can break it, so check the pair this process will run with.
+	if err := config.SimulatorIdle(*simPauseSec, *simShutSec); err != nil {
+		fmt.Fprintf(os.Stderr, "loupe: -simulator-pause and -simulator-shutdown with %s: %v\n", cfgPath, err)
+		os.Exit(2)
+	}
 	// Read at each boot, so a PUT reaches the next AVD this server starts.
 	var emuWindow atomic.Bool
 	emuWindow.Store(*emuWindowFlag)

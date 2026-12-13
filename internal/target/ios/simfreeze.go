@@ -193,8 +193,10 @@ func simctlInFlight(ps []proc, udid string) bool {
 type freezeState struct {
 	// holds counts calls and streams in flight; none freezes while > 0.
 	holds atomic.Int32
-	// stamped is when this process last touched .used, unix nanos.
+	// stamped is when this process last touched .used, unix nanos, stored
+	// only after the touch landed. stampMu makes one caller write.
 	stamped atomic.Int64
+	stampMu sync.Mutex
 	// onThaw runs once after the next thaw: work a passive path put off
 	// rather than wake the simulator for.
 	mu     sync.Mutex
@@ -261,41 +263,40 @@ func holdSim(udid string) func() {
 	var once sync.Once
 	return func() {
 		once.Do(func() {
-			stampUsed(udid, true)
+			stampUsed(udid)
 			f.holds.Add(-1)
 		})
 	}
 }
 
-// holdQuiet is hold without the stamp, for a read that should not count as
-// use, such as a boot-status poll.
-func holdQuiet(udid string) func() {
+// stampUsed touches udid's .used, at most once a second. A stamp skipped
+// for that limit leaves one under a second old, fresh to every idle check.
+func stampUsed(udid string) {
 	f := freezeOf(udid)
-	f.holds.Add(1)
-	var once sync.Once
-	return func() { once.Do(func() { f.holds.Add(-1) }) }
-}
-
-// stampUsed touches udid's .used, at most once a second unless force.
-func stampUsed(udid string, force bool) {
-	f := freezeOf(udid)
-	now := time.Now()
-	if last := f.stamped.Load(); !force && now.UnixNano()-last < int64(stampEvery) {
+	recent := func(now time.Time) bool { return now.UnixNano()-f.stamped.Load() < int64(stampEvery) }
+	if recent(time.Now()) {
 		return
 	}
-	f.stamped.Store(now.UnixNano())
-	touch(freezeFile(udid, ".used"), now)
+	f.stampMu.Lock()
+	defer f.stampMu.Unlock()
+	if now := time.Now(); !recent(now) && touch(freezeFile(udid, ".used"), now) {
+		f.stamped.Store(now.UnixNano())
+	}
 }
 
-func touch(path string, t time.Time) {
+// touch sets path's mtime to t, creating it if needed, and reports whether
+// it did.
+func touch(path string, t time.Time) bool {
 	if err := os.Chtimes(path, t, t); err == nil {
-		return
+		return true
 	}
 	_ = os.MkdirAll(filepath.Dir(path), 0o700)
-	if f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY, 0o600); err == nil {
-		f.Close()
-		_ = os.Chtimes(path, t, t)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		return false
 	}
+	f.Close()
+	return os.Chtimes(path, t, t) == nil
 }
 
 // freshFile reports whether path's mtime is less than d before now.
@@ -326,11 +327,37 @@ func wakeSim(ctx context.Context, udid string) error {
 	if udid == "" {
 		return nil
 	}
-	stampUsed(udid, false)
+	stampUsed(udid)
+	// An idle shutdown reserved before this stamp did not see it: wait for
+	// it to end rather than run into it. Its own shutdown call skips this.
+	if ctx.Value(stopKey{}) != udid && stopping(udid) {
+		unlock, err := lockFile(ctx, freezeFile(udid, ".stopping"), false, stopWait)
+		if err != nil {
+			return err
+		}
+		unlock()
+	}
 	if !Paused(udid) {
 		return nil
 	}
 	return thawSim(ctx, udid, "use", false)
+}
+
+// stopKey marks the context of an idle shutdown's own Stop.
+type stopKey struct{}
+
+// stopWait bounds a use's wait for an idle shutdown, as long as the idle
+// pass gives one.
+const stopWait = 45 * time.Second
+
+// stopping reports whether an idle shutdown, by any server, holds udid's
+// reservation (stopOnce).
+func stopping(udid string) bool {
+	unlock, ok := tryLockFile(freezeFile(udid, ".stopping"), false)
+	if ok {
+		unlock()
+	}
+	return !ok
 }
 
 // Wake stamps udid used and thaws it if frozen, as a call into it would.
@@ -456,6 +483,19 @@ func eligible(ps []proc, udid string) bool {
 	return ok && root.pid == r.Root
 }
 
+// bg counts the goroutines the freeze code starts off a listing or probe,
+// so a test can wait them out before its fakes go.
+var bg sync.WaitGroup
+
+// goBG runs f on its own goroutine, counted in bg.
+func goBG(f func()) {
+	bg.Add(1)
+	go func() {
+		defer bg.Done()
+		f()
+	}()
+}
+
 // setAwake starts the hold that keeps udid from refreezing.
 func setAwake(udid string) { touch(freezeFile(udid, ".awake"), time.Now()) }
 
@@ -526,7 +566,7 @@ func freezeOnce(ctx context.Context, udid string, c freezeChecks, waited time.Du
 		return false, err
 	}
 	defer unlock()
-	if exiting.Load() || Paused(udid) || freshFile(freezeFile(udid, ".awake"), c.idle, time.Now()) {
+	if exiting.Load() || Paused(udid) || stopping(udid) || freshFile(freezeFile(udid, ".awake"), c.idle, time.Now()) {
 		return false, nil
 	}
 	f := freezeOf(udid)
@@ -792,12 +832,17 @@ func holdBoots(ctx context.Context) (func(), error) {
 // tryFreezeBoots takes the boot hold alone without waiting; ok false means a
 // boot is in progress.
 func tryFreezeBoots() (func(), bool) {
-	path := filepath.Join(freezeDir(), "boot.lock")
+	return tryLockFile(filepath.Join(freezeDir(), "boot.lock"), true)
+}
+
+// tryLockFile takes path's flock, exclusive or shared, without waiting.
+func tryLockFile(path string, exclusive bool) (func(), bool) {
+	_ = os.MkdirAll(filepath.Dir(path), 0o700)
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return nil, false
 	}
-	if ok, _ := tryFlock(f, true); !ok {
+	if ok, _ := tryFlock(f, exclusive); !ok {
 		f.Close()
 		return nil, false
 	}
@@ -904,7 +949,7 @@ func forget(ctx context.Context, udid string, deletedBy time.Time) {
 	}
 	if _, running := simRoot(ps, udid); running {
 		if Paused(udid) {
-			go func() { _ = thawSim(ctx, udid, "not-booted", false) }()
+			goBG(func() { _ = thawSim(ctx, udid, "not-booted", false) })
 		}
 		return
 	}
@@ -951,7 +996,7 @@ func (s *Simulator) Paused() bool { return Paused(s.UDID()) }
 
 // MarkUsed stamps the simulator used now, for every server to see. The idle
 // pass calls it for each simulator with a viewer or a claim.
-func (s *Simulator) MarkUsed() { stampUsed(s.UDID(), false) }
+func (s *Simulator) MarkUsed() { stampUsed(s.UDID()) }
 
 // FreezeIfIdle freezes the simulator when nothing has used it for idle and
 // nothing holds it, and reports whether it did. Only a simulator a loupe
@@ -984,26 +1029,51 @@ func (s *Simulator) stopOnce(ctx context.Context, c freezeChecks, waited time.Du
 	if err != nil {
 		return false, err
 	}
-	root, idleSec, ok, err := idleChecks(ctx, udid, c)
-	if ok && err == nil && Paused(udid) {
-		// Thawed under the same lock, so nothing freezes it again before
-		// the shutdown, which would hang on a frozen simulator.
-		if _, _, err = contTree(ctx, udid, root.pid); err == nil {
-			os.Remove(freezeFile(udid, ".frozen"))
-		}
-	}
+	release, idleSec, ok, err := reserveStop(ctx, udid, c)
 	unlock()
 	if !ok || err != nil {
 		return false, err
 	}
+	defer release()
 	started := time.Now()
-	err = s.Stop(ctx)
+	err = s.Stop(context.WithValue(ctx, stopKey{}, udid))
 	rec := map[string]any{"action": "shutdown", "target": s.ID(), "tookMs": time.Since(started).Milliseconds(), "idleSec": idleSec}
 	if err != nil {
 		rec["error"] = err.Error()
 	}
 	traceFreeze(withWait(rec, waited))
 	return err == nil, err
+}
+
+// reserveStop decides an idle shutdown of udid under its lock and reserves
+// it: until release runs, no server freezes udid and a use waits (wakeSim).
+// A frozen udid is thawed first, since a shutdown hangs on a stopped tree.
+// The hub read and the thaw take time, so the use, hold and caller checks
+// run again once the reservation is held; a use after that waits for it.
+func reserveStop(ctx context.Context, udid string, c freezeChecks) (release func(), idleSec int, ok bool, err error) {
+	root, idleSec, ok, err := idleChecks(ctx, udid, c)
+	if !ok || err != nil {
+		return nil, 0, false, err
+	}
+	release, ok = tryLockFile(freezeFile(udid, ".stopping"), true)
+	if !ok {
+		return nil, 0, false, nil
+	}
+	if Paused(udid) {
+		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), thawWithin)
+		_, stale, err := contTree(rctx, udid, root.pid)
+		cancel()
+		if err != nil || stale {
+			release()
+			return nil, 0, false, err
+		}
+		os.Remove(freezeFile(udid, ".frozen"))
+	}
+	if freezeOf(udid).holds.Load() > 0 || freshFile(freezeFile(udid, ".used"), c.idle, time.Now()) || c.still != nil && !c.still() {
+		release()
+		return nil, 0, false, nil
+	}
+	return release, idleSec, true, nil
 }
 
 // bootBusy reports whether a boot is running or a caller's wait on one ran
@@ -1030,7 +1100,7 @@ func (s *Simulator) idleRules(idle time.Duration, still func() bool) freezeCheck
 		if s.input().viaHub.Load() {
 			return false, nil
 		}
-		out, err := simctlPeek(ctx, udid, "spawn", udid, "notifyutil", "-g", hubFlag)
+		out, err := simctlHubFlag(ctx, udid)
 		if err != nil {
 			return false, err
 		}

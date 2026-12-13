@@ -309,10 +309,11 @@ func (s *Simulator) outsideBootOrShutdown(prev, state string, was, b bool, in *s
 	case (state == "Booting" && prev != "Booting") || (!was && b):
 		in.closeBefore(in.invalidate())
 		if AnyFrozen() {
-			go ThawAll(context.Background(), "outside-boot")
+			goBG(func() { _, _ = ThawAll(context.Background(), "outside-boot") })
 		}
-	case was && !b, (state == "Shutting Down") != (prev == "Shutting Down"):
-		go Forget(context.Background(), udid)
+	case was && !b, (state == "Shutting Down") != (prev == "Shutting Down"),
+		!b && state != "Booting" && Paused(udid): // a thaw that failed, again
+		goBG(func() { Forget(context.Background(), udid) })
 	}
 }
 

@@ -115,12 +115,16 @@ func simctlListSeam(ctx context.Context, args ...string) ([]byte, error) {
 	return simctl(ctx, append([]string{"list"}, args...)...)
 }
 
-// simctlPeek runs simctl through the simctl seam without waking or stamping
-// a use: for a read that must not count as one, such as the Device Hub check
-// before a freeze or a boot-status poll. On a frozen simulator it would
-// hang, so the caller checks Paused first.
-func simctlPeek(ctx context.Context, udid string, args ...string) ([]byte, error) {
-	return simctl(ctx, args...)
+// simctlBootStatus and simctlHubFlag are the two reads that run through the
+// simctl seam without waking or stamping a use: a boot-status poll, and the
+// Device Hub check before a freeze. On a frozen simulator either would hang,
+// so the caller holds the simulator's lock and checks Paused first.
+func simctlBootStatus(ctx context.Context, udid string) ([]byte, error) {
+	return simctl(ctx, "bootstatus", udid)
+}
+
+func simctlHubFlag(ctx context.Context, udid string) ([]byte, error) {
+	return simctl(ctx, "spawn", udid, "notifyutil", "-g", hubFlag)
 }
 
 // simctlNaming reports whether a process command line is a simctl command

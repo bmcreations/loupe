@@ -256,10 +256,12 @@ func TestSimctlDoorWakeError(t *testing.T) {
 	}
 	// The peek door runs without waking: the hub check and boot-status
 	// read must not count as a use.
-	if out, err := simctlPeek(ctx, "peek", "spawn", "peek", "notifyutil"); err != nil || strings.TrimSpace(string(out)) != "listed" || woke != "" {
-		t.Errorf("simctlPeek with wake failing: %q, %v, woke %q", out, err, woke)
+	for name, peek := range map[string]func(context.Context, string) ([]byte, error){"simctlBootStatus": simctlBootStatus, "simctlHubFlag": simctlHubFlag} {
+		if out, err := peek(ctx, "peek"); err != nil || strings.TrimSpace(string(out)) != "listed" || woke != "" {
+			t.Errorf("%s with wake failing: %q, %v, woke %q", name, out, err, woke)
+		}
 	}
-	if raw, _ := os.ReadFile(runs); string(raw) != "simctl list -j devices\nsimctl list -j devices\nsimctl spawn peek notifyutil\n" {
+	if raw, _ := os.ReadFile(runs); !strings.HasPrefix(string(raw), "simctl list -j devices\nsimctl list -j devices\n") || !strings.Contains(string(raw), "simctl bootstatus peek\n") || !strings.Contains(string(raw), "simctl spawn peek notifyutil -g "+hubFlag+"\n") {
 		t.Errorf("xcrun runs: %q", raw)
 	}
 }

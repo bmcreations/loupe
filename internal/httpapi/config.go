@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"encoding/json"
 	"io"
 	"net/http"
 	"sync"
@@ -202,6 +203,12 @@ func (s *ConfigStore) put(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: err.Error()})
 		return
 	}
+	inForce := s.inForce(next)
+	if err := config.SimulatorIdle(inForce.SimulatorPauseSec, inForce.SimulatorShutdownSec); err != nil {
+		s.mu.Unlock()
+		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: "with the flags in force: " + err.Error()})
+		return
+	}
 	if err := config.Save(s.path, next); err != nil {
 		s.mu.Unlock()
 		writeJSON(w, http.StatusInternalServerError, ErrorResponse{Error: "save: " + err.Error()})
@@ -210,7 +217,7 @@ func (s *ConfigStore) put(w http.ResponseWriter, r *http.Request) {
 	s.cur = next
 	s.mu.Unlock()
 
-	s.apply(next)
+	s.apply(inForce)
 
 	applies := map[string]config.Apply{}
 	for _, f := range config.Fields() {
@@ -238,6 +245,27 @@ func (s *ConfigStore) put(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+// inForce is c with each flag-pinned field set to the flag's value, which is
+// what the process runs with whatever the file says.
+func (s *ConfigStore) inForce(c config.Config) config.Config {
+	if len(s.pinned) == 0 {
+		return c
+	}
+	m, flags := c.Values(), s.startup.Values()
+	for name := range s.pinned {
+		if v, ok := flags[name]; ok {
+			m[name] = v
+		}
+	}
+	// A fresh value, not a copy of c: decoding into a copy would write
+	// through any pointer field it shares with c.
+	var out config.Config
+	if b, err := json.Marshal(m); err != nil || json.Unmarshal(b, &out) != nil {
+		return c
+	}
+	return out
 }
 
 // SetConfig attaches a settings store. Without one, /api/config answers 404

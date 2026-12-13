@@ -206,14 +206,8 @@ func (c Config) Validate() error {
 	if c.EmulatorShutdownSec != 0 && (c.EmulatorShutdownSec < 30 || c.EmulatorShutdownSec > 86_400) {
 		return fmt.Errorf("emulatorShutdownSec %d: want 0 for never, or 30 to 86400", c.EmulatorShutdownSec)
 	}
-	if c.SimulatorPauseSec != 0 && (c.SimulatorPauseSec < 60 || c.SimulatorPauseSec > 86_400) {
-		return fmt.Errorf("simulatorPauseSec %d: want 0 for never, or 60 to 86400", c.SimulatorPauseSec)
-	}
-	if c.SimulatorShutdownSec != 0 && (c.SimulatorShutdownSec < 60 || c.SimulatorShutdownSec > 86_400) {
-		return fmt.Errorf("simulatorShutdownSec %d: want 0 for never, or 60 to 86400", c.SimulatorShutdownSec)
-	}
-	if c.SimulatorPauseSec != 0 && c.SimulatorShutdownSec != 0 && c.SimulatorShutdownSec <= c.SimulatorPauseSec {
-		return fmt.Errorf("simulatorShutdownSec %d: want more than simulatorPauseSec %d", c.SimulatorShutdownSec, c.SimulatorPauseSec)
+	if err := SimulatorIdle(c.SimulatorPauseSec, c.SimulatorShutdownSec); err != nil {
+		return err
 	}
 	if c.Addr == "" {
 		return fmt.Errorf("addr: must not be empty")
@@ -416,4 +410,20 @@ func FieldForFlag(flag string) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+// SimulatorIdle checks the simulator freeze and shutdown timers as a pair.
+// The server runs with the pair in force, flags included, so the caller
+// passes those values, not only the file's.
+func SimulatorIdle(pause, shut int) error {
+	if pause != 0 && (pause < 60 || pause > 86_400) {
+		return fmt.Errorf("simulatorPauseSec %d: want 0 for never, or 60 to 86400", pause)
+	}
+	if shut != 0 && (shut < 60 || shut > 86_400) {
+		return fmt.Errorf("simulatorShutdownSec %d: want 0 for never, or 60 to 86400", shut)
+	}
+	if pause != 0 && shut != 0 && shut <= pause {
+		return fmt.Errorf("simulatorShutdownSec %d: want more than simulatorPauseSec %d", shut, pause)
+	}
+	return nil
 }

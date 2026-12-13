@@ -14,8 +14,9 @@ import (
 	"github.com/bmcreations/loupe/internal/target/ios"
 )
 
-// psCalls is the file the fake ps appends a line to on each run.
-var psCalls string
+// psCalls is the file the fake ps appends a line to on each run; while
+// psFail exists, the fake ps fails.
+var psCalls, psFail string
 
 // TestMain keeps the freeze code off the real machine: its shared directory
 // is a temporary one, and `ps` is a script that lists no process, so a pass
@@ -30,8 +31,8 @@ func TestMain(m *testing.M) {
 	if err := os.MkdirAll(bin, 0o755); err != nil {
 		panic(err)
 	}
-	psCalls = filepath.Join(dir, "ps-calls")
-	script := "#!/bin/sh\necho ps >> \"" + psCalls + "\"\n"
+	psCalls, psFail = filepath.Join(dir, "ps-calls"), filepath.Join(dir, "ps-fail")
+	script := "#!/bin/sh\necho ps >> \"" + psCalls + "\"\n[ -e \"" + psFail + "\" ] && exit 1\nexit 0\n"
 	if err := os.WriteFile(filepath.Join(bin, "ps"), []byte(script), 0o755); err != nil {
 		panic(err)
 	}
@@ -145,6 +146,52 @@ func TestAClaimThawsAFrozenSimulator(t *testing.T) {
 	}
 	if d, ok := sim.IdleFor(time.Now()); !ok || d > time.Minute {
 		t.Errorf("idle %v ok=%v after the claim, want just stamped", d, ok)
+	}
+}
+
+// A claim on a simulator that will not thaw answers 502, and a claim the
+// call made goes with it, so nothing holds a device that cannot answer. A
+// renewal keeps the claim the caller already had.
+func TestAClaimThatCannotThawAnswers502(t *testing.T) {
+	m := NewManager(target.Options{})
+	sim := bootedSim(t, m, "SIM-STUCK")
+	s := &Server{mgr: m, claims: newClaimBook(nil)}
+	hdr := map[string]string{HeaderAgent: "claude", HeaderSession: "s1"}
+	marker := freezeFile(t, "SIM-STUCK", ".frozen")
+	stuck := func(on bool) {
+		t.Helper()
+		if !on {
+			os.Remove(psFail)
+			os.Remove(marker)
+			return
+		}
+		for _, f := range []string{psFail, marker} {
+			if err := os.WriteFile(f, []byte(`{"root":1}`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	t.Cleanup(func() { stuck(false) })
+
+	stuck(true)
+	rec := claimReq(s, http.MethodPost, "target="+sim.ID(), "", hdr)
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("new claim on a stuck simulator: %d %s, want 502", rec.Code, rec.Body.String())
+	}
+	if _, _, held := s.claims.holderOf(sim.ID()); held {
+		t.Error("a failed claim left its lease")
+	}
+
+	stuck(false)
+	if rec := claimReq(s, http.MethodPost, "target="+sim.ID(), "", hdr); rec.Code != http.StatusOK {
+		t.Fatalf("claim: %d %s", rec.Code, rec.Body.String())
+	}
+	stuck(true)
+	if rec := claimReq(s, http.MethodPost, "target="+sim.ID(), "", hdr); rec.Code != http.StatusBadGateway {
+		t.Fatalf("renewal on a stuck simulator: %d %s, want 502", rec.Code, rec.Body.String())
+	}
+	if agent, _, held := s.claims.holderOf(sim.ID()); !held || agent != "claude" {
+		t.Error("a failed renewal dropped the caller's claim")
 	}
 }
 

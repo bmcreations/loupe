@@ -366,3 +366,18 @@ func TestSimulatorPauseShipsOff(t *testing.T) {
 		t.Errorf("defaults pause %d shutdown %d, want 0 and 0", c.SimulatorPauseSec, c.SimulatorShutdownSec)
 	}
 }
+
+func TestSimulatorIdlePair(t *testing.T) {
+	for _, tc := range []struct {
+		pause, shut int
+		ok          bool
+	}{
+		{0, 0, true}, {300, 0, true}, {0, 120, true}, {300, 600, true},
+		{300, 120, false}, {300, 300, false}, {30, 0, false}, {0, 90_000, false},
+	} {
+		err := SimulatorIdle(tc.pause, tc.shut)
+		if (err == nil) != tc.ok {
+			t.Errorf("SimulatorIdle(%d, %d) = %v, want ok %v", tc.pause, tc.shut, err, tc.ok)
+		}
+	}
+}

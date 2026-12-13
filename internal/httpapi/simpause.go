@@ -35,14 +35,16 @@ func (m *Manager) SetHandsOff(f func(id string) bool) {
 }
 
 // WakeSimulator thaws the simulator behind id if it is frozen and restarts
-// its idle clock. It does nothing for any other target.
-func (m *Manager) WakeSimulator(ctx context.Context, id string) {
+// its idle clock, failing with ios.ErrNotThawed when it stays stopped. It
+// does nothing for any other target.
+func (m *Manager) WakeSimulator(ctx context.Context, id string) error {
 	m.mu.Lock()
 	sim, ok := m.targets[id].(*ios.Simulator)
 	m.mu.Unlock()
-	if ok {
-		_ = ios.Wake(ctx, sim.UDID())
+	if !ok {
+		return nil
 	}
+	return ios.Wake(ctx, sim.UDID())
 }
 
 // freezeSim and stopSim are the pass's two actions, replaced in tests so

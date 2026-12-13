@@ -172,7 +172,7 @@ func TestAChangeDuringTheWaitCancelsTheFreeze(t *testing.T) {
 		setListingWait(t, 2*time.Second)
 		end := beginListing(allDevices)
 		time.AfterFunc(40*time.Millisecond, func() {
-			stampUsed(udidA, true)
+			stampUsed(udidA)
 			end()
 		})
 		if froze, _ := freezeIfIdle(context.Background(), udidA, minute); froze {

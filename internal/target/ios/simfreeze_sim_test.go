@@ -182,6 +182,73 @@ func TestStopIfIdleThawsBeforeTheShutdown(t *testing.T) {
 	}
 }
 
+// A use or a claim that lands while the idle shutdown reads Device Hub's
+// flag stops the shutdown: the checks run again once it is reserved.
+func TestUseDuringIdleStopChecksCancelsIt(t *testing.T) {
+	for name, act := range map[string]func(claimed *atomic.Bool){
+		"use":   func(*atomic.Bool) { stampUsed(udidA) },
+		"claim": func(c *atomic.Bool) { c.Store(true) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			newFakeProcs(t, twoSims()...)
+			a := answerSimctl(t, udidA, "0")
+			readyToFreeze(t, udidA, 100)
+			var claimed atomic.Bool
+			a.onCall = func(args []string) {
+				if args[0] == "spawn" {
+					act(&claimed)
+				}
+			}
+			still := func() bool { return !claimed.Load() }
+			if stopped, err := bootedSimulator(udidA).StopIfIdle(context.Background(), time.Minute, still); stopped || err != nil {
+				t.Fatalf("StopIfIdle = %v, %v after a %s during its checks", stopped, err, name)
+			}
+			if n := a.called("shutdown"); n != 0 {
+				t.Fatalf("shut down %d times after a %s during the checks", n, name)
+			}
+		})
+	}
+}
+
+// A use that comes once the idle shutdown is reserved waits for it to end
+// instead of running into it, and no freeze lands on the stopping simulator.
+func TestUseWaitsOutAnIdleStop(t *testing.T) {
+	newFakeProcs(t, twoSims()...)
+	a := answerSimctl(t, udidA, "0")
+	readyToFreeze(t, udidA, 100)
+	inStop, finish := make(chan struct{}), make(chan struct{})
+	a.onCall = func(args []string) {
+		if args[0] == "shutdown" {
+			close(inStop)
+			<-finish
+		}
+	}
+	stopped := make(chan error, 1)
+	go func() {
+		_, err := bootedSimulator(udidA).StopIfIdle(context.Background(), time.Minute, nil)
+		stopped <- err
+	}()
+	<-inStop
+	touch(freezeFile(udidA, ".used"), time.Now().Add(-time.Hour))
+	if froze, _ := freezeIfIdle(context.Background(), udidA, minute); froze {
+		t.Error("froze a simulator while it shut down")
+	}
+	woke := make(chan error, 1)
+	go func() { woke <- Wake(context.Background(), udidA) }()
+	select {
+	case err := <-woke:
+		t.Fatalf("a use ran during the idle shutdown (%v)", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(finish)
+	if err := <-stopped; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-woke; err != nil {
+		t.Fatalf("the use after the shutdown: %v", err)
+	}
+}
+
 func TestBootStatusOnAFrozenSimulatorStaysQuiet(t *testing.T) {
 	newFakeProcs(t, twoSims()...)
 	readyToFreeze(t, udidA, 100)
@@ -562,11 +629,14 @@ func TestNoFreezeDuringABoot(t *testing.T) {
 	readyToFreeze(t, udidA, 100)
 	s, f := bootSim(t, udidB, "Shutdown")
 	var froze atomic.Bool
-	f.hook = func(verb string) {
-		if verb == "bootstatus" {
+	// Only the boot's own wait: the fake simctl is shared, so a bootstatus
+	// from anything else must not freeze A behind the check below.
+	f.ctxHook = func(_ context.Context, args []string) error {
+		if strings.Join(args, " ") == "bootstatus "+udidB+" -b" {
 			ok, _ := freezeIfIdle(context.Background(), udidA, minute)
 			froze.Store(ok)
 		}
+		return nil
 	}
 	if err := s.Boot(t.Context()); err != nil {
 		t.Fatal(err)
@@ -575,7 +645,7 @@ func TestNoFreezeDuringABoot(t *testing.T) {
 		t.Fatalf("froze %v, marker %v, signals %v during a boot", froze.Load(), Paused(udidA), procs.signalled())
 	}
 	if froze, err := freezeIfIdle(context.Background(), udidA, minute); !froze || err != nil {
-		t.Fatalf("freeze after the boot = %v, %v", froze, err)
+		t.Fatalf("freeze after the boot = %v, %v (paused %v, simctl calls %q)", froze, err, Paused(udidA), f.all())
 	}
 }
 
@@ -592,5 +662,35 @@ func TestBootFailsWhenAFrozenSimulatorStaysStopped(t *testing.T) {
 	}
 	if n := f.count("boot"); n != 0 {
 		t.Fatalf("simctl boot ran %d times beside a frozen simulator", n)
+	}
+}
+
+// A status read holds the simulator's lock from the marker check through
+// bootstatus, so another server cannot freeze it in between and leave
+// bootstatus hanging on a stopped tree.
+func TestBootStatusHoldsOffAFreezeOnAnotherServer(t *testing.T) {
+	newFakeProcs(t, twoSims()...)
+	readyToFreeze(t, udidA, 100)
+	a := answerSimctl(t, udidA, "0")
+	var froze atomic.Bool
+	a.onCall = func(args []string) {
+		if args[0] != "bootstatus" {
+			return
+		}
+		// Another server sees none of this one's holds.
+		f := freezeOf(udidA)
+		held := f.holds.Swap(0)
+		defer f.holds.Add(held)
+		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		defer cancel()
+		ok, _ := freezeIfIdle(ctx, udidA, minute)
+		froze.Store(ok)
+	}
+	st := bootedSimulator(udidA).BootStatus(context.Background())
+	if froze.Load() || Paused(udidA) {
+		t.Fatalf("froze during the status read (status %+v)", st)
+	}
+	if st.State != "up" {
+		t.Errorf("BootStatus = %+v, want up", st)
 	}
 }

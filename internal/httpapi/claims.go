@@ -1390,6 +1390,12 @@ func (b *claimBook) held(id string) bool {
 	return b.claims[id] != nil
 }
 
+// heldBy reports whether agent and session hold id's claim now.
+func (b *claimBook) heldBy(id, agent, session string) bool {
+	a, sess, ok := b.holderOf(id)
+	return ok && callerKey(a, sess) == callerKey(agent, session)
+}
+
 // holderOf returns who holds id's claim, or ok false when nobody does.
 func (b *claimBook) holderOf(id string) (agent, session string, ok bool) {
 	b.mu.Lock()
@@ -1556,6 +1562,7 @@ func (s *Server) handleClaims(w http.ResponseWriter, r *http.Request) {
 		s.waitForClaim(w, r, id, agent, session, req.Link, wait)
 		return
 	}
+	fresh := !s.claims.heldBy(id, agent, session)
 	got, holder, err := s.claims.take(id, agent, session, req.Link)
 	if errors.Is(err, errTargetStopping) {
 		s.claimStopping(w, r, id, agent, session)
@@ -1568,7 +1575,7 @@ func (s *Server) handleClaims(w http.ResponseWriter, r *http.Request) {
 		s.claimRefused(w, r, id, agent, session, holder, "")
 		return
 	}
-	s.claimTaken(w, r, id, got)
+	s.claimTaken(w, r, id, got, fresh)
 }
 
 // waitForClaim is POST /api/claims?wait=: the claim now, or once its holder's
@@ -1580,6 +1587,7 @@ func (s *Server) waitForClaim(w http.ResponseWriter, r *http.Request, id, agent,
 		})
 		return
 	}
+	fresh := !s.claims.heldBy(id, agent, session)
 	got, holder, reason, err := s.claims.wait(r.Context(), id, agent, session, link, wait)
 	if errors.Is(err, errTargetStopping) {
 		s.claimStopping(w, r, id, agent, session)
@@ -1589,7 +1597,7 @@ func (s *Server) waitForClaim(w http.ResponseWriter, r *http.Request, id, agent,
 		return
 	}
 	if got != nil {
-		s.claimTaken(w, r, id, got)
+		s.claimTaken(w, r, id, got, fresh)
 		return
 	}
 	switch reason {
@@ -1635,8 +1643,10 @@ func (s *Server) claimRefused(w http.ResponseWriter, r *http.Request, id, agent,
 	})
 }
 
-// claimTaken answers a claim taken or renewed with its 200.
-func (s *Server) claimTaken(w http.ResponseWriter, r *http.Request, id string, got *ClaimInfo) {
+// claimTaken answers a claim taken or renewed with its 200, or with 502
+// when the simulator behind it stays frozen; a claim fresh from this call
+// then ends, and a renewed one stays the caller's.
+func (s *Server) claimTaken(w http.ResponseWriter, r *http.Request, id string, got *ClaimInfo, fresh bool) {
 	// A claim keeps the emulator out of the idle pause (see pauseIdle), so one
 	// the clock paused before the claim is resumed now: raw `adb install` on
 	// a paused VM hangs. Best effort; the pause pass never starts on a claimed
@@ -1644,7 +1654,13 @@ func (s *Server) claimTaken(w http.ResponseWriter, r *http.Request, id string, g
 	s.mgr.WakeEmulator(r.Context(), id)
 	// The same for a frozen simulator, and its idle clock restarts: an
 	// agent's raw simctl call does not pass through loupe's thaw.
-	s.mgr.WakeSimulator(r.Context(), id)
+	if err := s.mgr.WakeSimulator(r.Context(), id); err != nil {
+		if fresh {
+			_, _, _, _ = s.claims.release(id, got.Agent, got.Session, false)
+		}
+		writeJSON(w, http.StatusBadGateway, ErrorResponse{Error: fmt.Sprintf("claim %s: %v", id, err)})
+		return
+	}
 	// A claim that lapsed before this one left its settings to put back.
 	s.settleSettings(id)
 	if sess, ok := s.mgr.Session(id); ok {

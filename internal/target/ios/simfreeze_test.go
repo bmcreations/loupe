@@ -61,6 +61,9 @@ func newFakeProcs(t *testing.T, procs ...proc) *fakeProcs {
 		psTable, signalPID, pidAlive = oldPS, oldSig, oldAlive
 		simctl, simLaunchctl = oldSimctl, oldLaunchctl
 	})
+	// Runs first: a thaw or forget a listing started must not outlive the
+	// fakes and reach the real ps or freeze directory.
+	t.Cleanup(bg.Wait)
 	simctl = func(context.Context, ...string) ([]byte, error) { return nil, nil }
 	simLaunchctl = func(context.Context, string, ...string) ([]byte, error) { return nil, nil }
 	psTable = func(ctx context.Context) ([]proc, error) {
@@ -294,8 +297,8 @@ func TestUseBetweenCheckAndMarkerAbortsFreeze(t *testing.T) {
 		name string
 		use  func()
 	}{
-		{"stamp", func() { stampUsed(udidA, true) }},
-		{"hold", func() { holdQuiet(udidA) }},
+		{"stamp", func() { stampUsed(udidA) }},
+		{"hold", func() { freezeOf(udidA).holds.Add(1) }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFakeProcs(t, twoSims()...)
@@ -406,7 +409,7 @@ func TestFreezeBlockedByProcessTable(t *testing.T) {
 func TestFreezeWaitsForIdleAndHolds(t *testing.T) {
 	newFakeProcs(t, twoSims()...)
 	readyToFreeze(t, udidA, 100)
-	stampUsed(udidA, true)
+	stampUsed(udidA)
 	if froze, _ := freezeIfIdle(context.Background(), udidA, minute); froze {
 		t.Fatal("froze a simulator used just now")
 	}
@@ -421,13 +424,6 @@ func TestFreezeWaitsForIdleAndHolds(t *testing.T) {
 		t.Fatal("froze right after a hold ended: release must stamp a use")
 	}
 
-	readyToFreeze(t, udidA, 100)
-	quiet := holdQuiet(udidA)
-	if froze, _ := freezeIfIdle(context.Background(), udidA, minute); froze {
-		t.Fatal("froze under a quiet hold")
-	}
-	quiet()
-	mustFreeze(t, udidA, minute) // a quiet hold leaves no stamp
 }
 
 func TestListingBlocksFreeze(t *testing.T) {
@@ -775,6 +771,36 @@ func TestOutsideShutdownThawsThenForgets(t *testing.T) {
 	}
 }
 
+// A probe that finds a frozen simulator shutting down thaws it, though the
+// listings after it see no edge, and each such listing retries a thaw that
+// failed.
+func TestProbedShutdownThawsAndListingsRetry(t *testing.T) {
+	f := newFakeProcs(t, twoSims()...)
+	readyToFreeze(t, udidA, 100)
+	mustFreeze(t, udidA, minute)
+	s := NewSimulator(SimInfo{UDID: udidA, Name: "a", State: "Booted"}, "")
+	f.mu.Lock()
+	f.deaf[sent{100, sigCont}] = true
+	f.mu.Unlock()
+	s.mu.Lock()
+	gen := s.gen
+	s.mu.Unlock()
+	if !s.applyState("Shutting Down", gen, time.Now(), 0) {
+		t.Fatal("probe not applied")
+	}
+	waitFor(t, "a thaw attempt", func() bool { return slices.Contains(f.signalled(), sent{100, sigCont}) })
+	unlock, err := lockSim(context.Background(), udidA) // waits out the attempt
+	if err != nil {
+		t.Fatal(err)
+	}
+	unlock()
+	f.mu.Lock()
+	delete(f.deaf, sent{100, sigCont})
+	f.mu.Unlock()
+	s.UpdateListed(SimInfo{UDID: udidA, Name: "a", State: "Shutting Down"}, time.Now())
+	waitFor(t, "the retry to thaw", func() bool { return !Paused(udidA) && f.stat(100) == "S" })
+}
+
 // A thaw that fails leaves the marker, so a later call tries again and the
 // tree is not taken for awake.
 func TestForgetKeepsTheMarkerWhenTheThawFails(t *testing.T) {
@@ -845,7 +871,7 @@ func TestForgetDeletedKeepsStampsNewerThanTheListing(t *testing.T) {
 	readyToFreeze(t, udidA, 100)
 	f.shutDown(udidA)
 	listedAt := time.Now().Add(-time.Second)
-	stampUsed(udidA, true)
+	stampUsed(udidA)
 	setAwake(udidA)
 	ForgetDeleted(context.Background(), udidA, listedAt)
 	if got := freezeFilesLeft(udidA); !slices.Equal(got, []string{".used", ".awake"}) {
@@ -915,5 +941,41 @@ func TestSimctlNaming(t *testing.T) {
 		if got := simctlNaming(cmd, udidA); got != want {
 			t.Errorf("simctlNaming(%q) = %v, want %v", cmd, got, want)
 		}
+	}
+}
+
+// A stamp is published only once its touch lands, so a failed write is
+// retried by the next use rather than skipped for a second.
+func TestFailedStampIsRetried(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root writes through the mode")
+	}
+	newFakeProcs(t, twoSims()...)
+	readyToFreeze(t, udidA, 100)
+	os.Remove(freezeFile(udidA, ".used"))
+	dir := freezeDir()
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	stampUsed(udidA)
+	os.Chmod(dir, 0o700)
+	stampUsed(udidA)
+	if _, err := os.Stat(freezeFile(udidA, ".used")); err != nil {
+		t.Fatalf("the use after a failed stamp wrote nothing: %v", err)
+	}
+}
+
+// Ending a hold stamps within the one-a-second limit like any other use.
+func TestHoldReleaseKeepsTheStampLimit(t *testing.T) {
+	newFakeProcs(t, twoSims()...)
+	readyToFreeze(t, udidA, 100)
+	stampUsed(udidA)
+	st, err := os.Stat(freezeFile(udidA, ".used"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	holdSim(udidA)()
+	if got, _ := os.Stat(freezeFile(udidA, ".used")); !got.ModTime().Equal(st.ModTime()) {
+		t.Fatalf("a release right after a stamp wrote again: %v to %v", st.ModTime(), got.ModTime())
 	}
 }
