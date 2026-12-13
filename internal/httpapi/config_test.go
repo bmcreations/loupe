@@ -319,6 +319,115 @@ func TestUnpinnedFieldReportsTheSameValueTwice(t *testing.T) {
 	t.Fatal("maxFps missing from the response")
 }
 
+// newPinnedStore builds a store the way main does: the file's configuration,
+// the flags that pin settings, and what the process started with.
+func newPinnedStore(t *testing.T, onDisk, inForce config.Config, pinned ...string) (*ConfigStore, *[]config.Config) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "config.json")
+	if err := config.Save(path, onDisk); err != nil {
+		t.Fatal(err)
+	}
+	pin := map[string]bool{}
+	for _, p := range pinned {
+		pin[p] = true
+	}
+	applied := []config.Config{}
+	st := NewConfigStore(path, onDisk, pin, inForce, func(c config.Config) { applied = append(applied, c) })
+	return st, &applied
+}
+
+// assertGetMatchesApplied fails when GET reports a value other than the one
+// the last PUT handed to the running server.
+func assertGetMatchesApplied(t *testing.T, st *ConfigStore, applied config.Config) {
+	t.Helper()
+	var got ConfigResponse
+	if err := json.Unmarshal(serveConfig(t, st, http.MethodGet, "").Body.Bytes(), &got); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	want := applied.Values()
+	for _, f := range got.Fields {
+		if f.Name == "feedbackRelay" {
+			continue // Value is the resolved relay state, not the setting.
+		}
+		if f.Value != want[f.Name] {
+			t.Errorf("GET %s value = %v, applied %v", f.Name, f.Value, want[f.Name])
+		}
+	}
+}
+
+// A PUT persists the file, but a flag pins its setting for the life of the
+// process: the running server must keep the flag's value, either way round.
+func TestConfigPutKeepsPinnedSettingInForce(t *testing.T) {
+	for _, flagValue := range []bool{true, false} {
+		t.Run(fmt.Sprintf("apksim=%v", flagValue), func(t *testing.T) {
+			onDisk := config.Default()
+			onDisk.APKSim = !flagValue
+			inForce := onDisk
+			inForce.APKSim = flagValue
+			st, applied := newPinnedStore(t, onDisk, inForce, "apksim")
+
+			body := fmt.Sprintf(`{"apksim":%v,"maxFps":30}`, !flagValue)
+			if _, err := putConfig(t, st, body); err != nil {
+				t.Fatal(err)
+			}
+			if len(*applied) != 1 {
+				t.Fatalf("applied %d times, want 1", len(*applied))
+			}
+			got := (*applied)[0]
+			if got.APKSim != flagValue {
+				t.Errorf("applied APKSim = %v, want %v (the flag)", got.APKSim, flagValue)
+			}
+			if got.MaxFPS != 30 {
+				t.Errorf("applied MaxFPS = %d, want 30 (unpinned)", got.MaxFPS)
+			}
+			// The file still takes the write, so a later start without the
+			// flag uses it.
+			saved, _, err := config.Load(st.Path())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if saved.APKSim != !flagValue || saved.MaxFPS != 30 {
+				t.Errorf("saved apksim = %v maxFps = %d, want %v/30", saved.APKSim, saved.MaxFPS, !flagValue)
+			}
+			assertGetMatchesApplied(t, st, got)
+		})
+	}
+}
+
+// Saving one setting must not undo a flag on another: -emulator-pause 0 and
+// -emulator-shutdown 0 hold while the file keeps its defaults.
+func TestConfigPutLeavesOtherFlagOverridesAlone(t *testing.T) {
+	onDisk := config.Default()
+	inForce := onDisk
+	inForce.EmulatorPauseSec = 0
+	inForce.EmulatorShutdownSec = 0
+	st, applied := newPinnedStore(t, onDisk, inForce, "emulatorPauseSec", "emulatorShutdownSec")
+
+	if _, err := putConfig(t, st, `{"apksim":true}`); err != nil {
+		t.Fatal(err)
+	}
+	if len(*applied) != 1 {
+		t.Fatalf("applied %d times, want 1", len(*applied))
+	}
+	got := (*applied)[0]
+	if !got.APKSim {
+		t.Error("applied APKSim = false, want true (unpinned, just saved)")
+	}
+	if got.EmulatorPauseSec != 0 || got.EmulatorShutdownSec != 0 {
+		t.Errorf("applied pause = %d shutdown = %d, want 0/0 (the flags)", got.EmulatorPauseSec, got.EmulatorShutdownSec)
+	}
+	saved, _, err := config.Load(st.Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	def := config.Default()
+	if saved.EmulatorPauseSec != def.EmulatorPauseSec || saved.EmulatorShutdownSec != def.EmulatorShutdownSec || !saved.APKSim {
+		t.Errorf("saved pause = %d shutdown = %d apksim = %v, want %d/%d/true",
+			saved.EmulatorPauseSec, saved.EmulatorShutdownSec, saved.APKSim, def.EmulatorPauseSec, def.EmulatorShutdownSec)
+	}
+	assertGetMatchesApplied(t, st, got)
+}
+
 // The setting is useless unless it reaches the session that will report it to
 // the browser. Acquire opens outside the lock, so the value has to be read
 // before the unlock and applied before the session is published -- a viewer

@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"encoding/json"
 	"io"
 	"net/http"
 	"sync"
@@ -75,6 +76,23 @@ func (s *ConfigStore) Current() config.Config {
 	return s.cur
 }
 
+// inForce is cur with each pinned setting put back to the value the command
+// line gave it: what the running server uses while the file says cur.
+func (s *ConfigStore) inForce(cur config.Config) config.Config {
+	startup := s.startup.Values()
+	flags := map[string]any{}
+	for name, on := range s.pinned {
+		if v, ok := startup[name]; on && ok {
+			flags[name] = v
+		}
+	}
+	// Values round-trips the same json tags, so this overwrites exactly the
+	// pinned fields and leaves the rest as the file has them.
+	b, _ := json.Marshal(flags)
+	_ = json.Unmarshal(b, &cur)
+	return cur
+}
+
 // configField is one setting as the API reports it.
 type configField struct {
 	Name string `json:"name"`
@@ -141,7 +159,7 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 func (s *ConfigStore) fields() []configField {
 	cur := s.Current()
 	values := cur.Values()
-	inForce := s.startup.Values()
+	inForce := s.inForce(cur).Values()
 	def := config.Default().Values()
 
 	out := make([]configField, 0, len(config.Fields()))
@@ -155,13 +173,9 @@ func (s *ConfigStore) fields() []configField {
 		}
 		// A pinned setting keeps the value the command line gave it for the
 		// life of the process, however many times the file is rewritten.
-		effective := values[f.Name]
-		if s.pinned[f.Name] {
-			effective = inForce[f.Name]
-		}
 		field := configField{
 			Name:      f.Name,
-			Value:     effective,
+			Value:     inForce[f.Name],
 			FileValue: values[f.Name],
 			Applies:   f.Applies,
 			Doc:       f.Doc,
@@ -210,7 +224,8 @@ func (s *ConfigStore) put(w http.ResponseWriter, r *http.Request) {
 	s.cur = next
 	s.mu.Unlock()
 
-	s.apply(next)
+	// The file takes the patch; the running server keeps what flags pin.
+	s.apply(s.inForce(next))
 
 	applies := map[string]config.Apply{}
 	for _, f := range config.Fields() {
