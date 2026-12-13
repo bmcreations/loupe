@@ -361,6 +361,19 @@ func apksimJudge(h ApksimHealth, p ApksimProfile, engineAt, now time.Time, ringS
 	return apksimUnknown, fmt.Sprintf("apksim ring: unknown health state %q", h.State)
 }
 
+// apksimFormatRose reports whether cur shows texture updates in a format the
+// library does not capture rising since prev, with no frame published, from
+// the same live producer and ring. That is the engine presenting in a changed
+// format. A count that only carries over, a new producer, a replaced ring
+// (which starts its counts again) and a frame all say nothing.
+func apksimFormatRose(prev, cur ApksimHealth) bool {
+	return prev.State == "no_frames" && cur.State == "no_frames" && cur.Frames == 0 &&
+		prev.ProducerAlive && cur.ProducerAlive && cur.ProducerPID != 0 &&
+		cur.ProducerPID == prev.ProducerPID && cur.Ring == prev.Ring &&
+		cur.RingsReplaced == prev.RingsReplaced &&
+		cur.IgnoredFormat > prev.IgnoredFormat
+}
+
 // apksimNoRingWait is the -wait for a health call while there is no ring:
 // up to the load bound once the engine is up, so the bound is judged on time,
 // and a short poll while it is not.
@@ -636,7 +649,9 @@ type apksimHelper struct {
 // (apksimJudge): no ring is a wait until apksimLoadBound after the engine came
 // up, then a failure. On no_frames it asks again, waiting apksimHealthWait,
 // while ctx lasts; if an app was in the foreground for a whole wait, the
-// frames check fails instead. A ring that goes away after it was seen means the
+// frames check fails instead. A no_frames answer that shows apksimFormatRose
+// with an app in the foreground as it arrives fails the real-frame check at
+// once, without waiting for a whole wait. A ring that goes away after it was seen means the
 // engine stopped, and wraps ErrApksimNotRunning. A failure turns video off for the pack, and a
 // failure another check caches meanwhile ends the wait. producer_gone wraps
 // ErrApksimNotRunning.
@@ -653,6 +668,7 @@ func (v *ApksimVideo) OpenApksimStream(ctx context.Context, cfg ApksimStreamConf
 	}
 	wait := apksimNoRingWait(engineUp(), opened)
 	ringSeen := false
+	var empty ApksimHealth // the last no_frames answer, for apksimFormatRose
 ask:
 	for {
 		fg := cfg.Foreground != nil && cfg.Foreground()
@@ -674,6 +690,12 @@ ask:
 		case apksimUnknown:
 			return nil, errors.New(why)
 		case apksimEmpty:
+			if apksimFormatRose(empty, h) && cfg.Foreground != nil && cfg.Foreground() {
+				why := fmt.Sprintf("real frame check: texture updates in an unsupported format rose from %d to %d with no frame published", empty.IgnoredFormat, h.IgnoredFormat)
+				v.MarkNoVideo(cfg.PackDir, why)
+				return nil, apksimNoVideoErr(cfg.PackDir, why)
+			}
+			empty = h
 			if fg && wait == apksimHealthWait {
 				why := fmt.Sprintf("no frame in %s with an app in the foreground", apksimHealthWait)
 				v.MarkNoVideo(cfg.PackDir, why)

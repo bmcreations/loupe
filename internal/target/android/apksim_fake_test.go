@@ -39,7 +39,9 @@ import (
 //	LOUPE_APKSIM_FAKE_SOCK     the control socket the engine serves
 //	LOUPE_APKSIM_FAKE_HEALTH   comma list of health replies, one per call, the
 //	                           last repeated: frames:WxH, no_frames, no_ring,
-//	                           producer_gone, bad_dir
+//	                           producer_gone, bad_dir, or
+//	                           no_frames:pid=P:fmt=N:small=N:replaced=N for a
+//	                           live producer's counters
 //	LOUPE_APKSIM_FAKE_STREAM   comma list, one per stream helper started:
 //	                           wait | exit1 | exit6 | noheader
 //	LOUPE_APKSIM_FAKE_SIZE     the stream header's WxH
@@ -234,6 +236,16 @@ func fakeHealth(args []string) int {
 		w, hgt := fakeSize(strings.TrimPrefix(state, "frames:"))
 		h["state"], h["ok"], h["frames"], h["width"], h["height"] = "frames", true, 3, w, hgt
 	case state == "no_frames":
+		code = 3
+	case strings.HasPrefix(state, "no_frames:"):
+		// no_frames:pid=P:fmt=N:small=N:replaced=N, a live producer's counters.
+		h["state"], h["producer_alive"] = "no_frames", true
+		keys := map[string]string{"pid": "producer_pid", "fmt": "ignored_format", "small": "ignored_small", "replaced": "rings_replaced"}
+		for _, kv := range strings.Split(strings.TrimPrefix(state, "no_frames:"), ":") {
+			k, v, _ := strings.Cut(kv, "=")
+			n, _ := strconv.Atoi(v)
+			h[keys[k]] = n
+		}
 		code = 3
 	case state == "no_ring":
 		code = 4

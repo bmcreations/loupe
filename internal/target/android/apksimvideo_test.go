@@ -290,6 +290,87 @@ func TestApksimOpenProducerGone(t *testing.T) {
 	}
 }
 
+// formatRiseConfig starts the engine an hour ago, so the first health call is
+// a short poll, and puts an app in the foreground from the second health
+// answer on: up when that answer arrives, not when its wait started.
+func formatRiseConfig(t *testing.T, f *apksimFakes, cfg ApksimStreamConfig) ApksimStreamConfig {
+	t.Helper()
+	up := time.Now().Add(-time.Hour)
+	cfg.EngineUp = func() time.Time { return up }
+	cfg.Foreground = func() bool { return f.count("enc.log", "health") >= 2 }
+	return cfg
+}
+
+func TestApksimOpenFormatRiseWithAppIsNoVideo(t *testing.T) {
+	f, v, cfg := newApksimVideoTest(t)
+	t.Setenv("LOUPE_APKSIM_FAKE_HEALTH", "no_frames:pid=7:fmt=1,no_frames:pid=7:fmt=4")
+	cfg = formatRiseConfig(t, f, cfg)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_, err := v.OpenApksimStream(ctx, cfg, target.Options{})
+	if !errors.Is(err, ErrApksimNoVideo) {
+		t.Fatalf("Open = %v, want ErrApksimNoVideo", err)
+	}
+	if why := v.NoVideo(cfg.PackDir); !strings.Contains(why, "unsupported format") || !strings.Contains(why, "1 to 4") {
+		t.Errorf("NoVideo = %q, want the passed-over format count", why)
+	}
+	if n := f.count("enc.log", "health"); n != 2 {
+		t.Errorf("%d health calls, want 2: the rising answer fails at once", n)
+	}
+	if !strings.Contains(f.read("enc.log"), "wait=200") {
+		t.Errorf("health calls lost the frames wait: %q", f.read("enc.log"))
+	}
+}
+
+func TestApksimOpenFormatCountWithoutRiseKeepsGoing(t *testing.T) {
+	for _, tc := range []struct{ name, health string }{
+		{"count not rising", "no_frames:pid=7:fmt=4,no_frames:pid=7:fmt=4,frames:1080x2400"},
+		{"smaller textures", "no_frames:pid=7:small=1,no_frames:pid=7:small=9,frames:1080x2400"},
+		{"engine restarted", "no_frames:pid=7:fmt=1,no_frames:pid=8:fmt=4,frames:1080x2400"},
+		{"ring replaced", "no_frames:pid=7:fmt=1,no_frames:pid=7:fmt=4:replaced=1,frames:1080x2400"},
+		{"engine publishing", "no_frames:pid=7:fmt=1,frames:1080x2400"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, v, cfg := newApksimVideoTest(t)
+			t.Setenv("LOUPE_APKSIM_FAKE_HEALTH", tc.health)
+			cfg = formatRiseConfig(t, f, cfg)
+			s, err := v.OpenApksimStream(context.Background(), cfg, target.Options{})
+			if err != nil {
+				t.Fatalf("Open = %v; NoVideo = %q", err, v.NoVideo(cfg.PackDir))
+			}
+			s.Close()
+			drain(t, s)
+		})
+	}
+	t.Run("engine stopped", func(t *testing.T) {
+		f, v, cfg := newApksimVideoTest(t)
+		t.Setenv("LOUPE_APKSIM_FAKE_HEALTH", "no_frames:pid=7:fmt=1,producer_gone")
+		cfg = formatRiseConfig(t, f, cfg)
+		if _, err := v.OpenApksimStream(context.Background(), cfg, target.Options{}); !errors.Is(err, ErrApksimNotRunning) {
+			t.Fatalf("Open = %v, want ErrApksimNotRunning", err)
+		}
+		if v.NoVideo(cfg.PackDir) != "" {
+			t.Errorf("a stopped engine turned video off: %q", v.NoVideo(cfg.PackDir))
+		}
+	})
+}
+
+func TestApksimOpenFormatRiseWithoutAppKeepsAsking(t *testing.T) {
+	_, v, cfg := newApksimVideoTest(t)
+	t.Setenv("LOUPE_APKSIM_FAKE_HEALTH", "no_frames:pid=7:fmt=1,no_frames:pid=7:fmt=4,no_frames:pid=7:fmt=9")
+	if err := v.CheckFiles(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 700*time.Millisecond)
+	defer cancel()
+	if _, err := v.OpenApksimStream(ctx, cfg, target.Options{}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Open = %v, want the caller's deadline", err)
+	}
+	if v.NoVideo(cfg.PackDir) != "" {
+		t.Errorf("a format rise with no app up turned video off: %q", v.NoVideo(cfg.PackDir))
+	}
+}
+
 func TestApksimStreamRestartsOnce(t *testing.T) {
 	f, v, cfg := newApksimVideoTest(t)
 	t.Setenv("LOUPE_APKSIM_FAKE_STREAM", "exit1,exit1")
