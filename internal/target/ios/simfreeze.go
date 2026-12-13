@@ -211,14 +211,17 @@ type freezeState struct {
 var (
 	freezeMu  sync.Mutex
 	freezeMap = map[string]*freezeState{}
-	// listing counts simctl listings and state probes in flight.
-	listing atomic.Int32
 	// freezeOn is whether this server freezes idle simulators (pause > 0).
 	freezeOn atomic.Bool
 	// freezeOwner is this server's listen address, for the marker.
 	freezeOwner atomic.Pointer[string]
 	// freezeTrace records freeze and thaw events.
 	freezeTrace atomic.Pointer[func(map[string]any)]
+	// exitMu puts every freeze before or after ThawMine: a freeze holds it
+	// shared while it decides and stops the tree, and once ThawMine has
+	// set exiting, none starts.
+	exitMu  sync.RWMutex
+	exiting bool
 )
 
 func freezeOf(udid string) *freezeState {
@@ -469,16 +472,23 @@ type freezeChecks struct {
 	// hub reports whether Device Hub holds the simulator. It runs last,
 	// under the lock, on an awake simulator; an error means no freeze.
 	hub func(ctx context.Context) (bool, error)
+	// still rechecks, outside the lock, what the caller found idle before a
+	// wait for listings; false drops the action.
+	still func() bool
 }
 
 // idleChecks reports whether nothing holds udid and nothing has used it for
 // c.idle, on every rule a freeze and an idle shutdown share. The caller holds
-// udid's lock. It returns the launchd_sim and how long udid has been idle.
+// udid's lock. It returns the launchd_sim and how long udid has been idle,
+// or errListing while a listing covers udid.
 func idleChecks(ctx context.Context, udid string, c freezeChecks) (proc, int, bool, error) {
 	f := freezeOf(udid)
 	now := time.Now()
-	if f.holds.Load() > 0 || listing.Load() > 0 || freshFile(freezeFile(udid, ".used"), c.idle, now) {
+	if f.holds.Load() > 0 || freshFile(freezeFile(udid, ".used"), c.idle, now) {
 		return proc{}, 0, false, nil
+	}
+	if listingBusy(udid) {
+		return proc{}, 0, false, errListing
 	}
 	ps, err := psTable(ctx)
 	if err != nil {
@@ -507,14 +517,24 @@ func idleChecks(ctx context.Context, udid string, c freezeChecks) (proc, int, bo
 }
 
 // freezeIfIdle freezes udid when nothing has used it for c.idle and nothing
-// holds it. It reports whether it froze it.
+// holds it, once no listing covers it. It reports whether it froze it.
 func freezeIfIdle(ctx context.Context, udid string, c freezeChecks) (bool, error) {
+	return afterListings(ctx, udid, "freeze", c.still, func(waited time.Duration) (bool, error) {
+		return freezeOnce(ctx, udid, c, waited)
+	})
+}
+
+// freezeOnce is one try of freezeIfIdle, after a wait for listings that
+// took waited.
+func freezeOnce(ctx context.Context, udid string, c freezeChecks, waited time.Duration) (bool, error) {
 	unlock, err := lockSim(ctx, udid)
 	if err != nil {
 		return false, err
 	}
 	defer unlock()
-	if Paused(udid) || freshFile(freezeFile(udid, ".awake"), c.idle, time.Now()) {
+	exitMu.RLock()
+	defer exitMu.RUnlock()
+	if exiting || Paused(udid) || freshFile(freezeFile(udid, ".awake"), c.idle, time.Now()) {
 		return false, nil
 	}
 	f := freezeOf(udid)
@@ -544,10 +564,10 @@ func freezeIfIdle(ctx context.Context, udid string, c freezeChecks) (bool, error
 			os.Remove(freezeFile(udid, ".frozen"))
 		}
 		setAwake(udid)
-		traceFreeze(map[string]any{"action": "freeze", "target": "sim:" + udid, "tookMs": time.Since(started).Milliseconds(), "procs": n, "idleSec": idleSec, "error": err.Error()})
+		traceFreeze(withWait(map[string]any{"action": "freeze", "target": "sim:" + udid, "tookMs": time.Since(started).Milliseconds(), "procs": n, "idleSec": idleSec, "error": err.Error()}, waited))
 		return false, err
 	}
-	traceFreeze(map[string]any{"action": "freeze", "target": "sim:" + udid, "tookMs": time.Since(started).Milliseconds(), "procs": n, "idleSec": idleSec})
+	traceFreeze(withWait(map[string]any{"action": "freeze", "target": "sim:" + udid, "tookMs": time.Since(started).Milliseconds(), "procs": n, "idleSec": idleSec}, waited))
 	return true, nil
 }
 
@@ -717,8 +737,12 @@ func ThawAll(ctx context.Context, reason string) int {
 	return n
 }
 
-// ThawMine thaws the simulators this process froze, for a graceful exit.
+// ThawMine thaws the simulators this process froze, for a graceful exit,
+// after the last freeze in flight, and no freeze starts after it.
 func ThawMine(ctx context.Context) {
+	exitMu.Lock()
+	exiting = true
+	exitMu.Unlock()
 	me := os.Getpid()
 	for _, u := range frozenUDIDs() {
 		if m, ok := readMarker(u); ok && m.Owner == me {
@@ -852,27 +876,36 @@ func (s *Simulator) MarkUsed() { stampUsed(s.UDID(), false) }
 
 // FreezeIfIdle freezes the simulator when nothing has used it for idle and
 // nothing holds it, and reports whether it did. Only a simulator a loupe
-// server booted slim is frozen, never one booting.
-func (s *Simulator) FreezeIfIdle(ctx context.Context, idle time.Duration) (bool, error) {
+// server booted slim is frozen, never one booting. still, if set, repeats
+// the caller's own checks after a wait for a listing.
+func (s *Simulator) FreezeIfIdle(ctx context.Context, idle time.Duration, still func() bool) (bool, error) {
 	if s.bootBusy() {
 		return false, nil
 	}
-	return freezeIfIdle(ctx, s.UDID(), s.idleRules(idle))
+	return freezeIfIdle(ctx, s.UDID(), s.idleRules(idle, still))
 }
 
 // StopIfIdle shuts the simulator down when nothing has used it for idle,
-// on the rules a freeze follows, thawing it first. It reports whether it
-// shut it down.
-func (s *Simulator) StopIfIdle(ctx context.Context, idle time.Duration) (bool, error) {
+// on the rules a freeze follows, thawing it first, and reports whether it
+// did. still is as for FreezeIfIdle; the wait for listings comes out of ctx.
+func (s *Simulator) StopIfIdle(ctx context.Context, idle time.Duration, still func() bool) (bool, error) {
 	if s.bootBusy() {
 		return false, nil
 	}
+	c := s.idleRules(idle, still)
+	return afterListings(ctx, s.UDID(), "shutdown", c.still, func(waited time.Duration) (bool, error) {
+		return s.stopOnce(ctx, c, waited)
+	})
+}
+
+// stopOnce is one try of StopIfIdle.
+func (s *Simulator) stopOnce(ctx context.Context, c freezeChecks, waited time.Duration) (bool, error) {
 	udid := s.UDID()
 	unlock, err := lockSim(ctx, udid)
 	if err != nil {
 		return false, err
 	}
-	_, idleSec, ok, err := idleChecks(ctx, udid, s.idleRules(idle))
+	_, idleSec, ok, err := idleChecks(ctx, udid, c)
 	if ok && err == nil && Paused(udid) {
 		// Thawed under the same lock, so nothing freezes it again before
 		// the shutdown, which would hang on a frozen simulator.
@@ -890,7 +923,7 @@ func (s *Simulator) StopIfIdle(ctx context.Context, idle time.Duration) (bool, e
 	if err != nil {
 		rec["error"] = err.Error()
 	}
-	traceFreeze(rec)
+	traceFreeze(withWait(rec, waited))
 	return err == nil, err
 }
 
@@ -908,9 +941,13 @@ func (s *Simulator) bootBusy() bool {
 // raises the flag for the rest of the boot, after the helper exits too. Once
 // this server's helper has taken that route, the flag is its own and says
 // nothing about Device Hub, as in checkHub, so it is not read.
-func (s *Simulator) idleRules(idle time.Duration) freezeChecks {
+//
+// After a wait for listings, a boot that began meanwhile ends the action, as
+// does the caller's still.
+func (s *Simulator) idleRules(idle time.Duration, still func() bool) freezeChecks {
 	udid := s.UDID()
-	return freezeChecks{idle: idle, hub: func(ctx context.Context) (bool, error) {
+	recheck := func() bool { return !s.bootBusy() && (still == nil || still()) }
+	return freezeChecks{idle: idle, still: recheck, hub: func(ctx context.Context) (bool, error) {
 		if s.input().viaHub.Load() {
 			return false, nil
 		}

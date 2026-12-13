@@ -104,16 +104,14 @@ func simctlLaunchOn(ctx context.Context, udid string, env []string, args ...stri
 
 // simctlList runs `simctl list args...`, stdout only. It never wakes.
 func simctlList(ctx context.Context, args ...string) ([]byte, error) {
-	listing.Add(1)
-	defer listing.Add(-1)
+	defer beginListing(args)()
 	return xcrunSimctl(ctx, append([]string{"list"}, args...)...).Output()
 }
 
 // simctlListSeam runs `simctl list args...` through the simctl seam, stdout
 // and stderr combined. It never wakes.
 func simctlListSeam(ctx context.Context, args ...string) ([]byte, error) {
-	listing.Add(1)
-	defer listing.Add(-1)
+	defer beginListing(args)()
 	return simctl(ctx, append([]string{"list"}, args...)...)
 }
 

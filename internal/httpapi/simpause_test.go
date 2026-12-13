@@ -170,7 +170,7 @@ func passActions(t *testing.T) (frozen, stopped func() []string, budget func() t
 	var f, s []string
 	var b time.Duration
 	oldF, oldS := freezeSim, stopSim
-	freezeSim = func(ctx context.Context, sim *ios.Simulator, _ time.Duration) {
+	freezeSim = func(ctx context.Context, sim *ios.Simulator, _ time.Duration, _ func() bool) {
 		mu.Lock()
 		defer mu.Unlock()
 		f = append(f, sim.ID())
@@ -178,7 +178,7 @@ func passActions(t *testing.T) (frozen, stopped func() []string, budget func() t
 			b = time.Until(dl)
 		}
 	}
-	stopSim = func(_ context.Context, sim *ios.Simulator, _ time.Duration) {
+	stopSim = func(_ context.Context, sim *ios.Simulator, _ time.Duration, _ func() bool) {
 		mu.Lock()
 		defer mu.Unlock()
 		s = append(s, sim.ID())
@@ -275,5 +275,73 @@ func TestSimulatorPassThresholds(t *testing.T) {
 				t.Errorf("stopped=%v, want %v", got, tc.stop)
 			}
 		})
+	}
+}
+
+// After an action waits for a listing it asks the manager again: a claim, a
+// session, the hands-off mark or a shutdown begun here since the pass looked
+// ends it. An idle shutdown's own lifecycle mark does not.
+func TestSimulatorPassRechecksAfterAWait(t *testing.T) {
+	stills := map[string]func() bool{}
+	var stopSaw bool
+	oldF, oldS := freezeSim, stopSim
+	freezeSim = func(_ context.Context, sim *ios.Simulator, _ time.Duration, still func() bool) {
+		stills[sim.ID()] = still
+	}
+	stopSim = func(_ context.Context, sim *ios.Simulator, _ time.Duration, still func() bool) {
+		stopSaw = still()
+		stills[sim.ID()] = still
+	}
+	t.Cleanup(func() { freezeSim, stopSim = oldF, oldS })
+
+	m := NewManager(target.Options{})
+	free := bootedSim(t, m, "SIM-RE-FREE")
+	old := bootedSim(t, m, "SIM-RE-OLD")
+	idleSince(t, "SIM-RE-FREE", 10*time.Minute)
+	idleSince(t, "SIM-RE-OLD", 2*time.Hour)
+	m.SetSimulatorPause(5 * time.Minute)
+	m.SetSimulatorShutdown(time.Hour)
+	t.Cleanup(func() { m.SetSimulatorPause(0) })
+
+	m.pauseIdleSimulators(context.Background())
+
+	fs, ss := stills[free.ID()], stills[old.ID()]
+	if fs == nil || ss == nil {
+		t.Fatalf("actions ran on %v, want both simulators", stills)
+	}
+	if !stopSaw {
+		t.Error("the idle shutdown's own lifecycle mark failed its recheck")
+	}
+	if !fs() || !ss() {
+		t.Fatal("recheck failed with nothing changed")
+	}
+	var claim, hands string
+	m.SetClaimed(func(id string) bool { return id == claim })
+	m.SetHandsOff(func(id string) bool { return id == hands })
+	for _, tc := range []struct {
+		name  string
+		set   func(id string)
+		clear func(id string)
+		stop  bool
+	}{
+		{"claim", func(id string) { claim = id }, func(string) { claim = "" }, true},
+		{"hands off", func(id string) { hands = id }, func(string) { hands = "" }, true},
+		{"session", func(id string) { m.mu.Lock(); m.sessions[id] = nil; m.mu.Unlock() },
+			func(id string) { m.mu.Lock(); delete(m.sessions, id); m.mu.Unlock() }, true},
+		{"shutdown", func(id string) { m.mu.Lock(); m.shutAt[id] = endedAt{pending: true}; m.mu.Unlock() },
+			func(id string) { m.mu.Lock(); delete(m.shutAt, id); m.mu.Unlock() }, false},
+		{"busy", func(id string) { m.mu.Lock(); m.lifeBusy[id] = true; m.mu.Unlock() },
+			func(id string) { m.mu.Lock(); delete(m.lifeBusy, id); m.mu.Unlock() }, false},
+	} {
+		tc.set(free.ID())
+		if fs() {
+			t.Errorf("%s: freeze recheck passed", tc.name)
+		}
+		tc.clear(free.ID())
+		tc.set(old.ID())
+		if got := ss(); got == tc.stop {
+			t.Errorf("%s: shutdown recheck = %v, want %v", tc.name, got, !tc.stop)
+		}
+		tc.clear(old.ID())
 	}
 }

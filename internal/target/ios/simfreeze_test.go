@@ -128,6 +128,9 @@ func twoSims() []proc {
 // hour, booted slim by loupe with root as its launchd_sim.
 func readyToFreeze(t *testing.T, udid string, root int) {
 	t.Helper()
+	exitMu.Lock()
+	exiting = false // a ThawMine in an earlier test
+	exitMu.Unlock()
 	for _, ext := range []string{".used", ".frozen", ".booted", ".awake"} {
 		os.Remove(freezeFile(udid, ext))
 	}
@@ -427,9 +430,10 @@ func TestFreezeWaitsForIdleAndHolds(t *testing.T) {
 func TestListingBlocksFreeze(t *testing.T) {
 	newFakeProcs(t, twoSims()...)
 	readyToFreeze(t, udidA, 100)
-	listing.Add(1)
+	setListingWait(t, 20*time.Millisecond)
+	end := beginListing([]string{"-j", "devices", "available"})
 	froze, _ := freezeIfIdle(context.Background(), udidA, minute)
-	listing.Add(-1)
+	end()
 	if froze {
 		t.Fatal("froze during a listing")
 	}

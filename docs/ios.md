@@ -231,6 +231,9 @@ use, so a simulator another server is driving is not frozen.
   crashed server left frozen.
 - Each freeze, thaw and idle shutdown is traced as `kind: "sim-pause"` with
   `action` (`freeze`, `thaw`, `thaw-all`, `shutdown`), `tookMs` and `procs`.
+  A freeze or shutdown waits up to 5 s for a `simctl list` that covers the
+  simulator (`listingWaitMs`); one that outlasts the wait is traced as
+  `deferred` and left for the next pass.
 
 Only loupe thaws a frozen simulator. `xcrun simctl launch`, `install`,
 `spawn`, `io` and `openurl`, Xcode's Run and Test, and the Device Hub hang

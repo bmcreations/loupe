@@ -46,15 +46,39 @@ func (m *Manager) WakeSimulator(ctx context.Context, id string) {
 }
 
 // freezeSim and stopSim are the pass's two actions, replaced in tests so
-// the choice of simulator is checked without signalling any process.
+// the choice of simulator is checked without signalling any process. still
+// repeats the pass's own checks after an action waits for a listing.
 var (
-	freezeSim = func(ctx context.Context, sim *ios.Simulator, idle time.Duration) {
-		_, _ = sim.FreezeIfIdle(ctx, idle)
+	freezeSim = func(ctx context.Context, sim *ios.Simulator, idle time.Duration, still func() bool) {
+		_, _ = sim.FreezeIfIdle(ctx, idle, still)
 	}
-	stopSim = func(ctx context.Context, sim *ios.Simulator, idle time.Duration) {
-		_, _ = sim.StopIfIdle(ctx, idle)
+	stopSim = func(ctx context.Context, sim *ios.Simulator, idle time.Duration, still func() bool) {
+		_, _ = sim.StopIfIdle(ctx, idle, still)
 	}
 )
+
+// simStillIdle repeats the pass's checks on id: no session, claim or hands-off
+// mark, and, unless the caller's own idle shutdown holds id, no shutdown or
+// boot running here. A claim or a session also stamps a use, which the
+// simulator's own checks see.
+func (m *Manager) simStillIdle(id string, ownStop bool) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, open := m.sessions[id]; open {
+		return false
+	}
+	if m.claimed != nil && m.claimed(id) {
+		return false
+	}
+	if m.handsOff != nil && m.handsOff(id) {
+		return false
+	}
+	if ownStop {
+		return true
+	}
+	ended, ok := m.shutAt[id]
+	return !(ok && ended.pending) && !m.lifeBusy[id]
+}
 
 // pauseIdleSimulators is one pass over simulators. Each one with a session
 // (viewers and recordings) or a claim, from this server, is stamped used, so
@@ -106,8 +130,9 @@ func (m *Manager) pauseIdleSimulators(ctx context.Context) {
 		case shutdown > 0 && idle >= shutdown:
 			m.stopIdleSimulator(ctx, sim, shutdown)
 		case pause > 0 && idle >= pause && !sim.Paused():
+			id := sim.ID()
 			pctx, cancel := context.WithTimeout(ctx, pauseBudget)
-			freezeSim(pctx, sim, pause)
+			freezeSim(pctx, sim, pause, func() bool { return m.simStillIdle(id, false) })
 			cancel()
 		}
 	}
@@ -125,5 +150,5 @@ func (m *Manager) stopIdleSimulator(ctx context.Context, sim *ios.Simulator, idl
 	defer m.ClearEnded(id, armed)
 	sctx, cancel := context.WithTimeout(ctx, deviceLifeTimeout)
 	defer cancel()
-	stopSim(sctx, sim, idle)
+	stopSim(sctx, sim, idle, func() bool { return m.simStillIdle(id, true) })
 }

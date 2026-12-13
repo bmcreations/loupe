@@ -91,18 +91,18 @@ func TestFreezeSkipsWhileABootRuns(t *testing.T) {
 	s := bootedSimulator(udidA)
 
 	s.boot.begin()
-	if froze, _ := s.FreezeIfIdle(context.Background(), time.Minute); froze {
+	if froze, _ := s.FreezeIfIdle(context.Background(), time.Minute, nil); froze {
 		t.Fatal("froze while a boot was in flight")
 	}
 	s.boot.end()
-	if froze, _ := s.FreezeIfIdle(context.Background(), time.Minute); froze {
+	if froze, _ := s.FreezeIfIdle(context.Background(), time.Minute, nil); froze {
 		t.Fatal("froze after a boot whose wait has not finished")
 	}
 	if len(f.signalled()) != 0 {
 		t.Fatalf("signals sent: %v", f.signalled())
 	}
 	s.boot.finish()
-	if froze, err := s.FreezeIfIdle(context.Background(), time.Minute); !froze || err != nil {
+	if froze, err := s.FreezeIfIdle(context.Background(), time.Minute, nil); !froze || err != nil {
 		t.Fatalf("FreezeIfIdle after the boot = %v, %v", froze, err)
 	}
 }
@@ -114,13 +114,13 @@ func TestHubReadNeitherWakesNorStamps(t *testing.T) {
 	before := usedAt(t, udidA)
 	s := bootedSimulator(udidA)
 
-	if froze, _ := s.FreezeIfIdle(context.Background(), time.Minute); froze {
+	if froze, _ := s.FreezeIfIdle(context.Background(), time.Minute, nil); froze {
 		t.Fatal("froze while Device Hub held the simulator")
 	}
 	a.mu.Lock()
 	a.hub = "0"
 	a.mu.Unlock()
-	if froze, err := s.FreezeIfIdle(context.Background(), time.Minute); !froze || err != nil {
+	if froze, err := s.FreezeIfIdle(context.Background(), time.Minute, nil); !froze || err != nil {
 		t.Fatalf("FreezeIfIdle with the hub free = %v, %v", froze, err)
 	}
 	if n := a.called("spawn " + udidA + " notifyutil -g " + hubFlag); n != 2 {
@@ -141,11 +141,11 @@ func TestHubFlagFromOwnHelperDoesNotBlock(t *testing.T) {
 	s := bootedSimulator(udidA)
 
 	s.input().viaHub.Store(false)
-	if froze, _ := s.FreezeIfIdle(context.Background(), time.Minute); froze {
+	if froze, _ := s.FreezeIfIdle(context.Background(), time.Minute, nil); froze {
 		t.Fatal("froze with the hub flag set and the helper on the legacy route")
 	}
 	s.input().viaHub.Store(true)
-	if froze, err := s.FreezeIfIdle(context.Background(), time.Minute); !froze || err != nil {
+	if froze, err := s.FreezeIfIdle(context.Background(), time.Minute, nil); !froze || err != nil {
 		t.Fatalf("FreezeIfIdle with our helper on the CoreDevice route = %v, %v", froze, err)
 	}
 	if n := a.called("spawn " + udidA + " notifyutil -g " + hubFlag); n != 1 {
@@ -167,7 +167,7 @@ func TestStopIfIdleThawsBeforeTheShutdown(t *testing.T) {
 		}
 	}
 	s := bootedSimulator(udidA)
-	stopped, err := s.StopIfIdle(context.Background(), time.Minute)
+	stopped, err := s.StopIfIdle(context.Background(), time.Minute, nil)
 	if !stopped || err != nil {
 		t.Fatalf("StopIfIdle = %v, %v", stopped, err)
 	}
@@ -337,7 +337,7 @@ func TestHubReadErrorBlocksFreeze(t *testing.T) {
 		}
 		return nil, nil
 	}
-	if froze, _ := bootedSimulator(udidA).FreezeIfIdle(context.Background(), time.Minute); froze {
+	if froze, _ := bootedSimulator(udidA).FreezeIfIdle(context.Background(), time.Minute, nil); froze {
 		t.Fatal("froze when the hub flag could not be read")
 	}
 	if len(f.signalled()) != 0 {
@@ -353,7 +353,7 @@ func TestDeviceHubBlocksFreezeWhenOurHelperRaisedTheFlag(t *testing.T) {
 	readyToFreeze(t, udidA, 100)
 	s := bootedSimulator(udidA)
 	s.input().viaHub.Store(true)
-	if froze, _ := s.FreezeIfIdle(context.Background(), time.Minute); froze {
+	if froze, _ := s.FreezeIfIdle(context.Background(), time.Minute, nil); froze {
 		t.Fatal("froze while Device Hub was open")
 	}
 }
@@ -370,7 +370,7 @@ func TestUIReadLearnsTheRouteAfterARestart(t *testing.T) {
 	s.booted.Store(true)
 	defer s.input().close()
 
-	if froze, _ := s.FreezeIfIdle(context.Background(), time.Minute); froze {
+	if froze, _ := s.FreezeIfIdle(context.Background(), time.Minute, nil); froze {
 		t.Fatal("froze on a raised flag no helper of ours has explained")
 	}
 	if _, err := s.dumpTree(context.Background(), 1206, 2622); err != nil {
@@ -380,7 +380,7 @@ func TestUIReadLearnsTheRouteAfterARestart(t *testing.T) {
 		t.Fatal("the ui read did not record the CoreDevice route")
 	}
 	touch(freezeFile(udidA, ".used"), time.Now().Add(-time.Hour))
-	if froze, err := s.FreezeIfIdle(context.Background(), time.Minute); !froze || err != nil {
+	if froze, err := s.FreezeIfIdle(context.Background(), time.Minute, nil); !froze || err != nil {
 		t.Fatalf("FreezeIfIdle after the ui read = %v, %v", froze, err)
 	}
 }
@@ -402,10 +402,10 @@ func TestIdlePassStartsNoHelper(t *testing.T) {
 	bin, logPath := fakeSimcapRoute(t, "hub")
 	s := NewSimulator(SimInfo{UDID: udidA, Name: "freeze", State: "Booted"}, bin)
 	s.booted.Store(true)
-	if froze, err := s.FreezeIfIdle(context.Background(), time.Minute); !froze || err != nil {
+	if froze, err := s.FreezeIfIdle(context.Background(), time.Minute, nil); !froze || err != nil {
 		t.Fatalf("FreezeIfIdle = %v, %v", froze, err)
 	}
-	if stopped, err := s.StopIfIdle(context.Background(), time.Minute); !stopped || err != nil {
+	if stopped, err := s.StopIfIdle(context.Background(), time.Minute, nil); !stopped || err != nil {
 		t.Fatalf("StopIfIdle = %v, %v", stopped, err)
 	}
 	in := s.input()
