@@ -15,6 +15,19 @@
 // captures only when that directory is owned by its uid with no group or
 // other bits (loupe makes one 0700 directory per instance and copies the dylib
 // into it), so a dylib loaded from a shared build directory passes through.
+//
+// Every reason capture stops is silent unless diagnostics are asked for, in
+// one of two ways, before the engine starts:
+//
+//   a file named loupe-apksim-capture.diag beside this dylib: lines are
+//       appended to it
+//   LOUPE_APKSIM_DIAG=1 in the engine's environment: lines go to stderr
+//
+// The lines say what resolve found (the directory, its owner and mode, the
+// uids this process reports, capture on or off and why), the first textures
+// created, the first update, each reason an update was not captured, and the
+// ring's creation or the call that failed. Each event is written once and a
+// process writes at most DIAG_MAX_LINES lines, so nothing grows per frame.
 
 #include <dlfcn.h>
 #include <errno.h>
@@ -22,6 +35,9 @@
 #include <libgen.h>
 #include <limits.h>
 #include <pthread.h>
+#include <stdarg.h>
+#include <stdatomic.h>
+#include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -72,17 +88,101 @@ EXPORT void SDL_DestroyTexture(SDL_Texture *);
 
 static uint64_t now_ns(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
 
+#define DIAG_NAME "loupe-apksim-capture.diag"
+#define DIAG_MAX_LINES 24
+#define DIAG_MAX_CREATES 4
+#define DIAG_MAX_FORMATS 4
+
+// One bit per event that is written once.
+enum {
+    DIAG_NO_CREATE = 1 << 0,
+    DIAG_NO_UPDATE = 1 << 1,
+    DIAG_FIRST_UPDATE = 1 << 2,
+    DIAG_UPDATE_FAILED = 1 << 3,
+    DIAG_NO_QUERY = 1 << 4,
+    DIAG_QUERY_FAILED = 1 << 5,
+    DIAG_SMALL = 1 << 6,
+    DIAG_FIRST_FRAME = 1 << 7,
+};
+
+static int g_diag;  // set in resolve, before any other use
+static int g_diag_fd = -1;
+static _Atomic int g_diag_lines;
+static _Atomic uint32_t g_diag_seen;
+static _Atomic int g_diag_creates;
+static uint32_t g_diag_formats[DIAG_MAX_FORMATS];  // under g_mu
+static int g_diag_nformats;
+static const char *g_ring_step;  // the call make_ring failed in, and its errno
+static int g_ring_errno;
+
+// diag writes one line to the marker file, or to stderr without one.
+__attribute__((format(printf, 1, 2))) static void diag(const char *fmt, ...) {
+    if (!g_diag || atomic_fetch_add_explicit(&g_diag_lines, 1, memory_order_relaxed) >= DIAG_MAX_LINES) return;
+    char buf[PATH_MAX + 512];
+    int n = snprintf(buf, sizeof buf, "apksim-capture[%d] ", (int)getpid());
+    va_list ap;
+    va_start(ap, fmt);
+    int m = vsnprintf(buf + n, sizeof buf - (size_t)n - 1, fmt, ap);
+    va_end(ap);
+    if (m < 0) return;
+    n = m > (int)sizeof buf - n - 2 ? (int)sizeof buf - 2 : n + m;
+    buf[n++] = '\n';
+    if (g_diag_fd < 0 || write(g_diag_fd, buf, (size_t)n) != n) (void)!write(STDERR_FILENO, buf, (size_t)n);
+}
+
+// diag_once is true the first time an event is seen with diagnostics on.
+static int diag_once(uint32_t bit) {
+    if (!g_diag || (atomic_load_explicit(&g_diag_seen, memory_order_relaxed) & bit)) return 0;
+    return !(atomic_fetch_or_explicit(&g_diag_seen, bit, memory_order_relaxed) & bit);
+}
+
+// diag_open turns diagnostics on when asked. The marker sits beside the dylib
+// as the loader named it, so it is found before any check on that directory.
+// It must be a regular file with one link, opened without following a
+// symlink: the directory may be one other users can write to, which is one of
+// the things reported here.
+static void diag_open(const char *dylib) {
+    const char *env = getenv("LOUPE_APKSIM_DIAG");
+    if (env && *env && strcmp(env, "0") != 0) g_diag = 1;
+    const char *slash = dylib ? strrchr(dylib, '/') : NULL;
+    char marker[PATH_MAX];
+    if (!slash || (size_t)(slash - dylib) + sizeof "/" DIAG_NAME > sizeof marker) return;
+    snprintf(marker, sizeof marker, "%.*s/%s", (int)(slash - dylib), dylib, DIAG_NAME);
+    int fd = open(marker, O_WRONLY | O_APPEND | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) {
+        if (errno != ENOENT) g_diag = 1;  // asked for, but not a file to write: stderr
+        return;
+    }
+    g_diag = 1;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_nlink != 1) {
+        close(fd);
+        return;
+    }
+    g_diag_fd = fd;
+}
+
 // resolve finds Google's functions. A direct call would bind to the
 // definitions above, so it looks up a symbol this dylib only re-exports
 // (SDL_GetError) to learn which image is Google's, then asks that image.
 static void resolve(void) {
     Dl_info self;
-    if (!dladdr((const void *)&SDL_UpdateTexture, &self) || !self.dli_fname) return;
+    if (!dladdr((const void *)&SDL_UpdateTexture, &self) || !self.dli_fname) {
+        diag_open(NULL);
+        diag("resolve: dladdr found no image for this dylib");
+        return;
+    }
+    diag_open(self.dli_fname);
     void *me = dlopen(self.dli_fname, RTLD_LAZY | RTLD_NOLOAD);
-    if (!me) return;
+    if (!me) {
+        diag("resolve: dlopen %s: no handle", self.dli_fname);
+        return;
+    }
     void *probe = dlsym(me, "SDL_GetError");
     Dl_info sdl;
+    const char *sdl_image = NULL;
     if (probe && dladdr(probe, &sdl) && sdl.dli_fname && sdl.dli_fbase != self.dli_fbase) {
+        sdl_image = sdl.dli_fname;
         void *lib = dlopen(sdl.dli_fname, RTLD_LAZY | RTLD_NOLOAD);
         if (lib) {
             real_create = (create_fn)dlsym(lib, "SDL_CreateTexture");
@@ -95,22 +195,42 @@ static void resolve(void) {
     if ((void *)real_create == (void *)&SDL_CreateTexture) real_create = NULL;
     if ((void *)real_update == (void *)&SDL_UpdateTexture) real_update = NULL;
     if ((void *)real_destroy == (void *)&SDL_DestroyTexture) real_destroy = NULL;
+    diag("resolve: dylib=%s sdl=%s create=%d update=%d destroy=%d query=%d", self.dli_fname,
+         sdl_image ? sdl_image : "none", real_create != NULL, real_update != NULL, real_destroy != NULL,
+         real_query != NULL);
     dlclose(me);
 
+    // The checks run in this order and the first that fails turns capture off.
     char path[PATH_MAX];
     struct stat st;
+    memset(&st, 0, sizeof st);
+    const char *why = NULL;
+    char *dir = NULL;
+    int err = 0;
     if (!realpath(self.dli_fname, path)) {
-        g_ring_off = 1;
-        return;
+        why = "realpath";
+        err = errno;
+    } else if (!(dir = dirname(path))) {
+        why = "dirname";
+    } else if (stat(dir, &st) != 0) {
+        why = "stat";
+        err = errno;
+    } else if (st.st_uid != geteuid()) {
+        why = "owner";
+    } else if ((st.st_mode & 077) != 0) {
+        why = "mode";
+    } else if (strlen(dir) >= sizeof g_dir) {
+        why = "long";
     }
-    char *dir = dirname(path);
-    if (!dir || stat(dir, &st) != 0 || st.st_uid != geteuid() || (st.st_mode & 077) != 0 ||
-        strlen(dir) >= sizeof g_dir) {
+    if (why) {
         g_ring_off = 1;
-        return;
+    } else {
+        strcpy(g_dir, dir);
+        lapk_shm_name(g_dir, g_name);
     }
-    strcpy(g_dir, dir);
-    lapk_shm_name(g_dir, g_name);
+    diag("dir: capture=%s reason=%s errno=%d dir=%s owner=%u mode=%o euid=%u uid=%u ring=%s", why ? "off" : "on",
+         why ? why : "none", err, dir ? dir : "none", (unsigned)st.st_uid, (unsigned)(st.st_mode & 07777),
+         (unsigned)geteuid(), (unsigned)getuid(), why ? "none" : g_name);
 }
 
 static void retire_ring(void) {
@@ -131,13 +251,23 @@ static int make_ring(uint64_t bytes) {
     retire_ring();
     shm_unlink(g_name);  // a ring left by an engine that died
     int fd = shm_open(g_name, O_RDWR | O_CREAT | O_EXCL, 0600);
-    if (fd < 0) return -1;
+    if (fd < 0) {
+        g_ring_step = "shm_open";
+        g_ring_errno = errno;
+        return -1;
+    }
     if (ftruncate(fd, (off_t)total) != 0) {
+        g_ring_step = "ftruncate";
+        g_ring_errno = errno;
         close(fd);
         shm_unlink(g_name);
         return -1;
     }
     void *p = mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (p == MAP_FAILED) {
+        g_ring_step = "mmap";
+        g_ring_errno = errno;
+    }
     close(fd);
     if (p == MAP_FAILED) {
         shm_unlink(g_name);
@@ -171,8 +301,11 @@ static int ensure_ring(uint64_t bytes) {
     if (g_ring && bytes <= g_ring->slot_capacity) return 0;
     if (make_ring(bytes) != 0) {
         g_ring_off = 1;
+        diag("ring: capture=off reason=%s errno=%d name=%s bytes=%llu", g_ring_step ? g_ring_step : "none",
+             g_ring_errno, g_name, (unsigned long long)bytes);
         return -1;
     }
+    diag("ring: made name=%s bytes=%llu", g_name, (unsigned long long)bytes);
     return 0;
 }
 
@@ -189,15 +322,32 @@ static void copy_rows(uint8_t *dst, size_t dst_pitch, const uint8_t *src, size_t
 static void capture(SDL_Texture *t, const SDL_Rect *rect, const void *pixels, int pitch) {
     uint32_t fmt = 0;
     int w = 0, h = 0;
-    if (!real_query || real_query(t, &fmt, NULL, &w, &h) != 0 || w <= 0 || h <= 0) return;
+    if (!real_query) {
+        if (diag_once(DIAG_NO_QUERY)) diag("update: not captured, no SDL_QueryTexture");
+        return;
+    }
+    int qrc = real_query(t, &fmt, NULL, &w, &h);
+    if (qrc != 0 || w <= 0 || h <= 0) {
+        if (diag_once(DIAG_QUERY_FAILED)) diag("update: not captured, SDL_QueryTexture rc=%d size=%dx%d", qrc, w, h);
+        return;
+    }
     if (fmt != LAPK_FMT_ARGB8888) {
         if (g_ring) atomic_fetch_add_explicit(&g_ring->ignored_format, 1, memory_order_relaxed);
+        if (g_diag && g_diag_nformats < DIAG_MAX_FORMATS) {
+            int seen = 0;
+            for (int i = 0; i < g_diag_nformats; i++) seen |= g_diag_formats[i] == fmt;
+            if (!seen) {
+                g_diag_formats[g_diag_nformats++] = fmt;
+                diag("update: not captured, format=0x%08x size=%dx%d, want 0x%08x", fmt, w, h, LAPK_FMT_ARGB8888);
+            }
+        }
         return;
     }
     int64_t area = (int64_t)w * h;
     if (t != g_tex) {
         if (g_tex && area < g_area) {
             if (g_ring) atomic_fetch_add_explicit(&g_ring->ignored_small, 1, memory_order_relaxed);
+            if (diag_once(DIAG_SMALL)) diag("update: not captured, %dx%d is smaller than the texture followed", w, h);
             return;
         }
         g_tex = t;
@@ -271,12 +421,19 @@ static void capture(SDL_Texture *t, const SDL_Rect *rect, const void *pixels, in
     atomic_store_explicit(&r->last_height, (uint32_t)h, memory_order_relaxed);
     atomic_store_explicit(&r->last_publish_ns, ns, memory_order_relaxed);
     atomic_fetch_add_explicit(&r->frames_published, 1, memory_order_release);
+    if (diag_once(DIAG_FIRST_FRAME)) diag("frame: first published size=%dx%d full=%d", w, h, full);
 }
 
 EXPORT SDL_Texture *SDL_CreateTexture(SDL_Renderer *renderer, uint32_t format, int access, int w, int h) {
     pthread_once(&g_once, resolve);
-    if (!real_create) return NULL;
+    if (!real_create) {
+        if (diag_once(DIAG_NO_CREATE)) diag("create: no SDL_CreateTexture to call");
+        return NULL;
+    }
     SDL_Texture *t = real_create(renderer, format, access, w, h);
+    if (g_diag && atomic_load_explicit(&g_diag_creates, memory_order_relaxed) < DIAG_MAX_CREATES &&
+        atomic_fetch_add_explicit(&g_diag_creates, 1, memory_order_relaxed) < DIAG_MAX_CREATES)
+        diag("create: format=0x%08x access=%d size=%dx%d result=%s", format, access, w, h, t ? "ok" : "null");
     if (t && format == LAPK_FMT_ARGB8888 && w > 0 && h > 0) {
         // Make the ring now, so -health can tell "loaded, no frames yet"
         // from "never loaded" before the first update.
@@ -294,8 +451,15 @@ EXPORT SDL_Texture *SDL_CreateTexture(SDL_Renderer *renderer, uint32_t format, i
 
 EXPORT int SDL_UpdateTexture(SDL_Texture *t, const SDL_Rect *rect, const void *pixels, int pitch) {
     pthread_once(&g_once, resolve);
-    if (!real_update) return -1;
+    if (!real_update) {
+        if (diag_once(DIAG_NO_UPDATE)) diag("update: no SDL_UpdateTexture to call");
+        return -1;
+    }
     int rc = real_update(t, rect, pixels, pitch);
+    if (diag_once(DIAG_FIRST_UPDATE))
+        diag("update: first rc=%d texture=%d rect=%d pixels=%d pitch=%d capture=%s", rc, t != NULL, rect != NULL,
+             pixels != NULL, pitch, g_ring_off ? "off" : "on");
+    if (rc != 0 && diag_once(DIAG_UPDATE_FAILED)) diag("update: SDL_UpdateTexture rc=%d, not captured", rc);
     if (rc == 0 && t && pixels && pitch > 0 && !g_ring_off) {
         pthread_mutex_lock(&g_mu);
         capture(t, rect, pixels, pitch);

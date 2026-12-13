@@ -7,12 +7,13 @@
 //   fake_engine <capture.dylib> resolve
 //       Prints one JSON line: whether every SDL function the engine and
 //       libandroid_runtime look up resolves, and where the wrapped ones land.
-//   fake_engine <capture.dylib> frames <w> <h> <n> <fps> [extras] [hold-ms]
+//   fake_engine <capture.dylib> frames <w> <h> <n> <fps> [extras] [hold-ms] [format]
 //       Updates one streaming ARGB8888 texture n times at fps (0 = flat out),
 //       each frame lapk_pattern(i), with a padded source pitch. extras adds a
 //       smaller ARGB8888 texture, an ABGR8888 texture and a partial update.
 //       Then checks the ring from the outside and prints one JSON line. It
 //       holds the process for hold-ms before exiting, so an encoder can read.
+//       format, in hex, gives the texture another pixel format.
 //   fake_engine <ring-dir> interrupt-reader
 //       Plays a consumer killed mid-acquire: takes the consumer lock, swaps
 //       the slot the last consumer left (its front) for the fresh middle, as
@@ -196,12 +197,13 @@ int main(int argc, char **argv) {
     }
     if (strcmp(argv[2], "resolve") == 0) return resolve(h);
     if (strcmp(argv[2], "frames") != 0 || argc < 7) {
-        fprintf(stderr, "usage: fake_engine <capture.dylib> frames <w> <h> <n> <fps> [extras] [hold-ms]\n");
+        fprintf(stderr, "usage: fake_engine <capture.dylib> frames <w> <h> <n> <fps> [extras] [hold-ms] [format]\n");
         return 2;
     }
     int w = atoi(argv[3]), hgt = atoi(argv[4]), n = atoi(argv[5]), fps = atoi(argv[6]);
     int extras = argc > 7 && atoi(argv[7]) != 0;
     int hold_ms = argc > 8 ? atoi(argv[8]) : 0;
+    uint32_t format = argc > 9 ? (uint32_t)strtoul(argv[9], NULL, 16) : LAPK_FMT_ARGB8888;
 
     create_fn create = (create_fn)dlsym(h, "SDL_CreateTexture");
     update_fn update = (update_fn)dlsym(h, "SDL_UpdateTexture");
@@ -228,7 +230,7 @@ int main(int argc, char **argv) {
             return 1;
         }
     }
-    void *tex = create(ren, LAPK_FMT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, w, hgt);
+    void *tex = create(ren, format, SDL_TEXTUREACCESS_STREAMING, w, hgt);
     if (!tex) {
         fprintf(stderr, "SDL_CreateTexture failed\n");
         return 1;

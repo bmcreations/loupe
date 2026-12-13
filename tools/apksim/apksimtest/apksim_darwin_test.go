@@ -31,6 +31,7 @@ var built struct {
 	dir                    string
 	capture, enc           string
 	fakeEngine, realEngine string // realEngine is "" without an apksim pack
+	uidEngine              string // fakeEngine linked with test/fake_uid.c
 	realSDLDir             string
 }
 
@@ -104,8 +105,13 @@ func build(t *testing.T) {
 			append(cf, "-dynamiclib", "-fvisibility=hidden", "-install_name", "@rpath/libSDL2-2.0.0.dylib",
 				filepath.Join(src, "fake_sdl.c"), "-o", filepath.Join(fakeLib, "libSDL2-2.0.0.dylib")),
 			append(cf, filepath.Join(src, "fake_engine.c"), "-Wl,-rpath,"+fakeLib, "-o", filepath.Join(dir, "fake_engine")),
+			append(cf, "-dynamiclib", "-install_name", filepath.Join(dir, "libfake_uid.dylib"),
+				filepath.Join(src, "fake_uid.c"), "-o", filepath.Join(dir, "libfake_uid.dylib")),
+			append(cf, filepath.Join(src, "fake_engine.c"), filepath.Join(dir, "libfake_uid.dylib"), "-Wl,-rpath,"+fakeLib,
+				"-o", filepath.Join(dir, "fake_engine_uid")),
 		}
 		built.fakeEngine = filepath.Join(dir, "fake_engine")
+		built.uidEngine = filepath.Join(dir, "fake_engine_uid")
 		if d := packSDLDir(); d != "" {
 			built.realSDLDir = d
 			built.realEngine = filepath.Join(dir, "fake_engine_real")
@@ -336,6 +342,191 @@ func TestRingRefusesOpenDir(t *testing.T) {
 	if r.UpdatesFailed != 0 || r.Passthrough != 3 {
 		t.Errorf("updates_failed %d passthrough %d, want 0 and 3", r.UpdatesFailed, r.Passthrough)
 	}
+}
+
+// diagMarker is the file beside the dylib that turns its diagnostics on.
+const diagMarker = "loupe-apksim-capture.diag"
+
+// diagRun runs a fake engine to its end: n frames of a 64x48 texture in
+// format (hex, "" for ARGB8888). It returns the engine's JSON, its stderr and
+// the lines the capture dylib appended to the marker file, nil without one.
+func diagRun(t *testing.T, bin, dir, dylib string, env []string, n int, format string) (engineResult, string, []string) {
+	t.Helper()
+	args := []string{dylib, "frames", "64", "48", fmt.Sprint(n), "0", "0", "0"}
+	if format != "" {
+		args = append(args, format)
+	}
+	cmd := exec.Command(bin, args...)
+	cmd.Env = append(os.Environ(), env...)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("fake engine: %v\n%s%s", err, stdout.Bytes(), stderr.Bytes())
+	}
+	var r engineResult
+	if err := json.Unmarshal(bytes.TrimSpace(stdout.Bytes()), &r); err != nil {
+		t.Fatalf("fake engine output: %v\n%s", err, stdout.Bytes())
+	}
+	var lines []string
+	if b, err := os.ReadFile(filepath.Join(dir, diagMarker)); err == nil && len(b) > 0 {
+		lines = strings.Split(strings.TrimRight(string(b), "\n"), "\n")
+	}
+	return r, stderr.String(), lines
+}
+
+// withMarker makes an instance whose directory holds an empty marker file.
+func withMarker(t *testing.T) (dir, dylib string) {
+	t.Helper()
+	dir, dylib = instance(t)
+	if err := os.WriteFile(filepath.Join(dir, diagMarker), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return dir, dylib
+}
+
+// wantLine fails unless exactly one line holds every part.
+func wantLine(t *testing.T, lines []string, parts ...string) {
+	t.Helper()
+	n := 0
+	for _, l := range lines {
+		all := true
+		for _, p := range parts {
+			all = all && strings.Contains(l, p)
+		}
+		if all {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Errorf("%d lines hold %q, want 1:\n%s", n, parts, strings.Join(lines, "\n"))
+	}
+}
+
+// TestDiagnostics checks the capture dylib says why it captures nothing, only
+// when asked, and in a number of lines that does not grow with the frames.
+func TestDiagnostics(t *testing.T) {
+	build(t)
+	uid := fmt.Sprint(os.Getuid())
+
+	t.Run("off", func(t *testing.T) {
+		dir, dylib := instance(t)
+		r, stderr, _ := diagRun(t, built.fakeEngine, dir, dylib, []string{"LOUPE_APKSIM_DIAG=0"}, 3, "")
+		if r.Ring != "ok" || r.FramesPublished != 3 || stderr != "" {
+			t.Errorf("ring %+v stderr %q", r, stderr)
+		}
+		if _, err := os.Stat(filepath.Join(dir, diagMarker)); !os.IsNotExist(err) {
+			t.Errorf("a marker file appeared without being asked for: %v", err)
+		}
+	})
+
+	t.Run("marker", func(t *testing.T) {
+		dir, dylib := withMarker(t)
+		r, stderr, lines := diagRun(t, built.fakeEngine, dir, dylib, nil, 3, "")
+		if r.Ring != "ok" || r.FramesPublished != 3 || stderr != "" {
+			t.Errorf("ring %+v stderr %q", r, stderr)
+		}
+		real, err := filepath.EvalSymlinks(dir) // the loader names the dylib by its resolved path
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantLine(t, lines, "resolve: dylib="+real+"/loupe-apksim-capture.dylib sdl=", "libSDL2-2.0.0.dylib create=1 update=1 destroy=1 query=1")
+		wantLine(t, lines, "dir: capture=on reason=none", "dir="+real+" owner="+uid+" mode=700 euid="+uid+" uid="+uid, "ring=/lapk-")
+		wantLine(t, lines, "create: format=0x16362004 access=1 size=64x48 result=ok")
+		wantLine(t, lines, "ring: made name=/lapk-", "bytes=12288")
+		wantLine(t, lines, "update: first rc=0 texture=1 rect=0 pixels=1 pitch=320 capture=on")
+		wantLine(t, lines, "frame: first published size=64x48 full=1")
+		if len(lines) != 6 {
+			t.Errorf("%d lines, want 6:\n%s", len(lines), strings.Join(lines, "\n"))
+		}
+		// A longer run writes no more: the file gains the same six lines.
+		r, _, more := diagRun(t, built.fakeEngine, dir, dylib, nil, 100, "")
+		if r.FramesPublished != 100 || len(more) != 12 {
+			t.Errorf("after 100 more frames: published %d, %d lines, want 100 and 12:\n%s",
+				r.FramesPublished, len(more), strings.Join(more, "\n"))
+		}
+	})
+
+	t.Run("open directory", func(t *testing.T) {
+		dir, dylib := withMarker(t)
+		if err := os.Chmod(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		r, _, lines := diagRun(t, built.fakeEngine, dir, dylib, nil, 100, "")
+		if r.Ring == "ok" || r.UpdatesFailed != 0 || r.Passthrough != 100 {
+			t.Errorf("ring %+v", r)
+		}
+		wantLine(t, lines, "dir: capture=off reason=mode", "owner="+uid+" mode=755 euid="+uid, "ring=none")
+		wantLine(t, lines, "update: first rc=0", "capture=off")
+		if len(lines) != 4 { // resolve, dir, create, update
+			t.Errorf("%d lines, want 4:\n%s", len(lines), strings.Join(lines, "\n"))
+		}
+	})
+
+	t.Run("another format", func(t *testing.T) {
+		dir, dylib := withMarker(t)
+		r, _, lines := diagRun(t, built.fakeEngine, dir, dylib, nil, 100, "16762004")
+		if r.Ring != "absent" || r.UpdatesFailed != 0 || r.Passthrough != 100 {
+			t.Errorf("ring %+v", r)
+		}
+		if h, code := health(t, dir, 0); h.State != "no_ring" || code != 4 {
+			t.Errorf("health %+v exit %d, want no_ring 4", h, code)
+		}
+		wantLine(t, lines, "dir: capture=on")
+		wantLine(t, lines, "create: format=0x16762004 access=1 size=64x48 result=ok")
+		wantLine(t, lines, "update: not captured, format=0x16762004 size=64x48, want 0x16362004")
+		if len(lines) != 5 { // resolve, dir, create, first update, format
+			t.Errorf("%d lines, want 5:\n%s", len(lines), strings.Join(lines, "\n"))
+		}
+	})
+
+	// An engine whose process answers getuid itself: the directory is the
+	// user's and closed, and the dylib still turns capture off.
+	t.Run("another uid", func(t *testing.T) {
+		dir, dylib := withMarker(t)
+		r, _, lines := diagRun(t, built.uidEngine, dir, dylib, nil, 3, "")
+		if r.Ring != "absent" || r.UpdatesFailed != 0 || r.Passthrough != 3 {
+			t.Errorf("ring %+v", r)
+		}
+		if h, code := health(t, dir, 0); h.State != "no_ring" || code != 4 {
+			t.Errorf("health %+v exit %d, want no_ring 4", h, code)
+		}
+		wantLine(t, lines, "dir: capture=off reason=owner", "owner="+uid+" mode=700 euid=10000 uid=10000")
+	})
+
+	t.Run("environment", func(t *testing.T) {
+		dir, dylib := instance(t)
+		r, stderr, _ := diagRun(t, built.fakeEngine, dir, dylib, []string{"LOUPE_APKSIM_DIAG=1"}, 3, "")
+		if r.Ring != "ok" {
+			t.Errorf("ring %+v", r)
+		}
+		lines := strings.Split(strings.TrimRight(stderr, "\n"), "\n")
+		wantLine(t, lines, "dir: capture=on")
+		if len(lines) != 6 {
+			t.Errorf("%d lines on stderr, want 6:\n%s", len(lines), stderr)
+		}
+		if _, err := os.Stat(filepath.Join(dir, diagMarker)); !os.IsNotExist(err) {
+			t.Errorf("the dylib made a marker file: %v", err)
+		}
+	})
+
+	// A marker that is a symlink is not written through.
+	t.Run("symlink marker", func(t *testing.T) {
+		dir, dylib := instance(t)
+		target := filepath.Join(t.TempDir(), "target")
+		if err := os.WriteFile(target, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, filepath.Join(dir, diagMarker)); err != nil {
+			t.Fatal(err)
+		}
+		_, stderr, _ := diagRun(t, built.fakeEngine, dir, dylib, nil, 3, "")
+		if b, err := os.ReadFile(target); err != nil || len(b) != 0 {
+			t.Errorf("the symlink's target holds %q (%v), want nothing", b, err)
+		}
+		if !strings.Contains(stderr, "dir: capture=on") {
+			t.Errorf("stderr %q, want the lines there", stderr)
+		}
+	})
 }
 
 // TestRealSDL loads the apksim pack's own libSDL2 through the dylib, without
