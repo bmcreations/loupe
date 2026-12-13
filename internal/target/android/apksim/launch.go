@@ -50,11 +50,23 @@ type apksimLaunchState struct {
 	sent    string
 }
 
-// send records that a launch of component is going to run's engine.
-func (st *apksimLaunchState) send(run *apksimRun, component string) {
+// send records that a launch of component is going to run's engine. It is
+// recorded before the launch goes out, so ForegroundApp can name the app
+// while the engine it starts cannot yet. undo puts back what send replaced,
+// for a launch known not to have started; it does nothing once a later send
+// replaced this one.
+func (st *apksimLaunchState) send(run *apksimRun, component string) (undo func()) {
 	st.mu.Lock()
+	prevRun, prev := st.sentRun, st.sent
 	st.sentRun, st.sent = run, component
 	st.mu.Unlock()
+	return func() {
+		st.mu.Lock()
+		if st.sentRun == run && st.sent == component {
+			st.sentRun, st.sent = prevRun, prev
+		}
+		st.mu.Unlock()
+	}
 }
 
 // lastSent is the component last sent to run, or "" when none was.
@@ -200,21 +212,31 @@ func (a *Target) launchOverControl(ctx context.Context, run *apksimRun, pid int,
 		case <-time.After(apksimLaunchPoll):
 		}
 	}
-	apksimLaunchStateOf(a.proc).send(run, component)
+	undo := apksimLaunchStateOf(a.proc).send(run, component)
 	out, err := ctl.Do(ctx, "am start -n "+component)
 	var reply *ReplyError
 	if errors.As(err, &reply) {
 		// The form of a failed am's reply has not been captured. If am's
 		// own Error line is in it, map it the way adb's output maps.
 		if _, msg, ok := strings.Cut(reply.Line, "Error:"); ok {
+			undo()
 			_, err := android.ParseAm(component, "Error:"+msg, nil)
 			return nil, err
 		}
 	}
 	if err != nil {
+		// A request that went out may have started the activity, so only
+		// one that never did gives the record back.
+		if notSent(err) {
+			undo()
+		}
 		return nil, fmt.Errorf("am start %s over the control connection: %w", component, err)
 	}
-	return android.ParseAmStarting(component, string(out), nil)
+	res, err := android.ParseAmStarting(component, string(out), nil)
+	if err != nil && amRefused(string(out)) {
+		undo()
+	}
+	return res, err
 }
 
 // launchOverADB is the first launch, which starts the engine. adbd sends the
@@ -247,11 +269,15 @@ func (a *Target) launchOverADB(ctx context.Context, st *apksimLaunchState, run *
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	st.send(run, component)
+	undo := st.send(run, component)
 	out, err := a.rt.cfg.ADB.Shell(ctx, d.Info().Serial, "am", "start", "-n", android.ShellQuote(component))
 	res, err := android.ParseAmStarting(component, out, err)
-	if err != nil && !amRefused(out) {
-		st.lose(run)
+	if err != nil {
+		if amRefused(out) {
+			undo() // am said the launch did not happen
+		} else {
+			st.lose(run)
+		}
 	}
 	return res, err
 }

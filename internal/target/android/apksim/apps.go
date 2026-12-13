@@ -51,6 +51,14 @@ func (p apksimPackage) launcher() string {
 	return ""
 }
 
+// validLauncher reports whether act, a package's launcher() answer, is one a
+// package-only launch would start. InstalledApps' Launchable and
+// launcherActivity both use it, so a listing never offers a launch that
+// launcherActivity then refuses.
+func validLauncher(act string) bool {
+	return act != "" && android.ValidActivityName(act)
+}
+
 func (a *Target) packagesPath() string {
 	return filepath.Join(a.rt.cfg.Store.SandboxDir(a.name), "data", "system", "packages.json")
 }
@@ -95,7 +103,7 @@ func (a *Target) InstalledApps(ctx context.Context) ([]target.InstalledApp, erro
 			Label:       p.Label,
 			VersionName: p.VersionName,
 			VersionCode: p.VersionCode,
-			Launchable:  p.launcher() != "",
+			Launchable:  validLauncher(p.launcher()),
 		})
 	}
 	sort.Slice(apps, func(i, j int) bool { return apps[i].Package < apps[j].Package })
@@ -118,7 +126,7 @@ func (a *Target) launcherActivity(pkg string) (string, error) {
 		if act == "" {
 			return "", fmt.Errorf("%w: %s", android.ErrNoLaunchActivity, pkg)
 		}
-		if !android.ValidActivityName(act) {
+		if !validLauncher(act) {
 			return "", fmt.Errorf("apksim %s: %s lists launcher activity %q, which is not a class name", a.name, pkg, act)
 		}
 		return act, nil
@@ -159,10 +167,12 @@ func (a *Target) ForegroundApp(ctx context.Context) (*target.App, error) {
 	if err != nil {
 		return nil, err
 	}
-	// Background, as foreground does: the connection's own 2 s deadline
-	// bounds it, and a client that leaves mid-reply would otherwise drop the
-	// connection input and video share.
-	out, err := ctl.Do(context.Background(), "windows")
+	// Detached: ctx bounds only the wait in line, so a poll its client gave
+	// up on leaves the queue instead of delaying input behind a launch. Once
+	// sent, the connection's own 2 s deadline bounds it, since a client that
+	// leaves mid-reply would otherwise drop the connection input and video
+	// share.
+	out, err := ctl.DoDetached(ctx, "windows")
 	if err != nil {
 		return nil, fmt.Errorf("apksim %s: windows: %w", a.name, err)
 	}

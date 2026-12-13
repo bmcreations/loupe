@@ -39,6 +39,21 @@ func (e *ReplyError) Error() string {
 // that a reconnect and a ping did not recover from.
 var ErrControlDown = errors.New("apksim control connection is down")
 
+// notSentError is a Do failure from before cmd was written: the engine never
+// saw it. It unwraps to the cause, so errors.Is still finds ctx's error,
+// net.ErrClosed or ErrControlDown.
+type notSentError struct{ err error }
+
+func (e *notSentError) Error() string { return e.err.Error() }
+func (e *notSentError) Unwrap() error { return e.err }
+
+// notSent reports whether err, from Do or DoDetached, failed before the
+// command was written, so the engine cannot have applied it.
+func notSent(err error) bool {
+	var n *notSentError
+	return errors.As(err, &n)
+}
+
 // Control is the one connection to an instance's control.sock. Every
 // request goes through it one at a time, in arrival order, because a request
 // blocked on a second connection is what wedged the engine in the first probe.
@@ -99,24 +114,41 @@ func (c *Control) Hold(ctx context.Context) (release func(), err error) {
 // `input down|move X Y` marks a touch held and `input up|cancel` clears it, so
 // a reconnect can cancel the touch the engine still holds.
 func (c *Control) Do(ctx context.Context, cmd string) ([]byte, error) {
+	return c.do(ctx, ctx, cmd)
+}
+
+// DoDetached is Do for a caller that may leave while its request waits in
+// line but must not cut the reply short: ctx bounds only the wait for the
+// turn, and once the turn is held the request runs to its reply or the
+// connection's own deadline. A caller leaving mid-reply would otherwise drop
+// the connection that input and video share.
+func (c *Control) DoDetached(ctx context.Context, cmd string) ([]byte, error) {
+	return c.do(ctx, context.Background(), cmd)
+}
+
+// do waits for the turn while waitCtx lasts, then sends cmd under ctx.
+func (c *Control) do(waitCtx, ctx context.Context, cmd string) ([]byte, error) {
 	if strings.ContainsAny(cmd, "\r\n") || cmd == "" {
 		return nil, fmt.Errorf("apksim: bad control command %q", cmd)
 	}
 	select {
 	case c.turn <- struct{}{}:
-	case <-ctx.Done():
-		return nil, ctx.Err()
+	case <-waitCtx.Done():
+		return nil, &notSentError{waitCtx.Err()}
 	}
 	defer func() { <-c.turn }()
 
 	if c.isClosed() {
-		return nil, fmt.Errorf("apksim %q: %w", cmd, net.ErrClosed)
+		return nil, &notSentError{fmt.Errorf("apksim %q: %w", cmd, net.ErrClosed)}
 	}
 	if c.broken != nil {
-		return nil, c.broken
+		return nil, &notSentError{c.broken}
+	}
+	if err := waitCtx.Err(); err != nil {
+		return nil, &notSentError{err} // the caller left before anything was sent
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, &notSentError{err}
 	}
 	payload, err := c.roundTrip(ctx, cmd)
 	if err == nil {
@@ -129,7 +161,7 @@ func (c *Control) Do(ctx context.Context, cmd string) ([]byte, error) {
 		return nil, err
 	}
 	if c.conn == nil {
-		return nil, err // the dial failed; nothing was sent
+		return nil, &notSentError{err} // the dial failed; nothing was sent
 	}
 	// The engine did not answer in time, or the caller left mid-reply: the
 	// connection's position in the reply stream is unknown, and so is whether

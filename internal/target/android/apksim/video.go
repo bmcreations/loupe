@@ -724,7 +724,7 @@ func (v *Video) OpenStream(ctx context.Context, cfg StreamConfig, opts target.Op
 	if engineUp == nil {
 		engineUp = func() time.Time { return opened }
 	}
-	w := &apksimFrameWait{v: v, enc: enc, cfg: cfg, engineUp: engineUp, wait: apksimNoRingWait(engineUp(), opened)}
+	w := &apksimFrameWait{v: v, enc: enc, cfg: cfg, engineUp: engineUp, full: apksimHealthWait, wait: apksimNoRingWait(engineUp(), opened)}
 	s := &VideoStream{
 		v:       v,
 		cfg:     cfg,
@@ -840,6 +840,7 @@ type apksimFrameWait struct {
 	enc      string
 	cfg      StreamConfig
 	engineUp func() time.Time
+	full     time.Duration // apksimHealthWait when the wait began
 	wait     time.Duration // the next call's -wait
 	ringSeen bool
 	empty    Health // the last no_frames answer, for apksimFormatRose
@@ -863,7 +864,11 @@ func (w *apksimFrameWait) run(ctx context.Context) error {
 // neither means ask again.
 func (w *apksimFrameWait) step(ctx context.Context) (bool, error) {
 	cfg := w.cfg
-	fg := cfg.Foreground != nil && cfg.Foreground()
+	// fg is read only for a full apksimHealthWait, the one wait it judges.
+	// Asking `windows` waits for the control turn, which a first adb launch
+	// holds while the engine starts, so OpenStream's zero-wait probe, and the
+	// no-ring polls before it, must not ask.
+	fg := w.wait == w.full && cfg.Foreground != nil && cfg.Foreground()
 	h, err := apksimHealth(ctx, w.enc, cfg.Dir, w.wait)
 	if err != nil {
 		return false, err
@@ -887,13 +892,13 @@ func (w *apksimFrameWait) step(ctx context.Context) (bool, error) {
 			return false, apksimNoVideoErr(cfg.PackDir, why)
 		}
 		w.empty = h
-		if fg && w.wait == apksimHealthWait {
-			why := fmt.Sprintf("no frame in %s with an app in the foreground", apksimHealthWait)
+		if fg && w.wait == w.full {
+			why := fmt.Sprintf("no frame in %s with an app in the foreground", w.full)
 			w.v.MarkNoVideo(cfg.PackDir, why)
 			return false, apksimNoVideoErr(cfg.PackDir, why)
 		}
 		w.ringSeen = true
-		w.wait = apksimHealthWait
+		w.wait = w.full
 	case apksimWait:
 		w.wait = apksimNoRingWait(engineAt, time.Now())
 	}

@@ -217,9 +217,15 @@ func runTool(ctx context.Context, env []string, name string, args ...string) ([]
 	return out.Bytes(), errb.Bytes(), err
 }
 
-// avdManagerCheckTimeout bounds the startup run of avdmanager, which starts a
+// avdManagerCheckTimeout bounds one startup run of avdmanager, which starts a
 // JVM. One that does not finish in it is left out like one that fails.
-const avdManagerCheckTimeout = 20 * time.Second
+// avdManagerDiscoveryTimeout bounds all of them together: the server's own
+// environment and each JDK tried after it run before the HTTP listener
+// starts, so the number of JDKs found must not multiply the wait.
+var (
+	avdManagerCheckTimeout     = 20 * time.Second
+	avdManagerDiscoveryTimeout = 30 * time.Second
+)
 
 // avdManagerFailure is why avdmanager does not run, or "" when it does.
 // avdmanager is a script that starts Java: JAVA_HOME's, else `java` on PATH,
@@ -227,9 +233,9 @@ const avdManagerCheckTimeout = 20 * time.Second
 // Studio and no Java runtime, it is found and fails every create with "Unable
 // to locate a Java Runtime". Running it, with the env a create gets, is the
 // one check that agrees with the script; `list device -c` only lists the
-// device definitions.
-func avdManagerFailure(avdmanager, avdHome string, javaEnv []string) string {
-	ctx, cancel := context.WithTimeout(context.Background(), avdManagerCheckTimeout)
+// device definitions. ctx bounds it along with avdManagerCheckTimeout.
+func avdManagerFailure(ctx context.Context, avdmanager, avdHome string, javaEnv []string) string {
+	ctx, cancel := context.WithTimeout(ctx, avdManagerCheckTimeout)
 	defer cancel()
 	env := append([]string{"ANDROID_AVD_HOME=" + avdHome}, javaEnv...)
 	out, errOut, err := runTool(ctx, env, avdmanager, "list", "device", "-c")
@@ -250,8 +256,12 @@ func avdManagerFailure(avdmanager, avdHome string, javaEnv []string) string {
 // (nil for the server's own). why is the first failure when none runs.
 // launchd starts loupe with no JAVA_HOME and the macOS java stub on PATH, so
 // on a Mac whose JDK is Homebrew's the server's own environment always fails.
+// A home already tried is skipped, the inherited JAVA_HOME included, since
+// the first run had it, and all runs share avdManagerDiscoveryTimeout.
 func avdManagerJava(cfg DeviceCreatorConfig) (env []string, why string) {
-	why = avdManagerFailure(cfg.AVDManager, cfg.AVDHome, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), avdManagerDiscoveryTimeout)
+	defer cancel()
+	why = avdManagerFailure(ctx, cfg.AVDManager, cfg.AVDHome, nil)
 	if why == "" {
 		return nil, ""
 	}
@@ -259,9 +269,21 @@ func avdManagerJava(cfg DeviceCreatorConfig) (env []string, why string) {
 	if homes == nil {
 		homes = android.JavaHomes
 	}
+	tried := map[string]bool{}
+	if h := os.Getenv("JAVA_HOME"); h != "" {
+		tried[filepath.Clean(h)] = true
+	}
 	for _, h := range homes() {
+		if h == "" || tried[filepath.Clean(h)] {
+			continue
+		}
+		tried[filepath.Clean(h)] = true
+		if ctx.Err() != nil {
+			fmt.Fprintf(os.Stderr, "warning: looking for a JDK avdmanager runs with took over %s; the rest are not tried\n", avdManagerDiscoveryTimeout)
+			break
+		}
 		env := []string{"JAVA_HOME=" + h}
-		if avdManagerFailure(cfg.AVDManager, cfg.AVDHome, env) == "" {
+		if avdManagerFailure(ctx, cfg.AVDManager, cfg.AVDHome, env) == "" {
 			return env, ""
 		}
 	}

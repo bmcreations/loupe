@@ -312,6 +312,7 @@ type apksimRun struct {
 	packDir   string
 	ctl       *Control
 	stream    *VideoStream
+	tearing   bool      // teardown has taken stream; OpenVideo publishes none after
 	videoErr  error     // set when this boot has no capture library
 	engineAt  time.Time // when the engine first accepted on its socket
 	adbReady  bool      // adb lists the serial as a device; final once readyWait is set
@@ -735,7 +736,10 @@ func (p *Process) exitCause(run *apksimRun, waitErr error) error {
 func (p *Process) teardown(run *apksimRun, cause error) {
 	run.once.Do(func() {
 		run.cancel()
+		// tearing, set with the snapshot, makes an OpenVideo still opening
+		// close its stream instead of publishing one this teardown misses.
 		p.mu.Lock()
+		run.tearing = true
 		stream, ctl, listening := run.stream, run.ctl, run.listening
 		p.mu.Unlock()
 		if stream != nil {
@@ -1083,7 +1087,7 @@ func (p *Process) OpenVideo(ctx context.Context, opts target.Options, foreground
 	defer p.videoMu.Unlock()
 	p.mu.Lock()
 	run := p.run
-	if run == nil || !run.listening {
+	if run == nil || !run.listening || run.tearing {
 		p.mu.Unlock()
 		return nil, fmt.Errorf("%w: %s", ErrNotRunning, p.name)
 	}
@@ -1116,7 +1120,7 @@ func (p *Process) OpenVideo(ctx context.Context, opts target.Options, foreground
 		return nil, err
 	}
 	p.mu.Lock()
-	if p.run != run {
+	if p.run != run || run.tearing {
 		p.mu.Unlock()
 		_ = s.Close()
 		return nil, fmt.Errorf("%w: %s", ErrNotRunning, p.name)

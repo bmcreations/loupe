@@ -239,6 +239,16 @@ func fakeApksimEnc(args []string) int {
 		return 0
 	case has("-remove"):
 		fakeLog("enc.log", "remove "+flagValue(args, "-ring"))
+		// LOUPE_APKSIM_FAKE_REMOVE_GATE holds the removal until that file
+		// exists, so a test can act while teardown is between its start and
+		// unpublishing the run.
+		if gate := os.Getenv("LOUPE_APKSIM_FAKE_REMOVE_GATE"); gate != "" {
+			for deadline := time.Now().Add(4 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+				if _, err := os.Stat(gate); err == nil {
+					break
+				}
+			}
+		}
 		return 0
 	case has("-health"):
 		return fakeHealth(args)
