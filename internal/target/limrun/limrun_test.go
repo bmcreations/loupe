@@ -601,6 +601,7 @@ func TestIOSCustomTargetLifecycleStreamAndOperations(t *testing.T) {
 					// The nested shape of the SDK's InstanceInfo.
 					return []byte(`{
 						"metadata": {"id": "ios_99"},
+						"width": 480, "height": 1080,
 						"status": {
 							"state": "ready",
 							"token": "tok_secret_ios_99",
@@ -782,6 +783,8 @@ func TestIOSCustomTargetLifecycleStreamAndOperations(t *testing.T) {
 	if m := st.Meta(); m.Width != 480 || m.Height != 1080 || m.Codec != "h264" {
 		t.Fatalf("Meta after SPS = %+v, want 480x1080 h264", m)
 	}
+	// ScreenSize is native pixels from the create response. It matches the
+	// stream's size here only because the fake device streams at native size.
 	w, h, err := iosTgt.ScreenSize(context.Background())
 	if err != nil || w != 480 || h != 1080 {
 		t.Fatalf("ScreenSize = (%d, %d, %v), want 480x1080", w, h, err)

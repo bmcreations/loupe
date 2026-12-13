@@ -228,14 +228,15 @@ func TestIOSScaleDerivedFromAccessibilityRoot(t *testing.T) {
 	}
 }
 
-// A stream downscaled by MaxSize is smaller than native. Pixels are the
-// stream's, so Inspect, ScreenSize and input all use stream/points, and node
-// bounds stay inside the header.
-func TestIOSDownscaledStreamUsesStreamPixelSpace(t *testing.T) {
+// A stream downscaled by MaxSize is smaller than native. /api/ui and
+// /api/input stay in native pixels (the space Screenshot --size full is in),
+// and a viewer's stream pixels are converted as a fraction of the stream's own
+// frame.
+func TestIOSDownscaledStreamKeepsNativeSpace(t *testing.T) {
 	conn := newMockIOSConn()
 	conn.replyFn = sdkReplier(portraitInfo(393, 852))
 	tgt := newTestIOSTarget(func(context.Context, string, string) (IOSConn, error) { return conn, nil })
-	tgt.width, tgt.height, tgt.scale = 590, 1278, 3 // 393x852 pt screen at half native size
+	tgt.width, tgt.height, tgt.scale = 1179, 2556, 3 // 393x852 pt screen
 	tgt.ptProbed = true
 	tgt.runCLI = func(_ context.Context, _ []string, args ...string) ([]byte, error) {
 		return []byte(`{"width":393,"height":852,"scale":3,"root":{"type":"XCUIElementTypeApplication",
@@ -248,28 +249,31 @@ func TestIOSDownscaledStreamUsesStreamPixelSpace(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
+	// The stream's SPS reports half native.
+	st.(*iosStream).updateDimensions(590, 1278, 0)
 
 	ui, err := tgt.Inspect(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ui.Width != 590 || ui.Height != 1278 {
-		t.Fatalf("ui size = %dx%d, want the stream's 590x1278", ui.Width, ui.Height)
+	if ui.Width != 1179 || ui.Height != 2556 {
+		t.Fatalf("ui size = %dx%d, want native 1179x2556", ui.Width, ui.Height)
 	}
 	b := ui.Root.Children[0].Bounds
-	if b[2] > ui.Width || b[3] > ui.Height {
-		t.Fatalf("button bounds %v fall outside the %dx%d header", b, ui.Width, ui.Height)
+	if b != [4]int{879, 2256, 1179, 2556} {
+		t.Fatalf("button bounds %v, want native [879 2256 1179 2556]", b)
 	}
-	if w, h, err := tgt.ScreenSize(context.Background()); err != nil || w != 590 || h != 1278 {
-		t.Fatalf("ScreenSize = (%d,%d,%v), want 590x1278", w, h, err)
+	if w, h, err := tgt.ScreenSize(context.Background()); err != nil || w != 1179 || h != 2556 {
+		t.Fatalf("ScreenSize = (%d,%d,%v), want native 1179x2556", w, h, err)
 	}
 
-	// The centre /api/ui reports, fed back to input, hits the button's
-	// centre in points: (343, 802).
-	c := ui.Root.Children[0].Center
-	if err := st.Touch(target.Touch{Action: target.TouchDown, X: int32(c[0]), Y: int32(c[1])}); err != nil {
+	// A viewer touch at the button's centre in the stream's 590x1278 frame, and
+	// a swipe at the centre /api/ui reports in native pixels, both hit the
+	// button's centre in points: (343, 802).
+	if err := st.Touch(target.Touch{Action: target.TouchDown, X: 515, Y: 1203}); err != nil {
 		t.Fatal(err)
 	}
+	c := ui.Root.Children[0].Center
 	if err := tgt.Swipe(context.Background(), c[0], c[1], c[0], c[1], 0); err != nil {
 		t.Fatal(err)
 	}

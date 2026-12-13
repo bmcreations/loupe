@@ -585,12 +585,14 @@ func (s *iosStream) Scroll(sc target.Scroll) error {
 	})
 }
 
-// point converts stream-pixel coordinates to points.
+// point converts stream-pixel coordinates to points, as a fraction of the
+// frame the viewer is looking at (this stream's own size, not the native one).
 func (s *iosStream) point(x, y int) (float64, float64) {
 	if s.owner == nil {
 		return float64(x), float64(y)
 	}
-	return s.owner.pointX(x), s.owner.pointY(y)
+	m := s.Meta()
+	return s.owner.streamPoint(x, y, m.Width, m.Height)
 }
 
 // Key sends a key. Home and lock are hardware buttons; enter, backspace, tab
@@ -775,7 +777,7 @@ func (s *iosStream) updateDimensions(w, h int, scale float64) {
 	s.meta.Height = h
 	s.mu.Unlock()
 	if s.owner != nil {
-		s.owner.setDimensions(w, h, scale)
+		s.owner.noteStreamSize(w, h, scale)
 	}
 }
 

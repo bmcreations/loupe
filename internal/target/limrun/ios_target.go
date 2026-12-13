@@ -46,12 +46,16 @@ type IOSTarget struct {
 	trace  func(map[string]any)
 
 	mu sync.Mutex
-	// width and height are the pixel space agents and viewers address: the
-	// open stream's size once its SPS has been read, else the size from the
-	// create response. ScreenSize and /api/ui report it. Limrun's touch,
-	// scroll and accessibility coordinates are in points, so every
-	// coordinate that crosses the boundary is converted per axis with
-	// scalesLocked.
+	// width and height are the native device pixels agents address: the size
+	// from the create response, refined by a full-resolution screenshot. They
+	// are NOT the open stream's size: the stream's picture ramps from a small
+	// size to a larger one while it settles, and a space that moved under
+	// /api/ui and /api/input would shift every target between two calls. The
+	// stream's SPS only flips them when the orientation changes (noteStreamSize).
+	// Limrun's touch, scroll and accessibility coordinates are in points, so
+	// every coordinate that crosses the boundary is converted per axis with
+	// scalesLocked; a viewer's coordinates are in the stream's own pixels and
+	// go through streamPoint.
 	width, height int
 	// ptWidth and ptHeight are the logical size in points, learned from
 	// deviceInfo or the accessibility root.
@@ -63,6 +67,9 @@ type IOSTarget struct {
 	// background, so a stream opened before any Inspect still learns it.
 	ptProbed bool
 	stream   *iosStream
+	// nativeTried is when ensureNative last asked for a screenshot, so a
+	// broken screenshot path is not retried on every input.
+	nativeTried time.Time
 
 	// rtc tunes the WebRTC receiver; zero in production, set by tests.
 	rtc rtcSettings
@@ -237,41 +244,94 @@ func (t *IOSTarget) closeStream() {
 	}
 }
 
-func (t *IOSTarget) setDimensions(w, h int, scale float64) {
-	t.mu.Lock()
-	if w > 0 && h > 0 {
-		t.width = w
-		t.height = h
+// setNativeSize records the native pixel size read from a full-resolution
+// screenshot.
+func (t *IOSTarget) setNativeSize(w, h int) {
+	if w <= 0 || h <= 0 {
+		return
 	}
+	t.mu.Lock()
+	t.width, t.height = w, h
+	t.mu.Unlock()
+}
+
+// noteStreamSize is what the stream's SPS tells the target. The stream's
+// pixel size is deliberately not kept: it ramps (300x654, 450x978, 602x1310,
+// 640x1398 on a live instance) and the native space must not move with it.
+// Only a change of orientation carries over, since a rotation swaps the
+// native axes too and the next screenshot may not have run yet.
+func (t *IOSTarget) noteStreamSize(w, h int, scale float64) {
+	t.mu.Lock()
 	if scale > 0 {
 		t.scale = scale
+	}
+	if w > 0 && h > 0 && t.width > 0 && t.height > 0 && (w >= h) != (t.width >= t.height) {
+		t.width, t.height = t.height, t.width
 	}
 	t.mu.Unlock()
 }
 
-// scalesLocked is how many pixels of the stream (or create-response) space
-// make one Limrun point, per axis: width over point width, height over point
-// height. The two differ whenever the stream's aspect ratio is not the
-// screen's (a stream sized to a MaxSize box, or one rounded to even
-// dimensions), and a single factor taken from the long side drifts the short
-// axis. If the stream and the point size disagree about orientation (the
-// device rotated after one of them was read) the point size is swapped, so
-// the factors pair width with width. With no point size, the scale Limrun
+func saneScale(k float64) bool { return k >= 0.25 && k <= 8 }
+
+// pointsLocked is the screen's size in points: the one learned from
+// deviceInfo or the accessibility tree, else native pixels over the reported
+// scale.
+func (t *IOSTarget) pointsLocked() (pw, ph float64, ok bool) {
+	if t.havePointsLocked() {
+		return t.ptWidth, t.ptHeight, true
+	}
+	if t.width > 0 && t.height > 0 && saneScale(t.scale) {
+		return float64(t.width) / t.scale, float64(t.height) / t.scale, true
+	}
+	return 0, 0, false
+}
+
+// streamPoint converts a coordinate in the open stream's pixel space (the
+// size its SPS reported, mw x mh) to points. It is a fraction of the stream's
+// frame, so it stays right at every step of the stream's resolution ramp.
+func (t *IOSTarget) streamPoint(x, y, mw, mh int) (float64, float64) {
+	t.mu.Lock()
+	pw, ph, ok := t.pointsLocked()
+	if ok && mw > 0 && mh > 0 {
+		if (mw >= mh) != (pw >= ph) {
+			pw, ph = ph, pw
+		}
+		t.mu.Unlock()
+		return round2(float64(x) * pw / float64(mw)), round2(float64(y) * ph / float64(mh))
+	}
+	sx, sy := t.scalesLocked()
+	t.mu.Unlock()
+	return scaleDown(x, sx), scaleDown(y, sy)
+}
+
+func scaleDown(px int, k float64) float64 {
+	if k == 1 {
+		return float64(px)
+	}
+	return round2(float64(px) / k)
+}
+
+// scalesLocked is how many native pixels make one Limrun point, per axis:
+// native width over point width, native height over point height. The two
+// can differ when the points were read for another aspect (rounded sizes), and
+// a single factor taken from the long side drifts the short axis. If the
+// native size and the point size disagree about orientation (the device
+// rotated after one of them was read) the point size is swapped, so the
+// factors pair width with width. With no point size, the scale Limrun
 // reported is used for both; with nothing known, 1 (coordinates pass
 // through).
 func (t *IOSTarget) scalesLocked() (sx, sy float64) {
-	sane := func(k float64) bool { return k >= 0.25 && k <= 8 }
 	if t.havePointsLocked() && t.width > 0 && t.height > 0 {
 		pw, ph := t.ptWidth, t.ptHeight
 		if (t.width >= t.height) != (pw >= ph) {
 			pw, ph = ph, pw
 		}
 		sx, sy = float64(t.width)/pw, float64(t.height)/ph
-		if sane(sx) && sane(sy) {
+		if saneScale(sx) && saneScale(sy) {
 			return sx, sy
 		}
 	}
-	if sane(t.scale) {
+	if saneScale(t.scale) {
 		return t.scale, t.scale
 	}
 	return 1, 1
@@ -285,8 +345,8 @@ func (t *IOSTarget) scales() (float64, float64) {
 
 func round2(v float64) float64 { return math.Round(v*100) / 100 }
 
-// pointX and pointY convert a coordinate in the stream's pixel space to
-// Limrun points, each by its own axis factor.
+// pointX and pointY convert a coordinate in the native pixel space to Limrun
+// points, each by its own axis factor.
 func (t *IOSTarget) pointX(px int) float64 {
 	sx, _ := t.scales()
 	if sx == 1 {
@@ -317,25 +377,48 @@ func (t *IOSTarget) Describe(context.Context) (target.Description, error) {
 	}, nil
 }
 
-// ScreenSize returns the simulator's screen dimensions in device pixels: the
-// stream's, else the create response's, else the size of a full-resolution
-// screenshot. (`ios info` and deviceInfo report points, not pixels.)
+// ScreenSize returns the simulator's native screen size in device pixels: the
+// create response's (or the last screenshot's), else the size of a
+// full-resolution screenshot. It does not follow the stream, whose picture
+// size ramps. (`ios info` and deviceInfo report points, not pixels.)
 func (t *IOSTarget) ScreenSize(ctx context.Context) (int, int, error) {
+	t.ensureNative(ctx)
 	t.mu.Lock()
 	w, h := t.width, t.height
 	t.mu.Unlock()
 	if w > 0 && h > 0 {
 		return w, h, nil
 	}
-	if t.runCLI != nil {
-		if png, err := t.Screenshot(ctx); err == nil {
-			if cfg, _, err := image.DecodeConfig(bytes.NewReader(png)); err == nil && cfg.Width > 0 && cfg.Height > 0 {
-				t.setDimensions(cfg.Width, cfg.Height, 0)
-				return cfg.Width, cfg.Height, nil
-			}
+	return 0, 0, errors.New("limrun: iOS screen size not known yet")
+}
+
+// nativeRetry is how long a failed native-size read is left alone.
+const nativeRetry = 10 * time.Second
+
+// ensureNative reads the native size from a full-resolution screenshot when
+// none is known (the create response of a live instance carries no pixel
+// size), so input and the accessibility tree are always converted against
+// native pixels and never against whatever the stream is showing.
+func (t *IOSTarget) ensureNative(ctx context.Context) {
+	if t.runCLI == nil {
+		return
+	}
+	now := t.now
+	if now == nil {
+		now = time.Now
+	}
+	t.mu.Lock()
+	if t.width > 0 && t.height > 0 || (!t.nativeTried.IsZero() && now().Sub(t.nativeTried) < nativeRetry) {
+		t.mu.Unlock()
+		return
+	}
+	t.nativeTried = now()
+	t.mu.Unlock()
+	if png, err := t.Screenshot(ctx); err == nil {
+		if cfg, _, err := image.DecodeConfig(bytes.NewReader(png)); err == nil {
+			t.setNativeSize(cfg.Width, cfg.Height)
 		}
 	}
-	return 0, 0, errors.New("limrun: iOS screen size not known yet")
 }
 
 // iosArgs is a `lim ios` command for this instance. --id is always passed:
@@ -348,13 +431,12 @@ func (t *IOSTarget) iosArgs(verb string, positional []string, flags ...string) [
 	return append(args, flags...)
 }
 
-// tapAction is a tap at device-pixel coordinates. The wire tap is in points.
-// With a known stream size, screenWidth and screenHeight name the pixel
-// space the coordinates are in, so the server converts with the screen's own
-// geometry. Without one (a stream that has not delivered its first picture
-// has no size) the coordinates are converted here with whatever scale is
-// known, like every other input, and no pixel space is named: a tap is never
-// left in pixels that the server would read as points.
+// tapAction is a tap at native device-pixel coordinates. The wire tap is in
+// points. With a known native size, screenWidth and screenHeight name the
+// pixel space the coordinates are in, so the server converts with the
+// screen's own geometry. Without one the coordinates are converted here with
+// whatever scale is known, like every other input, and no pixel space is
+// named: a tap is never left in pixels that the server would read as points.
 func (t *IOSTarget) tapAction(x, y int) map[string]any {
 	t.mu.Lock()
 	w, h := t.width, t.height
@@ -367,6 +449,7 @@ func (t *IOSTarget) tapAction(x, y int) map[string]any {
 
 // Tap injects a tap at device-pixel coordinates (x, y).
 func (t *IOSTarget) Tap(ctx context.Context, x, y int) error {
+	t.ensureNative(ctx)
 	return t.dispatch(ctx, []map[string]any{t.tapAction(x, y)}, func(ctx context.Context) error {
 		// `ios tap X Y` takes integer points (oclif Args.integer), and a
 		// negative number would parse as a flag, so round and clamp: no
@@ -402,6 +485,7 @@ func (t *IOSTarget) swipeActions(x1, y1, x2, y2, ms int) []map[string]any {
 
 // Swipe drags from (x1, y1) to (x2, y2) over ms milliseconds.
 func (t *IOSTarget) Swipe(ctx context.Context, x1, y1, x2, y2 int, ms int) error {
+	t.ensureNative(ctx)
 	return t.dispatch(ctx, t.swipeActions(x1, y1, x2, y2, ms), nil)
 }
 
@@ -552,22 +636,18 @@ func (t *IOSTarget) Inspect(ctx context.Context) (*target.UI, error) {
 	if err != nil {
 		return nil, fmt.Errorf("limrun ios ax tree: %w", err)
 	}
+	t.ensureNative(ctx)
 	if t.orientationConflict(ui) {
-		// The pixel size we hold (create response or a stream that has not
+		// The native size we hold (create response, or a stream that has not
 		// reported since the rotation) and the tree disagree about which way
 		// is up. A per-axis scale cannot fix that: the tree's rectangles are
-		// laid out for the other orientation. With no stream open, re-read
-		// the pixel size from a full screenshot, which is the device as it is
-		// now. With a stream open its size is the space the viewer addresses,
-		// and a native-size screenshot would replace it with a larger one, so
-		// leave it for the stream to report after the rotation. Either way,
-		// refuse the tree if they still disagree: the device may be
-		// mid-rotation.
-		if t.activeStream() == nil {
-			if png, err := t.Screenshot(ctx); err == nil {
-				if cfg, _, err := image.DecodeConfig(bytes.NewReader(png)); err == nil && cfg.Width > 0 && cfg.Height > 0 {
-					t.setDimensions(cfg.Width, cfg.Height, 0)
-				}
+		// laid out for the other orientation. Re-read the native size from a
+		// full screenshot, which is the device as it is now; the stream's
+		// size plays no part in it. Refuse the tree if they still disagree:
+		// the device may be mid-rotation.
+		if png, err := t.Screenshot(ctx); err == nil {
+			if cfg, _, err := image.DecodeConfig(bytes.NewReader(png)); err == nil && cfg.Width > 0 && cfg.Height > 0 {
+				t.setNativeSize(cfg.Width, cfg.Height)
 			}
 		}
 		if t.orientationConflict(ui) {
