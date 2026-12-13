@@ -1,0 +1,428 @@
+//go:build !windows
+
+package android
+
+import (
+	"context"
+	"errors"
+	"os"
+	"strings"
+	"sync/atomic"
+	"syscall"
+	"testing"
+	"time"
+)
+
+// newReadyAPKSim is an apksim target whose engine pack is on disk and whose
+// fake CLI prints its listening line at once. The manager's device sync has
+// reached its runtime, as it has in a loupe that runs adb.
+func newReadyAPKSim(t *testing.T) (*apksimTestEnv, *APKSim) {
+	t.Helper()
+	e := newApksimTestEnv(t, "listen")
+	sim, err := e.store.Get("phone")
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := NewAPKSim(e.rt, sim)
+	_ = a.OwnedSerial() // what the manager's device sync calls on every listing
+	return e, a
+}
+
+// setReadyBound shortens the wait for adb for one test.
+func setReadyBound(t *testing.T, e *apksimTestEnv, d time.Duration) {
+	t.Helper()
+	old := apksimReadyBound
+	apksimReadyBound = d
+	t.Cleanup(func() {
+		_ = e.rt.StopAll(context.Background())
+		apksimReadyBound = old
+	})
+}
+
+// startBoot runs boot and returns once the simulator it started has printed
+// its listening line, with the CLI's pid and the serial it runs.
+func startBoot(t *testing.T, e *apksimTestEnv, a *APKSim, boot func() error) (booted chan error, pid int, serial string) {
+	t.Helper()
+	starts := len(e.f.lines("cli.json"))
+	booted = make(chan error, 1)
+	go func() { booted <- boot() }()
+	apksimWaitFor(t, func() bool { return len(e.f.lines("cli.json")) > starts })
+	pid = e.f.cliRecord(t).PID
+	killOnCleanup(t, pid)
+	apksimWaitFor(t, func() bool { return a.proc.Status().State == "running" })
+	return booted, pid, procSerial(a.proc)
+}
+
+// procSerial reads the serial without counting as a device sync, which
+// OwnedSerial does.
+func procSerial(p *ApksimProcess) string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.serial
+}
+
+// notYet fails the test if the boot returns within 300ms.
+func notYet(t *testing.T, booted chan error, when string) {
+	t.Helper()
+	select {
+	case err := <-booted:
+		t.Fatalf("Boot returned %v %s", err, when)
+	case <-time.After(300 * time.Millisecond):
+	}
+}
+
+// bootResult is what the boot returned, within 10 s.
+func bootResult(t *testing.T, booted chan error) error {
+	t.Helper()
+	select {
+	case err := <-booted:
+		return err
+	case <-time.After(10 * time.Second):
+		t.Fatal("Boot did not return in 10s")
+		return nil
+	}
+}
+
+// adbd's listening line comes a few seconds before adb lists the serial as a
+// device. An install sent in that gap was refused with "not listed by adb
+// yet", so a boot returns only once the install would go through.
+func TestAPKSimBootWaitsForAdbToListTheSerialReady(t *testing.T) {
+	e, a := newReadyAPKSim(t)
+	booted, _, serial := startBoot(t, e, a, func() error { return a.Boot(context.Background()) })
+
+	notYet(t, booted, "before adb listed "+serial)
+	a.SyncSerial(DeviceInfo{Serial: serial}, false)
+	notYet(t, booted, "while adb does not list "+serial)
+	a.SyncSerial(DeviceInfo{Serial: serial, State: "offline"}, true)
+	notYet(t, booted, "while adb lists "+serial+" offline")
+	a.SyncSerial(DeviceInfo{Serial: "emulator-5554", State: "device"}, true)
+	notYet(t, booted, "when adb listed another serial as a device")
+
+	a.SyncSerial(DeviceInfo{Serial: serial, State: "device"}, true)
+	if err := bootResult(t, booted); err != nil {
+		t.Fatalf("Boot = %v", err)
+	}
+	if _, err := a.adbDevice(); err != nil {
+		t.Errorf("adb device after Boot returned = %v", err)
+	}
+	// A boot of a simulator that is already ready returns at once.
+	if err := a.Boot(context.Background()); err != nil {
+		t.Errorf("second Boot = %v", err)
+	}
+	if err := a.Stop(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// adb can list the serial as a device before loupe has read the listening
+// line. That listing counts: the boot does not wait for another.
+func TestAPKSimBootCountsAListingFromBeforeTheListeningLine(t *testing.T) {
+	e := newApksimTestEnv(t, "gated")
+	sim, err := e.store.Get("phone")
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := NewAPKSim(e.rt, sim)
+	booted := make(chan error, 1)
+	go func() { booted <- a.Boot(context.Background()) }()
+	killOnCleanup(t, e.f.cliRecord(t).PID)
+	apksimWaitFor(t, func() bool { return a.OwnedSerial() != "" })
+	a.SyncSerial(DeviceInfo{Serial: a.OwnedSerial(), State: "device"}, true)
+	if err := os.WriteFile(e.f.dir+"/go", nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := bootResult(t, booted); err != nil {
+		t.Fatalf("Boot = %v", err)
+	}
+	_ = a.Stop(context.Background())
+}
+
+// A simulator adb never lists as a device cannot take an install, so its
+// boot fails, and the failed boot leaves neither adbd nor the engine behind.
+func TestAPKSimBootStopsASimulatorAdbNeverLists(t *testing.T) {
+	e := newApksimTestEnv(t, "gated")
+	setReadyBound(t, e, 2*time.Second)
+	sim, err := e.store.Get("phone")
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := NewAPKSim(e.rt, sim)
+	_ = a.OwnedSerial()
+	var calls atomic.Int32
+	booted := make(chan error, 1)
+	go func() { booted <- a.proc.bootDetached(context.Background(), func() { calls.Add(1) }) }()
+	pid := e.f.cliRecord(t).PID
+	killOnCleanup(t, pid)
+	// The engine is in place before the listening line starts the wait, so
+	// the wait cannot run out while the test is still starting fakes.
+	w := newEngineWorld(t, e, "term")
+	if err := os.WriteFile(e.f.dir+"/go", nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	apksimWaitFor(t, func() bool { return a.proc.Status().State == "running" })
+	serial := procSerial(a.proc)
+	a.SyncSerial(DeviceInfo{Serial: serial, State: "offline"}, true)
+
+	err = bootResult(t, booted)
+	if err == nil || !strings.Contains(err.Error(), "adb did not list "+serial+" as a device within 2s") {
+		t.Fatalf("Boot = %v, want the wait for adb to have run out", err)
+	}
+	if calls.Load() != 0 {
+		t.Error("booted ran for a boot that failed")
+	}
+	apksimWaitGone(t, pid, 3*time.Second)
+	w.reaped(t)
+	st := a.proc.Status()
+	if st.State != "stopped" || st.LastError != err.Error() {
+		t.Errorf("status = %q, last error %q; want stopped with %q", st.State, st.LastError, err)
+	}
+}
+
+// Stop, and turning apksim off, reach a boot that waits for adb: the boot
+// returns that the simulator stopped, and the stop leaves no process.
+func TestAPKSimBootStoppedWhileItWaitsForAdb(t *testing.T) {
+	stop := func(_ *apksimTestEnv, a *APKSim) error { return a.Stop(context.Background()) }
+	disable := func(e *apksimTestEnv, _ *APKSim) error {
+		e.rt.SetEnabled(false)
+		return e.rt.StopAll(context.Background())
+	}
+	for _, tc := range []struct {
+		name  string
+		stops []func(*apksimTestEnv, *APKSim) error
+		off   bool
+	}{
+		{"Stop", []func(*apksimTestEnv, *APKSim) error{stop}, false},
+		{"disable", []func(*apksimTestEnv, *APKSim) error{disable}, true},
+		{"Stop and disable together", []func(*apksimTestEnv, *APKSim) error{stop, disable, stop}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e, a := newReadyAPKSim(t)
+			var calls atomic.Int32
+			booted, pid, serial := startBoot(t, e, a, func() error {
+				return a.proc.bootDetached(context.Background(), func() { calls.Add(1) })
+			})
+			a.SyncSerial(DeviceInfo{Serial: serial, State: "offline"}, true)
+			notYet(t, booted, "while adb lists "+serial+" offline")
+
+			errs := make(chan error, len(tc.stops))
+			for _, s := range tc.stops {
+				go func() { errs <- s(e, a) }()
+			}
+			for range tc.stops {
+				if err := <-errs; err != nil {
+					t.Errorf("stop = %v", err)
+				}
+			}
+			if err := bootResult(t, booted); !errors.Is(err, ErrApksimNotRunning) {
+				t.Errorf("Boot = %v, want ErrApksimNotRunning", err)
+			}
+			if calls.Load() != 0 {
+				t.Error("booted ran for a boot that was stopped")
+			}
+			apksimWaitGone(t, pid, 3*time.Second)
+			if st := a.proc.Status(); st.State != "stopped" || st.LastError != "" {
+				t.Errorf("status = %q, last error %q; want stopped with none", st.State, st.LastError)
+			}
+			if !tc.off {
+				return
+			}
+			if err := a.Boot(context.Background()); !errors.Is(err, ErrApksimOff) {
+				t.Errorf("Boot after apksim was turned off = %v, want ErrApksimOff", err)
+			}
+		})
+	}
+}
+
+// A caller whose wait runs out while the simulator waits for adb gets its
+// context's error. The simulator keeps running and the next caller joins the
+// same wait.
+func TestAPKSimBootCallerLeavingTheAdbWaitLeavesItRunning(t *testing.T) {
+	e, a := newReadyAPKSim(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	booted, pid, serial := startBoot(t, e, a, func() error { return a.Boot(ctx) })
+	notYet(t, booted, "before adb listed "+serial)
+	cancel()
+	if err := bootResult(t, booted); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Boot after its caller left = %v, want context.Canceled", err)
+	}
+	time.Sleep(200 * time.Millisecond) // a kill would land well within this
+	if syscall.Kill(pid, 0) != nil || a.proc.Status().State != "running" {
+		t.Fatal("the simulator was stopped when its caller left")
+	}
+
+	rejoined := make(chan error, 1)
+	go func() { rejoined <- a.Boot(context.Background()) }()
+	notYet(t, rejoined, "before adb listed "+serial)
+	a.SyncSerial(DeviceInfo{Serial: serial, State: "device"}, true)
+	if err := bootResult(t, rejoined); err != nil {
+		t.Fatalf("Boot that joined the wait = %v", err)
+	}
+	if got := len(e.f.lines("cli.json")); got != 1 {
+		t.Errorf("the CLI started %d times, want 1", got)
+	}
+	_ = a.Stop(context.Background())
+}
+
+// A first boot, detached while the pack downloads, waits for adb as well:
+// every caller joined to it returns after the listing, booted runs once, and
+// a caller that leaves during the wait leaves the boot running.
+func TestAPKSimFirstBootWaitsForAdb(t *testing.T) {
+	e, a, release := newFirstBootAPKSim(t)
+	_ = a.OwnedSerial()
+	var calls atomic.Int32
+	boot := func(ctx context.Context) chan error {
+		c := make(chan error, 1)
+		go func() { c <- a.proc.bootDetached(ctx, func() { calls.Add(1) }) }()
+		return c
+	}
+	first := boot(context.Background())
+	killOnCleanup(t, e.f.cliRecord(t).PID)
+	second := boot(context.Background())
+	release()
+	apksimWaitFor(t, func() bool { return a.proc.Status().State == "running" })
+	serial := a.OwnedSerial()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	third := boot(ctx)
+	notYet(t, first, "before adb listed "+serial)
+	cancel()
+	err := bootResult(t, third)
+	if !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), "still booting") {
+		t.Errorf("Boot after its caller left = %v, want still booting: context canceled", err)
+	}
+	if calls.Load() != 0 {
+		t.Error("booted ran before adb listed the serial")
+	}
+
+	a.SyncSerial(DeviceInfo{Serial: serial, State: "device"}, true)
+	for _, c := range []chan error{first, second} {
+		if err := bootResult(t, c); err != nil {
+			t.Errorf("Boot = %v", err)
+		}
+	}
+	apksimWaitFor(t, func() bool { return calls.Load() == 1 && !apksimBootInFlight(a.proc) })
+	if got := len(e.f.lines("cli.json")); got != 1 {
+		t.Errorf("the CLI started %d times, want 1", got)
+	}
+	_ = a.Stop(context.Background())
+}
+
+// A first boot stopped while it waits for adb ends for the callers joined to
+// it, and nothing of it is left for the next caller.
+func TestAPKSimFirstBootStoppedWhileItWaitsForAdb(t *testing.T) {
+	e, a, release := newFirstBootAPKSim(t)
+	_ = a.OwnedSerial()
+	booted := make(chan error, 1)
+	go func() { booted <- a.Boot(context.Background()) }()
+	pid := e.f.cliRecord(t).PID
+	killOnCleanup(t, pid)
+	release()
+	apksimWaitFor(t, func() bool { return a.proc.Status().State == "running" })
+	notYet(t, booted, "before adb listed its serial")
+	if err := a.Stop(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := bootResult(t, booted); !errors.Is(err, ErrApksimNotRunning) {
+		t.Errorf("Boot = %v, want ErrApksimNotRunning", err)
+	}
+	apksimWaitGone(t, pid, 3*time.Second)
+	apksimWaitFor(t, func() bool { return !apksimBootInFlight(a.proc) })
+}
+
+// In a loupe that runs without adb no device sync ever arrives, and a boot
+// returns shortly after the listening line as it always did. Once a sync has
+// reached the runtime, boots wait for the listing.
+func TestAPKSimBootWithNoDeviceSyncDoesNotWaitForAdb(t *testing.T) {
+	e := newApksimTestEnv(t, "listen")
+	setReadyBound(t, e, 2*time.Second)
+	sim, err := e.store.Get("phone")
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := NewAPKSim(e.rt, sim)
+	for i := range 2 {
+		booted, _, _ := startBoot(t, e, a, func() error { return a.Boot(context.Background()) })
+		if err := bootResult(t, booted); err != nil {
+			t.Fatalf("Boot %d with no device sync = %v", i+1, err)
+		}
+		if st := a.proc.Status(); st.State != "running" {
+			t.Fatalf("State after boot %d = %q, want running", i+1, st.State)
+		}
+		if err := a.Stop(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	_ = a.OwnedSerial() // the first device sync
+	booted, _, serial := startBoot(t, e, a, func() error { return a.Boot(context.Background()) })
+	notYet(t, booted, "before adb listed "+serial+", though a device sync has arrived")
+	a.SyncSerial(DeviceInfo{Serial: serial, State: "device"}, true)
+	if err := bootResult(t, booted); err != nil {
+		t.Fatalf("Boot = %v", err)
+	}
+	_ = a.Stop(context.Background())
+}
+
+// The first device sync can arrive while a boot is still deciding whether one
+// ever will. From then on the boot waits for the listing.
+func TestAPKSimBootWaitsOnceAFirstDeviceSyncArrives(t *testing.T) {
+	e := newApksimTestEnv(t, "listen")
+	old := apksimSyncWait
+	apksimSyncWait = time.Second
+	t.Cleanup(func() {
+		_ = e.rt.StopAll(context.Background())
+		apksimSyncWait = old
+	})
+	sim, err := e.store.Get("phone")
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := NewAPKSim(e.rt, sim)
+	booted, _, serial := startBoot(t, e, a, func() error { return a.Boot(context.Background()) })
+	a.SyncSerial(DeviceInfo{Serial: serial, State: "offline"}, true)
+	select {
+	case err := <-booted:
+		t.Fatalf("Boot returned %v with %s offline, after a device sync arrived", err, serial)
+	case <-time.After(1500 * time.Millisecond):
+	}
+	a.SyncSerial(DeviceInfo{Serial: serial, State: "device"}, true)
+	if err := bootResult(t, booted); err != nil {
+		t.Fatalf("Boot = %v", err)
+	}
+	_ = a.Stop(context.Background())
+}
+
+// An adopted simulator is one adb connected to under the loupe that started
+// it, and no new listing is due for it, so a boot of it does not wait.
+func TestAPKSimBootOfAnAdoptedSimulatorDoesNotWaitForAdb(t *testing.T) {
+	e, a := newReadyAPKSim(t)
+	oldPoll, oldPS := apksimAdoptPoll, apksimProcesses
+	apksimAdoptPoll = 20 * time.Millisecond
+	t.Cleanup(func() {
+		_ = e.rt.StopAll(context.Background())
+		apksimAdoptPoll, apksimProcesses = oldPoll, oldPS
+	})
+	adbdArgs := []string{e.f.cli, "apksim", "--", "adbd", "--instance", "loupe-phone", "--port", "6191"}
+	cmd := execFake(t, e.f.cli, adbdArgs[1:]...)
+	go func() { _ = cmd.Wait() }()
+	sock := e.store.ControlSocket("phone")
+	apksimWaitFor(t, func() bool { _, err := os.Stat(sock); return err == nil })
+	t.Cleanup(func() { releasePort(6190) })
+	apksimProcesses = func(context.Context) ([]process, error) {
+		if syscall.Kill(cmd.Process.Pid, 0) != nil {
+			return nil, nil
+		}
+		return []process{{pid: cmd.Process.Pid, args: adbdArgs}}, nil
+	}
+	if ok, err := a.proc.Adopt(context.Background()); !ok || err != nil {
+		t.Fatalf("Adopt = %v, %v", ok, err)
+	}
+	booted := make(chan error, 1)
+	go func() { booted <- a.Boot(context.Background()) }()
+	if err := bootResult(t, booted); err != nil {
+		t.Fatalf("Boot of an adopted simulator = %v", err)
+	}
+	if err := a.Stop(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+}

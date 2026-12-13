@@ -99,6 +99,12 @@ type ApksimRuntime struct {
 	// resolved its target before the rows were unlisted cannot start after
 	// StopAll.
 	off atomic.Bool
+
+	// synced is closed by the first device sync to reach any simulator, and
+	// noSync is set by a boot that waited for one in vain: see sawSync.
+	synced   chan struct{}
+	syncOnce sync.Once
+	noSync   atomic.Bool
 }
 
 // ErrApksimOff is returned by Boot while the apksim setting is off.
@@ -120,7 +126,7 @@ func NewApksimRuntime(cfg ApksimRuntimeConfig) *ApksimRuntime {
 	if cfg.PackDir == nil {
 		cfg.PackDir = func() string { return "" }
 	}
-	return &ApksimRuntime{cfg: cfg, procs: map[string]*ApksimProcess{}}
+	return &ApksimRuntime{cfg: cfg, procs: map[string]*ApksimProcess{}, synced: make(chan struct{})}
 }
 
 // Store is the runtime's simulator files.
@@ -269,6 +275,8 @@ type apksimRun struct {
 	stream    *ApksimVideoStream
 	videoErr  error     // set when this boot has no capture library
 	engineAt  time.Time // when the engine first accepted on its socket
+	adbReady  bool      // a device sync has listed the serial as a device
+	readyWait *apksimReadyWait
 }
 
 // Name is the simulator's name.
@@ -282,20 +290,29 @@ func (p *ApksimProcess) current() *apksimRun {
 
 // OwnedSerial is the serial this simulator runs, or "".
 func (p *ApksimProcess) OwnedSerial() string {
+	p.rt.sawSync()
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.serial
 }
 
-// SyncSerial records adb's view of the serial. It is called with the
-// manager's lock held and only takes p.mu.
+// SyncSerial records adb's view of the serial, and releases a boot that waits
+// for adb to list it as a device. It is called with the manager's lock held
+// and only takes p.mu.
 func (p *ApksimProcess) SyncSerial(d DeviceInfo, listed bool) {
+	p.rt.sawSync()
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.serial == "" || d.Serial != p.serial {
 		return
 	}
 	p.adb, p.listed = d, listed
+	if run := p.run; run != nil && listed && d.Ready() && !run.adbReady {
+		run.adbReady = true
+		if run.readyWait != nil {
+			close(run.readyWait.ready)
+		}
+	}
 }
 
 // ApksimStatus is a simulator's state for its row.

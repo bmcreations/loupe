@@ -44,14 +44,17 @@ func newApksimTestEnv(t *testing.T, cliScenario string) *apksimTestEnv {
 	t.Setenv("LOUPE_APKSIM_FAKE_CLI", cliScenario)
 	t.Setenv("LOUPE_APKSIM_FAKE_SOCK", e.store.ControlSocket("phone"))
 
-	oldReserve, oldPS := apksimReservePort, apksimProcesses
+	oldReserve, oldPS, oldSyncWait := apksimReservePort, apksimProcesses, apksimSyncWait
 	apksimReservePort = func(context.Context, ADB) (int, error) { return apksimTestPort, nil }
 	apksimProcesses = func(context.Context) ([]process, error) { return nil, nil }
+	// No device sync reaches a test's runtime unless the test plays one, so a
+	// boot through the target gives up on a first one quickly.
+	apksimSyncWait = 20 * time.Millisecond
 	t.Cleanup(func() {
 		// A simulator still running reads the process table as it is torn
 		// down, so it is stopped before the table goes back.
 		_ = e.rt.StopAll(context.Background())
-		apksimReservePort, apksimProcesses = oldReserve, oldPS
+		apksimReservePort, apksimProcesses, apksimSyncWait = oldReserve, oldPS, oldSyncWait
 	})
 
 	e.rt = NewApksimRuntime(ApksimRuntimeConfig{
