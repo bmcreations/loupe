@@ -1,6 +1,6 @@
 //go:build !windows
 
-package android
+package apksim
 
 import (
 	"context"
@@ -17,7 +17,7 @@ import (
 // newFirstBootAPKSim is an apksim target whose engine pack is not on disk, so
 // its boot is a first download, with the fake CLI held before its listening
 // line until release.
-func newFirstBootAPKSim(t *testing.T) (e *apksimTestEnv, a *APKSim, release func()) {
+func newFirstBootAPKSim(t *testing.T) (e *apksimTestEnv, a *Target, release func()) {
 	t.Helper()
 	e = newApksimTestEnv(t, "gated")
 	e.rt.cfg.PackDir = func() string { return "" }
@@ -25,13 +25,13 @@ func newFirstBootAPKSim(t *testing.T) (e *apksimTestEnv, a *APKSim, release func
 	if err != nil {
 		t.Fatal(err)
 	}
-	a = NewAPKSim(e.rt, sim)
+	a = NewTarget(e.rt, sim)
 	return e, a, func() { _ = os.WriteFile(filepath.Join(e.f.dir, "go"), nil, 0o600) }
 }
 
 // stillBooting fails the test unless the CLI at pid runs and the process
 // says booting.
-func stillBooting(t *testing.T, a *APKSim, pid int) {
+func stillBooting(t *testing.T, a *Target, pid int) {
 	t.Helper()
 	time.Sleep(200 * time.Millisecond) // a kill would land well within this
 	if syscall.Kill(pid, 0) != nil {
@@ -106,10 +106,10 @@ func TestAPKSimOpenLeftDuringFirstBootRejoins(t *testing.T) {
 func TestAPKSimFirstBootLeftAloneStillStops(t *testing.T) {
 	for _, tc := range []struct {
 		name string
-		stop func(*apksimTestEnv, *APKSim) error
+		stop func(*apksimTestEnv, *Target) error
 	}{
-		{"Stop", func(_ *apksimTestEnv, a *APKSim) error { return a.Stop(context.Background()) }},
-		{"disable", func(e *apksimTestEnv, _ *APKSim) error {
+		{"Stop", func(_ *apksimTestEnv, a *Target) error { return a.Stop(context.Background()) }},
+		{"disable", func(e *apksimTestEnv, _ *Target) error {
 			e.rt.SetEnabled(false)
 			return e.rt.StopAll(context.Background())
 		}},

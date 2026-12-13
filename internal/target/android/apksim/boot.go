@@ -1,4 +1,4 @@
-package android
+package apksim
 
 import (
 	"context"
@@ -15,7 +15,7 @@ import (
 // and a caller that gives up leaves it running for the next caller to join.
 // Stop, Delete and turning apksim off still cancel it through Boot's cancel.
 
-// apksimBootFlight is one detached boot, held in ApksimProcess.bootFlight
+// apksimBootFlight is one detached boot, held in Process.bootFlight
 // while it runs.
 type apksimBootFlight struct {
 	done chan struct{}
@@ -28,7 +28,7 @@ type apksimBootFlight struct {
 // and the boot goes on. Callers arriving during it wait on the same boot.
 // booted runs once the boot succeeds, whether or not anyone still waits on a
 // detached one.
-func (p *ApksimProcess) bootDetached(ctx context.Context, booted func()) error {
+func (p *Process) bootDetached(ctx context.Context, booted func()) error {
 	if p.rt.cfg.PackDir() != "" {
 		err := p.bootReady(ctx)
 		if err == nil && booted != nil {
@@ -57,7 +57,7 @@ func (p *ApksimProcess) bootDetached(ctx context.Context, booted func()) error {
 	case <-f.done:
 		return f.err
 	case <-ctx.Done():
-		if p.Status().Stage == ApksimStageDownloadingPack {
+		if p.Status().Stage == StageDownloadingPack {
 			return fmt.Errorf("apksim %s: still downloading the engine pack: %w", p.name, ctx.Err())
 		}
 		return fmt.Errorf("apksim %s: still booting: %w", p.name, ctx.Err())
@@ -65,7 +65,7 @@ func (p *ApksimProcess) bootDetached(ctx context.Context, booted func()) error {
 }
 
 // apksimBootInFlight reports whether a detached boot of p is running.
-func apksimBootInFlight(p *ApksimProcess) bool {
+func apksimBootInFlight(p *Process) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.bootFlight != nil
@@ -87,7 +87,7 @@ var (
 
 // apksimReadyWait is one run's wait for adb, shared by every caller.
 type apksimReadyWait struct {
-	ready chan struct{} // closed by SyncSerial, under ApksimProcess.mu
+	ready chan struct{} // closed by SyncSerial, under Process.mu
 	done  chan struct{} // closed when the wait is settled
 	err   error         // written before done is closed
 }
@@ -109,10 +109,10 @@ func (w *apksimReadyWait) settledOK() bool {
 // sawSync records that the manager's device sync reaches this runtime. Its
 // callers are OwnedSerial and SyncSerial, which only that sync calls: once
 // per adb listing, and never in a loupe that runs without adb.
-func (r *ApksimRuntime) sawSync() { r.syncOnce.Do(func() { close(r.synced) }) }
+func (r *Runtime) sawSync() { r.syncOnce.Do(func() { close(r.synced) }) }
 
 // bootReady is Boot followed by the wait for adb.
-func (p *ApksimProcess) bootReady(ctx context.Context) error {
+func (p *Process) bootReady(ctx context.Context) error {
 	if err := p.Boot(ctx); err != nil {
 		return err
 	}
@@ -124,12 +124,12 @@ func (p *ApksimProcess) bootReady(ctx context.Context) error {
 // the caller gets an error that wraps ctx.Err(), the simulator keeps running
 // and the wait keeps its bound. An adopted run does not wait, since adb
 // connected to it under the loupe that started it.
-func (p *ApksimProcess) waitReady(ctx context.Context) error {
+func (p *Process) waitReady(ctx context.Context) error {
 	p.mu.Lock()
 	run, serial := p.run, p.serial
 	if run == nil {
 		p.mu.Unlock()
-		return fmt.Errorf("%w: %s stopped before adb listed it", ErrApksimNotRunning, p.name)
+		return fmt.Errorf("%w: %s stopped before adb listed it", ErrNotRunning, p.name)
 	}
 	if run.adopted {
 		p.mu.Unlock()
@@ -164,7 +164,7 @@ func (p *ApksimProcess) waitReady(ctx context.Context) error {
 // has ever reached the runtime, a boot waits apksimSyncWait for a first one
 // and then returns as it did before there was a wait; later boots skip that
 // wait until a sync does arrive.
-func (p *ApksimProcess) settleReady(run *apksimRun, serial string, w *apksimReadyWait, syncWait, readyBound time.Duration) {
+func (p *Process) settleReady(run *apksimRun, serial string, w *apksimReadyWait, syncWait, readyBound time.Duration) {
 	defer close(w.done)
 	rt := p.rt
 	synced := rt.synced
@@ -187,7 +187,7 @@ func (p *ApksimProcess) settleReady(run *apksimRun, serial string, w *apksimRead
 		case <-w.ready:
 			return
 		case <-run.tornDown:
-			w.err = fmt.Errorf("%w: %s stopped before adb listed it", ErrApksimNotRunning, p.name)
+			w.err = fmt.Errorf("%w: %s stopped before adb listed it", ErrNotRunning, p.name)
 			if last := p.Status().LastError; last != "" {
 				w.err = fmt.Errorf("%w: %s", w.err, last)
 			}

@@ -1,4 +1,4 @@
-package android
+package apksim
 
 import (
 	"errors"
@@ -11,7 +11,7 @@ import (
 
 func TestApksimProfilesAreTheSixOffered(t *testing.T) {
 	var ids []string
-	for _, p := range ApksimProfiles() {
+	for _, p := range Profiles() {
 		ids = append(ids, p.ID)
 		if p.Width <= 0 || p.Height <= 0 || p.DPI <= 0 || p.Label == "" || p.Form == "" {
 			t.Errorf("profile %+v has an empty field", p)
@@ -21,28 +21,28 @@ func TestApksimProfilesAreTheSixOffered(t *testing.T) {
 	if !slices.Equal(ids, want) {
 		t.Fatalf("profiles = %v, want %v", ids, want)
 	}
-	if _, ok := ApksimProfileByID("automotive"); ok {
-		t.Error("ApksimProfileByID(automotive) found a profile loupe does not offer")
+	if _, ok := ProfileByID("automotive"); ok {
+		t.Error("ProfileByID(automotive) found a profile loupe does not offer")
 	}
-	if p, ok := ApksimProfileByID("tv"); !ok || p.Width != 1920 || p.Height != 1080 {
-		t.Errorf("ApksimProfileByID(tv) = %+v, %v", p, ok)
+	if p, ok := ProfileByID("tv"); !ok || p.Width != 1920 || p.Height != 1080 {
+		t.Errorf("ProfileByID(tv) = %+v, %v", p, ok)
 	}
 }
 
 func TestApksimPackDir(t *testing.T) {
 	packs := t.TempDir()
-	if got := ApksimPackDir(packs, "1.1.17205650"); got != "" {
+	if got := PackDir(packs, "1.1.17205650"); got != "" {
 		t.Errorf("missing pack: got %q, want empty", got)
 	}
 	dir := filepath.Join(packs, "1.1.17205650", "apksim")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if got := ApksimPackDir(packs, "1.1.17205650"); got != dir {
+	if got := PackDir(packs, "1.1.17205650"); got != dir {
 		t.Errorf("got %q, want %q", got, dir)
 	}
 	for _, bad := range []string{"", "..", "../x", "a/b"} {
-		if got := ApksimPackDir(packs, bad); got != "" {
+		if got := PackDir(packs, bad); got != "" {
 			t.Errorf("version %q: got %q, want empty", bad, got)
 		}
 	}
@@ -60,21 +60,21 @@ func TestApksimOfferedProfilesDropsMissingFiles(t *testing.T) {
 		}
 	}
 	var got []string
-	for _, p := range ApksimOfferedProfiles(pack) {
+	for _, p := range OfferedProfiles(pack) {
 		got = append(got, p.ID)
 	}
 	if !slices.Equal(got, []string{"phone", "tablet"}) {
 		t.Errorf("offered = %v, want [phone tablet]", got)
 	}
-	if n := len(ApksimOfferedProfiles("")); n != 6 {
+	if n := len(OfferedProfiles("")); n != 6 {
 		t.Errorf("with no pack: %d profiles, want all 6", n)
 	}
 }
 
-func testApksimStore(t *testing.T) ApksimStore {
+func testApksimStore(t *testing.T) Store {
 	t.Helper()
 	root := t.TempDir()
-	return ApksimStore{
+	return Store{
 		ConfigDir: filepath.Join(root, "config"),
 		CacheDir:  filepath.Join(root, "cache"),
 		RunRoot:   filepath.Join(root, "run"),
@@ -89,8 +89,8 @@ func TestApksimStoreCreateGetList(t *testing.T) {
 	if _, err := s.Create("tab", "tablet"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Create("pixel", "phone"); !errors.Is(err, ErrApksimExists) {
-		t.Errorf("case-insensitive duplicate: err = %v, want ErrApksimExists", err)
+	if _, err := s.Create("pixel", "phone"); !errors.Is(err, ErrExists) {
+		t.Errorf("case-insensitive duplicate: err = %v, want ErrExists", err)
 	}
 	if _, err := s.Create("x", "automotive"); err == nil {
 		t.Error("unknown profile: want an error")
@@ -102,8 +102,8 @@ func TestApksimStoreCreateGetList(t *testing.T) {
 	if err != nil || sim.Profile != "phone" {
 		t.Fatalf("Get = %+v, %v", sim, err)
 	}
-	if _, err := s.Get("nope"); !errors.Is(err, ErrApksimNotFound) {
-		t.Errorf("Get(nope) err = %v, want ErrApksimNotFound", err)
+	if _, err := s.Get("nope"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("Get(nope) err = %v, want ErrNotFound", err)
 	}
 	data, err := os.ReadFile(s.ConfigPath("Pixel"))
 	if err != nil {
@@ -135,20 +135,20 @@ func TestApksimStoreCreateGetList(t *testing.T) {
 }
 
 func TestValidApksimName(t *testing.T) {
-	for _, ok := range []string{"phone", "Pixel_9", "a-b.c", strings.Repeat("a", ApksimMaxNameLen)} {
-		if err := ValidApksimName(ok); err != nil {
+	for _, ok := range []string{"phone", "Pixel_9", "a-b.c", strings.Repeat("a", MaxNameLen)} {
+		if err := ValidName(ok); err != nil {
 			t.Errorf("%q: %v", ok, err)
 		}
 	}
-	for _, bad := range []string{"", ".", "..", ".hidden", "a/b", "a b", "a\\b", strings.Repeat("a", ApksimMaxNameLen+1)} {
-		if err := ValidApksimName(bad); err == nil {
+	for _, bad := range []string{"", ".", "..", ".hidden", "a/b", "a b", "a\\b", strings.Repeat("a", MaxNameLen+1)} {
+		if err := ValidName(bad); err == nil {
 			t.Errorf("%q: want an error", bad)
 		}
 	}
 }
 
 func TestApksimStorePaths(t *testing.T) {
-	s := ApksimStore{ConfigDir: "/c", CacheDir: "/k", RunRoot: "/r"}
+	s := Store{ConfigDir: "/c", CacheDir: "/k", RunRoot: "/r"}
 	if got := InstanceName("phone"); got != "loupe-phone" {
 		t.Errorf("InstanceName = %q", got)
 	}
@@ -170,7 +170,7 @@ func TestApksimPrepareInstanceDirIs0700AndResolved(t *testing.T) {
 	if err := os.Symlink(real, link); err != nil {
 		t.Fatal(err)
 	}
-	s := ApksimStore{CacheDir: link}
+	s := Store{CacheDir: link}
 	if err := os.MkdirAll(filepath.Join(real, "phone"), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -280,7 +280,7 @@ func TestApksimListeningLine(t *testing.T) {
 }
 
 func TestApksimSizeMatchesEitherOrientation(t *testing.T) {
-	p, _ := ApksimProfileByID("phone")
+	p, _ := ProfileByID("phone")
 	if !apksimSizeMatches(p, 1080, 2400) || !apksimSizeMatches(p, 2400, 1080) {
 		t.Error("phone size in either orientation should match")
 	}

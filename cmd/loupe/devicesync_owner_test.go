@@ -11,7 +11,7 @@ import (
 )
 
 // fakeOwner is an apksim row: it owns no serial until it adopts an engine,
-// and remembers what the last device sync told it, as ApksimProcess does.
+// and remembers what the last device sync told it, as apksim.Process does.
 type fakeOwner struct {
 	mu     sync.Mutex
 	serial string
@@ -42,7 +42,7 @@ func (o *fakeOwner) SyncSerial(d android.DeviceInfo, listed bool) {
 	}
 }
 
-// adopt publishes serial the way ApksimProcess.Adopt does: owned, and not
+// adopt publishes serial the way apksim.Process.Adopt does: owned, and not
 // yet listed until a device sync says so.
 func (o *fakeOwner) adopt(serial string) {
 	o.mu.Lock()

@@ -1,6 +1,6 @@
 //go:build !windows
 
-package android
+package apksim
 
 import (
 	"context"
@@ -16,18 +16,19 @@ import (
 	"time"
 
 	"github.com/bmcreations/loupe/internal/target"
+	"github.com/bmcreations/loupe/internal/target/android"
 )
 
 // newTestAPKSim is an apksim target whose control connection is a fake
 // server, with its process marked running unless stopped is set.
-func newTestAPKSim(t *testing.T, reply func(n int, cmd string) string) (*APKSim, *ctlServer) {
+func newTestAPKSim(t *testing.T, reply func(n int, cmd string) string) (*Target, *ctlServer) {
 	t.Helper()
 	srv := newCtlServer(t, reply)
-	ctl := NewApksimControl(srv.path, nil)
+	ctl := NewControl(srv.path, nil)
 	t.Cleanup(func() { ctl.Close() })
-	rt := NewApksimRuntime(ApksimRuntimeConfig{})
-	a := NewAPKSim(rt, ApksimSimulator{Name: "pixel", Profile: "phone"})
-	a.ctl = func() (*ApksimControl, error) { return ctl, nil }
+	rt := NewRuntime(RuntimeConfig{})
+	a := NewTarget(rt, Simulator{Name: "pixel", Profile: "phone"})
+	a.ctl = func() (*Control, error) { return ctl, nil }
 	a.proc.mu.Lock()
 	a.proc.run = &apksimRun{listening: true, port: 5600, packDir: "/packs/1"}
 	a.proc.serial = "emulator-5600"
@@ -40,7 +41,7 @@ func newTestAPKSim(t *testing.T, reply func(n int, cmd string) string) (*APKSim,
 
 // apksimEngineTable makes the process table hold the pids engines returns
 // as a's engines, and nothing else.
-func apksimEngineTable(t *testing.T, a *APKSim, engines func() ([]int, error)) {
+func apksimEngineTable(t *testing.T, a *Target, engines func() ([]int, error)) {
 	t.Helper()
 	old := apksimProcesses
 	apksimProcesses = func(context.Context) ([]process, error) {
@@ -84,12 +85,12 @@ func TestAPKSimIdentity(t *testing.T) {
 }
 
 func TestAPKSimFormForEachProfile(t *testing.T) {
-	rt := NewApksimRuntime(ApksimRuntimeConfig{})
+	rt := NewRuntime(RuntimeConfig{})
 	for id, form := range map[string]string{
 		"phone": "phone", "phone-small": "phone", "foldable": "foldable",
 		"tablet": "tablet", "tv": "tv", "wear": "wear",
 	} {
-		d, _ := NewAPKSim(rt, ApksimSimulator{Name: id, Profile: id}).Describe(context.Background())
+		d, _ := NewTarget(rt, Simulator{Name: id, Profile: id}).Describe(context.Background())
 		if d.Form != form {
 			t.Errorf("profile %s: form %q, want %q", id, d.Form, form)
 		}
@@ -117,7 +118,7 @@ func TestAPKSimLimitations(t *testing.T) {
 
 func TestAPKSimBootStatus(t *testing.T) {
 	a, _ := newTestAPKSim(t, okAll)
-	a.proc.SyncSerial(DeviceInfo{Serial: "emulator-5600", State: "device"}, true)
+	a.proc.SyncSerial(android.DeviceInfo{Serial: "emulator-5600", State: "device"}, true)
 	bs := a.BootStatus(context.Background())
 	if bs.Target != "apksim:pixel" || bs.State != "up" || !bs.ProcessAlive || !bs.BootCompleted || bs.ADBState != "device" || bs.Serial != "emulator-5600" {
 		t.Fatalf("running: %+v", bs)
@@ -125,7 +126,7 @@ func TestAPKSimBootStatus(t *testing.T) {
 
 	a.proc.mu.Lock()
 	a.proc.run.listening = false
-	a.proc.stage = ApksimStageDownloadingPack
+	a.proc.stage = StageDownloadingPack
 	a.proc.listed = false
 	a.proc.mu.Unlock()
 	bs = a.BootStatus(context.Background())
@@ -212,7 +213,7 @@ func TestAPKSimSwipeCancelledMidway(t *testing.T) {
 func TestAPKSimSwipeCancelledWhileQueued(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	var ctl atomic.Pointer[ApksimControl]
+	var ctl atomic.Pointer[Control]
 	uiDone := make(chan struct{})
 	a, srv := newTestAPKSim(t, func(_ int, cmd string) string {
 		switch cmd {
@@ -346,7 +347,7 @@ const apksimAmStartWear = "Starting: Intent { cmp=dev.bmcreations.loupe.handset/
 // returned file and answers `shell am start` with $FAKE_AM_OUT, exiting
 // $FAKE_AM_EXIT, and lists a's serial as a ready adb device. With
 // $FAKE_AM_GATE set, am start does not answer until that file exists.
-func withFakeADB(t *testing.T, a *APKSim, out string, exit int) string {
+func withFakeADB(t *testing.T, a *Target, out string, exit int) string {
 	t.Helper()
 	dir := t.TempDir()
 	log := filepath.Join(dir, "argv")
@@ -364,8 +365,8 @@ func withFakeADB(t *testing.T, a *APKSim, out string, exit int) string {
 	t.Setenv("FAKE_ADB_LOG", log)
 	t.Setenv("FAKE_AM_OUT", out)
 	t.Setenv("FAKE_AM_EXIT", strconv.Itoa(exit))
-	a.rt.cfg.ADB = ADB{Path: bin}
-	a.proc.SyncSerial(DeviceInfo{Serial: "emulator-5600", State: "device"}, true)
+	a.rt.cfg.ADB = android.ADB{Path: bin}
+	a.proc.SyncSerial(android.DeviceInfo{Serial: "emulator-5600", State: "device"}, true)
 	return log
 }
 
@@ -374,7 +375,7 @@ func withFakeADB(t *testing.T, a *APKSim, out string, exit int) string {
 // launch has to go through adb.
 func TestAPKSimLaunchNeedsNoControl(t *testing.T) {
 	a, srv := newTestAPKSim(t, okAll)
-	a.ctl = func() (*ApksimControl, error) {
+	a.ctl = func() (*Control, error) {
 		return nil, errors.New("apksim: connect /x/control.sock: dial unix /x/control.sock: connect: no such file or directory")
 	}
 	log := withFakeADB(t, a, apksimAmStartWear, 0)
@@ -407,8 +408,8 @@ func TestAPKSimLaunch(t *testing.T) {
 		exit int
 		is   error
 	}{
-		{"missing activity", "Starting: Intent { cmp=com.example/.Nope }\nError type 3\nError: Activity class {com.example/com.example.Nope} does not exist.\n", 1, ErrNoSuchActivity},
-		{"missing activity, exit 0", "Starting: Intent { cmp=com.example/.Nope }\nError type 3\nError: Activity class {com.example/com.example.Nope} does not exist.\n", 0, ErrNoSuchActivity},
+		{"missing activity", "Starting: Intent { cmp=com.example/.Nope }\nError type 3\nError: Activity class {com.example/com.example.Nope} does not exist.\n", 1, android.ErrNoSuchActivity},
+		{"missing activity, exit 0", "Starting: Intent { cmp=com.example/.Nope }\nError type 3\nError: Activity class {com.example/com.example.Nope} does not exist.\n", 0, android.ErrNoSuchActivity},
 		{"nothing printed", "", 0, nil},
 	} {
 		b, _ := newTestAPKSim(t, okAll)
@@ -441,13 +442,13 @@ func TestAPKSimAdbCallsNeedAListedSerial(t *testing.T) {
 	a.proc.mu.Lock()
 	a.proc.run = nil
 	a.proc.mu.Unlock()
-	if _, err := a.Logcat(context.Background(), target.LogcatQuery{}); !errors.Is(err, ErrApksimNotRunning) {
+	if _, err := a.Logcat(context.Background(), target.LogcatQuery{}); !errors.Is(err, ErrNotRunning) {
 		t.Fatalf("Logcat while stopped: %v", err)
 	}
 }
 
 func TestAPKSimCapabilities(t *testing.T) {
-	var tg target.Target = &APKSim{}
+	var tg target.Target = &Target{}
 	for name, ok := range map[string]bool{
 		"Actuator":      is[target.Actuator](tg),
 		"Screenshotter": is[target.Screenshotter](tg),
@@ -463,7 +464,7 @@ func TestAPKSimCapabilities(t *testing.T) {
 		"Describer":     is[target.Describer](tg),
 	} {
 		if !ok {
-			t.Errorf("APKSim is not a %s", name)
+			t.Errorf("apksim target is not a %s", name)
 		}
 	}
 	// Unprobed calls answer 501 because the target does not have them.
@@ -481,7 +482,7 @@ func TestAPKSimCapabilities(t *testing.T) {
 		"OptionLauncher": is[target.OptionLauncher](tg),
 	} {
 		if ok {
-			t.Errorf("APKSim is a %s, which no saved check backs", name)
+			t.Errorf("apksim target is a %s, which no saved check backs", name)
 		}
 	}
 	var s target.Stream = &apksimStream{}
@@ -545,7 +546,7 @@ func TestApksimInputCoalescesOnlyMoves(t *testing.T) {
 		}
 		return okReply("")
 	})
-	ctl := NewApksimControl(srv.path, nil)
+	ctl := NewControl(srv.path, nil)
 	defer ctl.Close()
 	in := newApksimInput(ctl, identity, nil)
 	defer in.close()
@@ -578,7 +579,7 @@ func TestApksimInputCoalescesOnlyMoves(t *testing.T) {
 
 func TestApksimInputOnePointer(t *testing.T) {
 	srv := newCtlServer(t, okAll)
-	ctl := NewApksimControl(srv.path, nil)
+	ctl := NewControl(srv.path, nil)
 	defer ctl.Close()
 	in := newApksimInput(ctl, identity, nil)
 	defer in.close()
@@ -601,7 +602,7 @@ func TestApksimInputOnePointer(t *testing.T) {
 
 func TestApksimInputCloseCancelsHeldTouch(t *testing.T) {
 	srv := newCtlServer(t, okAll)
-	ctl := NewApksimControl(srv.path, nil)
+	ctl := NewControl(srv.path, nil)
 	defer ctl.Close()
 	in := newApksimInput(ctl, identity, nil)
 	_ = in.touch(target.Touch{Action: target.TouchDown, PointerID: 1, X: 10, Y: 10})
@@ -621,7 +622,7 @@ func TestApksimInputNeverBlocksTheCaller(t *testing.T) {
 	block := make(chan struct{})
 	defer close(block)
 	srv := newCtlServer(t, func(int, string) string { <-block; return okReply("") })
-	ctl := NewApksimControl(srv.path, nil)
+	ctl := NewControl(srv.path, nil)
 	defer ctl.Close()
 	in := newApksimInput(ctl, identity, nil)
 	start := time.Now()
@@ -637,7 +638,7 @@ func TestApksimInputNeverBlocksTheCaller(t *testing.T) {
 func TestApksimStreamScrollKeyText(t *testing.T) {
 	a, srv := newTestAPKSim(t, okAll)
 	ctl, _ := a.ctl()
-	s := &apksimStream{ApksimVideoStream: &ApksimVideoStream{meta: target.Meta{Width: 540, Height: 1200}}, a: a}
+	s := &apksimStream{VideoStream: &VideoStream{meta: target.Meta{Width: 540, Height: 1200}}, a: a}
 	s.in = newApksimInput(ctl, s.toDevice, nil)
 	defer s.in.close()
 
@@ -731,13 +732,13 @@ func TestAPKSimCallWaitsOutAnIdleStop(t *testing.T) {
 }
 
 func TestApksimBootRefusedWhileOff(t *testing.T) {
-	rt := NewApksimRuntime(ApksimRuntimeConfig{})
+	rt := NewRuntime(RuntimeConfig{})
 	rt.SetEnabled(false)
-	if err := rt.Process("pixel").Boot(context.Background()); !errors.Is(err, ErrApksimOff) {
-		t.Fatalf("boot while off = %v, want ErrApksimOff", err)
+	if err := rt.Process("pixel").Boot(context.Background()); !errors.Is(err, ErrOff) {
+		t.Fatalf("boot while off = %v, want ErrOff", err)
 	}
 	rt.SetEnabled(true)
-	if err := rt.Process("pixel").Boot(context.Background()); errors.Is(err, ErrApksimOff) {
+	if err := rt.Process("pixel").Boot(context.Background()); errors.Is(err, ErrOff) {
 		t.Fatalf("boot while on = %v", err)
 	}
 }

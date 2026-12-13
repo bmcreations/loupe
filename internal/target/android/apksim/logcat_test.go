@@ -1,6 +1,6 @@
 //go:build !windows
 
-package android
+package apksim
 
 import (
 	"context"
@@ -27,7 +27,7 @@ const apksimTestLog = "12-12 23:04:01.100  4242  4250 I Probe   : created\n" +
 	"12-12 23:04:03.300  4242  4251 W Probe   : slow frame\n" +
 	"12-12 23:04:04.400  4242  4251 E DisplayProbe: density 420\n"
 
-func readLogcat(t *testing.T, a *APKSim, q target.LogcatQuery) string {
+func readLogcat(t *testing.T, a *Target, q target.LogcatQuery) string {
 	t.Helper()
 	log, err := a.Logcat(context.Background(), q)
 	if err != nil {
@@ -180,7 +180,7 @@ func TestAPKSimLogcatSurfacesARefusalAndReadsAgain(t *testing.T) {
 		return okReply(apksimTestLog)
 	})
 	_, err := a.Logcat(context.Background(), target.LogcatQuery{Lines: 500})
-	var re *ApksimReplyError
+	var re *ReplyError
 	if !errors.As(err, &re) || re.Line != "ERR logcat: no log buffer in this process" {
 		t.Fatalf("Logcat = %v, want the engine's refusal", err)
 	}
@@ -197,7 +197,7 @@ func TestAPKSimLogcatNeedsARunningSimulator(t *testing.T) {
 	a.proc.mu.Lock()
 	a.proc.run = nil
 	a.proc.mu.Unlock()
-	if _, err := a.Logcat(context.Background(), target.LogcatQuery{Lines: 500}); !errors.Is(err, ErrApksimNotRunning) {
+	if _, err := a.Logcat(context.Background(), target.LogcatQuery{Lines: 500}); !errors.Is(err, ErrNotRunning) {
 		t.Fatalf("Logcat while stopped: %v", err)
 	}
 	if got := srv.commands(); len(got) != 0 {

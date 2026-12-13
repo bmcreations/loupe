@@ -1,6 +1,6 @@
 //go:build !windows
 
-package android
+package apksim
 
 import (
 	"bufio"
@@ -103,7 +103,7 @@ func shortControlTimeout(t *testing.T) {
 
 func TestApksimControlSerializesRequests(t *testing.T) {
 	srv := newCtlServer(t, func(_ int, cmd string) string { return okReply("re:" + cmd) })
-	c := NewApksimControl(srv.path, nil)
+	c := NewControl(srv.path, nil)
 	defer c.Close()
 	var wg sync.WaitGroup
 	errs := make(chan error, 20)
@@ -139,7 +139,7 @@ func TestApksimControlSerializesRequests(t *testing.T) {
 
 func TestApksimControlBlankLinesAndPayloadNewlines(t *testing.T) {
 	srv := newCtlServer(t, func(int, string) string { return "\n\n" + okReply("a\nb\n") })
-	c := NewApksimControl(srv.path, nil)
+	c := NewControl(srv.path, nil)
 	defer c.Close()
 	got, err := c.Do(context.Background(), "ui")
 	if err != nil || string(got) != "a\nb\n" {
@@ -155,12 +155,12 @@ func TestApksimControlReplyError(t *testing.T) {
 		return okReply("")
 	})
 	fatal := make(chan error, 1)
-	c := NewApksimControl(srv.path, func(err error) { fatal <- err })
+	c := NewControl(srv.path, func(err error) { fatal <- err })
 	defer c.Close()
 	_, err := c.Do(context.Background(), "launch x")
-	var re *ApksimReplyError
+	var re *ReplyError
 	if !errors.As(err, &re) || re.Line != "ERR no such app" || re.Cmd != "launch x" {
-		t.Fatalf("Do = %v, want an ApksimReplyError", err)
+		t.Fatalf("Do = %v, want a ReplyError", err)
 	}
 	if err := c.Ping(context.Background()); err != nil {
 		t.Fatalf("ping after a reply error: %v", err)
@@ -176,12 +176,12 @@ func TestApksimControlMissedDeadlineIsFatalWhenRecoveryFails(t *testing.T) {
 	shortControlTimeout(t)
 	srv := newCtlServer(t, func(int, string) string { return "" })
 	fatal := make(chan error, 2)
-	c := NewApksimControl(srv.path, func(err error) { fatal <- err })
+	c := NewControl(srv.path, func(err error) { fatal <- err })
 	defer c.Close()
 	start := time.Now()
 	_, err := c.Do(context.Background(), "ui")
-	if !errors.Is(err, ErrApksimControlDown) {
-		t.Fatalf("Do = %v, want ErrApksimControlDown", err)
+	if !errors.Is(err, ErrControlDown) {
+		t.Fatalf("Do = %v, want ErrControlDown", err)
 	}
 	if d := time.Since(start); d > 2*time.Second {
 		t.Errorf("Do took %s, want two short deadlines", d)
@@ -198,7 +198,7 @@ func TestApksimControlMissedDeadlineIsFatalWhenRecoveryFails(t *testing.T) {
 		t.Errorf("commands = %q, want ui then ping, and no replay", got)
 	}
 	// Broken stays broken, without another round trip or callback.
-	if _, err := c.Do(context.Background(), "ping"); !errors.Is(err, ErrApksimControlDown) {
+	if _, err := c.Do(context.Background(), "ping"); !errors.Is(err, ErrControlDown) {
 		t.Errorf("Do after fatal = %v", err)
 	}
 	if len(srv.commands()) != 2 {
@@ -220,13 +220,13 @@ func TestApksimControlCancelsHeldTouchOnReconnect(t *testing.T) {
 		return okReply("")
 	})
 	fatal := make(chan error, 1)
-	c := NewApksimControl(srv.path, func(err error) { fatal <- err })
+	c := NewControl(srv.path, func(err error) { fatal <- err })
 	defer c.Close()
 	if _, err := c.Do(context.Background(), "input down 10 20"); err != nil {
 		t.Fatal(err)
 	}
 	_, err := c.Do(context.Background(), "input move 30 40")
-	if err == nil || errors.Is(err, ErrApksimControlDown) {
+	if err == nil || errors.Is(err, ErrControlDown) {
 		t.Fatalf("Do = %v, want the missed deadline, recovered", err)
 	}
 	want := []string{"input down 10 20", "input move 30 40", "input cancel 10 20", "ping"}
@@ -255,10 +255,10 @@ func TestApksimControlCancelsAnUnacknowledgedDown(t *testing.T) {
 		return okReply("")
 	})
 	fatal := make(chan error, 1)
-	c := NewApksimControl(srv.path, func(err error) { fatal <- err })
+	c := NewControl(srv.path, func(err error) { fatal <- err })
 	defer c.Close()
 	_, err := c.Do(context.Background(), "input down 10 20")
-	if err == nil || errors.Is(err, ErrApksimControlDown) {
+	if err == nil || errors.Is(err, ErrControlDown) {
 		t.Fatalf("Do = %v, want the missed deadline, recovered", err)
 	}
 	want := []string{"input down 10 20", "input cancel 10 20", "ping"}
@@ -287,10 +287,10 @@ func TestApksimControlRefusedCancelIsNotFatal(t *testing.T) {
 		return okReply("")
 	})
 	fatal := make(chan error, 1)
-	c := NewApksimControl(srv.path, func(err error) { fatal <- err })
+	c := NewControl(srv.path, func(err error) { fatal <- err })
 	defer c.Close()
 	_, err := c.Do(context.Background(), "input down 10 20")
-	if err == nil || errors.Is(err, ErrApksimControlDown) {
+	if err == nil || errors.Is(err, ErrControlDown) {
 		t.Fatalf("Do = %v, want the missed deadline, recovered", err)
 	}
 	want := []string{"input down 10 20", "input cancel 10 20", "ping"}
@@ -314,7 +314,7 @@ func TestApksimControlCallerDeadline(t *testing.T) {
 		}
 		return okReply("")
 	})
-	c := NewApksimControl(srv.path, nil)
+	c := NewControl(srv.path, nil)
 	defer c.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
@@ -331,21 +331,21 @@ func TestApksimControlCallerDeadline(t *testing.T) {
 }
 
 func TestApksimControlRejectsMultiLineCommands(t *testing.T) {
-	c := NewApksimControl("/nonexistent/control.sock", nil)
+	c := NewControl("/nonexistent/control.sock", nil)
 	for _, bad := range []string{"", "a\nb", "a\r"} {
 		if _, err := c.Do(context.Background(), bad); err == nil {
 			t.Errorf("%q: want an error", bad)
 		}
 	}
 	// A dial failure is returned as is: nothing was sent, nothing is fatal.
-	if _, err := c.Do(context.Background(), "ping"); err == nil || errors.Is(err, ErrApksimControlDown) {
+	if _, err := c.Do(context.Background(), "ping"); err == nil || errors.Is(err, ErrControlDown) {
 		t.Errorf("Do on a missing socket = %v", err)
 	}
 }
 
 func TestApksimControlClose(t *testing.T) {
 	srv := newCtlServer(t, func(int, string) string { return okReply("") })
-	c := NewApksimControl(srv.path, nil)
+	c := NewControl(srv.path, nil)
 	if err := c.Ping(context.Background()); err != nil {
 		t.Fatal(err)
 	}

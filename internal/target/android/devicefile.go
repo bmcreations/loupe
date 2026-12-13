@@ -103,9 +103,9 @@ func asApp(pkg, user, cmd string) string {
 	}
 	u := ""
 	if user != "" && user != "0" {
-		u = "--user " + shellQuote(user) + " "
+		u = "--user " + ShellQuote(user) + " "
 	}
-	return "run-as " + u + shellQuote(pkg) + " sh -c " + shellQuote(cmd)
+	return "run-as " + u + ShellQuote(pkg) + " sh -c " + ShellQuote(cmd)
 }
 
 // CheckDevicePath checks p with no I/O.
@@ -138,10 +138,10 @@ const (
 func pullProbe(full, root string) string {
 	s := ""
 	if root != "" {
-		s = "o=$(readlink -f -- " + shellQuote(root) + " 2>/dev/null) && " +
+		s = "o=$(readlink -f -- " + ShellQuote(root) + " 2>/dev/null) && " +
 			"printf '" + probeRoot + "%s\\n' \"$o\"; "
 	}
-	q := shellQuote(full)
+	q := ShellQuote(full)
 	return s + "if r=$(readlink -f -- " + q + " 2>/dev/null); then " +
 		"printf '" + probeReal + "%s\\n' \"$r\" && " +
 		"stat -c '" + probeStat + "%F|%s' -- \"$r\" 2>/dev/null; " +
@@ -325,7 +325,7 @@ func (d *Device) OpenDeviceFile(ctx context.Context, app, p string) (*target.Dev
 		// The shell user crosses no boundary (it could name any file it
 		// can read), so tar is enough. cd and pwd -P: if the folder was
 		// swapped for a symlink since the probe, tar never runs.
-		q := shellQuote(pr.real)
+		q := ShellQuote(pr.real)
 		body, err := d.adb.ExecOutStream(ctx, d.info.Serial,
 			asApp(pr.pkg, pr.user, "cd -- "+q+" 2>/dev/null && [ \"$(pwd -P)\" = "+q+" ] && tar -cf - . 2>/dev/null"))
 		if err != nil {
@@ -345,7 +345,7 @@ func (d *Device) OpenDeviceFile(ctx context.Context, app, p string) (*target.Dev
 // open ends the shell. The shell user crosses no boundary that way (it
 // could name the other file itself), and keeps readlink -f then cat.
 func fileRead(real string, asApp bool) string {
-	q := shellQuote(real)
+	q := ShellQuote(real)
 	if asApp {
 		return "exec 2>/dev/null 3< " + q + " && [ \"$(readlink /proc/self/fd/0 <&3)\" = " + q + " ] && cat <&3"
 	}
@@ -387,7 +387,7 @@ var errListingIncomplete = errors.New("listing incomplete")
 // echo, so the script holds no newline of its own. Nothing in the script
 // is secret.
 func listProbe(dir string) string {
-	q := shellQuote(dir)
+	q := ShellQuote(dir)
 	// Reverse order: each glob goes in front, so its new names are $1..
 	// and a lone one is $1.
 	var globs string

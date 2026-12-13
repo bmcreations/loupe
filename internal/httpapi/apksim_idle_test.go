@@ -9,6 +9,7 @@ import (
 
 	"github.com/bmcreations/loupe/internal/target"
 	"github.com/bmcreations/loupe/internal/target/android"
+	"github.com/bmcreations/loupe/internal/target/android/apksim"
 )
 
 // fakeIdleSim is an idleSim that records MarkUsed and StopIfIdle instead of
@@ -167,7 +168,7 @@ func TestPauseIdleLeavesAStoppedAPKSim(t *testing.T) {
 }
 
 func TestShutdownStopsARunningAPKSim(t *testing.T) {
-	s, lt := newLifeServer(t, android.APKSimPrefix+"pixel", nil)
+	s, lt := newLifeServer(t, apksim.Prefix+"pixel", nil)
 	w := doRecord(s, http.MethodPost, "/api/devices/shutdown?target=apksim:pixel", nil)
 	if w.Code != http.StatusOK {
 		t.Fatalf("shutdown = %d %s; want 200", w.Code, w.Body.String())

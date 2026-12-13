@@ -1,4 +1,4 @@
-package android
+package apksim
 
 import (
 	"bytes"
@@ -77,15 +77,15 @@ var apksimHealthWait = 10 * time.Second
 // apksimHelperStartBudget bounds the wait for the stream helper's header.
 var apksimHelperStartBudget = 15 * time.Second
 
-// ErrApksimNoVideo is wrapped when video is off for a simulator: the helper
+// ErrNoVideo is wrapped when video is off for a simulator: the helper
 // files failed their check, or a check failed for the pack in use.
-var ErrApksimNoVideo = errors.New("apksim video is unavailable")
+var ErrNoVideo = errors.New("apksim video is unavailable")
 
-// ErrApksimNotRunning is wrapped when the engine behind a ring is gone.
-var ErrApksimNotRunning = errors.New("apksim simulator is not running")
+// ErrNotRunning is wrapped when the engine behind a ring is gone.
+var ErrNotRunning = errors.New("apksim simulator is not running")
 
-// ApksimHealth is one line of `loupe-apksim-enc -health`.
-type ApksimHealth struct {
+// Health is one line of `loupe-apksim-enc -health`.
+type Health struct {
 	OK              bool   `json:"ok"`
 	State           string `json:"state"`
 	Ring            string `json:"ring"`
@@ -104,10 +104,10 @@ type ApksimHealth struct {
 	Error           string `json:"error"`
 }
 
-// ApksimVideo holds what every simulator's video shares: where the two helper
+// Video holds what every simulator's video shares: where the two helper
 // files are, the result of the files check, and the noVideo result cached per
 // pack path. One per loupe.
-type ApksimVideo struct {
+type Video struct {
 	mu       sync.Mutex
 	checked  bool
 	encPath  string
@@ -118,15 +118,15 @@ type ApksimVideo struct {
 	verified map[string]bool   // packs whose picture matched a screenshot
 }
 
-// NewApksimVideo returns video state with no check run yet.
-func NewApksimVideo() *ApksimVideo {
-	return &ApksimVideo{noVideo: map[string]string{}, verified: map[string]bool{}}
+// NewVideo returns video state with no check run yet.
+func NewVideo() *Video {
+	return &Video{noVideo: map[string]string{}, verified: map[string]bool{}}
 }
 
 // CheckFiles runs the files check: both files exist, `-caps` lists health,
 // remove and snapshot, and `-check` exits 0. Run at loupe start and when the setting turns on; a
 // failure is noVideo on every row. It returns the check's error.
-func (v *ApksimVideo) CheckFiles(ctx context.Context) error {
+func (v *Video) CheckFiles(ctx context.Context) error {
 	enc := apksimHelperPath(apksimEncName, "LOUPE_APKSIM_ENC")
 	capLib := apksimHelperPath(apksimCaptureName, "LOUPE_APKSIM_CAPTURE")
 	caps, err := checkApksimFiles(ctx, enc, capLib)
@@ -178,7 +178,7 @@ func checkApksimFiles(ctx context.Context, enc, capLib string) (map[string]bool,
 	return caps, nil
 }
 
-func (v *ApksimVideo) ensureChecked(ctx context.Context) {
+func (v *Video) ensureChecked(ctx context.Context) {
 	v.mu.Lock()
 	checked := v.checked
 	v.mu.Unlock()
@@ -189,7 +189,7 @@ func (v *ApksimVideo) ensureChecked(ctx context.Context) {
 
 // FilesErr is the last files check's error, nil when it passed or has not
 // run.
-func (v *ApksimVideo) FilesErr() error {
+func (v *Video) FilesErr() error {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	return v.filesErr
@@ -197,7 +197,7 @@ func (v *ApksimVideo) FilesErr() error {
 
 // NoVideo reports why video is off for a simulator on packDir, or "" when it
 // is on. It covers both the files check and the per-pack checks.
-func (v *ApksimVideo) NoVideo(packDir string) string {
+func (v *Video) NoVideo(packDir string) string {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	if v.filesErr != nil {
@@ -208,7 +208,7 @@ func (v *ApksimVideo) NoVideo(packDir string) string {
 
 // MarkNoVideo turns video off for packDir. L4 calls it when a check it runs
 // fails; the runtime calls it for the load, frames and size checks.
-func (v *ApksimVideo) MarkNoVideo(packDir, why string) {
+func (v *Video) MarkNoVideo(packDir, why string) {
 	if packDir == "" {
 		return
 	}
@@ -222,7 +222,7 @@ func (v *ApksimVideo) MarkNoVideo(packDir, why string) {
 
 // paths returns the encoder and capture library, empty when the files check
 // failed.
-func (v *ApksimVideo) paths() (enc, capLib string, caps map[string]bool) {
+func (v *Video) paths() (enc, capLib string, caps map[string]bool) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	if v.filesErr != nil {
@@ -234,15 +234,15 @@ func (v *ApksimVideo) paths() (enc, capLib string, caps map[string]bool) {
 // Health runs `-health -ring dir`, with -wait when wait > 0. The helper prints
 // its JSON line on every exit it has a state for, so a non-zero exit with a
 // line is not an error.
-func (v *ApksimVideo) Health(ctx context.Context, dir string, wait time.Duration) (ApksimHealth, error) {
+func (v *Video) Health(ctx context.Context, dir string, wait time.Duration) (Health, error) {
 	enc, _, _ := v.paths()
 	if enc == "" {
-		return ApksimHealth{}, fmt.Errorf("%w: %v", ErrApksimNoVideo, v.FilesErr())
+		return Health{}, fmt.Errorf("%w: %v", ErrNoVideo, v.FilesErr())
 	}
 	return apksimHealth(ctx, enc, dir, wait)
 }
 
-func apksimHealth(ctx context.Context, enc, dir string, wait time.Duration) (ApksimHealth, error) {
+func apksimHealth(ctx context.Context, enc, dir string, wait time.Duration) (Health, error) {
 	args := []string{"-health", "-ring", dir}
 	if wait > 0 {
 		args = append(args, "-wait", strconv.FormatInt(wait.Milliseconds(), 10))
@@ -253,16 +253,16 @@ func apksimHealth(ctx context.Context, enc, dir string, wait time.Duration) (Apk
 	cmd := exec.CommandContext(cctx, enc, args...)
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	runErr := cmd.Run()
-	var h ApksimHealth
+	var h Health
 	line := strings.TrimSpace(stdout.String())
 	if i := strings.LastIndexByte(line, '\n'); i >= 0 {
 		line = line[i+1:]
 	}
 	if line == "" || json.Unmarshal([]byte(line), &h) != nil || h.State == "" {
 		if ctx.Err() != nil {
-			return ApksimHealth{}, ctx.Err()
+			return Health{}, ctx.Err()
 		}
-		return ApksimHealth{}, fmt.Errorf("%s -health: %v: %q%s", enc, runErr, line, encErrorSuffix(stderr.Bytes()))
+		return Health{}, fmt.Errorf("%s -health: %v: %q%s", enc, runErr, line, encErrorSuffix(stderr.Bytes()))
 	}
 	return h, nil
 }
@@ -270,7 +270,7 @@ func apksimHealth(ctx context.Context, enc, dir string, wait time.Duration) (Apk
 // RemoveRing unlinks the ring for instance directory dir. A ring that is not
 // there is not an error. Without an encoder there is nothing that could have
 // made one.
-func (v *ApksimVideo) RemoveRing(ctx context.Context, dir string) error {
+func (v *Video) RemoveRing(ctx context.Context, dir string) error {
 	enc, _, _ := v.paths()
 	if enc == "" {
 		return nil
@@ -308,7 +308,7 @@ func encErrorSuffix(stderr []byte) string {
 
 // apksimSizeMatches is the size half of the real-frame check: a frame is the
 // profile's size in either orientation.
-func apksimSizeMatches(p ApksimProfile, w, h int) bool {
+func apksimSizeMatches(p Profile, w, h int) bool {
 	return w == p.Width && h == p.Height || w == p.Height && h == p.Width
 }
 
@@ -331,7 +331,7 @@ const (
 // apksimLoadBound after, is a wait and not a failure. ringSeen says an earlier
 // answer in the same wait found this boot's ring: a ring that goes away after
 // that was removed with a stopped engine, which is gone and not a failure.
-func apksimJudge(h ApksimHealth, p ApksimProfile, engineAt, now time.Time, ringSeen bool) (apksimVerdict, string) {
+func apksimJudge(h Health, p Profile, engineAt, now time.Time, ringSeen bool) (apksimVerdict, string) {
 	switch h.State {
 	case "frames":
 		if apksimSizeMatches(p, h.Width, h.Height) {
@@ -366,7 +366,7 @@ func apksimJudge(h ApksimHealth, p ApksimProfile, engineAt, now time.Time, ringS
 // the same live producer and ring. That is the engine presenting in a changed
 // format. A count that only carries over, a new producer, a replaced ring
 // (which starts its counts again) and a frame all say nothing.
-func apksimFormatRose(prev, cur ApksimHealth) bool {
+func apksimFormatRose(prev, cur Health) bool {
 	return prev.State == "no_frames" && cur.State == "no_frames" && cur.Frames == 0 &&
 		prev.ProducerAlive && cur.ProducerAlive && cur.ProducerPID != 0 &&
 		cur.ProducerPID == prev.ProducerPID && cur.Ring == prev.Ring &&
@@ -386,7 +386,7 @@ func apksimNoRingWait(engineAt, now time.Time) time.Duration {
 }
 
 // apksimCLIVersion is the android CLI version a pack directory belongs to,
-// from ApksimPackDir's <packs>/<version>/apksim layout, or "".
+// from PackDir's <packs>/<version>/apksim layout, or "".
 func apksimCLIVersion(packDir string) string {
 	if packDir == "" || filepath.Base(packDir) != "apksim" {
 		return ""
@@ -402,9 +402,9 @@ func apksimCLIVersion(packDir string) string {
 // packDir. It names the android CLI version, since a pack is that version's.
 func apksimNoVideoErr(packDir, why string) error {
 	if v := apksimCLIVersion(packDir); v != "" {
-		return fmt.Errorf("%w: %s (android CLI %s)", ErrApksimNoVideo, why, v)
+		return fmt.Errorf("%w: %s (android CLI %s)", ErrNoVideo, why, v)
 	}
-	return fmt.Errorf("%w: %s", ErrApksimNoVideo, why)
+	return fmt.Errorf("%w: %s", ErrNoVideo, why)
 }
 
 // sleepCtx waits d or until ctx ends.
@@ -423,7 +423,7 @@ func sleepCtx(ctx context.Context, d time.Duration) {
 // boot's first frame, however late, and checks its size. It reports whether
 // that frame came and has the profile's size; a failure turns video off for
 // the pack, and so does a failure another check recorded meanwhile.
-func (v *ApksimVideo) loadCheck(ctx context.Context, dir, packDir string, p ApksimProfile, engineAt time.Time) bool {
+func (v *Video) loadCheck(ctx context.Context, dir, packDir string, p Profile, engineAt time.Time) bool {
 	enc, _, _ := v.paths()
 	if enc == "" {
 		return false
@@ -553,7 +553,7 @@ func apksimMatches(off, total int) bool {
 // off for the pack, whatever moved on the screen between tries; a ring frame
 // of another size than the screenshot is a miss. The files check requires
 // -snapshot, so a helper without it turns video off here too.
-func (v *ApksimVideo) realFrameCheck(ctx context.Context, dir, packDir string, shot func(context.Context) ([]byte, error)) {
+func (v *Video) realFrameCheck(ctx context.Context, dir, packDir string, shot func(context.Context) ([]byte, error)) {
 	enc, _, caps := v.paths()
 	if enc == "" || packDir == "" || shot == nil {
 		return
@@ -615,14 +615,14 @@ func (v *ApksimVideo) realFrameCheck(ctx context.Context, dir, packDir string, s
 	v.MarkNoVideo(packDir, "real frame check: "+last)
 }
 
-// ApksimStreamConfig is what OpenApksimStream needs about one running
+// StreamConfig is what OpenStream needs about one running
 // simulator.
-type ApksimStreamConfig struct {
+type StreamConfig struct {
 	// Dir is the resolved instance directory, the ring's -ring.
 	Dir string
 	// PackDir keys the noVideo cache.
 	PackDir string
-	Profile ApksimProfile
+	Profile Profile
 	// Name is the stream's device name.
 	Name string
 	// Foreground reports whether an app is in the foreground, from the
@@ -639,12 +639,12 @@ type ApksimStreamConfig struct {
 	BeforeStart func(context.Context)
 }
 
-// ApksimVideoStream is a simulator's H.264 picture from loupe-apksim-enc.
+// VideoStream is a simulator's H.264 picture from loupe-apksim-enc.
 // It carries video only: Meta, Frames, Err, Close, RequestKeyframe and the
 // live bitrate and size changes. L4's target wraps it with input.
-type ApksimVideoStream struct {
-	v    *ApksimVideo
-	cfg  ApksimStreamConfig
+type VideoStream struct {
+	v    *Video
+	cfg  StreamConfig
 	opts target.Options
 	enc  string
 	caps map[string]bool
@@ -675,7 +675,7 @@ type apksimHelper struct {
 	exited chan struct{}
 }
 
-// OpenApksimStream opens a simulator's picture. It asks -health until the
+// OpenStream opens a simulator's picture. It asks -health until the
 // ring holds a frame, and only then starts the stream helper, which would
 // otherwise exit with no frame. It judges each answer as the load check does
 // (apksimJudge): no ring is a wait until apksimLoadBound after the engine came
@@ -687,10 +687,10 @@ type apksimHelper struct {
 // answer, which a published frame ends early and otherwise comes after the
 // same -wait; it needs no app in the foreground for the whole wait. A ring
 // that goes away after it was seen means the engine stopped, and wraps
-// ErrApksimNotRunning. A failure turns video off for the pack, and a failure
+// ErrNotRunning. A failure turns video off for the pack, and a failure
 // another check caches meanwhile ends the wait. producer_gone wraps
-// ErrApksimNotRunning.
-func (v *ApksimVideo) OpenApksimStream(ctx context.Context, cfg ApksimStreamConfig, opts target.Options) (*ApksimVideoStream, error) {
+// ErrNotRunning.
+func (v *Video) OpenStream(ctx context.Context, cfg StreamConfig, opts target.Options) (*VideoStream, error) {
 	v.ensureChecked(ctx)
 	if why := v.NoVideo(cfg.PackDir); why != "" {
 		return nil, apksimNoVideoErr(cfg.PackDir, why)
@@ -703,7 +703,7 @@ func (v *ApksimVideo) OpenApksimStream(ctx context.Context, cfg ApksimStreamConf
 	}
 	wait := apksimNoRingWait(engineUp(), opened)
 	ringSeen := false
-	var empty ApksimHealth // the last no_frames answer, for apksimFormatRose
+	var empty Health // the last no_frames answer, for apksimFormatRose
 ask:
 	for {
 		fg := cfg.Foreground != nil && cfg.Foreground()
@@ -721,7 +721,7 @@ ask:
 			v.MarkNoVideo(cfg.PackDir, why)
 			return nil, apksimNoVideoErr(cfg.PackDir, why)
 		case apksimGone:
-			return nil, fmt.Errorf("%w: %s", ErrApksimNotRunning, why)
+			return nil, fmt.Errorf("%w: %s", ErrNotRunning, why)
 		case apksimUnknown:
 			return nil, errors.New(why)
 		case apksimEmpty:
@@ -759,7 +759,7 @@ ask:
 		}
 	}
 
-	s := &ApksimVideoStream{
+	s := &VideoStream{
 		v:       v,
 		cfg:     cfg,
 		opts:    opts,
@@ -784,7 +784,7 @@ ask:
 // ios.simKeyframeIntervalSec's value; the helper's own default is 1 s.
 const apksimKeyframeIntervalSec = 5
 
-func (s *ApksimVideoStream) args() []string {
+func (s *VideoStream) args() []string {
 	fps := s.opts.MaxFPS
 	if fps <= 0 {
 		fps = target.DefaultMaxFPS
@@ -804,7 +804,7 @@ func (s *ApksimVideoStream) args() []string {
 
 // startHelper starts one stream helper and reads its header. Called with
 // inMu held or before the stream is shared.
-func (s *ApksimVideoStream) startHelper(ctx context.Context) (*apksimHelper, scrcpy.StreamHeader, error) {
+func (s *VideoStream) startHelper(ctx context.Context) (*apksimHelper, scrcpy.StreamHeader, error) {
 	cmd := exec.Command(s.enc, s.args()...)
 	cmd.SysProcAttr = target.ProcGroupAttr()
 	stdin, err := cmd.StdinPipe()
@@ -858,7 +858,7 @@ func (s *ApksimVideoStream) startHelper(ctx context.Context) (*apksimHelper, scr
 			s.cfg.OnError(line)
 		}
 		if code := h.cmd.ProcessState.ExitCode(); code == apksimExitProducerGone {
-			return nil, scrcpy.StreamHeader{}, fmt.Errorf("%w: %s", ErrApksimNotRunning, line)
+			return nil, scrcpy.StreamHeader{}, fmt.Errorf("%w: %s", ErrNotRunning, line)
 		}
 		return nil, scrcpy.StreamHeader{}, fmt.Errorf("%s: %w%s", apksimEncName, r.err, encErrorSuffix(tail.bytes()))
 	}
@@ -877,7 +877,7 @@ func (h *apksimHelper) stop() {
 	}
 }
 
-func (s *ApksimVideoStream) setMeta(hdr scrcpy.StreamHeader) {
+func (s *VideoStream) setMeta(hdr scrcpy.StreamHeader) {
 	name := s.cfg.Name
 	if hdr.DeviceName != "" {
 		name = hdr.DeviceName
@@ -935,7 +935,7 @@ func (c *apksimClock) pts(pts time.Duration, config bool, at time.Time) time.Dur
 // pump copies packets to Frames. When a helper ends while the stream is open
 // it starts one more, unless the helper said the engine is gone (exit 6). A
 // second end closes the stream with the helper's error.
-func (s *ApksimVideoStream) pump() {
+func (s *VideoStream) pump() {
 	defer close(s.frames)
 	restarted := false
 	var clock apksimClock
@@ -954,7 +954,7 @@ func (s *ApksimVideoStream) pump() {
 		}
 		code := h.cmd.ProcessState.ExitCode()
 		if code == apksimExitProducerGone {
-			s.setErr(fmt.Errorf("%w: %s", ErrApksimNotRunning, line))
+			s.setErr(fmt.Errorf("%w: %s", ErrNotRunning, line))
 			return
 		}
 		if restarted {
@@ -981,7 +981,7 @@ func (s *ApksimVideoStream) pump() {
 	}
 }
 
-func (s *ApksimVideoStream) copyPackets(out io.Reader, clock *apksimClock) error {
+func (s *VideoStream) copyPackets(out io.Reader, clock *apksimClock) error {
 	for {
 		ph, err := scrcpy.ReadPacketHeader(out)
 		if err != nil {
@@ -1006,7 +1006,7 @@ func (s *ApksimVideoStream) copyPackets(out io.Reader, clock *apksimClock) error
 
 // noteConfig follows the picture's size from each parameter set: the helper
 // sends a new one when the frame changes shape (a rotation).
-func (s *ApksimVideoStream) noteConfig(data []byte) {
+func (s *VideoStream) noteConfig(data []byte) {
 	sps := h264.FindSPS(data)
 	if sps == nil {
 		return
@@ -1020,7 +1020,7 @@ func (s *ApksimVideoStream) noteConfig(data []byte) {
 	s.metaMu.Unlock()
 }
 
-func (s *ApksimVideoStream) setErr(err error) {
+func (s *VideoStream) setErr(err error) {
 	s.errMu.Lock()
 	defer s.errMu.Unlock()
 	if s.err == nil {
@@ -1029,23 +1029,23 @@ func (s *ApksimVideoStream) setErr(err error) {
 }
 
 // Meta is the stream's codec and current picture size.
-func (s *ApksimVideoStream) Meta() target.Meta {
+func (s *VideoStream) Meta() target.Meta {
 	s.metaMu.RLock()
 	defer s.metaMu.RUnlock()
 	return s.meta
 }
 
 // Frames is closed when the stream ends; Err then says why.
-func (s *ApksimVideoStream) Frames() <-chan target.Frame { return s.frames }
+func (s *VideoStream) Frames() <-chan target.Frame { return s.frames }
 
 // Err is why the stream ended, or nil.
-func (s *ApksimVideoStream) Err() error {
+func (s *VideoStream) Err() error {
 	s.errMu.Lock()
 	defer s.errMu.Unlock()
 	return s.err
 }
 
-func (s *ApksimVideoStream) write(b []byte) error {
+func (s *VideoStream) write(b []byte) error {
 	s.inMu.Lock()
 	defer s.inMu.Unlock()
 	_, err := s.helper.stdin.Write(b)
@@ -1053,7 +1053,7 @@ func (s *ApksimVideoStream) write(b []byte) error {
 }
 
 // RequestKeyframe sends the helper byte 17, scrcpy's reset-video message.
-func (s *ApksimVideoStream) RequestKeyframe() error {
+func (s *VideoStream) RequestKeyframe() error {
 	var buf [scrcpy.ResetVideoMessageLen]byte
 	n, err := scrcpy.EncodeResetVideo(buf[:])
 	if err != nil {
@@ -1063,11 +1063,11 @@ func (s *ApksimVideoStream) RequestKeyframe() error {
 }
 
 // LiveBitRate is whether the helper takes a bitrate change on stdin.
-func (s *ApksimVideoStream) LiveBitRate() bool { return s.caps["bitrate"] }
+func (s *VideoStream) LiveBitRate() bool { return s.caps["bitrate"] }
 
 // SetBitRate sends 0x80 and the rate as a big-endian u32. A restarted helper
 // starts at the last rate set.
-func (s *ApksimVideoStream) SetBitRate(bps int) error {
+func (s *VideoStream) SetBitRate(bps int) error {
 	if !s.LiveBitRate() {
 		return fmt.Errorf("%s: %w", apksimEncName, errors.ErrUnsupported)
 	}
@@ -1087,11 +1087,11 @@ func (s *ApksimVideoStream) SetBitRate(bps int) error {
 }
 
 // LiveResize is whether the helper takes a size change on stdin.
-func (s *ApksimVideoStream) LiveResize() bool { return s.caps["resize"] }
+func (s *VideoStream) LiveResize() bool { return s.caps["resize"] }
 
 // SetMaxSize sends 0x81 and the longest edge as a big-endian u16; 0 restores
 // the size the stream was opened with.
-func (s *ApksimVideoStream) SetMaxSize(px int) error {
+func (s *VideoStream) SetMaxSize(px int) error {
 	if !s.LiveResize() {
 		return fmt.Errorf("%s: %w", apksimEncName, errors.ErrUnsupported)
 	}
@@ -1115,14 +1115,14 @@ func (s *ApksimVideoStream) SetMaxSize(px int) error {
 
 // Close ends the helper and returns once it has exited, so another helper can
 // open the ring, which admits one encoder.
-func (s *ApksimVideoStream) Close() error {
+func (s *VideoStream) Close() error {
 	s.closeWith(nil)
 	return nil
 }
 
 // closeWith ends the stream with err as its Err, when err is not nil and the
 // stream has no error yet.
-func (s *ApksimVideoStream) closeWith(err error) {
+func (s *VideoStream) closeWith(err error) {
 	if err != nil {
 		s.setErr(err)
 	}

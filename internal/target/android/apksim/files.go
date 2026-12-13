@@ -1,4 +1,4 @@
-package android
+package apksim
 
 import (
 	"encoding/json"
@@ -10,13 +10,15 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+
+	"github.com/bmcreations/loupe/internal/target/android"
 )
 
-// ApksimStore is where loupe keeps its apksim simulators. Each simulator is
+// Store is where loupe keeps its apksim simulators. Each simulator is
 // one file, <ConfigDir>/<name>.json, which is also the engine's
 // DROIDSIM_CONFIG; the directory listing is the list. Nothing else indexes
 // them, so a restarted loupe reads the same list.
-type ApksimStore struct {
+type Store struct {
 	// ConfigDir holds the simulator files: <config dir>/loupe/apksim.
 	ConfigDir string
 	// CacheDir holds one instance directory per simulator, where its copy of
@@ -27,30 +29,30 @@ type ApksimStore struct {
 	RunRoot string
 }
 
-// DefaultApksimStore is the store under the user's own config, cache and home
+// DefaultStore is the store under the user's own config, cache and home
 // directories.
-func DefaultApksimStore() (ApksimStore, error) {
+func DefaultStore() (Store, error) {
 	cfg, err := os.UserConfigDir()
 	if err != nil {
-		return ApksimStore{}, err
+		return Store{}, err
 	}
 	cache, err := os.UserCacheDir()
 	if err != nil {
-		return ApksimStore{}, err
+		return Store{}, err
 	}
 	home, err := os.UserHomeDir()
 	if err != nil {
-		return ApksimStore{}, err
+		return Store{}, err
 	}
-	return ApksimStore{
+	return Store{
 		ConfigDir: filepath.Join(cfg, "loupe", "apksim"),
 		CacheDir:  filepath.Join(cache, "loupe", "apksim"),
 		RunRoot:   filepath.Join(home, ".apksim", "run"),
 	}, nil
 }
 
-// ApksimSimulator is one simulator file.
-type ApksimSimulator struct {
+// Simulator is one simulator file.
+type Simulator struct {
 	Name    string
 	Profile string
 }
@@ -67,27 +69,27 @@ type apksimFile struct {
 // loupe's own carry the "loupe-" prefix, which leaves 58 for the name.
 const (
 	apksimInstancePrefix = "loupe-"
-	ApksimMaxNameLen     = 64 - len(apksimInstancePrefix)
+	MaxNameLen           = 64 - len(apksimInstancePrefix)
 )
 
 var (
-	// ErrApksimExists is returned by Create for a name already taken, compared
+	// ErrExists is returned by Create for a name already taken, compared
 	// without case because the default macOS volume ignores it.
-	ErrApksimExists = errors.New("an apksim simulator with that name exists")
-	// ErrApksimNotFound is returned for a name with no simulator file.
-	ErrApksimNotFound = errors.New("no apksim simulator with that name")
+	ErrExists = errors.New("an apksim simulator with that name exists")
+	// ErrNotFound is returned for a name with no simulator file.
+	ErrNotFound = errors.New("no apksim simulator with that name")
 )
 
-// ApksimNameRule is the spec's nameRule: the tool's instance-name characters,
-// starting with a letter or digit, at most ApksimMaxNameLen long.
-const ApksimNameRule = `^[A-Za-z0-9][A-Za-z0-9._-]{0,57}$`
+// NameRule is the spec's nameRule: the tool's instance-name characters,
+// starting with a letter or digit, at most MaxNameLen long.
+const NameRule = `^[A-Za-z0-9][A-Za-z0-9._-]{0,57}$`
 
-var apksimNameRE = regexp.MustCompile(ApksimNameRule)
+var apksimNameRE = regexp.MustCompile(NameRule)
 
-// ValidApksimName reports why name cannot name a simulator, or nil.
-func ValidApksimName(name string) error {
+// ValidName reports why name cannot name a simulator, or nil.
+func ValidName(name string) error {
 	if !apksimNameRE.MatchString(name) {
-		return fmt.Errorf("apksim name %q must be 1 to %d of A-Z a-z 0-9 . _ -, starting with a letter or digit", name, ApksimMaxNameLen)
+		return fmt.Errorf("apksim name %q must be 1 to %d of A-Z a-z 0-9 . _ -, starting with a letter or digit", name, MaxNameLen)
 	}
 	return nil
 }
@@ -96,53 +98,53 @@ func ValidApksimName(name string) error {
 func InstanceName(name string) string { return apksimInstancePrefix + name }
 
 // ConfigPath is simulator name's file, its DROIDSIM_CONFIG.
-func (s ApksimStore) ConfigPath(name string) string {
+func (s Store) ConfigPath(name string) string {
 	return filepath.Join(s.ConfigDir, name+".json")
 }
 
 // InstanceDir is simulator name's instance directory, before symlinks are
 // resolved. PrepareInstanceDir makes it and returns the resolved path.
-func (s ApksimStore) InstanceDir(name string) string {
+func (s Store) InstanceDir(name string) string {
 	return filepath.Join(s.CacheDir, name)
 }
 
 // SandboxDir is the engine's data directory for simulator name.
-func (s ApksimStore) SandboxDir(name string) string {
+func (s Store) SandboxDir(name string) string {
 	return filepath.Join(s.RunRoot, InstanceName(name))
 }
 
 // ControlSocket is simulator name's control.sock.
-func (s ApksimStore) ControlSocket(name string) string {
+func (s Store) ControlSocket(name string) string {
 	return filepath.Join(s.SandboxDir(name), "control.sock")
 }
 
 // Create writes simulator name's file and nothing else: it starts no process
-// and downloads nothing. profile must be one of ApksimProfiles.
-func (s ApksimStore) Create(name, profile string) (ApksimSimulator, error) {
-	if err := ValidApksimName(name); err != nil {
-		return ApksimSimulator{}, err
+// and downloads nothing. profile must be one of Profiles.
+func (s Store) Create(name, profile string) (Simulator, error) {
+	if err := ValidName(name); err != nil {
+		return Simulator{}, err
 	}
-	if _, ok := ApksimProfileByID(profile); !ok {
-		return ApksimSimulator{}, fmt.Errorf("unknown apksim profile %q", profile)
+	if _, ok := ProfileByID(profile); !ok {
+		return Simulator{}, fmt.Errorf("unknown apksim profile %q", profile)
 	}
 	if s.Exists(name) {
-		return ApksimSimulator{}, fmt.Errorf("%w: %s", ErrApksimExists, name)
+		return Simulator{}, fmt.Errorf("%w: %s", ErrExists, name)
 	}
 	if err := os.MkdirAll(s.ConfigDir, 0o755); err != nil {
-		return ApksimSimulator{}, err
+		return Simulator{}, err
 	}
 	data, err := json.Marshal(apksimFile{Profile: profile, Headless: false})
 	if err != nil {
-		return ApksimSimulator{}, err
+		return Simulator{}, err
 	}
-	if err := writeFileAtomic(s.ConfigPath(name), append(data, '\n')); err != nil {
-		return ApksimSimulator{}, err
+	if err := android.WriteFileAtomic(s.ConfigPath(name), append(data, '\n')); err != nil {
+		return Simulator{}, err
 	}
-	return ApksimSimulator{Name: name, Profile: profile}, nil
+	return Simulator{Name: name, Profile: profile}, nil
 }
 
 // Exists reports whether a simulator file has name, compared without case.
-func (s ApksimStore) Exists(name string) bool {
+func (s Store) Exists(name string) bool {
 	entries, err := os.ReadDir(s.ConfigDir)
 	if err != nil {
 		return false
@@ -156,23 +158,23 @@ func (s ApksimStore) Exists(name string) bool {
 }
 
 // Get reads simulator name's file.
-func (s ApksimStore) Get(name string) (ApksimSimulator, error) {
-	if err := ValidApksimName(name); err != nil {
-		return ApksimSimulator{}, err
+func (s Store) Get(name string) (Simulator, error) {
+	if err := ValidName(name); err != nil {
+		return Simulator{}, err
 	}
 	data, err := os.ReadFile(s.ConfigPath(name))
 	if errors.Is(err, os.ErrNotExist) {
-		return ApksimSimulator{}, fmt.Errorf("%w: %s", ErrApksimNotFound, name)
+		return Simulator{}, fmt.Errorf("%w: %s", ErrNotFound, name)
 	}
 	if err != nil {
-		return ApksimSimulator{}, err
+		return Simulator{}, err
 	}
 	return parseApksimFile(name, data)
 }
 
 // List reads every simulator file, sorted by name. A file that does not parse,
 // or names no known profile, is skipped and logged.
-func (s ApksimStore) List() ([]ApksimSimulator, error) {
+func (s Store) List() ([]Simulator, error) {
 	entries, err := os.ReadDir(s.ConfigDir)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
@@ -180,10 +182,10 @@ func (s ApksimStore) List() ([]ApksimSimulator, error) {
 	if err != nil {
 		return nil, err
 	}
-	var out []ApksimSimulator
+	var out []Simulator
 	for _, e := range entries {
 		name, ok := strings.CutSuffix(e.Name(), ".json")
-		if !ok || e.IsDir() || ValidApksimName(name) != nil {
+		if !ok || e.IsDir() || ValidName(name) != nil {
 			continue
 		}
 		data, err := os.ReadFile(filepath.Join(s.ConfigDir, e.Name()))
@@ -201,22 +203,22 @@ func (s ApksimStore) List() ([]ApksimSimulator, error) {
 	return out, nil
 }
 
-func parseApksimFile(name string, data []byte) (ApksimSimulator, error) {
+func parseApksimFile(name string, data []byte) (Simulator, error) {
 	var f apksimFile
 	if err := json.Unmarshal(data, &f); err != nil {
-		return ApksimSimulator{}, fmt.Errorf("apksim %s: %w", name, err)
+		return Simulator{}, fmt.Errorf("apksim %s: %w", name, err)
 	}
-	if _, ok := ApksimProfileByID(f.Profile); !ok {
-		return ApksimSimulator{}, fmt.Errorf("apksim %s: unknown profile %q", name, f.Profile)
+	if _, ok := ProfileByID(f.Profile); !ok {
+		return Simulator{}, fmt.Errorf("apksim %s: unknown profile %q", name, f.Profile)
 	}
-	return ApksimSimulator{Name: name, Profile: f.Profile}, nil
+	return Simulator{Name: name, Profile: f.Profile}, nil
 }
 
 // PrepareInstanceDir makes simulator name's instance directory with mode 0700
 // and returns its path with symlinks resolved. The capture library captures
 // only from a directory that is this user's and closed to group and others,
 // and the encoder finds the ring from the same resolved path.
-func (s ApksimStore) PrepareInstanceDir(name string) (string, error) {
+func (s Store) PrepareInstanceDir(name string) (string, error) {
 	dir := s.InstanceDir(name)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", err
@@ -267,8 +269,8 @@ func copyCaptureLib(src, dir string) (string, error) {
 
 // RemoveFiles removes simulator name's file, instance directory and sandbox.
 // The ring is not a file; the runtime removes it with the encoder first.
-func (s ApksimStore) RemoveFiles(name string) error {
-	if err := ValidApksimName(name); err != nil {
+func (s Store) RemoveFiles(name string) error {
+	if err := ValidName(name); err != nil {
 		return err
 	}
 	var errs []error

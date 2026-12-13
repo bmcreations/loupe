@@ -92,7 +92,7 @@ func (t *Device) TypeText(ctx context.Context, s string) error {
 	if st := t.liveStream(); st != nil {
 		return st.typeText(s)
 	}
-	return t.input(ctx, "text", shellQuote(s))
+	return t.input(ctx, "text", ShellQuote(s))
 }
 
 // PressKey takes the same route as TypeText, for the same reason.
@@ -147,13 +147,13 @@ func (t *Device) input(ctx context.Context, args ...string) error {
 	return nil
 }
 
-// shellQuote wraps a string for the shell that adb runs ON THE DEVICE.
+// ShellQuote wraps a string for the shell that adb runs ON THE DEVICE.
 //
 // exec.Command passes arguments without a host shell, but `adb shell` joins
 // them and hands the result to the device's sh, so an unquoted string is
 // command injection whatever the host does. Single quotes suppress every
 // metacharacter; the only thing they cannot contain is a single quote, which
 // is closed, escaped and reopened in the usual way.
-func shellQuote(s string) string {
+func ShellQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }

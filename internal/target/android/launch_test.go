@@ -269,7 +269,7 @@ func TestParseAmStarting(t *testing.T) {
 		{"another class", "com.example/.Main", "Starting: Intent { cmp=com.example/.MainX }\n", nil, false, nil},
 		{"no cmp", "com.example/.Main", "Starting: Intent { act=android.intent.action.MAIN }\n", nil, false, nil},
 	} {
-		res, err := parseAmStarting(tc.comp, tc.out, tc.runErr)
+		res, err := ParseAmStarting(tc.comp, tc.out, tc.runErr)
 		if tc.ok {
 			if err != nil || res == nil || res.Activity != tc.comp {
 				t.Errorf("%s: %+v, %v, want Activity %q", tc.name, res, err, tc.comp)

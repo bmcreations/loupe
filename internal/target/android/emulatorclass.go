@@ -72,14 +72,14 @@ func listedAsDroidsim(d DeviceInfo) bool {
 // the listing and getprop still can.
 func droidsimAdbdOnPort(ps []process, port int) bool {
 	for _, p := range ps {
-		if _, n, ok := droidsimAdbd(p.args, ""); ok && n == port {
+		if _, n, ok := DroidsimAdbd(p.args, ""); ok && n == port {
 			return true
 		}
 	}
 	return false
 }
 
-// droidsimAdbd reads the --instance and --port of an apksim adbd out of one
+// DroidsimAdbd reads the --instance and --port of an apksim adbd out of one
 // process row's argv. port is 0 when argv has none. Two shapes count:
 //
 //	android apksim -- adbd [flags]   the launcher loupe starts
@@ -91,7 +91,7 @@ func droidsimAdbdOnPort(ps []process, port int) bool {
 // only the positions tell them apart. The launcher is the android CLI, by
 // its file name or as cli, the path this loupe runs it from. A CLI at a path
 // with a space in it splits into other words and does not match.
-func droidsimAdbd(args []string, cli string) (instance string, port int, ok bool) {
+func DroidsimAdbd(args []string, cli string) (instance string, port int, ok bool) {
 	var flags []string
 	switch {
 	case len(args) >= 4 && androidLauncher(args[0], cli) && args[1] == "apksim" && args[2] == "--" && args[3] == "adbd":

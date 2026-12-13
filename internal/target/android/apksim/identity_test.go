@@ -1,6 +1,6 @@
 //go:build !windows
 
-package android
+package apksim
 
 import (
 	"context"
@@ -11,65 +11,9 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/bmcreations/loupe/internal/target/android"
 )
-
-// The rows L12 and L13 read from `ps -axww -o pid=,args=` on a Mac running
-// two simulators (Handset .claude/state/apksim-acceptance-l12 and -l13): the
-// launcher loupe starts and the pack's front end it runs, one process group.
-const (
-	realLauncher = "/Users/someone/.android/bin/android-cli apksim -- adbd --instance loupe-l13-phone --port 5557"
-	realFrontEnd = "/Users/someone/.android/cli/packs/1.1.17205650/apksim/bin/apksim adbd --instance loupe-l13-phone --port 5557"
-)
-
-func TestDroidsimAdbdReadsTheLauncherAndTheFrontEnd(t *testing.T) {
-	for _, line := range []string{realLauncher, realFrontEnd} {
-		inst, port, ok := droidsimAdbd(strings.Fields(line), "")
-		if !ok || inst != "loupe-l13-phone" || port != 5557 {
-			t.Errorf("droidsimAdbd(%q) = %q, %d, %v", line, inst, port, ok)
-		}
-	}
-	// The CLI loupe was told to use counts under any name.
-	inst, port, ok := droidsimAdbd(strings.Fields("/opt/tools/gcli apksim -- adbd --instance loupe-x --port=6001"), "/opt/tools/gcli")
-	if !ok || inst != "loupe-x" || port != 6001 {
-		t.Errorf("configured CLI = %q, %d, %v", inst, port, ok)
-	}
-}
-
-// A shell, an editor or a grep whose command text holds the whole launch line
-// is split by ps into the same words. Only a launcher or front end with the
-// adbd subcommand in its place is adbd.
-func TestDroidsimAdbdRefusesACommandThatOnlyQuotesTheLaunchLine(t *testing.T) {
-	for _, line := range []string{
-		"/bin/sh -c android apksim -- adbd --instance loupe-phone --port 6191",
-		"/bin/zsh -c " + realLauncher,
-		"grep android apksim -- adbd --instance loupe-phone --port 6191",
-		"tail -f /tmp/log " + realFrontEnd,
-		"/usr/bin/android avd list apksim -- adbd --instance loupe-phone --port 6191",
-		"/usr/bin/android apksim install -- adbd --instance loupe-phone --port 6191",
-		"/x/apksim/bin/apksim install adbd --instance loupe-phone --port 6191",
-		"/usr/bin/android apksim -- --instance loupe-phone adbd --port 6191",
-	} {
-		if inst, port, ok := droidsimAdbd(strings.Fields(line), ""); ok {
-			t.Errorf("droidsimAdbd(%q) = %q, %d, true; want no match", line, inst, port)
-		}
-	}
-	// --instance and --port before the subcommand belong to someone else.
-	if inst, port, ok := droidsimAdbd(strings.Fields("/usr/bin/android --port 1 apksim -- adbd"), ""); ok {
-		t.Errorf("flags before the subcommand: %q, %d, true", inst, port)
-	}
-}
-
-func TestADroidsimPortQuotedByAShellDoesNotCount(t *testing.T) {
-	withProcessTable(t, procs(
-		"/bin/sh -c android apksim -- adbd --instance loupe-pixel --port 5561",
-		"grep "+packApksim+" adbd --port 5561",
-	))
-	r := newFakeResolver()
-	got := resolveOne(t, r, emu("emulator-5560", "offline", "1"))
-	if got.Class != EmulatorPending {
-		t.Errorf("Class = %q, want pending", got.Class)
-	}
-}
 
 // startSleeper runs a process that would die of the first signal sent to it,
 // and reports when it has.
@@ -147,7 +91,7 @@ func TestApksimAdoptLeavesAShellQuotingTheLaunchLine(t *testing.T) {
 	e := newApksimTestEnv(t, "listen")
 	tab := &psTable{}
 	useTable(t, tab)
-	t.Cleanup(func() { releasePort(6160) })
+	t.Cleanup(func() { android.ReleasePort(6160) })
 	engine, engineDead := adoptableEngine(t, e, "6161")
 	shell, shellDead := startSleeper(t)
 	tab.set(
@@ -175,7 +119,7 @@ func TestApksimAdoptRefusesAdbdRowsOnTwoPorts(t *testing.T) {
 	e := newApksimTestEnv(t, "listen")
 	tab := &psTable{}
 	useTable(t, tab)
-	t.Cleanup(func() { releasePort(6162); releasePort(6164) })
+	t.Cleanup(func() { android.ReleasePort(6162); android.ReleasePort(6164) })
 	engine, engineDead := adoptableEngine(t, e, "6163")
 	other, otherDead := startSleeper(t)
 	tab.set(
@@ -198,7 +142,7 @@ func TestApksimStopDoesNotSignalAReusedPid(t *testing.T) {
 	e := newApksimTestEnv(t, "listen")
 	tab := &psTable{}
 	useTable(t, tab)
-	t.Cleanup(func() { releasePort(6166) })
+	t.Cleanup(func() { android.ReleasePort(6166) })
 	adoptableEngine(t, e, "6167")
 	// The pid adoption takes, standing in for an adbd that exits right after.
 	reused, reusedDead := startSleeper(t)

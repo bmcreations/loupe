@@ -1,4 +1,4 @@
-package android
+package apksim
 
 import (
 	"context"
@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/bmcreations/loupe/internal/target"
+	"github.com/bmcreations/loupe/internal/target/android"
 )
 
 // apksimLaunchControlWait is how long a launch waits for a running engine to
@@ -17,17 +18,17 @@ var apksimLaunchControlWait = 5 * time.Second
 
 const apksimLaunchPoll = 50 * time.Millisecond
 
-// ErrApksimLaunchRefused is a launch loupe did not attempt because it could
+// ErrLaunchRefused is a launch loupe did not attempt because it could
 // have started a second engine for the simulator. Such an error also wraps
 // target.ErrNoControl, which the API answers with 501.
-var ErrApksimLaunchRefused = errors.New("apksim: launch refused")
+var ErrLaunchRefused = errors.New("apksim: launch refused")
 
 type apksimLaunchRefusal struct{ why string }
 
 func (e *apksimLaunchRefusal) Error() string { return e.why }
 
 func (e *apksimLaunchRefusal) Unwrap() []error {
-	return []error{ErrApksimLaunchRefused, target.ErrNoControl}
+	return []error{ErrLaunchRefused, target.ErrNoControl}
 }
 
 func refuseApksimLaunch(format string, args ...any) error {
@@ -44,12 +45,12 @@ type apksimLaunchState struct {
 	lost *apksimRun
 }
 
-// apksimLaunchStates holds an apksimLaunchState per *ApksimProcess. It is
-// keyed by the process and not kept on the APKSim because a scan can build a
-// second APKSim for a simulator, and both share the process.
+// apksimLaunchStates holds an apksimLaunchState per *Process. It is
+// keyed by the process and not kept on the Target because a scan can build a
+// second Target for a simulator, and both share the process.
 var apksimLaunchStates sync.Map
 
-func apksimLaunchStateOf(p *ApksimProcess) *apksimLaunchState {
+func apksimLaunchStateOf(p *Process) *apksimLaunchState {
 	if st, ok := apksimLaunchStates.Load(p); ok {
 		return st.(*apksimLaunchState)
 	}
@@ -96,16 +97,16 @@ func (st *apksimLaunchState) found(run *apksimRun) {
 // is not tried again through adb. An adb launch that failed without am's
 // "Error:" line may still be starting the engine, so until one shows, or the
 // simulator boots again, further launches are refused. Refusals are
-// ErrApksimLaunchRefused. The adb launch ends with the simulator's adbd, so
+// ErrLaunchRefused. The adb launch ends with the simulator's adbd, so
 // a stop does not wait for it.
 //
 // CheckLaunch has limited both names to package and class characters. adb
-// gets the component through shellQuote; the engine splits a control command
+// gets the component through android.ShellQuote; the engine splits a control command
 // on spaces and gets it bare.
 //
 // No -W is sent and no pidof asked, neither of which has been checked on
 // apksim, so the result names the component asked for and no pid.
-func (a *APKSim) Launch(ctx context.Context, app, activity string) (*target.LaunchResult, error) {
+func (a *Target) Launch(ctx context.Context, app, activity string) (*target.LaunchResult, error) {
 	if err := a.CheckLaunch(app, activity); err != nil {
 		return nil, err
 	}
@@ -120,7 +121,7 @@ func (a *APKSim) Launch(ctx context.Context, app, activity string) (*target.Laun
 
 	run := a.proc.current()
 	if run == nil {
-		return nil, fmt.Errorf("%w: %s", ErrApksimNotRunning, a.name)
+		return nil, fmt.Errorf("%w: %s", ErrNotRunning, a.name)
 	}
 	component := app + "/" + activity
 	// A failed read is not read as "no engine": that would send the launch
@@ -147,7 +148,7 @@ func (a *APKSim) Launch(ctx context.Context, app, activity string) (*target.Laun
 // launchOverControl sends the launch to the running engine, once. A request
 // the engine did not answer in time may or may not have started the
 // activity; it is reported and not sent again.
-func (a *APKSim) launchOverControl(ctx context.Context, run *apksimRun, pid int, component string) (*target.LaunchResult, error) {
+func (a *Target) launchOverControl(ctx context.Context, run *apksimRun, pid int, component string) (*target.LaunchResult, error) {
 	ctl, err := a.ctl()
 	if err != nil {
 		return nil, err
@@ -155,7 +156,7 @@ func (a *APKSim) launchOverControl(ctx context.Context, run *apksimRun, pid int,
 	// The engine's process shows before its socket accepts.
 	for deadline := time.Now().Add(apksimLaunchControlWait); a.proc.engineUp(run).IsZero(); {
 		if a.proc.current() != run {
-			return nil, fmt.Errorf("%w: %s", ErrApksimNotRunning, a.name)
+			return nil, fmt.Errorf("%w: %s", ErrNotRunning, a.name)
 		}
 		if !time.Now().Before(deadline) {
 			return nil, refuseApksimLaunch("apksim %s: its engine (pid %d) did not accept on its control socket within %s, so nothing can be launched in it, and an adb launch could start a second engine.",
@@ -168,26 +169,26 @@ func (a *APKSim) launchOverControl(ctx context.Context, run *apksimRun, pid int,
 		}
 	}
 	out, err := ctl.Do(ctx, "am start -n "+component)
-	var reply *ApksimReplyError
+	var reply *ReplyError
 	if errors.As(err, &reply) {
 		// The form of a failed am's reply has not been captured. If am's
 		// own Error line is in it, map it the way adb's output maps.
 		if _, msg, ok := strings.Cut(reply.Line, "Error:"); ok {
-			_, err := parseAm(component, "Error:"+msg, nil)
+			_, err := android.ParseAm(component, "Error:"+msg, nil)
 			return nil, err
 		}
 	}
 	if err != nil {
 		return nil, fmt.Errorf("am start %s over the control connection: %w", component, err)
 	}
-	return parseAmStarting(component, string(out), nil)
+	return android.ParseAmStarting(component, string(out), nil)
 }
 
 // launchOverADB is the first launch, which starts the engine. adbd sends the
 // engine two requests over control.sock while it does, so loupe's own
 // requests wait until adb returns: one that connected between the two would
 // hold the socket and leave adbd waiting.
-func (a *APKSim) launchOverADB(ctx context.Context, st *apksimLaunchState, run *apksimRun, component string) (*target.LaunchResult, error) {
+func (a *Target) launchOverADB(ctx context.Context, st *apksimLaunchState, run *apksimRun, component string) (*target.LaunchResult, error) {
 	d, err := a.adbDevice()
 	if err != nil {
 		return nil, err
@@ -213,8 +214,8 @@ func (a *APKSim) launchOverADB(ctx context.Context, st *apksimLaunchState, run *
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	out, err := d.adb.Shell(ctx, d.info.Serial, "am", "start", "-n", shellQuote(component))
-	res, err := parseAmStarting(component, out, err)
+	out, err := a.rt.cfg.ADB.Shell(ctx, d.Info().Serial, "am", "start", "-n", android.ShellQuote(component))
+	res, err := android.ParseAmStarting(component, out, err)
 	if err != nil && !amRefused(out) {
 		st.lose(run)
 	}

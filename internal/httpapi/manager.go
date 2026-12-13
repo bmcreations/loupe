@@ -18,6 +18,7 @@ import (
 	"github.com/bmcreations/loupe/internal/target/ios"
 
 	"github.com/bmcreations/loupe/internal/target/android"
+	"github.com/bmcreations/loupe/internal/target/android/apksim"
 
 	"github.com/bmcreations/loupe/internal/clipshare"
 	"github.com/bmcreations/loupe/internal/session"
@@ -990,7 +991,7 @@ func (m *Manager) targetRows(ctx context.Context, withPeers bool) []TargetInfo {
 				info.Reason = e.UnreadyNote(time.Now())
 			}
 		}
-		if a, ok := t.(*android.APKSim); ok {
+		if a, ok := t.(*apksim.Target); ok {
 			info.Profile = a.Profile()
 			info.Limitations = a.Limitations()
 			info.Serial = a.Serial()
@@ -1842,7 +1843,7 @@ func (m *Manager) TargetContext(ctx context.Context, id string) (target.Target, 
 		rescanned = m.RescanAVDs(id)
 	case strings.HasPrefix(id, "sim:"):
 		rescanned = m.RescanSimulators(ctx, id)
-	case strings.HasPrefix(id, android.APKSimPrefix):
+	case strings.HasPrefix(id, apksim.Prefix):
 		m.mu.Lock()
 		f := m.rescanAPKSims
 		m.mu.Unlock()
@@ -1886,7 +1887,7 @@ func (m *Manager) APKSimIDs() []string {
 	defer m.mu.Unlock()
 	var out []string
 	for id := range m.targets {
-		if strings.HasPrefix(id, android.APKSimPrefix) {
+		if strings.HasPrefix(id, apksim.Prefix) {
 			out = append(out, id)
 		}
 	}

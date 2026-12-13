@@ -15,7 +15,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/bmcreations/loupe/internal/target/android"
+	"github.com/bmcreations/loupe/internal/target/android/apksim"
 )
 
 // ErrCodeInstalling is the 409 of POST /api/android/cli while an install
@@ -379,7 +379,7 @@ func (t *AndroidTools) APKSimSupport() (offered, known bool) {
 // apksimPackInstalled is whether <packs>/<cliVersion>/apksim exists. The pack
 // path carries the CLI's version, so an unknown version has no pack to find.
 func (t *AndroidTools) apksimPackInstalled(cliVersion string) bool {
-	return android.ApksimPackDir(t.packsDir(), cliVersion) != ""
+	return apksim.PackDir(t.packsDir(), cliVersion) != ""
 }
 
 // packsDir is PacksDir, else ~/.android/cli/packs, or "" with no home.
@@ -407,7 +407,7 @@ func (t *AndroidTools) APKSimPackDir() string {
 	if cli == "" {
 		return ""
 	}
-	return android.ApksimPackDir(t.packsDir(), t.probeVersion(cli, parseCLIVersion, "--version"))
+	return apksim.PackDir(t.packsDir(), t.probeVersion(cli, parseCLIVersion, "--version"))
 }
 
 var apksimCommandRE = regexp.MustCompile(`^ {1,4}apksim(\s|$)`)

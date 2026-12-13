@@ -20,6 +20,7 @@ import (
 	"github.com/bmcreations/loupe/internal/target/ios"
 
 	"github.com/bmcreations/loupe/internal/target/android"
+	"github.com/bmcreations/loupe/internal/target/android/apksim"
 
 	"github.com/bmcreations/loupe/internal/target"
 )
@@ -513,13 +514,13 @@ func (s *Server) handleCreateAPKSim(w http.ResponseWriter, req CreateDeviceReque
 		bad("unknown device %q; GET /api/devices/options lists them", req.Device)
 		return
 	}
-	if android.ValidApksimName(req.Name) != nil {
-		bad("name must match %s", android.ApksimNameRule)
+	if apksim.ValidName(req.Name) != nil {
+		bad("name must match %s", apksim.NameRule)
 		return
 	}
 	id, err := s.createAPKSim(req.Name, req.Device)
 	switch {
-	case errors.Is(err, android.ErrApksimExists):
+	case errors.Is(err, apksim.ErrExists):
 		writeJSON(w, http.StatusConflict, ErrorResponse{Error: "a device named " + req.Name + " already exists", Code: ErrCodeAVDExists})
 		return
 	case errors.Is(err, errAPKSimOff):

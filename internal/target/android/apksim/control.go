@@ -1,4 +1,4 @@
-package android
+package apksim
 
 import (
 	"bufio"
@@ -22,24 +22,24 @@ var apksimRequestTimeout = 2 * time.Second
 // cannot make loupe allocate without bound. A tablet screenshot is far below.
 const apksimMaxReply = 64 << 20
 
-// ApksimReplyError is a reply whose first line is not `OK <len>`. The format of
+// ReplyError is a reply whose first line is not `OK <len>`. The format of
 // a failed command's reply has not been captured from a real instance, so the
 // line is kept as it came and the connection is dropped, in case a payload
 // follows that loupe would otherwise read as the next reply.
-type ApksimReplyError struct {
+type ReplyError struct {
 	Cmd  string
 	Line string
 }
 
-func (e *ApksimReplyError) Error() string {
+func (e *ReplyError) Error() string {
 	return fmt.Sprintf("apksim %q: %s", e.Cmd, e.Line)
 }
 
-// ErrApksimControlDown is wrapped by every request after a missed deadline
+// ErrControlDown is wrapped by every request after a missed deadline
 // that a reconnect and a ping did not recover from.
-var ErrApksimControlDown = errors.New("apksim control connection is down")
+var ErrControlDown = errors.New("apksim control connection is down")
 
-// ApksimControl is the one connection to an instance's control.sock. Every
+// Control is the one connection to an instance's control.sock. Every
 // request goes through it one at a time, in arrival order, because a request
 // blocked on a second connection is what wedged the engine in the first probe.
 // A request is `cmd\n` and its reply `OK <len>\n<payload>`.
@@ -47,8 +47,8 @@ var ErrApksimControlDown = errors.New("apksim control connection is down")
 // On a missed deadline it closes the connection, reconnects once, sends
 // `input cancel X Y` if a touch was down, and pings. The request that missed
 // is not sent again. If that recovery fails, onFatal is called once with the
-// error and every later request fails with ErrApksimControlDown.
-type ApksimControl struct {
+// error and every later request fails with ErrControlDown.
+type Control struct {
 	path    string
 	onFatal func(error)
 	timeout time.Duration // apksimRequestTimeout when made
@@ -70,14 +70,14 @@ type ApksimControl struct {
 	closed  bool
 }
 
-// NewApksimControl returns a client for the socket at path. It connects on
+// NewControl returns a client for the socket at path. It connects on
 // the first request. onFatal may be nil.
-func NewApksimControl(path string, onFatal func(error)) *ApksimControl {
-	return &ApksimControl{path: path, onFatal: onFatal, timeout: apksimRequestTimeout, turn: make(chan struct{}, 1)}
+func NewControl(path string, onFatal func(error)) *Control {
+	return &Control{path: path, onFatal: onFatal, timeout: apksimRequestTimeout, turn: make(chan struct{}, 1)}
 }
 
 // Ping sends `ping`.
-func (c *ApksimControl) Ping(ctx context.Context) error {
+func (c *Control) Ping(ctx context.Context) error {
 	_, err := c.Do(ctx, "ping")
 	return err
 }
@@ -85,7 +85,7 @@ func (c *ApksimControl) Ping(ctx context.Context) error {
 // Hold takes the connection's turn without sending anything: until release
 // is called no request goes out, and none dials the socket. A request that
 // arrives meanwhile waits as it would behind another request.
-func (c *ApksimControl) Hold(ctx context.Context) (release func(), err error) {
+func (c *Control) Hold(ctx context.Context) (release func(), err error) {
 	select {
 	case c.turn <- struct{}{}:
 	case <-ctx.Done():
@@ -98,7 +98,7 @@ func (c *ApksimControl) Hold(ctx context.Context) (release func(), err error) {
 // Do sends cmd and returns the reply's payload. cmd must be one line.
 // `input down|move X Y` marks a touch held and `input up|cancel` clears it, so
 // a reconnect can cancel the touch the engine still holds.
-func (c *ApksimControl) Do(ctx context.Context, cmd string) ([]byte, error) {
+func (c *Control) Do(ctx context.Context, cmd string) ([]byte, error) {
 	if strings.ContainsAny(cmd, "\r\n") || cmd == "" {
 		return nil, fmt.Errorf("apksim: bad control command %q", cmd)
 	}
@@ -123,7 +123,7 @@ func (c *ApksimControl) Do(ctx context.Context, cmd string) ([]byte, error) {
 		c.noteTouch(cmd)
 		return payload, nil
 	}
-	var reply *ApksimReplyError
+	var reply *ReplyError
 	if errors.As(err, &reply) {
 		c.drop()
 		return nil, err
@@ -140,7 +140,7 @@ func (c *ApksimControl) Do(ctx context.Context, cmd string) ([]byte, error) {
 		c.noteTouch(cmd)
 	}
 	if rerr := c.recover(); rerr != nil {
-		c.broken = fmt.Errorf("%w: %q missed its deadline and %v", ErrApksimControlDown, cmd, rerr)
+		c.broken = fmt.Errorf("%w: %q missed its deadline and %v", ErrControlDown, cmd, rerr)
 		if c.onFatal != nil {
 			go c.onFatal(c.broken)
 		}
@@ -152,13 +152,13 @@ func (c *ApksimControl) Do(ctx context.Context, cmd string) ([]byte, error) {
 // recover reconnects once, cancels a held touch, then pings, each with its
 // own deadline. The engine refusing the cancel answers it: the touch it may
 // hold was never applied, so the recovery goes on.
-func (c *ApksimControl) recover() error {
+func (c *Control) recover() error {
 	ctx := context.Background()
 	if c.down {
 		cancel := fmt.Sprintf("input cancel %d %d", c.downX, c.downY)
 		if _, err := c.roundTrip(ctx, cancel); err != nil {
 			c.drop()
-			var reply *ApksimReplyError
+			var reply *ReplyError
 			if !errors.As(err, &reply) {
 				return fmt.Errorf("cancel the held touch: %w", err)
 			}
@@ -174,7 +174,7 @@ func (c *ApksimControl) recover() error {
 
 // roundTrip connects if needed, writes cmd and reads one reply, all within
 // the request timeout and ctx.
-func (c *ApksimControl) roundTrip(ctx context.Context, cmd string) ([]byte, error) {
+func (c *Control) roundTrip(ctx context.Context, cmd string) ([]byte, error) {
 	deadline := time.Now().Add(c.timeout)
 	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
 		deadline = d
@@ -206,7 +206,7 @@ func (c *ApksimControl) roundTrip(ctx context.Context, cmd string) ([]byte, erro
 	}
 	n, ok := parseOKLine(line)
 	if !ok {
-		return nil, &ApksimReplyError{Cmd: cmd, Line: line}
+		return nil, &ReplyError{Cmd: cmd, Line: line}
 	}
 	payload := make([]byte, n)
 	if _, err := io.ReadFull(c.r, payload); err != nil {
@@ -215,7 +215,7 @@ func (c *ApksimControl) roundTrip(ctx context.Context, cmd string) ([]byte, erro
 	return payload, nil
 }
 
-func (c *ApksimControl) ctxErr(ctx context.Context, cmd string, err error) error {
+func (c *Control) ctxErr(ctx context.Context, cmd string, err error) error {
 	if ctx.Err() != nil {
 		return fmt.Errorf("apksim %q: %w", cmd, ctx.Err())
 	}
@@ -223,7 +223,7 @@ func (c *ApksimControl) ctxErr(ctx context.Context, cmd string, err error) error
 }
 
 // statusLine reads the reply's first line, skipping blank lines before it.
-func (c *ApksimControl) statusLine() (string, error) {
+func (c *Control) statusLine() (string, error) {
 	for {
 		line, err := c.r.ReadString('\n')
 		if err != nil {
@@ -253,7 +253,7 @@ func parseOKLine(line string) (int, bool) {
 // down left held, or one a recovery could not settle. It does nothing when
 // no touch is held, so a caller can run it on every exit after a down without
 // cancelling twice.
-func (c *ApksimControl) CancelHeld(ctx context.Context) error {
+func (c *Control) CancelHeld(ctx context.Context) error {
 	select {
 	case c.turn <- struct{}{}:
 	case <-ctx.Done():
@@ -268,7 +268,7 @@ func (c *ApksimControl) CancelHeld(ctx context.Context) error {
 	return err
 }
 
-func (c *ApksimControl) noteTouch(cmd string) {
+func (c *Control) noteTouch(cmd string) {
 	f := strings.Fields(cmd)
 	if len(f) < 2 || f[0] != "input" {
 		return
@@ -287,21 +287,21 @@ func (c *ApksimControl) noteTouch(cmd string) {
 	}
 }
 
-func (c *ApksimControl) drop() {
+func (c *Control) drop() {
 	if c.conn != nil {
 		_ = c.conn.Close()
 	}
 	c.conn, c.r = nil, nil
 }
 
-func (c *ApksimControl) isClosed() bool {
+func (c *Control) isClosed() bool {
 	c.closeMu.Lock()
 	defer c.closeMu.Unlock()
 	return c.closed
 }
 
 // Close ends the connection. A request in flight finishes or times out first.
-func (c *ApksimControl) Close() error {
+func (c *Control) Close() error {
 	c.closeMu.Lock()
 	c.closed = true
 	c.closeMu.Unlock()

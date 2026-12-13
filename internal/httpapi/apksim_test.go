@@ -8,21 +8,21 @@ import (
 	"testing"
 
 	"github.com/bmcreations/loupe/internal/target"
-	"github.com/bmcreations/loupe/internal/target/android"
+	"github.com/bmcreations/loupe/internal/target/android/apksim"
 )
 
 // newAPKSimServer registers one stopped apksim simulator, created in a
 // temporary store. Its runtime finds no android CLI, so a boot fails at once
 // without starting anything.
-func newAPKSimServer(t *testing.T, name, profile string) (*Server, android.ApksimStore) {
+func newAPKSimServer(t *testing.T, name, profile string) (*Server, apksim.Store) {
 	t.Helper()
-	store := android.ApksimStore{ConfigDir: t.TempDir(), CacheDir: t.TempDir(), RunRoot: t.TempDir()}
+	store := apksim.Store{ConfigDir: t.TempDir(), CacheDir: t.TempDir(), RunRoot: t.TempDir()}
 	sim, err := store.Create(name, profile)
 	if err != nil {
 		t.Fatal(err)
 	}
-	rt := android.NewApksimRuntime(android.ApksimRuntimeConfig{Store: store})
-	a := android.NewAPKSim(rt, sim)
+	rt := apksim.NewRuntime(apksim.RuntimeConfig{Store: store})
+	a := apksim.NewTarget(rt, sim)
 	m := NewManager(target.Options{})
 	m.Register(a)
 	t.Cleanup(m.Shutdown)

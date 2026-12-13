@@ -1,6 +1,6 @@
 //go:build !windows
 
-package android
+package apksim
 
 import (
 	"context"
@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/bmcreations/loupe/internal/target"
+	"github.com/bmcreations/loupe/internal/target/android"
 )
 
 // TestApksimFakeEngineProcess is the fake apksim_engine: this test binary,
@@ -188,7 +189,7 @@ func (w *engineWorld) othersUntouched(t *testing.T) {
 	}
 }
 
-func bootedEngineWorld(t *testing.T, ownMode string) (*apksimTestEnv, *ApksimProcess, *engineWorld, int) {
+func bootedEngineWorld(t *testing.T, ownMode string) (*apksimTestEnv, *Process, *engineWorld, int) {
 	t.Helper()
 	e := newApksimTestEnv(t, "listen")
 	p := e.rt.Process("phone")
@@ -348,7 +349,7 @@ func TestApksimStopReapsAnAdoptedEngine(t *testing.T) {
 	go func() { _ = cmd.Wait(); close(adbd.exited) }()
 	sock := e.store.ControlSocket("phone")
 	apksimWaitFor(t, func() bool { _, err := os.Stat(sock); return err == nil })
-	t.Cleanup(func() { releasePort(6170) })
+	t.Cleanup(func() { android.ReleasePort(6170) })
 
 	w := newEngineWorld(t, e, "term")
 	w.rows = append(w.rows, engineRow{adbd, adbdArgs})

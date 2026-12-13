@@ -10,7 +10,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/bmcreations/loupe/internal/target/android"
+	"github.com/bmcreations/loupe/internal/target/android/apksim"
 )
 
 // apksimPlatform is the platform id GET /api/devices/options lists and POST
@@ -19,14 +19,14 @@ const apksimPlatform = "apksim"
 
 // apksimOSID is the one os id the apksim platform offers: the API level of
 // the Android 17 image every simulator runs.
-var apksimOSID = strconv.Itoa(android.ApksimAPILevel)
+var apksimOSID = strconv.Itoa(apksim.APILevel)
 
 // APKSimHost connects loupe's apksim simulators to the manager: it lists a
 // row per simulator file while the setting is on and the CLI supports
 // apksim, creates new ones, and unlists and stops them all when the setting
 // goes off. The files and sandboxes stay on disk throughout.
 type APKSimHost struct {
-	rt *android.ApksimRuntime
+	rt *apksim.Runtime
 	// ctx outlives every request: stops and adoptions run on it.
 	ctx context.Context
 	// offered is AndroidTools.APKSimOffered: the setting is on and the CLI
@@ -71,7 +71,7 @@ type APKSimHost struct {
 
 // NewAPKSimHost returns a host for rt with the setting off: no row lists and
 // no simulator boots until SetAPKSim turns it on.
-func NewAPKSimHost(ctx context.Context, rt *android.ApksimRuntime, offered func() bool, packDir func() string) *APKSimHost {
+func NewAPKSimHost(ctx context.Context, rt *apksim.Runtime, offered func() bool, packDir func() string) *APKSimHost {
 	if packDir == nil {
 		packDir = func() string { return "" }
 	}
@@ -215,7 +215,7 @@ func (s *Server) syncAPKSim() bool {
 	}
 	added := false
 	for _, sim := range sims {
-		if s.mgr.RegisterScanned(android.NewAPKSim(h.rt, sim), scannedAt) {
+		if s.mgr.RegisterScanned(apksim.NewTarget(h.rt, sim), scannedAt) {
 			added = true
 		}
 	}
@@ -270,10 +270,10 @@ func (h *APKSimHost) platformOptions() DevicePlatform {
 	p := DevicePlatform{
 		ID:       apksimPlatform,
 		Label:    "Android Simulator (apksim)",
-		OS:       []DeviceOS{{ID: apksimOSID, Label: "Android " + android.ApksimOSVersion, Detail: "API " + apksimOSID}},
-		NameRule: android.ApksimNameRule,
+		OS:       []DeviceOS{{ID: apksimOSID, Label: "Android " + apksim.OSVersion, Detail: "API " + apksimOSID}},
+		NameRule: apksim.NameRule,
 	}
-	for _, pr := range android.ApksimOfferedProfiles(h.packDir()) {
+	for _, pr := range apksim.OfferedProfiles(h.packDir()) {
 		p.Devices = append(p.Devices, DeviceModel{
 			ID:    pr.ID,
 			Label: pr.Label,
@@ -309,7 +309,7 @@ func (s *Server) createAPKSim(name, profile string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	a := android.NewAPKSim(h.rt, sim)
+	a := apksim.NewTarget(h.rt, sim)
 	s.mgr.Register(a)
 	return a.ID(), nil
 }

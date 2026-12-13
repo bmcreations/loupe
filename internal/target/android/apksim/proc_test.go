@@ -1,6 +1,6 @@
 //go:build !windows
 
-package android
+package apksim
 
 import (
 	"context"
@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/bmcreations/loupe/internal/target"
+	"github.com/bmcreations/loupe/internal/target/android"
 )
 
 // Tests take console ports from 6100 up, outside the emulator range, and
@@ -25,8 +26,8 @@ const apksimTestPort = 6100
 
 type apksimTestEnv struct {
 	f     *apksimFakes
-	store ApksimStore
-	rt    *ApksimRuntime
+	store Store
+	rt    *Runtime
 
 	mu    sync.Mutex
 	exits []string
@@ -36,7 +37,7 @@ func newApksimTestEnv(t *testing.T, cliScenario string) *apksimTestEnv {
 	t.Helper()
 	f := newApksimFakes(t)
 	root := filepath.Dir(f.dir)
-	e := &apksimTestEnv{f: f, store: ApksimStore{
+	e := &apksimTestEnv{f: f, store: Store{
 		ConfigDir: filepath.Join(root, "c"),
 		CacheDir:  filepath.Join(root, "k"),
 		RunRoot:   filepath.Join(root, "r"),
@@ -45,7 +46,7 @@ func newApksimTestEnv(t *testing.T, cliScenario string) *apksimTestEnv {
 	t.Setenv("LOUPE_APKSIM_FAKE_SOCK", e.store.ControlSocket("phone"))
 
 	oldReserve, oldPS, oldSyncWait := apksimReservePort, apksimProcesses, apksimSyncWait
-	apksimReservePort = func(context.Context, ADB) (int, error) { return apksimTestPort, nil }
+	apksimReservePort = func(context.Context, android.ADB) (int, error) { return apksimTestPort, nil }
 	apksimProcesses = func(context.Context) ([]process, error) { return nil, nil }
 	// No device sync reaches a test's runtime unless the test plays one, so a
 	// boot through the target gives up on a first one quickly.
@@ -57,7 +58,7 @@ func newApksimTestEnv(t *testing.T, cliScenario string) *apksimTestEnv {
 		apksimReservePort, apksimProcesses, apksimSyncWait = oldReserve, oldPS, oldSyncWait
 	})
 
-	e.rt = NewApksimRuntime(ApksimRuntimeConfig{
+	e.rt = NewRuntime(RuntimeConfig{
 		Store:   e.store,
 		CLI:     func() string { return f.cli },
 		PackDir: func() string { return filepath.Join(root, "pack") },
@@ -125,8 +126,8 @@ func TestApksimBootPublishesSerialBeforeListeningAndStops(t *testing.T) {
 	if st := p.Status(); st.State != "booting" {
 		t.Errorf("State before listening = %q, want booting", st.State)
 	}
-	p.SyncSerial(DeviceInfo{Serial: "emulator-6100", State: "offline"}, true)
-	p.SyncSerial(DeviceInfo{Serial: "emulator-5554", State: "device"}, true) // not ours
+	p.SyncSerial(android.DeviceInfo{Serial: "emulator-6100", State: "offline"}, true)
+	p.SyncSerial(android.DeviceInfo{Serial: "emulator-5554", State: "device"}, true) // not ours
 	if st := p.Status(); !st.Listed || st.ADB.State != "offline" {
 		t.Errorf("after SyncSerial: %+v", st)
 	}
@@ -196,7 +197,7 @@ func TestApksimBootPublishesSerialBeforeListeningAndStops(t *testing.T) {
 	if got := e.f.lines("enc.log"); got[len(got)-1] != "remove "+dir {
 		t.Errorf("enc.log = %q, want the ring removed on exit", got)
 	}
-	if _, err := p.Control(); !errors.Is(err, ErrApksimNotRunning) {
+	if _, err := p.Control(); !errors.Is(err, ErrNotRunning) {
 		t.Errorf("Control after Stop: %v", err)
 	}
 }
@@ -260,8 +261,8 @@ func TestApksimBootDownloadingPackStage(t *testing.T) {
 	booted := make(chan error, 1)
 	go func() { booted <- p.Boot(context.Background()) }()
 	killOnCleanup(t, e.f.cliRecord(t).PID)
-	if st := p.Status(); st.Stage != ApksimStageDownloadingPack {
-		t.Errorf("Stage = %q, want %q", st.Stage, ApksimStageDownloadingPack)
+	if st := p.Status(); st.Stage != StageDownloadingPack {
+		t.Errorf("Stage = %q, want %q", st.Stage, StageDownloadingPack)
 	}
 	_ = os.WriteFile(filepath.Join(e.f.dir, "go"), nil, 0o600)
 	if err := <-booted; err != nil {
@@ -279,12 +280,12 @@ func TestApksimBootDownloadingPackStage(t *testing.T) {
 func TestApksimStopWhileBooting(t *testing.T) {
 	for _, tc := range []struct {
 		name string
-		stop func(*apksimTestEnv, *ApksimProcess) error
+		stop func(*apksimTestEnv, *Process) error
 		want string
 	}{
-		{"Stop", func(_ *apksimTestEnv, p *ApksimProcess) error { return p.Stop(context.Background()) }, "stopped while booting"},
-		{"StopAll", func(e *apksimTestEnv, _ *ApksimProcess) error { return e.rt.StopAll(context.Background()) }, "stopped while booting"},
-		{"Delete", func(_ *apksimTestEnv, p *ApksimProcess) error { return p.Delete(context.Background()) }, "deleted while booting"},
+		{"Stop", func(_ *apksimTestEnv, p *Process) error { return p.Stop(context.Background()) }, "stopped while booting"},
+		{"StopAll", func(e *apksimTestEnv, _ *Process) error { return e.rt.StopAll(context.Background()) }, "stopped while booting"},
+		{"Delete", func(_ *apksimTestEnv, p *Process) error { return p.Delete(context.Background()) }, "deleted while booting"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e := newApksimTestEnv(t, "gated")
@@ -313,9 +314,7 @@ func TestApksimStopWhileBooting(t *testing.T) {
 			if st := p.Status(); st.State != "stopped" || st.Serial != "" || p.OwnedSerial() != "" {
 				t.Errorf("Status = %+v, OwnedSerial = %q", st, p.OwnedSerial())
 			}
-			ports.Lock()
-			held := ports.reserved[6100]
-			ports.Unlock()
+			held := android.PortReserved(6100)
 			if held {
 				t.Error("port 6100 still reserved")
 			}
@@ -379,8 +378,8 @@ func TestApksimBootWithoutVideoFiles(t *testing.T) {
 	if e.rt.Video().FilesErr() == nil || !strings.Contains(e.rt.Video().FilesErr().Error(), "no screen capture") {
 		t.Errorf("FilesErr = %v", e.rt.Video().FilesErr())
 	}
-	if _, err := p.OpenVideo(context.Background(), target.Options{}, nil); !errors.Is(err, ErrApksimNoVideo) {
-		t.Errorf("OpenVideo = %v, want ErrApksimNoVideo", err)
+	if _, err := p.OpenVideo(context.Background(), target.Options{}, nil); !errors.Is(err, ErrNoVideo) {
+		t.Errorf("OpenVideo = %v, want ErrNoVideo", err)
 	}
 	_ = p.Stop(context.Background())
 }
@@ -419,7 +418,7 @@ func TestApksimOpenVideoAndStopEndsIt(t *testing.T) {
 	}
 	for range s2.Frames() {
 	}
-	if !errors.Is(s2.Err(), ErrApksimNotRunning) {
+	if !errors.Is(s2.Err(), ErrNotRunning) {
 		t.Errorf("stream Err after Stop = %v", s2.Err())
 	}
 	var streams int
@@ -456,7 +455,7 @@ func TestApksimAdoptRunningEngine(t *testing.T) {
 			{pid: pid, args: []string{e.f.cli, "apksim", "--", "adbd", "--instance", "loupe-phone", "--port", "6111"}},
 		}, nil
 	}
-	t.Cleanup(func() { releasePort(6110) })
+	t.Cleanup(func() { android.ReleasePort(6110) })
 
 	names, err := e.rt.AdoptAll(context.Background())
 	if err != nil || !slices.Equal(names, []string{"phone"}) {
@@ -467,9 +466,7 @@ func TestApksimAdoptRunningEngine(t *testing.T) {
 	if st.State != "running" || !st.Adopted || st.Serial != "emulator-6110" || p.OwnedSerial() != "emulator-6110" {
 		t.Errorf("Status = %+v", st)
 	}
-	ports.Lock()
-	claimed := ports.reserved[6110]
-	ports.Unlock()
+	claimed := android.PortReserved(6110)
 	if !claimed {
 		t.Error("adopted port 6110 not reserved")
 	}
@@ -483,9 +480,7 @@ func TestApksimAdoptRunningEngine(t *testing.T) {
 	if !strings.Contains(got[0], "exited") {
 		t.Errorf("OnExit = %q", got)
 	}
-	ports.Lock()
-	claimed = ports.reserved[6110]
-	ports.Unlock()
+	claimed = android.PortReserved(6110)
 	if claimed || p.OwnedSerial() != "" {
 		t.Errorf("after exit: port reserved %v, serial %q", claimed, p.OwnedSerial())
 	}
@@ -613,7 +608,7 @@ func TestApksimAdoptIdleEngineBeforeFirstApp(t *testing.T) {
 	apksimProcesses = func(context.Context) ([]process, error) {
 		return []process{{pid: pid, args: append([]string{e.f.cli}, args...)}}, nil
 	}
-	t.Cleanup(func() { releasePort(port - 1) })
+	t.Cleanup(func() { android.ReleasePort(port - 1) })
 
 	p := e.rt.Process("phone")
 	ok, err := p.Adopt(context.Background())
@@ -670,7 +665,7 @@ func TestApksimOpenVideoComparesANewPacksPicture(t *testing.T) {
 	}
 	killOnCleanup(t, e.f.cliRecord(t).PID)
 	_, err := p.OpenVideo(context.Background(), target.Options{}, nil)
-	if !errors.Is(err, ErrApksimNoVideo) || !strings.Contains(err.Error(), "differ") {
+	if !errors.Is(err, ErrNoVideo) || !strings.Contains(err.Error(), "differ") {
 		t.Fatalf("OpenVideo = %v, want the real frame check's failure", err)
 	}
 	if n := e.f.count("enc.log", "stream"); n != 0 {
@@ -719,8 +714,8 @@ func TestApksimDeleteStopsAndRemoves(t *testing.T) {
 			t.Errorf("%s still exists", path)
 		}
 	}
-	if err := e.rt.Process("phone").Boot(context.Background()); !errors.Is(err, ErrApksimNotFound) {
-		t.Errorf("Boot after Delete = %v, want ErrApksimNotFound", err)
+	if err := e.rt.Process("phone").Boot(context.Background()); !errors.Is(err, ErrNotFound) {
+		t.Errorf("Boot after Delete = %v, want ErrNotFound", err)
 	}
 }
 
@@ -742,8 +737,8 @@ func TestApksimControlFailureStopsTheEngine(t *testing.T) {
 	// Stop the engine answering, without it exiting.
 	_ = syscall.Kill(rec.PID, syscall.SIGSTOP)
 	t.Cleanup(func() { _ = syscall.Kill(rec.PID, syscall.SIGCONT) })
-	if _, err := ctl.Do(context.Background(), "ping"); !errors.Is(err, ErrApksimControlDown) {
-		t.Fatalf("Do = %v, want ErrApksimControlDown", err)
+	if _, err := ctl.Do(context.Background(), "ping"); !errors.Is(err, ErrControlDown) {
+		t.Fatalf("Do = %v, want ErrControlDown", err)
 	}
 	got := e.waitExits(t, 1)
 	if !strings.Contains(got[0], "control connection is down") {

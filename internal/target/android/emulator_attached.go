@@ -289,7 +289,7 @@ func (e *Emulator) Launch(ctx context.Context, pkg, activity string) (*target.La
 // CheckLaunch needs no running emulator: the names are checked the way
 // the Device it would delegate to checks them.
 func (e *Emulator) CheckLaunch(pkg, activity string) error {
-	return checkAndroidLaunch(pkg, activity)
+	return CheckLaunch(pkg, activity)
 }
 
 func (e *Emulator) LaunchWithOptions(ctx context.Context, pkg, activity string, o target.LaunchOptions) (*target.LaunchResult, bool, error) {

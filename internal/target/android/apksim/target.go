@@ -1,4 +1,4 @@
-package android
+package apksim
 
 import (
 	"bytes"
@@ -12,10 +12,11 @@ import (
 	"time"
 
 	"github.com/bmcreations/loupe/internal/target"
+	"github.com/bmcreations/loupe/internal/target/android"
 )
 
-// APKSimPrefix starts every apksim target id: apksim:<name>.
-const APKSimPrefix = "apksim:"
+// Prefix starts every apksim target id: apksim:<name>.
+const Prefix = "apksim:"
 
 // apksimLimitations are the codes every apksim row carries, in the order the
 // spec lists them. LimitNoVideo is added while a capability check fails.
@@ -32,18 +33,18 @@ const LimitNoVideo = "noVideo"
 // at 60 Hz.
 const apksimSwipeStep = 16 * time.Millisecond
 
-// APKSim is one apksim simulator as a loupe target. It holds no process of
-// its own: the runtime's ApksimProcess for its name does, and every APKSim
+// Target is one apksim simulator as a loupe target. It holds no process of
+// its own: the runtime's Process for its name does, and every Target
 // built for that name shares it.
-type APKSim struct {
-	rt      *ApksimRuntime
-	proc    *ApksimProcess
+type Target struct {
+	rt      *Runtime
+	proc    *Process
 	name    string
-	profile ApksimProfile
+	profile Profile
 
 	// ctl reaches the running simulator's control connection. Tests replace
 	// it; it is proc.Control otherwise.
-	ctl func() (*ApksimControl, error)
+	ctl func() (*Control, error)
 
 	// idleMu orders the idle stop against new use: StopIfIdle holds it from
 	// its check to the end of the stop, and a call or stream takes it to
@@ -59,44 +60,44 @@ type APKSim struct {
 	packDir string
 }
 
-// NewAPKSim is the target for sim. An unknown profile id keeps the id and
+// NewTarget is the target for sim. An unknown profile id keeps the id and
 // leaves the size zero, so the row still lists and Describe has no form.
-func NewAPKSim(rt *ApksimRuntime, sim ApksimSimulator) *APKSim {
-	p, ok := ApksimProfileByID(sim.Profile)
+func NewTarget(rt *Runtime, sim Simulator) *Target {
+	p, ok := ProfileByID(sim.Profile)
 	if !ok {
-		p = ApksimProfile{ID: sim.Profile}
+		p = Profile{ID: sim.Profile}
 	}
-	a := &APKSim{rt: rt, proc: rt.Process(sim.Name), name: sim.Name, profile: p, lastUsed: time.Now()}
+	a := &Target{rt: rt, proc: rt.Process(sim.Name), name: sim.Name, profile: p, lastUsed: time.Now()}
 	a.ctl = a.proc.Control
 	return a
 }
 
 // ID implements target.Target.
-func (a *APKSim) ID() string { return APKSimPrefix + a.name }
+func (a *Target) ID() string { return Prefix + a.name }
 
 // Kind implements target.Target.
-func (a *APKSim) Kind() target.Kind { return target.KindAPKSim }
+func (a *Target) Kind() target.Kind { return target.KindAPKSim }
 
 // Label implements target.Target.
-func (a *APKSim) Label() string { return a.name }
+func (a *Target) Label() string { return a.name }
 
 // Name is the simulator's name.
-func (a *APKSim) Name() string { return a.name }
+func (a *Target) Name() string { return a.name }
 
 // Profile is the profile id the simulator was created with.
-func (a *APKSim) Profile() string { return a.profile.ID }
+func (a *Target) Profile() string { return a.profile.ID }
 
 // Process is the runtime process this target drives.
-func (a *APKSim) Process() *ApksimProcess { return a.proc }
+func (a *Target) Process() *Process { return a.proc }
 
 // Describe implements target.Describer. It reads nothing from the engine:
 // every apksim runs the one Android 17 image.
-func (a *APKSim) Describe(context.Context) (target.Description, error) {
+func (a *Target) Describe(context.Context) (target.Description, error) {
 	return target.Description{
 		Form:      a.profile.Form,
 		OS:        "android",
-		OSVersion: ApksimOSVersion,
-		APILevel:  ApksimAPILevel,
+		OSVersion: OSVersion,
+		APILevel:  APILevel,
 		Transport: "apksim",
 	}, nil
 }
@@ -104,7 +105,7 @@ func (a *APKSim) Describe(context.Context) (target.Description, error) {
 // Limitations are the codes an agent reads before claiming. It reads memory
 // only (the video cache and the process state), so a listing under the
 // manager's lock may call it.
-func (a *APKSim) Limitations() []string {
+func (a *Target) Limitations() []string {
 	out := append([]string(nil), apksimLimitations...)
 	if a.noVideo() {
 		out = append(out, LimitNoVideo)
@@ -112,7 +113,7 @@ func (a *APKSim) Limitations() []string {
 	return out
 }
 
-func (a *APKSim) noVideo() bool {
+func (a *Target) noVideo() bool {
 	v := a.rt.cfg.Video
 	if v == nil {
 		return true
@@ -129,7 +130,7 @@ func (a *APKSim) noVideo() bool {
 }
 
 // lastPackDir is the running pack, remembered for when the run ends.
-func (a *APKSim) lastPackDir(runPack string) string {
+func (a *Target) lastPackDir(runPack string) string {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if runPack != "" {
@@ -139,7 +140,7 @@ func (a *APKSim) lastPackDir(runPack string) string {
 }
 
 // Serial is the adb serial while the simulator runs, else "".
-func (a *APKSim) Serial() string {
+func (a *Target) Serial() string {
 	st := a.proc.Status()
 	if st.State != "running" {
 		return ""
@@ -148,35 +149,35 @@ func (a *APKSim) Serial() string {
 }
 
 // LastError is the last boot or engine error, kept until the next boot.
-func (a *APKSim) LastError() string { return a.proc.Status().LastError }
+func (a *Target) LastError() string { return a.proc.Status().LastError }
 
 // OwnedSerial is the serial this simulator runs, so the manager leaves it
 // out of the plain device rows.
-func (a *APKSim) OwnedSerial() string { return a.proc.OwnedSerial() }
+func (a *Target) OwnedSerial() string { return a.proc.OwnedSerial() }
 
 // SyncSerial records adb's view of the serial. Called under the manager's
 // lock; it takes only the process's own lock.
-func (a *APKSim) SyncSerial(d DeviceInfo, listed bool) { a.proc.SyncSerial(d, listed) }
+func (a *Target) SyncSerial(d android.DeviceInfo, listed bool) { a.proc.SyncSerial(d, listed) }
 
 // BootsOnOpen implements target.Booter: Open boots a stopped simulator.
-func (a *APKSim) BootsOnOpen() bool { return a.proc.Status().State != "running" }
+func (a *Target) BootsOnOpen() bool { return a.proc.Status().State != "running" }
 
 // Boot implements target.Starter. A first boot, which downloads the engine
 // pack, outlives ctx; see bootDetached.
-func (a *APKSim) Boot(ctx context.Context) error {
+func (a *Target) Boot(ctx context.Context) error {
 	a.MarkUsed()
 	return a.proc.bootDetached(ctx, a.MarkUsed)
 }
 
 // Stop implements target.Stopper.
-func (a *APKSim) Stop(ctx context.Context) error { return a.proc.Stop(ctx) }
+func (a *Target) Stop(ctx context.Context) error { return a.proc.Stop(ctx) }
 
 // Delete implements target.Deleter: it stops the simulator and removes its
 // file and instance directory.
-func (a *APKSim) Delete(ctx context.Context) error { return a.rt.Delete(ctx, a.name) }
+func (a *Target) Delete(ctx context.Context) error { return a.rt.Delete(ctx, a.name) }
 
 // BootStatus implements target.BootReporter.
-func (a *APKSim) BootStatus(context.Context) target.BootStatus {
+func (a *Target) BootStatus(context.Context) target.BootStatus {
 	st := a.proc.Status()
 	bs := target.BootStatus{
 		Target:    a.ID(),
@@ -204,21 +205,21 @@ func (a *APKSim) BootStatus(context.Context) target.BootStatus {
 }
 
 // MarkUsed records that a call reached the simulator, for the idle stop.
-func (a *APKSim) MarkUsed() {
+func (a *Target) MarkUsed() {
 	a.mu.Lock()
 	a.lastUsed = time.Now()
 	a.mu.Unlock()
 }
 
 // IdleFor is how long since a call last reached the simulator.
-func (a *APKSim) IdleFor(now time.Time) time.Duration {
+func (a *Target) IdleFor(now time.Time) time.Duration {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return now.Sub(a.lastUsed)
 }
 
 // InUse reports an open stream or an agent call in flight.
-func (a *APKSim) InUse() bool {
+func (a *Target) InUse() bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.streams > 0 || a.calls > 0
@@ -227,7 +228,7 @@ func (a *APKSim) InUse() bool {
 // StopIfIdle stops a running simulator that has been idle for idle and is
 // not in use. It reports whether it stopped one. apksim has no pause: there
 // is no VM to freeze, so idle means shut down.
-func (a *APKSim) StopIfIdle(ctx context.Context, idle time.Duration) (bool, error) {
+func (a *Target) StopIfIdle(ctx context.Context, idle time.Duration) (bool, error) {
 	a.idleMu.Lock()
 	defer a.idleMu.Unlock()
 	if a.proc.Status().State != "running" {
@@ -245,7 +246,7 @@ func (a *APKSim) StopIfIdle(ctx context.Context, idle time.Duration) (bool, erro
 // begin marks an agent call in flight and returns its end. It waits out an
 // idle stop already under way, so the call finds the simulator stopped
 // rather than losing it halfway.
-func (a *APKSim) begin() func() {
+func (a *Target) begin() func() {
 	a.idleMu.Lock()
 	a.mu.Lock()
 	a.calls++
@@ -261,7 +262,7 @@ func (a *APKSim) begin() func() {
 }
 
 // do sends one command over the control connection as an agent call.
-func (a *APKSim) do(ctx context.Context, cmd string) ([]byte, error) {
+func (a *Target) do(ctx context.Context, cmd string) ([]byte, error) {
 	defer a.begin()()
 	ctl, err := a.ctl()
 	if err != nil {
@@ -273,7 +274,7 @@ func (a *APKSim) do(ctx context.Context, cmd string) ([]byte, error) {
 // Open implements target.Target. It boots a stopped simulator, then opens
 // its picture with input over the control connection. With video
 // unavailable it fails, while the agent calls keep working.
-func (a *APKSim) Open(ctx context.Context, opts target.Options) (target.Stream, error) {
+func (a *Target) Open(ctx context.Context, opts target.Options) (target.Stream, error) {
 	// Reserve the stream before reading the state: an idle stop then either
 	// finished first, and the boot below starts the simulator again, or sees
 	// the stream and leaves it running. The boot runs outside idleMu, which
@@ -309,7 +310,7 @@ func (a *APKSim) Open(ctx context.Context, opts target.Options) (target.Stream, 
 		return nil, err
 	}
 	opened = true
-	s := &apksimStream{ApksimVideoStream: v, a: a}
+	s := &apksimStream{VideoStream: v, a: a}
 	s.in = newApksimInput(ctl, s.toDevice, a.MarkUsed)
 	return s, nil
 }
@@ -317,7 +318,7 @@ func (a *APKSim) Open(ctx context.Context, opts target.Options) (target.Stream, 
 // foreground reports whether an app window is up and drawn, from the
 // `windows` reply. Any error counts as no: a wrong yes marks the whole pack
 // noVideo.
-func (a *APKSim) foreground() bool {
+func (a *Target) foreground() bool {
 	ctl, err := a.ctl()
 	if err != nil {
 		return false
@@ -353,7 +354,7 @@ func windowsForeground(out []byte) bool {
 }
 
 // Tap implements target.Actuator. Coordinates are device pixels.
-func (a *APKSim) Tap(ctx context.Context, x, y int) error {
+func (a *Target) Tap(ctx context.Context, x, y int) error {
 	_, err := a.do(ctx, fmt.Sprintf("input tap %d %d", x, y))
 	return err
 }
@@ -361,7 +362,7 @@ func (a *APKSim) Tap(ctx context.Context, x, y int) error {
 // Swipe implements target.Actuator as a down, a move every 16 ms along the
 // line and an up, timed here. The engine's own `input swipe` holds the
 // connection for the whole gesture, which would block every other caller.
-func (a *APKSim) Swipe(ctx context.Context, x1, y1, x2, y2, ms int) error {
+func (a *Target) Swipe(ctx context.Context, x1, y1, x2, y2, ms int) error {
 	defer a.begin()()
 	ctl, err := a.ctl()
 	if err != nil {
@@ -380,7 +381,7 @@ func (a *APKSim) Swipe(ctx context.Context, x1, y1, x2, y2, ms int) error {
 }
 
 // swipeFrom moves a held touch from (x1,y1) to (x2,y2) and lifts it.
-func (a *APKSim) swipeFrom(ctx context.Context, ctl *ApksimControl, x1, y1, x2, y2, ms int) error {
+func (a *Target) swipeFrom(ctx context.Context, ctl *Control, x1, y1, x2, y2, ms int) error {
 	steps := ms / int(apksimSwipeStep/time.Millisecond)
 	if steps < 1 {
 		steps = 1
@@ -406,7 +407,7 @@ func (a *APKSim) swipeFrom(ctx context.Context, ctl *ApksimControl, x1, y1, x2, 
 // TypeText implements target.Actuator through the host IME's commitText.
 // The text goes as a JSON string, so a newline or a quote cannot end the
 // command early.
-func (a *APKSim) TypeText(ctx context.Context, s string) error {
+func (a *Target) TypeText(ctx context.Context, s string) error {
 	if s == "" {
 		return nil
 	}
@@ -421,13 +422,13 @@ func apksimTextCommand(s string) string {
 
 // PressKey implements target.Actuator: a press and release of an Android
 // keycode.
-func (a *APKSim) PressKey(ctx context.Context, keycode int) error {
+func (a *Target) PressKey(ctx context.Context, keycode int) error {
 	_, err := a.do(ctx, "input key "+strconv.Itoa(keycode))
 	return err
 }
 
 // Screenshot implements target.Screenshotter with the engine's PNG.
-func (a *APKSim) Screenshot(ctx context.Context) ([]byte, error) {
+func (a *Target) Screenshot(ctx context.Context) ([]byte, error) {
 	out, err := a.do(ctx, "screenshot")
 	if err != nil {
 		return nil, err
@@ -440,7 +441,7 @@ func (a *APKSim) Screenshot(ctx context.Context) ([]byte, error) {
 
 // Inspect implements target.Inspector from `dump-views`, the engine's own
 // view tree. uiautomator does not run on apksim.
-func (a *APKSim) Inspect(ctx context.Context) (*target.UI, error) {
+func (a *Target) Inspect(ctx context.Context) (*target.UI, error) {
 	out, err := a.do(ctx, "dump-views")
 	if err != nil {
 		return nil, err
@@ -553,19 +554,19 @@ func convertApksimView(v apksimView) *target.Node {
 // adbDevice is the simulator's adb entry as a Device, for the calls that go
 // through adb (install, launch). It refuses before adb lists the
 // serial.
-func (a *APKSim) adbDevice() (*Device, error) {
+func (a *Target) adbDevice() (*android.Device, error) {
 	st := a.proc.Status()
 	if st.State != "running" {
-		return nil, fmt.Errorf("%w: %s", ErrApksimNotRunning, a.name)
+		return nil, fmt.Errorf("%w: %s", ErrNotRunning, a.name)
 	}
 	if !st.Listed || !st.ADB.Ready() {
 		return nil, fmt.Errorf("%w: apksim %s is not listed by adb yet", target.ErrDeviceUnreachable, a.name)
 	}
-	return NewDevice(a.rt.cfg.ADB, st.ADB, "", ""), nil
+	return android.NewDevice(a.rt.cfg.ADB, st.ADB, "", ""), nil
 }
 
 // Install implements target.Installer with `adb install -r`.
-func (a *APKSim) Install(ctx context.Context, apks []string, opts target.InstallOptions) (*target.InstallResult, error) {
+func (a *Target) Install(ctx context.Context, apks []string, opts target.InstallOptions) (*target.InstallResult, error) {
 	defer a.begin()()
 	d, err := a.adbDevice()
 	if err != nil {
@@ -576,15 +577,15 @@ func (a *APKSim) Install(ctx context.Context, apks []string, opts target.Install
 
 // Logcat implements target.Logcatter with the engine's log buffer, read over
 // the control connection.
-func (a *APKSim) Logcat(ctx context.Context, q target.LogcatQuery) (*target.Logcat, error) {
+func (a *Target) Logcat(ctx context.Context, q target.LogcatQuery) (*target.Logcat, error) {
 	return a.logcat(ctx, q)
 }
 
 // CheckLaunch implements target.Launcher. A launch without an activity is
 // refused as unsupported: the launcher-activity lookup Android targets use
 // (`cmd package resolve-activity`) is broken on apksim.
-func (a *APKSim) CheckLaunch(app, activity string) error {
-	if err := checkAndroidLaunch(app, activity); err != nil {
+func (a *Target) CheckLaunch(app, activity string) error {
+	if err := android.CheckLaunch(app, activity); err != nil {
 		return err
 	}
 	if activity == "" {
@@ -597,8 +598,8 @@ func (a *APKSim) CheckLaunch(app, activity string) error {
 // connection. Video comes from the embedded stream; Touch, Scroll, Key and
 // Text go through one ordered sender.
 type apksimStream struct {
-	*ApksimVideoStream
-	a         *APKSim
+	*VideoStream
+	a         *Target
 	in        *apksimInput
 	closeOnce sync.Once
 	closeErr  error
@@ -659,7 +660,7 @@ func (s *apksimStream) Text(str string) error {
 func (s *apksimStream) Close() error {
 	s.closeOnce.Do(func() {
 		s.in.close()
-		s.closeErr = s.ApksimVideoStream.Close()
+		s.closeErr = s.VideoStream.Close()
 		s.a.mu.Lock()
 		s.a.streams--
 		s.a.lastUsed = time.Now()
@@ -683,7 +684,7 @@ type apksimCmd struct {
 // move takes the place of one still waiting at the tail. One pointer is live
 // at a time, since the commands carry no pointer id.
 type apksimInput struct {
-	ctl     *ApksimControl
+	ctl     *Control
 	scale   func(x, y int32) (int, int)
 	onSend  func()
 	mu      sync.Mutex
@@ -699,7 +700,7 @@ type apksimInput struct {
 	sentX, sentY int
 }
 
-func newApksimInput(ctl *ApksimControl, scale func(x, y int32) (int, int), onSend func()) *apksimInput {
+func newApksimInput(ctl *Control, scale func(x, y int32) (int, int), onSend func()) *apksimInput {
 	in := &apksimInput{ctl: ctl, scale: scale, onSend: onSend, wake: make(chan struct{}, 1), done: make(chan struct{})}
 	go in.run()
 	return in
@@ -823,7 +824,7 @@ func (in *apksimInput) close() {
 
 // BootUnfinished reports whether the simulator runs but its boot still waits
 // for adb, so a boot request waits for it as for a stopped simulator.
-func (a *APKSim) BootUnfinished() bool {
+func (a *Target) BootUnfinished() bool {
 	st := a.proc.Status()
 	return st.State == "running" && !st.Ready
 }

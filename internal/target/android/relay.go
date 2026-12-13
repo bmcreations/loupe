@@ -94,7 +94,7 @@ func (t *Device) startRelay(ctx context.Context, pkg, name string, port int) err
 	_ = t.adb.RemoveReverse(ctx, serial, "localabstract:"+name)
 
 	path := "/data/data/" + pkg + "/" + launchExtDir + "/" + relayName
-	cmd := t.adb.ShellStream(serial, "run-as "+shellQuote(pkg)+" "+shellQuote(path)+" "+shellQuote(name))
+	cmd := t.adb.ShellStream(serial, "run-as "+ShellQuote(pkg)+" "+ShellQuote(path)+" "+ShellQuote(name))
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return err
@@ -160,7 +160,7 @@ func (t *Device) pushRelay(ctx context.Context, sh shellFunc, pkg string, bin []
 	if err := t.adb.Push(ctx, t.info.Serial, f.Name(), tmp); err != nil {
 		return err
 	}
-	q := shellQuote
+	q := ShellQuote
 	script := "mkdir -p " + q(launchExtDir) + " && cd " + q(launchExtDir) +
 		" && rm -f " + q(relayName) + " && cp " + q(tmp) + " . && chmod 700 " + q(relayName)
 	if out, err := runAsPkg(ctx, sh, pkg, script); err != nil || strings.TrimSpace(out) != "" {

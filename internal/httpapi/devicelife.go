@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/bmcreations/loupe/internal/target/android"
+	"github.com/bmcreations/loupe/internal/target/android/apksim"
 
 	"github.com/bmcreations/loupe/internal/target"
 )
@@ -48,7 +49,7 @@ func deviceActions(ti TargetInfo) []string {
 // does.
 func lifeManaged(id string) bool {
 	return strings.HasPrefix(id, "avd:") || strings.HasPrefix(id, "sim:") ||
-		strings.HasPrefix(id, android.APKSimPrefix)
+		strings.HasPrefix(id, apksim.Prefix)
 }
 
 // handleDevices serves /api/devices: POST creates, DELETE deletes.
@@ -277,7 +278,7 @@ func bootInProgress(ctx context.Context, t target.Target, ti TargetInfo) bool {
 		return false
 	case strings.HasPrefix(ti.ID, "avd:"):
 		return br.BootStatus(ctx).ProcessAlive
-	case strings.HasPrefix(ti.ID, android.APKSimPrefix):
+	case strings.HasPrefix(ti.ID, apksim.Prefix):
 		return br.BootStatus(ctx).State == "booting"
 	}
 	return false

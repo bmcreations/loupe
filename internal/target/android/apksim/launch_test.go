@@ -1,6 +1,6 @@
 //go:build !windows
 
-package android
+package apksim
 
 import (
 	"context"
@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/bmcreations/loupe/internal/target"
+	"github.com/bmcreations/loupe/internal/target/android"
 )
 
 // amReply answers `am start -n <component>` the way am does, naming the
@@ -27,7 +28,7 @@ func amReply(_ int, cmd string) string {
 }
 
 // engineIsUp marks a's engine as accepting on its control socket.
-func engineIsUp(a *APKSim) {
+func engineIsUp(a *Target) {
 	a.proc.mu.Lock()
 	a.proc.run.engineAt = time.Now()
 	a.proc.mu.Unlock()
@@ -71,7 +72,7 @@ type launchOutcome struct {
 	err error
 }
 
-func launchAsync(a *APKSim, app, activity string) chan launchOutcome {
+func launchAsync(a *Target, app, activity string) chan launchOutcome {
 	done := make(chan launchOutcome, 1)
 	go func() {
 		res, err := a.Launch(context.Background(), app, activity)
@@ -117,8 +118,8 @@ func TestAPKSimControlLaunchFailures(t *testing.T) {
 		reply string // the engine's answer to am start; "" never answers
 		is    error
 	}{
-		{"missing activity in the payload", okReply(missing), ErrNoSuchActivity},
-		{"missing activity in the status line", "ERR 1 Error: Activity class {com.example/com.example.Nope} does not exist.\n", ErrNoSuchActivity},
+		{"missing activity in the payload", okReply(missing), android.ErrNoSuchActivity},
+		{"missing activity in the status line", "ERR 1 Error: Activity class {com.example/com.example.Nope} does not exist.\n", android.ErrNoSuchActivity},
 		{"refused with no am text", "ERR 3 not running\n", nil},
 		{"nothing printed", okReply(""), nil},
 		{"another activity started", okReply("Starting: Intent { cmp=com.example/.Other }\n"), nil},
@@ -169,9 +170,9 @@ func TestAPKSimControlLaunchWithoutSocket(t *testing.T) {
 	log := withFakeADB(t, a, "Starting: Intent { cmp=com.example/.Still }\n", 0)
 	apksimEngineTable(t, a, func() ([]int, error) { return []int{4242}, nil })
 	engineIsUp(a)
-	gone := NewApksimControl(filepath.Join(t.TempDir(), "control.sock"), nil)
+	gone := NewControl(filepath.Join(t.TempDir(), "control.sock"), nil)
 	t.Cleanup(func() { gone.Close() })
-	a.ctl = func() (*ApksimControl, error) { return gone, nil }
+	a.ctl = func() (*Control, error) { return gone, nil }
 
 	if res, err := a.Launch(context.Background(), "com.example", ".Still"); err == nil {
 		t.Fatalf("Launch = %+v, want an error", res)
@@ -254,7 +255,7 @@ func TestAPKSimLaunchWaitsForControl(t *testing.T) {
 		apksimEngineTable(t, a, func() ([]int, error) { return []int{4242}, nil })
 
 		res, err := a.Launch(context.Background(), "com.example", ".Still")
-		if !errors.Is(err, ErrApksimLaunchRefused) || !errors.Is(err, target.ErrNoControl) {
+		if !errors.Is(err, ErrLaunchRefused) || !errors.Is(err, target.ErrNoControl) {
 			t.Fatalf("Launch = %+v, %v, want a refusal the API answers with 501", res, err)
 		}
 		if got := srv.commands(); len(got) != 0 {
@@ -271,16 +272,16 @@ func TestAPKSimLaunchWaitsForControl(t *testing.T) {
 // would start another, so launches are refused until the simulator boots
 // again.
 func TestAPKSimLaunchNoAdbRetry(t *testing.T) {
-	sim := ApksimSimulator{Name: "pixel", Profile: "phone"}
+	sim := Simulator{Name: "pixel", Profile: "phone"}
 	for _, tc := range []struct {
 		name string
-		lose func(t *testing.T, a *APKSim) error
+		lose func(t *testing.T, a *Target) error
 	}{
-		{"adb failed with no output", func(t *testing.T, a *APKSim) error {
+		{"adb failed with no output", func(t *testing.T, a *Target) error {
 			_, err := a.Launch(context.Background(), "com.example", ".Main")
 			return err
 		}},
-		{"the caller left", func(t *testing.T, a *APKSim) error {
+		{"the caller left", func(t *testing.T, a *Target) error {
 			t.Setenv("FAKE_AM_GATE", filepath.Join(t.TempDir(), "never"))
 			ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 			defer cancel()
@@ -299,15 +300,15 @@ func TestAPKSimLaunchNoAdbRetry(t *testing.T) {
 			t.Setenv("FAKE_AM_OUT", "Starting: Intent { cmp=com.example/.Main }\n")
 			t.Setenv("FAKE_AM_EXIT", "0")
 			res, err := a.Launch(context.Background(), "com.example", ".Main")
-			if !errors.Is(err, ErrApksimLaunchRefused) || !errors.Is(err, target.ErrNoControl) {
+			if !errors.Is(err, ErrLaunchRefused) || !errors.Is(err, target.ErrNoControl) {
 				t.Fatalf("the launch after it = %+v, %v, want a refusal the API answers with 501", res, err)
 			}
 			if !strings.Contains(err.Error(), "booting it again") {
 				t.Fatalf("refusal %q does not say how to recover", err)
 			}
 			// A rescan can build a second target for the same simulator.
-			other := NewAPKSim(a.rt, sim)
-			if _, err := other.Launch(context.Background(), "com.example", ".Main"); !errors.Is(err, ErrApksimLaunchRefused) {
+			other := NewTarget(a.rt, sim)
+			if _, err := other.Launch(context.Background(), "com.example", ".Main"); !errors.Is(err, ErrLaunchRefused) {
 				t.Fatalf("the launch through another target = %v, want the same refusal", err)
 			}
 			if got := amStarts(t, log); len(got) != 1 {
@@ -321,7 +322,7 @@ func TestAPKSimLaunchNoAdbRetry(t *testing.T) {
 			a.proc.mu.Lock()
 			a.proc.run = &apksimRun{listening: true, port: 5600, packDir: "/packs/1"}
 			a.proc.mu.Unlock()
-			a.proc.SyncSerial(DeviceInfo{Serial: "emulator-5600", State: "device"}, true)
+			a.proc.SyncSerial(android.DeviceInfo{Serial: "emulator-5600", State: "device"}, true)
 			res, err = a.Launch(context.Background(), "com.example", ".Main")
 			launchOutcome{res, err}.check(t, "com.example/.Main")
 			if got := amStarts(t, log); len(got) != 2 {
@@ -338,7 +339,7 @@ func TestAPKSimLaunchNoAdbRetry(t *testing.T) {
 			log := withFakeADB(t, a, "Starting: Intent { cmp=com.example/.Nope }\nError type 3\n"+
 				"Error: Activity class {com.example/com.example.Nope} does not exist.\n", exit)
 			for i := 1; i <= 2; i++ {
-				if _, err := a.Launch(context.Background(), "com.example", ".Nope"); !errors.Is(err, ErrNoSuchActivity) {
+				if _, err := a.Launch(context.Background(), "com.example", ".Nope"); !errors.Is(err, android.ErrNoSuchActivity) {
 					t.Fatalf("launch %d = %v, want ErrNoSuchActivity", i, err)
 				}
 			}
@@ -388,7 +389,7 @@ func TestAPKSimAmbiguousFirstLaunch(t *testing.T) {
 			if o := <-first; o.err == nil || errors.Is(o.err, target.ErrNoControl) {
 				t.Fatalf("the ambiguous launch = %+v, %v, want a plain failure", o.res, o.err)
 			}
-			if o := <-queued; !errors.Is(o.err, ErrApksimLaunchRefused) || !errors.Is(o.err, target.ErrNoControl) {
+			if o := <-queued; !errors.Is(o.err, ErrLaunchRefused) || !errors.Is(o.err, target.ErrNoControl) {
 				t.Fatalf("the queued launch = %+v, %v, want a refusal the API answers with 501", o.res, o.err)
 			}
 			if got := amStarts(t, log); len(got) != 1 {
@@ -423,7 +424,7 @@ func TestAPKSimLostLaunchEndsWithItsEngine(t *testing.T) {
 	if _, err := a.Launch(context.Background(), "com.example", ".Main"); err == nil {
 		t.Fatal("the lost launch succeeded")
 	}
-	if _, err := a.Launch(context.Background(), "com.example", ".Main"); !errors.Is(err, ErrApksimLaunchRefused) {
+	if _, err := a.Launch(context.Background(), "com.example", ".Main"); !errors.Is(err, ErrLaunchRefused) {
 		t.Fatalf("the launch before the engine shows = %v, want a refusal", err)
 	}
 
@@ -493,7 +494,7 @@ func TestAPKSimLaunchRefusesTwoEngines(t *testing.T) {
 	engineIsUp(a)
 
 	res, err := a.Launch(context.Background(), "com.example", ".Main")
-	if !errors.Is(err, ErrApksimLaunchRefused) || !errors.Is(err, target.ErrNoControl) {
+	if !errors.Is(err, ErrLaunchRefused) || !errors.Is(err, target.ErrNoControl) {
 		t.Fatalf("Launch = %+v, %v, want a refusal the API answers with 501", res, err)
 	}
 	if !strings.Contains(err.Error(), "2 engines") {

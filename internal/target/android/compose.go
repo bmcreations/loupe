@@ -60,7 +60,7 @@ func (d *composeDevice) ComposeDump(ctx context.Context) (*target.ComposeDump, e
 	if !ValidPackageName(pkg) {
 		return nil, fmt.Errorf("compose: unexpected package name %q", pkg)
 	}
-	out, err := d.sh(ctx, "pidof "+shellQuote(pkg))
+	out, err := d.sh(ctx, "pidof "+ShellQuote(pkg))
 	pid, perr := strconv.Atoi(strings.Fields(out + " x")[0])
 	if err != nil || perr != nil {
 		return nil, fmt.Errorf("compose: %s is not running", pkg)
@@ -128,7 +128,7 @@ func (d *composeDevice) attach(ctx context.Context, pkg string, pid int) (*compo
 	}
 
 	dir := "/data/data/" + pkg + "/files/loupe"
-	out, err = d.sh(ctx, "am attach-agent "+shellQuote(pkg)+" "+shellQuote(dir+"/"+soName+"="+dir+"/"+composetree.DexName))
+	out, err = d.sh(ctx, "am attach-agent "+ShellQuote(pkg)+" "+ShellQuote(dir+"/"+soName+"="+dir+"/"+composetree.DexName))
 	if err != nil || strings.TrimSpace(out) != "" {
 		return nil, fmt.Errorf("compose: attach-agent %s: %v %s", pkg, err, strings.TrimSpace(out))
 	}
@@ -209,7 +209,7 @@ func (d *composeDevice) runAs(ctx context.Context, pkg, script string) error {
 // is ErrNotDebuggable. So is its refusal of an app with a system uid, such
 // as Settings: "package not an application".
 func runAsPkg(ctx context.Context, sh shellFunc, pkg, script string) (string, error) {
-	out, err := sh(ctx, "run-as "+shellQuote(pkg)+" sh -c "+shellQuote(script))
+	out, err := sh(ctx, "run-as "+ShellQuote(pkg)+" sh -c "+ShellQuote(script))
 	if strings.Contains(out, "not debuggable") || strings.Contains(out, "not an application") {
 		return out, fmt.Errorf("%s: %w", pkg, ErrNotDebuggable)
 	}

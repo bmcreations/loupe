@@ -271,11 +271,11 @@ func (e *Emulator) ensureBooted(ctx context.Context) (*Device, error) {
 
 	port := e.cfg.Port
 	if port == 0 {
-		p, err := reservePort(ctx, e.adb)
+		p, err := ReservePort(ctx, e.adb)
 		if err != nil {
 			return nil, err
 		}
-		defer releasePort(p)
+		defer ReleasePort(p)
 		port = p
 	}
 
@@ -508,10 +508,10 @@ var ports = struct {
 	reserved map[int]bool
 }{reserved: map[int]bool{}}
 
-// reservePort chooses a free console port: even, in adb's discovery range,
+// ReservePort chooses a free console port: even, in adb's discovery range,
 // not a serial adb already lists, and with nothing listening on it or on the
 // adb port after it.
-func reservePort(ctx context.Context, adb ADB) (int, error) {
+func ReservePort(ctx context.Context, adb ADB) (int, error) {
 	listed := map[string]bool{}
 	if devices, err := adb.Devices(ctx); err == nil {
 		for _, d := range devices {
@@ -530,10 +530,27 @@ func reservePort(ctx context.Context, adb ADB) (int, error) {
 	return 0, fmt.Errorf("no free emulator console port between %d and %d", firstConsolePort, lastConsolePort)
 }
 
-func releasePort(p int) {
+// ReleasePort frees a port ReservePort or ClaimPort took.
+func ReleasePort(p int) {
 	ports.Lock()
 	defer ports.Unlock()
 	delete(ports.reserved, p)
+}
+
+// ClaimPort marks console port p taken, so ReservePort does not hand it out
+// while an engine adopted from an earlier run holds it.
+func ClaimPort(p int) {
+	ports.Lock()
+	defer ports.Unlock()
+	ports.reserved[p] = true
+}
+
+// PortReserved reports whether console port p is taken by ReservePort or
+// ClaimPort.
+func PortReserved(p int) bool {
+	ports.Lock()
+	defer ports.Unlock()
+	return ports.reserved[p]
 }
 
 func listening(port int) bool {

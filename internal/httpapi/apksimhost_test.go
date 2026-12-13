@@ -14,7 +14,7 @@ import (
 	"testing"
 
 	"github.com/bmcreations/loupe/internal/target"
-	"github.com/bmcreations/loupe/internal/target/android"
+	"github.com/bmcreations/loupe/internal/target/android/apksim"
 )
 
 // apksimHostEnv is a server with an apksim host on a temporary store. Its
@@ -22,21 +22,21 @@ import (
 // CLI's apksim support.
 type apksimHostEnv struct {
 	s       *Server
-	store   android.ApksimStore
+	store   apksim.Store
 	offered atomic.Bool
 	adopts  atomic.Int32
 }
 
 func newAPKSimHostEnv(t *testing.T, names ...string) *apksimHostEnv {
 	t.Helper()
-	e := &apksimHostEnv{store: android.ApksimStore{ConfigDir: t.TempDir(), CacheDir: t.TempDir(), RunRoot: t.TempDir()}}
+	e := &apksimHostEnv{store: apksim.Store{ConfigDir: t.TempDir(), CacheDir: t.TempDir(), RunRoot: t.TempDir()}}
 	e.offered.Store(true)
 	for _, n := range names {
 		if _, err := e.store.Create(n, "phone"); err != nil {
 			t.Fatal(err)
 		}
 	}
-	rt := android.NewApksimRuntime(android.ApksimRuntimeConfig{Store: e.store})
+	rt := apksim.NewRuntime(apksim.RuntimeConfig{Store: e.store})
 	h := NewAPKSimHost(t.Context(), rt, e.offered.Load, nil)
 	h.spawn = func(f func()) { f() }
 	h.adopt = func(context.Context) ([]string, error) { e.adopts.Add(1); return nil, nil }
@@ -78,7 +78,7 @@ func TestAPKSimOptionsFollowTheSetting(t *testing.T) {
 		t.Fatalf("on: status = %d platforms = %+v", code, o.Platforms)
 	}
 	p := o.Platforms[0]
-	if p.ID != "apksim" || p.Label != "Android Simulator (apksim)" || p.NameRule != android.ApksimNameRule {
+	if p.ID != "apksim" || p.Label != "Android Simulator (apksim)" || p.NameRule != apksim.NameRule {
 		t.Errorf("platform = %+v", p)
 	}
 	if len(p.OS) != 1 || p.OS[0] != (DeviceOS{ID: "37", Label: "Android 17", Detail: "API 37"}) {
@@ -131,7 +131,7 @@ func TestAPKSimSettingListsAndUnlistsRows(t *testing.T) {
 		t.Error("turning the setting off removed a simulator file")
 	}
 	// The runtime refuses boots while off.
-	if err := e.s.apksim.rt.Process("a").Boot(t.Context()); err != android.ErrApksimOff {
+	if err := e.s.apksim.rt.Process("a").Boot(t.Context()); err != apksim.ErrOff {
 		t.Errorf("boot while off = %v", err)
 	}
 	e.s.SetAPKSim(true)
@@ -327,7 +327,7 @@ func apksimRowLimits(t *testing.T, e *apksimHostEnv) []string {
 	if !ok {
 		t.Fatalf("row %s does not resolve", ids[0])
 	}
-	return tg.(*android.APKSim).Limitations()
+	return tg.(*apksim.Target).Limitations()
 }
 
 // The helper files are checked when the setting comes on, before the rows
@@ -345,8 +345,8 @@ func TestAPKSimSettingChecksTheVideoFiles(t *testing.T) {
 	e := newAPKSimHostEnv(t, "Pixel")
 
 	e.s.SetAPKSim(true)
-	if got := apksimRowLimits(t, e); !slices.Contains(got, android.LimitNoVideo) {
-		t.Fatalf("encoder missing: limitations = %q, want %s", got, android.LimitNoVideo)
+	if got := apksimRowLimits(t, e); !slices.Contains(got, apksim.LimitNoVideo) {
+		t.Fatalf("encoder missing: limitations = %q, want %s", got, apksim.LimitNoVideo)
 	}
 
 	script := "#!/bin/sh\ncase \"$1\" in -caps) printf 'health remove snapshot\\n' ;; esac\nexit 0\n"
@@ -355,8 +355,8 @@ func TestAPKSimSettingChecksTheVideoFiles(t *testing.T) {
 	}
 	e.s.SetAPKSim(false)
 	e.s.SetAPKSim(true)
-	if got := apksimRowLimits(t, e); slices.Contains(got, android.LimitNoVideo) {
-		t.Fatalf("encoder restored: limitations = %q, want no %s", got, android.LimitNoVideo)
+	if got := apksimRowLimits(t, e); slices.Contains(got, apksim.LimitNoVideo) {
+		t.Fatalf("encoder restored: limitations = %q, want no %s", got, apksim.LimitNoVideo)
 	}
 }
 
@@ -380,8 +380,8 @@ func TestAPKSimDowngradeUnlistsRows(t *testing.T) {
 	if e.s.claims.has("apksim:a") {
 		t.Error("the claim survived the downgrade")
 	}
-	if err := e.s.apksim.rt.Process("a").Boot(t.Context()); err != android.ErrApksimOff {
-		t.Errorf("boot after the downgrade = %v, want ErrApksimOff", err)
+	if err := e.s.apksim.rt.Process("a").Boot(t.Context()); err != apksim.ErrOff {
+		t.Errorf("boot after the downgrade = %v, want apksim.ErrOff", err)
 	}
 	e.offered.Store(true)
 	e.s.SyncAPKSim()

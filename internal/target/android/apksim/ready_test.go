@@ -1,6 +1,6 @@
 //go:build !windows
 
-package android
+package apksim
 
 import (
 	"context"
@@ -12,19 +12,21 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/bmcreations/loupe/internal/target/android"
 )
 
 // newReadyAPKSim is an apksim target whose engine pack is on disk and whose
 // fake CLI prints its listening line at once. The manager's device sync has
 // reached its runtime, as it has in a loupe that runs adb.
-func newReadyAPKSim(t *testing.T) (*apksimTestEnv, *APKSim) {
+func newReadyAPKSim(t *testing.T) (*apksimTestEnv, *Target) {
 	t.Helper()
 	e := newApksimTestEnv(t, "listen")
 	sim, err := e.store.Get("phone")
 	if err != nil {
 		t.Fatal(err)
 	}
-	a := NewAPKSim(e.rt, sim)
+	a := NewTarget(e.rt, sim)
 	_ = a.OwnedSerial() // what the manager's device sync calls on every listing
 	return e, a
 }
@@ -42,7 +44,7 @@ func setReadyBound(t *testing.T, e *apksimTestEnv, d time.Duration) {
 
 // startBoot runs boot and returns once the simulator it started has printed
 // its listening line, with the CLI's pid and the serial it runs.
-func startBoot(t *testing.T, e *apksimTestEnv, a *APKSim, boot func() error) (booted chan error, pid int, serial string) {
+func startBoot(t *testing.T, e *apksimTestEnv, a *Target, boot func() error) (booted chan error, pid int, serial string) {
 	t.Helper()
 	starts := len(e.f.lines("cli.json"))
 	booted = make(chan error, 1)
@@ -56,7 +58,7 @@ func startBoot(t *testing.T, e *apksimTestEnv, a *APKSim, boot func() error) (bo
 
 // procSerial reads the serial without counting as a device sync, which
 // OwnedSerial does.
-func procSerial(p *ApksimProcess) string {
+func procSerial(p *Process) string {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.serial
@@ -92,14 +94,14 @@ func TestAPKSimBootWaitsForAdbToListTheSerialReady(t *testing.T) {
 	booted, _, serial := startBoot(t, e, a, func() error { return a.Boot(context.Background()) })
 
 	notYet(t, booted, "before adb listed "+serial)
-	a.SyncSerial(DeviceInfo{Serial: serial}, false)
+	a.SyncSerial(android.DeviceInfo{Serial: serial}, false)
 	notYet(t, booted, "while adb does not list "+serial)
-	a.SyncSerial(DeviceInfo{Serial: serial, State: "offline"}, true)
+	a.SyncSerial(android.DeviceInfo{Serial: serial, State: "offline"}, true)
 	notYet(t, booted, "while adb lists "+serial+" offline")
-	a.SyncSerial(DeviceInfo{Serial: "emulator-5554", State: "device"}, true)
+	a.SyncSerial(android.DeviceInfo{Serial: "emulator-5554", State: "device"}, true)
 	notYet(t, booted, "when adb listed another serial as a device")
 
-	a.SyncSerial(DeviceInfo{Serial: serial, State: "device"}, true)
+	a.SyncSerial(android.DeviceInfo{Serial: serial, State: "device"}, true)
 	if err := bootResult(t, booted); err != nil {
 		t.Fatalf("Boot = %v", err)
 	}
@@ -123,12 +125,12 @@ func TestAPKSimBootCountsAListingFromBeforeTheListeningLine(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a := NewAPKSim(e.rt, sim)
+	a := NewTarget(e.rt, sim)
 	booted := make(chan error, 1)
 	go func() { booted <- a.Boot(context.Background()) }()
 	killOnCleanup(t, e.f.cliRecord(t).PID)
 	apksimWaitFor(t, func() bool { return a.OwnedSerial() != "" })
-	a.SyncSerial(DeviceInfo{Serial: a.OwnedSerial(), State: "device"}, true)
+	a.SyncSerial(android.DeviceInfo{Serial: a.OwnedSerial(), State: "device"}, true)
 	if err := os.WriteFile(e.f.dir+"/go", nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -147,20 +149,20 @@ func TestAPKSimBootIgnoresAListingAdbTookBackBeforeTheLine(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a := NewAPKSim(e.rt, sim)
+	a := NewTarget(e.rt, sim)
 	booted := make(chan error, 1)
 	go func() { booted <- a.Boot(context.Background()) }()
 	killOnCleanup(t, e.f.cliRecord(t).PID)
 	apksimWaitFor(t, func() bool { return a.OwnedSerial() != "" })
 	serial := a.OwnedSerial()
-	a.SyncSerial(DeviceInfo{Serial: serial, State: "device"}, true)
-	a.SyncSerial(DeviceInfo{Serial: serial}, false)
+	a.SyncSerial(android.DeviceInfo{Serial: serial, State: "device"}, true)
+	a.SyncSerial(android.DeviceInfo{Serial: serial}, false)
 	if err := os.WriteFile(e.f.dir+"/go", nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	apksimWaitFor(t, func() bool { return a.proc.Status().State == "running" })
 	notYet(t, booted, "on a listing adb took back before the listening line")
-	a.SyncSerial(DeviceInfo{Serial: serial, State: "device"}, true)
+	a.SyncSerial(android.DeviceInfo{Serial: serial, State: "device"}, true)
 	if err := bootResult(t, booted); err != nil {
 		t.Fatalf("Boot = %v", err)
 	}
@@ -179,7 +181,7 @@ func TestAPKSimBootMarksUseAfterTheAdbWait(t *testing.T) {
 	if calls.Load() != 0 {
 		t.Error("booted ran before adb listed the serial")
 	}
-	a.SyncSerial(DeviceInfo{Serial: serial, State: "device"}, true)
+	a.SyncSerial(android.DeviceInfo{Serial: serial, State: "device"}, true)
 	if err := bootResult(t, booted); err != nil {
 		t.Fatalf("Boot = %v", err)
 	}
@@ -198,7 +200,7 @@ func TestAPKSimBootStopsASimulatorAdbNeverLists(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a := NewAPKSim(e.rt, sim)
+	a := NewTarget(e.rt, sim)
 	_ = a.OwnedSerial()
 	var calls atomic.Int32
 	booted := make(chan error, 1)
@@ -213,7 +215,7 @@ func TestAPKSimBootStopsASimulatorAdbNeverLists(t *testing.T) {
 	}
 	apksimWaitFor(t, func() bool { return a.proc.Status().State == "running" })
 	serial := procSerial(a.proc)
-	a.SyncSerial(DeviceInfo{Serial: serial, State: "offline"}, true)
+	a.SyncSerial(android.DeviceInfo{Serial: serial, State: "offline"}, true)
 
 	err = bootResult(t, booted)
 	if err == nil || !strings.Contains(err.Error(), "adb did not list "+serial+" as a device within 2s") {
@@ -233,21 +235,21 @@ func TestAPKSimBootStopsASimulatorAdbNeverLists(t *testing.T) {
 // Stop, Delete and turning apksim off reach a boot that waits for adb: the
 // boot returns that the simulator stopped, and the stop leaves no process.
 func TestAPKSimBootStoppedWhileItWaitsForAdb(t *testing.T) {
-	stop := func(_ *apksimTestEnv, a *APKSim) error { return a.Stop(context.Background()) }
-	disable := func(e *apksimTestEnv, _ *APKSim) error {
+	stop := func(_ *apksimTestEnv, a *Target) error { return a.Stop(context.Background()) }
+	disable := func(e *apksimTestEnv, _ *Target) error {
 		e.rt.SetEnabled(false)
 		return e.rt.StopAll(context.Background())
 	}
-	del := func(_ *apksimTestEnv, a *APKSim) error { return a.Delete(context.Background()) }
+	del := func(_ *apksimTestEnv, a *Target) error { return a.Delete(context.Background()) }
 	for _, tc := range []struct {
 		name  string
-		stops []func(*apksimTestEnv, *APKSim) error
+		stops []func(*apksimTestEnv, *Target) error
 		off   bool
 	}{
-		{"Stop", []func(*apksimTestEnv, *APKSim) error{stop}, false},
-		{"Delete", []func(*apksimTestEnv, *APKSim) error{del}, false},
-		{"disable", []func(*apksimTestEnv, *APKSim) error{disable}, true},
-		{"Stop and disable together", []func(*apksimTestEnv, *APKSim) error{stop, disable, stop}, true},
+		{"Stop", []func(*apksimTestEnv, *Target) error{stop}, false},
+		{"Delete", []func(*apksimTestEnv, *Target) error{del}, false},
+		{"disable", []func(*apksimTestEnv, *Target) error{disable}, true},
+		{"Stop and disable together", []func(*apksimTestEnv, *Target) error{stop, disable, stop}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e, a := newReadyAPKSim(t)
@@ -255,7 +257,7 @@ func TestAPKSimBootStoppedWhileItWaitsForAdb(t *testing.T) {
 			booted, pid, serial := startBoot(t, e, a, func() error {
 				return a.proc.bootDetached(context.Background(), func() { calls.Add(1) })
 			})
-			a.SyncSerial(DeviceInfo{Serial: serial, State: "offline"}, true)
+			a.SyncSerial(android.DeviceInfo{Serial: serial, State: "offline"}, true)
 			notYet(t, booted, "while adb lists "+serial+" offline")
 
 			errs := make(chan error, len(tc.stops))
@@ -267,8 +269,8 @@ func TestAPKSimBootStoppedWhileItWaitsForAdb(t *testing.T) {
 					t.Errorf("stop = %v", err)
 				}
 			}
-			if err := bootResult(t, booted); !errors.Is(err, ErrApksimNotRunning) {
-				t.Errorf("Boot = %v, want ErrApksimNotRunning", err)
+			if err := bootResult(t, booted); !errors.Is(err, ErrNotRunning) {
+				t.Errorf("Boot = %v, want ErrNotRunning", err)
 			}
 			if calls.Load() != 0 {
 				t.Error("booted ran for a boot that was stopped")
@@ -280,8 +282,8 @@ func TestAPKSimBootStoppedWhileItWaitsForAdb(t *testing.T) {
 			if !tc.off {
 				return
 			}
-			if err := a.Boot(context.Background()); !errors.Is(err, ErrApksimOff) {
-				t.Errorf("Boot after apksim was turned off = %v, want ErrApksimOff", err)
+			if err := a.Boot(context.Background()); !errors.Is(err, ErrOff) {
+				t.Errorf("Boot after apksim was turned off = %v, want ErrOff", err)
 			}
 		})
 	}
@@ -307,7 +309,7 @@ func TestAPKSimBootCallerLeavingTheAdbWaitLeavesItRunning(t *testing.T) {
 	rejoined := make(chan error, 1)
 	go func() { rejoined <- a.Boot(context.Background()) }()
 	notYet(t, rejoined, "before adb listed "+serial)
-	a.SyncSerial(DeviceInfo{Serial: serial, State: "device"}, true)
+	a.SyncSerial(android.DeviceInfo{Serial: serial, State: "device"}, true)
 	if err := bootResult(t, rejoined); err != nil {
 		t.Fatalf("Boot that joined the wait = %v", err)
 	}
@@ -348,7 +350,7 @@ func TestAPKSimFirstBootWaitsForAdb(t *testing.T) {
 		t.Error("booted ran before adb listed the serial")
 	}
 
-	a.SyncSerial(DeviceInfo{Serial: serial, State: "device"}, true)
+	a.SyncSerial(android.DeviceInfo{Serial: serial, State: "device"}, true)
 	for _, c := range []chan error{first, second} {
 		if err := bootResult(t, c); err != nil {
 			t.Errorf("Boot = %v", err)
@@ -376,8 +378,8 @@ func TestAPKSimFirstBootStoppedWhileItWaitsForAdb(t *testing.T) {
 	if err := a.Stop(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if err := bootResult(t, booted); !errors.Is(err, ErrApksimNotRunning) {
-		t.Errorf("Boot = %v, want ErrApksimNotRunning", err)
+	if err := bootResult(t, booted); !errors.Is(err, ErrNotRunning) {
+		t.Errorf("Boot = %v, want ErrNotRunning", err)
 	}
 	apksimWaitGone(t, pid, 3*time.Second)
 	apksimWaitFor(t, func() bool { return !apksimBootInFlight(a.proc) })
@@ -393,7 +395,7 @@ func TestAPKSimBootWithNoDeviceSyncDoesNotWaitForAdb(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a := NewAPKSim(e.rt, sim)
+	a := NewTarget(e.rt, sim)
 	for i := range 2 {
 		booted, _, _ := startBoot(t, e, a, func() error { return a.Boot(context.Background()) })
 		if err := bootResult(t, booted); err != nil {
@@ -410,7 +412,7 @@ func TestAPKSimBootWithNoDeviceSyncDoesNotWaitForAdb(t *testing.T) {
 	_ = a.OwnedSerial() // the first device sync
 	booted, _, serial := startBoot(t, e, a, func() error { return a.Boot(context.Background()) })
 	notYet(t, booted, "before adb listed "+serial+", though a device sync has arrived")
-	a.SyncSerial(DeviceInfo{Serial: serial, State: "device"}, true)
+	a.SyncSerial(android.DeviceInfo{Serial: serial, State: "device"}, true)
 	if err := bootResult(t, booted); err != nil {
 		t.Fatalf("Boot = %v", err)
 	}
@@ -431,15 +433,15 @@ func TestAPKSimBootWaitsOnceAFirstDeviceSyncArrives(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a := NewAPKSim(e.rt, sim)
+	a := NewTarget(e.rt, sim)
 	booted, _, serial := startBoot(t, e, a, func() error { return a.Boot(context.Background()) })
-	a.SyncSerial(DeviceInfo{Serial: serial, State: "offline"}, true)
+	a.SyncSerial(android.DeviceInfo{Serial: serial, State: "offline"}, true)
 	select {
 	case err := <-booted:
 		t.Fatalf("Boot returned %v with %s offline, after a device sync arrived", err, serial)
 	case <-time.After(1500 * time.Millisecond):
 	}
-	a.SyncSerial(DeviceInfo{Serial: serial, State: "device"}, true)
+	a.SyncSerial(android.DeviceInfo{Serial: serial, State: "device"}, true)
 	if err := bootResult(t, booted); err != nil {
 		t.Fatalf("Boot = %v", err)
 	}
@@ -461,7 +463,7 @@ func TestAPKSimBootOfAnAdoptedSimulatorDoesNotWaitForAdb(t *testing.T) {
 	go func() { _ = cmd.Wait() }()
 	sock := e.store.ControlSocket("phone")
 	apksimWaitFor(t, func() bool { _, err := os.Stat(sock); return err == nil })
-	t.Cleanup(func() { releasePort(6190) })
+	t.Cleanup(func() { android.ReleasePort(6190) })
 	apksimProcesses = func(context.Context) ([]process, error) {
 		if syscall.Kill(cmd.Process.Pid, 0) != nil {
 			return nil, nil
@@ -490,7 +492,7 @@ func TestAPKSimLimitationsReadDuringBootDoNotRace(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a := NewAPKSim(e.rt, sim)
+	a := NewTarget(e.rt, sim)
 	booted := make(chan error, 1)
 	go func() { booted <- a.Boot(context.Background()) }()
 	killOnCleanup(t, e.f.cliRecord(t).PID)
@@ -515,7 +517,7 @@ func TestAPKSimLimitationsReadDuringBootDoNotRace(t *testing.T) {
 	apksimWaitFor(t, func() bool { return a.proc.Status().State == "running" })
 	close(stop)
 	polled.Wait()
-	a.SyncSerial(DeviceInfo{Serial: procSerial(a.proc), State: "device"}, true)
+	a.SyncSerial(android.DeviceInfo{Serial: procSerial(a.proc), State: "device"}, true)
 	if err := bootResult(t, booted); err != nil {
 		t.Fatalf("Boot = %v", err)
 	}
@@ -543,7 +545,7 @@ func TestAPKSimStatusSaysBootingUntilAdbListsTheSerial(t *testing.T) {
 		t.Errorf("before adb lists %s: BootUnfinished = false, want true", serial)
 	}
 
-	a.SyncSerial(DeviceInfo{Serial: serial, State: "device"}, true)
+	a.SyncSerial(android.DeviceInfo{Serial: serial, State: "device"}, true)
 	apksimWaitFor(t, func() bool { return !a.BootUnfinished() })
 	if bs := a.BootStatus(context.Background()); bs.State != "up" || !bs.BootCompleted {
 		t.Errorf("after adb lists %s: BootStatus = %+v, want up", serial, bs)
@@ -570,7 +572,7 @@ func TestAPKSimBootThatAdoptsReplaysAdbsListing(t *testing.T) {
 	go func() { _ = cmd.Wait() }()
 	sock := e.store.ControlSocket("phone")
 	apksimWaitFor(t, func() bool { _, err := os.Stat(sock); return err == nil })
-	t.Cleanup(func() { releasePort(6192) })
+	t.Cleanup(func() { android.ReleasePort(6192) })
 	apksimProcesses = func(context.Context) ([]process, error) {
 		if syscall.Kill(cmd.Process.Pid, 0) != nil {
 			return nil, nil
@@ -579,7 +581,7 @@ func TestAPKSimBootThatAdoptsReplaysAdbsListing(t *testing.T) {
 	}
 	const serial = "emulator-6192"
 	// The listing that came while nothing owned the serial: dropped.
-	a.SyncSerial(DeviceInfo{Serial: serial, State: "device"}, true)
+	a.SyncSerial(android.DeviceInfo{Serial: serial, State: "device"}, true)
 
 	var replays int
 	e.rt.OnAdopt(func() {
@@ -594,7 +596,7 @@ func TestAPKSimBootThatAdoptsReplaysAdbsListing(t *testing.T) {
 		} else {
 			a.proc.mu.Unlock()
 		}
-		a.SyncSerial(DeviceInfo{Serial: serial, State: "device"}, true)
+		a.SyncSerial(android.DeviceInfo{Serial: serial, State: "device"}, true)
 	})
 	booted := make(chan error, 1)
 	go func() { booted <- a.Boot(context.Background()) }()

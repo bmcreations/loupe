@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/bmcreations/loupe/internal/target/android"
+	"github.com/bmcreations/loupe/internal/target/android/apksim"
 )
 
 // pauseCheckEvery is how often idle emulators are looked for. It adds at
@@ -71,7 +72,7 @@ func (m *Manager) WakeEmulator(ctx context.Context, id string) {
 	switch e := t.(type) {
 	case *android.Emulator:
 		_ = e.Resume(ctx)
-	case *android.APKSim:
+	case *apksim.Target:
 		e.MarkUsed()
 	}
 }
@@ -251,7 +252,7 @@ type idleSim interface {
 	IdleFor(now time.Time) time.Duration
 }
 
-var _ idleSim = (*android.APKSim)(nil)
+var _ idleSim = (*apksim.Target)(nil)
 
 // stopIdle shuts down one idle emulator or apksim simulator. It claims the target as a picker
 // Shut Down does, so the two cannot stop it at once, and arms the reopen

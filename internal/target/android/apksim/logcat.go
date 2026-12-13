@@ -1,4 +1,4 @@
-package android
+package apksim
 
 import (
 	"bufio"
@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/bmcreations/loupe/internal/target"
+	"github.com/bmcreations/loupe/internal/target/android"
 	"github.com/bmcreations/loupe/internal/target/ios"
 )
 
@@ -35,7 +36,7 @@ const apksimLogBufferLines = 20000
 //
 // Only the line count goes into the command. A tag or text filter is applied
 // here, to the whole buffer, so the count is of lines the filter kept.
-func (a *APKSim) logcat(ctx context.Context, q target.LogcatQuery) (*target.Logcat, error) {
+func (a *Target) logcat(ctx context.Context, q target.LogcatQuery) (*target.Logcat, error) {
 	switch {
 	case q.Format != "":
 		return nil, fmt.Errorf("%w: logcat has no %s format", ios.ErrLogQueryUnsupported, q.Format)
@@ -45,7 +46,7 @@ func (a *APKSim) logcat(ctx context.Context, q target.LogcatQuery) (*target.Logc
 		return nil, fmt.Errorf("%w: an apksim simulator's log is its one app process's; narrow it by tag or text", ios.ErrLogQueryUnsupported)
 	}
 	if a.proc.Status().State != "running" {
-		return nil, fmt.Errorf("%w: %s", ErrApksimNotRunning, a.name)
+		return nil, fmt.Errorf("%w: %s", ErrNotRunning, a.name)
 	}
 	whole := q.Lines <= 0 || q.Filtered() || !q.Since.IsZero()
 	n := q.Lines
@@ -59,7 +60,7 @@ func (a *APKSim) logcat(ctx context.Context, q target.LogcatQuery) (*target.Logc
 	if !q.Since.IsZero() {
 		raw = apksimLogSince(raw, q.Since, time.Now())
 	}
-	log := target.FilterLog(io.NopCloser(bytes.NewReader(raw)), target.NewLogFilter(q, parseThreadtime))
+	log := target.FilterLog(io.NopCloser(bytes.NewReader(raw)), target.NewLogFilter(q, android.ParseThreadtime))
 	if whole && q.Lines > 0 {
 		lines, err := target.LastLines(log, q.Lines)
 		if err != nil {

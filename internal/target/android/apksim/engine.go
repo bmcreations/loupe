@@ -1,4 +1,4 @@
-package android
+package apksim
 
 import (
 	"context"
@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/bmcreations/loupe/internal/target"
+	"github.com/bmcreations/loupe/internal/target/android"
 )
 
 // apksimEngineName is the binary adbd starts for a simulator's first app. It
@@ -50,7 +51,7 @@ func apksimEngineOf(args []string, config string) bool {
 // engineConfig is the --config this simulator's engine runs with: the launcher
 // file the CLI writes in the simulator's sandbox. No other simulator, and no
 // other store's simulator of the same name, has this path.
-func (p *ApksimProcess) engineConfig() string {
+func (p *Process) engineConfig() string {
 	return filepath.Join(p.rt.cfg.Store.SandboxDir(p.name), "launcher.conf")
 }
 
@@ -61,7 +62,7 @@ type apksimEngineScan struct {
 	adbd bool         // an adbd of this simulator runs
 }
 
-func (p *ApksimProcess) scanEngines() (apksimEngineScan, error) {
+func (p *Process) scanEngines() (apksimEngineScan, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	ps, err := apksimProcesses(ctx)
@@ -71,7 +72,7 @@ func (p *ApksimProcess) scanEngines() (apksimEngineScan, error) {
 	scan := apksimEngineScan{all: map[int]bool{}}
 	config, instance, cli := p.engineConfig(), InstanceName(p.name), p.rt.cfg.CLI()
 	for _, pr := range ps {
-		inst, _, adbd := droidsimAdbd(pr.args, cli)
+		inst, _, adbd := android.DroidsimAdbd(pr.args, cli)
 		switch {
 		case apksimEngineOf(pr.args, config):
 			scan.own = append(scan.own, pr.pid)
@@ -89,7 +90,7 @@ func (p *ApksimProcess) scanEngines() (apksimEngineScan, error) {
 // simulator's run, and records the pids for the reap that follows. teardown
 // reaps the engine before it clears the run, so an engine listed while the run
 // is published belongs to that run and not to a later boot.
-func (p *ApksimProcess) signalEngine(run *apksimRun, sig syscall.Signal) {
+func (p *Process) signalEngine(run *apksimRun, sig syscall.Signal) {
 	scan, err := p.scanEngines()
 	if err != nil || p.current() != run {
 		return
@@ -111,7 +112,7 @@ func (p *ApksimProcess) signalEngine(run *apksimRun, sig syscall.Signal) {
 //
 // The caller holds opMu or has the run still published, so no boot of this
 // simulator can start an engine while it runs.
-func (p *ApksimProcess) reapEngine(termBy time.Time, run *apksimRun) error {
+func (p *Process) reapEngine(termBy time.Time, run *apksimRun) error {
 	seen := map[int]bool{}
 	killed := false
 	var giveUp time.Time
@@ -160,7 +161,7 @@ func (p *ApksimProcess) reapEngine(termBy time.Time, run *apksimRun) error {
 // reapOrphan stops an engine whose adbd is gone, which nothing else finds:
 // adoption looks for adbd. An engine behind a running adbd that loupe has not
 // adopted is left alone.
-func (p *ApksimProcess) reapOrphan() error {
+func (p *Process) reapOrphan() error {
 	scan, err := p.scanEngines()
 	if err != nil {
 		return err

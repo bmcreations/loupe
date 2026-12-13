@@ -199,12 +199,12 @@ func PatchAVDConfig(dir string, set [][2]string) error {
 			lines = append(lines, kv[0]+"="+kv[1])
 		}
 	}
-	return writeFileAtomic(path, []byte(strings.Join(lines, "\n")+"\n"))
+	return WriteFileAtomic(path, []byte(strings.Join(lines, "\n")+"\n"))
 }
 
-// writeFileAtomic writes a temp file beside path, syncs it and renames it over
+// WriteFileAtomic writes a temp file beside path, syncs it and renames it over
 // path, so a reader (or a crash) sees the old file or the new one, never half.
-func writeFileAtomic(path string, data []byte) error {
+func WriteFileAtomic(path string, data []byte) error {
 	f, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp*")
 	if err != nil {
 		return err

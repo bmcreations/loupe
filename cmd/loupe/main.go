@@ -31,6 +31,7 @@ import (
 	"github.com/bmcreations/loupe/internal/target/ios"
 
 	"github.com/bmcreations/loupe/internal/target/android"
+	"github.com/bmcreations/loupe/internal/target/android/apksim"
 
 	"github.com/bmcreations/loupe/internal/awake"
 	"github.com/bmcreations/loupe/internal/clipshare"
@@ -773,13 +774,13 @@ func main() {
 	// command. Turning the setting on lists them and adopts engines a
 	// previous loupe left running; the config apply func below passes every
 	// change on.
-	if apksimStore, err := android.DefaultApksimStore(); err != nil {
+	if apksimStore, err := apksim.DefaultStore(); err != nil {
 		fmt.Fprintf(os.Stderr, "warning: apksim off, no place for its files: %v\n", err)
 		androidTools.SetAPKSim(*apksimFlag)
 	} else {
-		apksimRT := android.NewApksimRuntime(android.ApksimRuntimeConfig{
+		apksimRT := apksim.NewRuntime(apksim.RuntimeConfig{
 			Store:   apksimStore,
-			Video:   android.NewApksimVideo(),
+			Video:   apksim.NewVideo(),
 			CLI:     findCLI,
 			PackDir: androidTools.APKSimPackDir,
 			ADB:     adb,

@@ -20,18 +20,18 @@ func (t *Device) Uninstall(ctx context.Context, pkg string) (*target.InstallResu
 
 // uninstallAndroid is Uninstall over a shellFunc, so it can be tested without
 // a device. pkg reaches the device's shell only after its pattern check and
-// through shellQuote, as launchAndroid's does.
+// through ShellQuote, as launchAndroid's does.
 func uninstallAndroid(ctx context.Context, sh shellFunc, pkg string) (*target.InstallResult, error) {
 	if !ValidPackageName(pkg) {
 		return nil, fmt.Errorf("%w: %q is not a package name", target.ErrBadLaunchName, pkg)
 	}
-	out, err := sh(ctx, "pm", "uninstall", shellQuote(pkg))
+	out, err := sh(ctx, "pm", "uninstall", ShellQuote(pkg))
 	out = strings.TrimSpace(out)
 	if m := installFailureRE.FindStringSubmatch(out); m != nil {
 		// A package that is not there fails the same way as one that could
 		// not be removed, so tell them apart only after a Failure line, and
 		// only when the shell answered: a dropped adb must not read as 404.
-		if pathOut, pathErr := sh(ctx, "pm", "path", shellQuote(pkg)); pathErr == nil && !strings.Contains(pathOut, "package:") {
+		if pathOut, pathErr := sh(ctx, "pm", "path", ShellQuote(pkg)); pathErr == nil && !strings.Contains(pathOut, "package:") {
 			return nil, fmt.Errorf("%w: %s", target.ErrAppNotInstalled, pkg)
 		}
 		return nil, &target.InstallError{Code: m[1], Reason: strings.TrimSpace(m[2]), Output: out}
