@@ -1010,3 +1010,48 @@ func TestAPKSimHungHelpDoesNotBlockOthers(t *testing.T) {
 		t.Error("not offered once the help answered")
 	}
 }
+
+// A caller that asked while the help was being read got "not supported" and
+// would not ask again, so the probe calls Changed once it has an answer: the
+// first row scan that lost the race to a GET then lists the rows.
+func TestAPKSimPendingProbeCallsChangedWhenAnswered(t *testing.T) {
+	e := toolsWithVersions(t)
+	var changed atomic.Int32
+	e.tools.cfg.Changed = func() { changed.Add(1) }
+	started, release := make(chan struct{}), make(chan struct{})
+	e.tools.runEnv = func(ctx context.Context, cli string, env []string, args ...string) ([]byte, []byte, error) {
+		close(started)
+		<-release
+		return []byte(helpWithAPKSim), nil, nil
+	}
+	e.tools.SetAPKSim(true)
+	probed := make(chan struct{})
+	go func() { defer close(probed); _ = androidStatus(t, e.s) }()
+	<-started
+	if offered, known := e.tools.APKSimSupport(); offered || known {
+		t.Errorf("APKSimSupport during the probe = %v, %v; want false, false", offered, known)
+	}
+	close(release)
+	<-probed
+	waitFor(t, func() bool { return changed.Load() == 1 })
+	if offered, known := e.tools.APKSimSupport(); !offered || !known {
+		t.Errorf("APKSimSupport after the answer = %v, %v; want true, true", offered, known)
+	}
+}
+
+// Nobody asked while the probe ran, so the answer changes nothing anyone
+// acted on and Changed is not called.
+func TestAPKSimProbeWithoutWaitersDoesNotCallChanged(t *testing.T) {
+	e := toolsWithVersions(t)
+	e.help = helpWithAPKSim
+	var changed atomic.Int32
+	e.tools.cfg.Changed = func() { changed.Add(1) }
+	e.tools.SetAPKSim(true)
+	if !e.tools.APKSimOffered() {
+		t.Fatal("not offered")
+	}
+	time.Sleep(20 * time.Millisecond)
+	if n := changed.Load(); n != 0 {
+		t.Errorf("Changed ran %d times", n)
+	}
+}

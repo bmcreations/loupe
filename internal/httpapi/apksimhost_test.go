@@ -359,3 +359,45 @@ func TestAPKSimSettingChecksTheVideoFiles(t *testing.T) {
 		t.Fatalf("encoder restored: limitations = %q, want no %s", got, android.LimitNoVideo)
 	}
 }
+
+// A rescan that finds the CLI no longer supports apksim, after a downgrade,
+// unlists the rows and refuses boots, as turning the setting off does.
+// Support coming back lists them again.
+func TestAPKSimDowngradeUnlistsRows(t *testing.T) {
+	e := newAPKSimHostEnv(t, "a")
+	e.s.SetAPKSim(true)
+	if got := e.ids(); !slices.Equal(got, []string{"apksim:a"}) {
+		t.Fatalf("on: rows = %q", got)
+	}
+	if _, _, err := e.s.claims.take("apksim:a", "claude", "s1", ""); err != nil {
+		t.Fatal(err)
+	}
+	e.offered.Store(false)
+	e.s.SyncAPKSim()
+	if got := e.ids(); len(got) != 0 {
+		t.Errorf("after the downgrade: rows = %q", got)
+	}
+	if e.s.claims.has("apksim:a") {
+		t.Error("the claim survived the downgrade")
+	}
+	if err := e.s.apksim.rt.Process("a").Boot(t.Context()); err != android.ErrApksimOff {
+		t.Errorf("boot after the downgrade = %v, want ErrApksimOff", err)
+	}
+	e.offered.Store(true)
+	e.s.SyncAPKSim()
+	if got := e.ids(); !slices.Equal(got, []string{"apksim:a"}) {
+		t.Errorf("support back: rows = %q", got)
+	}
+}
+
+// While support is not known yet, a probe running or an install in
+// progress, a rescan leaves the rows as they are.
+func TestAPKSimUnknownSupportKeepsRows(t *testing.T) {
+	e := newAPKSimHostEnv(t, "a")
+	e.s.SetAPKSim(true)
+	e.s.apksim.support = func() (bool, bool) { return false, false }
+	e.s.SyncAPKSim()
+	if got := e.ids(); !slices.Equal(got, []string{"apksim:a"}) {
+		t.Errorf("support unknown: rows = %q, want them kept", got)
+	}
+}

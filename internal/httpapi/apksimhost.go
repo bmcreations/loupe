@@ -32,6 +32,10 @@ type APKSimHost struct {
 	// offered is AndroidTools.APKSimOffered: the setting is on and the CLI
 	// has the apksim command.
 	offered func() bool
+	// support is offered and whether that answer is known: AndroidTools'
+	// APKSimSupport once SetAPKSimHost wires it, otherwise offered, always
+	// known. Rows are unlisted only on a known "not offered".
+	support func() (offered, known bool)
 	// packDir is the installed engine pack, "" while it is not on disk.
 	packDir func() string
 	// adopt picks up engines a previous loupe started. Tests replace it.
@@ -51,6 +55,9 @@ type APKSimHost struct {
 	on bool
 	// adopted is true once this run of the setting has adopted engines.
 	adopted bool
+	// live is true while the runtime accepts boots for listed rows: from a
+	// listing until the setting goes off or support goes away.
+	live bool
 	// run counts the setting's changes to on, so a files check knows whether
 	// the run it started for is still the current one.
 	run uint64
@@ -73,6 +80,7 @@ func NewAPKSimHost(ctx context.Context, rt *android.ApksimRuntime, offered func(
 		rt:      rt,
 		ctx:     ctx,
 		offered: offered,
+		support: func() (bool, bool) { return offered(), true },
 		packDir: packDir,
 		adopt:   rt.AdoptAll,
 		spawn:   func(f func()) { go f() },
@@ -87,8 +95,13 @@ func (h *APKSimHost) OnAdopt(f func()) { h.onAdopt = f }
 
 // SetAPKSimHost enables apksim rows and the apksim platform. Call SetAPKSim
 // after to apply the setting.
+// With AndroidTools set, rows follow its APKSimSupport, which knows when an
+// answer is still pending; call SetAndroidTools first.
 func (s *Server) SetAPKSimHost(h *APKSimHost) {
 	s.apksim = h
+	if s.android != nil {
+		h.support = s.android.APKSimSupport
+	}
 	s.mgr.SetAPKSimRescan(func(string) bool { return s.syncAPKSim() })
 }
 
@@ -123,10 +136,17 @@ func (s *Server) SetAPKSim(on bool) {
 	if !was {
 		return
 	}
+	s.unlistAPKSim(h, "the setting went off")
+}
+
+// unlistAPKSim refuses new boots, unlists every apksim row, a claimed or
+// booting one included, releases their claims, and stops the simulators in
+// the background. Call with h.mu held.
+func (s *Server) unlistAPKSim(h *APKSimHost, why string) {
 	// Refuse new boots first, so a request that resolved its target before
 	// the unlist cannot start one after the stop.
 	h.rt.SetEnabled(false)
-	h.adopted = false
+	h.adopted, h.live = false, false
 	for _, id := range s.mgr.APKSimIDs() {
 		s.mgr.UnregisterAs(id, "deleted")
 		s.claims.drop(id, "deleted")
@@ -137,18 +157,20 @@ func (s *Server) SetAPKSim(on bool) {
 	h.spawn(func() {
 		defer close(done)
 		if err := h.rt.StopAll(h.ctx); err != nil {
-			log.Printf("apksim: stop after the setting went off: %v", err)
+			log.Printf("apksim: stop after %s: %v", why, err)
 		}
 	})
 }
 
 // SyncAPKSim lists any apksim simulator not yet a row, for after an install
-// or an upgrade of the CLI. It never unlists one: only the setting does.
+// or an upgrade of the CLI. A CLI known not to support apksim, after a
+// downgrade, unlists them all and stops them, as the setting going off does.
 func (s *Server) SyncAPKSim() { s.syncAPKSim() }
 
 // syncAPKSim registers a row per simulator file while the setting is on and
 // apksim is offered, then adopts engines a previous loupe started, once per
-// run of the setting. It reports whether it registered a row.
+// run of the setting. A known "not offered" unlists the rows; an unknown one
+// leaves them as they are. It reports whether it registered a row.
 func (s *Server) syncAPKSim() bool {
 	h := s.apksim
 	if h == nil {
@@ -172,10 +194,15 @@ func (s *Server) syncAPKSim() bool {
 		<-h.stopping
 		h.stopping = nil
 	}
-	h.rt.SetEnabled(true)
-	if !h.offered() {
+	offered, known := h.support()
+	if !offered {
+		if known && (h.live || len(s.mgr.APKSimIDs()) > 0) {
+			s.unlistAPKSim(h, "the android CLI dropped apksim")
+		}
 		return false
 	}
+	h.rt.SetEnabled(true)
+	h.live = true
 	scannedAt := time.Now()
 	sims, err := h.rt.Store().List()
 	if err != nil {

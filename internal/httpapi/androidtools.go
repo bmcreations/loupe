@@ -63,8 +63,9 @@ type AndroidToolsConfig struct {
 	// version. Nil or "" means ~/.android/cli/packs.
 	PacksDir func() string
 	// Changed, if set, runs after every install or upgrade ends, once the
-	// slot is free, so whatever depends on the CLI can look again. It must
-	// not block.
+	// slot is free, so whatever depends on the CLI can look again. It also
+	// runs when an apksim support answer a caller was told is not known yet
+	// comes in. It must not block.
 	Changed func()
 	Trace   func(map[string]any)
 }
@@ -265,11 +266,15 @@ const apksimEnv = "ANDROID_CLI_APKSIM=1"
 
 // apksimEntry is what one build's help said. answered is false for a probe that
 // gave no help, such as a CLI's first-ever run, left alone until retry;
-// probing is true while one runs.
+// probing is true while one runs. asked is true once a caller was told the
+// answer is not known yet, so the answer, when it comes, calls Changed;
+// rechecking is true once a probe that gave no help has scheduled the one
+// Changed that asks again after retry.
 type apksimEntry struct {
 	answered, supported bool
 	retry               time.Time
 	probing             bool
+	asked, rechecking   bool
 }
 
 // apksimSupported reports whether the CLI at bin lists an apksim command in
@@ -279,9 +284,17 @@ type apksimEntry struct {
 // after an install or an upgrade. Like probeVersion, a probe that gave nothing
 // waits versionRetry, and one already running is not waited for.
 func (t *AndroidTools) apksimSupported(bin string) bool {
+	supported, _ := t.apksimSupport(bin)
+	return supported
+}
+
+// apksimSupport is apksimSupported, and whether the answer is known: false
+// while a probe runs, or after one that gave no help until it is retried.
+// A caller told "not known" hears from Changed once the answer is.
+func (t *AndroidTools) apksimSupport(bin string) (supported, known bool) {
 	fi, err := os.Stat(bin)
 	if err != nil {
-		return false
+		return false, true
 	}
 	key := versionKey{bin, fi.ModTime(), fi.Size()}
 	t.vmu.Lock()
@@ -290,9 +303,12 @@ func (t *AndroidTools) apksimSupported(bin string) bool {
 	}
 	e := t.apksimHelp[key]
 	if e != nil && (e.answered || e.probing || time.Now().Before(e.retry)) {
-		ok := e.answered && e.supported
+		ok, known := e.answered && e.supported, e.answered
+		if !known {
+			e.asked = true
+		}
 		t.vmu.Unlock()
-		return ok
+		return ok, known
 	}
 	if e == nil {
 		e = &apksimEntry{}
@@ -308,8 +324,23 @@ func (t *AndroidTools) apksimSupported(bin string) bool {
 
 	t.vmu.Lock()
 	e.answered, e.supported, e.probing, e.retry = answered, supported, false, time.Now().Add(versionRetry)
+	// This caller is told "not known" too when the help said nothing.
+	notify := answered && e.asked
+	recheck := !answered && !e.rechecking
+	if !answered {
+		e.asked = true
+		e.rechecking = true
+	}
 	t.vmu.Unlock()
-	return supported
+	if changed := t.cfg.Changed; changed != nil {
+		if notify {
+			changed()
+		}
+		if recheck {
+			time.AfterFunc(versionRetry, changed)
+		}
+	}
+	return supported, answered
 }
 
 // SetAPKSim sets whether the apksim setting is on. It applies at once.
@@ -320,14 +351,29 @@ func (t *AndroidTools) SetAPKSim(on bool) { t.apksim.Store(on) }
 // manager and the device creator ask this; with the setting on and no support,
 // they offer nothing, and Settings says why.
 func (t *AndroidTools) APKSimOffered() bool {
+	offered, _ := t.APKSimSupport()
+	return offered
+}
+
+// APKSimSupport is APKSimOffered, and whether that answer is known. It is not
+// known while an install runs, while the CLI's help is being read, or after a
+// help that said nothing until it is read again; each of those calls Changed
+// when it ends. Rows are unlisted only on a known "not offered".
+func (t *AndroidTools) APKSimSupport() (offered, known bool) {
 	if t == nil || !t.apksim.Load() {
-		return false
+		return false, true
 	}
 	t.mu.Lock()
 	installing := t.step != ""
 	t.mu.Unlock()
+	if installing {
+		return false, false
+	}
 	cli := t.findCLI()
-	return cli != "" && !installing && t.apksimSupported(cli)
+	if cli == "" {
+		return false, true
+	}
+	return t.apksimSupport(cli)
 }
 
 // apksimPackInstalled is whether <packs>/<cliVersion>/apksim exists. The pack
