@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
-	"os/exec"
 	"path"
 	"path/filepath"
 	"strings"
@@ -45,7 +44,7 @@ func (s *Simulator) OpenDeviceFile(ctx context.Context, bundle, rel string) (*ta
 	if err := checkContainerPull(bundle, rel); err != nil {
 		return nil, err
 	}
-	cmd := exec.CommandContext(ctx, "xcrun", "simctl", "get_app_container", s.UDID(), bundle, "data")
+	cmd := simctlCmd(ctx, s.UDID(), "get_app_container", s.UDID(), bundle, "data")
 	out, err := cmd.Output()
 	if err != nil {
 		if appContainerMissing(err) && ctx.Err() == nil {

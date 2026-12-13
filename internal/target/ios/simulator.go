@@ -42,7 +42,7 @@ func (s SimInfo) Booted() bool { return s.State == "Booted" }
 // been run against an iPhone and nothing else, and a watch or a TV has no
 // touch screen for the rest of the viewer to drive.
 func ListSimulators(ctx context.Context) ([]SimInfo, error) {
-	out, err := exec.CommandContext(ctx, "xcrun", "simctl", "list", "-j", "devices", "available").Output()
+	out, err := simctlList(ctx, "-j", "devices", "available")
 	if err != nil {
 		return nil, fmt.Errorf("simctl list: %w%s", err, exitStderr(err))
 	}
@@ -434,7 +434,7 @@ func (s *Simulator) ensureBooted(ctx context.Context) error {
 		s.slimWanted, s.slimRec = s.prepareSlim()
 		// "Unable to boot device in current state: Booted" is the listing being
 		// stale, not a failure; bootstatus below settles it either way.
-		if out, err := simctl(ctx, "boot", udid); err != nil &&
+		if out, err := simctlOn(ctx, udid, "boot", udid); err != nil &&
 			!strings.Contains(string(out), "current state: Booted") {
 			return s.bootFailed(ctx, began, fmt.Errorf("boot %s: %v: %s", s.Label(), err, strings.TrimSpace(string(out))))
 		}
@@ -443,7 +443,7 @@ func (s *Simulator) ensureBooted(ctx context.Context) error {
 	}
 	// -b boots it if needed and returns once SpringBoard is up, which is
 	// when the framebuffer shows the home screen rather than a boot logo.
-	if out, err := simctl(ctx, "bootstatus", udid, "-b"); err != nil {
+	if out, err := simctlOn(ctx, udid, "bootstatus", udid, "-b"); err != nil {
 		return s.bootFailed(ctx, began, fmt.Errorf("wait for %s to boot: %v: %s", s.Label(), err, strings.TrimSpace(string(out))))
 	}
 	s.boot.finish()
