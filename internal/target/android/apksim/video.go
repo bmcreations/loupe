@@ -637,6 +637,12 @@ type StreamConfig struct {
 	// BeforeStart runs once the ring holds a frame, before the stream helper
 	// starts, for the real-frame check. Nil skips it.
 	BeforeStart func(context.Context)
+	// BeforeAttach does BeforeStart's job for a stream that opened idle: it
+	// runs once the ring holds a frame, before the helper opens the ring, on
+	// a goroutine of the stream's own. OpenStream's caller has returned by
+	// then, so it takes whatever lock BeforeStart relies on that caller to
+	// hold. Nil skips it.
+	BeforeAttach func(context.Context)
 }
 
 // VideoStream is a simulator's H.264 picture from loupe-apksim-enc.
@@ -665,6 +671,14 @@ type VideoStream struct {
 	closeOnce sync.Once
 	closing   atomic.Bool
 	quit      chan struct{} // closed by Close, so a blocked send gives up
+
+	// idle says the stream opened before the ring held a frame: the helper
+	// sends a black picture of the profile's size until attached is set and
+	// 0x82 tells it to open the ring. attached is set under inMu, before the
+	// write, so a helper started after it opens the ring at once.
+	idle       bool
+	attached   atomic.Bool
+	stopAttach context.CancelFunc // ends the attach goroutine; nil when not idle
 }
 
 type apksimHelper struct {
@@ -690,6 +704,12 @@ type apksimHelper struct {
 // ErrNotRunning. A failure turns video off for the pack, and a failure
 // another check caches meanwhile ends the wait. producer_gone wraps
 // ErrNotRunning.
+//
+// A helper with the idle capability does not make Open wait for that: unless
+// the first answer is already a frame or a failure, the stream opens at once
+// on a black picture of the profile's size, and the same wait runs behind it
+// (openIdle). The engine starts with the first app, so a simulator with none
+// would otherwise keep Open waiting until its caller gave up.
 func (v *Video) OpenStream(ctx context.Context, cfg StreamConfig, opts target.Options) (*VideoStream, error) {
 	v.ensureChecked(ctx)
 	if why := v.NoVideo(cfg.PackDir); why != "" {
@@ -701,64 +721,7 @@ func (v *Video) OpenStream(ctx context.Context, cfg StreamConfig, opts target.Op
 	if engineUp == nil {
 		engineUp = func() time.Time { return opened }
 	}
-	wait := apksimNoRingWait(engineUp(), opened)
-	ringSeen := false
-	var empty Health // the last no_frames answer, for apksimFormatRose
-ask:
-	for {
-		fg := cfg.Foreground != nil && cfg.Foreground()
-		asked := time.Now()
-		h, err := apksimHealth(ctx, enc, cfg.Dir, wait)
-		if err != nil {
-			return nil, err
-		}
-		engineAt := engineUp()
-		verdict, why := apksimJudge(h, cfg.Profile, engineAt, time.Now(), ringSeen)
-		switch verdict {
-		case apksimFrame:
-			break ask
-		case apksimFail:
-			v.MarkNoVideo(cfg.PackDir, why)
-			return nil, apksimNoVideoErr(cfg.PackDir, why)
-		case apksimGone:
-			return nil, fmt.Errorf("%w: %s", ErrNotRunning, why)
-		case apksimUnknown:
-			return nil, errors.New(why)
-		case apksimEmpty:
-			if apksimFormatRose(empty, h) && cfg.Foreground != nil && cfg.Foreground() {
-				why := fmt.Sprintf("real frame check: texture updates in an unsupported format rose from %d to %d with no frame published", empty.IgnoredFormat, h.IgnoredFormat)
-				v.MarkNoVideo(cfg.PackDir, why)
-				return nil, apksimNoVideoErr(cfg.PackDir, why)
-			}
-			empty = h
-			if fg && wait == apksimHealthWait {
-				why := fmt.Sprintf("no frame in %s with an app in the foreground", apksimHealthWait)
-				v.MarkNoVideo(cfg.PackDir, why)
-				return nil, apksimNoVideoErr(cfg.PackDir, why)
-			}
-			ringSeen = true
-			wait = apksimHealthWait
-		case apksimWait:
-			wait = apksimNoRingWait(engineAt, time.Now())
-		}
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		if why := v.NoVideo(cfg.PackDir); why != "" {
-			return nil, apksimNoVideoErr(cfg.PackDir, why)
-		}
-		if time.Since(asked) < 50*time.Millisecond {
-			sleepCtx(ctx, 100*time.Millisecond)
-		}
-	}
-
-	if cfg.BeforeStart != nil {
-		cfg.BeforeStart(ctx)
-		if why := v.NoVideo(cfg.PackDir); why != "" {
-			return nil, apksimNoVideoErr(cfg.PackDir, why)
-		}
-	}
-
+	w := &apksimFrameWait{v: v, enc: enc, cfg: cfg, engineUp: engineUp, wait: apksimNoRingWait(engineUp(), opened)}
 	s := &VideoStream{
 		v:       v,
 		cfg:     cfg,
@@ -770,6 +733,28 @@ ask:
 		bitRate: opts.BitRate,
 		maxSize: opts.MaxSize,
 	}
+
+	if caps["idle"] {
+		// One look without waiting: a ring that already holds a frame opens
+		// as before. Anything short of a failure opens idle.
+		w.wait = 0
+		frame, err := w.step(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if !frame {
+			return s.openIdle(ctx, w)
+		}
+	} else if err := w.run(ctx); err != nil {
+		return nil, err
+	}
+
+	if cfg.BeforeStart != nil {
+		cfg.BeforeStart(ctx)
+		if why := v.NoVideo(cfg.PackDir); why != "" {
+			return nil, apksimNoVideoErr(cfg.PackDir, why)
+		}
+	}
 	h, hdr, err := s.startHelper(ctx)
 	if err != nil {
 		return nil, err
@@ -778,6 +763,134 @@ ask:
 	s.setMeta(hdr)
 	go s.pump()
 	return s, nil
+}
+
+// openIdle starts the helper with -idle at the profile's size, so the stream
+// has a header and a picture at once, and leaves w to wait for the ring's
+// first frame on the stream's own goroutine. That goroutine runs the checks
+// OpenStream would have run before returning: a check that fails ends the
+// stream with the error OpenStream would have returned, and turns video off
+// for the pack as it would have. On a frame it runs BeforeAttach and sends
+// 0x82, and the helper goes on with the engine's frames in the same stream.
+func (s *VideoStream) openIdle(ctx context.Context, w *apksimFrameWait) (*VideoStream, error) {
+	s.idle = true
+	h, hdr, err := s.startHelper(ctx)
+	if err != nil {
+		return nil, err
+	}
+	s.helper = h
+	s.setMeta(hdr)
+	actx, cancel := context.WithCancel(context.Background())
+	s.stopAttach = cancel
+	go s.pump()
+	go s.attach(actx, w)
+	return s, nil
+}
+
+// attach is openIdle's goroutine.
+func (s *VideoStream) attach(ctx context.Context, w *apksimFrameWait) {
+	err := w.run(ctx)
+	if err == nil && s.cfg.BeforeAttach != nil {
+		s.cfg.BeforeAttach(ctx)
+		if why := s.v.NoVideo(s.cfg.PackDir); why != "" {
+			err = apksimNoVideoErr(s.cfg.PackDir, why)
+		}
+	}
+	if s.closing.Load() || ctx.Err() != nil {
+		return
+	}
+	if err != nil {
+		log.Printf("apksim: idle stream on %s: %v", s.cfg.Dir, err)
+		s.closeWith(err)
+		return
+	}
+	s.inMu.Lock()
+	defer s.inMu.Unlock()
+	if s.closing.Load() {
+		return
+	}
+	s.attached.Store(true)
+	// A helper that has exited is started again by pump, now without -idle.
+	_, _ = s.helper.stdin.Write([]byte{0x82})
+}
+
+// holdsRing reports whether the stream's helper has the ring, or opens it as
+// it starts. An idle stream does not until it attaches, so the real-frame
+// check's -snapshot can take the ring meanwhile.
+func (s *VideoStream) holdsRing() bool { return !s.idle || s.attached.Load() }
+
+// apksimFrameWait is OpenStream's -health loop: it asks until the ring holds
+// a frame of the profile's size, and judges each answer as the load check
+// does (apksimJudge).
+type apksimFrameWait struct {
+	v        *Video
+	enc      string
+	cfg      StreamConfig
+	engineUp func() time.Time
+	wait     time.Duration // the next call's -wait
+	ringSeen bool
+	empty    Health // the last no_frames answer, for apksimFormatRose
+}
+
+// run asks until the ring holds a frame (nil) or the open fails.
+func (w *apksimFrameWait) run(ctx context.Context) error {
+	for {
+		asked := time.Now()
+		frame, err := w.step(ctx)
+		if err != nil || frame {
+			return err
+		}
+		if time.Since(asked) < 50*time.Millisecond {
+			sleepCtx(ctx, 100*time.Millisecond)
+		}
+	}
+}
+
+// step asks -health once. It reports a frame, or an error that ends the wait;
+// neither means ask again.
+func (w *apksimFrameWait) step(ctx context.Context) (bool, error) {
+	cfg := w.cfg
+	fg := cfg.Foreground != nil && cfg.Foreground()
+	h, err := apksimHealth(ctx, w.enc, cfg.Dir, w.wait)
+	if err != nil {
+		return false, err
+	}
+	engineAt := w.engineUp()
+	verdict, why := apksimJudge(h, cfg.Profile, engineAt, time.Now(), w.ringSeen)
+	switch verdict {
+	case apksimFrame:
+		return true, nil
+	case apksimFail:
+		w.v.MarkNoVideo(cfg.PackDir, why)
+		return false, apksimNoVideoErr(cfg.PackDir, why)
+	case apksimGone:
+		return false, fmt.Errorf("%w: %s", ErrNotRunning, why)
+	case apksimUnknown:
+		return false, errors.New(why)
+	case apksimEmpty:
+		if apksimFormatRose(w.empty, h) && cfg.Foreground != nil && cfg.Foreground() {
+			why := fmt.Sprintf("real frame check: texture updates in an unsupported format rose from %d to %d with no frame published", w.empty.IgnoredFormat, h.IgnoredFormat)
+			w.v.MarkNoVideo(cfg.PackDir, why)
+			return false, apksimNoVideoErr(cfg.PackDir, why)
+		}
+		w.empty = h
+		if fg && w.wait == apksimHealthWait {
+			why := fmt.Sprintf("no frame in %s with an app in the foreground", apksimHealthWait)
+			w.v.MarkNoVideo(cfg.PackDir, why)
+			return false, apksimNoVideoErr(cfg.PackDir, why)
+		}
+		w.ringSeen = true
+		w.wait = apksimHealthWait
+	case apksimWait:
+		w.wait = apksimNoRingWait(engineAt, time.Now())
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if why := w.v.NoVideo(cfg.PackDir); why != "" {
+		return false, apksimNoVideoErr(cfg.PackDir, why)
+	}
+	return false, nil
 }
 
 // apksimKeyframeIntervalSec is the simulator stream's keyframe interval,
@@ -798,6 +911,9 @@ func (s *VideoStream) args() []string {
 	}
 	if s.maxSize > 0 {
 		args = append(args, "-maxsize", strconv.Itoa(s.maxSize))
+	}
+	if s.idle && !s.attached.Load() {
+		args = append(args, "-idle", fmt.Sprintf("%dx%d", s.cfg.Profile.Width, s.cfg.Profile.Height))
 	}
 	return args
 }
@@ -1128,6 +1244,9 @@ func (s *VideoStream) closeWith(err error) {
 	}
 	s.closeOnce.Do(func() {
 		s.closing.Store(true)
+		if s.stopAttach != nil {
+			s.stopAttach()
+		}
 		close(s.quit)
 		s.inMu.Lock()
 		h := s.helper

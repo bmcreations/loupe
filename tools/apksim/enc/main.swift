@@ -4,7 +4,7 @@
 // packets of BE64 pts|flags, BE32 size and an Annex B payload, with a config
 // packet (SPS and PPS) ahead of a keyframe whenever they change.
 //
-//   loupe-apksim-enc -ring <dir> [-name s] [-bitrate bps] [-fps n] [-maxsize px] [-keyint s] [-wait ms]
+//   loupe-apksim-enc -ring <dir> [-name s] [-bitrate bps] [-fps n] [-maxsize px] [-keyint s] [-wait ms] [-idle WxH]
 //   loupe-apksim-enc -check
 //   loupe-apksim-enc -health -ring <dir> [-wait ms]
 //   loupe-apksim-enc -snapshot -ring <dir> [-wait ms]
@@ -14,6 +14,14 @@
 // <dir> is the 0700 directory holding the instance's copy of the capture dylib.
 // stdin, as simcap's: EOF stops; byte 17 asks for a keyframe; 0x80 and a BE u32
 // sets the bitrate; 0x81 and a BE u16 sets the longest edge (0 = -maxsize's).
+//
+// -idle WxH starts the stream before there is a ring to read: the header and
+// a black WxH picture go out at once, repeated as a still screen is, and the
+// ring is left alone until stdin sends 0x82. The stream then opens the ring
+// as it would have at start, waiting up to 2 s for it, and goes on with the
+// engine's frames in the same session. Until then nothing holds the ring, so
+// -snapshot can read it. A simulator whose engine starts with its first app
+// shows a screen from the moment a viewer connects.
 //
 // Exit codes: 0 stdin closed or the reader left; 2 usage; 3 no frame in time;
 // 4 no ring, a bad ring, or another encoder on it; 5 the encoder failed; 6 the
@@ -80,6 +88,13 @@ let keyint = int("-keyint", 1, 1...60)
 // The stream waits 10 s by default for its first frame; -health and -snapshot
 // answer at once unless given -wait.
 let waitMs = int("-wait", health || snapshot ? 0 : 10_000, 0...600_000)
+let idleSize: (Int, Int)? = value("-idle").map { s in
+    let p = s.split(separator: "x")
+    guard p.count == 2, let w = Int(p[0]), let h = Int(p[1]), (16...8192).contains(w), (16...8192).contains(h) else {
+        fail(2, "-idle \(s) is not WxH")
+    }
+    return (w, h)
+}
 if !args.isEmpty { fail(2, "unknown argument \(args[0])") }
 
 func ringError(_ err: Int32) -> String {
@@ -97,7 +112,7 @@ func ms(_ ns: UInt64) -> UInt64 { ns / 1_000_000 }
 // MARK: - -caps
 
 if caps {
-    print("bitrate resize check health remove snapshot")
+    print("bitrate resize check health remove snapshot idle")
     exit(0)
 }
 
@@ -193,6 +208,7 @@ final class Control {
     var key = false
     var bitRate: Int?
     var maxSize: Int?
+    var attach = false  // -idle: open the ring now
 }
 let control = Control()
 let skipped = ManagedAtomicCounter()  // engine frames published but never encoded
@@ -227,6 +243,9 @@ func startControl() {
                     let px = Int(q[1]) << 8 | Int(q[2])
                     q.removeFirst(3)
                     control.lock.lock(); control.maxSize = px; control.lock.unlock()
+                } else if op == 0x82 {
+                    q.removeFirst()
+                    control.lock.lock(); control.attach = true; control.lock.unlock()
                 } else {
                     q.removeFirst()
                 }
@@ -324,7 +343,6 @@ if snapshot {
 let enc = Encoder(out: FileHandle.standardOutput, name: name, fps: fps, keyframeSecs: keyint, bitRate: bitRate, maxSize: maxSize)
 startControl()  // after enc: the reader thread logs its counters on EOF
 let start = lapk_now_ns()
-var reader = openRing(until: start + UInt64(waitMs) * 1_000_000)
 var pool: CVPixelBufferPool?
 var poolSize = (0, 0)
 var lastBuffer: CVPixelBuffer?  // the frame last encoded, for a keyframe on a static screen
@@ -352,6 +370,51 @@ func ptsUs(_ ns: UInt64) -> Int64 {
     lastPts = pts
     return pts
 }
+
+// Exit 3 counts from here: the start, or for -idle the 0x82 that opened the ring.
+var frameDeadline = start + UInt64(waitMs) * 1_000_000
+
+if let (iw, ih) = idleSize {
+    // One black buffer, encoded on the still-screen cadence until 0x82. It
+    // goes through the encoder as an engine frame would, so -maxsize, bitrate
+    // and keyframe requests behave the same before and after.
+    guard let idlePool = makePool(iw, ih, kCVPixelFormatType_32BGRA) else { fail(5, "CVPixelBufferPoolCreate \(iw)x\(ih)") }
+    var made: CVPixelBuffer?
+    guard CVPixelBufferPoolCreatePixelBuffer(nil, idlePool, &made) == kCVReturnSuccess, let black = made else {
+        fail(5, "CVPixelBufferPoolCreatePixelBuffer \(iw)x\(ih)")
+    }
+    CVPixelBufferLockBaseAddress(black, [])
+    memset(CVPixelBufferGetBaseAddress(black), 0, CVPixelBufferGetBytesPerRow(black) * ih)
+    CVPixelBufferUnlockBaseAddress(black, [])
+    log("idle \(iw)x\(ih) until 0x82")
+    var lastIdle: UInt64 = 0
+    while true {
+        let now = lapk_now_ns()
+        control.lock.lock()
+        let wantKey = control.key, newRate = control.bitRate, newSize = control.maxSize, attach = control.attach
+        control.key = false; control.bitRate = nil; control.maxSize = nil
+        control.lock.unlock()
+        if let newRate { enc.setBitRate(newRate) }
+        var reencode = false
+        if let newSize, enc.setMaxSize(newSize) { reencode = true }
+        if wantKey { enc.forceKey = true; reencode = true }
+        if attach { break }
+        if lastIdle == 0 || reencode || now &- lastIdle >= idleFloor {
+            enc.encode(black, ptsUs: ptsUs(now))
+            lastIdle = lapk_now_ns()
+        }
+        usleep(5_000)
+    }
+    let now = lapk_now_ns()
+    log("0x82: opening the ring")
+    frameDeadline = now + UInt64(waitMs) * 1_000_000
+    lastFrameAt = now
+    lastReplacedCheck = now
+}
+var reader = openRing(until: idleSize == nil ? frameDeadline : lapk_now_ns() + goneAfter)
+// The first engine frame starts a new picture; for -idle it is the one that
+// replaces black, so it goes out as a keyframe.
+enc.forceKey = true
 
 while true {
     let now = lapk_now_ns()
@@ -402,7 +465,7 @@ while true {
     }
 
     if !gotFirst {
-        if now >= start + UInt64(waitMs) * 1_000_000 {
+        if now >= frameDeadline {
             fail(3, "no frame from the engine within \(waitMs)ms")
         }
     } else if reencode || now &- lastEncode >= idleFloor, let lastBuffer {

@@ -678,12 +678,13 @@ func (p *Process) watchEngine(ctx context.Context, run *apksimRun) {
 }
 
 // checkRealFrame runs the full real-frame check for run's pack while no
-// stream holds the ring, which -snapshot needs to itself. The screenshot
+// stream holds the ring, which -snapshot needs to itself. An idle stream does
+// not hold it until it attaches, which waits for videoMu. The screenshot
 // comes from the engine over run's control connection. Called with videoMu
 // held.
 func (p *Process) checkRealFrame(ctx context.Context, run *apksimRun) {
 	p.mu.Lock()
-	if p.run != run || run.stream != nil || run.ctl == nil {
+	if p.run != run || (run.stream != nil && run.stream.holdsRing()) || run.ctl == nil {
 		p.mu.Unlock()
 		return
 	}
@@ -1101,6 +1102,11 @@ func (p *Process) OpenVideo(ctx context.Context, opts target.Options, foreground
 		Foreground: foreground, OnError: p.setLastError,
 		EngineUp:    func() time.Time { return p.engineUp(run) },
 		BeforeStart: func(ctx context.Context) { p.checkRealFrame(ctx, run) },
+		BeforeAttach: func(ctx context.Context) {
+			p.videoMu.Lock()
+			defer p.videoMu.Unlock()
+			p.checkRealFrame(ctx, run)
+		},
 	}, opts)
 	if err != nil {
 		return nil, err

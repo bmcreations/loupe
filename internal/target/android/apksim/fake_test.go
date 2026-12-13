@@ -51,8 +51,11 @@ import (
 //	LOUPE_APKSIM_FAKE_SNAPSHOT comma list, one per -snapshot call: a fakePNG
 //	                           spec, or exitN; unset, -snapshot exits 4 with
 //	                           no frame
-//	LOUPE_APKSIM_FAKE_CAPS     what -caps prints, for an older helper; unset,
-//	                           every capability loupe needs
+//	LOUPE_APKSIM_FAKE_CAPS     what -caps prints; unset, every capability
+//	                           loupe needs but idle, so a stream opens
+//	                           only on a frame. A helper given -idle WxH
+//	                           sends that size and two frames, then two more
+//	                           on each 0x82, logged as "attach" in enc.log
 //	LOUPE_APKSIM_FAKE_SCREENSHOT a fakePNG spec the engine's `screenshot`
 //	                           answers with
 func TestApksimFakeProcess(t *testing.T) {
@@ -322,6 +325,15 @@ func fakeStream(args []string) int {
 		size = "1080x2400"
 	}
 	w, h := fakeSize(size)
+	idle := ""
+	for i, a := range args {
+		if a == "-idle" && i+1 < len(args) {
+			idle = args[i+1]
+		}
+	}
+	if idle != "" {
+		w, h = fakeSize(idle) // the black picture's size, as the helper sends it
+	}
 	out := bufio.NewWriter(os.Stdout)
 	name := make([]byte, 64)
 	copy(name, "apksim")
@@ -353,6 +365,29 @@ func fakeStream(args []string) int {
 	case "exit6":
 		fmt.Fprintln(os.Stderr, "loupe-apksim-enc: error: producer is gone")
 		return 6
+	}
+	if idle != "" {
+		// Read as the helper does, so 0x82 is seen when it arrives: log it
+		// and send two more frames, as the engine's would follow.
+		var in []byte
+		b := make([]byte, 1)
+		for {
+			if n, err := os.Stdin.Read(b); n == 0 || err != nil {
+				break
+			}
+			in = append(in, b[0])
+			if b[0] == 0x82 {
+				fakeLog("enc.log", "attach")
+				for i := 2; i < 4; i++ {
+					var ph [12]byte
+					binary.BigEndian.PutUint64(ph[0:], uint64(i*1000)|1<<62)
+					binary.BigEndian.PutUint32(ph[8:], 4)
+					os.Stdout.Write(append(ph[:], 0, 0, 0, byte(i)))
+				}
+			}
+		}
+		fakeLog("stdin.log", fmt.Sprintf("%x", in))
+		return 0
 	}
 	in, _ := io.ReadAll(os.Stdin)
 	fakeLog("stdin.log", fmt.Sprintf("%x", in))

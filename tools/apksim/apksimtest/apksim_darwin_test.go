@@ -584,7 +584,7 @@ func TestCheckAndCaps(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, c := range []string{"bitrate", "resize", "check", "health", "remove", "snapshot"} {
+	for _, c := range []string{"bitrate", "resize", "check", "health", "remove", "snapshot", "idle"} {
 		if !strings.Contains(string(out), c) {
 			t.Errorf("-caps %q lacks %s", out, c)
 		}
@@ -942,6 +942,95 @@ func TestStreamControl(t *testing.T) {
 	}
 	if !strings.Contains(e.stderr.String(), "bitrate 4000000bps") {
 		t.Errorf("no bitrate change logged:\n%s", e.stderr.String())
+	}
+}
+
+// TestStreamIdle starts the helper before there is a ring, as Open does for a
+// simulator with no app yet: the header and black frames go out at once,
+// -snapshot can take the ring while the helper is idle, and 0x82 moves the
+// stream to the engine's frames in the same session.
+func TestStreamIdle(t *testing.T) {
+	build(t)
+	dir, dylib := instance(t)
+	e := startEncoder(t, dir, "-idle", "640x1280")
+	time.Sleep(700 * time.Millisecond)
+	cmd, out := engine(t, built.fakeEngine, dylib, 640, 1280, 240, 60, false, 500)
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		h, _ := health(t, dir, 0)
+		if h.State == "frames" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no frame in the ring: %+v", h)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if png, stderr, code := snapshot(t, dir, "-wait", "1000"); code != 0 || len(png) == 0 {
+		t.Errorf("-snapshot while idle: exit %d, %d bytes\n%s", code, len(png), stderr)
+	}
+	if _, err := e.stdin.Write([]byte{0x82}); err != nil {
+		t.Fatal(err)
+	}
+	engineJSON(t, cmd, out)
+	e.stdin.Close()
+	s, code := e.finish(t, 10*time.Second)
+	if code != 0 {
+		t.Errorf("exit %d\n%s", code, e.stderr.String())
+	}
+	if s.header.Codec != "h264" || s.header.Width != 640 || s.header.Height != 1280 {
+		t.Errorf("header %+v", s.header)
+	}
+	checkWire(t, s)
+	var configs int
+	var idle, live int
+	const idleFor = 700 * time.Millisecond // the sleep before the engine starts
+	for _, p := range s.packets {
+		switch {
+		case p.Config:
+			configs++
+		case p.PTS < idleFor-100*time.Millisecond:
+			idle++
+		default:
+			live++
+		}
+	}
+	// Black goes out before the engine starts (every 250 ms once the session
+	// is built); the engine's 240 frames at 60 fps come after 0x82 in the same
+	// session, with one config.
+	if idle < 1 || live < 60 || configs != 1 {
+		t.Errorf("%d idle frames, %d after, %d configs; want at least 1 and 60, and 1\n%s", idle, live, configs, e.stderr.String())
+	}
+	if !strings.Contains(e.stderr.String(), "0x82: opening the ring") {
+		t.Errorf("no attach logged:\n%s", e.stderr.String())
+	}
+	t.Logf("%d idle, %d live; %s", idle, live, strings.TrimSpace(e.stderr.String()))
+}
+
+// TestStreamIdleWithoutEngine: an idle helper with no ring sends black until
+// stdin closes and exits 0, and a bad -idle is a usage error.
+func TestStreamIdleWithoutEngine(t *testing.T) {
+	build(t)
+	dir, _ := instance(t)
+	e := startEncoder(t, dir, "-idle", "1080x2400", "-maxsize", "1280")
+	time.Sleep(time.Second)
+	e.stdin.Close()
+	s, code := e.finish(t, 5*time.Second)
+	if code != 0 {
+		t.Errorf("exit %d\n%s", code, e.stderr.String())
+	}
+	if s.header.Width != 576 || s.header.Height != 1280 {
+		t.Errorf("header %dx%d, want 1080x2400 scaled to 576x1280", s.header.Width, s.header.Height)
+	}
+	checkWire(t, s)
+	if w, h := spsSize(t, s.packets[0]); w != 576 || h != 1280 {
+		t.Errorf("SPS says %dx%d", w, h)
+	}
+	if frames, _, _ := count(s); frames < 3 {
+		t.Errorf("%d frames in a second idle, want the still-screen repeats", frames)
+	}
+	if out, err := exec.Command(built.enc, "-ring", dir, "-idle", "big").CombinedOutput(); err == nil || !strings.Contains(string(out), "-idle big") {
+		t.Errorf("-idle big: %v %s", err, out)
 	}
 }
 
