@@ -513,6 +513,9 @@
         "addr": {
           "type": "string"
         },
+        "apksim": {
+          "type": "boolean"
+        },
         "bitRate": {
           "type": "integer"
         },
@@ -844,6 +847,12 @@
         "adbVersion": {
           "type": "string"
         },
+        "apksimPackInstalled": {
+          "type": "boolean"
+        },
+        "apksimSupported": {
+          "type": "boolean"
+        },
         "canInstall": {
           "type": "boolean"
         },
@@ -874,7 +883,9 @@
         "canInstall",
         "canUpgrade",
         "installing",
-        "adbInstalled"
+        "adbInstalled",
+        "apksimSupported",
+        "apksimPackInstalled"
       ],
       "type": "object"
     },

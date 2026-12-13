@@ -268,6 +268,7 @@ func main() {
 		emuKeepFlag   = flag.Bool("emulator-keep-state", def.EmulatorKeepState, "save an emulator's state into its snapshot before shutting it down, so the next boot resumes it")
 		simSlimFlag   = flag.Bool("simulator-slim", def.SimulatorSlim, "boot simulators with background daemons disabled, which frees most of their memory")
 		shareClipFlag = flag.Bool("shared-clipboard", def.SharedClipboard, "share one clipboard across every open target and this Mac's pasteboard")
+		apksimFlag    = flag.Bool("apksim", def.APKSim, "offer apksim devices, which run one Android app natively on this Mac; needs an android CLI with the apksim command")
 		emuWindowFlag = flag.Bool("emulator-window", def.EmulatorWindow, "open the emulator's window when booting an AVD; off runs it headless with no audio")
 		tracePath     = flag.String("trace", "", "write a JSON-lines trace of per-second stream metrics to this file")
 		t3Projects    = flag.String("t3-projects", "", "comma-separated T3 Code project paths whose threads a flag can be sent to")
@@ -333,6 +334,9 @@ func main() {
 	}
 	if !pinned["sharedClipboard"] {
 		*shareClipFlag = cfg.SharedClipboard
+	}
+	if !pinned["apksim"] {
+		*apksimFlag = cfg.APKSim
 	}
 	if !pinned["emulatorPauseSec"] {
 		*emuPauseSec = cfg.EmulatorPauseSec
@@ -661,6 +665,7 @@ func main() {
 		EmulatorKeepState:   *emuKeepFlag,
 		SimulatorSlim:       *simSlimFlag,
 		SharedClipboard:     *shareClipFlag,
+		APKSim:              *apksimFlag,
 		TLSCert:             *tlsCert,
 		TLSKey:              *tlsKey,
 		TracePath:           *tracePath,
@@ -752,6 +757,11 @@ func main() {
 		Trace:        tracer.Record,
 	})
 	api.SetAndroidTools(androidTools)
+	// The apksim hook. Listing the apksim rows and offering the platform in
+	// the New Device sheet are not wired yet; when they are, they ask
+	// androidTools.APKSimOffered(), and the config apply func below is where
+	// a change to the setting reaches it.
+	androidTools.SetAPKSim(*apksimFlag)
 	// Firebase remote devices, reserved through the same CLI. Independent of
 	// where AVDs live. Whatever a previous run left reserved is released now.
 	// The CLI is looked up per call: one installed later needs no restart.
@@ -823,6 +833,7 @@ func main() {
 		emuWindow.Store(c.EmulatorWindow)
 		emuKeep.Store(c.EmulatorKeepState)
 		mgr.SetSimulatorSlim(c.SimulatorSlim)
+		androidTools.SetAPKSim(c.APKSim)
 		share.SetEnabled(c.SharedClipboard)
 		mgr.SetEmulatorPause(time.Duration(c.EmulatorPauseSec) * time.Second)
 		mgr.SetEmulatorShutdown(time.Duration(c.EmulatorShutdownSec) * time.Second)

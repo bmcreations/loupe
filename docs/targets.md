@@ -213,6 +213,15 @@ Firebase account.
   `step` (`cli`, then `platform-tools`), and `error` from the last install or
   upgrade. Both versions are left out when unknown, and while an install or
   upgrade runs.
+- `apksimSupported` is true when the installed CLI has the `apksim` command,
+  which it lists in `android --help` only when `ANDROID_CLI_APKSIM=1` is set.
+  It is asked once per file, like the versions: again when the file's size or
+  modification time changes, and not repeated for 30s after an answer that
+  never came. A CLI without the command answers false and is not asked again.
+  `apksimPackInstalled` is true when `~/.android/cli/packs/<cli version>/apksim/`
+  exists. The pack is a separate download of about 277 MB, so it can be absent
+  with the command present. Both are false with no CLI. The `apksim` setting
+  decides whether anything is offered; it also needs `apksimSupported`.
 - `POST` installs whatever is missing in the background and answers 202, or
   200 when nothing is. A missing CLI that this server cannot install is 501.
 - The CLI comes from Homebrew's `android-cli` cask when brew is installed, else
