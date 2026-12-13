@@ -29,6 +29,9 @@ const (
 	// local, so it has no adb serial and no simctl UDID. Package revyl holds
 	// the target.
 	KindRevyl Kind = "revyl"
+	// KindAPKSim is an apksim simulator: Android 17 run by Google's apksim
+	// engine as a host process, with no VM. Its id is apksim:<name>.
+	KindAPKSim Kind = "apksim"
 )
 
 // AcceptsInput reports whether a stream of this kind can take touch and key

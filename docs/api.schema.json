@@ -7303,6 +7303,9 @@
         "elapsedMs": {
           "type": "integer"
         },
+        "lastError": {
+          "type": "string"
+        },
         "logPath": {
           "type": "string"
         },
@@ -7316,6 +7319,9 @@
           "type": "string"
         },
         "simState": {
+          "type": "string"
+        },
+        "stage": {
           "type": "string"
         },
         "state": {
