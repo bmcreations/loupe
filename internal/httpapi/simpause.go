@@ -64,10 +64,6 @@ var (
 // an Android stop never delays it.
 var simHoldStampEvery = 10 * time.Second
 
-// simPassBudget bounds one whole pass, sweep, freezes and shutdowns
-// together. What it cuts short waits for the next pass.
-const simPassBudget = deviceLifeTimeout
-
 // WatchIdleSimulators stamps held simulators and runs the idle pass until
 // ctx ends. main starts it only where simulators are discovered.
 func (m *Manager) WatchIdleSimulators(ctx context.Context) {
@@ -134,15 +130,16 @@ func (m *Manager) simStillIdle(id string, ownStop bool) bool {
 	return !(ok && ended.pending) && !m.lifeBusy[id]
 }
 
-// pauseIdleSimulators is one pass over simulators, inside simPassBudget. It
-// stamps held ones first. A simulator is frozen or shut down only when it
-// is not held and has no shutdown or boot running here; the rest of the
-// rules (booted slim by loupe, no call or log follow in flight, no
-// Simulator.app, no Device Hub) are checked under the simulator's lock.
+// pauseIdleSimulators is one pass over simulators. It stamps held ones
+// first. A simulator is frozen or shut down only when it is not held and has
+// no shutdown or boot running here; the rest of the rules (booted slim by
+// loupe, no call or log follow in flight, no Simulator.app, no Device Hub)
+// are checked under the simulator's lock. The sweep and every freeze share
+// one pauseBudget, as an emulator pass's pauses do, and what it cuts short
+// waits for the next pass. Shutdowns run after it, each under its own
+// deviceLifeTimeout, as stopIdle runs an emulator's.
 func (m *Manager) pauseIdleSimulators(ctx context.Context) {
 	m.stampHeldSimulators()
-	ctx, cancel := context.WithTimeout(ctx, simPassBudget)
-	defer cancel()
 	m.mu.Lock()
 	pause, shutdown := m.simulatorPause, m.simulatorShutdown
 	var candidates []*ios.Simulator
@@ -157,42 +154,58 @@ func (m *Manager) pauseIdleSimulators(ctx context.Context) {
 		candidates = append(candidates, sim)
 	}
 	m.mu.Unlock()
+	pctx, cancel := context.WithTimeout(ctx, pauseBudget)
+	defer cancel()
 	// A tree left stopped with no marker is a freeze that crashed.
-	sctx, scancel := context.WithTimeout(ctx, pauseBudget)
-	ios.SweepStopped(sctx)
-	scancel()
+	ios.SweepStopped(pctx)
 	if pause <= 0 && shutdown <= 0 {
 		return
 	}
 	now := time.Now()
+	var toStop []*ios.Simulator
 	for _, sim := range candidates {
-		if ctx.Err() != nil {
-			return
-		}
 		idle, ok := sim.IdleFor(now)
 		if !ok {
 			continue
 		}
 		switch {
 		case shutdown > 0 && idle >= shutdown:
-			m.stopIdleSimulator(ctx, sim, shutdown)
-		case pause > 0 && idle >= pause && !sim.Paused():
+			toStop = append(toStop, sim)
+		case pause > 0 && idle >= pause && !sim.Paused() && pctx.Err() == nil:
 			id := sim.ID()
-			freezeSim(ctx, sim, pause, func() bool { return m.simStillIdle(id, false) })
+			freezeSim(pctx, sim, pause, func() bool { return m.simStillIdle(id, false) })
 		}
+	}
+	cancel()
+	for _, sim := range toStop {
+		if ctx.Err() != nil {
+			return
+		}
+		m.stopIdleSimulator(ctx, sim, shutdown)
 	}
 }
 
 // stopIdleSimulator shuts down one idle simulator, guarded as stopIdle
-// guards an emulator's.
+// guards an emulator's: the reopen guard here, and a stop reservation in the
+// claims book every server shares, so a claim through any server either
+// lands first and stops this, or is refused until the stop ends.
 func (m *Manager) stopIdleSimulator(ctx context.Context, sim *ios.Simulator, idle time.Duration) {
 	id := sim.ID()
 	armed, ok := m.armIdleStop(id)
 	if !ok {
 		return
 	}
-	defer m.lifeEnd(id)
-	defer m.ClearEnded(id, armed)
+	unreserve, ok := m.reserveStop(id)
+	if !ok {
+		m.ClearEnded(id, armed)
+		m.lifeEnd(id)
+		return
+	}
+	defer func() {
+		m.ClearEnded(id, armed)
+		m.lifeEnd(id)
+		unreserve()
+	}()
 	sctx, cancel := context.WithTimeout(ctx, deviceLifeTimeout)
 	defer cancel()
 	stopSim(sctx, sim, idle, func() bool { return m.simStillIdle(id, true) })

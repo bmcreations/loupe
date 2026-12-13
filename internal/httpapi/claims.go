@@ -1375,7 +1375,6 @@ func (b *claimBook) list() []ClaimInfo {
 	return out
 }
 
-// held reports whether id has a live claim. It does not renew it.
 // isHandsOff reports whether the person marked id hands off.
 func (b *claimBook) isHandsOff(id string) bool {
 	b.mu.Lock()
@@ -1383,6 +1382,7 @@ func (b *claimBook) isHandsOff(id string) bool {
 	return b.handsOff[id]
 }
 
+// held reports whether id has a live claim. It does not renew it.
 func (b *claimBook) held(id string) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()

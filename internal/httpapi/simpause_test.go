@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -287,37 +288,125 @@ func TestSimulatorPassSkipsHeldSimulators(t *testing.T) {
 	if got := frozen(); len(got) != 1 || got[0] != sims["FREE"].ID() {
 		t.Errorf("froze %v, want only %s", got, sims["FREE"].ID())
 	}
-	if b := budget(); b <= 0 || b > simPassBudget {
-		t.Errorf("freeze deadline %v away, want within %v", b, simPassBudget)
+	if b := budget(); b <= 0 || b > pauseBudget {
+		t.Errorf("freeze deadline %v away, want within %v", b, pauseBudget)
 	}
 }
 
-// One deadline covers the whole pass: a later freeze does not get a fresh
-// budget of its own, and once the pass deadline is gone the rest wait.
-func TestSimulatorPassSharesOneBudget(t *testing.T) {
+// The freezes share one pauseBudget: a later freeze does not get a fresh
+// budget of its own, and once that deadline is gone the rest wait. A
+// shutdown is bounded on its own, by deviceLifeTimeout from its start, so a
+// slow freeze does not cut it short.
+func TestSimulatorPassSharesOneFreezeBudget(t *testing.T) {
 	var mu sync.Mutex
-	var deadlines []time.Time
-	oldF := freezeSim
+	var freezes []time.Time
+	var stopAt, stopDeadline time.Time
+	oldF, oldS := freezeSim, stopSim
 	freezeSim = func(ctx context.Context, _ *ios.Simulator, _ time.Duration, _ func() bool) {
 		dl, _ := ctx.Deadline()
 		mu.Lock()
-		deadlines = append(deadlines, dl)
+		freezes = append(freezes, dl)
 		mu.Unlock()
 		time.Sleep(20 * time.Millisecond)
 	}
-	t.Cleanup(func() { freezeSim = oldF })
+	stopSim = func(ctx context.Context, _ *ios.Simulator, _ time.Duration, _ func() bool) {
+		mu.Lock()
+		defer mu.Unlock()
+		stopAt = time.Now()
+		stopDeadline, _ = ctx.Deadline()
+	}
+	t.Cleanup(func() { freezeSim, stopSim = oldF, oldS })
 	m := NewManager(target.Options{})
 	for _, u := range []string{"SIM-B1", "SIM-B2"} {
 		bootedSim(t, m, u)
 		idleSince(t, u, 10*time.Minute)
 	}
+	bootedSim(t, m, "SIM-B3")
+	idleSince(t, "SIM-B3", 2*time.Hour)
 	m.SetSimulatorPause(5 * time.Minute)
+	m.SetSimulatorShutdown(time.Hour)
 	t.Cleanup(func() { m.SetSimulatorPause(0) })
+
+	started := time.Now()
+	m.pauseIdleSimulators(context.Background())
+	finished := time.Now()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(freezes) != 2 || !freezes[0].Equal(freezes[1]) {
+		t.Fatalf("freeze deadlines %v, want two equal ones", freezes)
+	}
+	if dl := freezes[0]; dl.Before(started.Add(pauseBudget)) || dl.After(finished.Add(pauseBudget)) {
+		t.Errorf("freeze deadline %v after the pass began, want %v from a moment inside the pass", dl.Sub(started), pauseBudget)
+	}
+	if stopAt.IsZero() {
+		t.Fatal("the idle shutdown did not run")
+	}
+	if !stopDeadline.After(freezes[0]) {
+		t.Errorf("shutdown deadline %v is not past the freeze deadline %v", stopDeadline, freezes[0])
+	}
+	if b := stopDeadline.Sub(stopAt); b <= pauseBudget || b > deviceLifeTimeout {
+		t.Errorf("shutdown deadline %v after it began, want over %v and within %v", b, pauseBudget, deviceLifeTimeout)
+	}
+}
+
+// An idle shutdown reserves the simulator in the claims book every server
+// shares, as an emulator's does: while it runs, a claim through another
+// server is refused, and a claim another server already holds keeps the
+// shutdown from starting.
+func TestIdleSimulatorShutdownReservesTheTarget(t *testing.T) {
+	a, b, _, _ := twoServers(t)
+	var during struct {
+		ran, stopping bool
+		claimErr      error
+	}
+	oldS := stopSim
+	stopSim = func(_ context.Context, sim *ios.Simulator, _ time.Duration, _ func() bool) {
+		during.ran = true
+		during.stopping = b.isStopping(sim.ID())
+		_, _, during.claimErr = b.take(sim.ID(), "b", "sb", "")
+	}
+	t.Cleanup(func() { stopSim = oldS })
+	m := NewManager(target.Options{})
+	t.Cleanup(m.Shutdown)
+	sim := bootedSim(t, m, "SIM-RES")
+	idleSince(t, "SIM-RES", 2*time.Hour)
+	wireBook(m, a)
+	m.SetSimulatorShutdown(time.Hour)
 
 	m.pauseIdleSimulators(context.Background())
 
-	if len(deadlines) != 2 || !deadlines[0].Equal(deadlines[1]) {
-		t.Errorf("freeze deadlines %v, want two equal ones", deadlines)
+	if !during.ran {
+		t.Fatal("the idle shutdown did not run")
+	}
+	if !during.stopping {
+		t.Error("the other server did not see the shutdown's reservation")
+	}
+	if !errors.Is(during.claimErr, errTargetStopping) {
+		t.Errorf("claim through the other server during the shutdown: %v, want %v", during.claimErr, errTargetStopping)
+	}
+	if a.isStopping(sim.ID()) || b.isStopping(sim.ID()) {
+		t.Fatal("the reservation outlived the shutdown")
+	}
+	if b.held(sim.ID()) {
+		t.Fatal("the refused claim was granted")
+	}
+
+	// A claim through the other server, which this one's claim check may
+	// not have read yet: the reservation reads the file and refuses.
+	if _, holder, err := b.take(sim.ID(), "b", "sb", ""); holder != nil || err != nil {
+		t.Fatalf("claim through b: holder %+v err %v", holder, err)
+	}
+	during.ran = false
+	m.pauseIdleSimulators(context.Background())
+	if during.ran {
+		t.Fatal("the idle shutdown ran under a claim held through the other server")
+	}
+	m.mu.Lock()
+	busy, ended := m.lifeBusy[sim.ID()], m.shutAt[sim.ID()]
+	m.mu.Unlock()
+	if busy || ended.pending {
+		t.Fatalf("a refused reservation left lifeBusy=%v pending=%v", busy, ended.pending)
 	}
 }
 
