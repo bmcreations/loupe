@@ -1,0 +1,262 @@
+package httpapi
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+
+	"github.com/bmcreations/loupe/internal/target"
+	"github.com/bmcreations/loupe/internal/target/android"
+)
+
+// apksimHostEnv is a server with an apksim host on a temporary store. Its
+// work runs inline, it adopts nothing, and offered stands for the android
+// CLI's apksim support.
+type apksimHostEnv struct {
+	s       *Server
+	store   android.ApksimStore
+	offered atomic.Bool
+	adopts  atomic.Int32
+}
+
+func newAPKSimHostEnv(t *testing.T, names ...string) *apksimHostEnv {
+	t.Helper()
+	e := &apksimHostEnv{store: android.ApksimStore{ConfigDir: t.TempDir(), CacheDir: t.TempDir(), RunRoot: t.TempDir()}}
+	e.offered.Store(true)
+	for _, n := range names {
+		if _, err := e.store.Create(n, "phone"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rt := android.NewApksimRuntime(android.ApksimRuntimeConfig{Store: e.store})
+	h := NewAPKSimHost(t.Context(), rt, e.offered.Load, nil)
+	h.spawn = func(f func()) { f() }
+	h.adopt = func(context.Context) ([]string, error) { e.adopts.Add(1); return nil, nil }
+	m := NewManager(target.Options{})
+	t.Cleanup(m.Shutdown)
+	e.s = &Server{mgr: m, token: "secret", claims: newClaimBook(nil)}
+	e.s.SetAPKSimHost(h)
+	return e
+}
+
+func (e *apksimHostEnv) ids() []string {
+	return e.s.mgr.APKSimIDs()
+}
+
+func deviceOptions(t *testing.T, s *Server) (int, DeviceOptionsResponse) {
+	t.Helper()
+	w := serveOn(s, http.MethodGet, "/api/devices/options", "", nil)
+	var o DeviceOptionsResponse
+	if w.Code == http.StatusOK {
+		if err := json.Unmarshal(w.Body.Bytes(), &o); err != nil {
+			t.Fatalf("decode %s: %v", w.Body, err)
+		}
+	}
+	return w.Code, o
+}
+
+func TestAPKSimOptionsFollowTheSetting(t *testing.T) {
+	e := newAPKSimHostEnv(t, "Pixel")
+	// Off, and with nothing else that creates devices, there are no options.
+	if code, _ := deviceOptions(t, e.s); code != http.StatusNotFound {
+		t.Fatalf("off: status = %d, want 404", code)
+	}
+	e.s.SetAPKSim(true)
+	code, o := deviceOptions(t, e.s)
+	if code != http.StatusOK || len(o.Platforms) != 1 {
+		t.Fatalf("on: status = %d platforms = %+v", code, o.Platforms)
+	}
+	p := o.Platforms[0]
+	if p.ID != "apksim" || p.Label != "Android Simulator (apksim)" || p.NameRule != android.ApksimNameRule {
+		t.Errorf("platform = %+v", p)
+	}
+	if len(p.OS) != 1 || p.OS[0] != (DeviceOS{ID: "37", Label: "Android 17", Detail: "API 37"}) {
+		t.Errorf("os = %+v", p.OS)
+	}
+	var ids []string
+	for _, d := range p.Devices {
+		ids = append(ids, d.ID+"/"+d.Group+"/"+d.Size)
+	}
+	want := []string{"phone/phone/1080 × 2400", "phone-small/phone/720 × 1280", "foldable/foldable/2208 × 1840", "tablet/tablet/2560 × 1600", "tv/tv/1920 × 1080", "wear/wear/454 × 454"}
+	if !slices.Equal(ids, want) {
+		t.Errorf("devices = %q, want %q", ids, want)
+	}
+	if p.Pairs != nil {
+		t.Errorf("pairs = %v, want none", p.Pairs)
+	}
+	if got := o.ExistingNames["apksim"]; !slices.Equal(got, []string{"Pixel"}) {
+		t.Errorf("existingNames.apksim = %q", got)
+	}
+	// The CLI without apksim support offers nothing again.
+	e.offered.Store(false)
+	if code, _ := deviceOptions(t, e.s); code != http.StatusNotFound {
+		t.Errorf("not offered: status = %d, want 404", code)
+	}
+}
+
+func TestAPKSimSettingListsAndUnlistsRows(t *testing.T) {
+	e := newAPKSimHostEnv(t, "a", "b")
+	if len(e.ids()) != 0 {
+		t.Fatalf("listed while off: %q", e.ids())
+	}
+	e.s.SetAPKSim(true)
+	if got := e.ids(); !slices.Equal(got, []string{"apksim:a", "apksim:b"}) {
+		t.Fatalf("on: rows = %q", got)
+	}
+	if e.adopts.Load() != 1 {
+		t.Errorf("adopted %d times, want 1", e.adopts.Load())
+	}
+	if _, _, err := e.s.claims.take("apksim:a", "claude", "s1", ""); err != nil {
+		t.Fatal(err)
+	}
+	e.s.SetAPKSim(false)
+	if len(e.ids()) != 0 {
+		t.Errorf("still listed after off: %q", e.ids())
+	}
+	if e.s.claims.has("apksim:a") {
+		t.Error("the claim survived the setting going off")
+	}
+	if !e.store.Exists("a") || !e.store.Exists("b") {
+		t.Error("turning the setting off removed a simulator file")
+	}
+	// The runtime refuses boots while off.
+	if err := e.s.apksim.rt.Process("a").Boot(t.Context()); err != android.ErrApksimOff {
+		t.Errorf("boot while off = %v", err)
+	}
+	e.s.SetAPKSim(true)
+	if got := e.ids(); !slices.Equal(got, []string{"apksim:a", "apksim:b"}) {
+		t.Errorf("on again: rows = %q", got)
+	}
+	if e.adopts.Load() != 2 {
+		t.Errorf("adopted %d times after on, off, on; want 2", e.adopts.Load())
+	}
+}
+
+// Rows list only while the CLI supports apksim; an install that adds it
+// lists them through SyncAPKSim.
+func TestAPKSimRowsWaitForTheCLI(t *testing.T) {
+	e := newAPKSimHostEnv(t, "a")
+	e.offered.Store(false)
+	e.s.SetAPKSim(true)
+	if len(e.ids()) != 0 {
+		t.Fatalf("listed without CLI support: %q", e.ids())
+	}
+	e.offered.Store(true)
+	e.s.SyncAPKSim()
+	if got := e.ids(); !slices.Equal(got, []string{"apksim:a"}) {
+		t.Errorf("after the install: rows = %q", got)
+	}
+}
+
+func TestAPKSimTargetContextRescans(t *testing.T) {
+	e := newAPKSimHostEnv(t)
+	e.s.SetAPKSim(true)
+	if _, err := e.store.Create("late", "tv"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := e.s.mgr.TargetContext(t.Context(), "apksim:late"); !ok {
+		t.Fatal("a simulator file written after the listing did not resolve")
+	}
+	e.s.SetAPKSim(false)
+	if _, ok := e.s.mgr.TargetContext(t.Context(), "apksim:late"); ok {
+		t.Error("resolved with the setting off")
+	}
+}
+
+func postAPKSim(s *Server, body string) *testResponse {
+	w := serveOn(s, http.MethodPost, "/api/devices", body, map[string]string{"Content-Type": "application/json"})
+	return &testResponse{code: w.Code, body: w.Body.String()}
+}
+
+type testResponse struct {
+	code int
+	body string
+}
+
+func TestAPKSimCreate(t *testing.T) {
+	e := newAPKSimHostEnv(t)
+	e.s.SetAPKSim(true)
+	r := postAPKSim(e.s, `{"platform":"apksim","os":"37","device":"wear","name":"Watch_API_37"}`)
+	if r.code != http.StatusAccepted || !strings.Contains(r.body, `"id":"apksim:Watch_API_37"`) {
+		t.Fatalf("create = %d %s", r.code, r.body)
+	}
+	if !e.store.Exists("Watch_API_37") || !slices.Equal(e.ids(), []string{"apksim:Watch_API_37"}) {
+		t.Fatalf("file %v rows %q", e.store.Exists("Watch_API_37"), e.ids())
+	}
+	ti := apksimRow(t, e.s, "apksim:Watch_API_37")
+	if !ti.BootsOnOpen || ti.Profile != "wear" {
+		t.Errorf("row = %+v", ti)
+	}
+	// The same name in another case is taken.
+	r = postAPKSim(e.s, `{"platform":"apksim","os":"37","device":"phone","name":"watch_api_37"}`)
+	if r.code != http.StatusConflict || !strings.Contains(r.body, ErrCodeAVDExists) {
+		t.Errorf("duplicate = %d %s", r.code, r.body)
+	}
+	for _, body := range []string{
+		`{"platform":"apksim","os":"36","device":"phone","name":"x"}`,
+		`{"platform":"apksim","os":"37","device":"pixel_9","name":"x"}`,
+		`{"platform":"apksim","os":"37","device":"phone","name":"no spaces"}`,
+		`{"platform":"apksim","os":"37","device":"phone","name":"` + strings.Repeat("x", 59) + `"}`,
+	} {
+		if r := postAPKSim(e.s, body); r.code != http.StatusBadRequest {
+			t.Errorf("%s = %d %s, want 400", body, r.code, r.body)
+		}
+	}
+	// Deleting it goes through the usual device route.
+	w := serveOn(e.s, http.MethodDelete, "/api/devices?target=apksim:Watch_API_37", "", nil)
+	if w.Code != http.StatusNoContent {
+		t.Fatalf("delete = %d %s", w.Code, w.Body)
+	}
+	if e.store.Exists("Watch_API_37") || len(e.ids()) != 0 {
+		t.Errorf("after delete: file %v rows %q", e.store.Exists("Watch_API_37"), e.ids())
+	}
+}
+
+func TestAPKSimCreateWhileNotOffered(t *testing.T) {
+	e := newAPKSimHostEnv(t)
+	body := `{"platform":"apksim","os":"37","device":"phone","name":"x"}`
+	r := postAPKSim(e.s, body)
+	if r.code != http.StatusBadRequest || !strings.Contains(r.body, `unknown platform \"apksim\"`) {
+		t.Errorf("off: %d %s", r.code, r.body)
+	}
+	e.s.SetAPKSim(true)
+	e.offered.Store(false)
+	r = postAPKSim(e.s, body)
+	if r.code != http.StatusBadRequest || !strings.Contains(r.body, `unknown platform \"apksim\"`) {
+		t.Errorf("not offered: %d %s", r.code, r.body)
+	}
+	if e.store.Exists("x") {
+		t.Error("a refused create wrote a file")
+	}
+}
+
+// An install or upgrade calls Changed once it has ended, with the step
+// already cleared, so a rescan it starts sees the new CLI.
+func TestAndroidToolsChangedAfterAnUpgrade(t *testing.T) {
+	e := toolsWithVersions(t)
+	var mu sync.Mutex
+	var steps []string
+	e.tools.cfg.Changed = func() {
+		mu.Lock()
+		steps = append(steps, androidStatusStep(e.tools))
+		mu.Unlock()
+	}
+	if rec := do(e.s, http.MethodPost, "/api/android/cli/upgrade", ""); rec.Code != http.StatusAccepted {
+		t.Fatalf("POST = %d %s", rec.Code, rec.Body)
+	}
+	waitFor(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(steps) > 0
+	})
+	mu.Lock()
+	defer mu.Unlock()
+	if !slices.Equal(steps, []string{""}) {
+		t.Errorf("Changed saw steps %q, want one call after the step cleared", steps)
+	}
+}

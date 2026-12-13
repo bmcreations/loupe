@@ -126,7 +126,9 @@ installed. Nothing is downloaded.
 
 - `GET /api/devices/options` lists the platforms that can create, each with
   `os`, `devices` and `pairs` (which devices an OS takes). A platform with no
-  OS installed is listed with `os: []`.
+  OS installed is listed with `os: []` and no `pairs`. The `apksim` platform
+  has no `pairs`: every device takes its one OS (see
+  [apksim simulators](#apksim-simulators)).
 - `POST /api/devices {platform, os, device, name}` answers 202 with the row id:
   `avd:<name>`, or `sim-new:<name>` for a simulator, which has no UDID yet. The
   finished job reports `createdId` as `sim:<udid>`.
@@ -315,6 +317,34 @@ The picker offers Delete while it is stopped and Shut Down and Delete while it
 runs; it has no saved state to reset or save. Loupe shuts one down after the
 `emulatorShutdown` setting's idle time, counted the same way as an emulator's,
 and never pauses one.
+
+Rows list while the `apksim` setting is on and the installed `android` CLI
+has the `apksim` command (`apksimSupported`). A CLI install or upgrade that
+adds the command lists them without a restart. Turning the setting off
+unlists every row at once, a claimed or booting one included, releases its
+claim, ends its viewers with `deleted`, and stops the simulators in the
+background; the files in `<config dir>/loupe/apksim/` and the sandboxes stay,
+and the rows come back when the setting is on again. A simulator a previous
+loupe started is adopted when the rows list.
+
+New device offers the platform `apksim`, labelled "Android Simulator
+(apksim)", with the one OS `37` (Android 17) and six devices: `phone`
+(1080 × 2400), `phone-small` (720 × 1280), `foldable` (2208 × 1840),
+`tablet` (2560 × 1600), `tv` (1920 × 1080) and `wear` (454 × 454). A device
+whose profile file the installed pack lacks is left out.
+`existingNames.apksim` lists the simulators' names.
+
+- `POST /api/devices {"platform":"apksim","os":"37","device":"<id>","name":"<name>"}`
+  writes the simulator's file and answers 202 `{"id":"apksim:<name>"}` with
+  the row already listed and stopped. It does not take the create slot and
+  starts no job, so it never answers 409 `creating`.
+- Names match `^[A-Za-z0-9][A-Za-z0-9._-]{0,57}$` and collide only with other
+  apksim simulators, without regard to case: 409 `avdExists`.
+- An os other than `37`, a device not offered, or a name outside the rule
+  answers 400. With the setting off or the CLI lacking `apksim`, the platform
+  is not listed and a create answers 400 `unknown platform "apksim"`.
+- `DELETE /api/devices?target=apksim:<name>` stops it and removes its file and
+  sandbox.
 
 `limitations` lists what it cannot do, so an agent can pick another target
 before it claims one:

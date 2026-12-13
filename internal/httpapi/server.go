@@ -111,6 +111,9 @@ type Server struct {
 	// android installs the android CLI and adb (androidtools.go), one install
 	// at a time shared with remote. Nil leaves /api/android/cli answering 404.
 	android *AndroidTools
+	// apksim lists, creates and turns off apksim simulators (apksimhost.go).
+	// Nil offers no apksim platform.
+	apksim *APKSimHost
 	// remote reserves Firebase remote devices through the same CLI
 	// (remote.go). Set even without the CLI, which is looked up per call:
 	// /api/remote/account then reports cliInstalled false and the routes

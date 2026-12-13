@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -52,7 +53,8 @@ type DeviceOS struct {
 type DeviceModel struct {
 	ID    string `json:"id"`
 	Label string `json:"label"`
-	// Group is phone, foldable or tablet.
+	// Group is phone, foldable or tablet; an apksim profile can also be tv or
+	// wear.
 	Group string `json:"group"`
 	Size  string `json:"size,omitempty"`
 }
@@ -64,7 +66,10 @@ type DevicePlatform struct {
 	OS      []DeviceOS    `json:"os"`
 	Devices []DeviceModel `json:"devices"`
 	// Pairs maps an os id to the ids of the devices it can be created with.
-	Pairs    map[string][]string `json:"pairs"`
+	// It is left out for apksim, whose every device takes its one os, and
+	// for an Android or iOS platform with no os installed, which offers
+	// nothing to pair.
+	Pairs    map[string][]string `json:"pairs,omitempty"`
 	NameRule string              `json:"nameRule"`
 }
 
@@ -230,7 +235,7 @@ func avdManagerFailure(avdmanager, avdHome string) string {
 func (c *DeviceCreator) androidOffered() bool { return c.cfg.AVDManager != "" }
 func (c *DeviceCreator) iosOffered() bool     { return c.cfg.Simcap != "" }
 
-var groupOrder = map[string]int{target.GroupPhone: 0, target.GroupFoldable: 1, target.GroupTablet: 2}
+var groupOrder = map[string]int{target.GroupPhone: 0, target.GroupFoldable: 1, target.GroupTablet: 2, target.GroupTV: 3, target.GroupWear: 4}
 
 // androidPlatform lists the installed images and the devices each takes.
 //
@@ -382,7 +387,8 @@ func (s *Server) handleDeviceOptions(w http.ResponseWriter, r *http.Request) {
 	// Asked per request: an android CLI installed after startup turns the
 	// fallback on without a restart.
 	fallback := s.avds.available() && (s.devs == nil || !s.devs.androidOffered())
-	if s.devs == nil && !fallback {
+	apksim := s.apksimOffered()
+	if s.devs == nil && !fallback && !apksim {
 		writeJSON(w, http.StatusNotFound, ErrorResponse{Error: "creating devices needs avdmanager, the android CLI, or simctl with simcap built, and this server found none"})
 		return
 	}
@@ -399,6 +405,10 @@ func (s *Server) handleDeviceOptions(w http.ResponseWriter, r *http.Request) {
 		}
 		s.trace.Record(map[string]any{"kind": "agent", "action": "device-options", "platforms": len(resp.Platforms), "tookMs": time.Since(start).Milliseconds()})
 	}
+	if apksim {
+		resp.Platforms = append(resp.Platforms, s.apksim.platformOptions())
+		resp.ExistingNames[apksimPlatform] = s.apksim.names()
+	}
 	if job, ok := s.slot.last(); ok {
 		j := &DeviceJob{ID: job.id, Platform: job.platform, Name: job.name, State: stateCreating}
 		switch {
@@ -413,6 +423,21 @@ func (s *Server) handleDeviceOptions(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCreateDevice(w http.ResponseWriter, r *http.Request) {
+	// apksim needs no avdmanager or simctl, and creates at once: it writes
+	// one file, so it never takes the slot the other platforms share.
+	if s.apksim != nil {
+		body, err := io.ReadAll(io.LimitReader(r.Body, 4<<10))
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: `body must be {"platform", "os", "device", "name"}`})
+			return
+		}
+		var req CreateDeviceRequest
+		if json.Unmarshal(body, &req) == nil && req.Platform == apksimPlatform {
+			s.handleCreateAPKSim(w, req)
+			return
+		}
+		r.Body = io.NopCloser(bytes.NewReader(body))
+	}
 	c := s.devs
 	if c == nil {
 		writeJSON(w, http.StatusNotFound, ErrorResponse{Error: "creating devices needs avdmanager, or simctl with simcap built, and this server found neither"})
@@ -464,6 +489,44 @@ func (s *Server) handleCreateDevice(w http.ResponseWriter, r *http.Request) {
 	id, err := c.start(req)
 	if err != nil {
 		writeJSON(w, http.StatusConflict, ErrorResponse{Error: err.Error(), Code: ErrCodeCreating})
+		return
+	}
+	writeJSON(w, http.StatusAccepted, CreateDeviceResponse{ID: id})
+}
+
+// handleCreateAPKSim is POST /api/devices for platform apksim: it writes the
+// simulator's file and lists its row, stopped, before it answers 202.
+func (s *Server) handleCreateAPKSim(w http.ResponseWriter, req CreateDeviceRequest) {
+	bad := func(format string, args ...any) {
+		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: fmt.Sprintf(format, args...)})
+	}
+	if !s.apksimOffered() {
+		bad("unknown platform %q", req.Platform)
+		return
+	}
+	plat := s.apksim.platformOptions()
+	if !slices.ContainsFunc(plat.OS, func(o DeviceOS) bool { return o.ID == req.OS }) {
+		bad("unknown os %q; GET /api/devices/options lists them", req.OS)
+		return
+	}
+	if !slices.ContainsFunc(plat.Devices, func(d DeviceModel) bool { return d.ID == req.Device }) {
+		bad("unknown device %q; GET /api/devices/options lists them", req.Device)
+		return
+	}
+	if android.ValidApksimName(req.Name) != nil {
+		bad("name must match %s", android.ApksimNameRule)
+		return
+	}
+	id, err := s.createAPKSim(req.Name, req.Device)
+	switch {
+	case errors.Is(err, android.ErrApksimExists):
+		writeJSON(w, http.StatusConflict, ErrorResponse{Error: "a device named " + req.Name + " already exists", Code: ErrCodeAVDExists})
+		return
+	case errors.Is(err, errAPKSimOff):
+		bad("unknown platform %q", req.Platform)
+		return
+	case err != nil:
+		writeJSON(w, http.StatusInternalServerError, ErrorResponse{Error: err.Error()})
 		return
 	}
 	writeJSON(w, http.StatusAccepted, CreateDeviceResponse{ID: id})

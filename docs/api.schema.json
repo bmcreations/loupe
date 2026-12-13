@@ -1365,7 +1365,6 @@
         "label",
         "os",
         "devices",
-        "pairs",
         "nameRule"
       ],
       "type": "object"

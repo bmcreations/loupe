@@ -55,9 +55,12 @@ type Manager struct {
 	// restart. Nil means no rescan. rescanAt throttles a lookup's rescan and
 	// listRescanAt a listing's, apart, so the picker's poll never spends a
 	// lookup's turn.
-	rescanAVDs   func()
-	rescanAt     time.Time
-	listRescanAt time.Time
+	rescanAVDs func()
+	// rescanAPKSims lists apksim simulators not yet rows and reports whether
+	// it added one, so a lookup finds one listed late. Nil means none.
+	rescanAPKSims func(id string) bool
+	rescanAt      time.Time
+	listRescanAt  time.Time
 	// avdScanDone is open while an AVD scan runs and closes when it ends, so
 	// a lookup or listing arriving meanwhile waits for it rather than
 	// answering without an AVD the scan is about to register. avdScanBy is
@@ -1774,6 +1777,11 @@ func (m *Manager) TargetContext(ctx context.Context, id string) (target.Target, 
 		rescanned = m.RescanAVDs(id)
 	case strings.HasPrefix(id, "sim:"):
 		rescanned = m.RescanSimulators(ctx, id)
+	case strings.HasPrefix(id, android.APKSimPrefix):
+		m.mu.Lock()
+		f := m.rescanAPKSims
+		m.mu.Unlock()
+		rescanned = f != nil && f(id)
 	}
 	if !rescanned {
 		return nil, false
@@ -1797,6 +1805,27 @@ func (m *Manager) RegisteredTarget(id string) (target.Target, bool) {
 	defer m.mu.Unlock()
 	t, ok := m.targets[m.canonical(id)]
 	return t, ok
+}
+
+// SetAPKSimRescan sets the function a lookup of an unknown apksim: id calls
+// to list simulators that are not rows yet.
+func (m *Manager) SetAPKSimRescan(f func(id string) bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.rescanAPKSims = f
+}
+
+// APKSimIDs lists the registered apksim rows' ids.
+func (m *Manager) APKSimIDs() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []string
+	for id := range m.targets {
+		if strings.HasPrefix(id, android.APKSimPrefix) {
+			out = append(out, id)
+		}
+	}
+	return out
 }
 
 // avdRescanEvery bounds how often an unknown avd: id or a listing triggers a

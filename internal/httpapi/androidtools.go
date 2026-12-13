@@ -14,6 +14,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/bmcreations/loupe/internal/target/android"
 )
 
 // ErrCodeInstalling is the 409 of POST /api/android/cli while an install
@@ -60,7 +62,11 @@ type AndroidToolsConfig struct {
 	// PacksDir is where the CLI keeps its engine packs, one directory per CLI
 	// version. Nil or "" means ~/.android/cli/packs.
 	PacksDir func() string
-	Trace    func(map[string]any)
+	// Changed, if set, runs after every install or upgrade ends, once the
+	// slot is free, so whatever depends on the CLI can look again. It must
+	// not block.
+	Changed func()
+	Trace   func(map[string]any)
 }
 
 // AndroidTools installs what loupe needs for Android on a Mac with neither
@@ -327,23 +333,35 @@ func (t *AndroidTools) APKSimOffered() bool {
 // apksimPackInstalled is whether <packs>/<cliVersion>/apksim exists. The pack
 // path carries the CLI's version, so an unknown version has no pack to find.
 func (t *AndroidTools) apksimPackInstalled(cliVersion string) bool {
-	// The version names a directory; one that could climb out of it is not one.
-	if cliVersion == "" || cliVersion != filepath.Base(cliVersion) || cliVersion == "." || cliVersion == ".." {
-		return false
-	}
-	dir := ""
+	return android.ApksimPackDir(t.packsDir(), cliVersion) != ""
+}
+
+// packsDir is PacksDir, else ~/.android/cli/packs, or "" with no home.
+func (t *AndroidTools) packsDir() string {
 	if t.cfg.PacksDir != nil {
-		dir = t.cfg.PacksDir()
-	}
-	if dir == "" {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return false
+		if dir := t.cfg.PacksDir(); dir != "" {
+			return dir
 		}
-		dir = filepath.Join(home, ".android", "cli", "packs")
 	}
-	fi, err := os.Stat(filepath.Join(dir, cliVersion, "apksim"))
-	return err == nil && fi.IsDir()
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ""
+	}
+	return filepath.Join(home, ".android", "cli", "packs")
+}
+
+// APKSimPackDir is the installed CLI's apksim engine pack, or "" when there
+// is no CLI, it gave no version, or the pack is not on disk. The version is
+// probed once per build, as for GET /api/android/cli.
+func (t *AndroidTools) APKSimPackDir() string {
+	if t == nil {
+		return ""
+	}
+	cli := t.findCLI()
+	if cli == "" {
+		return ""
+	}
+	return android.ApksimPackDir(t.packsDir(), t.probeVersion(cli, parseCLIVersion, "--version"))
 }
 
 var apksimCommandRE = regexp.MustCompile(`^ {1,4}apksim(\s|$)`)
@@ -438,6 +456,9 @@ func (t *AndroidTools) finish(step string, err error) {
 		}
 	}
 	t.mu.Unlock()
+	if t.cfg.Changed != nil {
+		t.cfg.Changed()
+	}
 }
 
 func (t *AndroidTools) record(rec map[string]any) {

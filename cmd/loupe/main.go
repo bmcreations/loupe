@@ -761,14 +761,29 @@ func main() {
 		FindCLI:   findCLI, SDK: sdkRoot,
 		FindADB:      func() string { return android.FindADB(*adbPath) },
 		ADBInstalled: kickADB,
-		Trace:        tracer.Record,
+		// An install or upgrade can bring the apksim command: list the rows.
+		Changed: func() { go api.SyncAPKSim() },
+		Trace:   tracer.Record,
 	})
 	api.SetAndroidTools(androidTools)
-	// The apksim hook. Listing the apksim rows and offering the platform in
-	// the New Device sheet are not wired yet; when they are, they ask
-	// androidTools.APKSimOffered(), and the config apply func below is where
-	// a change to the setting reaches it.
-	androidTools.SetAPKSim(*apksimFlag)
+	// apksim simulators: rows while the setting is on and the CLI has the
+	// command. Turning the setting on lists them and adopts engines a
+	// previous loupe left running; the config apply func below passes every
+	// change on.
+	if apksimStore, err := android.DefaultApksimStore(); err != nil {
+		fmt.Fprintf(os.Stderr, "warning: apksim off, no place for its files: %v\n", err)
+		androidTools.SetAPKSim(*apksimFlag)
+	} else {
+		apksimRT := android.NewApksimRuntime(android.ApksimRuntimeConfig{
+			Store:   apksimStore,
+			Video:   android.NewApksimVideo(),
+			CLI:     findCLI,
+			PackDir: androidTools.APKSimPackDir,
+			ADB:     adb,
+		})
+		api.SetAPKSimHost(httpapi.NewAPKSimHost(ctx, apksimRT, androidTools.APKSimOffered, androidTools.APKSimPackDir))
+		api.SetAPKSim(*apksimFlag)
+	}
 	// Firebase remote devices, reserved through the same CLI. Independent of
 	// where AVDs live. Whatever a previous run left reserved is released now.
 	// The CLI is looked up per call: one installed later needs no restart.
@@ -840,7 +855,7 @@ func main() {
 		emuWindow.Store(c.EmulatorWindow)
 		emuKeep.Store(c.EmulatorKeepState)
 		mgr.SetSimulatorSlim(c.SimulatorSlim)
-		androidTools.SetAPKSim(c.APKSim)
+		api.SetAPKSim(c.APKSim)
 		share.SetEnabled(c.SharedClipboard)
 		mgr.SetEmulatorPause(time.Duration(c.EmulatorPauseSec) * time.Second)
 		mgr.SetEmulatorShutdown(time.Duration(c.EmulatorShutdownSec) * time.Second)
