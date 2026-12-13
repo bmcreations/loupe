@@ -750,8 +750,12 @@ func (p *Provider) endStaleLocked(plat string, list []limInstanceInfo, listedAt 
 	}
 	var out []staleSession
 	for _, it := range append([]*persistedItem(nil), p.items...) {
+		// A row mid-reconnect is not skipped: a terminated Android instance is
+		// exactly what keeps reconnectAndroid trying for connectTimeout, and it
+		// re-finds the row afterwards and closes a tunnel it opened for a row
+		// that has since ended.
 		if it.Adopted || it.Platform != plat || it.State != cloud.StateActive || it.SessionID == "" ||
-			p.stopping[it.Key] || p.reconnecting[it.Key] {
+			p.stopping[it.Key] {
 			continue
 		}
 		if !it.ActiveAt.IsZero() && listedAt.Sub(it.ActiveAt) < reconcileGrace {
