@@ -918,6 +918,12 @@ func matchesPattern(img image.Image, i, w, h int) bool {
 func TestSnapshot(t *testing.T) {
 	build(t)
 	dir, dylib := instance(t)
+	var stdout bytes.Buffer
+	usage := exec.Command(built.enc, "-snapshot")
+	usage.Stdout = &stdout
+	if err := usage.Run(); usage.ProcessState.ExitCode() != 2 || stdout.Len() != 0 {
+		t.Errorf("-snapshot without -ring: %v, %d bytes, want exit 2 and none", err, stdout.Len())
+	}
 	if out, stderr, code := snapshot(t, dir); code != 4 || len(out) != 0 {
 		t.Errorf("no ring: exit %d, %d bytes, want 4 and none\n%s", code, len(out), stderr)
 	}
