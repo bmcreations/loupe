@@ -599,8 +599,9 @@ func TestForgetClearsState(t *testing.T) {
 }
 
 // A shutdown seen late, or a listing that missed a running simulator, must
-// not take the files of the boot that is running now: the marker of a tree
-// that is still stopped, or the boot record that lets it freeze.
+// not take the files of the boot that is running now: the boot record that
+// lets it freeze, or its use stamps. A frozen tree is thawed instead, which
+// is the only way its marker goes while it runs.
 func TestForgetLeavesARunningSimulator(t *testing.T) {
 	for name, frozen := range map[string]bool{"frozen": true, "awake": false} {
 		t.Run(name, func(t *testing.T) {
@@ -611,16 +612,69 @@ func TestForgetLeavesARunningSimulator(t *testing.T) {
 				mustFreeze(t, udidA, minute)
 			}
 			setAwake(udidA)
-			want := freezeFilesLeft(udidA)
+			want := slices.DeleteFunc(freezeFilesLeft(udidA), func(s string) bool { return s == ".frozen" })
 			Forget(context.Background(), udidA)
 			ForgetDeleted(context.Background(), udidA, time.Now())
+			waitFor(t, "the tree to thaw", func() bool { return !Paused(udidA) })
 			if got := freezeFilesLeft(udidA); !slices.Equal(got, want) {
 				t.Fatalf("left %v, want %v", got, want)
 			}
-			if frozen && f.stat(100) != "T" {
-				t.Fatal("forget touched the frozen tree")
+			for _, pid := range []int{100, 101, 102, 103} {
+				if f.stat(pid) == "T" {
+					t.Fatalf("pid %d = %q after forget, want running", pid, f.stat(pid))
+				}
 			}
 		})
+	}
+}
+
+// An outside shutdown of a frozen simulator: the listing's Shutting Down
+// thaws the tree while launchd_sim can still act on the SIGTERM, and its
+// Shutdown, once the tree is gone, drops the boot record. A probe that saw
+// the simulator down first has already cleared the booted flag.
+func TestOutsideShutdownThawsThenForgets(t *testing.T) {
+	for name, probeFirst := range map[string]bool{"listing": false, "probe first": true} {
+		t.Run(name, func(t *testing.T) {
+			f := newFakeProcs(t, twoSims()...)
+			readyToFreeze(t, udidA, 100)
+			mustFreeze(t, udidA, minute)
+			s := NewSimulator(SimInfo{UDID: udidA, Name: "a", State: "Booted"}, "")
+			if probeFirst {
+				s.setBooted(false)
+			}
+			s.UpdateListed(SimInfo{UDID: udidA, Name: "a", State: "Shutting Down"}, time.Now())
+			waitFor(t, "the tree to thaw", func() bool { return !Paused(udidA) && f.stat(100) == "S" })
+			if got := freezeFilesLeft(udidA); !slices.Contains(got, ".booted") {
+				t.Fatalf("left %v, want the boot record kept while launchd_sim runs", got)
+			}
+			f.shutDown(udidA)
+			s.UpdateListed(SimInfo{UDID: udidA, Name: "a", State: "Shutdown"}, time.Now())
+			// f.stat orders the test after forget's last table read, before cleanup.
+			waitFor(t, "the boot record to go", func() bool {
+				return !slices.Contains(freezeFilesLeft(udidA), ".booted") && f.stat(100) == ""
+			})
+		})
+	}
+}
+
+// A thaw that fails leaves the marker, so a later call tries again and the
+// tree is not taken for awake.
+func TestForgetKeepsTheMarkerWhenTheThawFails(t *testing.T) {
+	f := newFakeProcs(t, twoSims()...)
+	readyToFreeze(t, udidA, 100)
+	mustFreeze(t, udidA, minute)
+	f.mu.Lock()
+	f.deaf[sent{100, syscall.SIGCONT}] = true
+	f.mu.Unlock()
+	Forget(context.Background(), udidA)
+	waitFor(t, "a thaw attempt", func() bool { return slices.Contains(f.signalled(), sent{100, syscall.SIGCONT}) })
+	unlock, err := lockSim(context.Background(), udidA) // waits out the attempt
+	if err != nil {
+		t.Fatal(err)
+	}
+	unlock()
+	if !Paused(udidA) || f.stat(100) != "T" {
+		t.Fatalf("paused %v, root %q after a failed thaw", Paused(udidA), f.stat(100))
 	}
 }
 

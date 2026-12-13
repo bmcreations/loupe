@@ -228,7 +228,8 @@ use, so a simulator another server is driving is not frozen.
 - Booting any simulator thaws every frozen one first, since a boot beside a
   frozen simulator stalls. They stay awake for one `simulatorPauseSec`.
 - A server that exits thaws what it froze, and one that starts thaws what a
-  crashed server left frozen.
+  crashed server left frozen. One shut down outside loupe is thawed once
+  the listing shows it `Shutting Down`, so the shutdown can finish.
 - Each freeze, thaw and idle shutdown is traced as `kind: "sim-pause"` with
   `action` (`freeze`, `thaw`, `thaw-all`, `shutdown`), `tookMs` and `procs`.
   A freeze or shutdown waits up to 5 s for a `simctl list` that covers the

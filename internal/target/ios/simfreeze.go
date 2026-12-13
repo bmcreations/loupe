@@ -812,10 +812,11 @@ var deviceDir = func(udid string) string {
 
 // forget runs off the listing, so it can land after the simulator booted
 // again, and the files then belong to that boot. Under udid's lock, it
-// changes nothing while a launchd_sim runs for udid or when it cannot tell:
-// a lost marker leaves a tree stopped, and a lost stamp freezes a simulator
-// in use, while a file left behind costs nothing. With no launchd_sim there
-// is nothing frozen to thaw, so the marker can go.
+// removes nothing while a launchd_sim runs for udid or when it cannot tell:
+// a lost stamp freezes a simulator in use, and a file left behind costs
+// nothing. A marked tree that still runs is thawed after the lock instead: a
+// stopped launchd_sim ignores an outside shutdown's SIGTERM until
+// CoreSimulator kills it, which leaves its children stopped for good.
 func forget(ctx context.Context, udid string, deletedBy time.Time) {
 	unlock, err := lockSim(ctx, udid)
 	if err != nil {
@@ -827,6 +828,9 @@ func forget(ctx context.Context, udid string, deletedBy time.Time) {
 		return
 	}
 	if _, running := simRoot(ps, udid); running {
+		if Paused(udid) {
+			go func() { _ = thawSim(ctx, udid, "not-booted", false) }()
+		}
 		return
 	}
 	if Paused(udid) {

@@ -296,8 +296,8 @@ func (s *Simulator) UpdateListed(info SimInfo, listedAt time.Time) {
 // outsideBootOrShutdown keeps the freeze state right when someone other
 // than this server boots or shuts the simulator down. A boot beside a frozen
 // simulator stalls, so the first sign of one thaws every frozen simulator;
-// the input helper from before the boot cannot drive the new one. A
-// shutdown leaves nothing to thaw later, so its marker and boot record go.
+// the input helper from before the boot cannot drive the new one. Entering
+// and leaving Shutting Down run Forget, to thaw a tree and then drop files.
 // Both run off the listing, which holds the manager's lock.
 func (s *Simulator) outsideBootOrShutdown(prev, state string, was, b bool, in *simInput) {
 	udid := s.UDID()
@@ -309,7 +309,7 @@ func (s *Simulator) outsideBootOrShutdown(prev, state string, was, b bool, in *s
 		if AnyFrozen() {
 			go ThawAll(context.Background(), "outside-boot")
 		}
-	case was && !b:
+	case was && !b, (state == "Shutting Down") != (prev == "Shutting Down"):
 		go Forget(context.Background(), udid)
 	}
 }
