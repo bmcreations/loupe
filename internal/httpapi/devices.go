@@ -129,6 +129,10 @@ type DeviceCreatorConfig struct {
 	// names already registered, and names Unregister forgot after the scan
 	// began (Manager.RegisterScanned).
 	RegisterAVDs func(scannedAt time.Time, installed []android.AVD)
+	// JavaHomes are JDK homes to retry avdmanager with, as JAVA_HOME, when it
+	// does not run with the server's own environment. Nil means
+	// android.JavaHomes.
+	JavaHomes func() []string
 	// Simcap is the built simcap helper. iOS is offered when it is set, which
 	// the caller does once simcap runs, whether or not the first simctl
 	// listing worked: the listing is retried every poll, and a simulator
@@ -142,6 +146,9 @@ type DeviceCreatorConfig struct {
 type DeviceCreator struct {
 	cfg  DeviceCreatorConfig
 	slot *createSlot
+	// javaEnv is the JAVA_HOME avdmanager ran with at startup, when the
+	// server's own environment had none that worked; every create gets it.
+	javaEnv []string
 
 	// Seams; tests replace them.
 	run      func(ctx context.Context, env []string, name string, args ...string) (stdout, stderr []byte, err error)
@@ -157,11 +164,14 @@ type DeviceCreator struct {
 // falls to the android CLI's profiles (profilesFallback) rather than offering
 // a create that fails every time.
 func NewDeviceCreator(cfg DeviceCreatorConfig) *DeviceCreator {
+	var javaEnv []string
 	if cfg.AVDManager != "" && cfg.RegisterAVDs != nil {
-		if why := avdManagerFailure(cfg.AVDManager, cfg.AVDHome); why != "" {
+		env, why := avdManagerJava(cfg)
+		if why != "" {
 			fmt.Fprintf(os.Stderr, "warning: New device is not using %s, which does not run: %s\n", cfg.AVDManager, why)
 			cfg.AVDManager = ""
 		}
+		javaEnv = env
 	}
 	androidOK := cfg.AVDManager != "" && cfg.RegisterAVDs != nil
 	if !androidOK && cfg.Simcap == "" {
@@ -171,9 +181,10 @@ func NewDeviceCreator(cfg DeviceCreatorConfig) *DeviceCreator {
 		cfg.AVDManager = ""
 	}
 	return &DeviceCreator{
-		cfg:  cfg,
-		slot: &createSlot{},
-		run:  runTool,
+		cfg:     cfg,
+		slot:    &createSlot{},
+		javaEnv: javaEnv,
+		run:     runTool,
 		images: func() []android.SystemImage {
 			return android.InstalledSystemImages(cfg.SDK)
 		},
@@ -217,10 +228,11 @@ const avdManagerCheckTimeout = 20 * time.Second
 // to locate a Java Runtime". Running it, with the env a create gets, is the
 // one check that agrees with the script; `list device -c` only lists the
 // device definitions.
-func avdManagerFailure(avdmanager, avdHome string) string {
+func avdManagerFailure(avdmanager, avdHome string, javaEnv []string) string {
 	ctx, cancel := context.WithTimeout(context.Background(), avdManagerCheckTimeout)
 	defer cancel()
-	out, errOut, err := runTool(ctx, []string{"ANDROID_AVD_HOME=" + avdHome}, avdmanager, "list", "device", "-c")
+	env := append([]string{"ANDROID_AVD_HOME=" + avdHome}, javaEnv...)
+	out, errOut, err := runTool(ctx, env, avdmanager, "list", "device", "-c")
 	switch {
 	case err == nil:
 		return ""
@@ -231,6 +243,29 @@ func avdManagerFailure(avdmanager, avdHome string) string {
 		return msg
 	}
 	return err.Error()
+}
+
+// avdManagerJava runs avdmanager with the server's environment, then with
+// each of cfg.JavaHomes as JAVA_HOME, and returns the first env it runs with
+// (nil for the server's own). why is the first failure when none runs.
+// launchd starts loupe with no JAVA_HOME and the macOS java stub on PATH, so
+// on a Mac whose JDK is Homebrew's the server's own environment always fails.
+func avdManagerJava(cfg DeviceCreatorConfig) (env []string, why string) {
+	why = avdManagerFailure(cfg.AVDManager, cfg.AVDHome, nil)
+	if why == "" {
+		return nil, ""
+	}
+	homes := cfg.JavaHomes
+	if homes == nil {
+		homes = android.JavaHomes
+	}
+	for _, h := range homes() {
+		env := []string{"JAVA_HOME=" + h}
+		if avdManagerFailure(cfg.AVDManager, cfg.AVDHome, env) == "" {
+			return env, ""
+		}
+	}
+	return nil, why
 }
 
 func (c *DeviceCreator) androidOffered() bool { return c.cfg.AVDManager != "" }
@@ -633,7 +668,8 @@ func (c *DeviceCreator) createAVD(ctx context.Context, req CreateDeviceRequest, 
 	}
 	// avdmanager reads ANDROID_AVD_HOME, unlike the android CLI, so the AVD
 	// lands where loupe scans whatever the environment says.
-	out, errOut, err := c.run(ctx, []string{"ANDROID_AVD_HOME=" + c.cfg.AVDHome}, c.cfg.AVDManager, args...)
+	env := append([]string{"ANDROID_AVD_HOME=" + c.cfg.AVDHome}, c.javaEnv...)
+	out, errOut, err := c.run(ctx, env, c.cfg.AVDManager, args...)
 	dir := filepath.Join(c.cfg.AVDHome, req.Name+".avd")
 	_, statErr := os.Stat(filepath.Join(dir, "config.ini"))
 	if err != nil || statErr != nil {

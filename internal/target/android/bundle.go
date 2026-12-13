@@ -317,6 +317,33 @@ func javaHome() string {
 	return strings.TrimSpace(string(out))
 }
 
+// JavaHomes are the JDK homes to give a tool that starts Java from JAVA_HOME,
+// as avdmanager does, in javaCandidates' order: each one's bin/java is a file.
+// Links are kept, not resolved: avdmanager runs $JAVA_HOME/bin/java, so a
+// link works, and /opt/homebrew/opt/openjdk still works after a brew upgrade
+// moves the Cellar directory it leads to.
+// launchd starts loupe without the shell's JAVA_HOME and with the macOS stub
+// first on PATH, so a Homebrew JDK that works in Terminal is found only here.
+func JavaHomes() []string { return javaHomes(javaCandidates(javaHome, javaOnPath)) }
+
+func javaHomes(javas []string) []string {
+	var out []string
+	for _, j := range javas {
+		if fi, err := os.Stat(j); err != nil || fi.IsDir() {
+			continue
+		}
+		home := filepath.Dir(filepath.Dir(j))
+		dup := false
+		for _, h := range out {
+			dup = dup || h == home
+		}
+		if !dup {
+			out = append(out, home)
+		}
+	}
+	return out
+}
+
 func isZip(path string) bool {
 	f, err := os.Open(path)
 	if err != nil {
