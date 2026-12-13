@@ -161,10 +161,11 @@ func (a *APKSim) SyncSerial(d DeviceInfo, listed bool) { a.proc.SyncSerial(d, li
 // BootsOnOpen implements target.Booter: Open boots a stopped simulator.
 func (a *APKSim) BootsOnOpen() bool { return a.proc.Status().State != "running" }
 
-// Boot implements target.Starter.
+// Boot implements target.Starter. A first boot, which downloads the engine
+// pack, outlives ctx; see bootDetached.
 func (a *APKSim) Boot(ctx context.Context) error {
 	a.MarkUsed()
-	return a.proc.Boot(ctx)
+	return a.proc.bootDetached(ctx, a.MarkUsed)
 }
 
 // Stop implements target.Stopper.
@@ -290,7 +291,9 @@ func (a *APKSim) Open(ctx context.Context, opts target.Options) (target.Stream, 
 		}
 	}()
 	if a.proc.Status().State != "running" {
-		if err := a.proc.Boot(ctx); err != nil {
+		// A viewer that leaves during a first boot leaves the download
+		// running, and the next Open joins it.
+		if err := a.proc.bootDetached(ctx, a.MarkUsed); err != nil {
 			return nil, err
 		}
 	}
