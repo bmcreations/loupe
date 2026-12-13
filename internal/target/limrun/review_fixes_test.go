@@ -819,7 +819,7 @@ func TestAdoptedRowsReconcileAgainstListings(t *testing.T) {
 	}
 }
 
-// Video is unverified, so a live instance may never report a stream size.
+// Before the first picture arrives there is no stream size.
 // With points and the ax tree's scale known but no pixel size, the centre
 // Inspect reports, fed back to Tap, Swipe and a viewer Touch, must reach the
 // same point on every path.

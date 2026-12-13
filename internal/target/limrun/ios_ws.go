@@ -30,10 +30,11 @@ const (
 	WSMessageBinary WSMessageType = 2
 )
 
-// IOSConn is the minimal WebSocket connection used by IOSTarget: JSON text
-// frames for control requests and replies, and (see the VIDEO note below)
-// binary frames for H.264. Production uses DialWSConn; tests inject an
-// in-memory implementation.
+// IOSConn is the minimal WebSocket connection used by IOSTarget. Both of its
+// sockets carry JSON text frames only: control requests and replies on the
+// instance's /signaling socket, WebRTC signaling on endpointWebSocketUrl (see
+// ios_rtc.go). Production uses DialWSConn; tests inject an in-memory
+// implementation.
 type IOSConn interface {
 	Read(ctx context.Context) (WSMessageType, []byte, error)
 	Write(ctx context.Context, typ WSMessageType, data []byte) error
@@ -274,6 +275,12 @@ type iosStream struct {
 
 	closeOnce sync.Once
 
+	// video is the WebRTC receiver feeding this stream, if one started.
+	// videoMu orders its pictures against each other; the parameter-set
+	// caches below are only touched under it or by readLoop.
+	video   *rtcReceiver
+	videoMu sync.Mutex
+
 	// Latest parameter sets seen on the wire, and the combined config last
 	// emitted. Only readLoop touches them.
 	sps, pps, cfgSent []byte
@@ -322,6 +329,9 @@ func newStream(conn IOSConn, owner *IOSTarget, meta target.Meta, token string, n
 		controlOnly: controlOnly,
 	}
 	go s.readLoop()
+	if !controlOnly {
+		go s.keepAlive()
+	}
 	return s
 }
 
@@ -349,9 +359,13 @@ func (s *iosStream) Close() error {
 		}
 		s.mu.Lock()
 		s.closed = true
+		v := s.video
 		s.mu.Unlock()
 		s.cancel()
 		closeErr = s.conn.Close()
+		if v != nil {
+			_ = v.Close()
+		}
 	})
 	<-s.stopped
 	return closeErr
@@ -643,9 +657,63 @@ func (s *iosStream) Text(text string) error {
 	return nil
 }
 
-// RequestKeyframe does nothing: the control protocol has no keyframe
-// request. (The previous implementation sent a made-up "keyframe" message.)
-func (s *iosStream) RequestKeyframe() error { return nil }
+// RequestKeyframe asks the video receiver for a fresh picture; without one it
+// does nothing, since the control protocol has no keyframe request.
+func (s *iosStream) RequestKeyframe() error {
+	s.mu.Lock()
+	v := s.video
+	s.mu.Unlock()
+	if v == nil {
+		return nil
+	}
+	return v.RequestKeyframe()
+}
+
+// attachVideo records the receiver so Close stops it and RequestKeyframe
+// reaches it. It reports false if the stream closed first.
+func (s *iosStream) attachVideo(r *rtcReceiver) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return false
+	}
+	s.video = r
+	return true
+}
+
+// fail ends the stream with err unless it already ended.
+func (s *iosStream) fail(err error) {
+	s.mu.Lock()
+	if !s.closed && s.err == nil {
+		s.err = err
+	}
+	s.mu.Unlock()
+	s.cancel()
+}
+
+// feedVideo takes one access unit from the receiver.
+func (s *iosStream) feedVideo(au []byte, _ uint32) bool {
+	s.videoMu.Lock()
+	defer s.videoMu.Unlock()
+	return s.handleVideoPayload(au)
+}
+
+// keepAlive tells the instance a viewer is attached, as the SDK's signaling
+// transport does, until the stream ends.
+func (s *iosStream) keepAlive() {
+	t := time.NewTicker(rtcKeepAliveEvery)
+	defer t.Stop()
+	for {
+		select {
+		case <-t.C:
+			if err := s.write(newReqID(), "keepAlive", nil); err != nil {
+				return
+			}
+		case <-s.ctx.Done():
+			return
+		}
+	}
+}
 
 func (s *iosStream) readLoop() {
 	// Deferred first so it runs last, after stopped is closed: Close waits
@@ -664,7 +732,7 @@ func (s *iosStream) readLoop() {
 		mt, data, err := s.conn.Read(s.ctx)
 		if err != nil {
 			s.mu.Lock()
-			if !s.closed {
+			if !s.closed && s.err == nil {
 				s.err = fmt.Errorf("limrun: iOS stream read: %s", scrubToken(err.Error(), s.token))
 			}
 			s.mu.Unlock()
@@ -711,31 +779,14 @@ func (s *iosStream) updateDimensions(w, h int, scale float64) {
 	}
 }
 
-// ---- VIDEO: UNVERIFIED ----
+// ---- VIDEO ----
 //
-// !!! LOUD: NOTHING BELOW HAS BEEN SEEN WORKING AGAINST A REAL LIMRUN
-// INSTANCE. !!!
-//
-// The Limrun SDK's control channel carries no video. Screen streaming is
-// WebRTC, negotiated over this same /signaling socket, and the SDK ships no
-// H.264-over-WebSocket path. This PR's original design assumed the server
-// pushes Annex B H.264 as binary WebSocket messages, and handleVideoPayload
-// below implements exactly that, tolerantly, because it costs nothing when no
-// binary frame ever arrives: the viewer then just stays on its first frame
-// and Screenshot (a CLI call) keeps working.
-//
-// What is NOT known without a live account:
-//   - whether the signaling socket ever delivers H.264 in binary frames;
-//   - whether a signaling offer/answer exchange is required before it does,
-//     and what that exchange looks like (the base module already depends on
-//     pion, so a WebRTC receiver is possible, but that is a base-side or
-//     follow-up change, not something this package can add alone);
-//   - whether the streamToken (not the control token) is what streaming
-//     wants.
-//
-// Until someone watches a real session, treat the viewer's video as
-// unimplemented and the control path as the only part with a known shape.
-const videoVerified = false
+// The control socket carries no video. Frames arrive over WebRTC, negotiated
+// on the instance's endpointWebSocketUrl with its streamToken (ios_rtc.go,
+// observed against a live lim 0.78 iOS instance). The receiver reassembles
+// RTP into Annex B access units and hands them to feedVideo, which lands here.
+// The binary-frame path below is kept because handleVideoPayload is the one
+// place that classifies H.264 for the stream, whatever carried it.
 
 // handleVideoPayload classifies an Annex B H.264 payload using internal/h264
 // and emits Config (SPS+PPS) and picture (IDR keyframe / delta) frames onto

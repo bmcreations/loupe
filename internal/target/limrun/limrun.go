@@ -329,6 +329,60 @@ type limWhoami struct {
 	Organization  string `json:"organization"`
 }
 
+// UnmarshalJSON reads both whoami shapes. lim 0.78 prints
+// {"type":"organization","organization":{"id":…,"displayName":…},
+// "permissions":[…]}; "organization" is an object there, so decoding it into a
+// string failed, dropped the reply to the plain-text path and left the org
+// empty. The flat {"authenticated","email","org"} form stays accepted.
+func (w *limWhoami) UnmarshalJSON(b []byte) error {
+	var raw struct {
+		Type          string          `json:"type"`
+		Authenticated bool            `json:"authenticated"`
+		Email         string          `json:"email"`
+		User          json.RawMessage `json:"user"`
+		Org           json.RawMessage `json:"org"`
+		OrgName       string          `json:"org_name"`
+		Organization  json.RawMessage `json:"organization"`
+	}
+	if err := json.Unmarshal(b, &raw); err != nil {
+		return err
+	}
+	// nameOf takes a JSON string, or an object's display name, name or email.
+	nameOf := func(m json.RawMessage) (name, email string) {
+		if len(m) == 0 {
+			return "", ""
+		}
+		var s string
+		if json.Unmarshal(m, &s) == nil {
+			return s, ""
+		}
+		var o struct {
+			DisplayName string `json:"displayName"`
+			Name        string `json:"name"`
+			Email       string `json:"email"`
+		}
+		if json.Unmarshal(m, &o) == nil {
+			return firstNonEmpty(o.DisplayName, o.Name), o.Email
+		}
+		return "", ""
+	}
+	orgA, _ := nameOf(raw.Org)
+	orgB, _ := nameOf(raw.Organization)
+	userName, userEmail := nameOf(raw.User)
+	*w = limWhoami{
+		Authenticated: raw.Authenticated,
+		Email:         firstNonEmpty(raw.Email, userEmail),
+		User:          userName,
+		Org:           orgA,
+		OrgName:       raw.OrgName,
+		Organization:  orgB,
+	}
+	if raw.Type != "" {
+		w.Authenticated = true
+	}
+	return nil
+}
+
 func (p *Provider) whoami(ctx context.Context, env []string) (limWhoami, error) {
 	cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
@@ -1159,14 +1213,18 @@ func (p *Provider) finishStartIOS(key, instanceID string, info limInstanceInfo) 
 		osVersion:  osVer,
 		endpoint:   info.signalingURL(),
 		token:      info.authToken(),
-		runCLI:     p.runCLI,
-		envFn:      p.cliEnv,
-		dial:       p.dialIOSStream,
-		now:        p.now,
-		trace:      p.trace,
-		width:      w,
-		height:     h,
-		scale:      info.Scale,
+		// Video is WebRTC signaled over the endpoint socket, which only the
+		// stream token opens (ios_rtc.go).
+		videoEndpoint: socketURLFrom(info.Status.EndpointWebSocketURL),
+		videoToken:    info.Status.StreamToken,
+		runCLI:        p.runCLI,
+		envFn:         p.cliEnv,
+		dial:          p.dialIOSStream,
+		now:           p.now,
+		trace:         p.trace,
+		width:         w,
+		height:        h,
+		scale:         info.Scale,
 	}
 
 	p.mu.Lock()

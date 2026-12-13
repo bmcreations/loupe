@@ -29,6 +29,27 @@ func signalingURLFrom(apiURL string) string {
 	return u.JoinPath("signaling").String()
 }
 
+// socketURLFrom is a Limrun WebSocket URL with its scheme moved to wss (ws for
+// plain http, used by tests) and its query and fragment dropped, so the
+// credential is added by the dialer and never read from a stored URL. Empty
+// when u is not an http(s)/ws(s) URL with a host.
+func socketURLFrom(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Host == "" {
+		return ""
+	}
+	switch u.Scheme {
+	case "https", "wss":
+		u.Scheme = "wss"
+	case "http", "ws":
+		u.Scheme = "ws"
+	default:
+		return ""
+	}
+	u.RawQuery, u.Fragment = "", ""
+	return u.String()
+}
+
 // instanceOrigin builds the policy the control token is dialed under. The
 // token goes only to a host that is both a Limrun vendor host (streamOrigins:
 // limrun.com, .app, .net, .dev and their subdomains) and the instance's own

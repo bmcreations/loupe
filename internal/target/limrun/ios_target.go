@@ -33,6 +33,11 @@ type IOSTarget struct {
 	// sent as the `token` query parameter.
 	endpoint string
 	token    string
+	// videoEndpoint is `status.endpointWebSocketUrl` as wss and videoToken is
+	// status.streamToken: the WebRTC signaling socket (ios_rtc.go). Empty when
+	// the instance reported none, which leaves the stream control-only.
+	videoEndpoint string
+	videoToken    string
 
 	runCLI func(ctx context.Context, env []string, args ...string) ([]byte, error)
 	envFn  func() []string
@@ -58,6 +63,9 @@ type IOSTarget struct {
 	// background, so a stream opened before any Inspect still learns it.
 	ptProbed bool
 	stream   *iosStream
+
+	// rtc tunes the WebRTC receiver; zero in production, set by tests.
+	rtc rtcSettings
 }
 
 var (
@@ -95,7 +103,8 @@ func (t *IOSTarget) dialConn(ctx context.Context) (IOSConn, error) {
 
 // Open dials the signaling socket and returns a live target.Stream. Nothing is
 // sent to start a stream: the control protocol has no such request, and
-// whether video arrives at all is UNVERIFIED (see videoVerified).
+// video is a separate WebRTC session on the instance's stream endpoint, started
+// here when the target has one (see startVideo).
 func (t *IOSTarget) Open(ctx context.Context, opts target.Options) (target.Stream, error) {
 	conn, err := t.dialConn(ctx)
 	if err != nil {
@@ -121,8 +130,10 @@ func (t *IOSTarget) Open(ctx context.Context, opts target.Options) (target.Strea
 		t.ptProbed = true
 	}
 	t.mu.Unlock()
-	if !videoVerified && t.trace != nil {
-		t.trace(map[string]any{"kind": "cloud", "provider": "limrun", "op": "ios-video-unverified"})
+	if t.videoEndpoint != "" {
+		go t.startVideo(ctx, s)
+	} else if t.trace != nil {
+		t.trace(map[string]any{"kind": "cloud", "provider": "limrun", "op": "ios-no-video-endpoint"})
 	}
 	if probe {
 		// Learn the size in points now, so touches from a viewer that never
@@ -134,6 +145,38 @@ func (t *IOSTarget) Open(ctx context.Context, opts target.Options) (target.Strea
 	// Open returns and then closes the old one itself; closing it first ends
 	// the viewer session that is still reading from it.
 	return s, nil
+}
+
+// startVideo opens the WebRTC receiver for s and feeds its pictures to the
+// stream. It ends the stream with an error if the receiver cannot start or
+// later stops: a viewer with no video has nothing to show, and the session
+// will reopen it.
+func (t *IOSTarget) startVideo(ctx context.Context, s *iosStream) {
+	dial := t.dial
+	if dial == nil {
+		dial = DialWSConn
+	}
+	conn, err := dial(ctx, t.videoEndpoint, t.videoToken)
+	if err != nil {
+		s.fail(err)
+		return
+	}
+	r, err := startRTC(ctx, conn, t.videoToken, newReqID(), s.feedVideo, t.trace, t.rtc)
+	if err != nil {
+		s.fail(err)
+		return
+	}
+	if !s.attachVideo(r) {
+		_ = r.Close()
+		return
+	}
+	select {
+	case <-r.Done():
+		if err := r.Err(); err != nil {
+			s.fail(err)
+		}
+	case <-s.ctx.Done():
+	}
 }
 
 // learnPoints asks the instance for its size in points: deviceInfo on the
@@ -308,8 +351,8 @@ func (t *IOSTarget) iosArgs(verb string, positional []string, flags ...string) [
 // tapAction is a tap at device-pixel coordinates. The wire tap is in points.
 // With a known stream size, screenWidth and screenHeight name the pixel
 // space the coordinates are in, so the server converts with the screen's own
-// geometry. Without one (video is unverified, so a live instance may never
-// report a size) the coordinates are converted here with whatever scale is
+// geometry. Without one (a stream that has not delivered its first picture
+// has no size) the coordinates are converted here with whatever scale is
 // known, like every other input, and no pixel space is named: a tap is never
 // left in pixels that the server would read as points.
 func (t *IOSTarget) tapAction(x, y int) map[string]any {
