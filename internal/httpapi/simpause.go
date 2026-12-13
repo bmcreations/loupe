@@ -57,20 +57,72 @@ var (
 	}
 )
 
-// simStillIdle repeats the pass's checks on id: no session, claim or hands-off
-// mark, and, unless the caller's own idle shutdown holds id, no shutdown or
-// boot running here. A claim or a session also stamps a use, which the
-// simulator's own checks see.
+// simHoldStampEvery is how often a held simulator's use is stamped again:
+// far under the shortest freeze (60 s), on its own clock so a slow pass or
+// an Android stop never delays it.
+var simHoldStampEvery = 10 * time.Second
+
+// simPassBudget bounds one whole pass, sweep, freezes and shutdowns
+// together. What it cuts short waits for the next pass.
+const simPassBudget = deviceLifeTimeout
+
+// WatchIdleSimulators stamps held simulators and runs the idle pass until
+// ctx ends. main starts it only where simulators are discovered.
+func (m *Manager) WatchIdleSimulators(ctx context.Context) {
+	go func() {
+		t := time.NewTicker(simHoldStampEvery)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				m.stampHeldSimulators()
+			}
+		}
+	}()
+	t := time.NewTicker(pauseCheckEvery)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			m.pauseIdleSimulators(ctx)
+		}
+	}
+}
+
+// simHeld reports a session (viewers and recordings), a claim or the
+// hands-off mark on id here. The caller holds m.mu.
+func (m *Manager) simHeld(id string) bool {
+	_, open := m.sessions[id]
+	return open || (m.claimed != nil && m.claimed(id)) || (m.handsOff != nil && m.handsOff(id))
+}
+
+// stampHeldSimulators stamps every booted simulator held here as used, so
+// a server that freezes sees the hold whichever server it is on, including
+// a hands-off mark it cannot read. It runs with both settings at 0.
+func (m *Manager) stampHeldSimulators() {
+	m.mu.Lock()
+	var held []*ios.Simulator
+	for id, t := range m.targets {
+		if sim, ok := t.(*ios.Simulator); ok && sim.Info().Booted() && m.simHeld(id) {
+			held = append(held, sim)
+		}
+	}
+	m.mu.Unlock()
+	for _, sim := range held {
+		sim.MarkUsed()
+	}
+}
+
+// simStillIdle repeats the pass's checks on id: not held, and, unless the
+// caller's own idle shutdown holds id, no shutdown or boot running here.
 func (m *Manager) simStillIdle(id string, ownStop bool) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if _, open := m.sessions[id]; open {
-		return false
-	}
-	if m.claimed != nil && m.claimed(id) {
-		return false
-	}
-	if m.handsOff != nil && m.handsOff(id) {
+	if m.simHeld(id) {
 		return false
 	}
 	if ownStop {
@@ -80,31 +132,21 @@ func (m *Manager) simStillIdle(id string, ownStop bool) bool {
 	return !(ok && ended.pending) && !m.lifeBusy[id]
 }
 
-// pauseIdleSimulators is one pass over simulators. Each one with a session
-// (viewers and recordings) or a claim, from this server, is stamped used, so
-// a server that freezes sees the use whichever server it came through; that
-// runs even with both settings at 0. A simulator is frozen or shut down only
-// when it is not hands off and has no shutdown or boot running here; the
-// rest of the rules (booted slim by loupe, no call or log follow in flight,
-// no Simulator.app, no Device Hub) are checked under the simulator's lock.
+// pauseIdleSimulators is one pass over simulators, inside simPassBudget. It
+// stamps held ones first. A simulator is frozen or shut down only when it
+// is not held and has no shutdown or boot running here; the rest of the
+// rules (booted slim by loupe, no call or log follow in flight, no
+// Simulator.app, no Device Hub) are checked under the simulator's lock.
 func (m *Manager) pauseIdleSimulators(ctx context.Context) {
+	m.stampHeldSimulators()
+	ctx, cancel := context.WithTimeout(ctx, simPassBudget)
+	defer cancel()
 	m.mu.Lock()
 	pause, shutdown := m.simulatorPause, m.simulatorShutdown
 	var candidates []*ios.Simulator
 	for id, t := range m.targets {
 		sim, ok := t.(*ios.Simulator)
-		if !ok || !sim.Info().Booted() {
-			continue
-		}
-		if _, open := m.sessions[id]; open {
-			sim.MarkUsed()
-			continue
-		}
-		if m.claimed != nil && m.claimed(id) {
-			sim.MarkUsed()
-			continue
-		}
-		if m.handsOff != nil && m.handsOff(id) {
+		if !ok || !sim.Info().Booted() || m.simHeld(id) {
 			continue
 		}
 		if ended, ok := m.shutAt[id]; (ok && ended.pending) || m.lifeBusy[id] {
@@ -114,14 +156,17 @@ func (m *Manager) pauseIdleSimulators(ctx context.Context) {
 	}
 	m.mu.Unlock()
 	// A tree left stopped with no marker is a freeze that crashed.
-	sctx, cancel := context.WithTimeout(ctx, pauseBudget)
+	sctx, scancel := context.WithTimeout(ctx, pauseBudget)
 	ios.SweepStopped(sctx)
-	cancel()
+	scancel()
 	if pause <= 0 && shutdown <= 0 {
 		return
 	}
 	now := time.Now()
 	for _, sim := range candidates {
+		if ctx.Err() != nil {
+			return
+		}
 		idle, ok := sim.IdleFor(now)
 		if !ok {
 			continue
@@ -131,9 +176,7 @@ func (m *Manager) pauseIdleSimulators(ctx context.Context) {
 			m.stopIdleSimulator(ctx, sim, shutdown)
 		case pause > 0 && idle >= pause && !sim.Paused():
 			id := sim.ID()
-			pctx, cancel := context.WithTimeout(ctx, pauseBudget)
-			freezeSim(pctx, sim, pause, func() bool { return m.simStillIdle(id, false) })
-			cancel()
+			freezeSim(ctx, sim, pause, func() bool { return m.simStillIdle(id, false) })
 		}
 	}
 }

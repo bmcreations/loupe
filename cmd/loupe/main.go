@@ -607,6 +607,7 @@ func main() {
 		// before the first listing asks simctl about it.
 		ios.SetFreezeHooks(*addr, tracer.Record)
 		ios.SweepAtStart(ctx)
+		go mgr.WatchIdleSimulators(ctx)
 		var n int
 		simcapBin, n = startSimulators(ctx, mgr, *simcapPath, ios.CheckSimcap, ios.ListSimulators, newSimListLog())
 		registered += n

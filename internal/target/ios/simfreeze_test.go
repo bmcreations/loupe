@@ -75,9 +75,9 @@ func newFakeProcs(t *testing.T, procs ...proc) *fakeProcs {
 		if !f.deaf[s] {
 			for i := range f.procs {
 				if f.procs[i].pid == pid {
-					if sig == syscall.SIGSTOP {
+					if sig == sigStop {
 						f.procs[i].stat = "T"
-					} else if sig == syscall.SIGCONT {
+					} else if sig == sigCont {
 						f.procs[i].stat = "S"
 					}
 				}
@@ -175,7 +175,7 @@ func TestFreezeSignalsOnlyTheTree(t *testing.T) {
 	readyToFreeze(t, udidA, 100)
 	mustFreeze(t, udidA, minute)
 	got := f.signalled()
-	if len(got) == 0 || got[0] != (sent{100, syscall.SIGSTOP}) {
+	if len(got) == 0 || got[0] != (sent{100, sigStop}) {
 		t.Fatalf("first signal = %v, want SIGSTOP to the root", got)
 	}
 	for _, s := range got {
@@ -216,7 +216,7 @@ func TestFreezeCatchesChildForkedBetweenRounds(t *testing.T) {
 	f.onSignal = func(f *fakeProcs, s sent) {
 		// The root forks a child just as the first round reaches its last
 		// process: the child is missing from that round's scan.
-		if !forked && s == (sent{102, syscall.SIGSTOP}) {
+		if !forked && s == (sent{102, sigStop}) {
 			forked = true
 			f.procs = append(f.procs, proc{104, 103, "R", "/usr/libexec/late"})
 		}
@@ -230,7 +230,7 @@ func TestFreezeCatchesChildForkedBetweenRounds(t *testing.T) {
 func TestFreezeRollsBackWhenAProcessWontStop(t *testing.T) {
 	f := newFakeProcs(t, twoSims()...)
 	readyToFreeze(t, udidA, 100)
-	f.deaf[sent{103, syscall.SIGSTOP}] = true
+	f.deaf[sent{103, sigStop}] = true
 	froze, err := freezeIfIdle(context.Background(), udidA, minute)
 	if froze || err == nil {
 		t.Fatalf("freezeIfIdle = %v, %v; want false and an error", froze, err)
@@ -247,7 +247,7 @@ func TestFreezeRollsBackWhenAProcessWontStop(t *testing.T) {
 		t.Fatal("rollback did not set the awake hold")
 	}
 	// The hold keeps the next pass from trying again at once.
-	delete(f.deaf, sent{103, syscall.SIGSTOP})
+	delete(f.deaf, sent{103, sigStop})
 	if froze, _ := freezeIfIdle(context.Background(), udidA, minute); froze {
 		t.Fatal("froze inside the awake hold")
 	}
@@ -257,7 +257,7 @@ func TestThawFailureKeepsMarker(t *testing.T) {
 	f := newFakeProcs(t, twoSims()...)
 	readyToFreeze(t, udidA, 100)
 	mustFreeze(t, udidA, minute)
-	f.deaf[sent{101, syscall.SIGCONT}] = true
+	f.deaf[sent{101, sigCont}] = true
 	err := wakeSim(context.Background(), udidA)
 	if !errors.Is(err, ErrNotThawed) {
 		t.Fatalf("wake = %v, want ErrNotThawed", err)
@@ -265,7 +265,7 @@ func TestThawFailureKeepsMarker(t *testing.T) {
 	if !Paused(udidA) {
 		t.Fatal("thaw failure removed the marker")
 	}
-	delete(f.deaf, sent{101, syscall.SIGCONT})
+	delete(f.deaf, sent{101, sigCont})
 	if err := wakeSim(context.Background(), udidA); err != nil || Paused(udidA) {
 		t.Fatalf("second wake = %v, paused %v; want thawed", err, Paused(udidA))
 	}
@@ -276,7 +276,7 @@ func TestMarkerWrittenBeforeFirstStop(t *testing.T) {
 	readyToFreeze(t, udidA, 100)
 	seen := false
 	f.onSignal = func(_ *fakeProcs, s sent) {
-		if !seen && s.sig == syscall.SIGSTOP {
+		if !seen && s.sig == sigStop {
 			seen = true
 			if !Paused(udidA) {
 				t.Error("first SIGSTOP sent before the marker was written")
@@ -664,10 +664,10 @@ func TestForgetKeepsTheMarkerWhenTheThawFails(t *testing.T) {
 	readyToFreeze(t, udidA, 100)
 	mustFreeze(t, udidA, minute)
 	f.mu.Lock()
-	f.deaf[sent{100, syscall.SIGCONT}] = true
+	f.deaf[sent{100, sigCont}] = true
 	f.mu.Unlock()
 	Forget(context.Background(), udidA)
-	waitFor(t, "a thaw attempt", func() bool { return slices.Contains(f.signalled(), sent{100, syscall.SIGCONT}) })
+	waitFor(t, "a thaw attempt", func() bool { return slices.Contains(f.signalled(), sent{100, sigCont}) })
 	unlock, err := lockSim(context.Background(), udidA) // waits out the attempt
 	if err != nil {
 		t.Fatal(err)

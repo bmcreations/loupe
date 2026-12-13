@@ -64,24 +64,27 @@ func bootedSim(t *testing.T, m *Manager, udid string) *ios.Simulator {
 	return sim
 }
 
-// A viewer or a claim on this server restarts a simulator's idle clock on
-// every pass, even with the freeze off here: another server that freezes
-// reads the same clock.
+// A viewer, a claim or the hands-off mark on this server restarts a
+// simulator's idle clock, even with the freeze off here: another server
+// that freezes reads the same clock and not this server's hands-off list.
 func TestSimulatorPassStampsHoldersWithPauseOff(t *testing.T) {
 	m := NewManager(target.Options{})
 	watched := bootedSim(t, m, "SIM-WATCHED")
 	claimed := bootedSim(t, m, "SIM-CLAIMED")
+	handsOff := bootedSim(t, m, "SIM-HANDSOFF")
 	idle := bootedSim(t, m, "SIM-IDLE")
 	m.SetSimulatorPause(0)
 	m.mu.Lock()
 	m.sessions[watched.ID()] = nil
 	m.mu.Unlock()
 	m.SetClaimed(func(id string) bool { return id == claimed.ID() })
+	m.SetHandsOff(func(id string) bool { return id == handsOff.ID() })
 
-	m.pauseIdleSimulators(context.Background())
+	// The stamp loop's own tick, which no pass waits on.
+	m.stampHeldSimulators()
 
 	now := time.Now()
-	for _, sim := range []*ios.Simulator{watched, claimed} {
+	for _, sim := range []*ios.Simulator{watched, claimed, handsOff} {
 		if d, ok := sim.IdleFor(now); !ok || d > time.Minute {
 			t.Errorf("%s: idle %v ok=%v, want just stamped", sim.ID(), d, ok)
 		}
@@ -237,8 +240,37 @@ func TestSimulatorPassSkipsHeldSimulators(t *testing.T) {
 	if got := frozen(); len(got) != 1 || got[0] != sims["FREE"].ID() {
 		t.Errorf("froze %v, want only %s", got, sims["FREE"].ID())
 	}
-	if b := budget(); b <= 0 || b > pauseBudget {
-		t.Errorf("freeze deadline %v away, want within %v", b, pauseBudget)
+	if b := budget(); b <= 0 || b > simPassBudget {
+		t.Errorf("freeze deadline %v away, want within %v", b, simPassBudget)
+	}
+}
+
+// One deadline covers the whole pass: a later freeze does not get a fresh
+// budget of its own, and once the pass deadline is gone the rest wait.
+func TestSimulatorPassSharesOneBudget(t *testing.T) {
+	var mu sync.Mutex
+	var deadlines []time.Time
+	oldF := freezeSim
+	freezeSim = func(ctx context.Context, _ *ios.Simulator, _ time.Duration, _ func() bool) {
+		dl, _ := ctx.Deadline()
+		mu.Lock()
+		deadlines = append(deadlines, dl)
+		mu.Unlock()
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Cleanup(func() { freezeSim = oldF })
+	m := NewManager(target.Options{})
+	for _, u := range []string{"SIM-B1", "SIM-B2"} {
+		bootedSim(t, m, u)
+		idleSince(t, u, 10*time.Minute)
+	}
+	m.SetSimulatorPause(5 * time.Minute)
+	t.Cleanup(func() { m.SetSimulatorPause(0) })
+
+	m.pauseIdleSimulators(context.Background())
+
+	if len(deadlines) != 2 || !deadlines[0].Equal(deadlines[1]) {
+		t.Errorf("freeze deadlines %v, want two equal ones", deadlines)
 	}
 }
 

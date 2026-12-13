@@ -13,7 +13,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 )
 
@@ -109,16 +108,10 @@ func parsePS(out string) []proc {
 }
 
 // signalPID sends sig to pid. A var so tests can record instead.
-var signalPID = func(pid int, sig syscall.Signal) error { return syscall.Kill(pid, sig) }
+var signalPID = killPID
 
 // pidAlive reports whether pid names a process. A var for tests.
-var pidAlive = func(pid int) bool {
-	if pid <= 0 {
-		return false
-	}
-	err := syscall.Kill(pid, 0)
-	return err == nil || errors.Is(err, syscall.EPERM)
-}
+var pidAlive = func(pid int) bool { return pid > 0 && pidExists(pid) }
 
 // simRoot is the launchd_sim whose bootstrap plist sits in udid's device
 // directory, or ok false when that simulator is not running.
@@ -346,7 +339,12 @@ func Wake(ctx context.Context, udid string) error { return wakeSim(ctx, udid) }
 
 // lockSim takes udid's flock, polling so ctx and lockWait bound the wait.
 func lockSim(ctx context.Context, udid string) (func(), error) {
-	path := freezeFile(udid, ".lock")
+	return lockFile(ctx, freezeFile(udid, ".lock"), true, lockWait)
+}
+
+// lockFile takes path's flock, exclusive or shared, polling so ctx and wait
+// bound the wait. The kernel drops it if this process dies holding it.
+func lockFile(ctx context.Context, path string, exclusive bool, wait time.Duration) (func(), error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, err
 	}
@@ -354,22 +352,19 @@ func lockSim(ctx context.Context, udid string) (func(), error) {
 	if err != nil {
 		return nil, err
 	}
-	deadline := time.Now().Add(lockWait)
+	deadline := time.Now().Add(wait)
 	for {
-		err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
-		if err == nil {
-			return func() {
-				_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
-				f.Close()
-			}, nil
+		ok, err := tryFlock(f, exclusive)
+		if ok {
+			return func() { funlock(f); f.Close() }, nil
 		}
-		if !errors.Is(err, syscall.EWOULDBLOCK) {
+		if err != nil {
 			f.Close()
 			return nil, err
 		}
 		if time.Now().After(deadline) {
 			f.Close()
-			return nil, fmt.Errorf("lock %s: held for %s", filepath.Base(path), lockWait)
+			return nil, fmt.Errorf("lock %s: held for %s", filepath.Base(path), wait)
 		}
 		select {
 		case <-ctx.Done():
@@ -599,7 +594,7 @@ func stopTree(ctx context.Context, udid string) (int, error) {
 		// todo keeps the tree's order, so the root is stopped first and
 		// cannot start a child the rest of the round misses.
 		for _, p := range todo {
-			_ = signalPID(p.pid, syscall.SIGSTOP)
+			_ = signalPID(p.pid, sigStop)
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
@@ -628,7 +623,7 @@ func contTree(ctx context.Context, udid string) (int, error) {
 			return len(tree), fmt.Errorf("%d of %d processes still stopped after %d rounds", len(todo), len(tree), round)
 		}
 		for _, p := range todo {
-			_ = signalPID(p.pid, syscall.SIGCONT)
+			_ = signalPID(p.pid, sigCont)
 		}
 		time.Sleep(2 * time.Millisecond)
 	}
