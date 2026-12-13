@@ -236,3 +236,49 @@ func TestParsePidof(t *testing.T) {
 		}
 	}
 }
+
+// TestParseAmStarting covers `am start` without -W, which prints a
+// Starting line and no Status. The first case is the wear apksim's answer
+// to a full class name, exit 0; the error cases are what am prints after
+// that line when it fails.
+func TestParseAmStarting(t *testing.T) {
+	const comp = "dev.bmcreations.loupe.handset/dev.bmcreations.loupe.handset.android.MainActivity"
+	exit1 := errors.New("exit status 1")
+	for _, tc := range []struct {
+		name   string
+		comp   string
+		out    string
+		runErr error
+		ok     bool
+		is     error
+	}{
+		{"short form for a full name", comp, "Starting: Intent { cmp=dev.bmcreations.loupe.handset/.android.MainActivity }\n", nil, true, nil},
+		{"same form", "com.example/.Main", "Starting: Intent { cmp=com.example/.Main }\n", nil, true, nil},
+		{"full form for a short name", "com.example/.Main", "Starting: Intent { cmp=com.example/com.example.Main }\n", nil, true, nil},
+		{"other fields first", "com.example/.Main", "Starting: Intent { act=android.intent.action.MAIN flg=0x10000000 cmp=com.example/.Main (has extras) }\n", nil, true, nil},
+		{"already in front", "com.example/.Main", "Starting: Intent { cmp=com.example/.Main }\nWarning: Activity not started, its current task has been brought to the front\n", nil, true, nil},
+		{"no such activity", "com.example/.Nope", "Starting: Intent { cmp=com.example/.Nope }\nError type 3\nError: Activity class {com.example/com.example.Nope} does not exist.\n", exit1, false, ErrNoSuchActivity},
+		{"no such activity, exit 0", "com.example/.Nope", "Starting: Intent { cmp=com.example/.Nope }\nError type 3\nError: Activity class {com.example/com.example.Nope} does not exist.\n", nil, false, ErrNoSuchActivity},
+		{"error type alone", "com.example/.Main", "Starting: Intent { cmp=com.example/.Main }\nError type 2\n", nil, false, nil},
+		{"security exception", "com.example/.Main", "Starting: Intent { cmp=com.example/.Main }\nException occurred while executing 'start':\njava.lang.SecurityException: Permission Denial: starting Intent { cmp=com.example/.Main } not exported\n", exit1, false, nil},
+		{"exception, exit 0", "com.example/.Main", "Starting: Intent { cmp=com.example/.Main }\njava.lang.SecurityException: Permission Denial\n", nil, false, nil},
+		{"nothing printed", "com.example/.Main", "", nil, false, nil},
+		{"exit 1 alone", "com.example/.Main", "Starting: Intent { cmp=com.example/.Main }\n", exit1, false, nil},
+		{"another component", "com.example/.Main", "Starting: Intent { cmp=com.other/.Main }\n", nil, false, nil},
+		{"another class", "com.example/.Main", "Starting: Intent { cmp=com.example/.MainX }\n", nil, false, nil},
+		{"no cmp", "com.example/.Main", "Starting: Intent { act=android.intent.action.MAIN }\n", nil, false, nil},
+	} {
+		res, err := parseAmStarting(tc.comp, tc.out, tc.runErr)
+		if tc.ok {
+			if err != nil || res == nil || res.Activity != tc.comp {
+				t.Errorf("%s: %+v, %v, want Activity %q", tc.name, res, err, tc.comp)
+			}
+			continue
+		}
+		if err == nil {
+			t.Errorf("%s: accepted %+v", tc.name, res)
+		} else if tc.is != nil && !errors.Is(err, tc.is) {
+			t.Errorf("%s: %v, want %v", tc.name, err, tc.is)
+		}
+	}
+}

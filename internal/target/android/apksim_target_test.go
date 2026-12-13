@@ -3,7 +3,10 @@ package android
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -273,14 +276,83 @@ func TestWindowsForeground(t *testing.T) {
 	}
 }
 
-func TestAPKSimLaunch(t *testing.T) {
+// apksimAmStartWear is what `adb -s emulator-5556 shell am start -n
+// <pkg>/<pkg>.android.MainActivity` printed on a wear apksim right after
+// the first install, exit 0, before the engine had made control.sock.
+const apksimAmStartWear = "Starting: Intent { cmp=dev.bmcreations.loupe.handset/.android.MainActivity }\n"
+
+// withFakeADB points a's runtime at a fake adb that logs its argv to the
+// returned file and answers `shell am start` with $FAKE_AM_OUT, exiting
+// $FAKE_AM_EXIT, and lists a's serial as a ready adb device.
+func withFakeADB(t *testing.T, a *APKSim, out string, exit int) string {
+	t.Helper()
+	dir := t.TempDir()
+	log := filepath.Join(dir, "argv")
+	bin := filepath.Join(dir, "adb")
+	script := "#!/bin/sh\n" +
+		"printf '%s\\n' \"$*\" >> \"$FAKE_ADB_LOG\"\n" +
+		"case \"$*\" in\n" +
+		"  *' shell am start '*) printf '%s' \"$FAKE_AM_OUT\"; exit \"$FAKE_AM_EXIT\" ;;\n" +
+		"esac\n"
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("FAKE_ADB_LOG", log)
+	t.Setenv("FAKE_AM_OUT", out)
+	t.Setenv("FAKE_AM_EXIT", strconv.Itoa(exit))
+	a.rt.cfg.ADB = ADB{Path: bin}
+	a.proc.SyncSerial(DeviceInfo{Serial: "emulator-5600", State: "device"}, true)
+	return log
+}
+
+// TestAPKSimLaunchNeedsNoControl is the first launch after an install: adb
+// lists the simulator but the engine has no control.sock yet, so the
+// launch has to go through adb.
+func TestAPKSimLaunchNeedsNoControl(t *testing.T) {
 	a, srv := newTestAPKSim(t, okAll)
+	a.ctl = func() (*ApksimControl, error) {
+		return nil, errors.New("apksim: connect /x/control.sock: dial unix /x/control.sock: connect: no such file or directory")
+	}
+	log := withFakeADB(t, a, apksimAmStartWear, 0)
+	const pkg, act = "dev.bmcreations.loupe.handset", "dev.bmcreations.loupe.handset.android.MainActivity"
+	res, err := a.Launch(context.Background(), pkg, act)
+	if err != nil || res.Activity != pkg+"/"+act {
+		t.Fatalf("Launch = %+v, %v", res, err)
+	}
+	argv, _ := os.ReadFile(log)
+	want := "-s emulator-5600 shell am start -n '" + pkg + "/" + act + "'\n"
+	if string(argv) != want {
+		t.Fatalf("adb argv = %q, want %q", argv, want)
+	}
+	if got := srv.commands(); len(got) != 0 {
+		t.Fatalf("control commands = %q, want none", got)
+	}
+}
+
+func TestAPKSimLaunch(t *testing.T) {
+	a, _ := newTestAPKSim(t, okAll)
+	withFakeADB(t, a, "Starting: Intent { cmp=com.example/.Main }\n", 0)
 	res, err := a.Launch(context.Background(), "com.example", ".Main")
 	if err != nil || res.Activity != "com.example/.Main" {
 		t.Fatalf("Launch = %+v, %v", res, err)
 	}
-	if got := srv.commands(); !slices.Equal(got, []string{"am start -n com.example/.Main"}) {
-		t.Fatalf("commands = %q", got)
+
+	for _, tc := range []struct {
+		name string
+		out  string
+		exit int
+		is   error
+	}{
+		{"missing activity", "Starting: Intent { cmp=com.example/.Nope }\nError type 3\nError: Activity class {com.example/com.example.Nope} does not exist.\n", 1, ErrNoSuchActivity},
+		{"missing activity, exit 0", "Starting: Intent { cmp=com.example/.Nope }\nError type 3\nError: Activity class {com.example/com.example.Nope} does not exist.\n", 0, ErrNoSuchActivity},
+		{"nothing printed", "", 0, nil},
+	} {
+		b, _ := newTestAPKSim(t, okAll)
+		withFakeADB(t, b, tc.out, tc.exit)
+		_, err := b.Launch(context.Background(), "com.example", ".Nope")
+		if err == nil || (tc.is != nil && !errors.Is(err, tc.is)) {
+			t.Errorf("%s: %v, want an error wrapping %v", tc.name, err, tc.is)
+		}
 	}
 
 	if err := a.CheckLaunch("com.example", ""); !errors.Is(err, target.ErrNoControl) {
@@ -292,19 +364,15 @@ func TestAPKSimLaunch(t *testing.T) {
 	if err := a.CheckLaunch("com.example", ".Main $(id)"); !errors.Is(err, target.ErrBadLaunchName) {
 		t.Fatalf("bad activity: %v", err)
 	}
-
-	bad, _ := newTestAPKSim(t, func(int, string) string {
-		return okReply("Starting: Intent { cmp=com.example/.Nope }\nError: Activity class {com.example/com.example.Nope} does not exist.\n")
-	})
-	if _, err := bad.Launch(context.Background(), "com.example", ".Nope"); !errors.Is(err, ErrNoSuchActivity) {
-		t.Fatalf("missing activity: %v", err)
-	}
 }
 
 func TestAPKSimAdbCallsNeedAListedSerial(t *testing.T) {
 	a, _ := newTestAPKSim(t, okAll)
 	if _, err := a.Install(context.Background(), []string{"/x.apk"}, target.InstallOptions{}); !errors.Is(err, target.ErrDeviceUnreachable) {
 		t.Fatalf("Install before adb lists it: %v", err)
+	}
+	if _, err := a.Launch(context.Background(), "com.example", ".Main"); !errors.Is(err, target.ErrDeviceUnreachable) {
+		t.Fatalf("Launch before adb lists it: %v", err)
 	}
 	a.proc.mu.Lock()
 	a.proc.run = nil

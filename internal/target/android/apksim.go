@@ -581,25 +581,27 @@ func (a *APKSim) CheckLaunch(app, activity string) error {
 	return nil
 }
 
-// Launch implements target.Launcher with `am start -n pkg/activity` over the
-// control connection. No shell runs it, and CheckLaunch has limited both
-// names to package and class characters.
+// Launch implements target.Launcher with `adb shell am start -n
+// pkg/activity`, the adb path Install takes. It does not need the control
+// connection: right after the first install the engine had no control.sock
+// yet, and a launch over it failed while adb's am start worked. CheckLaunch
+// has limited both names to package and class characters, and the
+// component reaches the device's shell through shellQuote.
+//
+// It sends no -W and asks no pidof, neither of which has been checked on
+// apksim, so the result names the component asked for and no pid.
 func (a *APKSim) Launch(ctx context.Context, app, activity string) (*target.LaunchResult, error) {
 	if err := a.CheckLaunch(app, activity); err != nil {
 		return nil, err
 	}
-	component := app + "/" + activity
-	out, err := a.do(ctx, "am start -n "+component)
+	defer a.begin()()
+	d, err := a.adbDevice()
 	if err != nil {
 		return nil, err
 	}
-	if s := string(out); strings.Contains(s, "Error:") {
-		if _, perr := parseAm(component, s, nil); perr != nil {
-			return nil, perr
-		}
-		return nil, fmt.Errorf("am start %s: %s", component, target.LastLine(s))
-	}
-	return &target.LaunchResult{Activity: component}, nil
+	component := app + "/" + activity
+	out, err := d.adb.Shell(ctx, d.info.Serial, "am", "start", "-n", shellQuote(component))
+	return parseAmStarting(component, out, err)
 }
 
 // apksimStream is a simulator's picture with input over the control
