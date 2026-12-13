@@ -310,6 +310,91 @@ func apksimSizeMatches(p ApksimProfile, w, h int) bool {
 	return w == p.Width && h == p.Height || w == p.Height && h == p.Width
 }
 
+// apksimVerdict is what one -health answer means for a simulator's video.
+type apksimVerdict int
+
+const (
+	apksimWait    apksimVerdict = iota // no ring yet, and the load bound has not passed
+	apksimEmpty                        // a ring with no frame yet
+	apksimFrame                        // a frame of the profile's size
+	apksimFail                         // the pack cannot show video; the reason says why
+	apksimGone                         // the engine that made the ring is gone
+	apksimUnknown                      // a state this loupe does not know
+)
+
+// apksimJudge reads one -health answer. The load check and Open both decide
+// through it, so they fail a pack for the same reasons. engineAt is when the
+// engine was first seen, zero while it is not up: the engine makes the ring
+// only once the first app launches, so a missing ring before then, or within
+// apksimLoadBound after, is a wait and not a failure.
+func apksimJudge(h ApksimHealth, p ApksimProfile, engineAt, now time.Time) (apksimVerdict, string) {
+	switch h.State {
+	case "frames":
+		if apksimSizeMatches(p, h.Width, h.Height) {
+			return apksimFrame, ""
+		}
+		return apksimFail, fmt.Sprintf("frame is %dx%d, profile %s is %dx%d", h.Width, h.Height, p.ID, p.Width, p.Height)
+	case "no_frames":
+		return apksimEmpty, ""
+	case "producer_gone":
+		return apksimGone, "the engine that made the ring is gone"
+	case "no_ring", "bad_ring", "bad_dir":
+		if engineAt.IsZero() || now.Before(engineAt.Add(apksimLoadBound)) {
+			return apksimWait, ""
+		}
+		what, state := "no ring", h.State
+		if h.State != "no_ring" {
+			what = "no usable ring"
+		}
+		if h.Error != "" {
+			state += ": " + h.Error
+		}
+		return apksimFail, fmt.Sprintf("load check: %s %s after the engine started (%s)", what, apksimLoadBound, state)
+	}
+	return apksimUnknown, fmt.Sprintf("apksim ring: unknown health state %q", h.State)
+}
+
+// apksimNoRingWait is the -wait for a health call while there is no ring:
+// up to the load bound once the engine is up, so the bound is judged on time,
+// and a short poll while it is not.
+func apksimNoRingWait(engineAt, now time.Time) time.Duration {
+	w := time.Second
+	if !engineAt.IsZero() {
+		w = engineAt.Add(apksimLoadBound).Sub(now)
+	}
+	return min(max(w, 100*time.Millisecond), apksimHealthWait)
+}
+
+// apksimCLIVersion is the android CLI version a pack directory belongs to,
+// from ApksimPackDir's <packs>/<version>/apksim layout, or "".
+func apksimCLIVersion(packDir string) string {
+	if packDir == "" || filepath.Base(packDir) != "apksim" {
+		return ""
+	}
+	v := filepath.Base(filepath.Dir(packDir))
+	if v == "." || v == string(filepath.Separator) {
+		return ""
+	}
+	return v
+}
+
+// apksimNoVideoErr is the error a stream open returns when video is off for
+// packDir. It names the android CLI version, since a pack is that version's.
+func apksimNoVideoErr(packDir, why string) error {
+	if v := apksimCLIVersion(packDir); v != "" {
+		return fmt.Errorf("%w: %s (android CLI %s)", ErrApksimNoVideo, why, v)
+	}
+	return fmt.Errorf("%w: %s", ErrApksimNoVideo, why)
+}
+
+// sleepCtx waits d or until ctx ends.
+func sleepCtx(ctx context.Context, d time.Duration) {
+	select {
+	case <-ctx.Done():
+	case <-time.After(d):
+	}
+}
+
 // loadCheck is the load check, run once the engine is up: within
 // apksimLoadBound of engineAt, -health must find a ring with a live engine
 // behind it. The engine, and so the ring, starts with the first app, not with
@@ -321,38 +406,27 @@ func (v *ApksimVideo) loadCheck(ctx context.Context, dir, packDir string, p Apks
 	if enc == "" {
 		return
 	}
-	deadline := engineAt.Add(apksimLoadBound)
 	for {
 		h, err := apksimHealth(ctx, enc, dir, 0)
 		if ctx.Err() != nil {
 			return
 		}
-		switch {
-		case err != nil:
+		if err != nil {
 			log.Printf("apksim: load check on %s: %v", dir, err)
 			return
-		case h.State == "frames":
-			if !apksimSizeMatches(p, h.Width, h.Height) {
-				v.MarkNoVideo(packDir, fmt.Sprintf("first frame is %dx%d, profile %s is %dx%d", h.Width, h.Height, p.ID, p.Width, p.Height))
-			}
-			return
-		case h.State == "no_frames":
-			return
-		case h.State == "producer_gone":
-			return // the engine went away; its own exit handles that
-		case h.State == "bad_dir":
-			v.MarkNoVideo(packDir, "load check: "+h.Error)
-			return
 		}
-		if time.Now().After(deadline) {
-			v.MarkNoVideo(packDir, fmt.Sprintf("load check: no ring %s after the engine started (%s)", apksimLoadBound, h.State))
+		verdict, why := apksimJudge(h, p, engineAt, time.Now())
+		switch verdict {
+		case apksimFail:
+			v.MarkNoVideo(packDir, why)
 			return
-		}
-		select {
-		case <-ctx.Done():
+		case apksimUnknown:
+			log.Printf("apksim: load check on %s: %s", dir, why)
 			return
-		case <-time.After(100 * time.Millisecond):
+		case apksimFrame, apksimEmpty, apksimGone:
+			return // a gone engine is its own exit's business
 		}
+		sleepCtx(ctx, 100*time.Millisecond)
 	}
 }
 
@@ -371,6 +445,10 @@ type ApksimStreamConfig struct {
 	Foreground func() bool
 	// OnError is told each helper error line, for the row's lastError.
 	OnError func(string)
+	// EngineUp reports when the engine was first seen, zero while it is not
+	// up yet. The load bound counts from then. Nil counts as up when Open is
+	// called.
+	EngineUp func() time.Time
 }
 
 // ApksimVideoStream is a simulator's H.264 picture from loupe-apksim-enc.
@@ -409,49 +487,66 @@ type apksimHelper struct {
 	exited chan struct{}
 }
 
-// OpenApksimStream opens a simulator's picture. It asks -health, waiting up to
-// apksimHealthWait each time, until the ring holds a frame, and only then
-// starts the stream helper, which would otherwise exit with no frame. On
-// no_frames it asks again while ctx lasts; if an app was in the foreground
-// when it asked, the frames check fails instead and video turns off for the
-// pack. producer_gone wraps ErrApksimNotRunning.
+// OpenApksimStream opens a simulator's picture. It asks -health until the
+// ring holds a frame, and only then starts the stream helper, which would
+// otherwise exit with no frame. It judges each answer as the load check does
+// (apksimJudge): no ring is a wait until apksimLoadBound after the engine came
+// up, then a failure. On no_frames it asks again, waiting apksimHealthWait,
+// while ctx lasts; if an app was in the foreground for a whole wait, the
+// frames check fails instead. A failure turns video off for the pack, and a
+// failure another check caches meanwhile ends the wait. producer_gone wraps
+// ErrApksimNotRunning.
 func (v *ApksimVideo) OpenApksimStream(ctx context.Context, cfg ApksimStreamConfig, opts target.Options) (*ApksimVideoStream, error) {
 	v.ensureChecked(ctx)
 	if why := v.NoVideo(cfg.PackDir); why != "" {
-		return nil, fmt.Errorf("%w: %s", ErrApksimNoVideo, why)
+		return nil, apksimNoVideoErr(cfg.PackDir, why)
 	}
 	enc, _, caps := v.paths()
+	opened := time.Now()
+	engineUp := cfg.EngineUp
+	if engineUp == nil {
+		engineUp = func() time.Time { return opened }
+	}
+	wait := apksimNoRingWait(engineUp(), opened)
+ask:
 	for {
 		fg := cfg.Foreground != nil && cfg.Foreground()
-		h, err := apksimHealth(ctx, enc, cfg.Dir, apksimHealthWait)
+		asked := time.Now()
+		h, err := apksimHealth(ctx, enc, cfg.Dir, wait)
 		if err != nil {
 			return nil, err
 		}
-		switch h.State {
-		case "frames":
-			if !apksimSizeMatches(cfg.Profile, h.Width, h.Height) {
-				why := fmt.Sprintf("frame is %dx%d, profile %s is %dx%d", h.Width, h.Height, cfg.Profile.ID, cfg.Profile.Width, cfg.Profile.Height)
-				v.MarkNoVideo(cfg.PackDir, why)
-				return nil, fmt.Errorf("%w: %s", ErrApksimNoVideo, why)
-			}
-		case "producer_gone":
-			return nil, fmt.Errorf("%w: the engine that made the ring is gone", ErrApksimNotRunning)
-		case "bad_dir":
-			return nil, fmt.Errorf("apksim ring: %s", h.Error)
-		case "no_frames", "no_ring", "bad_ring":
-			if fg && h.State == "no_frames" {
+		engineAt := engineUp()
+		verdict, why := apksimJudge(h, cfg.Profile, engineAt, time.Now())
+		switch verdict {
+		case apksimFrame:
+			break ask
+		case apksimFail:
+			v.MarkNoVideo(cfg.PackDir, why)
+			return nil, apksimNoVideoErr(cfg.PackDir, why)
+		case apksimGone:
+			return nil, fmt.Errorf("%w: %s", ErrApksimNotRunning, why)
+		case apksimUnknown:
+			return nil, errors.New(why)
+		case apksimEmpty:
+			if fg && wait == apksimHealthWait {
 				why := fmt.Sprintf("no frame in %s with an app in the foreground", apksimHealthWait)
 				v.MarkNoVideo(cfg.PackDir, why)
-				return nil, fmt.Errorf("%w: %s", ErrApksimNoVideo, why)
+				return nil, apksimNoVideoErr(cfg.PackDir, why)
 			}
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-			continue
-		default:
-			return nil, fmt.Errorf("apksim ring: unknown health state %q", h.State)
+			wait = apksimHealthWait
+		case apksimWait:
+			wait = apksimNoRingWait(engineAt, time.Now())
 		}
-		break
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if why := v.NoVideo(cfg.PackDir); why != "" {
+			return nil, apksimNoVideoErr(cfg.PackDir, why)
+		}
+		if time.Since(asked) < 50*time.Millisecond {
+			sleepCtx(ctx, 100*time.Millisecond)
+		}
 	}
 
 	s := &ApksimVideoStream{

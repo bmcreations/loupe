@@ -893,6 +893,7 @@ func (p *ApksimProcess) OpenVideo(ctx context.Context, opts target.Options, fore
 	s, err := p.rt.cfg.Video.OpenApksimStream(ctx, ApksimStreamConfig{
 		Dir: dir, PackDir: packDir, Profile: profile, Name: p.name,
 		Foreground: foreground, OnError: p.setLastError,
+		EngineUp: func() time.Time { return p.engineUp(run) },
 	}, opts)
 	if err != nil {
 		return nil, err

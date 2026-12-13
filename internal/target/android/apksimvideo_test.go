@@ -163,8 +163,8 @@ func TestApksimOpenNoFramesWithAppIsNoVideo(t *testing.T) {
 		t.Error("noVideo leaked to another pack")
 	}
 	// The cache answers the next open without a health call.
-	if _, err := v.OpenApksimStream(context.Background(), cfg, target.Options{}); !errors.Is(err, ErrApksimNoVideo) {
-		t.Errorf("second Open = %v", err)
+	if _, err := v.OpenApksimStream(context.Background(), cfg, target.Options{}); !errors.Is(err, ErrApksimNoVideo) || !strings.Contains(err.Error(), "android CLI 1") {
+		t.Errorf("second Open = %v, want ErrApksimNoVideo naming the android CLI version", err)
 	}
 }
 
@@ -193,6 +193,75 @@ func TestApksimOpenWrongSizeIsNoVideo(t *testing.T) {
 	}
 	if !strings.Contains(v.NoVideo(cfg.PackDir), "1080x1920") {
 		t.Errorf("NoVideo = %q", v.NoVideo(cfg.PackDir))
+	}
+}
+
+func shortLoadBound(t *testing.T) {
+	t.Helper()
+	old := apksimLoadBound
+	apksimLoadBound = 300 * time.Millisecond
+	t.Cleanup(func() { apksimLoadBound = old })
+}
+
+func TestApksimOpenNoRingAfterEngineUpIsBounded(t *testing.T) {
+	_, v, cfg := newApksimVideoTest(t)
+	shortLoadBound(t)
+	t.Setenv("LOUPE_APKSIM_FAKE_HEALTH", "no_ring")
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	start := time.Now()
+	_, err := v.OpenApksimStream(ctx, cfg, target.Options{})
+	if !errors.Is(err, ErrApksimNoVideo) {
+		t.Fatalf("Open = %v, want ErrApksimNoVideo at the load bound", err)
+	}
+	if d := time.Since(start); d > 3*time.Second {
+		t.Errorf("Open took %s, bound is %s", d, apksimLoadBound)
+	}
+	if !strings.Contains(err.Error(), "android CLI 1") {
+		t.Errorf("Open = %v, want the android CLI version", err)
+	}
+	if !strings.Contains(v.NoVideo(cfg.PackDir), "no ring") {
+		t.Errorf("NoVideo = %q", v.NoVideo(cfg.PackDir))
+	}
+}
+
+func TestApksimOpenNoRingBeforeEngineUpWaits(t *testing.T) {
+	_, v, cfg := newApksimVideoTest(t)
+	shortLoadBound(t)
+	t.Setenv("LOUPE_APKSIM_FAKE_HEALTH", "no_ring")
+	cfg.EngineUp = func() time.Time { return time.Time{} }
+	if err := v.CheckFiles(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if _, err := v.OpenApksimStream(ctx, cfg, target.Options{}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Open = %v, want the caller's deadline", err)
+	}
+	if v.NoVideo(cfg.PackDir) != "" {
+		t.Errorf("no ring before the engine started turned video off: %q", v.NoVideo(cfg.PackDir))
+	}
+}
+
+func TestApksimOpenStopsOnAFailureCachedMeanwhile(t *testing.T) {
+	f, v, cfg := newApksimVideoTest(t)
+	t.Setenv("LOUPE_APKSIM_FAKE_HEALTH", "no_frames")
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := v.OpenApksimStream(ctx, cfg, target.Options{})
+		done <- err
+	}()
+	apksimWaitFor(t, func() bool { return f.count("enc.log", "health") >= 2 })
+	v.MarkNoVideo(cfg.PackDir, "load check: first frame is 1080x1920")
+	select {
+	case err := <-done:
+		if !errors.Is(err, ErrApksimNoVideo) || !strings.Contains(err.Error(), "1080x1920") {
+			t.Errorf("Open = %v, want the cached failure", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Open kept asking after the pack's video was turned off")
 	}
 }
 
