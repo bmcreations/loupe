@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"slices"
 	"strings"
@@ -258,5 +259,55 @@ func TestAndroidToolsChangedAfterAnUpgrade(t *testing.T) {
 	defer mu.Unlock()
 	if !slices.Equal(steps, []string{""}) {
 		t.Errorf("Changed saw steps %q, want one call after the step cleared", steps)
+	}
+}
+
+// The adoption hook runs after every adoption pass, one that adopted some
+// engines and failed on others included, and not while the host's lock is
+// held: it replays adb's listing, which takes the device sync's and the
+// manager's locks.
+func TestAPKSimAdoptionRunsTheHookAfterAdopting(t *testing.T) {
+	cases := []struct {
+		name  string
+		names []string
+		err   error
+	}{
+		{name: "adopted", names: []string{"a"}},
+		{name: "some failed", names: []string{"a"}, err: errors.New("b does not answer ping")},
+		{name: "none", names: nil},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			e := newAPKSimHostEnv(t, "a", "b")
+			adopted := false
+			e.s.apksim.adopt = func(context.Context) ([]string, error) { adopted = true; return c.names, c.err }
+			var calls int
+			var rows []string
+			e.s.apksim.OnAdopt(func() {
+				calls++
+				if !adopted {
+					t.Error("hook ran before adoption")
+				}
+				rows = e.ids()
+				slices.Sort(rows)
+				if !e.s.apksim.mu.TryLock() {
+					t.Error("hook ran with the host's lock held")
+				} else {
+					e.s.apksim.mu.Unlock()
+				}
+			})
+			e.s.SetAPKSim(true)
+			if calls != 1 {
+				t.Fatalf("hook ran %d times, want 1", calls)
+			}
+			if !slices.Equal(rows, []string{"apksim:a", "apksim:b"}) {
+				t.Errorf("rows when the hook ran = %q, want both", rows)
+			}
+			// A later sync does not adopt again, so it does not replay.
+			e.s.SyncAPKSim()
+			if calls != 1 {
+				t.Errorf("hook ran %d times after a second sync, want 1", calls)
+			}
+		})
 	}
 }

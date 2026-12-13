@@ -549,6 +549,9 @@ func main() {
 	// already own. Every device is registered, ready or not: one that is
 	// unauthorized is listed with the reason, which is how the user learns to
 	// accept the prompt.
+	// feed is adb's device sync, nil without adb. apksim adoption replays its
+	// last listing.
+	var feed *deviceSync
 	if needScrcpy && !skipADB {
 		build := func(d android.DeviceInfo) target.Target {
 			return android.NewDevice(adb, d, jar, scrcpyVersion)
@@ -559,7 +562,7 @@ func main() {
 		names := func(ctx context.Context, ds []android.DeviceInfo) []android.DeviceInfo {
 			return models.Resolve(ctx, avds.Resolve(ctx, ds))
 		}
-		feed := &deviceSync{names: names, apply: func(ds []android.DeviceInfo) int {
+		feed = &deviceSync{names: names, forget: avds.Reset, apply: func(ds []android.DeviceInfo) int {
 			return mgr.SyncDevices(ds, build)
 		}}
 		devices, err := adb.Devices(ctx)
@@ -781,7 +784,13 @@ func main() {
 			PackDir: androidTools.APKSimPackDir,
 			ADB:     adb,
 		})
-		api.SetAPKSimHost(httpapi.NewAPKSimHost(ctx, apksimRT, androidTools.APKSimOffered, androidTools.APKSimPackDir))
+		apksimHost := httpapi.NewAPKSimHost(ctx, apksimRT, androidTools.APKSimOffered, androidTools.APKSimPackDir)
+		if feed != nil {
+			// An adopted engine's serial was dropped from adb's listings as a
+			// droidsim instance nothing owned; offer it to its row now.
+			apksimHost.OnAdopt(func() { feed.replay(ctx) })
+		}
+		api.SetAPKSimHost(apksimHost)
 		api.SetAPKSim(*apksimFlag)
 	}
 	// Firebase remote devices, reserved through the same CLI. Independent of

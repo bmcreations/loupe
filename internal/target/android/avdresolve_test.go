@@ -347,3 +347,93 @@ func TestReadEmulatorPropsRunsOneShell(t *testing.T) {
 		})
 	}
 }
+
+// Reset forgets every answer. After `adb kill-server` the next server numbers
+// transports from 1 again, so the same serial and transport_id can be a
+// different emulator; without the reset its old answer would stick.
+func TestResetForgetsAnswersForAReusedTransport(t *testing.T) {
+	for _, transport := range []string{"1", ""} {
+		t.Run("transport="+transport, func(t *testing.T) {
+			withProcessTable(t, nil)
+			r := newFakeResolver()
+			r.consoleErr = errors.New("console refused")
+			r.props, r.propsOK = emulatorProps{hardware: "ranchu"}, true
+			d := emu("emulator-5560", "device", transport)
+			if got := resolveOne(t, r, d); got.Class != EmulatorOther {
+				t.Fatalf("first emulator: Class = %q, want other", got.Class)
+			}
+			r.Reset()
+			// The new emulator on the same pair answers getprop as droidsim
+			// but its listing carries no droidsim fields.
+			r.props = emulatorProps{hardware: "droidsim"}
+			if got := resolveOne(t, r, d); got.Class != EmulatorDroidsim {
+				t.Errorf("after reset: Class = %q, want droidsim", got.Class)
+			}
+		})
+	}
+}
+
+// adb's listing naming droidsim wins over a remembered answer for the same
+// serial and transport_id, an AVD name included, with or without a
+// transport_id and without a reset.
+func TestDroidsimListingWinsOverARememberedAnswer(t *testing.T) {
+	cases := []struct {
+		name      string
+		console   string
+		props     emulatorProps
+		wantFirst EmulatorClass
+	}{
+		{name: "other", props: emulatorProps{hardware: "ranchu"}, wantFirst: EmulatorOther},
+		{name: "avd", console: "Pixel_9", wantFirst: EmulatorAVD},
+	}
+	for _, c := range cases {
+		for _, transport := range []string{"4", ""} {
+			t.Run(c.name+"/transport="+transport, func(t *testing.T) {
+				withProcessTable(t, nil)
+				r := newFakeResolver()
+				r.console = c.console
+				if c.console == "" {
+					r.consoleErr = errors.New("console refused")
+				}
+				r.props, r.propsOK = c.props, true
+				d := emu("emulator-5560", "device", transport)
+				if got := resolveOne(t, r, d); got.Class != c.wantFirst {
+					t.Fatalf("first: Class = %q, want %q", got.Class, c.wantFirst)
+				}
+				for _, listedAs := range []DeviceInfo{
+					{Product: "droidsim_arm64"},
+					{Device: "droidsim"},
+				} {
+					d2 := d
+					d2.Product, d2.Device = listedAs.Product, listedAs.Device
+					got := resolveOne(t, r, d2)
+					if got.Class != EmulatorDroidsim || got.AVD != "" {
+						t.Errorf("listed %+v: Class %q AVD %q, want droidsim and no AVD", listedAs, got.Class, got.AVD)
+					}
+				}
+			})
+		}
+	}
+}
+
+// Reset and Resolve run on different goroutines: the tracking loop resets,
+// the retry ticker resolves.
+func TestResetAndResolveAreSafeTogether(t *testing.T) {
+	withProcessTable(t, nil)
+	r := NewAVDResolver(ADB{})
+	r.consoleName = func(context.Context, ADB, string) (string, error) { return "", errors.New("no console") }
+	r.readProps = func(context.Context, ADB, string) (emulatorProps, bool) {
+		return emulatorProps{hardware: "ranchu"}, true
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 200; i++ {
+			r.Reset()
+		}
+	}()
+	for i := 0; i < 200; i++ {
+		r.Resolve(context.Background(), []DeviceInfo{emu("emulator-5560", "device", "1")})
+	}
+	<-done
+}

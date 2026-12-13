@@ -31,6 +31,13 @@ import (
 // serial is never remembered, so every call tries it again. Entries for
 // serials adb no longer lists are dropped on the next call, which also covers
 // an adb too old to report transport_id.
+//
+// A remembered answer is not the last word. adb's listing naming droidsim
+// replaces any other remembered answer for the same key, since it costs
+// nothing to read and nothing else lists that way. And transport_ids are
+// only unique within one adb server: after a restart the same serial and id
+// can be another emulator, so the caller calls Reset when its tracking
+// session ends.
 type AVDResolver struct {
 	adb   ADB
 	mu    sync.Mutex
@@ -66,6 +73,14 @@ func consoleAVDName(ctx context.Context, adb ADB, serial string) (string, error)
 // hold a shell open; it is asked again on the next listing.
 const resolveTimeout = 2 * time.Second
 
+// Reset forgets every remembered answer, so each serial is asked again on
+// the next call. Call it when adb's track-devices session ends.
+func (r *AVDResolver) Reset() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	clear(r.known)
+}
+
 // Resolve returns devices with Class set on every emulator it can classify,
 // and AVD on every one it can name. One that cannot be classified yet is
 // returned pending. The process table is read at most once per call, and
@@ -93,11 +108,15 @@ func (r *AVDResolver) Resolve(ctx context.Context, devices []DeviceInfo) []Devic
 		key := d.Serial + "/" + d.TransportID
 		live[key] = true
 		res, ok := r.known[key]
-		if !ok {
+		switch {
+		case !ok:
 			res = r.classify(ctx, d, table)
 			if res.class != EmulatorPending {
 				r.known[key] = res
 			}
+		case res.class != EmulatorDroidsim && listedAsDroidsim(d):
+			res = resolved{class: EmulatorDroidsim}
+			r.known[key] = res
 		}
 		out[i].Class = res.class
 		if res.avd != "" {

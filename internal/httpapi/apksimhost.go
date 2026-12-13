@@ -40,6 +40,9 @@ type APKSimHost struct {
 	// setting goes off, and the first listing after it comes on. Tests run
 	// it inline.
 	spawn func(func())
+	// onAdopt runs after each adoption pass, with mu released. Nil means
+	// nothing runs.
+	onAdopt func()
 
 	// mu orders the setting's changes against listings, so a listing never
 	// puts a row back while the setting goes off.
@@ -69,6 +72,12 @@ func NewAPKSimHost(ctx context.Context, rt *android.ApksimRuntime, offered func(
 		spawn:   func(f func()) { go f() },
 	}
 }
+
+// OnAdopt sets f to run after each adoption pass, whatever it adopted, with
+// the host's lock released. main passes adb's last listing through the device
+// sync again: an adopted engine's serial was dropped as a droidsim instance
+// nothing owned, and adb sends no new listing for it. Call before SetAPKSim.
+func (h *APKSimHost) OnAdopt(f func()) { h.onAdopt = f }
 
 // SetAPKSimHost enables apksim rows and the apksim platform. Call SetAPKSim
 // after to apply the setting.
@@ -135,6 +144,13 @@ func (s *Server) syncAPKSim() bool {
 	if h == nil {
 		return false
 	}
+	adopted := false
+	// Registered first, so it runs after the unlock below.
+	defer func() {
+		if adopted && h.onAdopt != nil {
+			h.onAdopt()
+		}
+	}()
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if !h.on {
@@ -162,7 +178,7 @@ func (s *Server) syncAPKSim() bool {
 		}
 	}
 	if !h.adopted {
-		h.adopted = true
+		h.adopted, adopted = true, true
 		if names, err := h.adopt(h.ctx); err != nil {
 			log.Printf("apksim: adopt running simulators: %v", err)
 		} else if len(names) > 0 {
