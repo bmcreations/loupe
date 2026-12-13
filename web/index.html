@@ -39,6 +39,54 @@
     if (/[?&]peek(=|&|$)/.test(window.location.search)) document.documentElement.classList.add('peek');
   } catch (e) { /* no URL: not a peek */ }
 })();
+// Who this page is, asked while the modules download: a share guest's page
+// is held to one target (app.js awaits this before it starts anything), and
+// asking here costs the owner no extra round trip. Three tries, each cut off
+// after 5s, so the answer always settles: the parsed answer, or null when
+// none came. null is not an owner page: app.js locks the page, and the boot
+// probe below sends nothing. authWait keeps the top bar and the corner
+// buttons hidden until app.js knows whose page this is.
+//
+// Only a complete answer is taken (known): master or none with no scope, or
+// session with no scope or with a whole one (target, perm view or control, a
+// deadline that parses, the share's id). Anything else, an unknown method or
+// a scope missing a part, is retried like a failed read: a half-read answer
+// must never pass for the owner's page. states.js's authRole holds app.js to
+// the same rule.
+(function () {
+  document.documentElement.classList.add('authWait');
+  function known(a) {
+    if (!a || typeof a !== 'object') return false;
+    var m = a.method;
+    if (m !== 'master' && m !== 'session' && m !== 'none') return false;
+    var s = a.scope;
+    if (s == null) return true;
+    if (m !== 'session' || typeof s !== 'object') return false;
+    return typeof s.target === 'string' && s.target !== '' &&
+      (s.perm === 'view' || s.perm === 'control') &&
+      typeof s.notAfter === 'string' && isFinite(Date.parse(s.notAfter)) &&
+      typeof s.share === 'string' && s.share !== '';
+  }
+  function once() {
+    var ctl = window.AbortController ? new AbortController() : null;
+    var timer = setTimeout(function () { if (ctl) ctl.abort(); }, 5000);
+    return fetch('/api/auth', { credentials: 'same-origin', cache: 'no-store', signal: ctl ? ctl.signal : undefined })
+      .then(function (r) { if (!r.ok) throw new Error('status ' + r.status); return r.json(); })
+      .then(function (a) {
+        clearTimeout(timer);
+        if (!known(a)) throw new Error('incomplete answer');
+        return a;
+      }, function (e) { clearTimeout(timer); throw e; });
+  }
+  function attempt(n) {
+    return once().catch(function () {
+      if (n >= 2) return null;
+      return new Promise(function (res) { setTimeout(res, 500 + n * 1000); })
+        .then(function () { return attempt(n + 1); });
+    });
+  }
+  try { window.__loupeAuth = attempt(0); } catch (e) { window.__loupeAuth = null; }
+})();
 </script>
 <title>Loupe</title>
 <meta name="apple-mobile-web-app-title" content="Loupe">
@@ -60,6 +108,10 @@
       <span id="pillName">Loupe</span>
       <!-- pill.js: an emulator running with no window on the Mac. -->
       <span id="pillTag" class="pillTag" hidden>Headless</span>
+      <!-- app.js, a share (`loupe share`). A guest's page: who shared the
+           device and when it ends. The owner's: until when the device shown
+           is shared, and Stop, which a tap on it asks to confirm. -->
+      <span id="pillShare" class="pillShare" hidden><span class="shareText"></span><span class="shareStop" hidden> · Stop</span></span>
       <svg class="chevron" viewBox="0 0 24 24" aria-hidden="true">
         <path d="M7 10l5 5 5-5"/>
       </svg>
@@ -227,21 +279,42 @@
 // client that dies before its first WebSocket frame is completely invisible on
 // the server: the assets return 200 and then nothing happens, which looks
 // identical to a client that loaded fine and found no target.
+//
+// Records wait for the head script's /api/auth answer and go out only on a
+// signed-in answer with no scope: the owner's page or a paired device. A
+// share guest's page, a signed-out one, and one whose answer never came send
+// nothing, so a guest never reaches the host's log, not even a refused POST.
+// Each record is stamped when it happens, so seq and at keep their order.
 (function () {
   var seq = 0;
+  var queue = [];
+  var open = false;
+  function send(body) {
+    if (navigator.sendBeacon) {
+      navigator.sendBeacon('/api/log', new Blob([body], { type: 'application/json' }));
+    } else {
+      fetch('/api/log', { method: 'POST', body: body, keepalive: true });
+    }
+  }
   function beacon(rec) {
     try {
       rec.seq = seq++;
       rec.href = location.href;
       rec.at = Date.now();
       var body = JSON.stringify(rec);
-      if (navigator.sendBeacon) {
-        navigator.sendBeacon('/api/log', new Blob([body], { type: 'application/json' }));
-      } else {
-        fetch('/api/log', { method: 'POST', body: body, keepalive: true });
-      }
+      if (open) send(body);
+      else if (queue && queue.length < 50) queue.push(body);
     } catch (e) { /* a failed probe must never break the page */ }
   }
+  try {
+    Promise.resolve(window.__loupeAuth).then(function (a) {
+      var q = queue;
+      queue = null;
+      if (!a || (a.method !== 'master' && a.method !== 'session') || a.scope != null) return;
+      open = true;
+      for (var i = 0; i < q.length; i++) send(q[i]);
+    }, function () { queue = null; });
+  } catch (e) { queue = null; }
   window.__loupeLog = beacon;
 
   window.addEventListener('error', function (ev) {

@@ -205,8 +205,8 @@ Bearer` or the `loupe_session` cookie (`HttpOnly`, `SameSite=Strict`, `Secure`
 over TLS, 30-day `Max-Age`). The same Origin check applies. `GET /api/auth`
 reports which credential was accepted; `POST /api/pairings` allows only the
 master token or a `canPair` session; `POST /api/pair` and `GET /api/auth` are
-open. A session carries the master token's full authority, and scopes are not
-built. A browser paired this way cannot open `/wt` yet, so the web client still
+open. An ordinary session carries the master token's full authority; only a share's
+sessions are scoped ([security.md](security.md#sharing-one-device)). A browser paired this way cannot open `/wt` yet, so the web client still
 uses the master token. Routes are in [security.md](security.md).
 
 ### Configuration
@@ -369,8 +369,15 @@ Server-side records worth knowing:
 
 ## Known gaps
 
-- **Auth is one shared token with no scoping.** Everyone who has it can drive
-  every target, and the trace cannot tell two holders apart.
+- **Auth is one shared token, and only a share is scoped.** Everyone who has
+  the token or an ordinary paired session can drive every target, and the
+  trace cannot tell two such holders apart. A share
+  ([security.md](security.md#sharing-one-device)) limits one session to one
+  target and a permission. One made by `loupe share` or the MCP `share` tool
+  ends with the command that made it; one made by a bare `POST /api/shares`
+  ends at its deadline or a revoke. There is
+  no admin or per-extension scope, and a revoked ordinary session does not
+  yet close a stream it already opened.
 - **Arbitration is human against agent, and claims are agent against agent.**
   Two viewers both go through, and the last to touch holds the target. Claims
   and `X-Loupe-Viewer` are honest-name coordination, not enforcement.

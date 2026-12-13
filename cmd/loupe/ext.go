@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -104,9 +105,9 @@ func runExt(verb string, args []string, stdout, stderr io.Writer) int {
 	)
 	if verb == "add" {
 		cmd.req.Env = allowlistedEnv()
-		status, raw, err = c.exchange(http.MethodPost, path, cmd.req)
+		status, raw, err = c.exchange(context.Background(), http.MethodPost, path, cmd.req)
 	} else {
-		status, raw, err = c.exchange(http.MethodDelete, path+"?name="+url.QueryEscape(cmd.req.Name), nil)
+		status, raw, err = c.exchange(context.Background(), http.MethodDelete, path+"?name="+url.QueryEscape(cmd.req.Name), nil)
 	}
 	if err != nil {
 		fmt.Fprintln(stderr, prefix, err)

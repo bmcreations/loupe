@@ -520,6 +520,13 @@ func (s *Server) handleInput(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: err.Error()})
 		return
 	}
+	// A share drives the screen as a person would, and nothing past it:
+	// no launch, terminate, openURL or reclaim, and so no extensions. Every
+	// /api/sequence step comes through here too.
+	if credOf(r).scope() != nil && !scopedInputActions[req.Action] {
+		s.outsideScope(w, r, credOf(r).scope())
+		return
+	}
 
 	if req.With != nil && req.Action != "launch" {
 		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: "with is only for the launch action"})
