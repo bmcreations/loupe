@@ -310,16 +310,18 @@ func apksimSizeMatches(p ApksimProfile, w, h int) bool {
 	return w == p.Width && h == p.Height || w == p.Height && h == p.Width
 }
 
-// loadCheck is the load check, run after every listening line: within
-// apksimLoadBound, -health must find a ring with a live engine behind it. A
-// ring is this boot's because the runtime removed any earlier one first. The
-// first frame, if one is there by then, also takes the size check.
-func (v *ApksimVideo) loadCheck(ctx context.Context, dir, packDir string, p ApksimProfile) {
+// loadCheck is the load check, run once the engine is up: within
+// apksimLoadBound of engineAt, -health must find a ring with a live engine
+// behind it. The engine, and so the ring, starts with the first app, not with
+// the listening line. A ring is this boot's because the runtime removed any
+// earlier one first. The first frame, if one is there by then, also takes the
+// size check.
+func (v *ApksimVideo) loadCheck(ctx context.Context, dir, packDir string, p ApksimProfile, engineAt time.Time) {
 	enc, _, _ := v.paths()
 	if enc == "" {
 		return
 	}
-	deadline := time.Now().Add(apksimLoadBound)
+	deadline := engineAt.Add(apksimLoadBound)
 	for {
 		h, err := apksimHealth(ctx, enc, dir, 0)
 		if ctx.Err() != nil {
@@ -343,7 +345,7 @@ func (v *ApksimVideo) loadCheck(ctx context.Context, dir, packDir string, p Apks
 			return
 		}
 		if time.Now().After(deadline) {
-			v.MarkNoVideo(packDir, fmt.Sprintf("load check: no ring %s after the listening line (%s)", apksimLoadBound, h.State))
+			v.MarkNoVideo(packDir, fmt.Sprintf("load check: no ring %s after the engine started (%s)", apksimLoadBound, h.State))
 			return
 		}
 		select {

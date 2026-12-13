@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -31,6 +32,10 @@ var (
 	// apksimAdoptPoll is how often an adopted engine, which is not loupe's
 	// child, is checked for exit.
 	apksimAdoptPoll = 500 * time.Millisecond
+	// apksimEnginePoll is how often a run looks for its engine's control
+	// socket. adbd runs from the listening line, but the engine behind it,
+	// with its socket and ring, starts only when the first app launches.
+	apksimEnginePoll = 250 * time.Millisecond
 )
 
 // Seams for tests, which must not read the real process table or take a port
@@ -39,6 +44,28 @@ var (
 	apksimReservePort = reservePort
 	apksimProcesses   = func(ctx context.Context) ([]process, error) { return listProcesses(ctx) }
 )
+
+// apksimEngineListens reports whether an engine accepts on its control
+// socket. A socket file a dead engine left refuses the connection.
+func apksimEngineListens(sock string) bool {
+	c, err := net.DialTimeout("unix", sock, time.Second)
+	if err != nil {
+		return false
+	}
+	_ = c.Close()
+	return true
+}
+
+// apksimAdbdAnswers reports whether something accepts on adb port port, as an
+// engine's adbd does from its listening line on.
+func apksimAdbdAnswers(port int) bool {
+	c, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), time.Second)
+	if err != nil {
+		return false
+	}
+	_ = c.Close()
+	return true
+}
 
 // ApksimStageDownloadingPack is Status.Stage while a first boot waits on the
 // CLI's pack download.
@@ -233,7 +260,8 @@ type apksimRun struct {
 	packDir   string
 	ctl       *ApksimControl
 	stream    *ApksimVideoStream
-	videoErr  error // set when this boot has no capture library
+	videoErr  error     // set when this boot has no capture library
+	engineAt  time.Time // when the engine first accepted on its socket
 }
 
 // Name is the simulator's name.
@@ -516,12 +544,40 @@ func (p *ApksimProcess) Boot(ctx context.Context) (err error) {
 	}
 	run.listening, run.ctl, run.packDir = true, ctl, cfg.PackDir()
 	p.stage = ""
-	packDir := run.packDir
 	p.mu.Unlock()
-	if videoErr == nil {
-		go video.loadCheck(runCtx, dir, packDir, profile)
-	}
+	go p.watchEngine(runCtx, run)
 	return nil
+}
+
+// watchEngine waits for the engine behind adbd, which starts with the first
+// app, records when it came up, and then runs the load and real-frame checks.
+// Until then there is no ring to check, which is not a failure.
+func (p *ApksimProcess) watchEngine(ctx context.Context, run *apksimRun) {
+	sock := p.rt.cfg.Store.ControlSocket(p.name)
+	for !apksimEngineListens(sock) {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(apksimEnginePoll):
+		}
+	}
+	p.mu.Lock()
+	if run.engineAt.IsZero() {
+		run.engineAt = time.Now()
+	}
+	engineAt, dir, packDir, profile, videoErr := run.engineAt, run.dir, run.packDir, run.profile, run.videoErr
+	p.mu.Unlock()
+	if videoErr != nil {
+		return
+	}
+	p.rt.cfg.Video.loadCheck(ctx, dir, packDir, profile, engineAt)
+}
+
+// engineUp is when run's engine first accepted on its socket, zero before.
+func (p *ApksimProcess) engineUp(run *apksimRun) time.Time {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return run.engineAt
 }
 
 func tailSuffix(t *apksimTail) string {
@@ -729,32 +785,57 @@ func (p *ApksimProcess) adoptLocked(ctx context.Context) (bool, error) {
 	}
 	profile, _ := ApksimProfileByID(sim.Profile)
 
-	_, cancel := context.WithCancel(context.Background())
-	run := &apksimRun{
-		port: port, adopted: true, pids: pids, profile: profile, tail: &apksimTail{max: 4096},
-		done: make(chan struct{}), tornDown: make(chan struct{}), cancel: cancel,
-		grace: apksimStopGrace,
-	}
-	ctl := NewApksimControl(sock, func(err error) { p.fatal(run, err) })
-	if err := ctl.Ping(ctx); err != nil {
-		_ = ctl.Close()
-		cancel()
-		return false, fmt.Errorf("apksim %s: engine %v does not answer ping: %w", p.name, pids, err)
+	// The ping goes through a control of its own with no fatal callback: a
+	// candidate that accepts and does not answer is not stopped, since it is
+	// not adopted. Before its first app an engine runs adbd alone, with no
+	// socket yet; an adbd that answers on its port is adopted without a ping.
+	engineUp := apksimEngineListens(sock)
+	if engineUp {
+		probe := NewApksimControl(sock, nil)
+		err := probe.Ping(ctx)
+		_ = probe.Close()
+		if err != nil {
+			return false, fmt.Errorf("apksim %s: engine %v does not answer ping: %w", p.name, pids, err)
+		}
+	} else if !apksimAdbdAnswers(port + 1) {
+		return false, fmt.Errorf("apksim %s: engine %v does not answer ping, and nothing accepts on its adb port %d", p.name, pids, port+1)
 	}
 	dir, err := cfg.Store.PrepareInstanceDir(p.name)
 	if err != nil {
-		_ = ctl.Close()
-		cancel()
 		return false, err
 	}
-	run.dir = dir
+	// An engine a boot started without the capture library never makes a
+	// ring; that is this run's limit, not the pack's.
+	video := cfg.Video
+	video.ensureChecked(ctx)
+	var videoErr error
+	if _, capLib, _ := video.paths(); capLib != "" {
+		if _, err := os.Stat(filepath.Join(dir, apksimCaptureName)); err != nil {
+			videoErr = fmt.Errorf("%w: the adopted engine runs without %s in %s", ErrApksimNoVideo, apksimCaptureName, dir)
+		}
+	}
+
+	runCtx, cancel := context.WithCancel(context.Background())
+	run := &apksimRun{
+		port: port, adopted: true, pids: pids, dir: dir, profile: profile, tail: &apksimTail{max: 4096},
+		done: make(chan struct{}), tornDown: make(chan struct{}), cancel: cancel,
+		grace: apksimStopGrace, videoErr: videoErr,
+	}
+	if engineUp {
+		run.engineAt = time.Now()
+	}
+	// The run's own control, which stops the run when it fails, exists only
+	// from here on: the run is published and watched before anything can
+	// send through it.
+	ctl := NewApksimControl(sock, func(err error) { p.fatal(run, err) })
 	claimPort(port)
 	run.listening, run.ctl, run.packDir = true, ctl, cfg.PackDir()
 	p.mu.Lock()
 	p.run, p.serial, p.stage, p.adb, p.listed = run, "emulator-"+strconv.Itoa(port), "", DeviceInfo{}, false
 	p.mu.Unlock()
 	go p.watchAdopted(run)
-	log.Printf("apksim %s: adopted engine %v on emulator-%d", p.name, pids, port)
+	go p.watchEngine(runCtx, run)
+	log.Printf("apksim %s: adopted engine %v on emulator-%d (engine up: %v)", p.name, pids, port, engineUp)
 	return true, nil
 }
 

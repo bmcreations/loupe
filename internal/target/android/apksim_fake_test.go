@@ -4,10 +4,14 @@ package android
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/binary"
 	"encoding/json"
 	"flag"
 	"fmt"
+	"image"
+	"image/color"
+	"image/png"
 	"io"
 	"net"
 	"os"
@@ -30,7 +34,8 @@ import (
 // Scenarios come from the environment the parent test sets.
 //
 //	LOUPE_APKSIM_FAKE_DIR      where fakes write their logs
-//	LOUPE_APKSIM_FAKE_CLI      listen | wrongport | exit | stubborn | silent | gated
+//	LOUPE_APKSIM_FAKE_CLI      listen | wrongport | exit | stubborn | silent |
+//	                           stalled | gated
 //	LOUPE_APKSIM_FAKE_SOCK     the control socket the engine serves
 //	LOUPE_APKSIM_FAKE_HEALTH   comma list of health replies, one per call, the
 //	                           last repeated: frames:WxH, no_frames, no_ring,
@@ -39,6 +44,10 @@ import (
 //	                           wait | exit1 | exit6 | noheader
 //	LOUPE_APKSIM_FAKE_SIZE     the stream header's WxH
 //	LOUPE_APKSIM_FAKE_CHECK    fail makes -check fail
+//	LOUPE_APKSIM_FAKE_SNAPSHOT comma list, one per -snapshot call: a fakePNG
+//	                           spec, or exitN; set, -caps lists snapshot
+//	LOUPE_APKSIM_FAKE_SCREENSHOT a fakePNG spec the engine's `screenshot`
+//	                           answers with
 func TestApksimFakeProcess(t *testing.T) {
 	role := os.Getenv("LOUPE_APKSIM_FAKE_ROLE")
 	if role == "" {
@@ -100,6 +109,10 @@ func fakeApksimCLI(args []string) int {
 		fakeServe()
 		listening(port, serial)
 	case "silent":
+	case "stalled":
+		// Serves its socket but never answers a request.
+		fakeServe()
+		listening(port, serial)
 	case "gated":
 		// Listens only once the test has seen the serial published.
 		gate := filepath.Join(os.Getenv("LOUPE_APKSIM_FAKE_DIR"), "go")
@@ -145,7 +158,19 @@ func fakeServe() {
 					if err != nil {
 						return
 					}
-					fakeLog("ctl.log", strings.TrimSpace(line))
+					cmd := strings.TrimSpace(line)
+					fakeLog("ctl.log", cmd)
+					if os.Getenv("LOUPE_APKSIM_FAKE_CLI") == "stalled" {
+						continue
+					}
+					if cmd == "screenshot" {
+						if spec := os.Getenv("LOUPE_APKSIM_FAKE_SCREENSHOT"); spec != "" {
+							png := fakePNG(spec)
+							fmt.Fprintf(c, "OK %d\n", len(png))
+							c.Write(png)
+							continue
+						}
+					}
 					fmt.Fprint(c, "OK 0\n")
 				}
 			}()
@@ -164,7 +189,21 @@ func fakeApksimEnc(args []string) int {
 	}
 	switch {
 	case has("-caps"):
+		if os.Getenv("LOUPE_APKSIM_FAKE_SNAPSHOT") != "" {
+			fmt.Println("health remove bitrate resize snapshot")
+			return 0
+		}
 		fmt.Println("health remove bitrate resize")
+		return 0
+	case has("-snapshot"):
+		mode := fakeNext(os.Getenv("LOUPE_APKSIM_FAKE_SNAPSHOT"), "snapshot.n")
+		fakeLog("enc.log", "snapshot "+mode+" ring="+flagValue(args, "-ring")+" wait="+flagValue(args, "-wait"))
+		if code, ok := strings.CutPrefix(mode, "exit"); ok {
+			n, _ := strconv.Atoi(code)
+			fmt.Fprintln(os.Stderr, "loupe-apksim-enc: error: snapshot "+mode)
+			return n
+		}
+		os.Stdout.Write(fakePNG(mode))
 		return 0
 	case has("-check"):
 		if os.Getenv("LOUPE_APKSIM_FAKE_CHECK") == "fail" {
@@ -207,6 +246,36 @@ func fakeHealth(args []string) int {
 	b, _ := json.Marshal(h)
 	fmt.Println(string(b))
 	return code
+}
+
+// fakePNG draws "WxH:RRGGBB[:ROWS:RRGGBB]": a solid picture, the top ROWS rows
+// in the second colour.
+func fakePNG(spec string) []byte {
+	parts := strings.Split(spec, ":")
+	w, h := fakeSize(parts[0])
+	rgb := func(s string) color.NRGBA {
+		v, _ := strconv.ParseUint(s, 16, 32)
+		return color.NRGBA{R: uint8(v >> 16), G: uint8(v >> 8), B: uint8(v), A: 0xff}
+	}
+	img := image.NewNRGBA(image.Rect(0, 0, w, h))
+	fill := rgb(parts[1])
+	rows, top := 0, fill
+	if len(parts) == 4 {
+		rows, _ = strconv.Atoi(parts[2])
+		top = rgb(parts[3])
+	}
+	for y := 0; y < h; y++ {
+		c := fill
+		if y < rows {
+			c = top
+		}
+		for x := 0; x < w; x++ {
+			img.SetNRGBA(x, y, c)
+		}
+	}
+	var b bytes.Buffer
+	_ = png.Encode(&b, img)
+	return b.Bytes()
 }
 
 func fakeSize(s string) (int, int) {

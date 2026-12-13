@@ -312,7 +312,7 @@ func TestApksimLoadCheck(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Setenv("LOUPE_APKSIM_FAKE_HEALTH", tc.health)
-			v.loadCheck(context.Background(), t.TempDir(), "/pack", p)
+			v.loadCheck(context.Background(), t.TempDir(), "/pack", p, time.Now())
 			got := v.NoVideo("/pack")
 			if tc.noVideo == "" && got != "" || tc.noVideo != "" && !strings.Contains(got, tc.noVideo) {
 				t.Errorf("NoVideo = %q, want %q", got, tc.noVideo)

@@ -5,9 +5,11 @@ package android
 import (
 	"context"
 	"errors"
+	"net"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -506,6 +508,129 @@ func TestApksimAdoptLeavesASilentEngineAlone(t *testing.T) {
 	}
 	if !e.store.Exists("phone") {
 		t.Error("Delete removed the file of a simulator whose engine runs")
+	}
+}
+
+// An engine that accepts the ping and never answers is not adopted, and the
+// failed ping does not stop it: nothing of the run it would have been is armed.
+func TestApksimAdoptStalledPingLeavesTheEngineAlone(t *testing.T) {
+	e := newApksimTestEnv(t, "stalled")
+	oldTimeout := apksimRequestTimeout
+	apksimRequestTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { apksimRequestTimeout = oldTimeout })
+	cmd := execFake(t, e.f.cli, "apksim", "--", "adbd", "--instance", "loupe-phone", "--port", "6151")
+	pid := cmd.Process.Pid
+	go func() { _ = cmd.Wait() }()
+	sock := e.store.ControlSocket("phone")
+	apksimWaitFor(t, func() bool { _, err := os.Stat(sock); return err == nil })
+	apksimProcesses = func(context.Context) ([]process, error) {
+		return []process{{pid: pid, args: []string{e.f.cli, "apksim", "--", "adbd", "--instance", "loupe-phone", "--port", "6151"}}}, nil
+	}
+	p := e.rt.Process("phone")
+	type result struct {
+		ok  bool
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		ok, err := p.Adopt(context.Background())
+		done <- result{ok, err}
+	}()
+	var r result
+	select {
+	case r = <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Adopt hangs on an engine that does not answer")
+	}
+	if r.ok || r.err == nil || !strings.Contains(r.err.Error(), "does not answer ping") {
+		t.Fatalf("Adopt = %v, %v", r.ok, r.err)
+	}
+	// A fatal callback armed too early would SIGTERM the engine at once.
+	time.Sleep(500 * time.Millisecond)
+	if syscall.Kill(pid, 0) != nil {
+		t.Error("Adopt stopped an engine it did not adopt")
+	}
+	if st := p.Status(); st.State != "stopped" || p.OwnedSerial() != "" {
+		t.Errorf("Status after a failed adoption = %+v", st)
+	}
+}
+
+// adbdListener stands in for an engine's adbd: it accepts on a free port and
+// returns the port the engine's --port names.
+func adbdListener(t *testing.T) int {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			c.Close()
+		}
+	}()
+	return ln.Addr().(*net.TCPAddr).Port
+}
+
+// Before the first app launches, an engine runs adbd with no control socket
+// and no ring. Adoption takes it over, and the load check waits for the
+// engine rather than turning video off for the pack.
+func TestApksimAdoptIdleEngineBeforeFirstApp(t *testing.T) {
+	e := newApksimTestEnv(t, "gated") // serves its socket once "go" exists
+	oldPoll, oldBound, oldWait := apksimAdoptPoll, apksimLoadBound, apksimHealthWait
+	apksimAdoptPoll, apksimLoadBound, apksimHealthWait = 20*time.Millisecond, 100*time.Millisecond, 200*time.Millisecond
+	t.Cleanup(func() { apksimAdoptPoll, apksimLoadBound, apksimHealthWait = oldPoll, oldBound, oldWait })
+	t.Setenv("LOUPE_APKSIM_FAKE_HEALTH", "frames:1080x1920")
+	if err := e.rt.Video().CheckFiles(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	// The previous loupe's boot copied the capture library in.
+	inst := e.store.InstanceDir("phone")
+	if err := os.MkdirAll(inst, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(inst, apksimCaptureName), []byte("lib"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	port := adbdListener(t)
+	args := []string{"apksim", "--", "adbd", "--instance", "loupe-phone", "--port", strconv.Itoa(port)}
+	cmd := execFake(t, e.f.cli, args...)
+	pid := cmd.Process.Pid
+	go func() { _ = cmd.Wait() }()
+	apksimProcesses = func(context.Context) ([]process, error) {
+		return []process{{pid: pid, args: append([]string{e.f.cli}, args...)}}, nil
+	}
+	t.Cleanup(func() { releasePort(port - 1) })
+
+	p := e.rt.Process("phone")
+	ok, err := p.Adopt(context.Background())
+	if !ok || err != nil {
+		t.Fatalf("Adopt = %v, %v", ok, err)
+	}
+	if st := p.Status(); st.State != "running" || !st.Adopted || st.Serial != "emulator-"+strconv.Itoa(port-1) {
+		t.Errorf("Status = %+v", st)
+	}
+	pack := filepath.Join(filepath.Dir(e.f.dir), "pack")
+	time.Sleep(400 * time.Millisecond) // four load bounds with no engine
+	if n := e.f.count("enc.log", "health"); n != 0 {
+		t.Errorf("%d health calls before the engine started", n)
+	}
+	if why := e.rt.Video().NoVideo(pack); why != "" {
+		t.Fatalf("video off before the engine started: %s", why)
+	}
+
+	// The first app starts the engine: its socket and ring appear.
+	if err := os.WriteFile(filepath.Join(e.f.dir, "go"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	apksimWaitFor(t, func() bool { return strings.Contains(e.rt.Video().NoVideo(pack), "1080x1920") })
+	if syscall.Kill(pid, 0) != nil {
+		t.Error("the adopted engine was stopped")
 	}
 }
 
