@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -67,7 +68,18 @@ type ApksimRuntime struct {
 	cfg   ApksimRuntimeConfig
 	mu    sync.Mutex
 	procs map[string]*ApksimProcess
+	// off refuses new boots while the setting is off, so a boot that
+	// resolved its target before the rows were unlisted cannot start after
+	// StopAll.
+	off atomic.Bool
 }
+
+// ErrApksimOff is returned by Boot while the apksim setting is off.
+var ErrApksimOff = errors.New("apksim simulators are turned off in loupe's settings")
+
+// SetEnabled turns new boots on or off. A runtime starts enabled. Turning it
+// off stops nothing by itself; call StopAll after.
+func (r *ApksimRuntime) SetEnabled(on bool) { r.off.Store(!on) }
 
 // NewApksimRuntime returns a runtime with nothing running. Call AdoptAll to
 // pick up engines a previous loupe started.
@@ -332,6 +344,9 @@ func (p *ApksimProcess) Boot(ctx context.Context) (err error) {
 	defer p.opMu.Unlock()
 	if p.current() != nil {
 		return nil
+	}
+	if p.rt.off.Load() {
+		return ErrApksimOff
 	}
 	// Stop and Delete cancel this context rather than wait behind opMu for
 	// the boot bound, which is 30 minutes while the pack downloads.

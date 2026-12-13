@@ -45,6 +45,11 @@ type APKSim struct {
 	// it; it is proc.Control otherwise.
 	ctl func() (*ApksimControl, error)
 
+	// idleMu orders the idle stop against new use: StopIfIdle holds it from
+	// its check to the end of the stop, and a call or stream takes it to
+	// reserve its count, so none starts inside that window.
+	idleMu sync.Mutex
+
 	mu       sync.Mutex
 	lastUsed time.Time
 	streams  int
@@ -219,6 +224,8 @@ func (a *APKSim) InUse() bool {
 // not in use. It reports whether it stopped one. apksim has no pause: there
 // is no VM to freeze, so idle means shut down.
 func (a *APKSim) StopIfIdle(ctx context.Context, idle time.Duration) (bool, error) {
+	a.idleMu.Lock()
+	defer a.idleMu.Unlock()
 	if a.proc.Status().State != "running" {
 		return false, nil
 	}
@@ -231,12 +238,16 @@ func (a *APKSim) StopIfIdle(ctx context.Context, idle time.Duration) (bool, erro
 	return true, nil
 }
 
-// begin marks an agent call in flight and returns its end.
+// begin marks an agent call in flight and returns its end. It waits out an
+// idle stop already under way, so the call finds the simulator stopped
+// rather than losing it halfway.
 func (a *APKSim) begin() func() {
+	a.idleMu.Lock()
 	a.mu.Lock()
 	a.calls++
 	a.lastUsed = time.Now()
 	a.mu.Unlock()
+	a.idleMu.Unlock()
 	return func() {
 		a.mu.Lock()
 		a.calls--
@@ -259,7 +270,25 @@ func (a *APKSim) do(ctx context.Context, cmd string) ([]byte, error) {
 // its picture with input over the control connection. With video
 // unavailable it fails, while the agent calls keep working.
 func (a *APKSim) Open(ctx context.Context, opts target.Options) (target.Stream, error) {
-	a.MarkUsed()
+	// Reserve the stream before reading the state: an idle stop then either
+	// finished first, and the boot below starts the simulator again, or sees
+	// the stream and leaves it running. The boot runs outside idleMu, which
+	// the idle loop takes for every simulator.
+	a.idleMu.Lock()
+	a.mu.Lock()
+	a.streams++
+	a.lastUsed = time.Now()
+	a.mu.Unlock()
+	a.idleMu.Unlock()
+	opened := false
+	defer func() {
+		if !opened {
+			a.mu.Lock()
+			a.streams--
+			a.lastUsed = time.Now()
+			a.mu.Unlock()
+		}
+	}()
 	if a.proc.Status().State != "running" {
 		if err := a.proc.Boot(ctx); err != nil {
 			return nil, err
@@ -273,9 +302,7 @@ func (a *APKSim) Open(ctx context.Context, opts target.Options) (target.Stream, 
 	if err != nil {
 		return nil, err
 	}
-	a.mu.Lock()
-	a.streams++
-	a.mu.Unlock()
+	opened = true
 	s := &apksimStream{ApksimVideoStream: v, a: a}
 	s.in = newApksimInput(ctl, s.toDevice, a.MarkUsed)
 	return s, nil

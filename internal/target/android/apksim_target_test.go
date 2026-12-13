@@ -549,3 +549,63 @@ func TestScaleToDevice(t *testing.T) {
 		}
 	}
 }
+
+// An agent call that arrives while an idle stop is under way waits for the
+// stop to end, so it never finds the engine half gone.
+func TestAPKSimCallWaitsOutAnIdleStop(t *testing.T) {
+	a, _ := newTestAPKSim(t, okAll)
+	a.mu.Lock()
+	a.lastUsed = time.Now().Add(-time.Hour)
+	a.mu.Unlock()
+	// Holding the process lock keeps Stop from finishing.
+	a.proc.opMu.Lock()
+	stopped := make(chan bool)
+	go func() {
+		ok, _ := a.StopIfIdle(context.Background(), time.Minute)
+		stopped <- ok
+	}()
+	// StopIfIdle holds idleMu once it is inside Stop; wait for that.
+	deadline := time.Now().Add(2 * time.Second)
+	for a.idleMu.TryLock() {
+		a.idleMu.Unlock()
+		if time.Now().After(deadline) {
+			t.Fatal("StopIfIdle never took idleMu")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	began := make(chan struct{})
+	go func() {
+		end := a.begin()
+		close(began)
+		end()
+	}()
+	select {
+	case <-began:
+		t.Fatal("a call began while the idle stop was under way")
+	case <-time.After(50 * time.Millisecond):
+	}
+	a.proc.mu.Lock()
+	a.proc.run = nil
+	a.proc.mu.Unlock()
+	a.proc.opMu.Unlock()
+	if !<-stopped {
+		t.Error("StopIfIdle did not stop an idle simulator")
+	}
+	select {
+	case <-began:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the call never began after the stop")
+	}
+}
+
+func TestApksimBootRefusedWhileOff(t *testing.T) {
+	rt := NewApksimRuntime(ApksimRuntimeConfig{})
+	rt.SetEnabled(false)
+	if err := rt.Process("pixel").Boot(context.Background()); !errors.Is(err, ErrApksimOff) {
+		t.Fatalf("boot while off = %v, want ErrApksimOff", err)
+	}
+	rt.SetEnabled(true)
+	if err := rt.Process("pixel").Boot(context.Background()); errors.Is(err, ErrApksimOff) {
+		t.Fatalf("boot while on = %v", err)
+	}
+}
