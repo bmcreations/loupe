@@ -204,7 +204,9 @@ raises that flag when it sends input through CoreDevice, and the flag stays up
 until the simulator shuts down. Once this server's helper has taken that
 route, the flag is not read, so a Device Hub hold on such a simulator goes
 unseen. After a server restart, a simulator with the flag up freezes only once
-that server has sent it an input.
+that server has started its input helper for it, which a tap, swipe, key,
+button or clipboard call does. A `launch` or `terminate` runs through `simctl`
+and does not count.
 
 A simulator counts as in use while it has a session (a viewer or a
 recording), a `/api/logcat?follow=1`, a live claim, or the hands-off mark, and
