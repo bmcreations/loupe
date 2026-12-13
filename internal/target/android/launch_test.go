@@ -256,6 +256,7 @@ func TestParseAmStarting(t *testing.T) {
 		{"same form", "com.example/.Main", "Starting: Intent { cmp=com.example/.Main }\n", nil, true, nil},
 		{"full form for a short name", "com.example/.Main", "Starting: Intent { cmp=com.example/com.example.Main }\n", nil, true, nil},
 		{"other fields first", "com.example/.Main", "Starting: Intent { act=android.intent.action.MAIN flg=0x10000000 cmp=com.example/.Main (has extras) }\n", nil, true, nil},
+		{"Exception in the class name", "com.example/.ExceptionActivity", "Starting: Intent { cmp=com.example/.ExceptionActivity }\n", nil, true, nil},
 		{"already in front", "com.example/.Main", "Starting: Intent { cmp=com.example/.Main }\nWarning: Activity not started, its current task has been brought to the front\n", nil, true, nil},
 		{"no such activity", "com.example/.Nope", "Starting: Intent { cmp=com.example/.Nope }\nError type 3\nError: Activity class {com.example/com.example.Nope} does not exist.\n", exit1, false, ErrNoSuchActivity},
 		{"no such activity, exit 0", "com.example/.Nope", "Starting: Intent { cmp=com.example/.Nope }\nError type 3\nError: Activity class {com.example/com.example.Nope} does not exist.\n", nil, false, ErrNoSuchActivity},

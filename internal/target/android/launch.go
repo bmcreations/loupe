@@ -360,7 +360,7 @@ func APKPackage(ctx context.Context, aapt2, apk string) (string, error) {
 // parseAm maps it, so a missing activity is still ErrNoSuchActivity.
 //
 // On a wear apksim, `am start -n` for a full class name printed the short
-// form, exit 0, with the app in front.
+// form and exited 0.
 func parseAmStarting(component, out string, runErr error) (*target.LaunchResult, error) {
 	out = strings.TrimSpace(out)
 	started, bad := false, ""
@@ -370,14 +370,16 @@ func parseAmStarting(component, out string, runErr error) (*target.LaunchResult,
 		case strings.HasPrefix(line, "Error:"):
 			_, err := parseAm(component, line, nil)
 			return nil, err
+		case strings.HasPrefix(line, "Starting: Intent {"):
+			// Before the Exception case: the component itself may have
+			// Exception in its name.
+			started = started || sameComponent(intentComponent(line), component)
 		case strings.HasPrefix(line, "Error"), strings.Contains(line, "Exception"):
 			// "Error type 3" comes before the "Error:" line that says
 			// what went wrong, so keep reading.
 			if bad == "" {
 				bad = line
 			}
-		case strings.HasPrefix(line, "Starting: Intent {"):
-			started = started || sameComponent(intentComponent(line), component)
 		}
 	}
 	if bad != "" {

@@ -536,7 +536,8 @@ func convertApksimView(v apksimView) *target.Node {
 }
 
 // adbDevice is the simulator's adb entry as a Device, for the calls that go
-// through adb (install, logcat). It refuses before adb lists the serial.
+// through adb (install, logcat, launch). It refuses before adb lists the
+// serial.
 func (a *APKSim) adbDevice() (*Device, error) {
 	st := a.proc.Status()
 	if st.State != "running" {
