@@ -483,8 +483,8 @@ func eligible(ps []proc, udid string) bool {
 	return ok && root.pid == r.Root
 }
 
-// bg counts the goroutines the freeze code starts off a listing or probe,
-// so a test can wait them out before its fakes go.
+// bg counts the goroutines a listing, probe or boot starts in the
+// background, so a test can wait them out before its fakes go.
 var bg sync.WaitGroup
 
 // goBG runs f on its own goroutine, counted in bg.

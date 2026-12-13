@@ -82,13 +82,14 @@ func (s *Simulator) syncCameraEnvSoon() {
 	if deferUntilThaw(s.UDID(), s.syncCameraEnvSoon) {
 		return
 	}
-	go func() {
+	// Counted in bg: a boot starts this, and a test's fakes must outlast it.
+	goBG(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
 		if err := s.syncCameraEnv(ctx); err != nil {
 			s.traceCamera(map[string]any{"kind": "camera-env", "target": s.ID(), "error": err.Error()})
 		}
-	}()
+	})
 }
 
 // markerAlive reports whether the shim's marker next to file names a

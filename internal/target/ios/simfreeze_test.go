@@ -52,9 +52,19 @@ type fakeProcs struct {
 	onSignal func(f *fakeProcs, s sent)
 }
 
+// restoreSimctl puts the real simctl back once the goroutines a listing or
+// boot started have finished, since they may still call the fake: a boot
+// syncs the camera environment in the background.
+func restoreSimctl() {
+	bg.Wait()
+	simctl = defaultSimctl
+}
+
 func newFakeProcs(t *testing.T, procs ...proc) *fakeProcs {
 	t.Helper()
 	f := &fakeProcs{procs: procs, deaf: map[sent]bool{}}
+	// A goroutine an earlier test left running may still read the seams.
+	bg.Wait()
 	oldPS, oldSig, oldAlive := psTable, signalPID, pidAlive
 	oldSimctl, oldLaunchctl := simctl, simLaunchctl
 	t.Cleanup(func() {
