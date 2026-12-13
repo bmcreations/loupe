@@ -41,6 +41,14 @@ const (
 	callTimeout    = 45 * time.Second
 	connectTimeout = 45 * time.Second
 	watchInterval  = 5 * time.Second
+	// reconcileInterval is how often Watch asks `lim <platform> list` whether
+	// the instances loupe owns still exist. Slower than watchInterval: a list
+	// is a cloud call per platform, and an instance dying upstream is not
+	// something five seconds matters for.
+	reconcileInterval = 30 * time.Second
+	// reconcileGrace keeps a session out of reconciliation for this long after
+	// it turned active, so a listing that lags a create cannot end it.
+	reconcileGrace = 60 * time.Second
 	maxBackoff     = 5 * time.Minute
 )
 
@@ -115,6 +123,12 @@ type Provider struct {
 	releasing sync.WaitGroup
 	closing   bool
 	starting  sync.WaitGroup
+	// reconcileAt is when the last reconcile started (zero until the first
+	// tick); reconciling is set while one runs, and reconciles lets StopAll
+	// wait for it.
+	reconcileAt time.Time
+	reconciling bool
+	reconciles  sync.WaitGroup
 	// stateErr is set when the state file could not be read. The file was
 	// moved aside and no new session starts until loupe restarts.
 	stateErr     error
@@ -647,6 +661,9 @@ func parseInstanceList(out []byte) (list []limInstanceInfo, ok bool) {
 // shows. A platform whose listing failed or did not parse is left as is.
 func (p *Provider) syncAdopted(ctx context.Context) {
 	for _, plat := range []string{"android", "ios"} {
+		// Read before the call: a session that turns active after this
+		// instant may be missing from the listing only because it is newer.
+		listedAt := p.now()
 		cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		out, err := p.runCLI(cctx, p.cliEnv(), plat, "list", "--json", "--all")
 		cancel()
@@ -702,7 +719,138 @@ func (p *Provider) syncAdopted(ctx context.Context) {
 		}
 		clear(p.items[len(kept):])
 		p.items = kept
+		ended := p.endStaleLocked(plat, list, listedAt)
 		p.mu.Unlock()
+		p.finishStale(ended)
+	}
+}
+
+// staleSession is what an ended session leaves to tear down once p.mu is
+// released.
+type staleSession struct {
+	key, target, platform, why string
+	tunnelClose                func() error
+	ios                        *IOSTarget
+}
+
+// endStaleLocked ends the active sessions loupe owns on plat that a
+// successful listing shows terminated, or does not show at all. listedAt is
+// read before the list call, so a session that became active after it is
+// never judged by a listing that predates it; one active for less than
+// reconcileGrace is left too. Adopted rows (syncAdopted drops those),
+// sessions still starting, stopping, or reconnecting, and rows without an
+// instance ID are skipped. The ended item leaves the table, as a released one
+// does. Callers hold p.mu and pass the result to finishStale after unlocking.
+func (p *Provider) endStaleLocked(plat string, list []limInstanceInfo, listedAt time.Time) []staleSession {
+	status := make(map[string]string, len(list))
+	for _, inst := range list {
+		if id := inst.instanceID(); id != "" {
+			status[id] = inst.Status.State
+		}
+	}
+	var out []staleSession
+	for _, it := range append([]*persistedItem(nil), p.items...) {
+		if it.Adopted || it.Platform != plat || it.State != cloud.StateActive || it.SessionID == "" ||
+			p.stopping[it.Key] || p.reconnecting[it.Key] {
+			continue
+		}
+		if !it.ActiveAt.IsZero() && listedAt.Sub(it.ActiveAt) < reconcileGrace {
+			continue
+		}
+		st, listed := status[it.SessionID]
+		why := ""
+		switch {
+		case !listed:
+			why = "missing from the instance list"
+		case st == "terminated":
+			why = "instance terminated"
+		default:
+			continue
+		}
+		it.State = cloud.StateEnded
+		it.Reason = "terminated"
+		it.EndedAt = p.now().UTC()
+		s := staleSession{key: it.Key, target: it.Target, platform: plat, why: why,
+			tunnelClose: p.tunnels[it.Key], ios: p.iosTargets[it.Key]}
+		it.Target = ""
+		delete(p.tunnels, it.Key)
+		delete(p.iosTargets, it.Key)
+		delete(p.retryAt, it.Key)
+		delete(p.retryWait, it.Key)
+		delete(p.relAt, it.Key)
+		delete(p.relWait, it.Key)
+		p.removeLocked(it.Key)
+		out = append(out, s)
+	}
+	if len(out) > 0 {
+		_ = p.saveLocked()
+	}
+	return out
+}
+
+// finishStale closes the local side of sessions endStaleLocked ended: the ADB
+// tunnel or the iOS control and keepAlive loop, then the registered target.
+func (p *Provider) finishStale(ended []staleSession) {
+	for _, s := range ended {
+		if s.tunnelClose != nil {
+			_ = s.tunnelClose()
+		}
+		if s.ios != nil {
+			s.ios.shutdown()
+		}
+		if s.target != "" && p.unregister != nil {
+			p.unregister(s.target, "shutDown")
+		}
+		p.record(map[string]any{"op": "terminated", "key": s.key, "platform": s.platform, "reason": "terminated", "why": s.why})
+	}
+}
+
+// reconcile lists each platform that has an active owned session and ends the
+// ones the account no longer has. A listing that fails or does not parse
+// changes nothing.
+func (p *Provider) reconcile(ctx context.Context) {
+	defer func() {
+		p.mu.Lock()
+		p.reconciling = false
+		p.mu.Unlock()
+		p.reconciles.Done()
+	}()
+	for _, plat := range []string{"android", "ios"} {
+		if ctx.Err() != nil {
+			return
+		}
+		listedAt := p.now()
+		p.mu.Lock()
+		due := false
+		for _, it := range p.items {
+			if !it.Adopted && it.Platform == plat && it.State == cloud.StateActive && it.SessionID != "" &&
+				!p.stopping[it.Key] && (it.ActiveAt.IsZero() || listedAt.Sub(it.ActiveAt) >= reconcileGrace) {
+				due = true
+				break
+			}
+		}
+		closing := p.closing
+		p.mu.Unlock()
+		if !due || closing {
+			continue
+		}
+		cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		out, err := p.runCLI(cctx, p.cliEnv(), plat, "list", "--json", "--all")
+		cancel()
+		if err != nil {
+			continue
+		}
+		list, ok := parseInstanceList(out)
+		if !ok {
+			continue
+		}
+		p.mu.Lock()
+		var ended []staleSession
+		if !p.closing {
+			ended = p.endStaleLocked(plat, list, listedAt)
+		}
+		p.mu.Unlock()
+		p.finishStale(ended)
 	}
 }
 
@@ -1749,8 +1897,22 @@ func (p *Provider) tick(ctx context.Context) {
 			}
 		}
 	}
+	startReconcile := false
+	switch {
+	case p.reconcileAt.IsZero():
+		// The first reconcile waits a full interval after the first tick.
+		p.reconcileAt = now
+	case !p.reconciling && now.Sub(p.reconcileAt) >= reconcileInterval && p.cliAvailable():
+		p.reconcileAt = now
+		p.reconciling = true
+		p.reconciles.Add(1)
+		startReconcile = true
+	}
 	p.mu.Unlock()
 
+	if startReconcile {
+		go p.reconcile(ctx)
+	}
 	for _, key := range toRetryRelease {
 		go p.releaseItem(ctx, key)
 	}
@@ -1866,6 +2028,7 @@ func (p *Provider) StopAll(ctx context.Context) {
 		// Releases already in flight (a tick or Stop) finish before shutdown
 		// cancels their context.
 		p.releasing.Wait()
+		p.reconciles.Wait()
 		close(done)
 	}()
 	select {
