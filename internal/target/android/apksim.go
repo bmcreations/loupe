@@ -548,7 +548,7 @@ func convertApksimView(v apksimView) *target.Node {
 }
 
 // adbDevice is the simulator's adb entry as a Device, for the calls that go
-// through adb (install, logcat, launch). It refuses before adb lists the
+// through adb (install, launch). It refuses before adb lists the
 // serial.
 func (a *APKSim) adbDevice() (*Device, error) {
 	st := a.proc.Status()
@@ -571,14 +571,10 @@ func (a *APKSim) Install(ctx context.Context, apks []string, opts target.Install
 	return d.Install(ctx, apks, opts)
 }
 
-// Logcat implements target.Logcatter with `adb logcat`.
+// Logcat implements target.Logcatter with the engine's log buffer, read over
+// the control connection.
 func (a *APKSim) Logcat(ctx context.Context, q target.LogcatQuery) (*target.Logcat, error) {
-	a.MarkUsed()
-	d, err := a.adbDevice()
-	if err != nil {
-		return nil, err
-	}
-	return d.Logcat(ctx, q)
+	return a.logcat(ctx, q)
 }
 
 // CheckLaunch implements target.Launcher. A launch without an activity is
