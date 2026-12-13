@@ -28,6 +28,8 @@ type recRig struct {
 	unregistered []string
 	events       []map[string]any
 	tunnelClosed atomic.Int32
+	presence     atomic.Value // string; "device" unless a test says otherwise
+	tunnelFn     atomic.Value // func(context.Context) (string, func() error, error), overrides the loopback tunnel
 	deleted      atomic.Int32
 	registered   []*IOSTarget
 	dialer       *kaDialer
@@ -37,6 +39,7 @@ func newRecRig(t *testing.T) *recRig {
 	t.Helper()
 	r := &recRig{t: t, dialer: &kaDialer{}}
 	r.clock.Store(time.Date(2026, 12, 13, 9, 0, 0, 0, time.UTC).UnixNano())
+	r.presence.Store("device")
 	r.setList(func(string) ([]byte, error) { return []byte(`[]`), nil })
 	run := func(ctx context.Context, _ []string, args ...string) ([]byte, error) {
 		switch {
@@ -61,8 +64,14 @@ func newRecRig(t *testing.T) *recRig {
 		return nil, errors.New("unexpected cli " + strings.Join(args, " "))
 	}
 	r.p = newLimProvider(t, Config{
-		RunCLI:        run,
-		StartTunnel:   loopbackTunnel(&r.tunnelClosed),
+		RunCLI:   run,
+		Presence: func(string) string { return r.presence.Load().(string) },
+		StartTunnel: func(ctx context.Context, env []string, id string) (string, func() error, error) {
+			if f, _ := r.tunnelFn.Load().(func(context.Context) (string, func() error, error)); f != nil {
+				return f(ctx)
+			}
+			return loopbackTunnel(&r.tunnelClosed)(ctx, env, id)
+		},
 		DialIOSStream: r.dialer.dial,
 		Now:           func() time.Time { return time.Unix(0, r.clock.Load()).UTC() },
 		Unregister: func(id, reason string) {
@@ -300,7 +309,6 @@ func TestEndStaleSkipsRowsItMustNotTouch(t *testing.T) {
 		mk("adopted", func(i *persistedItem) { i.Adopted = true }),
 		mk("stopping-state", func(i *persistedItem) { i.State = cloud.StateStopping }),
 		mk("stopping-flag", nil),
-		mk("reconnecting", nil),
 		mk("starting", func(i *persistedItem) { i.State = cloud.StateStarting }),
 		mk("fresh", func(i *persistedItem) { i.ActiveAt = now.Add(-reconcileGrace / 2) }),
 		mk("no-id", func(i *persistedItem) { i.SessionID = "" }),
@@ -308,15 +316,14 @@ func TestEndStaleSkipsRowsItMustNotTouch(t *testing.T) {
 		mk("victim", nil),
 	}
 	r.p.stopping["stopping-flag"] = true
-	r.p.reconnecting["reconnecting"] = true
 	ended := r.p.endStaleLocked("android", nil, now)
 	left := len(r.p.items)
 	r.p.mu.Unlock()
 	if len(ended) != 1 || ended[0].key != "victim" {
 		t.Fatalf("ended %+v, want only victim", ended)
 	}
-	if left != 8 {
-		t.Fatalf("%d rows left, want 8", left)
+	if left != 7 {
+		t.Fatalf("%d rows left, want 7", left)
 	}
 }
 
@@ -429,4 +436,96 @@ func TestStopAllWaitsForARunningReconcile(t *testing.T) {
 	if r.listed.Load() != n {
 		t.Fatal("tick started a reconcile after StopAll")
 	}
+}
+
+// A terminated Android instance drops its ADB tunnel, presence goes missing and
+// Watch starts reconnectAndroid, which then holds the row as "reconnecting"
+// for up to connectTimeout. The reconcile must still end the session, and the
+// reconnect must not leak the tunnel it opens afterwards.
+func TestReconcileEndsAnAndroidSessionMidReconnect(t *testing.T) {
+	r := newRecRig(t)
+	key := r.start("android")
+	r.pastGrace()
+	r.presence.Store("missing")
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	r.tunnelFn.Store(func(ctx context.Context) (string, func() error, error) {
+		close(entered)
+		select {
+		case <-release:
+		case <-ctx.Done():
+			return "", nil, ctx.Err()
+		}
+		return "127.0.0.1:5702", func() error { r.tunnelClosed.Add(1); return nil }, nil
+	})
+	r.setList(listing("and_rec", "terminated"))
+
+	r.p.tick(context.Background()) // arms the reconcile timer; starts the reconnect
+	<-entered
+	r.p.mu.Lock()
+	mid := r.p.reconnecting[key]
+	r.p.mu.Unlock()
+	if !mid {
+		t.Fatal("reconnect did not start; the test no longer covers the interplay")
+	}
+	r.advance(reconcileInterval)
+	r.p.tick(context.Background())
+	waitFor(t, "ended while reconnecting", func() bool { return sessionState(r.p, key) == "" })
+	if len(r.terminatedEvents()) != 1 {
+		t.Fatalf("terminated events = %v", r.terminatedEvents())
+	}
+
+	close(release)
+	waitFor(t, "reconnect gave up", func() bool {
+		r.p.mu.Lock()
+		defer r.p.mu.Unlock()
+		return !r.p.reconnecting[key]
+	})
+	// The original tunnel (closed by the reconnect when it began) and the one
+	// it opened for the ended row: both closed, none left behind.
+	if got := r.tunnelClosed.Load(); got != 2 {
+		t.Fatalf("tunnels closed = %d, want 2", got)
+	}
+	r.p.mu.Lock()
+	left := len(r.p.tunnels)
+	r.p.mu.Unlock()
+	if left != 0 {
+		t.Fatalf("%d tunnel handles still tracked", left)
+	}
+	r.mu.Lock()
+	unreg := append([]string(nil), r.unregistered...)
+	r.mu.Unlock()
+	if len(unreg) != 1 {
+		t.Fatalf("unregistered = %v, want exactly one", unreg)
+	}
+}
+
+// A reconnect that keeps failing leaves the row active, so the reconcile still
+// finds it.
+func TestReconcileEndsAnAndroidSessionWhoseReconnectKeepsFailing(t *testing.T) {
+	r := newRecRig(t)
+	key := r.start("android")
+	r.pastGrace()
+	r.presence.Store("offline")
+	var tries atomic.Int32
+	r.tunnelFn.Store(func(context.Context) (string, func() error, error) {
+		tries.Add(1)
+		return "", nil, errors.New("instance not found")
+	})
+	r.setList(listing("and_rec", "terminated"))
+
+	r.p.tick(context.Background())
+	waitFor(t, "a failed reconnect", func() bool { return tries.Load() >= 1 })
+	waitFor(t, "reconnect settled", func() bool {
+		r.p.mu.Lock()
+		defer r.p.mu.Unlock()
+		return !r.p.reconnecting[key]
+	})
+	if sessionState(r.p, key) != cloud.StateActive {
+		t.Fatal("a failed reconnect changed the session state")
+	}
+	r.advance(reconcileInterval)
+	r.p.tick(context.Background())
+	waitFor(t, "ended", func() bool { return sessionState(r.p, key) == "" })
 }
