@@ -998,8 +998,9 @@ This is a sketch and has not been exercised in an app.
 
 ## Device lifecycle
 
-These routes take an `avd:` or `sim:` target that is available and not
-`creating`. Anything else (a `device`, `iosDevice`, `revyl`, `synthetic`,
+These routes take an `avd:`, `sim:` or `apksim:` target that is available and not
+`creating`. An `apksim:` simulator has no saved state, so `save=1` and reset
+are 422 on it, and a shutdown is accepted while it boots. Anything else (a `device`, `iosDevice`, `revyl`, `synthetic`,
 `sim-new:` or bare `emulator-NNNN` row, or an unknown id) is 422 `notSupported` with the
 reason. They are arbitrated like `launch`, so `humanHeld`, `claimedBy` and
 `handsOff` apply.
@@ -1061,6 +1062,27 @@ Viewers get `MsgEnded` before the session closes. An AVD booted this way is
 paused and shut down by the idle clock like any other. With
 `emulatorKeepState` on, shutdown saves the AVD's state first. A boot lifts the
 reopen guard that a shutdown set, as `start=1` does.
+
+### apksim limitations
+
+An `apksim:` row in `GET /api/targets` carries `profile`, the device profile
+it was created with, and `limitations`, fixed codes an agent can read before
+it claims one. Both are omitted on every other kind.
+
+| Code | Meaning |
+|---|---|
+| `android17Only` | Android 17, API 37, and no other version |
+| `noPlayServices` | No Google Play services |
+| `noCamera` | No camera |
+| `noWindowBlur` | Window blur is not drawn |
+| `noUIAutomator` | The view tree comes from `dump-views`, not uiautomator |
+| `singleApp` | One app at a time |
+| `fakedServices` | System services are simulated |
+| `noVideo` | Present only while a capability check has failed; screenshots and input still work |
+
+A call an apksim simulator cannot make answers 501: long press, pinch,
+rotate, terminate, uninstall, open URL, clipboard, a key with modifiers, and a
+launch with a package but no activity.
 
 ## Revyl cloud devices
 

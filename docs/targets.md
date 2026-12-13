@@ -305,6 +305,31 @@ stands, and a new one comes up on a new port. Two things follow:
 
 With no targets at all, the picker shows New device and How to connect a phone.
 
+## apksim simulators
+
+An apksim simulator runs one Android 17 app natively on the Mac, with no
+emulator. Its row has the id `apksim:<name>`, kind `apksim` and transport
+`apksim`, and ranks with the emulators. `profile` is the profile it was
+created with, and `serial` is its `emulator-NNNN` adb serial while it runs.
+The picker offers Delete while it is stopped and Shut Down and Delete while it
+runs; it has no saved state to reset or save. Loupe shuts one down after the
+`emulatorShutdown` setting's idle time, counted the same way as an emulator's,
+and never pauses one.
+
+`limitations` lists what it cannot do, so an agent can pick another target
+before it claims one:
+
+| Code | Meaning |
+|---|---|
+| `android17Only` | Android 17, API 37, and no other version |
+| `noPlayServices` | No Google Play services |
+| `noCamera` | No camera |
+| `noWindowBlur` | Window blur is not drawn |
+| `noUIAutomator` | The view tree comes from `dump-views`, not uiautomator |
+| `singleApp` | One app at a time |
+| `fakedServices` | System services are simulated |
+| `noVideo` | Present only while a capability check has failed; screenshots and input still work |
+
 ## Extensions on Firebase devices
 
 A Firebase Device Streaming device reaches loupe over adb through the

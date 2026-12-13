@@ -155,6 +155,7 @@ const TRANSPORT_WORDS = {
   emulator: 'Emulator',
   simulator: 'Simulator',
   cloud: 'Cloud',
+  apksim: 'apksim',
 };
 
 const KNOWN_ICONS = new Set(['phone', 'foldable', 'tablet', 'pattern']);
@@ -267,7 +268,9 @@ export function agentActions(t) {
 // deviceActions is the same rule; keep them together.
 export function rowActions(t) {
   const id = typeof t.id === 'string' ? t.id : '';
-  if (!id.startsWith('avd:') && !id.startsWith('sim:')) return [];
+  // An apksim simulator keeps no saved state, so it offers what a
+  // simulator does.
+  if (!id.startsWith('avd:') && !id.startsWith('sim:') && !id.startsWith('apksim:')) return [];
   if (t.state === 'creating' || t.available === false) return [];
   const avd = id.startsWith('avd:');
   if (t.bootsOnOpen) return avd ? ['reset', 'delete'] : ['delete'];
