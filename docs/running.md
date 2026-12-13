@@ -42,7 +42,7 @@ the file beats the default.** The file is described under Configuration below.
 | `-gpu` | `host` | Emulator GPU mode. **Only `host` reaches 60fps** |
 | `-emulator-window` | `false` | Open the emulator's window when booting an AVD; off runs it headless with no audio |
 | `-emulator-pause` | `300` | Seconds a headless emulator goes unused before it is paused; 0 never pauses |
-| `-emulator-shutdown` | `1800` | Seconds a headless emulator goes unused before it is shut down; 0 never shuts one down |
+| `-emulator-shutdown` | `1800` | Seconds a headless emulator goes unused before it is shut down; 0 never shuts one down, and also turns off the stop of an emulator stuck offline for 20 minutes (see `docs/targets.md`) |
 | `-emulator-keep-state` | `false` | Save an emulator's state into its snapshot before shutting it down, so the next boot resumes it |
 | `-scrcpy-server` | embedded | Path to a jar to use instead of the embedded one |
 | `-scrcpy-version` | embedded | Version string for `-scrcpy-server`; must match that jar exactly |

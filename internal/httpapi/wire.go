@@ -184,7 +184,8 @@ const ErrCodeNoCameraShim = "noCameraShim"
 const ErrCodeRecording = "recording"
 
 // ErrCodeBusy is POST /api/devices/shutdown's and DELETE /api/devices's 409
-// while another shutdown or delete of the same target is still running.
+// while another shutdown or delete of the same target is still running, and
+// POST /api/claims's 409 for a new claim made while one is.
 const ErrCodeBusy = "busy"
 
 // ErrCodeNotSupported is POST /api/devices/shutdown's and DELETE

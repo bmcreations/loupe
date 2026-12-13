@@ -213,6 +213,9 @@ func (s *Server) deviceLife(w http.ResponseWriter, r *http.Request, action strin
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
+	// The action worked, so an earlier open's error is no longer news: it
+	// would otherwise outlive a shutdown and name a pid that is gone.
+	s.mgr.clearLastErr(id)
 	fresh, _ := s.mgr.Info(r.Context(), id)
 	writeJSON(w, http.StatusOK, fresh)
 }
@@ -453,6 +456,7 @@ func (s *Server) handleDeviceBoot(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, status, ErrorResponse{Error: err.Error()})
 		return
 	}
+	s.mgr.clearLastErr(id)
 	fresh, _ := s.mgr.Info(r.Context(), id)
 	writeJSON(w, http.StatusOK, fresh)
 }
@@ -474,6 +478,8 @@ func (s *Server) bootInBackground(w http.ResponseWriter, r *http.Request, id, pl
 			outcome := "ok"
 			if err != nil {
 				outcome = "error"
+			} else {
+				s.mgr.clearLastErr(id)
 			}
 			platform := "android"
 			if strings.HasPrefix(id, "sim:") {

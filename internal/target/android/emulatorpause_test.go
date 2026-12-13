@@ -86,8 +86,22 @@ esac
 		t.Fatal(err)
 	}
 	f.adb = ADB{Path: bin}
+	// The emulator behind the console is a running process until the console
+	// is told to kill it. Stop reads the process table first and does not ask
+	// the console about a process that is gone.
+	findAVDProc = func(context.Context, string) avdProc {
+		if _, err := os.Stat(f.flag + ".killed"); err == nil {
+			return noProc
+		}
+		return qemuProc(pauseFakePid)
+	}
+	t.Cleanup(func() { findAVDProc = readAVDProc })
 	return f
 }
+
+// pauseFakePid is the pid a pauseFake's emulator runs as. Nothing may signal
+// it: TestMain's guard panics on a real signal to a pid no test started.
+const pauseFakePid = 4242
 
 func (f *pauseFake) calls(t *testing.T) []string {
 	t.Helper()
