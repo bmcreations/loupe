@@ -1054,3 +1054,149 @@ func TestRefusedBootDoesNotRefresh(t *testing.T) {
 		t.Errorf("refreshes = %d, boots = %d; want 0 and 0", lt.refreshes.Load(), lt.bootCalls.Load())
 	}
 }
+
+// openFails is a lifeTarget whose open fails with err, as an emulator whose
+// jar push hit a dead pid does.
+type openFails struct {
+	*lifeTarget
+	err error
+}
+
+func (o openFails) Open(context.Context, target.Options) (target.Stream, error) { return nil, o.err }
+
+func newOpenFailsServer(t *testing.T, id string, err error) (*Server, *lifeTarget) {
+	t.Helper()
+	m := NewManager(target.Options{})
+	lt := &lifeTarget{describingTarget: describingTarget{id: id}}
+	m.Register(openFails{lifeTarget: lt, err: err})
+	s := &Server{mgr: m}
+	t.Cleanup(m.Shutdown)
+	return s, lt
+}
+
+// The 2026-12 shape: an open failed naming pid 37186, the emulator was shut
+// down, and the row kept saying the pid was the problem.
+func TestShutdownClearsAStaleLastError(t *testing.T) {
+	s, _ := newOpenFailsServer(t, "avd:a", errors.New("stop a: kill 37186: no such process"))
+	if _, err := s.mgr.Acquire(t.Context(), "avd:a"); err == nil {
+		t.Fatal("Acquire succeeded")
+	}
+	if got := infoFor(t, s.mgr, "avd:a").LastError; !strings.Contains(got, "37186") {
+		t.Fatalf("seed: lastError = %q", got)
+	}
+
+	w := doRecord(s, http.MethodPost, "/api/devices/shutdown?target=avd:a", nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("shutdown = %d %s", w.Code, w.Body.String())
+	}
+	var ti TargetInfo
+	if err := json.Unmarshal(w.Body.Bytes(), &ti); err != nil {
+		t.Fatal(err)
+	}
+	if ti.LastError != "" {
+		t.Errorf("the 200 body carries lastError %q", ti.LastError)
+	}
+	if got := infoFor(t, s.mgr, "avd:a").LastError; got != "" {
+		t.Errorf("the row carries lastError %q after the shutdown", got)
+	}
+}
+
+func TestBootSuccessClearsLastError(t *testing.T) {
+	s, lt := newOpenFailsServer(t, "avd:a", errors.New("connect: refused"))
+	lt.boots = true
+	if _, err := s.mgr.Acquire(t.Context(), "avd:a"); err == nil {
+		t.Fatal("Acquire succeeded")
+	}
+	// The open above is refused for a target that boots on open; seed the
+	// error directly, as an earlier open would have left it.
+	s.mgr.mu.Lock()
+	s.mgr.lastErr["avd:a"] = "connect: refused"
+	s.mgr.mu.Unlock()
+
+	w := doRecord(s, http.MethodPost, "/api/devices/boot?target=avd:a", nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("boot = %d %s", w.Code, w.Body.String())
+	}
+	var ti TargetInfo
+	if err := json.Unmarshal(w.Body.Bytes(), &ti); err != nil {
+		t.Fatal(err)
+	}
+	if ti.LastError != "" || infoFor(t, s.mgr, "avd:a").LastError != "" {
+		t.Errorf("lastError survived a boot: body %q", ti.LastError)
+	}
+
+	// A boot that failed leaves the error the next open sets, not a clear.
+	lt.bootErr = errors.New("no emulator")
+	s.mgr.mu.Lock()
+	s.mgr.lastErr["avd:a"] = "earlier"
+	s.mgr.mu.Unlock()
+	if w := doRecord(s, http.MethodPost, "/api/devices/boot?target=avd:a", nil); w.Code != http.StatusBadGateway {
+		t.Fatalf("failing boot = %d", w.Code)
+	}
+	if got := infoFor(t, s.mgr, "avd:a").LastError; got != "earlier" {
+		t.Errorf("a failed boot changed lastError to %q", got)
+	}
+}
+
+// A viewer that drops mid-boot cancels the open. That says nothing about the
+// target, and the boot error that comes back is flattened text, so the
+// context is what tells.
+func TestACanceledOpenRecordsNoLastError(t *testing.T) {
+	m := NewManager(target.Options{})
+	lt := &lifeTarget{describingTarget: describingTarget{id: "avd:a"}}
+	m.Register(openFails{lifeTarget: lt, err: errors.New("boot a: context canceled; the emulator (pid 7) is still running")})
+	t.Cleanup(m.Shutdown)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := m.Acquire(ctx, "avd:a"); err == nil {
+		t.Fatal("Acquire succeeded")
+	}
+	if got := infoFor(t, m, "avd:a").LastError; got != "" {
+		t.Errorf("a canceled open recorded %q", got)
+	}
+
+	// A boot that ran out of its budget is a failure and is recorded.
+	dctx, dcancel := context.WithTimeout(t.Context(), time.Nanosecond)
+	defer dcancel()
+	<-dctx.Done()
+	if _, err := m.Acquire(dctx, "avd:a"); err == nil {
+		t.Fatal("Acquire succeeded")
+	}
+	if got := infoFor(t, m, "avd:a").LastError; got == "" {
+		t.Error("a deadline-exceeded open recorded nothing")
+	}
+}
+
+// An error about an emulator that is no longer the one running is not news
+// once an AVD attaches, or stops.
+func TestSyncDevicesClearsLastErrorWhenAnAVDAttachesOrStops(t *testing.T) {
+	m := NewManager(target.Options{})
+	// No adb at this path: attaching asks the console and getprop, and the
+	// serial here can be a real emulator's on the machine running the test.
+	e := android.NewEmulator(android.ADB{Path: "/nonexistent/loupe-test-adb"}, android.EmulatorConfig{AVD: "Pixel_10"}, "", "")
+	m.Register(e)
+	seed := func() {
+		m.mu.Lock()
+		m.lastErr[e.ID()] = "stop Pixel_10: kill 37186: no such process"
+		m.mu.Unlock()
+	}
+	ready := android.DeviceInfo{Serial: "emulator-5554", State: "device", AVD: "Pixel_10", Emulator: true}
+
+	seed()
+	m.SyncDevices([]android.DeviceInfo{ready}, buildADB)
+	if got := infoFor(t, m, e.ID()).LastError; got != "" {
+		t.Errorf("after attach: lastError %q", got)
+	}
+
+	seed()
+	m.SyncDevices([]android.DeviceInfo{ready}, buildADB)
+	if got := infoFor(t, m, e.ID()).LastError; got == "" {
+		t.Error("a sync that changed nothing cleared lastError")
+	}
+
+	m.SyncDevices(nil, buildADB)
+	if got := infoFor(t, m, e.ID()).LastError; got != "" {
+		t.Errorf("after the AVD stopped: lastError %q", got)
+	}
+}

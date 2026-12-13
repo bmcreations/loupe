@@ -7312,6 +7312,9 @@
         },
         "target": {
           "type": "string"
+        },
+        "unreadyForSec": {
+          "type": "integer"
         }
       },
       "required": [

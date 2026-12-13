@@ -1039,7 +1039,10 @@ Other errors:
 `BootStatus` has `target` (the id asked about), `state` (`up`, `booting`,
 `stopped`), and `elapsedMs`. For an AVD it also has `avd`, `processAlive` and
 `pid` (an emulator process for that AVD, whoever started it), `serial`,
-`adbState` (adb's word, such as `offline`, or `absent`), `bootCompleted`
+`adbState` (adb's word, such as `offline`; `absent` when adb answered without
+listing the serial; left out when adb did not answer), `unreadyForSec` (how
+long this process has been alive with adb listing it as not ready, present
+once that passes 2 minutes and only while adb still lists it so), `bootCompleted`
 (`sys.boot_completed`, read only while adb says `device` and the VM is not
 paused) and `logPath`, the file the emulator's stdout and stderr go to
 (`~/Library/Caches/loupe/emulator-<name>.log`). For a simulator it has
@@ -1051,6 +1054,12 @@ returns within 1s, `booting` while it is `Booting`, `Booted` without that, or a
 boot loupe started is in flight, and `stopped` otherwise. `elapsedMs` counts
 from the boot loupe started, while it is `booting`. A target that is neither
 an AVD nor a simulator answers 422 `notSupported`.
+
+An attached AVD is `up` while its process is alive and adb lists its serial as
+`device`. It also reads `up` while loupe has the VM paused, and when adb gives
+no listing at all, since the attachment is then all there is to go on. Once
+adb lists the serial as `offline`, or answers without listing it, the state is
+`booting` even though the target is still attached.
 
 A boot that runs past `wait` (or past the emulator's own 3-minute budget when
 no `wait` bounds it) does not kill the emulator. loupe keeps tracking the
@@ -1786,6 +1795,22 @@ agent sessions off one device. It is a lease:
 | `DELETE /api/claims?target=` | Releases it. Someone else's needs `?force=1`, which is what the picker's Release sends. Works on a target that is no longer listed; `DELETE /api/devices` releases the device's claim itself. |
 | `GET /api/claims` | Lists claims. |
 
+A new claim on a target that is being shut down or deleted answers 409
+`code: "busy"`, with or without `wait`, and holds nothing: claim it again once
+that has ended. If another loupe server holds the claims lock at that moment,
+loupe cannot give the claim back: the answer is the same, and the claim stays
+listed until its holder releases it or lets it lapse. Claiming again while the
+shutdown still runs is refused again and gives the claim back; claiming again
+after it has ended keeps the claim. This covers `POST /api/devices/shutdown`,
+`DELETE /api/devices`, the idle shutdown and the stop of an emulator stuck
+offline (see `docs/targets.md`), for as long as each runs. The holder renewing its
+own claim is answered as usual, but only once its claim has been answered: two
+claims from one session that arrive together during a shutdown are both 409
+`busy`, since the second would otherwise be told it holds a claim the first is
+about to give back. Only the server doing the shutdown refuses: a
+claim taken through another loupe server in that time is granted, and the
+emulator stops under it.
+
 A claim as any of these show it, and as `/api/targets` and a `claimedBy` 409
 show it, carries `idleMs` and `leaseExpiresAt`: the earliest the lease lapses
 if the holder makes no further call. While a boot holds the claim, `idleMs`
@@ -1804,6 +1829,14 @@ the holder's last call to loupe, so a longer raw-adb job should keep calling
 (`GET /api/claims` renews nothing; any `?target=` call does). A boot the
 holder is waiting on holds the claim until it ends (see Device lifecycle).
 `/api/targets` reports `paused: true` on a paused emulator.
+
+`/api/targets` gives an AVD whose process has run for 2 minutes with adb
+listing it `offline`, `authorizing` or `unauthorized` a `reason` that says to
+shut it down; the row stays available, and an attached one keeps Shut Down.
+A detached one is listed like a shut-down AVD, so only the direct
+`POST /api/devices/shutdown` stops it. A `lastError` on a row clears when a
+boot or shutdown of that AVD succeeds and when the device list shows it attach or
+stop; a boot canceled by its caller records none.
 
 While a claim lasts, any other agent's input on the target answers 409
 `code: "claimedBy"` with the holder in `claim`, before anything reaches the
@@ -1880,6 +1913,7 @@ same session takes the first one's place, and the first answers 409
 | 200, the claim | The target was free, or the holder's claim ended. |
 | 409 `claimedBy` | The wait ran out, or a newer wait from the session replaced it. `claim` is the holder, with `claim.waiters`. |
 | 409 `handsOff` | The target is marked hands off, before or during the wait. |
+| 409 `busy` | The claim came up while the target was being shut down or deleted, or a renewal lost a race with the holder's own release. Claim again once that has ended. Nothing is held, unless the claims lock was busy (see Claims). |
 | 404 | The device was deleted or shut down during the wait. |
 | 503, `Retry-After` | The server is shutting down. Wait again once it is back. |
 | 400 | No session, a bad `wait`, or a target on another loupe server: claim that through its own server. |

@@ -147,6 +147,15 @@ esac
 	}
 }
 
+// runKillable puts a headless qemu for avd in the fake process table until
+// adb, a killADB, logs the console kill of serial. Stop asks the console only
+// for a process it can see, so a test of the kill needs one.
+func runKillable(t *testing.T, adb android.ADB, avd, serial string, pid int) {
+	t.Helper()
+	runFakeEmulator(t, &fakeProc{pid: pid, port: 5554, avd: avd,
+		gone: fileExists(filepath.Join(filepath.Dir(adb.Path), "killed-"+serial))})
+}
+
 // killADB is an adb whose console logs each `emu kill` and `avd stop` with
 // the serial it went to, and drops a serial from get-state once killed. A
 // kill waits for release to be closed, when it is not nil.
@@ -190,6 +199,7 @@ func TestPauseIdleShutsDownAnIdleHeadlessEmulatorAndLeavesItOpenable(t *testing.
 	t.Cleanup(func() { headlessAVDs = restore })
 
 	adb, calls := killADB(t, nil)
+	runKillable(t, adb, "idle", "emulator-5554", 5554)
 	m := NewManager(target.Options{})
 	idle := attachedEmulator(m, adb, "idle", "emulator-5554")
 	windowed := attachedEmulator(m, adb, "windowed", "emulator-5556")
@@ -222,6 +232,7 @@ func TestAnIdleShutdownInFlightRefusesOpensAndPickerShutdowns(t *testing.T) {
 
 	release := make(chan struct{})
 	adb, _ := killADB(t, release)
+	runKillable(t, adb, "idle", "emulator-5554", 5554)
 	m := NewManager(target.Options{})
 	e := attachedEmulator(m, adb, "idle", "emulator-5554")
 	m.SetEmulatorShutdown(time.Nanosecond)
@@ -260,6 +271,7 @@ func TestPauseIdleShutsDownBeforePausingWhenTheShutdownIsShorter(t *testing.T) {
 	t.Cleanup(func() { headlessAVDs = restore })
 
 	adb, calls := killADB(t, nil)
+	runKillable(t, adb, "idle", "emulator-5554", 5554)
 	m := NewManager(target.Options{})
 	attachedEmulator(m, adb, "idle", "emulator-5554")
 	m.SetEmulatorPause(time.Hour)
@@ -347,5 +359,38 @@ func TestPauseIdleSkipsAClaimedEmulatorForShutdownToo(t *testing.T) {
 
 	if got := calls(); len(got) != 0 {
 		t.Fatalf("calls %v, want none for a claimed emulator", got)
+	}
+}
+
+// A guard past its grace is stale bookkeeping and is replaced; one still
+// pending or inside its grace refuses.
+func TestArmIdleStopReplacesAnExpiredGuardAndRefusesALiveOne(t *testing.T) {
+	m := NewManager(target.Options{})
+	t.Cleanup(m.Shutdown)
+	now := time.Now()
+	for name, tc := range map[string]struct {
+		guard endedAt
+		want  bool
+	}{
+		"expired":      {endedAt{armed: now.Add(-time.Hour), at: now.Add(-time.Hour), reason: "shutDown"}, true},
+		"within grace": {endedAt{armed: now, at: now, reason: "shutDown"}, false},
+		"pending":      {endedAt{armed: now.Add(-time.Hour), at: now.Add(-time.Hour), reason: "shutDown", pending: true}, false},
+	} {
+		m.mu.Lock()
+		delete(m.lifeBusy, "avd:x")
+		m.shutAt["avd:x"] = tc.guard
+		m.mu.Unlock()
+		armed, ok := m.armIdleStop("avd:x")
+		if ok != tc.want {
+			t.Errorf("%s: armIdleStop = %v, want %v", name, ok, tc.want)
+		}
+		if ok {
+			m.mu.Lock()
+			g := m.shutAt["avd:x"]
+			m.mu.Unlock()
+			if !g.pending || !g.armed.Equal(armed) {
+				t.Errorf("%s: guard %+v is not the new pending one armed at %v", name, g, armed)
+			}
+		}
 	}
 }

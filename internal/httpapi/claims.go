@@ -100,6 +100,13 @@ type ClaimInfo struct {
 	// (POST /api/claims?wait=), first in line first. A claim taken through
 	// another server lists only the waiters on that one.
 	Waiters []WaitingInfo `json:"waiters,omitempty"`
+	// fresh is set on the answer to the call that made the claim, as
+	// against one that renewed it. It never leaves the server.
+	fresh bool
+	// token names the take or grant that last made this claim provisional,
+	// so claimUndone gives back that one and not a later call's. It never
+	// leaves the server.
+	token uint64
 }
 
 // WaitingInfo is an agent refused because a person holds the target, from
@@ -151,6 +158,14 @@ type claim struct {
 	holdUntil time.Time
 	// via is the server the claim was last taken through; see savedClaim.Via.
 	via string
+	// provisional is set from the take or grant that made the claim until
+	// claimTaken has checked it against a shutdown or delete of the target.
+	// Until then it may still be given back, so a second call from the same
+	// caller is not a renewal of something the caller holds. In memory only.
+	provisional bool
+	// token is the take or grant that last set provisional; see
+	// ClaimInfo.token. Zero for a claim that was never provisional here.
+	token uint64
 }
 
 // key is who holds the claim: the session when one was named, else the agent.
@@ -254,6 +269,13 @@ type claimBook struct {
 	// holder claims it again or claimLapsedFor passes. Guarded by mu with
 	// claims.
 	lapsed map[lapseKey]time.Time
+	// owed is who holds each claim that was refused but could not be given
+	// back (claimUndone), by target. That holder's next take answers as a
+	// new claim does, so it is checked again instead of passing as a
+	// renewal. In memory only. Guarded by mu with claims.
+	owed map[string]string
+	// lastToken is the newest claim.token handed out. Guarded by mu.
+	lastToken uint64
 	// path is the hands-off file. Empty keeps it in memory only. It is apart
 	// from the claims files so it says only what the person marked, and
 	// nothing an agent did.
@@ -297,6 +319,7 @@ func newClaimBook(record func(map[string]any)) *claimBook {
 		refused:  map[string]refusalNote{},
 		queues:   map[string][]*queued{},
 		freed:    map[string]string{},
+		owed:     map[string]string{},
 	}
 }
 
@@ -699,7 +722,7 @@ func (b *claimBook) info(id string, c *claim) *ClaimInfo {
 	return &ClaimInfo{
 		Target: id, Agent: c.agent, Session: c.session, Link: c.link,
 		Since: c.since, IdleMs: idle.Milliseconds(), LeaseExpiresAt: expires,
-		Waiters: b.waiters(id),
+		Waiters: b.waiters(id), token: c.token,
 	}
 }
 
@@ -736,12 +759,25 @@ func (b *claimBook) take(id, agent, session, link string) (got, holder *ClaimInf
 			if link != "" {
 				c.link = link
 			}
+			// A claim still waiting for claimTaken's check is not yet the
+			// caller's to renew: it may be given back a moment later, and a
+			// renewal that skipped the check would be answered 200 for it.
+			// This call takes the check over, so an earlier call's give-back
+			// (claimUndone) no longer reaches the claim.
+			fresh := b.owed[id] == key || c.provisional
+			if fresh {
+				c.provisional = true
+				c.token = b.newToken()
+			}
 			got = b.info(id, c)
+			got.fresh = fresh
+			delete(b.owed, id)
 			return changed || now.Sub(c.saved) >= claimSaveEvery
 		}
-		c := &claim{agent: agent, session: session, link: link, since: now, seen: now, via: b.self}
+		c := &claim{agent: agent, session: session, link: link, since: now, seen: now, via: b.self, provisional: true, token: b.newToken()}
 		b.claims[id] = c
 		delete(b.lapsed, lapseKey{id, key})
+		delete(b.owed, id)
 		// A caller whose wait ran out takes its place in line with it.
 		b.queues[id] = slices.DeleteFunc(b.queues[id], func(q *queued) bool { return q.key() == key && !q.gone.IsZero() })
 		if len(b.queues[id]) == 0 {
@@ -749,6 +785,7 @@ func (b *claimBook) take(id, agent, session, link string) (got, holder *ClaimInf
 		}
 		b.trace(map[string]any{"action": "claim", "target": id, "agent": agent, "session": session})
 		got = b.info(id, c)
+		got.fresh = true
 		return true
 	})
 	return got, holder, err
@@ -761,11 +798,25 @@ func (b *claimBook) take(id, agent, session, link string) (got, holder *ClaimInf
 // with the claim. It fails with errClaimLockBusy, ending nothing, as take
 // does.
 func (b *claimBook) release(id, agent, session string, force bool) (holder *ClaimInfo, gone string, released bool, err error) {
+	return b.releaseToken(id, agent, session, force, 0)
+}
+
+// newToken is the next claim.token. Called with mu held.
+func (b *claimBook) newToken() uint64 {
+	b.lastToken++
+	return b.lastToken
+}
+
+// releaseToken is release for the one claim a take made: a non-zero token
+// ends the claim only while it is still that one's. A later call from the
+// same caller that took the check over (take) has its own token, so this
+// leaves its claim alone and releases nothing.
+func (b *claimBook) releaseToken(id, agent, session string, force bool, token uint64) (holder *ClaimInfo, gone string, released bool, err error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	err = b.update(claimLockWait, func() bool {
 		c := b.claims[id]
-		if c == nil {
+		if c == nil || (token != 0 && c.token != token) {
 			return false
 		}
 		if !force && c.key() != callerKey(agent, session) {
@@ -786,6 +837,31 @@ func (b *claimBook) release(id, agent, session string, force bool) (holder *Clai
 		return true
 	})
 	return holder, gone, released, err
+}
+
+// owe records that the caller's claim on id, the one token names, was refused
+// and is still in the book, so its next take is not passed as a renewal.
+func (b *claimBook) owe(id, agent, session string, token uint64) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if c := b.claims[id]; c != nil && c.key() == callerKey(agent, session) && c.token == token {
+		b.owed[id] = c.key()
+	}
+}
+
+// settle ends the caller's claim on id being provisional: claimTaken has
+// checked it, and a later call from the caller is a renewal. It reports
+// whether the caller still holds the claim. It does not when another call from
+// the same caller gave it back (claimUndone) after this one's take renewed it.
+func (b *claimBook) settle(id, agent, session string) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	c := b.claims[id]
+	if c == nil || c.key() != callerKey(agent, session) {
+		return false
+	}
+	c.provisional = false
+	return true
 }
 
 // has reports whether id has a live claim.
@@ -1289,8 +1365,31 @@ func (s *Server) claimRefused(w http.ResponseWriter, r *http.Request, id, agent,
 	})
 }
 
-// claimTaken answers a claim taken or renewed with its 200.
+// claimTaken answers a claim taken or renewed with its 200, or gives back
+// one made while the target is being shut down or deleted.
 func (s *Server) claimTaken(w http.ResponseWriter, r *http.Request, id string, got *ClaimInfo) {
+	// A shutdown, a delete and both automatic stops reserve the target
+	// (lifeBusy) before they read its claims for the last time, and this
+	// claim was written before lifeInFlight is read here. So one side always
+	// sees the other: a claim that lands after that last read is given back
+	// here instead of standing on an emulator about to be killed. Both can
+	// back off at once, the stop for this pass and the claim with a 409,
+	// which is safe. A renewal is the holder's own and passes. The Manager's
+	// lock and the book's are taken one at a time here; where they nest the
+	// order is Manager.mu, then claimBook.mu, and nothing under the book's
+	// lock calls the Manager.
+	if got.fresh && s.lifeInFlight(id) {
+		s.claimUndone(w, r, id, got)
+		return
+	}
+	// Two calls from one caller can both be fresh (the second renewed a claim
+	// the first had not yet checked). If the first gave the claim back during
+	// a shutdown that has since ended, this one's check above passes with
+	// nothing left to settle: it must not answer 200 for a claim not held.
+	if !s.claims.settle(id, got.Agent, got.Session) {
+		s.claimGivenBack(w, r, id, got)
+		return
+	}
 	// A claim keeps the emulator out of the idle pause (see pauseIdle), so one
 	// the clock paused before the claim is resumed now: raw `adb install` on
 	// a paused VM hangs. Best effort; the pause pass never starts on a claimed
@@ -1305,6 +1404,44 @@ func (s *Server) claimTaken(w http.ResponseWriter, r *http.Request, id string, g
 		}
 	}
 	writeJSON(w, http.StatusOK, got)
+}
+
+// claimGivenBack answers 409 busy to a call whose claim ended before this one
+// was checked. Nothing is left to release; the caller takes the claim again.
+// A fresh call lost it to another call from the same caller that gave it back
+// during a shutdown or delete. A plain renewal lost it to a release of the
+// holder's own, and no shutdown or delete need have happened.
+func (s *Server) claimGivenBack(w http.ResponseWriter, r *http.Request, id string, got *ClaimInfo) {
+	s.trace.Record(map[string]any{"kind": "agent", "target": id, "action": "claim", "refused": ErrCodeBusy, "agent": got.Agent, "session": got.Session, "ua": r.UserAgent()})
+	msg := fmt.Sprintf("the claim on %s was released while this call renewed it; claim it again", id)
+	if got.fresh {
+		msg = fmt.Sprintf("%s was being shut down or deleted when the claim was made, and it was given back; claim it again", id)
+	}
+	writeJSON(w, http.StatusConflict, ErrorResponse{Error: msg, Code: ErrCodeBusy})
+}
+
+// claimUndone gives back a claim made during a shutdown or delete of id and
+// answers 409 busy. When the release cannot take the claim lock the claim
+// stands until its holder releases it or it lapses, and the answer is the
+// same: the caller is told it does not have the target. Its next take is
+// then checked as a new claim is (claimBook.owe), so trying again during the
+// shutdown is refused again and the claim given back.
+func (s *Server) claimUndone(w http.ResponseWriter, r *http.Request, id string, got *ClaimInfo) {
+	// Only the claim this call took: a later call from the same caller may
+	// have taken the check over and been answered 200 for it by now.
+	_, _, _, err := s.claims.releaseToken(id, got.Agent, got.Session, false, got.token)
+	rec := map[string]any{"kind": "agent", "target": id, "action": "claim", "refused": ErrCodeBusy, "agent": got.Agent, "session": got.Session, "ua": r.UserAgent()}
+	if err != nil {
+		// Another server holds the claims lock, so the claim stays in the
+		// book. The caller's next try would be a renewal of it and pass.
+		s.claims.owe(id, got.Agent, got.Session, got.token)
+		rec["err"] = err.Error()
+	}
+	s.trace.Record(rec)
+	writeJSON(w, http.StatusConflict, ErrorResponse{
+		Error: fmt.Sprintf("%s is being shut down or deleted; claim it again once that has ended", id),
+		Code:  ErrCodeBusy,
+	})
 }
 
 // releaseClaim is DELETE /api/claims for id. A target that is not listed
