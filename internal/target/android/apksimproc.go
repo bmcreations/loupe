@@ -1,0 +1,765 @@
+package android
+
+import (
+	"bufio"
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/bmcreations/loupe/internal/target"
+)
+
+// Boot bounds: the listening line within apksimBootBound when the pack is on
+// disk, and within apksimFirstBootBound when the CLI downloads it first, the
+// bound AVD creation has.
+var (
+	apksimBootBound      = 45 * time.Second
+	apksimFirstBootBound = 30 * time.Minute
+	// apksimStopGrace is how long Stop waits after SIGTERM before SIGKILL.
+	apksimStopGrace = 5 * time.Second
+	// apksimAdoptPoll is how often an adopted engine, which is not loupe's
+	// child, is checked for exit.
+	apksimAdoptPoll = 500 * time.Millisecond
+)
+
+// Seams for tests, which must not read the real process table or take a port
+// in the real emulator range.
+var (
+	apksimReservePort = reservePort
+	apksimProcesses   = func(ctx context.Context) ([]process, error) { return listProcesses(ctx) }
+)
+
+// ApksimStageDownloadingPack is Status.Stage while a first boot waits on the
+// CLI's pack download.
+const ApksimStageDownloadingPack = "downloadingPack"
+
+var apksimListeningRE = regexp.MustCompile(`DROIDSIM-ADBD listening port=(\d+) serial=(\S+)`)
+
+// ApksimRuntimeConfig is what the runtime needs from the rest of loupe.
+type ApksimRuntimeConfig struct {
+	Store ApksimStore
+	Video *ApksimVideo
+	// CLI is the android CLI's path, "" when it is not found.
+	CLI func() string
+	// PackDir is the installed engine pack (ApksimPackDir), "" while it is not
+	// on disk.
+	PackDir func() string
+	// ADB lists serials so a new port is not one adb already knows.
+	ADB ADB
+	// OnExit is called after a simulator that reached its listening line has
+	// stopped and been cleaned up, from the runtime's own goroutine with no
+	// lock held. err is nil for Stop and Delete, and says why otherwise.
+	OnExit func(name string, err error)
+}
+
+// ApksimRuntime runs loupe's apksim simulators: one ApksimProcess per name.
+type ApksimRuntime struct {
+	cfg   ApksimRuntimeConfig
+	mu    sync.Mutex
+	procs map[string]*ApksimProcess
+}
+
+// NewApksimRuntime returns a runtime with nothing running. Call AdoptAll to
+// pick up engines a previous loupe started.
+func NewApksimRuntime(cfg ApksimRuntimeConfig) *ApksimRuntime {
+	if cfg.Video == nil {
+		cfg.Video = NewApksimVideo()
+	}
+	if cfg.CLI == nil {
+		cfg.CLI = func() string { return "" }
+	}
+	if cfg.PackDir == nil {
+		cfg.PackDir = func() string { return "" }
+	}
+	return &ApksimRuntime{cfg: cfg, procs: map[string]*ApksimProcess{}}
+}
+
+// Store is the runtime's simulator files.
+func (r *ApksimRuntime) Store() ApksimStore { return r.cfg.Store }
+
+// Video is the video state the runtime's simulators share.
+func (r *ApksimRuntime) Video() *ApksimVideo { return r.cfg.Video }
+
+// Process returns simulator name's runtime, making it on first use. It does
+// not check that the simulator's file exists; Boot does.
+func (r *ApksimRuntime) Process(name string) *ApksimProcess {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	p := r.procs[name]
+	if p == nil {
+		p = &ApksimProcess{rt: r, name: name}
+		r.procs[name] = p
+	}
+	return p
+}
+
+// Running lists the simulators with a process, booting or running.
+func (r *ApksimRuntime) Running() []*ApksimProcess {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var out []*ApksimProcess
+	for _, p := range r.procs {
+		if p.current() != nil {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// AdoptAll looks for an engine of every simulator file in the process table
+// and adopts each one that answers ping. It returns the names adopted.
+func (r *ApksimRuntime) AdoptAll(ctx context.Context) ([]string, error) {
+	sims, err := r.cfg.Store.List()
+	if err != nil {
+		return nil, err
+	}
+	var adopted []string
+	var errs []error
+	for _, sim := range sims {
+		ok, err := r.Process(sim.Name).Adopt(ctx)
+		if err != nil {
+			errs = append(errs, err)
+		}
+		if ok {
+			adopted = append(adopted, sim.Name)
+		}
+	}
+	return adopted, errors.Join(errs...)
+}
+
+// StopAll stops every simulator loupe runs, as turning the setting off does.
+// Files and sandboxes stay.
+func (r *ApksimRuntime) StopAll(ctx context.Context) error {
+	var errs []error
+	for _, p := range r.Running() {
+		if err := p.Stop(ctx); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// Delete stops simulator name if it runs, then removes its ring, file,
+// instance directory and sandbox.
+func (r *ApksimRuntime) Delete(ctx context.Context, name string) error {
+	p := r.Process(name)
+	if err := p.Delete(ctx); err != nil {
+		return err
+	}
+	r.mu.Lock()
+	if r.procs[name] == p {
+		delete(r.procs, name)
+	}
+	r.mu.Unlock()
+	return nil
+}
+
+// ApksimProcess is one simulator's engine process. It is the SerialOwner for
+// the serial it runs: the serial is published from the moment its port is
+// reserved, before adb can list it, and cleared when the run ends.
+type ApksimProcess struct {
+	rt   *ApksimRuntime
+	name string
+
+	opMu    sync.Mutex // Boot, Stop, Adopt and Delete, one at a time
+	videoMu sync.Mutex // OpenVideo, one at a time: the ring admits one encoder
+
+	mu      sync.Mutex
+	run     *apksimRun
+	serial  string
+	adb     DeviceInfo
+	listed  bool
+	stage   string
+	lastErr string
+}
+
+var _ SerialOwner = (*ApksimProcess)(nil)
+
+// apksimRun is one boot or adoption, from port reservation to cleanup.
+type apksimRun struct {
+	port    int // console port; adbd listens on port+1
+	adopted bool
+	cmd     *exec.Cmd // nil when adopted
+	pids    []int
+	dir     string // resolved instance directory, the ring's -ring
+	profile ApksimProfile
+	tail    *apksimTail
+
+	done     chan struct{} // closed when the process is gone
+	tornDown chan struct{} // closed when cleanup has finished
+	once     sync.Once
+	cancel   context.CancelFunc // ends the load check
+
+	grace time.Duration // apksimStopGrace when the run began
+
+	// stopMu guards stopping and stopCause: exitCause must see both or neither.
+	stopMu    sync.Mutex
+	stopping  bool
+	stopCause error
+
+	// Under ApksimProcess.mu.
+	listening bool
+	packDir   string
+	ctl       *ApksimControl
+	stream    *ApksimVideoStream
+	videoErr  error // set when this boot has no capture library
+}
+
+// Name is the simulator's name.
+func (p *ApksimProcess) Name() string { return p.name }
+
+func (p *ApksimProcess) current() *apksimRun {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.run
+}
+
+// OwnedSerial is the serial this simulator runs, or "".
+func (p *ApksimProcess) OwnedSerial() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.serial
+}
+
+// SyncSerial records adb's view of the serial. It is called with the
+// manager's lock held and only takes p.mu.
+func (p *ApksimProcess) SyncSerial(d DeviceInfo, listed bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.serial == "" || d.Serial != p.serial {
+		return
+	}
+	p.adb, p.listed = d, listed
+}
+
+// ApksimStatus is a simulator's state for its row.
+type ApksimStatus struct {
+	// State is "stopped", "booting" (before the listening line) or "running".
+	State string
+	// Stage is ApksimStageDownloadingPack during a first boot's download.
+	Stage  string
+	Serial string
+	// Port is the console port; adbd listens on Port+1.
+	Port    int
+	Adopted bool
+	// ADB is adb's entry for Serial and Listed whether adb lists it, from the
+	// last device sync.
+	ADB       DeviceInfo
+	Listed    bool
+	LastError string
+}
+
+// Status reads the simulator's state.
+func (p *ApksimProcess) Status() ApksimStatus {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	st := ApksimStatus{State: "stopped", Stage: p.stage, Serial: p.serial, ADB: p.adb, Listed: p.listed, LastError: p.lastErr}
+	if r := p.run; r != nil {
+		st.State, st.Port, st.Adopted = "booting", r.port, r.adopted
+		if r.listening {
+			st.State = "running"
+		}
+	}
+	return st
+}
+
+func (p *ApksimProcess) setLastError(s string) {
+	p.mu.Lock()
+	p.lastErr = s
+	p.mu.Unlock()
+}
+
+// Control is the running simulator's control connection, or
+// ErrApksimNotRunning.
+func (p *ApksimProcess) Control() (*ApksimControl, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.run == nil || !p.run.listening || p.run.ctl == nil {
+		return nil, fmt.Errorf("%w: %s", ErrApksimNotRunning, p.name)
+	}
+	return p.run.ctl, nil
+}
+
+// apksimEnv is the engine's environment: loupe's own less DROIDSIM_HEADLESS,
+// DROIDSIM_ROOT and any value loupe sets, plus the approved launch variables.
+// capLib "" leaves DROIDSIM_SDL2_LIB out, so the engine loads its own SDL2.
+func apksimEnv(base []string, capLib, config string) []string {
+	drop := map[string]bool{
+		"DROIDSIM_HEADLESS": true, "DROIDSIM_ROOT": true,
+		"ANDROID_CLI_APKSIM": true, "SDL_VIDEODRIVER": true, "SDL_RENDER_VSYNC": true,
+		"DROIDSIM_SDL2_LIB": true, "DROIDSIM_CONFIG": true,
+	}
+	var out []string
+	for _, kv := range base {
+		k, _, _ := strings.Cut(kv, "=")
+		if !drop[k] {
+			out = append(out, kv)
+		}
+	}
+	out = append(out, "ANDROID_CLI_APKSIM=1", "SDL_VIDEODRIVER=dummy", "SDL_RENDER_VSYNC=0")
+	if capLib != "" {
+		out = append(out, "DROIDSIM_SDL2_LIB="+capLib)
+	}
+	return append(out, "DROIDSIM_CONFIG="+config)
+}
+
+// Boot starts the simulator and returns once adbd prints its listening line
+// with the serial loupe reserved. An engine for this instance that loupe lost
+// track of is adopted instead of started twice. Boot returns nil at once when
+// the simulator already runs.
+func (p *ApksimProcess) Boot(ctx context.Context) error {
+	p.opMu.Lock()
+	defer p.opMu.Unlock()
+	if p.current() != nil {
+		return nil
+	}
+	cfg := p.rt.cfg
+	sim, err := cfg.Store.Get(p.name)
+	if err != nil {
+		return err
+	}
+	profile, _ := ApksimProfileByID(sim.Profile)
+	cli := cfg.CLI()
+	if cli == "" {
+		return errors.New("apksim: the android CLI was not found")
+	}
+	if ok, err := p.adoptLocked(ctx); ok || err != nil {
+		return err
+	}
+	dir, err := cfg.Store.PrepareInstanceDir(p.name)
+	if err != nil {
+		return fmt.Errorf("apksim %s: instance directory: %w", p.name, err)
+	}
+	config, err := filepath.Abs(cfg.Store.ConfigPath(p.name))
+	if err != nil {
+		return err
+	}
+
+	// Video setup. None of it stops a boot: without video the row still
+	// takes screenshots and input.
+	video := cfg.Video
+	video.ensureChecked(ctx)
+	_, capLib, _ := video.paths()
+	if err := video.RemoveRing(ctx, dir); err != nil {
+		log.Printf("apksim %s: %v", p.name, err)
+	}
+	var capCopy string
+	var videoErr error
+	if capLib != "" {
+		if capCopy, err = copyCaptureLib(capLib, dir); err != nil {
+			videoErr = fmt.Errorf("%w: copy %s: %v", ErrApksimNoVideo, apksimCaptureName, err)
+			log.Printf("apksim %s: %v", p.name, videoErr)
+		}
+	}
+
+	bound, stage := apksimBootBound, ""
+	if cfg.PackDir() == "" {
+		bound, stage = apksimFirstBootBound, ApksimStageDownloadingPack
+	}
+	port, err := apksimReservePort(ctx, cfg.ADB)
+	if err != nil {
+		return err
+	}
+	serial := "emulator-" + strconv.Itoa(port)
+	runCtx, cancel := context.WithCancel(context.Background())
+	run := &apksimRun{
+		port: port, dir: dir, profile: profile, tail: &apksimTail{max: 4096},
+		done: make(chan struct{}), tornDown: make(chan struct{}), cancel: cancel,
+		grace:    apksimStopGrace,
+		videoErr: videoErr,
+	}
+	// Published before the process starts, so the first device sync that
+	// lists the serial already finds its owner.
+	p.mu.Lock()
+	p.run, p.serial, p.stage, p.adb, p.listed, p.lastErr = run, serial, stage, DeviceInfo{}, false, ""
+	p.mu.Unlock()
+
+	cmd := exec.Command(cli, "apksim", "--", "adbd", "--instance", InstanceName(p.name), "--port", strconv.Itoa(port+1))
+	cmd.Env = apksimEnv(os.Environ(), capCopy, config)
+	cmd.SysProcAttr = target.ProcGroupAttr()
+	// One pipe for both streams, read here, so Wait does not wait on readers
+	// a child holding the pipe would keep open.
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		p.teardown(run, err)
+		return err
+	}
+	cmd.Stdout, cmd.Stderr = pw, pw
+	if err := cmd.Start(); err != nil {
+		pr.Close()
+		pw.Close()
+		err = fmt.Errorf("apksim %s: start %s: %w", p.name, cli, err)
+		p.teardown(run, err)
+		return err
+	}
+	pw.Close()
+	run.cmd, run.pids = cmd, []int{cmd.Process.Pid}
+
+	listen := make(chan []string, 1)
+	scanned := make(chan struct{})
+	go func() {
+		defer close(scanned)
+		defer pr.Close()
+		sc := bufio.NewScanner(pr)
+		sc.Buffer(make([]byte, 64<<10), 1<<20)
+		for sc.Scan() {
+			line := sc.Text()
+			_, _ = run.tail.Write([]byte(line + "\n"))
+			if m := apksimListeningRE.FindStringSubmatch(line); m != nil {
+				select {
+				case listen <- m:
+				default:
+				}
+			}
+		}
+	}()
+	go func() {
+		err := cmd.Wait()
+		// The last lines say why it exited; a child still holding the pipe
+		// does not hold up cleanup past a second.
+		select {
+		case <-scanned:
+		case <-time.After(time.Second):
+		}
+		close(run.done)
+		p.teardown(run, p.exitCause(run, err))
+	}()
+
+	timer := time.NewTimer(bound)
+	defer timer.Stop()
+	select {
+	case m := <-listen:
+		if m[1] != strconv.Itoa(port+1) || m[2] != serial {
+			err := fmt.Errorf("apksim %s: adbd listens on port %s as %s, want port %d as %s", p.name, m[1], m[2], port+1, serial)
+			p.stopRun(run, err)
+			return err
+		}
+	case <-run.done:
+		<-run.tornDown
+		return fmt.Errorf("apksim %s: exited before listening: %s", p.name, p.Status().LastError)
+	case <-ctx.Done():
+		p.stopRun(run, ctx.Err())
+		return ctx.Err()
+	case <-timer.C:
+		err := fmt.Errorf("apksim %s: no listening line in %s%s", p.name, bound, tailSuffix(run.tail))
+		p.stopRun(run, err)
+		return err
+	}
+
+	ctl := NewApksimControl(cfg.Store.ControlSocket(p.name), func(err error) { p.fatal(run, err) })
+	p.mu.Lock()
+	if p.run != run { // it exited between the line and here
+		p.mu.Unlock()
+		_ = ctl.Close()
+		return fmt.Errorf("%w: %s exited", ErrApksimNotRunning, p.name)
+	}
+	run.listening, run.ctl, run.packDir = true, ctl, cfg.PackDir()
+	p.stage = ""
+	packDir := run.packDir
+	p.mu.Unlock()
+	if videoErr == nil {
+		go video.loadCheck(runCtx, dir, packDir, profile)
+	}
+	return nil
+}
+
+func tailSuffix(t *apksimTail) string {
+	b := strings.TrimSpace(string(t.bytes()))
+	if b == "" {
+		return ""
+	}
+	if i := strings.LastIndexByte(b, '\n'); i >= 0 {
+		b = b[i+1:]
+	}
+	return ": " + b
+}
+
+// exitCause is the error a run ends with: Stop's cause while stopping, and
+// otherwise the exit and the engine's last line.
+func (p *ApksimProcess) exitCause(run *apksimRun, waitErr error) error {
+	run.stopMu.Lock()
+	stopping, cause := run.stopping, run.stopCause
+	run.stopMu.Unlock()
+	if stopping {
+		return cause
+	}
+	if waitErr == nil {
+		return fmt.Errorf("apksim %s exited%s", p.name, tailSuffix(run.tail))
+	}
+	return fmt.Errorf("apksim %s exited: %v%s", p.name, waitErr, tailSuffix(run.tail))
+}
+
+// teardown cleans up after a run, once: ends the stream and the control
+// connection, removes the ring, releases the port, clears the serial, and
+// tells OnExit. It runs after the process is gone, or before it started.
+func (p *ApksimProcess) teardown(run *apksimRun, cause error) {
+	run.once.Do(func() {
+		run.cancel()
+		p.mu.Lock()
+		stream, ctl, listening := run.stream, run.ctl, run.listening
+		p.mu.Unlock()
+		if stream != nil {
+			streamErr := cause
+			if streamErr == nil {
+				streamErr = fmt.Errorf("%w: %s stopped", ErrApksimNotRunning, p.name)
+			}
+			stream.closeWith(streamErr)
+		}
+		if ctl != nil {
+			_ = ctl.Close()
+		}
+		rctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		if err := p.rt.cfg.Video.RemoveRing(rctx, run.dir); err != nil {
+			log.Printf("apksim %s: %v", p.name, err)
+		}
+		cancel()
+		releasePort(run.port)
+		p.mu.Lock()
+		if p.run == run {
+			p.run, p.serial, p.stage, p.adb, p.listed = nil, "", "", DeviceInfo{}, false
+			if cause != nil {
+				p.lastErr = cause.Error()
+			}
+		}
+		p.mu.Unlock()
+		close(run.tornDown)
+		if listening && p.rt.cfg.OnExit != nil {
+			p.rt.cfg.OnExit(p.name, cause)
+		}
+	})
+}
+
+// fatal is the control connection's failure: it records the error, ends the
+// stream with it and stops the process.
+func (p *ApksimProcess) fatal(run *apksimRun, err error) {
+	p.setLastError(err.Error())
+	p.mu.Lock()
+	stream := run.stream
+	p.mu.Unlock()
+	if stream != nil {
+		stream.closeWith(err)
+	}
+	p.stopRun(run, err)
+}
+
+func (p *ApksimProcess) signalRun(run *apksimRun, sig syscall.Signal) {
+	if run.cmd != nil {
+		_ = target.SignalGroup(run.cmd.Process.Pid, sig)
+		return
+	}
+	for _, pid := range run.pids {
+		_ = target.SignalPID(pid, sig)
+	}
+}
+
+// stopRun sends SIGTERM, then SIGKILL after the run's grace, and returns once
+// the run is cleaned up.
+func (p *ApksimProcess) stopRun(run *apksimRun, cause error) {
+	run.stopMu.Lock()
+	if !run.stopping {
+		run.stopping, run.stopCause = true, cause
+	}
+	run.stopMu.Unlock()
+	select {
+	case <-run.done:
+	default:
+		p.signalRun(run, syscall.SIGTERM)
+		select {
+		case <-run.done:
+		case <-time.After(run.grace):
+			p.signalRun(run, syscall.SIGKILL)
+			<-run.done
+		}
+	}
+	<-run.tornDown
+}
+
+// Stop stops the simulator if it runs: SIGTERM, then SIGKILL after 5 s. The
+// helper ends, the port is released and the ring removed before it returns.
+func (p *ApksimProcess) Stop(ctx context.Context) error {
+	p.opMu.Lock()
+	defer p.opMu.Unlock()
+	if run := p.current(); run != nil {
+		p.stopRun(run, nil)
+	}
+	return nil
+}
+
+// Delete stops the simulator, adopting first an engine a previous loupe left
+// running, then removes its ring, file, instance directory and sandbox. An
+// engine for it that does not answer is left alone and Delete fails, so a
+// sandbox is never removed under a live engine.
+func (p *ApksimProcess) Delete(ctx context.Context) error {
+	p.opMu.Lock()
+	defer p.opMu.Unlock()
+	if p.current() == nil {
+		if _, err := p.adoptLocked(ctx); err != nil {
+			return err
+		}
+	}
+	if run := p.current(); run != nil {
+		p.stopRun(run, nil)
+	}
+	store := p.rt.cfg.Store
+	if dir, err := filepath.EvalSymlinks(store.InstanceDir(p.name)); err == nil {
+		if err := p.rt.cfg.Video.RemoveRing(ctx, dir); err != nil {
+			log.Printf("apksim %s: %v", p.name, err)
+		}
+	}
+	return store.RemoveFiles(p.name)
+}
+
+// Adopt takes over an engine a previous loupe started for this simulator: a
+// process with `--instance loupe-<name>` that answers ping on its socket. With
+// no such process it removes a stale socket and reports false. A process that
+// does not answer is an error and is left running.
+func (p *ApksimProcess) Adopt(ctx context.Context) (bool, error) {
+	p.opMu.Lock()
+	defer p.opMu.Unlock()
+	if p.current() != nil {
+		return false, nil
+	}
+	return p.adoptLocked(ctx)
+}
+
+func (p *ApksimProcess) adoptLocked(ctx context.Context) (bool, error) {
+	cfg := p.rt.cfg
+	ps, err := apksimProcesses(ctx)
+	if err != nil {
+		return false, fmt.Errorf("apksim %s: read the process table: %w", p.name, err)
+	}
+	instance := InstanceName(p.name)
+	var pids []int
+	port := 0
+	for _, pr := range ps {
+		if !runsDroidsimAdbd(pr.args) || flagValue(pr.args, "--instance") != instance {
+			continue
+		}
+		pids = append(pids, pr.pid)
+		if n, err := strconv.Atoi(flagValue(pr.args, "--port")); err == nil && n > 1 {
+			port = n - 1
+		}
+	}
+	sock := cfg.Store.ControlSocket(p.name)
+	if len(pids) == 0 {
+		if err := os.Remove(sock); err != nil && !errors.Is(err, os.ErrNotExist) {
+			log.Printf("apksim %s: remove stale socket: %v", p.name, err)
+		}
+		return false, nil
+	}
+	if port == 0 {
+		return false, fmt.Errorf("apksim %s: engine %v runs without --port, so its serial is unknown", p.name, pids)
+	}
+	sim, err := cfg.Store.Get(p.name)
+	if err != nil {
+		return false, err
+	}
+	profile, _ := ApksimProfileByID(sim.Profile)
+
+	_, cancel := context.WithCancel(context.Background())
+	run := &apksimRun{
+		port: port, adopted: true, pids: pids, profile: profile, tail: &apksimTail{max: 4096},
+		done: make(chan struct{}), tornDown: make(chan struct{}), cancel: cancel,
+		grace: apksimStopGrace,
+	}
+	ctl := NewApksimControl(sock, func(err error) { p.fatal(run, err) })
+	if err := ctl.Ping(ctx); err != nil {
+		_ = ctl.Close()
+		cancel()
+		return false, fmt.Errorf("apksim %s: engine %v does not answer ping: %w", p.name, pids, err)
+	}
+	dir, err := cfg.Store.PrepareInstanceDir(p.name)
+	if err != nil {
+		_ = ctl.Close()
+		cancel()
+		return false, err
+	}
+	run.dir = dir
+	claimPort(port)
+	run.listening, run.ctl, run.packDir = true, ctl, cfg.PackDir()
+	p.mu.Lock()
+	p.run, p.serial, p.stage, p.adb, p.listed = run, "emulator-"+strconv.Itoa(port), "", DeviceInfo{}, false
+	p.mu.Unlock()
+	go p.watchAdopted(run)
+	log.Printf("apksim %s: adopted engine %v on emulator-%d", p.name, pids, port)
+	return true, nil
+}
+
+// watchAdopted polls an adopted engine, which is not loupe's child, until
+// none of its processes is left.
+func (p *ApksimProcess) watchAdopted(run *apksimRun) {
+	t := time.NewTicker(apksimAdoptPoll)
+	defer t.Stop()
+	for range t.C {
+		alive := false
+		for _, pid := range run.pids {
+			if target.SignalPID(pid, 0) == nil {
+				alive = true
+				break
+			}
+		}
+		if !alive {
+			close(run.done)
+			p.teardown(run, p.exitCause(run, nil))
+			return
+		}
+	}
+}
+
+// claimPort marks an adopted engine's console port taken, so reservePort
+// does not hand it to an AVD.
+func claimPort(p int) {
+	ports.Lock()
+	defer ports.Unlock()
+	ports.reserved[p] = true
+}
+
+// OpenVideo opens the running simulator's picture. A stream already open is
+// closed first, since the ring admits one encoder. foreground reports whether
+// an app is in the foreground (L4's `windows` reply), for the frames check.
+func (p *ApksimProcess) OpenVideo(ctx context.Context, opts target.Options, foreground func() bool) (*ApksimVideoStream, error) {
+	p.videoMu.Lock()
+	defer p.videoMu.Unlock()
+	p.mu.Lock()
+	run := p.run
+	if run == nil || !run.listening {
+		p.mu.Unlock()
+		return nil, fmt.Errorf("%w: %s", ErrApksimNotRunning, p.name)
+	}
+	old := run.stream
+	run.stream = nil
+	dir, packDir, profile, videoErr := run.dir, run.packDir, run.profile, run.videoErr
+	p.mu.Unlock()
+	if old != nil {
+		_ = old.Close()
+	}
+	if videoErr != nil {
+		return nil, videoErr
+	}
+	s, err := p.rt.cfg.Video.OpenApksimStream(ctx, ApksimStreamConfig{
+		Dir: dir, PackDir: packDir, Profile: profile, Name: p.name,
+		Foreground: foreground, OnError: p.setLastError,
+	}, opts)
+	if err != nil {
+		return nil, err
+	}
+	p.mu.Lock()
+	if p.run != run {
+		p.mu.Unlock()
+		_ = s.Close()
+		return nil, fmt.Errorf("%w: %s", ErrApksimNotRunning, p.name)
+	}
+	run.stream = s
+	p.mu.Unlock()
+	return s, nil
+}

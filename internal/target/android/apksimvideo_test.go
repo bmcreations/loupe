@@ -1,0 +1,343 @@
+//go:build !windows
+
+package android
+
+import (
+	"context"
+	"errors"
+	"os"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/bmcreations/loupe/internal/target"
+)
+
+func newApksimVideoTest(t *testing.T) (*apksimFakes, *ApksimVideo, ApksimStreamConfig) {
+	t.Helper()
+	f := newApksimFakes(t)
+	oldWait := apksimHealthWait
+	apksimHealthWait = 200 * time.Millisecond
+	t.Cleanup(func() { apksimHealthWait = oldWait })
+	dir := t.TempDir()
+	p, _ := ApksimProfileByID("phone")
+	return f, NewApksimVideo(), ApksimStreamConfig{Dir: dir, PackDir: "/packs/1/apksim", Profile: p, Name: "phone"}
+}
+
+func (f *apksimFakes) count(name, prefix string) int {
+	n := 0
+	for _, l := range f.lines(name) {
+		if strings.HasPrefix(l, prefix) {
+			n++
+		}
+	}
+	return n
+}
+
+func drain(t *testing.T, s *ApksimVideoStream) int {
+	t.Helper()
+	n := 0
+	timeout := time.After(10 * time.Second)
+	for {
+		select {
+		case _, ok := <-s.Frames():
+			if !ok {
+				return n
+			}
+			n++
+		case <-timeout:
+			t.Fatal("Frames never closed")
+		}
+	}
+}
+
+func TestApksimFilesCheck(t *testing.T) {
+	f, v, _ := newApksimVideoTest(t)
+	if err := v.CheckFiles(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	enc, capLib, caps := v.paths()
+	if enc != f.enc || capLib != f.capl || !caps["bitrate"] || !caps["resize"] {
+		t.Errorf("paths = %q %q %v", enc, capLib, caps)
+	}
+	if v.NoVideo("/p") != "" {
+		t.Errorf("NoVideo = %q", v.NoVideo("/p"))
+	}
+
+	t.Setenv("LOUPE_APKSIM_FAKE_CHECK", "fail")
+	if err := v.CheckFiles(context.Background()); err == nil || !strings.Contains(err.Error(), "no screen capture") {
+		t.Fatalf("CheckFiles = %v, want the helper's error line", err)
+	}
+	if v.NoVideo("/any/pack") == "" {
+		t.Error("a failed files check leaves video on")
+	}
+
+	t.Setenv("LOUPE_APKSIM_FAKE_CHECK", "")
+	t.Setenv("LOUPE_APKSIM_CAPTURE", "")
+	old := apksimHelperPath
+	apksimHelperPath = func(name, env string) string {
+		if name == apksimCaptureName {
+			return ""
+		}
+		return old(name, env)
+	}
+	t.Cleanup(func() { apksimHelperPath = old })
+	if err := v.CheckFiles(context.Background()); err == nil || !strings.Contains(err.Error(), apksimCaptureName) {
+		t.Errorf("CheckFiles without a capture library = %v", err)
+	}
+}
+
+func TestApksimFilesCheckCutShortIsNotAResult(t *testing.T) {
+	_, v, _ := newApksimVideoTest(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := v.CheckFiles(ctx); err == nil {
+		t.Fatal("CheckFiles on a cancelled context passed")
+	}
+	if v.NoVideo("/p") != "" || v.FilesErr() != nil {
+		t.Errorf("a cancelled check turned video off: %q", v.NoVideo("/p"))
+	}
+	if err := v.CheckFiles(context.Background()); err != nil {
+		t.Errorf("the next check = %v", err)
+	}
+}
+
+func TestApksimHelperPathOverrideIsAbsolute(t *testing.T) {
+	t.Setenv("LOUPE_APKSIM_ENC", "rel/loupe-apksim-enc")
+	got := apksimHelperPath(apksimEncName, "LOUPE_APKSIM_ENC")
+	if !strings.HasPrefix(got, "/") || !strings.HasSuffix(got, "rel/loupe-apksim-enc") {
+		t.Errorf("got %q, want an absolute path", got)
+	}
+}
+
+func TestApksimOpenWaitsForFrames(t *testing.T) {
+	f, v, cfg := newApksimVideoTest(t)
+	t.Setenv("LOUPE_APKSIM_FAKE_HEALTH", "no_ring,no_frames,frames:2400x1080")
+	s, err := v.OpenApksimStream(context.Background(), cfg, target.Options{MaxFPS: 30, BitRate: 4000000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if n := f.count("enc.log", "health"); n != 3 {
+		t.Errorf("%d health calls, want 3", n)
+	}
+	if !strings.Contains(f.read("enc.log"), "wait=200") {
+		t.Errorf("health calls lack -wait: %q", f.read("enc.log"))
+	}
+	stream := f.lines("enc.log")[3]
+	for _, want := range []string{"-ring " + cfg.Dir, "-fps 30", "-keyint 5", "-name phone", "-bitrate 4000000"} {
+		if !strings.Contains(stream, want) {
+			t.Errorf("stream args %q lack %q", stream, want)
+		}
+	}
+	if err := s.RequestKeyframe(); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetBitRate(0x01020304); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetMaxSize(0x0500); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	drain(t, s)
+	if got := strings.TrimSpace(f.read("stdin.log")); got != "11"+"8001020304"+"810500" {
+		t.Errorf("helper stdin = %s", got)
+	}
+}
+
+func TestApksimOpenNoFramesWithAppIsNoVideo(t *testing.T) {
+	_, v, cfg := newApksimVideoTest(t)
+	t.Setenv("LOUPE_APKSIM_FAKE_HEALTH", "no_frames")
+	cfg.Foreground = func() bool { return true }
+	if _, err := v.OpenApksimStream(context.Background(), cfg, target.Options{}); !errors.Is(err, ErrApksimNoVideo) {
+		t.Fatalf("Open = %v, want ErrApksimNoVideo", err)
+	}
+	if v.NoVideo(cfg.PackDir) == "" {
+		t.Error("frames check failure not cached for the pack")
+	}
+	if v.NoVideo("/packs/2/apksim") != "" {
+		t.Error("noVideo leaked to another pack")
+	}
+	// The cache answers the next open without a health call.
+	if _, err := v.OpenApksimStream(context.Background(), cfg, target.Options{}); !errors.Is(err, ErrApksimNoVideo) {
+		t.Errorf("second Open = %v", err)
+	}
+}
+
+func TestApksimOpenNoFramesWithoutAppKeepsAsking(t *testing.T) {
+	_, v, cfg := newApksimVideoTest(t)
+	t.Setenv("LOUPE_APKSIM_FAKE_HEALTH", "no_frames")
+	// Check the files first, so the deadline below covers only the health loop.
+	if err := v.CheckFiles(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 700*time.Millisecond)
+	defer cancel()
+	if _, err := v.OpenApksimStream(ctx, cfg, target.Options{}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Open = %v, want the caller's deadline", err)
+	}
+	if v.NoVideo(cfg.PackDir) != "" {
+		t.Error("no_frames with no app in front turned video off")
+	}
+}
+
+func TestApksimOpenWrongSizeIsNoVideo(t *testing.T) {
+	_, v, cfg := newApksimVideoTest(t)
+	t.Setenv("LOUPE_APKSIM_FAKE_HEALTH", "frames:1080x1920")
+	if _, err := v.OpenApksimStream(context.Background(), cfg, target.Options{}); !errors.Is(err, ErrApksimNoVideo) {
+		t.Fatalf("Open = %v", err)
+	}
+	if !strings.Contains(v.NoVideo(cfg.PackDir), "1080x1920") {
+		t.Errorf("NoVideo = %q", v.NoVideo(cfg.PackDir))
+	}
+}
+
+func TestApksimOpenProducerGone(t *testing.T) {
+	_, v, cfg := newApksimVideoTest(t)
+	t.Setenv("LOUPE_APKSIM_FAKE_HEALTH", "producer_gone")
+	if _, err := v.OpenApksimStream(context.Background(), cfg, target.Options{}); !errors.Is(err, ErrApksimNotRunning) {
+		t.Fatalf("Open = %v, want ErrApksimNotRunning", err)
+	}
+}
+
+func TestApksimStreamRestartsOnce(t *testing.T) {
+	f, v, cfg := newApksimVideoTest(t)
+	t.Setenv("LOUPE_APKSIM_FAKE_STREAM", "exit1,exit1")
+	var mu sync.Mutex
+	var errLines []string
+	cfg.OnError = func(s string) { mu.Lock(); errLines = append(errLines, s); mu.Unlock() }
+	s, err := v.OpenApksimStream(context.Background(), cfg, target.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := drain(t, s); n != 4 {
+		t.Errorf("%d frames, want 2 from each helper", n)
+	}
+	if s.Err() == nil || !strings.Contains(s.Err().Error(), "ended twice") {
+		t.Errorf("Err = %v", s.Err())
+	}
+	if n := f.count("enc.log", "stream"); n != 2 {
+		t.Errorf("%d helpers, want 2", n)
+	}
+}
+
+func TestApksimStreamRestartKeepsGoing(t *testing.T) {
+	f, v, cfg := newApksimVideoTest(t)
+	t.Setenv("LOUPE_APKSIM_FAKE_STREAM", "exit1,wait")
+	s, err := v.OpenApksimStream(context.Background(), cfg, target.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	apksimWaitFor(t, func() bool { return f.count("enc.log", "stream") == 2 })
+	for i := 0; i < 4; i++ {
+		select {
+		case <-s.Frames():
+		case <-time.After(5 * time.Second):
+			t.Fatalf("frame %d never came", i)
+		}
+	}
+	if s.Err() != nil {
+		t.Errorf("Err = %v after one restart", s.Err())
+	}
+	_ = s.Close()
+	drain(t, s)
+}
+
+func TestApksimStreamDoesNotRestartWhenEngineGone(t *testing.T) {
+	f, v, cfg := newApksimVideoTest(t)
+	t.Setenv("LOUPE_APKSIM_FAKE_STREAM", "exit6,wait")
+	var mu sync.Mutex
+	var errLines []string
+	cfg.OnError = func(s string) { mu.Lock(); errLines = append(errLines, s); mu.Unlock() }
+	s, err := v.OpenApksimStream(context.Background(), cfg, target.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	drain(t, s)
+	if !errors.Is(s.Err(), ErrApksimNotRunning) {
+		t.Errorf("Err = %v, want ErrApksimNotRunning", s.Err())
+	}
+	if n := f.count("enc.log", "stream"); n != 1 {
+		t.Errorf("%d helpers, want no restart", n)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(errLines) != 1 || !strings.Contains(errLines[0], "producer is gone") {
+		t.Errorf("OnError lines = %q", errLines)
+	}
+}
+
+func TestApksimHelperExitBeforeHeaderDoesNotHang(t *testing.T) {
+	_, v, cfg := newApksimVideoTest(t)
+	t.Setenv("LOUPE_APKSIM_FAKE_STREAM", "noheader")
+	var got string
+	cfg.OnError = func(s string) { got = s }
+	start := time.Now()
+	_, err := v.OpenApksimStream(context.Background(), cfg, target.Options{})
+	if err == nil || !strings.Contains(err.Error(), "encoder failed to start") {
+		t.Fatalf("Open = %v", err)
+	}
+	if d := time.Since(start); d > 5*time.Second {
+		t.Errorf("Open took %s", d)
+	}
+	if !strings.Contains(got, "encoder failed to start") {
+		t.Errorf("OnError = %q", got)
+	}
+}
+
+func TestApksimLoadCheck(t *testing.T) {
+	old := apksimLoadBound
+	apksimLoadBound = 300 * time.Millisecond
+	t.Cleanup(func() { apksimLoadBound = old })
+	p, _ := ApksimProfileByID("phone")
+	for _, tc := range []struct {
+		health  string
+		noVideo string // a substring, "" for video still on
+	}{
+		{"frames:1080x2400", ""},
+		{"frames:1080x1920", "1080x1920"},
+		{"no_frames", ""},
+		{"producer_gone", ""},
+		{"no_ring,no_ring,frames:1080x2400", ""},
+		{"no_ring", "no ring"},
+		{"bad_dir", "not 0700"},
+	} {
+		t.Run(tc.health, func(t *testing.T) {
+			_, v, _ := newApksimVideoTest(t)
+			if err := v.CheckFiles(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("LOUPE_APKSIM_FAKE_HEALTH", tc.health)
+			v.loadCheck(context.Background(), t.TempDir(), "/pack", p)
+			got := v.NoVideo("/pack")
+			if tc.noVideo == "" && got != "" || tc.noVideo != "" && !strings.Contains(got, tc.noVideo) {
+				t.Errorf("NoVideo = %q, want %q", got, tc.noVideo)
+			}
+		})
+	}
+}
+
+func TestApksimRemoveRing(t *testing.T) {
+	f, v, cfg := newApksimVideoTest(t)
+	if err := v.RemoveRing(context.Background(), cfg.Dir); err != nil {
+		t.Fatal(err)
+	}
+	// Without a files check, RemoveRing does nothing: no encoder is known.
+	if f.count("enc.log", "remove") != 0 {
+		t.Error("RemoveRing ran before a files check")
+	}
+	if err := v.CheckFiles(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.RemoveRing(context.Background(), cfg.Dir); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.lines("enc.log"); len(got) != 1 || got[0] != "remove "+cfg.Dir {
+		t.Errorf("enc.log = %q", got)
+	}
+	_ = os.Remove(cfg.Dir)
+}

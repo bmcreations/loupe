@@ -1,0 +1,528 @@
+//go:build !windows
+
+package android
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/bmcreations/loupe/internal/target"
+)
+
+// Tests take console ports from 6100 up, outside the emulator range, and
+// never read the real process table or ~/.apksim/run.
+const apksimTestPort = 6100
+
+type apksimTestEnv struct {
+	f     *apksimFakes
+	store ApksimStore
+	rt    *ApksimRuntime
+
+	mu    sync.Mutex
+	exits []string
+}
+
+func newApksimTestEnv(t *testing.T, cliScenario string) *apksimTestEnv {
+	t.Helper()
+	f := newApksimFakes(t)
+	root := filepath.Dir(f.dir)
+	e := &apksimTestEnv{f: f, store: ApksimStore{
+		ConfigDir: filepath.Join(root, "c"),
+		CacheDir:  filepath.Join(root, "k"),
+		RunRoot:   filepath.Join(root, "r"),
+	}}
+	t.Setenv("LOUPE_APKSIM_FAKE_CLI", cliScenario)
+	t.Setenv("LOUPE_APKSIM_FAKE_SOCK", e.store.ControlSocket("phone"))
+
+	oldReserve, oldPS := apksimReservePort, apksimProcesses
+	apksimReservePort = func(context.Context, ADB) (int, error) { return apksimTestPort, nil }
+	apksimProcesses = func(context.Context) ([]process, error) { return nil, nil }
+	t.Cleanup(func() { apksimReservePort, apksimProcesses = oldReserve, oldPS })
+
+	e.rt = NewApksimRuntime(ApksimRuntimeConfig{
+		Store:   e.store,
+		CLI:     func() string { return f.cli },
+		PackDir: func() string { return filepath.Join(root, "pack") },
+		OnExit: func(name string, err error) {
+			e.mu.Lock()
+			defer e.mu.Unlock()
+			msg := "<nil>"
+			if err != nil {
+				msg = err.Error()
+			}
+			e.exits = append(e.exits, name+": "+msg)
+		},
+	})
+	if _, err := e.store.Create("phone", "phone"); err != nil {
+		t.Fatal(err)
+	}
+	return e
+}
+
+func (e *apksimTestEnv) exitLog() []string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return slices.Clone(e.exits)
+}
+
+func (e *apksimTestEnv) waitExits(t *testing.T, n int) []string {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if got := e.exitLog(); len(got) >= n {
+			return got
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("OnExit calls = %v, want %d", e.exitLog(), n)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func envValue(env []string, key string) (string, bool) {
+	for _, kv := range env {
+		if k, v, ok := strings.Cut(kv, "="); ok && k == key {
+			return v, true
+		}
+	}
+	return "", false
+}
+
+func TestApksimBootPublishesSerialBeforeListeningAndStops(t *testing.T) {
+	e := newApksimTestEnv(t, "gated")
+	t.Setenv("DROIDSIM_HEADLESS", "1")
+	t.Setenv("SDL_VIDEODRIVER", "cocoa")
+	p := e.rt.Process("phone")
+
+	booted := make(chan error, 1)
+	go func() { booted <- p.Boot(context.Background()) }()
+
+	rec := e.f.cliRecord(t)
+	killOnCleanup(t, rec.PID)
+	// The engine has started but not listened: the serial must already be
+	// owned, so a device sync that lists it finds its owner.
+	if got := p.OwnedSerial(); got != "emulator-6100" {
+		t.Fatalf("OwnedSerial before listening = %q, want emulator-6100", got)
+	}
+	if st := p.Status(); st.State != "booting" {
+		t.Errorf("State before listening = %q, want booting", st.State)
+	}
+	p.SyncSerial(DeviceInfo{Serial: "emulator-6100", State: "offline"}, true)
+	p.SyncSerial(DeviceInfo{Serial: "emulator-5554", State: "device"}, true) // not ours
+	if st := p.Status(); !st.Listed || st.ADB.State != "offline" {
+		t.Errorf("after SyncSerial: %+v", st)
+	}
+	if err := os.WriteFile(filepath.Join(e.f.dir, "go"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-booted; err != nil {
+		t.Fatal(err)
+	}
+
+	wantArgs := []string{"apksim", "--", "adbd", "--instance", "loupe-phone", "--port", "6101"}
+	if !slices.Equal(rec.Args, wantArgs) {
+		t.Errorf("argv = %q, want %q", rec.Args, wantArgs)
+	}
+	dir, _ := filepath.EvalSymlinks(e.store.InstanceDir("phone"))
+	cfg, _ := filepath.Abs(e.store.ConfigPath("phone"))
+	for key, want := range map[string]string{
+		"ANDROID_CLI_APKSIM": "1",
+		"SDL_VIDEODRIVER":    "dummy",
+		"SDL_RENDER_VSYNC":   "0",
+		"DROIDSIM_SDL2_LIB":  filepath.Join(dir, apksimCaptureName),
+		"DROIDSIM_CONFIG":    cfg,
+	} {
+		if got, _ := envValue(rec.Env, key); got != want {
+			t.Errorf("%s = %q, want %q", key, got, want)
+		}
+	}
+	if v, ok := envValue(rec.Env, "DROIDSIM_HEADLESS"); ok {
+		t.Errorf("DROIDSIM_HEADLESS = %q reached the engine", v)
+	}
+	fi, err := os.Stat(dir)
+	if err != nil || fi.Mode().Perm() != 0o700 {
+		t.Errorf("instance dir %s: %v, %v", dir, fi, err)
+	}
+	if b, err := os.ReadFile(filepath.Join(dir, apksimCaptureName)); err != nil || string(b) != "not really a dylib" {
+		t.Errorf("capture copy = %q, %v", b, err)
+	}
+	if got := e.f.lines("enc.log"); len(got) == 0 || got[0] != "remove "+dir {
+		t.Errorf("enc.log = %q, want the ring removed before boot", got)
+	}
+
+	st := p.Status()
+	if st.State != "running" || st.Serial != "emulator-6100" || st.Port != apksimTestPort || st.Adopted {
+		t.Errorf("Status = %+v", st)
+	}
+	ctl, err := p.Control()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ctl.Ping(context.Background()); err != nil {
+		t.Fatalf("ping: %v", err)
+	}
+	if len(e.rt.Running()) != 1 {
+		t.Errorf("Running = %d, want 1", len(e.rt.Running()))
+	}
+
+	if err := p.Stop(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	apksimWaitGone(t, rec.PID, time.Second)
+	if st := p.Status(); st.State != "stopped" || st.Serial != "" || p.OwnedSerial() != "" || st.Listed {
+		t.Errorf("after Stop: %+v", st)
+	}
+	if got := e.waitExits(t, 1); got[0] != "phone: <nil>" {
+		t.Errorf("OnExit = %q, want a nil error for Stop", got)
+	}
+	if got := e.f.lines("enc.log"); got[len(got)-1] != "remove "+dir {
+		t.Errorf("enc.log = %q, want the ring removed on exit", got)
+	}
+	if _, err := p.Control(); !errors.Is(err, ErrApksimNotRunning) {
+		t.Errorf("Control after Stop: %v", err)
+	}
+}
+
+func TestApksimBootFailsOnAnotherPort(t *testing.T) {
+	e := newApksimTestEnv(t, "wrongport")
+	p := e.rt.Process("phone")
+	err := p.Boot(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "want port 6101 as emulator-6100") {
+		t.Fatalf("Boot = %v, want a port mismatch", err)
+	}
+	rec := e.f.cliRecord(t)
+	apksimWaitGone(t, rec.PID, time.Second)
+	if p.OwnedSerial() != "" || p.Status().State != "stopped" {
+		t.Errorf("after failure: %+v", p.Status())
+	}
+	if len(e.exitLog()) != 0 {
+		t.Errorf("OnExit = %v for a boot that never listened", e.exitLog())
+	}
+}
+
+func TestApksimBootEarlyExitDoesNotHang(t *testing.T) {
+	e := newApksimTestEnv(t, "exit")
+	p := e.rt.Process("phone")
+	start := time.Now()
+	err := p.Boot(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "boom") {
+		t.Fatalf("Boot = %v, want the engine's last line", err)
+	}
+	if d := time.Since(start); d > 5*time.Second {
+		t.Errorf("Boot took %s", d)
+	}
+	if p.OwnedSerial() != "" {
+		t.Errorf("serial %q still owned", p.OwnedSerial())
+	}
+	if st := p.Status(); !strings.Contains(st.LastError, "boom") {
+		t.Errorf("LastError = %q", st.LastError)
+	}
+}
+
+func TestApksimBootTimesOut(t *testing.T) {
+	e := newApksimTestEnv(t, "silent")
+	old := apksimBootBound
+	apksimBootBound = 300 * time.Millisecond
+	t.Cleanup(func() { apksimBootBound = old })
+	p := e.rt.Process("phone")
+	err := p.Boot(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "no listening line") {
+		t.Fatalf("Boot = %v", err)
+	}
+	apksimWaitGone(t, e.f.cliRecord(t).PID, time.Second)
+	if p.OwnedSerial() != "" {
+		t.Error("serial still owned")
+	}
+}
+
+func TestApksimBootDownloadingPackStage(t *testing.T) {
+	e := newApksimTestEnv(t, "gated")
+	e.rt.cfg.PackDir = func() string { return "" }
+	p := e.rt.Process("phone")
+	booted := make(chan error, 1)
+	go func() { booted <- p.Boot(context.Background()) }()
+	killOnCleanup(t, e.f.cliRecord(t).PID)
+	if st := p.Status(); st.Stage != ApksimStageDownloadingPack {
+		t.Errorf("Stage = %q, want %q", st.Stage, ApksimStageDownloadingPack)
+	}
+	_ = os.WriteFile(filepath.Join(e.f.dir, "go"), nil, 0o600)
+	if err := <-booted; err != nil {
+		t.Fatal(err)
+	}
+	if st := p.Status(); st.Stage != "" {
+		t.Errorf("Stage after listening = %q", st.Stage)
+	}
+	_ = p.Stop(context.Background())
+}
+
+func TestApksimStopEscalatesToKill(t *testing.T) {
+	e := newApksimTestEnv(t, "stubborn")
+	old := apksimStopGrace
+	apksimStopGrace = 300 * time.Millisecond
+	t.Cleanup(func() { apksimStopGrace = old })
+	p := e.rt.Process("phone")
+	if err := p.Boot(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	rec := e.f.cliRecord(t)
+	killOnCleanup(t, rec.PID)
+	start := time.Now()
+	if err := p.Stop(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if d := time.Since(start); d < apksimStopGrace || d > 3*time.Second {
+		t.Errorf("Stop took %s; want SIGKILL after the %s grace", d, apksimStopGrace)
+	}
+	apksimWaitGone(t, rec.PID, time.Second)
+}
+
+func TestApksimEngineExitIsReported(t *testing.T) {
+	e := newApksimTestEnv(t, "listen")
+	p := e.rt.Process("phone")
+	if err := p.Boot(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	rec := e.f.cliRecord(t)
+	_ = syscall.Kill(rec.PID, syscall.SIGKILL)
+	got := e.waitExits(t, 1)
+	if !strings.Contains(got[0], "phone: apksim phone exited") {
+		t.Errorf("OnExit = %q", got)
+	}
+	if p.OwnedSerial() != "" || !strings.Contains(p.Status().LastError, "exited") {
+		t.Errorf("after exit: %+v", p.Status())
+	}
+}
+
+func TestApksimBootWithoutVideoFiles(t *testing.T) {
+	e := newApksimTestEnv(t, "listen")
+	t.Setenv("LOUPE_APKSIM_FAKE_CHECK", "fail")
+	p := e.rt.Process("phone")
+	if err := p.Boot(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	rec := e.f.cliRecord(t)
+	killOnCleanup(t, rec.PID)
+	if v, ok := envValue(rec.Env, "DROIDSIM_SDL2_LIB"); ok {
+		t.Errorf("DROIDSIM_SDL2_LIB = %q after a failed files check", v)
+	}
+	if e.rt.Video().FilesErr() == nil || !strings.Contains(e.rt.Video().FilesErr().Error(), "no screen capture") {
+		t.Errorf("FilesErr = %v", e.rt.Video().FilesErr())
+	}
+	if _, err := p.OpenVideo(context.Background(), target.Options{}, nil); !errors.Is(err, ErrApksimNoVideo) {
+		t.Errorf("OpenVideo = %v, want ErrApksimNoVideo", err)
+	}
+	_ = p.Stop(context.Background())
+}
+
+func TestApksimOpenVideoAndStopEndsIt(t *testing.T) {
+	e := newApksimTestEnv(t, "listen")
+	p := e.rt.Process("phone")
+	if err := p.Boot(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	killOnCleanup(t, e.f.cliRecord(t).PID)
+	s, err := p.OpenVideo(context.Background(), target.Options{MaxFPS: 30}, func() bool { return true })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m := s.Meta(); m.Width != 1080 || m.Height != 2400 || m.Codec != "h264" {
+		t.Errorf("Meta = %+v", m)
+	}
+	for i := 0; i < 2; i++ {
+		select {
+		case fr := <-s.Frames():
+			if !fr.Key || len(fr.Data) != 4 {
+				t.Errorf("frame %d = %+v", i, fr)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("no frame")
+		}
+	}
+	// A second open replaces the first: the ring admits one encoder.
+	s2, err := p.OpenVideo(context.Background(), target.Options{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Stop(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	for range s2.Frames() {
+	}
+	if !errors.Is(s2.Err(), ErrApksimNotRunning) {
+		t.Errorf("stream Err after Stop = %v", s2.Err())
+	}
+	var streams int
+	for _, l := range e.f.lines("enc.log") {
+		if strings.HasPrefix(l, "stream ") {
+			streams++
+			if !strings.Contains(l, "-keyint 5") {
+				t.Errorf("stream args %q lack -keyint 5", l)
+			}
+		}
+	}
+	if streams != 2 {
+		t.Errorf("%d stream helpers, want 2", streams)
+	}
+}
+
+func TestApksimAdoptRunningEngine(t *testing.T) {
+	e := newApksimTestEnv(t, "listen")
+	old := apksimAdoptPoll
+	apksimAdoptPoll = 20 * time.Millisecond
+	t.Cleanup(func() { apksimAdoptPoll = old })
+
+	// An engine a previous loupe started: the fake CLI, run here directly.
+	cmd := execFake(t, e.f.cli, "apksim", "--", "adbd", "--instance", "loupe-phone", "--port", "6111")
+	sock := e.store.ControlSocket("phone")
+	apksimWaitFor(t, func() bool { _, err := os.Stat(sock); return err == nil })
+	pid := cmd.Process.Pid
+	reaped := make(chan struct{})
+	go func() { _ = cmd.Wait(); close(reaped) }()
+	apksimProcesses = func(context.Context) ([]process, error) {
+		return []process{
+			{pid: 1, args: []string{"/usr/bin/android", "apksim", "--", "adbd", "--instance", "loupe-other", "--port", "6121"}},
+			{pid: 2, args: []string{"/usr/bin/android", "apksim", "--", "adbd", "--instance", "b", "--port", "5557"}},
+			{pid: pid, args: []string{e.f.cli, "apksim", "--", "adbd", "--instance", "loupe-phone", "--port", "6111"}},
+		}, nil
+	}
+	t.Cleanup(func() { releasePort(6110) })
+
+	names, err := e.rt.AdoptAll(context.Background())
+	if err != nil || !slices.Equal(names, []string{"phone"}) {
+		t.Fatalf("AdoptAll = %v, %v", names, err)
+	}
+	p := e.rt.Process("phone")
+	st := p.Status()
+	if st.State != "running" || !st.Adopted || st.Serial != "emulator-6110" || p.OwnedSerial() != "emulator-6110" {
+		t.Errorf("Status = %+v", st)
+	}
+	ports.Lock()
+	claimed := ports.reserved[6110]
+	ports.Unlock()
+	if !claimed {
+		t.Error("adopted port 6110 not reserved")
+	}
+	if ok, err := p.Adopt(context.Background()); ok || err != nil {
+		t.Errorf("second Adopt = %v, %v; want a no-op", ok, err)
+	}
+
+	_ = syscall.Kill(pid, syscall.SIGKILL)
+	<-reaped
+	got := e.waitExits(t, 1)
+	if !strings.Contains(got[0], "exited") {
+		t.Errorf("OnExit = %q", got)
+	}
+	ports.Lock()
+	claimed = ports.reserved[6110]
+	ports.Unlock()
+	if claimed || p.OwnedSerial() != "" {
+		t.Errorf("after exit: port reserved %v, serial %q", claimed, p.OwnedSerial())
+	}
+}
+
+func TestApksimAdoptLeavesASilentEngineAlone(t *testing.T) {
+	e := newApksimTestEnv(t, "silent") // runs, never serves its socket
+	cmd := execFake(t, e.f.cli, "apksim", "--", "adbd", "--instance", "loupe-phone", "--port", "6131")
+	go func() { _ = cmd.Wait() }()
+	apksimProcesses = func(context.Context) ([]process, error) {
+		return []process{{pid: cmd.Process.Pid, args: []string{e.f.cli, "apksim", "--", "adbd", "--instance", "loupe-phone", "--port", "6131"}}}, nil
+	}
+	p := e.rt.Process("phone")
+	ok, err := p.Adopt(context.Background())
+	if ok || err == nil || !strings.Contains(err.Error(), "does not answer ping") {
+		t.Fatalf("Adopt = %v, %v", ok, err)
+	}
+	if syscall.Kill(cmd.Process.Pid, 0) != nil {
+		t.Error("Adopt stopped an engine it did not adopt")
+	}
+	// Boot does not start a second engine for the same instance.
+	if err := p.Boot(context.Background()); err == nil {
+		t.Error("Boot over a silent engine: want an error")
+	}
+	// Nor does Delete remove its sandbox.
+	if err := e.rt.Delete(context.Background(), "phone"); err == nil {
+		t.Error("Delete over a silent engine: want an error")
+	}
+	if !e.store.Exists("phone") {
+		t.Error("Delete removed the file of a simulator whose engine runs")
+	}
+}
+
+func TestApksimAdoptRemovesStaleSocket(t *testing.T) {
+	e := newApksimTestEnv(t, "listen")
+	sock := e.store.ControlSocket("phone")
+	if err := os.MkdirAll(filepath.Dir(sock), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(sock, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ok, err := e.rt.Process("phone").Adopt(context.Background())
+	if ok || err != nil {
+		t.Fatalf("Adopt = %v, %v", ok, err)
+	}
+	if _, err := os.Stat(sock); !errors.Is(err, os.ErrNotExist) {
+		t.Error("stale socket not removed")
+	}
+}
+
+func TestApksimDeleteStopsAndRemoves(t *testing.T) {
+	e := newApksimTestEnv(t, "listen")
+	p := e.rt.Process("phone")
+	if err := p.Boot(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	rec := e.f.cliRecord(t)
+	killOnCleanup(t, rec.PID)
+	if err := e.rt.Delete(context.Background(), "phone"); err != nil {
+		t.Fatal(err)
+	}
+	apksimWaitGone(t, rec.PID, time.Second)
+	for _, path := range []string{e.store.ConfigPath("phone"), e.store.InstanceDir("phone"), e.store.SandboxDir("phone")} {
+		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("%s still exists", path)
+		}
+	}
+	if err := e.rt.Process("phone").Boot(context.Background()); !errors.Is(err, ErrApksimNotFound) {
+		t.Errorf("Boot after Delete = %v, want ErrApksimNotFound", err)
+	}
+}
+
+func TestApksimControlFailureStopsTheEngine(t *testing.T) {
+	e := newApksimTestEnv(t, "listen")
+	oldTimeout, oldGrace := apksimRequestTimeout, apksimStopGrace
+	apksimRequestTimeout, apksimStopGrace = 200*time.Millisecond, 300*time.Millisecond
+	t.Cleanup(func() { apksimRequestTimeout, apksimStopGrace = oldTimeout, oldGrace })
+	p := e.rt.Process("phone")
+	if err := p.Boot(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	rec := e.f.cliRecord(t)
+	killOnCleanup(t, rec.PID)
+	ctl, err := p.Control()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Stop the engine answering, without it exiting.
+	_ = syscall.Kill(rec.PID, syscall.SIGSTOP)
+	t.Cleanup(func() { _ = syscall.Kill(rec.PID, syscall.SIGCONT) })
+	if _, err := ctl.Do(context.Background(), "ping"); !errors.Is(err, ErrApksimControlDown) {
+		t.Fatalf("Do = %v, want ErrApksimControlDown", err)
+	}
+	got := e.waitExits(t, 1)
+	if !strings.Contains(got[0], "control connection is down") {
+		t.Errorf("OnExit = %q", got)
+	}
+	apksimWaitGone(t, rec.PID, 3*time.Second)
+	if !strings.Contains(p.Status().LastError, "control connection is down") {
+		t.Errorf("LastError = %q", p.Status().LastError)
+	}
+}
