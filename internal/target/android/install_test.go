@@ -31,6 +31,14 @@ func TestParseInstall(t *testing.T) {
 	}{
 		{name: "streamed success", out: "Performing Streamed Install\nSuccess\n", wantOK: true},
 		{
+			// apksim's package manager (android CLI pack 1.1.17205650) names
+			// what it installed after the word.
+			name:   "apksim success with details",
+			out:    "Performing Streamed Install\nSuccess: dev.example uid=10000 versionCode=1 path=/data/app/dev.example-c0yJgQY1zy0WNaE9c4W90A\n",
+			wantOK: true,
+		},
+		{name: "a word that only starts with Success", out: "Performing Streamed Install\nSuccessful? no\n"},
+		{
 			name:     "adb 35 failure exits nonzero",
 			out:      "Performing Streamed Install\nadb: failed to install /tmp/x.apk: Failure [INSTALL_FAILED_UPDATE_INCOMPATIBLE: Existing package com.example signatures do not match newer version; ignoring!]\n",
 			runErr:   exit1,
