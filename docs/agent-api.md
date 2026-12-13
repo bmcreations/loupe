@@ -1818,7 +1818,7 @@ every agent waiting on the device, whichever server it is waiting through.
 A stop does not start on a target someone else holds. A shutdown, reset or
 delete from an agent that does not hold the claim answers 409 `claimedBy`,
 whichever server the claim was made through, and the idle shutdown and the
-offline stop leave a claimed emulator running. When the claims lock is busy
+offline stop leave a claimed emulator or simulator running. When the claims lock is busy
 before the stop starts, a shutdown, reset or delete answers 503 `claimLockBusy`
 with nothing changed, and the automatic stops wait for their next check. A
 shutdown, reset or delete that takes more than 60 seconds to end the device's
