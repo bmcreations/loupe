@@ -50,6 +50,16 @@ type DeviceInfo struct {
 	// AVDResolver rather than parsed, since adb does not list it. Empty on a
 	// physical device and on an emulator not yet resolved.
 	AVD string
+	// Product and Device are adb's `product:` and `device:` fields. A droidsim
+	// instance lists `product:droidsim_x86_64` and `device:droidsim`, which is
+	// one of the ways an emulator-* serial is known to be one.
+	Product string
+	Device  string
+	// Class is what an emulator-* serial turned out to be, filled in by
+	// AVDResolver. The zero value is EmulatorPending, so an emulator nothing
+	// has classified is held back, never listed as a device. Unused on any
+	// other serial.
+	Class EmulatorClass
 }
 
 // transport is Description.Transport for a device adb lists.
@@ -178,6 +188,10 @@ func parseDevices(out string) ([]DeviceInfo, error) {
 			switch k {
 			case "model":
 				d.Model = v
+			case "product":
+				d.Product = v
+			case "device":
+				d.Device = v
 			case "transport_id":
 				d.TransportID = v
 			case "usb":

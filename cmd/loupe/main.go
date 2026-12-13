@@ -559,32 +559,39 @@ func main() {
 		names := func(ctx context.Context, ds []android.DeviceInfo) []android.DeviceInfo {
 			return models.Resolve(ctx, avds.Resolve(ctx, ds))
 		}
+		feed := &deviceSync{names: names, apply: func(ds []android.DeviceInfo) int {
+			return mgr.SyncDevices(ds, build)
+		}}
 		devices, err := adb.Devices(ctx)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "warning: adb device discovery failed: %v\n", err)
 		}
-		devices = names(ctx, devices)
+		devices = feed.listed(ctx, devices)
 		for _, d := range devices {
 			switch {
 			case d.AVD != "":
 				fmt.Printf("target: %s (running avd:%s)\n", d.Serial, d.AVD)
+			case d.Emulator && d.Class == android.EmulatorDroidsim:
+				fmt.Printf("target: %s (droidsim instance, not listed as a device)\n", d.Serial)
+			case d.Emulator && d.Class == android.EmulatorPending:
+				fmt.Printf("target: %s (emulator not yet identified, adb state is %q; held until it is)\n", d.Serial, d.State)
 			case d.Emulator:
-				// An emulator whose AVD this scan did not find is still an adb
-				// device and streams fine, so register it rather than skipping.
+				// An emulator that is neither an AVD nor droidsim is still an adb
+				// device and streams fine, so register it.
 				fmt.Printf("target: %s (running emulator)\n", d.Label())
 			case !d.Ready():
 				fmt.Printf("target: %s (not ready, adb state is %q)\n", d.Serial, d.State)
 			default:
 				fmt.Printf("target: %s\n", d.Label())
 			}
-			if d.Ready() {
+			if d.Ready() && (!d.Emulator || d.AVD != "" || d.Class == android.EmulatorOther) {
 				registered++
 			}
 		}
-		mgr.SyncDevices(devices, build)
+		go feed.retryPending(ctx)
 		go func() {
 			defer close(watcherDone)
-			watchDevices(ctx, adb, names, mgr, build, tracer, adbKick)
+			watchDevices(ctx, adb, feed, mgr, tracer, adbKick)
 		}()
 	} else {
 		close(watcherDone)
@@ -1226,8 +1233,10 @@ func watchIOSDevices(ctx context.Context, mgr *httpapi.Manager) {
 // connection, which is what target.ADBHealth is for: after a few failures in
 // a row adb targets are reported unavailable with the reason, and after a
 // few more the server is restarted. A receive on kick ends the wait between
-// tries early, for adb that has just been installed.
-func watchDevices(ctx context.Context, adb android.ADB, names func(context.Context, []android.DeviceInfo) []android.DeviceInfo, mgr *httpapi.Manager, build func(android.DeviceInfo) target.Target, tr *trace.Writer, kick <-chan struct{}) {
+// tries early, for adb that has just been installed. Each listing goes
+// through feed, which also tries emulator serials still pending again
+// between listings.
+func watchDevices(ctx context.Context, adb android.ADB, feed *deviceSync, mgr *httpapi.Manager, tr *trace.Writer, kick <-chan struct{}) {
 	health := android.NewADBHealth()
 	backoff := time.Second
 	for {
@@ -1241,8 +1250,9 @@ func watchDevices(ctx context.Context, adb android.ADB, names func(context.Conte
 					tr.Record(map[string]any{"kind": "adb", "state": "reachable"})
 				}
 			}
-			mgr.SyncDevices(names(ctx, ds), build)
+			feed.listed(ctx, ds)
 		})
+		feed.reset()
 		if ctx.Err() != nil {
 			return
 		}
