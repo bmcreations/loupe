@@ -104,6 +104,29 @@ func (s *testServer) launch(t *testing.T) {
 	}
 }
 
+// pidRunning reports whether pid is a live process. Signal 0 only probes on
+// Unix; os.FindProcess fails for a missing pid on Windows, so both builds
+// agree (a vet-clean replacement for syscall.Kill(pid, 0)).
+func pidRunning(pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+	p, err := os.FindProcess(pid)
+	if err != nil {
+		return false
+	}
+	defer p.Release()
+	return p.Signal(syscall.Signal(0)) == nil
+}
+
+// killPID kills pid, ignoring a process that is already gone.
+func killPID(pid int) {
+	if p, err := os.FindProcess(pid); err == nil {
+		_ = p.Kill()
+		_ = p.Release()
+	}
+}
+
 // stop ends the server process with sig and waits for it, killing it if a
 // graceful stop takes more than 15s.
 func (s *testServer) stop(sig syscall.Signal) {
@@ -328,7 +351,7 @@ func newFake(t *testing.T, b tunneltest.Behavior) *tunneltest.Fake {
 			for _, pid := range []int{r.PID, r.GrandchildPID} {
 				// Only a pid still running the fake (or this test binary, for
 				// the grandchild), never one the OS has since reused.
-				if pid <= 0 || syscall.Kill(pid, 0) != nil {
+				if !pidRunning(pid) {
 					continue
 				}
 				out, err := exec.Command("ps", "-o", "command=", "-p", strconv.Itoa(pid)).Output()
@@ -336,7 +359,7 @@ func newFake(t *testing.T, b tunneltest.Behavior) *tunneltest.Fake {
 					continue
 				}
 				t.Logf("killing fake cloudflared %d left running", pid)
-				_ = syscall.Kill(pid, syscall.SIGKILL)
+				killPID(pid)
 			}
 		}
 	})
