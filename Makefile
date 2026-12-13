@@ -5,7 +5,7 @@ LABEL := dev.bmcreations.loupe
 PLIST := $(HOME)/Library/LaunchAgents/$(LABEL).plist
 GUI   := gui/$(shell id -u)
 
-.PHONY: build composeagent a11ydump extrelay simcap camfeed xcrunner test vet windows-check fmt run synthetic clean dist \
+.PHONY: build composeagent a11ydump extrelay simcap camfeed apksim xcrunner test vet windows-check fmt run synthetic clean dist \
 	agent-install agent-uninstall agent-restart agent-status agent-log
 
 # A checkout can add its own targets in private.mk, which is not part of this
@@ -103,6 +103,31 @@ camfeed:
 	xcrun -sdk macosx swiftc -O -o .build/loupe-camfeed.new tools/camfeed/main.swift
 	mv -f .build/loupe-camfeed.new .build/loupe-camfeed
 
+# loupe-apksim-capture.dylib and loupe-apksim-enc stream an apksim instance
+# (tools/apksim). apksim_engine loads the dylib as its SDL2: it re-exports the
+# pack's libSDL2 and copies the engine's frames into shared memory, which the
+# helper encodes as H.264. APKSIM_OUT moves both (the tests build into a temp
+# dir). SIGN_ID signs them with that identity and the hardened runtime;
+# without it they are signed ad hoc, which the engine accepts because its
+# entitlements disable library validation.
+APKSIM_OUT ?= .build
+APKSIM_CFLAGS := -O2 -Wall -Wextra -mmacosx-version-min=13.0
+APKSIM_SIGN = codesign --force $(if $(SIGN_ID),--options runtime --sign "$(SIGN_ID)",--sign -)
+
+apksim:
+	mkdir -p $(APKSIM_OUT)
+	xcrun clang -dynamiclib $(APKSIM_CFLAGS) -fvisibility=hidden -install_name @rpath/loupe-apksim-capture.dylib \
+		-Wl,-reexport_library,tools/apksim/libSDL2.tbd tools/apksim/capture.c -o $(APKSIM_OUT)/loupe-apksim-capture.dylib.new
+	xcrun clang $(APKSIM_CFLAGS) -c tools/apksim/enc/ringread.c -o $(APKSIM_OUT)/loupe-apksim-ringread.o
+	xcrun -sdk macosx swiftc -O -import-objc-header tools/apksim/enc/ringread.h \
+		tools/apksim/enc/main.swift tools/apksim/enc/encoder.swift $(APKSIM_OUT)/loupe-apksim-ringread.o \
+		-o $(APKSIM_OUT)/loupe-apksim-enc.new
+	rm -f $(APKSIM_OUT)/loupe-apksim-ringread.o
+	$(APKSIM_SIGN) $(APKSIM_OUT)/loupe-apksim-capture.dylib.new
+	$(APKSIM_SIGN) $(APKSIM_OUT)/loupe-apksim-enc.new
+	mv -f $(APKSIM_OUT)/loupe-apksim-capture.dylib.new $(APKSIM_OUT)/loupe-apksim-capture.dylib
+	mv -f $(APKSIM_OUT)/loupe-apksim-enc.new $(APKSIM_OUT)/loupe-apksim-enc
+
 # The XCUITest runner that applies a physical iPhone's touches below iOS 27,
 # signed with TEAM, a development team ID from Xcode's Accounts. Built once
 # for any iPhone; the server installs and starts it with test-without-building.
@@ -177,6 +202,7 @@ agent-install: build
 	@[ -e .build/simcap ] || echo "warning: no .build/simcap: no simulators or iPhones (make simcap)"
 	@[ -e .build/simcap-bridge ] || echo "warning: no .build/simcap-bridge: no ui on a cabled iPhone (make simcap)"
 	@[ -e .build/loupe-camfeed ] || echo "warning: no .build/loupe-camfeed: no live Handset Camera on emulators (make camfeed)"
+	@[ -e .build/loupe-apksim-enc ] || echo "warning: no .build/loupe-apksim-enc: no apksim streaming (make apksim)"
 	@[ -e .build/xcrunner ] || echo "warning: no .build/xcrunner: no touches on an iPhone below iOS 27 (make xcrunner TEAM=...)"
 
 agent-uninstall:

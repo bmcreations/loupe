@@ -1,0 +1,14 @@
+--- !tapi-tbd
+# A link stub for Google's libSDL2-2.0.0.dylib in the android CLI's apksim
+# pack (host/lib64), so loupe-apksim-capture.dylib builds without the pack.
+# Only the install name and versions matter: the dylib re-exports the whole
+# library at run time, whatever this list holds.
+tbd-version:     4
+targets:         [ arm64-macos, x86_64-macos ]
+install-name:    '@rpath/libSDL2-2.0.0.dylib'
+current-version: 3001.11
+compatibility-version: 3001
+exports:
+  - targets:     [ arm64-macos, x86_64-macos ]
+    symbols:     [ _SDL_GetError, _SDL_Init, _SDL_QueryTexture ]
+...

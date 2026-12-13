@@ -1,0 +1,733 @@
+//go:build darwin
+
+package apksimtest
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/bmcreations/loupe/internal/h264"
+	"github.com/bmcreations/loupe/internal/scrcpy"
+)
+
+// built holds the artifacts every test shares, built once.
+var built struct {
+	once                   sync.Once
+	err                    error
+	dir                    string
+	capture, enc           string
+	fakeEngine, realEngine string // realEngine is "" without an apksim pack
+	realSDLDir             string
+}
+
+func TestMain(m *testing.M) {
+	code := m.Run()
+	if built.dir != "" {
+		os.RemoveAll(built.dir)
+	}
+	os.Exit(code)
+}
+
+func repoRoot(t *testing.T) string {
+	t.Helper()
+	root, err := filepath.Abs("../../..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return root
+}
+
+// packSDLDir finds an installed apksim pack's lib64, which holds the libSDL2
+// apksim_engine loads. LOUPE_APKSIM_LIB64 overrides the search.
+func packSDLDir() string {
+	if d := os.Getenv("LOUPE_APKSIM_LIB64"); d != "" {
+		return d
+	}
+	home, _ := os.UserHomeDir()
+	m, _ := filepath.Glob(filepath.Join(home, ".android/cli/packs/*/apksim/lib/apksim/host/lib64/libSDL2-2.0.0.dylib"))
+	if len(m) == 0 {
+		return ""
+	}
+	sort.Strings(m)
+	return filepath.Dir(m[len(m)-1])
+}
+
+func run(name string, args ...string) (string, error) {
+	out, err := exec.Command(name, args...).CombinedOutput()
+	if err != nil {
+		return string(out), fmt.Errorf("%s %s: %w\n%s", name, strings.Join(args, " "), err, out)
+	}
+	return string(out), nil
+}
+
+func build(t *testing.T) {
+	t.Helper()
+	if _, err := exec.LookPath("xcrun"); err != nil {
+		t.Skip("no xcrun: needs Xcode's command line tools")
+	}
+	root := repoRoot(t)
+	built.once.Do(func() {
+		dir, err := os.MkdirTemp("", "apksimtest")
+		if err != nil {
+			built.err = err
+			return
+		}
+		built.dir = dir
+		built.capture = filepath.Join(dir, "loupe-apksim-capture.dylib")
+		built.enc = filepath.Join(dir, "loupe-apksim-enc")
+		if _, err := run("make", "-C", root, "apksim", "APKSIM_OUT="+dir); err != nil {
+			built.err = err
+			return
+		}
+		src := filepath.Join(root, "tools/apksim/test")
+		cf := []string{"clang", "-O2", "-Wall", "-Wextra", "-Werror", "-mmacosx-version-min=13.0"}
+		fakeLib := filepath.Join(dir, "fakesdl")
+		if err := os.Mkdir(fakeLib, 0o700); err != nil {
+			built.err = err
+			return
+		}
+		steps := [][]string{
+			append(cf, "-dynamiclib", "-fvisibility=hidden", "-install_name", "@rpath/libSDL2-2.0.0.dylib",
+				filepath.Join(src, "fake_sdl.c"), "-o", filepath.Join(fakeLib, "libSDL2-2.0.0.dylib")),
+			append(cf, filepath.Join(src, "fake_engine.c"), "-Wl,-rpath,"+fakeLib, "-o", filepath.Join(dir, "fake_engine")),
+		}
+		built.fakeEngine = filepath.Join(dir, "fake_engine")
+		if d := packSDLDir(); d != "" {
+			built.realSDLDir = d
+			built.realEngine = filepath.Join(dir, "fake_engine_real")
+			steps = append(steps, append(cf, filepath.Join(src, "fake_engine.c"), "-Wl,-rpath,"+d, "-o", built.realEngine))
+		}
+		for _, s := range steps {
+			if _, err := run("xcrun", s...); err != nil {
+				built.err = err
+				return
+			}
+		}
+	})
+	if built.err != nil {
+		t.Fatal(built.err)
+	}
+}
+
+// instance makes the per-instance directory loupe gives each apksim: 0700,
+// holding its own copy of the dylib, whose path names the ring. Cleanup
+// removes the ring with -remove, as loupe must before deleting the directory.
+func instance(t *testing.T) (dir, dylib string) {
+	t.Helper()
+	dir = filepath.Join(t.TempDir(), "inst")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	dylib = filepath.Join(dir, "loupe-apksim-capture.dylib")
+	b, err := os.ReadFile(built.capture)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dylib, b, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		os.Chmod(dir, 0o700)
+		if out, err := exec.Command(built.enc, "-remove", "-ring", dir).CombinedOutput(); err != nil {
+			t.Errorf("-remove: %v %s", err, out)
+		}
+	})
+	return dir, dylib
+}
+
+type engineResult struct {
+	UpdatesFailed   int    `json:"updates_failed"`
+	Passthrough     int    `json:"passthrough"`
+	Ring            string `json:"ring"`
+	Mode            string `json:"mode"`
+	PIDMatch        bool   `json:"pid_match"`
+	Fresh           bool   `json:"fresh"`
+	FramesPublished int    `json:"frames_published"`
+	Width           int    `json:"width"`
+	Height          int    `json:"height"`
+	Pitch           int    `json:"pitch"`
+	Format          uint32 `json:"format"`
+	BadPixels       int    `json:"bad_pixels"`
+	TexturesCreated int    `json:"textures_created"`
+	IgnoredFormat   int    `json:"ignored_format"`
+	IgnoredSmall    int    `json:"ignored_small"`
+	PartialUpdates  int    `json:"partial_updates"`
+	CaptureNSSet    bool   `json:"capture_ns_set"`
+}
+
+// engine starts the fake engine, which loads dylib as its SDL2 and updates a
+// streaming ARGB8888 texture n times at fps. It returns the command; its
+// stdout gets the ring check's JSON once the frames are out.
+func engine(t *testing.T, bin, dylib string, w, h, n, fps int, extras bool, holdMs int) (*exec.Cmd, *bytes.Buffer) {
+	t.Helper()
+	x := "0"
+	if extras {
+		x = "1"
+	}
+	cmd := exec.Command(bin, dylib, "frames", fmt.Sprint(w), fmt.Sprint(h), fmt.Sprint(n), fmt.Sprint(fps), x, fmt.Sprint(holdMs))
+	cmd.Env = append(os.Environ(), "SDL_VIDEODRIVER=dummy")
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &out
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if cmd.ProcessState == nil {
+			cmd.Process.Kill()
+			cmd.Wait()
+		}
+	})
+	return cmd, &out
+}
+
+func engineJSON(t *testing.T, cmd *exec.Cmd, out *bytes.Buffer) engineResult {
+	t.Helper()
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("fake engine: %v\n%s", err, out)
+	}
+	var r engineResult
+	if err := json.Unmarshal(bytes.TrimSpace(out.Bytes()), &r); err != nil {
+		t.Fatalf("fake engine output: %v\n%s", err, out)
+	}
+	return r
+}
+
+func TestSigningAndExports(t *testing.T) {
+	build(t)
+	_, dylib := instance(t)
+	for _, f := range []string{built.capture, built.enc, dylib} {
+		if _, err := run("codesign", "--verify", "--strict", f); err != nil {
+			t.Error(err)
+		}
+	}
+	out, err := run("xcrun", "otool", "-l", built.capture)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The engine still finds every other SDL function through the re-export.
+	if !regexpReexport(out) {
+		t.Errorf("no LC_REEXPORT_DYLIB of @rpath/libSDL2-2.0.0.dylib:\n%s", out)
+	}
+	if !strings.Contains(out, "name @rpath/loupe-apksim-capture.dylib") {
+		t.Errorf("install name is not @rpath/loupe-apksim-capture.dylib")
+	}
+	syms, err := run("xcrun", "nm", "-gU", built.capture)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, l := range strings.Split(strings.TrimSpace(syms), "\n") {
+		f := strings.Fields(l)
+		got = append(got, f[len(f)-1])
+	}
+	sort.Strings(got)
+	want := []string{"_SDL_CreateTexture", "_SDL_DestroyTexture", "_SDL_UpdateTexture"}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Errorf("exports %v, want %v", got, want)
+	}
+}
+
+func regexpReexport(otool string) bool {
+	i := strings.Index(otool, "cmd LC_REEXPORT_DYLIB")
+	if i < 0 {
+		return false
+	}
+	rest := otool[i:]
+	if j := strings.Index(rest[1:], "Load command"); j >= 0 {
+		rest = rest[:j+1]
+	}
+	return strings.Contains(rest, "name @rpath/libSDL2-2.0.0.dylib")
+}
+
+func TestResolveFakeSDL(t *testing.T) {
+	build(t)
+	_, dylib := instance(t)
+	out, err := run(built.fakeEngine, dylib, "resolve")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var r map[string]any
+	if err := json.Unmarshal([]byte(out), &r); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	for _, s := range []string{"SDL_UpdateTexture", "SDL_CreateTexture", "SDL_DestroyTexture"} {
+		if r[s] != "loupe-apksim-capture.dylib" {
+			t.Errorf("%s resolves to %v, want the capture dylib", s, r[s])
+		}
+	}
+	for _, s := range []string{"SDL_QueryTexture", "SDL_GetError"} {
+		if r[s] != "libSDL2-2.0.0.dylib" {
+			t.Errorf("%s resolves to %v, want libSDL2 through the re-export", s, r[s])
+		}
+	}
+}
+
+func TestRingFakeSDL(t *testing.T) {
+	build(t)
+	_, dylib := instance(t)
+	cmd, out := engine(t, built.fakeEngine, dylib, 64, 48, 5, 0, true, 0)
+	r := engineJSON(t, cmd, out)
+	if r.Ring != "ok" || r.Mode != "600" || !r.PIDMatch || !r.Fresh || !r.CaptureNSSet {
+		t.Errorf("ring %+v", r)
+	}
+	if r.BadPixels != 0 {
+		t.Errorf("%d pixels differ from the frame the engine sent", r.BadPixels)
+	}
+	// 5 full frames and one partial update of the big texture; the 16x16
+	// ARGB8888 texture and the ABGR8888 one are not followed.
+	if r.FramesPublished != 6 || r.TexturesCreated != 3 || r.IgnoredFormat != 1 || r.IgnoredSmall != 1 || r.PartialUpdates != 1 {
+		t.Errorf("counters %+v", r)
+	}
+	// Every SDL call still reaches SDL: 5 + small + other + partial.
+	if r.UpdatesFailed != 0 || r.Passthrough != 8 {
+		t.Errorf("updates_failed %d passthrough %d, want 0 and 8", r.UpdatesFailed, r.Passthrough)
+	}
+	if r.Width != 64 || r.Height != 48 || r.Pitch != 64*4 || r.Format != 0x16362004 {
+		t.Errorf("slot %dx%d pitch %d format %#x", r.Width, r.Height, r.Pitch, r.Format)
+	}
+}
+
+// TestRingRefusesOpenDir checks the dylib captures nothing when its directory
+// is open to others, and still passes every call through.
+func TestRingRefusesOpenDir(t *testing.T) {
+	build(t)
+	dir, dylib := instance(t)
+	if err := os.Chmod(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cmd, out := engine(t, built.fakeEngine, dylib, 64, 48, 3, 0, false, 0)
+	r := engineJSON(t, cmd, out)
+	if r.Ring == "ok" {
+		t.Errorf("made a ring for a 0755 directory: %+v", r)
+	}
+	if r.UpdatesFailed != 0 || r.Passthrough != 3 {
+		t.Errorf("updates_failed %d passthrough %d, want 0 and 3", r.UpdatesFailed, r.Passthrough)
+	}
+}
+
+// TestRealSDL loads the apksim pack's own libSDL2 through the dylib, without
+// running apksim: every symbol the engine and libandroid_runtime look up
+// resolves, and frames through SDL's dummy video driver reach the ring intact.
+func TestRealSDL(t *testing.T) {
+	build(t)
+	if built.realEngine == "" {
+		t.Skip("no apksim pack under ~/.android/cli/packs (or LOUPE_APKSIM_LIB64)")
+	}
+	_, dylib := instance(t)
+	out, err := run(built.realEngine, dylib, "resolve")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var res struct {
+		Missing []string `json:"missing"`
+		Update  string   `json:"SDL_UpdateTexture"`
+	}
+	if err := json.Unmarshal([]byte(out), &res); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	if len(res.Missing) != 0 || res.Update != "loupe-apksim-capture.dylib" {
+		t.Errorf("against %s: %s", built.realSDLDir, out)
+	}
+	cmd, buf := engine(t, built.realEngine, dylib, 320, 640, 10, 0, true, 0)
+	r := engineJSON(t, cmd, buf)
+	if r.Ring != "ok" || r.BadPixels != 0 || r.UpdatesFailed != 0 || r.FramesPublished != 11 {
+		t.Errorf("real SDL ring %+v", r)
+	}
+}
+
+func TestCheckAndCaps(t *testing.T) {
+	build(t)
+	out, err := exec.Command(built.enc, "-caps").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []string{"bitrate", "resize", "check", "health", "remove"} {
+		if !strings.Contains(string(out), c) {
+			t.Errorf("-caps %q lacks %s", out, c)
+		}
+	}
+	out, err = exec.Command(built.enc, "-check").Output()
+	if err != nil {
+		t.Fatalf("-check: %v %s", err, out)
+	}
+	var c struct {
+		OK        bool   `json:"ok"`
+		Codec     string `json:"codec"`
+		Keyframes int    `json:"keyframes"`
+		Configs   int    `json:"configs"`
+		Errors    int    `json:"errors"`
+	}
+	if err := json.Unmarshal(out, &c); err != nil || !c.OK || c.Codec != "h264" || c.Keyframes < 1 || c.Configs < 1 || c.Errors != 0 {
+		t.Errorf("-check %s (%v)", out, err)
+	}
+}
+
+type healthResult struct {
+	OK     bool   `json:"ok"`
+	State  string `json:"state"`
+	Ring   string `json:"ring"`
+	Alive  bool   `json:"producer_alive"`
+	Frames int    `json:"frames"`
+	Width  int    `json:"width"`
+	Height int    `json:"height"`
+	AgeMs  int    `json:"last_frame_age_ms"`
+}
+
+func health(t *testing.T, dir string, wait time.Duration) (healthResult, int) {
+	t.Helper()
+	cmd := exec.Command(built.enc, "-health", "-ring", dir, "-wait", fmt.Sprint(wait.Milliseconds()))
+	out, err := cmd.Output()
+	code := 0
+	var ee *exec.ExitError
+	if errors.As(err, &ee) {
+		code = ee.ExitCode()
+	} else if err != nil {
+		t.Fatal(err)
+	}
+	var h healthResult
+	if err := json.Unmarshal(out, &h); err != nil {
+		t.Fatalf("-health %q: %v", out, err)
+	}
+	return h, code
+}
+
+func TestHealthStates(t *testing.T) {
+	build(t)
+	dir, dylib := instance(t)
+	if h, code := health(t, dir, 0); h.State != "no_ring" || code != 4 {
+		t.Errorf("before the engine: %+v exit %d, want no_ring 4", h, code)
+	}
+	cmd, out := engine(t, built.fakeEngine, dylib, 128, 256, 4, 60, false, 1500)
+	h, code := health(t, dir, 3*time.Second)
+	if h.State != "frames" || code != 0 || !h.Alive || h.Frames < 1 || h.Width != 128 || h.Height != 256 {
+		t.Errorf("while the engine runs: %+v exit %d", h, code)
+	}
+	engineJSON(t, cmd, out)
+	if h, code := health(t, dir, 0); h.State != "producer_gone" || code != 6 {
+		t.Errorf("after the engine: %+v exit %d, want producer_gone 6", h, code)
+	}
+	if out, err := exec.Command(built.enc, "-remove", "-ring", dir).CombinedOutput(); err != nil {
+		t.Fatalf("-remove: %v %s", err, out)
+	}
+	if h, code := health(t, dir, 0); h.State != "no_ring" || code != 4 {
+		t.Errorf("after -remove: %+v exit %d, want no_ring 4", h, code)
+	}
+	os.Chmod(dir, 0o755)
+	if h, code := health(t, dir, 0); h.State != "bad_dir" || code != 4 {
+		t.Errorf("0755 directory: %+v exit %d, want bad_dir 4", h, code)
+	}
+}
+
+// packet is one scrcpy video packet as the helper wrote it.
+type packet struct {
+	scrcpy.PacketHeader
+	nals []uint8
+	sps  []byte
+}
+
+type stream struct {
+	header  scrcpy.StreamHeader
+	packets []packet
+	err     error
+}
+
+func readStream(r io.Reader) stream {
+	var s stream
+	br := bufio.NewReader(r)
+	s.header, s.err = scrcpy.ReadStreamHeader(br)
+	if s.err != nil {
+		return s
+	}
+	for {
+		ph, err := scrcpy.ReadPacketHeader(br)
+		if err == io.EOF {
+			return s
+		}
+		if err != nil {
+			s.err = err
+			return s
+		}
+		payload := make([]byte, ph.Size)
+		if _, err := io.ReadFull(br, payload); err != nil {
+			s.err = fmt.Errorf("payload: %w", err)
+			return s
+		}
+		p := packet{PacketHeader: ph}
+		h264.SplitAnnexB(payload, func(nal []byte) { p.nals = append(p.nals, h264.Type(nal)) })
+		p.sps = h264.FindSPS(payload)
+		s.packets = append(s.packets, p)
+	}
+}
+
+type encoder struct {
+	cmd    *exec.Cmd
+	stdin  io.WriteCloser
+	stderr bytes.Buffer
+	done   chan stream
+}
+
+func startEncoder(t *testing.T, dir string, args ...string) *encoder {
+	t.Helper()
+	e := &encoder{done: make(chan stream, 1)}
+	e.cmd = exec.Command(built.enc, append([]string{"-ring", dir}, args...)...)
+	e.cmd.Stderr = &e.stderr
+	var err error
+	if e.stdin, err = e.cmd.StdinPipe(); err != nil {
+		t.Fatal(err)
+	}
+	stdout, err := e.cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	go func() { e.done <- readStream(stdout) }()
+	t.Cleanup(func() {
+		if e.cmd.ProcessState == nil {
+			e.cmd.Process.Kill()
+			e.cmd.Wait()
+		}
+	})
+	return e
+}
+
+// finish waits for the stream to end and the helper to exit, returning its
+// exit code.
+func (e *encoder) finish(t *testing.T, timeout time.Duration) (stream, int) {
+	t.Helper()
+	var s stream
+	select {
+	case s = <-e.done:
+	case <-time.After(timeout):
+		e.cmd.Process.Kill()
+		t.Fatalf("helper still running after %v\n%s", timeout, e.stderr.String())
+	}
+	err := e.cmd.Wait()
+	code := 0
+	var ee *exec.ExitError
+	if errors.As(err, &ee) {
+		code = ee.ExitCode()
+	} else if err != nil {
+		t.Fatal(err)
+	}
+	// A helper that fails before its first frame writes no stream at all.
+	noStream := s.header == (scrcpy.StreamHeader{}) && len(s.packets) == 0
+	if s.err != nil && !(noStream && code != 0) {
+		t.Fatalf("stream: %v\n%s", s.err, e.stderr.String())
+	}
+	return s, code
+}
+
+func spsSize(t *testing.T, p packet) (int, int) {
+	t.Helper()
+	if p.sps == nil {
+		t.Fatalf("config packet without an SPS: NALs %v", p.nals)
+	}
+	w, h, err := h264.SPSDimensions(p.sps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return w, h
+}
+
+func contains(nals []uint8, typ uint8) bool {
+	for _, n := range nals {
+		if n == typ {
+			return true
+		}
+	}
+	return false
+}
+
+// checkWire checks what every stream must hold: a config packet with SPS and
+// PPS first, then an IDR keyframe, and rising timestamps.
+func checkWire(t *testing.T, s stream) {
+	t.Helper()
+	if len(s.packets) < 2 {
+		t.Fatalf("%d packets", len(s.packets))
+	}
+	first, second := s.packets[0], s.packets[1]
+	if !first.Config || !contains(first.nals, h264.NALSPS) || !contains(first.nals, 8) {
+		t.Errorf("first packet %+v NALs %v, want a config packet with SPS and PPS", first.PacketHeader, first.nals)
+	}
+	if second.Config || !second.Key || !contains(second.nals, 5) {
+		t.Errorf("second packet %+v NALs %v, want an IDR keyframe", second.PacketHeader, second.nals)
+	}
+	last := time.Duration(-1)
+	for i, p := range s.packets {
+		if p.Config {
+			continue
+		}
+		if p.PTS <= last {
+			t.Errorf("packet %d PTS %v after %v", i, p.PTS, last)
+		}
+		last = p.PTS
+	}
+}
+
+func count(s stream) (frames, keys, configs int) {
+	for _, p := range s.packets {
+		switch {
+		case p.Config:
+			configs++
+		case p.Key:
+			keys++
+			frames++
+		default:
+			frames++
+		}
+	}
+	return
+}
+
+func TestStreamWire(t *testing.T) {
+	build(t)
+	dir, dylib := instance(t)
+	e := startEncoder(t, dir, "-name", "Pixel apksim")
+	cmd, out := engine(t, built.fakeEngine, dylib, 640, 1280, 90, 60, false, 800)
+	time.Sleep(700 * time.Millisecond)
+	if _, err := e.stdin.Write([]byte{17}); err != nil { // a keyframe, as the viewer asks after shedding
+		t.Fatal(err)
+	}
+	engineJSON(t, cmd, out)
+	e.stdin.Close()
+	s, code := e.finish(t, 10*time.Second)
+	if code != 0 {
+		t.Errorf("exit %d after stdin closed\n%s", code, e.stderr.String())
+	}
+	if s.header.DeviceName != "Pixel apksim" || s.header.Codec != "h264" || s.header.Width != 640 || s.header.Height != 1280 {
+		t.Errorf("header %+v", s.header)
+	}
+	checkWire(t, s)
+	if w, h := spsSize(t, s.packets[0]); w != 640 || h != 1280 {
+		t.Errorf("SPS says %dx%d", w, h)
+	}
+	frames, keys, _ := count(s)
+	// The first encode builds the VideoToolbox session, which takes a few
+	// hundred ms of the 1.5 s the engine sends for; after it every frame goes out.
+	if frames < 60 || keys < 2 {
+		t.Errorf("%d frames %d keyframes of 90 sent, want at least 60 and 2\n%s", frames, keys, e.stderr.String())
+	}
+	t.Logf("%d frames, %d keyframes; %s", frames, keys, strings.TrimSpace(e.stderr.String()))
+}
+
+// TestStreamFollowsRestart starts a second engine in the same directory, as
+// a restarted instance does: the helper follows its new ring, sends a config
+// packet with the new size, and exits 6 once that engine is gone.
+func TestStreamFollowsRestart(t *testing.T) {
+	build(t)
+	dir, dylib := instance(t)
+	e := startEncoder(t, dir)
+	cmd, out := engine(t, built.fakeEngine, dylib, 320, 640, 40, 60, false, 0)
+	engineJSON(t, cmd, out)
+	time.Sleep(300 * time.Millisecond)
+	cmd, out = engine(t, built.fakeEngine, dylib, 360, 720, 40, 60, false, 0)
+	engineJSON(t, cmd, out)
+	s, code := e.finish(t, 10*time.Second)
+	if code != 6 {
+		t.Errorf("exit %d, want 6 (engine gone)\n%s", code, e.stderr.String())
+	}
+	checkWire(t, s)
+	var sizes [][2]int
+	for _, p := range s.packets {
+		if p.Config {
+			w, h := spsSize(t, p)
+			sizes = append(sizes, [2]int{w, h})
+		}
+	}
+	if len(sizes) != 2 || sizes[0] != [2]int{320, 640} || sizes[1] != [2]int{360, 720} {
+		t.Errorf("config sizes %v, want [320 640] then [360 720]", sizes)
+	}
+}
+
+// TestStreamControl sends the stdin commands loupe's session sends: a new
+// bitrate and a smaller longest edge, then the flag's size back.
+func TestStreamControl(t *testing.T) {
+	build(t)
+	dir, dylib := instance(t)
+	e := startEncoder(t, dir)
+	cmd, out := engine(t, built.fakeEngine, dylib, 640, 1280, 120, 60, false, 0)
+	time.Sleep(600 * time.Millisecond)
+	e.stdin.Write([]byte{0x80, 0x00, 0x3d, 0x09, 0x00}) // 4000000 bps
+	e.stdin.Write([]byte{0x81, 0x01, 0x40})             // longest edge 320
+	time.Sleep(500 * time.Millisecond)
+	e.stdin.Write([]byte{0x81, 0x00, 0x00}) // back to -maxsize's (none)
+	engineJSON(t, cmd, out)
+	e.stdin.Close()
+	s, code := e.finish(t, 10*time.Second)
+	if code != 0 {
+		t.Errorf("exit %d\n%s", code, e.stderr.String())
+	}
+	checkWire(t, s)
+	var sizes [][2]int
+	for _, p := range s.packets {
+		if p.Config {
+			w, h := spsSize(t, p)
+			sizes = append(sizes, [2]int{w, h})
+		}
+	}
+	want := [][2]int{{640, 1280}, {160, 320}, {640, 1280}}
+	if fmt.Sprint(sizes) != fmt.Sprint(want) {
+		t.Errorf("config sizes %v, want %v", sizes, want)
+	}
+	if !strings.Contains(e.stderr.String(), "bitrate 4000000bps") {
+		t.Errorf("no bitrate change logged:\n%s", e.stderr.String())
+	}
+}
+
+func TestStreamFailures(t *testing.T) {
+	build(t)
+	dir, dylib := instance(t)
+
+	// No engine: exit 4 once -wait passes.
+	e := startEncoder(t, dir, "-wait", "300")
+	if _, code := e.finish(t, 5*time.Second); code != 4 {
+		t.Errorf("no ring: exit %d, want 4\n%s", code, e.stderr.String())
+	}
+
+	// A second encoder on a ring that has one: exit 4.
+	first := startEncoder(t, dir)
+	cmd, out := engine(t, built.fakeEngine, dylib, 64, 128, 30, 60, false, 0)
+	time.Sleep(200 * time.Millisecond)
+	second := startEncoder(t, dir)
+	if _, code := second.finish(t, 5*time.Second); code != 4 || !strings.Contains(second.stderr.String(), "another encoder") {
+		t.Errorf("second encoder: exit %d, want 4\n%s", code, second.stderr.String())
+	}
+	engineJSON(t, cmd, out)
+	first.stdin.Close()
+	first.finish(t, 10*time.Second)
+
+	// A ring whose engine exited before the helper started: skipped, and exit
+	// 6 once -wait passes with no live engine.
+	stale := startEncoder(t, dir, "-wait", "300")
+	if _, code := stale.finish(t, 5*time.Second); code != 6 {
+		t.Errorf("stale ring: exit %d, want 6\n%s", code, stale.stderr.String())
+	}
+
+	// A directory open to others: exit 4 at once.
+	os.Chmod(dir, 0o755)
+	open := startEncoder(t, dir)
+	if _, code := open.finish(t, 5*time.Second); code != 4 {
+		t.Errorf("0755 directory: exit %d, want 4\n%s", code, open.stderr.String())
+	}
+
+	if out, err := exec.Command(built.enc, "-bogus").CombinedOutput(); err == nil || !strings.Contains(string(out), "loupe-apksim-enc: error:") {
+		t.Errorf("-bogus: %v %s", err, out)
+	} else if ee := (*exec.ExitError)(nil); errors.As(err, &ee) && ee.ExitCode() != 2 {
+		t.Errorf("-bogus exit %d, want 2", ee.ExitCode())
+	}
+}
