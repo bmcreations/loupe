@@ -259,10 +259,14 @@ static void capture(SDL_Texture *t, const SDL_Rect *rect, const void *pixels, in
     slot->frame_no = ++g_frame_no;
     atomic_store_explicit(&slot->seq, seq + 2, memory_order_release);
 
+    // back reads 3 while the swap is in flight, so a consumer that derives its
+    // front from state and back (ringread.c) waits instead of trusting a back
+    // that is about to change.
+    atomic_store_explicit(&r->back, 3, memory_order_relaxed);
     uint32_t old = atomic_exchange_explicit(&r->state, g_back | LAPK_FRESH, memory_order_acq_rel);
     g_last = (int)g_back;
     g_back = old & 3;
-    atomic_store_explicit(&r->back, g_back, memory_order_relaxed);
+    atomic_store_explicit(&r->back, g_back, memory_order_release);
     atomic_store_explicit(&r->last_width, (uint32_t)w, memory_order_relaxed);
     atomic_store_explicit(&r->last_height, (uint32_t)h, memory_order_relaxed);
     atomic_store_explicit(&r->last_publish_ns, ns, memory_order_relaxed);

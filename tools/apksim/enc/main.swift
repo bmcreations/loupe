@@ -7,6 +7,7 @@
 //   loupe-apksim-enc -ring <dir> [-name s] [-bitrate bps] [-fps n] [-maxsize px] [-keyint s] [-wait ms]
 //   loupe-apksim-enc -check
 //   loupe-apksim-enc -health -ring <dir> [-wait ms]
+//   loupe-apksim-enc -snapshot -ring <dir> [-wait ms]
 //   loupe-apksim-enc -remove -ring <dir>
 //   loupe-apksim-enc -caps
 //
@@ -18,10 +19,23 @@
 // 4 no ring, a bad ring, or another encoder on it; 5 the encoder failed; 6 the
 // engine that made the ring is gone. Every failure writes one line to stderr
 // that starts "loupe-apksim-enc: error:".
+//
+// -snapshot writes the newest frame in the ring to stdout as one PNG (8-bit
+// RGB, the ring's pixels unchanged), for loupe's check that the ring shows
+// what the screen shows. It reads the ring as the stream does: it takes the
+// consumer lock, so it fails with 4 while a stream runs on the ring, and it
+// leaves the ring so that a stream started after it gets the same frame on a
+// still screen. It waits -wait ms (default 0) for a frame. Exit codes: 0 the
+// PNG is on stdout; 2 usage; 3 no frame within -wait; 4 no ring, a bad ring,
+// or another reader holds it; 5 the PNG could not be made or written; 6 the
+// engine that made the ring is gone. Only a failed write (5) can leave part
+// of a PNG on stdout; every other failure writes nothing there.
 
+import CoreGraphics
 import CoreVideo
 import Darwin
 import Foundation
+import ImageIO
 import VideoToolbox
 
 func fail(_ code: Int32, _ msg: String) -> Never {
@@ -55,6 +69,7 @@ func int(_ f: String, _ def: Int, _ range: ClosedRange<Int>) -> Int {
 let caps = has("-caps")
 let check = has("-check")
 let health = has("-health")
+let snapshot = has("-snapshot")
 let remove = has("-remove")
 let ringDir = value("-ring")
 let name = value("-name") ?? "apksim"
@@ -62,9 +77,9 @@ let bitRate = int("-bitrate", 8_000_000, 100_000...100_000_000)
 let fps = int("-fps", 60, 1...120)  // at 240 the low-latency encoder drops every frame
 let maxSize = int("-maxsize", 0, 0...8192)
 let keyint = int("-keyint", 1, 1...60)
-// The stream waits 10 s by default for its first frame; -health answers at once
-// unless given -wait.
-let waitMs = int("-wait", health ? 0 : 10_000, 0...600_000)
+// The stream waits 10 s by default for its first frame; -health and -snapshot
+// answer at once unless given -wait.
+let waitMs = int("-wait", health || snapshot ? 0 : 10_000, 0...600_000)
 if !args.isEmpty { fail(2, "unknown argument \(args[0])") }
 
 func ringError(_ err: Int32) -> String {
@@ -82,7 +97,7 @@ func ms(_ ns: UInt64) -> UInt64 { ns / 1_000_000 }
 // MARK: - -caps
 
 if caps {
-    print("bitrate resize check health remove")
+    print("bitrate resize check health remove snapshot")
     exit(0)
 }
 
@@ -112,7 +127,7 @@ if check {
     exit(0)
 }
 
-guard let ringDir else { fail(2, "usage: loupe-apksim-enc -ring <dir> | -check | -health -ring <dir> | -remove -ring <dir> | -caps") }
+guard let ringDir else { fail(2, "usage: loupe-apksim-enc -ring <dir> | -check | -health -ring <dir> | -snapshot -ring <dir> | -remove -ring <dir> | -caps") }
 
 // MARK: - -remove
 
@@ -243,6 +258,66 @@ func openRing(until deadline: UInt64) -> OpaquePointer {
             fail(4, ringError(last))
         }
         usleep(20_000)
+    }
+}
+
+// MARK: - -snapshot
+
+// pngData encodes tightly packed BGRA rows (ARGB8888 in little-endian memory)
+// as an RGB PNG. The alpha byte is skipped, not premultiplied, so every RGB
+// value reaches the file as the ring holds it.
+func pngData(_ px: [UInt8], _ w: Int, _ h: Int) -> Data? {
+    guard let provider = CGDataProvider(data: Data(px) as CFData),
+          let space = CGColorSpace(name: CGColorSpace.sRGB),
+          let img = CGImage(width: w, height: h, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: w * 4, space: space,
+                            bitmapInfo: CGBitmapInfo(rawValue: CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.noneSkipFirst.rawValue),
+                            provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent)
+    else { return nil }
+    let out = NSMutableData()
+    guard let dest = CGImageDestinationCreateWithData(out as CFMutableData, "public.png" as CFString, 1, nil) else { return nil }
+    CGImageDestinationAddImage(dest, img, nil)
+    guard CGImageDestinationFinalize(dest) else { return nil }
+    return out as Data
+}
+
+if snapshot {
+    signal(SIGPIPE, SIG_IGN)  // a caller that leaves gets exit 5, not a signal
+    let deadline = lapk_now_ns() + UInt64(waitMs) * 1_000_000
+    var r = openRing(until: deadline)
+    while true {
+        if lapk_replaced(r) != 0 {
+            lapk_close(r)
+            r = openRing(until: max(deadline, lapk_now_ns()))
+        }
+        var f = lapk_frame()
+        if lapk_acquire(r, &f) != 0 || lapk_current(r, &f) != 0 {
+            let w = Int(f.width), h = Int(f.height)
+            var px = [UInt8](repeating: 0, count: w * 4 * h)
+            if px.withUnsafeMutableBytes({ lapk_copy(r, $0.baseAddress, w * 4) }) != 0 {
+                guard let png = pngData(px, w, h) else { fail(5, "could not encode the \(w)x\(h) frame as PNG") }
+                let failed: Int32? = png.withUnsafeBytes { b in
+                    var off = 0
+                    while off < b.count {
+                        let n = write(1, b.baseAddress! + off, b.count - off)
+                        if n < 0 {
+                            if errno == EINTR { continue }
+                            return errno
+                        }
+                        off += n
+                    }
+                    return nil
+                }
+                if let failed { fail(5, "writing the PNG: \(String(cString: strerror(failed)))") }
+                exit(0)
+            }
+        }
+        if lapk_now_ns() >= deadline {
+            var st = lapk_stats()
+            lapk_stats_read(r, &st)
+            if st.producer_alive == 0 { fail(6, "the engine (pid \(st.producer_pid)) that made the ring is gone") }
+            fail(3, "no frame from the engine within \(waitMs)ms")
+        }
+        usleep(5_000)
     }
 }
 

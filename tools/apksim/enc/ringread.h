@@ -58,7 +58,9 @@ int lapk_retired(lapk_reader *r);
 int lapk_replaced(lapk_reader *r);
 
 // lapk_acquire takes a fresh frame if the producer published one since the
-// last call, returning 1 and its size in f; 0 when nothing is new.
+// last call, returning 1 and its size in f; 0 when nothing is new. A reader's
+// first call with nothing fresh returns the frame the previous consumer took
+// last, so a reader that starts on a still screen still gets a picture.
 int lapk_acquire(lapk_reader *r, lapk_frame *f);
 
 // lapk_current describes the frame last acquired, for a re-encode. Returns 0

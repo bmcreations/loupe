@@ -13,6 +13,11 @@
 //       smaller ARGB8888 texture, an ABGR8888 texture and a partial update.
 //       Then checks the ring from the outside and prints one JSON line. It
 //       holds the process for hold-ms before exiting, so an encoder can read.
+//   fake_engine <ring-dir> interrupt-reader
+//       Plays a consumer killed mid-acquire: takes the consumer lock, swaps
+//       the slot the last consumer left (its front) for the fresh middle, as
+//       lapk_acquire's exchange does, and exits without doing anything after
+//       the exchange. Prints one JSON line. Loads no dylib.
 
 #include <dlfcn.h>
 #include <fcntl.h>
@@ -22,6 +27,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -137,11 +143,52 @@ static void check_ring(const char *dylib, int w, int h, int n, int expect_partia
     munmap(r, (size_t)st.st_size);
 }
 
+// interrupt_reader is the interrupt-reader mode. The front it gives back is
+// the one the header says the last consumer holds, which is right when that
+// consumer finished its acquire.
+static int interrupt_reader(const char *dir) {
+    char path[PATH_MAX], name[32], lock[PATH_MAX + 16];
+    if (!realpath(dir, path)) {
+        printf("{\"error\":\"no realpath\"}\n");
+        return 1;
+    }
+    snprintf(lock, sizeof lock, "%s/consumer.lock", path);
+    int lfd = open(lock, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (lfd < 0 || flock(lfd, LOCK_EX | LOCK_NB) != 0) {
+        printf("{\"error\":\"consumer lock\"}\n");
+        return 1;
+    }
+    lapk_shm_name(path, name);
+    int fd = shm_open(name, O_RDWR);
+    struct stat st;
+    if (fd < 0 || fstat(fd, &st) != 0) {
+        printf("{\"error\":\"no ring\"}\n");
+        return 1;
+    }
+    lapk_header *r = mmap(NULL, (size_t)st.st_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
+    if (r == MAP_FAILED) {
+        printf("{\"error\":\"mmap failed\"}\n");
+        return 1;
+    }
+    uint32_t state = atomic_load(&r->state);
+    if (!(state & LAPK_FRESH)) {
+        printf("{\"swapped\":false}\n");
+        return 0;
+    }
+    uint32_t front = atomic_load(&r->front) & 3;
+    uint32_t old = atomic_exchange_explicit(&r->state, front, memory_order_acq_rel);
+    printf("{\"swapped\":true,\"gave\":%u,\"took\":%u}\n", front, old & 3);
+    fflush(stdout);
+    _exit(0);  // the lock goes with the process, as a killed reader's does
+}
+
 int main(int argc, char **argv) {
     if (argc < 3) {
-        fprintf(stderr, "usage: fake_engine <capture.dylib> resolve|frames ...\n");
+        fprintf(stderr, "usage: fake_engine <capture.dylib> resolve|frames ... | <ring-dir> interrupt-reader\n");
         return 2;
     }
+    if (strcmp(argv[2], "interrupt-reader") == 0) return interrupt_reader(argv[1]);
     void *h = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
     if (!h) {
         fprintf(stderr, "dlopen: %s\n", dlerror());

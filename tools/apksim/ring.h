@@ -70,9 +70,12 @@ typedef struct {
     _Atomic uint32_t last_width;
     _Atomic uint32_t last_height;
 
+    // The three slot indexes are always 0, 1 and 2 in some order. Only the
+    // producer moves middle and back, and only the consumer moves front, so a
+    // new consumer works its front out as 3 - middle - back (ringread.c).
     _Atomic uint32_t state;  // middle slot index | LAPK_FRESH
-    _Atomic uint32_t front;  // the consumer's slot, kept here so a new consumer can resume
-    _Atomic uint32_t back;   // the producer's slot, for diagnostics
+    _Atomic uint32_t front;  // the consumer's slot; a diagnostic, stale if a consumer dies mid-swap
+    _Atomic uint32_t back;   // the producer's slot, or 3 while it swaps
 
     uint8_t reserved[60];
     lapk_slot slots[LAPK_SLOTS];

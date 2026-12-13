@@ -21,7 +21,8 @@ struct lapk_reader {
     int consumer;
     int lock_fd;
     uint32_t front;
-    int have;  // front holds a frame acquired by this reader
+    int have;     // front holds a frame acquired by this reader
+    int started;  // lapk_acquire has run once
     lapk_frame cur;
     uint64_t nonce;
     char name[32];
@@ -43,6 +44,24 @@ int lapk_name(const char *dir, char out[32]) {
     if (rc != LAPK_OK) return rc;
     lapk_shm_name(path, out);
     return LAPK_OK;
+}
+
+// find_front works out the slot the last consumer left, with the consumer lock
+// held. h->front cannot be trusted for it: a consumer killed between its swap
+// of state and its store to h->front leaves the slot it gave back there. The
+// producer moves middle and back only between the two slots that are not the
+// front, so whenever back is a slot index other than middle, the front is the
+// remaining one, however the two loads interleave with publishes. back equals
+// middle, or reads 3, only while the producer is inside a swap; wait that out.
+// A producer that died inside one leaves it that way: fall back to h->front.
+static uint32_t find_front(lapk_header *h) {
+    for (int tries = 0; tries < 200; tries++) {
+        uint32_t back = atomic_load_explicit(&h->back, memory_order_acquire);
+        uint32_t mid = atomic_load_explicit(&h->state, memory_order_acquire) & 3;
+        if (back < 3 && mid < 3 && back != mid) return 3 - mid - back;
+        usleep(100);
+    }
+    return atomic_load_explicit(&h->front, memory_order_relaxed) & 3;
 }
 
 lapk_reader *lapk_open(const char *dir, int consumer, int *err) {
@@ -99,7 +118,7 @@ lapk_reader *lapk_open(const char *dir, int consumer, int *err) {
     }
     r->consumer = consumer;
     r->nonce = h->nonce;
-    r->front = atomic_load_explicit(&h->front, memory_order_relaxed) & 3;
+    r->front = consumer ? find_front(h) : 0;
     *err = LAPK_OK;
     return r;
 fail:
@@ -181,10 +200,23 @@ static int read_slot(lapk_header *h, uint32_t i, lapk_frame *f, uint32_t *seq_ou
 int lapk_acquire(lapk_reader *r, lapk_frame *f) {
     if (!r->consumer) return 0;
     lapk_header *h = r->h;
-    if (!(atomic_load_explicit(&h->state, memory_order_acquire) & LAPK_FRESH)) return 0;
+    int first = !r->started;
+    r->started = 1;
+    if (!(atomic_load_explicit(&h->state, memory_order_acquire) & LAPK_FRESH)) {
+        // Nothing new since the last consumer swapped. On this reader's first
+        // call, its front (find_front) is the slot that consumer left, holding
+        // the newest frame it took: a still screen publishes nothing more, so
+        // read that one once. The producer never writes the front slot.
+        if (!first) return 0;
+        uint32_t seq;
+        if (!read_slot(h, r->front, &r->cur, &seq)) return 0;
+        r->have = 1;
+        *f = r->cur;
+        return 1;
+    }
     uint32_t old = atomic_exchange_explicit(&h->state, r->front, memory_order_acq_rel);
     r->front = old & 3;
-    atomic_store_explicit(&h->front, r->front, memory_order_relaxed);
+    atomic_store_explicit(&h->front, r->front, memory_order_relaxed);  // diagnostic: see find_front
     uint32_t seq;
     if (!read_slot(h, r->front, &r->cur, &seq)) {
         r->have = 0;

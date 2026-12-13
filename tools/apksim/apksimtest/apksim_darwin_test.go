@@ -8,6 +8,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image"
+	"image/png"
 	"io"
 	"os"
 	"os/exec"
@@ -372,7 +374,7 @@ func TestCheckAndCaps(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, c := range []string{"bitrate", "resize", "check", "health", "remove"} {
+	for _, c := range []string{"bitrate", "resize", "check", "health", "remove", "snapshot"} {
 		if !strings.Contains(string(out), c) {
 			t.Errorf("-caps %q lacks %s", out, c)
 		}
@@ -779,31 +781,35 @@ func TestStreamFailures(t *testing.T) {
 // TestStreamStillScreen starts the helper after the engine has drawn and gone
 // still, as when a viewer opens a stream on an idle simulator: the viewer
 // still gets a configuration and a keyframe, and the last frame again every
-// 250 ms. It passes -keyint 5, as loupe does.
+// 250 ms. It passes -keyint 5, as loupe does. A second helper started after
+// the first has left, with no frame drawn in between, gets the same picture:
+// the first took the engine's newest frame, and the second must find it.
 func TestStreamStillScreen(t *testing.T) {
 	build(t)
 	dir, dylib := instance(t)
-	cmd, out := engine(t, built.fakeEngine, dylib, 320, 640, 3, 60, false, 2500)
+	cmd, out := engine(t, built.fakeEngine, dylib, 320, 640, 3, 60, false, 5000)
 	if h, code := health(t, dir, 2*time.Second); h.State != "frames" || code != 0 {
 		t.Fatalf("health %+v exit %d", h, code)
 	}
 	time.Sleep(200 * time.Millisecond) // the engine has stopped drawing
-	e := startEncoder(t, dir, "-keyint", "5")
-	time.Sleep(1300 * time.Millisecond)
-	e.stdin.Close()
-	s, code := e.finish(t, 10*time.Second)
+	for _, run := range []string{"first", "second"} {
+		e := startEncoder(t, dir, "-keyint", "5", "-wait", "1000")
+		time.Sleep(1300 * time.Millisecond)
+		e.stdin.Close()
+		s, code := e.finish(t, 10*time.Second)
+		if code != 0 {
+			t.Fatalf("%s helper: exit %d\n%s", run, code, e.stderr.String())
+		}
+		if s.header.Width != 320 || s.header.Height != 640 {
+			t.Errorf("%s helper: header %+v", run, s.header)
+		}
+		checkWire(t, s)
+		// One for the newest frame, then about one every 250 ms.
+		if frames, _, _ := count(s); frames < 3 {
+			t.Errorf("%s helper: %d frames in 1.3 s of a still screen, want at least 3\n%s", run, frames, e.stderr.String())
+		}
+	}
 	engineJSON(t, cmd, out)
-	if code != 0 {
-		t.Errorf("exit %d\n%s", code, e.stderr.String())
-	}
-	if s.header.Width != 320 || s.header.Height != 640 {
-		t.Errorf("header %+v", s.header)
-	}
-	checkWire(t, s)
-	// One for the newest frame, then about one every 250 ms.
-	if frames, _, _ := count(s); frames < 3 {
-		t.Errorf("%d frames in 1.3 s of a still screen, want at least 3\n%s", frames, e.stderr.String())
-	}
 }
 
 // TestStreamReaderLeaves closes the helper's stdout, as when loupe drops the
@@ -850,4 +856,151 @@ func TestStreamReaderLeaves(t *testing.T) {
 		t.Fatalf("still running 5 s after its reader left\n%s", stderr.String())
 	}
 	engineJSON(t, cmd, out)
+}
+
+// snapshot runs -snapshot and returns its stdout, stderr and exit code.
+func snapshot(t *testing.T, dir string, args ...string) ([]byte, string, int) {
+	t.Helper()
+	cmd := exec.Command(built.enc, append([]string{"-snapshot", "-ring", dir}, args...)...)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	err := cmd.Run()
+	code := 0
+	var ee *exec.ExitError
+	if errors.As(err, &ee) {
+		code = ee.ExitCode()
+	} else if err != nil {
+		t.Fatal(err)
+	}
+	return stdout.Bytes(), stderr.String(), code
+}
+
+// patternFrame decodes a -snapshot PNG and returns the frame number of the
+// fake engine's pattern it matches exactly, or -1 with what went wrong.
+func patternFrame(t *testing.T, data []byte, w, h, n int) int {
+	t.Helper()
+	img, err := png.Decode(bytes.NewReader(data))
+	if err != nil {
+		t.Errorf("snapshot is not a PNG: %v", err)
+		return -1
+	}
+	if b := img.Bounds(); b.Dx() != w || b.Dy() != h {
+		t.Errorf("snapshot is %dx%d, want %dx%d", b.Dx(), b.Dy(), w, h)
+		return -1
+	}
+	for i := 1; i <= n; i++ {
+		if matchesPattern(img, i, w, h) {
+			return i
+		}
+	}
+	r, g, b, _ := img.At(0, 0).RGBA()
+	t.Errorf("snapshot matches no frame 1..%d: pixel (0,0) is %02x%02x%02x", n, r>>8, g>>8, b>>8)
+	return -1
+}
+
+// matchesPattern says whether every pixel equals lapk_pattern(i) in
+// test/pattern.h.
+func matchesPattern(img image.Image, i, w, h int) bool {
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			r, g, b, a := img.At(x, y).RGBA()
+			if r>>8 != uint32(i*7)&0xff || g>>8 != uint32(y)&0xff || b>>8 != uint32(x+i)&0xff || a>>8 != 0xff {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// TestSnapshot checks -snapshot's exit codes, that its PNG holds the newest
+// frame pixel for pixel, and that it hands the ring on: a second snapshot and
+// then a stream on a still screen both get that frame.
+func TestSnapshot(t *testing.T) {
+	build(t)
+	dir, dylib := instance(t)
+	if out, stderr, code := snapshot(t, dir); code != 4 || len(out) != 0 {
+		t.Errorf("no ring: exit %d, %d bytes, want 4 and none\n%s", code, len(out), stderr)
+	}
+
+	// A texture with no frame drawn: exit 3 once -wait passes.
+	cmd, eout := engine(t, built.fakeEngine, dylib, 64, 48, 0, 0, false, 1500)
+	waitForRing(t, dir)
+	if out, stderr, code := snapshot(t, dir, "-wait", "300"); code != 3 || len(out) != 0 {
+		t.Errorf("no frame: exit %d, %d bytes, want 3 and none\n%s", code, len(out), stderr)
+	}
+	engineJSON(t, cmd, eout)
+	exec.Command(built.enc, "-remove", "-ring", dir).Run()
+
+	cmd, eout = engine(t, built.fakeEngine, dylib, 64, 48, 3, 60, false, 3000)
+	if h, code := health(t, dir, 2*time.Second); h.State != "frames" || code != 0 {
+		t.Fatalf("health %+v exit %d", h, code)
+	}
+	time.Sleep(200 * time.Millisecond) // the engine has stopped drawing
+	for _, run := range []string{"first", "second"} {
+		out, stderr, code := snapshot(t, dir)
+		if code != 0 {
+			t.Fatalf("%s snapshot: exit %d\n%s", run, code, stderr)
+		}
+		if i := patternFrame(t, out, 64, 48, 3); i != 3 {
+			t.Errorf("%s snapshot: frame %d, want 3", run, i)
+		}
+	}
+	e := startEncoder(t, dir, "-keyint", "5", "-wait", "1000")
+	time.Sleep(500 * time.Millisecond)
+	if out, stderr, code := snapshot(t, dir); code != 4 || len(out) != 0 {
+		t.Errorf("while a stream reads: exit %d, %d bytes, want 4 and none\n%s", code, len(out), stderr)
+	}
+	e.stdin.Close()
+	s, code := e.finish(t, 10*time.Second)
+	if code != 0 {
+		t.Fatalf("stream after the snapshots: exit %d\n%s", code, e.stderr.String())
+	}
+	if frames, _, _ := count(s); frames < 1 {
+		t.Errorf("stream after the snapshots: no frame\n%s", e.stderr.String())
+	}
+	engineJSON(t, cmd, eout)
+	if out, stderr, code := snapshot(t, dir); code != 6 || len(out) != 0 {
+		t.Errorf("after the engine: exit %d, %d bytes, want 6 and none\n%s", code, len(out), stderr)
+	}
+}
+
+// TestSnapshotAfterInterruptedReader kills a reader between its swap of the
+// ring's middle and anything after it, using fake_engine's interrupt-reader
+// mode. The next reader must get the frame the dead one took, not the one
+// before it.
+func TestSnapshotAfterInterruptedReader(t *testing.T) {
+	build(t)
+	dir, dylib := instance(t)
+	// Frame 1 now, frame 2 a second later, then still.
+	cmd, eout := engine(t, built.fakeEngine, dylib, 64, 48, 2, 1, false, 4000)
+	waitForRing(t, dir)
+	out, stderr, code := snapshot(t, dir, "-wait", "500")
+	if code != 0 {
+		t.Fatalf("first snapshot: exit %d\n%s", code, stderr)
+	}
+	if i := patternFrame(t, out, 64, 48, 2); i != 1 {
+		t.Fatalf("first snapshot: frame %d, want 1", i)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if h, _ := health(t, dir, 0); h.Frames >= 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the engine never published frame 2")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	ir, err := exec.Command(built.fakeEngine, dir, "interrupt-reader").CombinedOutput()
+	if err != nil || !strings.Contains(string(ir), `"swapped":true`) {
+		t.Fatalf("interrupt-reader: %v %s", err, ir)
+	}
+	out, stderr, code = snapshot(t, dir)
+	if code != 0 {
+		t.Fatalf("snapshot after the interrupted reader (%s): exit %d\n%s", strings.TrimSpace(string(ir)), code, stderr)
+	}
+	if i := patternFrame(t, out, 64, 48, 2); i != 2 {
+		t.Errorf("snapshot after the interrupted reader (%s): frame %d, want 2", strings.TrimSpace(string(ir)), i)
+	}
+	engineJSON(t, cmd, eout)
 }
