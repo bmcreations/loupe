@@ -270,6 +270,14 @@ type iosStream struct {
 
 	writeMu sync.Mutex
 
+	// touchMu guards the one finger the wire carries: hasTouch is set while
+	// it is down, and touchID is the viewer pointer that put it there. It is
+	// held across the send so a down, its moves and its up reach the
+	// instance in the order they were accepted.
+	touchMu  sync.Mutex
+	hasTouch bool
+	touchID  uint64
+
 	mu      sync.Mutex
 	meta    target.Meta
 	closed  bool
@@ -547,21 +555,36 @@ func (s *iosStream) deviceInfo(ctx context.Context) (wsReply, error) {
 }
 
 // Touch maps a viewer pointer onto touchDown/touchMove/touchUp. The wire
-// carries one touch, so extra pointers are ignored, and a cancel lifts.
+// carries one touch, so it follows the first pointer that goes down, by
+// whatever id the viewer gave it (the web viewer numbers pointers from 1),
+// and ignores every other pointer until that one lifts. A cancel lifts.
 func (s *iosStream) Touch(t target.Touch) error {
-	if t.PointerID != 0 {
-		return nil
-	}
 	var typ string
 	switch t.Action {
-	case target.TouchDown:
-		typ = "touchDown"
-	case target.TouchMove:
-		typ = "touchMove"
-	case target.TouchUp, target.TouchCancel:
-		typ = "touchUp"
+	case target.TouchDown, target.TouchMove, target.TouchUp, target.TouchCancel:
 	default:
 		return fmt.Errorf("limrun: unsupported touch action %d", t.Action)
+	}
+	s.touchMu.Lock()
+	defer s.touchMu.Unlock()
+	switch t.Action {
+	case target.TouchDown:
+		if s.hasTouch {
+			return nil // a second finger: multi-touch is not supported
+		}
+		s.hasTouch, s.touchID = true, t.PointerID
+		typ = "touchDown"
+	case target.TouchMove:
+		if !s.hasTouch || t.PointerID != s.touchID {
+			return nil
+		}
+		typ = "touchMove"
+	default: // TouchUp, TouchCancel
+		if !s.hasTouch || t.PointerID != s.touchID {
+			return nil
+		}
+		s.hasTouch = false
+		typ = "touchUp"
 	}
 	x, y := s.point(int(t.X), int(t.Y))
 	return s.performAsync(map[string]any{"type": typ, "x": x, "y": y})
