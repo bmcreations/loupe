@@ -70,11 +70,18 @@ func checkDoor(name string, src []byte) ([]string, error) {
 		case *ast.CallExpr:
 			called[n.Fun] = true
 			if i, ok := binArg[pkgFunc(n.Fun)]; ok && !mayRunSimcap && i < len(n.Args) {
-				lit, ok := n.Args[i].(*ast.BasicLit)
-				if !ok || lit.Kind != token.STRING {
-					flag(n, "%s runs a program named at run time", pkgFunc(n.Fun))
-				} else if strings.Contains(lit.Value, "simcap") {
-					flag(n, "%s runs simcap", pkgFunc(n.Fun))
+				// env runs the first argument past its flags and VAR=value pairs.
+				prog := true
+				for j, a := range n.Args[i:] {
+					lit, ok := a.(*ast.BasicLit)
+					if simcap := ok && strings.Contains(lit.Value, "simcap"); simcap || !ok || lit.Kind != token.STRING {
+						if simcap || prog {
+							flag(n, "%s runs simcap or a program named at run time", pkgFunc(n.Fun))
+						}
+						break
+					}
+					v, _ := strconv.Unquote(lit.Value)
+					prog = prog && (v == "env" || strings.HasSuffix(v, "/env") || j > 0 && (strings.Contains(v, "=") || strings.HasPrefix(v, "-")))
 				}
 			}
 		case *ast.SelectorExpr:
@@ -167,6 +174,9 @@ func TestSimctlDoorCatchesBypasses(t *testing.T) {
 		{"launch seam", "a.go", `func f(ctx context.Context) { simctlLaunch(ctx, nil, "launch") }`, 1},
 		{"raw builder", "a.go", `func f(ctx context.Context) { xcrunSimctl(ctx, "boot", "u").Run() }`, 1},
 		{"simcap literal", "a.go", `func f() { exec.Command("/x/simcap", "-caps").Run() }`, 1},
+		{"simcap through sh", "a.go", `func f() { exec.Command("sh", "-c", "simcap -caps").Run() }`, 1},
+		{"program in a var through env", "a.go", `func f(bin string) { exec.Command("/usr/bin/env", "A=1", bin).Run() }`, 1},
+		{"other program, var args", "a.go", `func f(p string) { exec.Command("plutil", p).Run() }`, 0},
 		{"program in a var", "a.go", `func f(bin string) { exec.Command(bin).Run() }`, 1},
 		{"program in a var, ctx", "a.go", `func f(ctx context.Context, bin string) { exec.CommandContext(ctx, bin).Run() }`, 1},
 		{"stream of a var", "a.go", `func f(ctx context.Context, bin string) { target.StartStream(ctx, "l", nil, bin) }`, 1},
@@ -210,26 +220,29 @@ var _ = []any{simctl, defaultSimctl, simLaunchctl, simctlLaunch, xcrunSimctl}
 func TestSimctlDoorWakeError(t *testing.T) {
 	dir := t.TempDir()
 	runs := filepath.Join(dir, "runs")
-	stub := "#!/bin/sh\necho \"$@\" >> " + runs + "\necho listed\n"
+	t.Setenv("DOOR_RUNS", runs)
+	stub := "#!/bin/sh\necho \"$@\" >> \"$DOOR_RUNS\"\necho listed\n"
 	if err := os.WriteFile(filepath.Join(dir, "xcrun"), []byte(stub), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", dir)
 	errWake := errors.New("wake failed")
+	var woke string
 	defer func(w func(context.Context, string) error) { wake = w }(wake)
-	wake = func(context.Context, string) error { return errWake }
+	wake = func(_ context.Context, udid string) error { woke = udid; return errWake }
 
 	ctx := context.Background()
 	guarded := map[string]func() error{
-		"simctlOn":       func() error { _, err := simctlOn(ctx, "u", "boot", "u"); return err },
-		"launchctlOn":    func() error { _, err := launchctlOn(ctx, "u", "list"); return err },
-		"simctlLaunchOn": func() error { _, err := simctlLaunchOn(ctx, "u", nil, "launch", "u", "b"); return err },
-		"simctlArgv":     func() error { _, err := simctlArgv(ctx, "u", "spawn", "u", "log"); return err },
-		"simctlCmd":      func() error { return simctlCmd(ctx, "u", "getenv", "u", "HOME").Run() },
+		"simctlOn":       func() error { _, err := simctlOn(ctx, "simctlOn", "boot", "u"); return err },
+		"launchctlOn":    func() error { _, err := launchctlOn(ctx, "launchctlOn", "list"); return err },
+		"simctlLaunchOn": func() error { _, err := simctlLaunchOn(ctx, "simctlLaunchOn", nil, "launch", "u", "b"); return err },
+		"simctlArgv":     func() error { _, err := simctlArgv(ctx, "simctlArgv", "spawn", "u", "log"); return err },
+		"simctlCmd":      func() error { return simctlCmd(ctx, "simctlCmd", "getenv", "u", "HOME").Run() },
 	}
 	for name, run := range guarded {
-		if err := run(); !errors.Is(err, errWake) {
-			t.Errorf("%s: got %v, want the wake error", name, err)
+		woke = ""
+		if err := run(); !errors.Is(err, errWake) || woke != name {
+			t.Errorf("%s: got %v waking %q, want the wake error waking %q", name, err, woke, name)
 		}
 	}
 	if _, err := os.Stat(runs); !os.IsNotExist(err) {
