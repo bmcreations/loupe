@@ -3,8 +3,10 @@
 package android
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log"
 	"os"
 	"strings"
 	"sync"
@@ -502,9 +504,151 @@ func TestApksimLoadCheck(t *testing.T) {
 	}
 }
 
-// shotOf is an engine screenshot that answers with fakePNG(spec).
+// shotOf is an engine screenshot that answers with fakePNG(spec). spec may be
+// a comma list, one per call, the last repeated.
 func shotOf(spec string) func(context.Context) ([]byte, error) {
-	return func(context.Context) ([]byte, error) { return fakePNG(spec), nil }
+	shot, _ := countedShot(spec)
+	return shot
+}
+
+// countedShot is shotOf that also reports how many times it was called.
+func countedShot(spec string) (func(context.Context) ([]byte, error), func() int) {
+	specs := strings.Split(spec, ",")
+	var mu sync.Mutex
+	n := 0
+	shot := func(context.Context) ([]byte, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		s := specs[min(n, len(specs)-1)]
+		n++
+		return fakePNG(s), nil
+	}
+	calls := func() int {
+		mu.Lock()
+		defer mu.Unlock()
+		return n
+	}
+	return shot, calls
+}
+
+// captureLog sends the log package's output to a buffer for the test.
+func captureLog(t *testing.T) *lockedBuffer {
+	t.Helper()
+	b := &lockedBuffer{}
+	old, flags := log.Writer(), log.Flags()
+	log.SetOutput(b)
+	log.SetFlags(0)
+	t.Cleanup(func() { log.SetOutput(old); log.SetFlags(flags) })
+	return b
+}
+
+type lockedBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (l *lockedBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *lockedBuffer) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
+}
+
+// The screen in these cases is black with a top band of 10 rows (5% of
+// 100x200) that changes colour between screenshots, as an animation or an
+// fps counter does. The ring's newest frame and the screenshot are read at
+// different moments, so a correct ring can differ from every screenshot in
+// that band.
+const (
+	movingScreen = "100x200:000000:10:ffffff,100x200:000000:10:ff0000,100x200:000000:10:ffffff"
+	stillScreen  = "100x200:000000"
+)
+
+func TestApksimRealFrameCheckMotion(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		snapshot string // LOUPE_APKSIM_FAKE_SNAPSHOT
+		shot     string
+		noVideo  string // a substring, "" for video still on
+		verified bool
+		logged   string // a substring of the log, "" for none wanted
+	}{
+		// Every difference is in the band that moved: nothing is decided.
+		{"moving screen", stillScreen, movingScreen, "", false, "the screen moved"},
+		// A wrong picture is wrong however much the band moves.
+		{"broken while moving", "100x200:00ff00", movingScreen, "differ", false, ""},
+		// Rows 10-19 differ and never moved: 5% unexplained.
+		{"differs beyond the moving band", "100x200:000000:20:ffffff", movingScreen, "differ", false, ""},
+		{"still corruption", "100x200:000000:10:ffffff", stillScreen, "differ", false, ""},
+		{"other size while moving", "100x150:000000", movingScreen, "100x150", false, ""},
+		{"match after motion", "100x200:000000,100x200:000000,100x200:000000:10:ffffff", movingScreen, "", true, "passed for pack /packs/1/apksim on attempt 3"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, v, cfg := newApksimVideoTest(t)
+			logs := captureLog(t)
+			t.Setenv("LOUPE_APKSIM_FAKE_SNAPSHOT", tc.snapshot)
+			if err := v.CheckFiles(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			shot, calls := countedShot(tc.shot)
+			v.realFrameCheck(context.Background(), cfg.Dir, cfg.PackDir, shot)
+			got := v.NoVideo(cfg.PackDir)
+			if tc.noVideo == "" && got != "" || tc.noVideo != "" && !strings.Contains(got, tc.noVideo) {
+				t.Errorf("NoVideo = %q, want %q", got, tc.noVideo)
+			}
+			if n := f.count("enc.log", "snapshot"); n != 3 {
+				t.Errorf("%d snapshots, want 3", n)
+			}
+			if n := calls(); n != 3 {
+				t.Errorf("%d screenshots, want 3", n)
+			}
+			v.mu.Lock()
+			verified := v.verified[cfg.PackDir]
+			v.mu.Unlock()
+			if verified != tc.verified {
+				t.Errorf("verified = %v, want %v", verified, tc.verified)
+			}
+			if tc.logged != "" && !strings.Contains(logs.String(), tc.logged) {
+				t.Errorf("log %q does not say %q", logs.String(), tc.logged)
+			}
+			if !tc.verified && strings.Contains(logs.String(), "passed") {
+				t.Errorf("log %q reports a pass without a match", logs.String())
+			}
+		})
+	}
+}
+
+// An inconclusive check leaves the pack unverified, so the next first frame
+// compares again, and a match then verifies it.
+func TestApksimRealFrameCheckInconclusiveIsRetried(t *testing.T) {
+	f, v, cfg := newApksimVideoTest(t)
+	logs := captureLog(t)
+	t.Setenv("LOUPE_APKSIM_FAKE_SNAPSHOT", stillScreen)
+	if err := v.CheckFiles(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	v.realFrameCheck(context.Background(), cfg.Dir, cfg.PackDir, shotOf(movingScreen))
+	if got := v.NoVideo(cfg.PackDir); got != "" {
+		t.Fatalf("NoVideo = %q after motion alone", got)
+	}
+	v.realFrameCheck(context.Background(), cfg.Dir, cfg.PackDir, shotOf(stillScreen))
+	if n := f.count("enc.log", "snapshot"); n != 4 {
+		t.Errorf("%d snapshots, want 3 then 1", n)
+	}
+	v.mu.Lock()
+	verified := v.verified[cfg.PackDir]
+	v.mu.Unlock()
+	if !verified {
+		t.Error("a match on the second check did not verify the pack")
+	}
+	if !strings.Contains(logs.String(), "passed for pack /packs/1/apksim on attempt 1") {
+		t.Errorf("log %q has no pass on attempt 1", logs.String())
+	}
 }
 
 func TestApksimRealFrameCheck(t *testing.T) {

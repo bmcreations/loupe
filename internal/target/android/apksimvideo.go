@@ -11,6 +11,7 @@ import (
 	"io"
 	"log"
 	"math"
+	"math/bits"
 	"net"
 	"os"
 	"os/exec"
@@ -495,50 +496,73 @@ func apksimSnapshot(ctx context.Context, enc, dir string, wait time.Duration) ([
 	return stdout.Bytes(), nil
 }
 
-// apksimSamePicture compares a ring frame with a screenshot, both PNG. It
-// reports whether they match and, when they do not, how they differ. An error
-// means a picture could not be read, which decides nothing.
-func apksimSamePicture(ring, shot []byte) (bool, string, error) {
-	a, err := png.Decode(bytes.NewReader(ring))
+// apksimPicture is a decoded PNG's RGB, 8 bits a channel, row by row.
+type apksimPicture struct {
+	w, h int
+	rgb  []byte
+}
+
+func apksimDecode(b []byte) (apksimPicture, error) {
+	img, err := png.Decode(bytes.NewReader(b))
 	if err != nil {
-		return false, "", fmt.Errorf("ring frame: %w", err)
+		return apksimPicture{}, err
 	}
-	b, err := png.Decode(bytes.NewReader(shot))
-	if err != nil {
-		return false, "", fmt.Errorf("screenshot: %w", err)
+	r := img.Bounds()
+	if r.Empty() {
+		return apksimPicture{}, errors.New("empty picture")
 	}
-	ab, bb := a.Bounds(), b.Bounds()
-	if ab.Dx() != bb.Dx() || ab.Dy() != bb.Dy() {
-		return false, fmt.Sprintf("ring frame is %dx%d, screenshot is %dx%d", ab.Dx(), ab.Dy(), bb.Dx(), bb.Dy()), nil
-	}
-	total := ab.Dx() * ab.Dy()
-	if total == 0 {
-		return false, "", errors.New("empty picture")
-	}
-	equal := 0
-	for y := 0; y < ab.Dy(); y++ {
-		for x := 0; x < ab.Dx(); x++ {
-			r1, g1, b1, _ := a.At(ab.Min.X+x, ab.Min.Y+y).RGBA()
-			r2, g2, b2, _ := b.At(bb.Min.X+x, bb.Min.Y+y).RGBA()
-			if r1>>8 == r2>>8 && g1>>8 == g2>>8 && b1>>8 == b2>>8 {
-				equal++
-			}
+	p := apksimPicture{w: r.Dx(), h: r.Dy(), rgb: make([]byte, 0, 3*r.Dx()*r.Dy())}
+	for y := r.Min.Y; y < r.Max.Y; y++ {
+		for x := r.Min.X; x < r.Max.X; x++ {
+			cr, cg, cb, _ := img.At(x, y).RGBA()
+			p.rgb = append(p.rgb, byte(cr>>8), byte(cg>>8), byte(cb>>8))
 		}
 	}
-	if float64(equal) >= apksimRealFrameMatch*float64(total) {
-		return true, "", nil
+	return p, nil
+}
+
+func (p apksimPicture) sameSize(q apksimPicture) bool { return p.w == q.w && p.h == q.h }
+
+// apksimMask is one bit per pixel.
+type apksimMask []uint64
+
+// apksimDiff marks the pixels where two pictures of the same size differ in
+// any of R, G or B, and counts them.
+func apksimDiff(a, b apksimPicture) (apksimMask, int) {
+	n := a.w * a.h
+	m := make(apksimMask, (n+63)/64)
+	count := 0
+	for i := 0; i < n; i++ {
+		j := 3 * i
+		if a.rgb[j] != b.rgb[j] || a.rgb[j+1] != b.rgb[j+1] || a.rgb[j+2] != b.rgb[j+2] {
+			m[i/64] |= 1 << (i % 64)
+			count++
+		}
 	}
-	return false, fmt.Sprintf("%.1f%% of pixels differ from the screenshot", 100*float64(total-equal)/float64(total)), nil
+	return m, count
+}
+
+// apksimMatches is the real-frame rule: at least apksimRealFrameMatch of
+// total pixels are equal, off being the ones that are not.
+func apksimMatches(off, total int) bool {
+	return float64(total-off) >= apksimRealFrameMatch*float64(total)
 }
 
 // realFrameCheck is the full real-frame check, run on the first frame after
 // the pack changes and before a stream holds the ring: the ring's newest
 // frame must match the engine's screenshot. shot takes that screenshot. A
-// match is remembered for the pack, for as long as loupe runs. Video turns
-// off for the pack only when every try compared two pictures and found them
-// different; a try that could not get or read a picture decides nothing, and
-// the next first frame tries again. It does nothing without a helper that
-// has -snapshot.
+// match is remembered for the pack, for as long as loupe runs. A try that
+// could not get or read a picture decides nothing, and the next first frame
+// tries again. It does nothing without a helper that has -snapshot.
+//
+// The ring frame and the screenshot are read at different moments, so on a
+// screen that animates a correct ring differs from every screenshot where the
+// screen moved. When every try compared and none matched, the screenshots the
+// tries took show where it moved: the pixels that are not the same in all of
+// them. A try whose pixels are equal or moved on at least apksimRealFrameMatch
+// of the picture could have been correct, and then the check decides nothing.
+// Video turns off for the pack only when no try could have been: a still
+// screen, a picture wrong beyond what moved, or a ring frame of another size.
 func (v *ApksimVideo) realFrameCheck(ctx context.Context, dir, packDir string, shot func(context.Context) ([]byte, error)) {
 	enc, _, caps := v.paths()
 	if enc == "" || packDir == "" || shot == nil || !caps["snapshot"] {
@@ -551,36 +575,87 @@ func (v *ApksimVideo) realFrameCheck(ctx context.Context, dir, packDir string, s
 		return
 	}
 	differ, last := 0, ""
+	var (
+		misses    []apksimMask  // each same-size try's differing pixels
+		prev      apksimPicture // the last screenshot read
+		moved     apksimMask    // pixels that differ between screenshots
+		resized   bool          // screenshots of different sizes: all moved
+		haveShots bool
+	)
 	for i := 0; i < apksimRealFrameTries && ctx.Err() == nil; i++ {
-		ring, err := apksimSnapshot(ctx, enc, dir, apksimSnapshotWait)
+		ringPNG, err := apksimSnapshot(ctx, enc, dir, apksimSnapshotWait)
 		if err != nil {
 			last = err.Error()
 			continue
 		}
-		screen, err := shot(ctx)
+		shotPNG, err := shot(ctx)
 		if err != nil {
 			last = "screenshot: " + err.Error()
 			continue
 		}
-		same, why, err := apksimSamePicture(ring, screen)
+		ring, err := apksimDecode(ringPNG)
+		if err != nil {
+			last = "ring frame: " + err.Error()
+			continue
+		}
+		screen, err := apksimDecode(shotPNG)
+		if err != nil {
+			last = "screenshot: " + err.Error()
+			continue
+		}
 		switch {
-		case err != nil:
-			last = err.Error()
-		case same:
+		case !haveShots:
+			moved, haveShots = make(apksimMask, (screen.w*screen.h+63)/64), true
+		case !screen.sameSize(prev):
+			resized = true
+		default:
+			d, _ := apksimDiff(prev, screen)
+			for k := range moved {
+				moved[k] |= d[k]
+			}
+		}
+		prev = screen
+		if !ring.sameSize(screen) {
+			differ++
+			last = fmt.Sprintf("ring frame is %dx%d, screenshot is %dx%d", ring.w, ring.h, screen.w, screen.h)
+			continue
+		}
+		d, off := apksimDiff(ring, screen)
+		total := ring.w * ring.h
+		if apksimMatches(off, total) {
 			v.mu.Lock()
 			v.verified[packDir] = true
 			v.mu.Unlock()
+			log.Printf("apksim: real frame check passed for pack %s on attempt %d of %d", packDir, i+1, apksimRealFrameTries)
 			return
-		default:
-			differ++
-			last = why
+		}
+		differ++
+		last = fmt.Sprintf("%.1f%% of pixels differ from the screenshot", 100*float64(off)/float64(total))
+		misses = append(misses, d)
+	}
+	if differ < apksimRealFrameTries {
+		if ctx.Err() == nil {
+			log.Printf("apksim: real frame check on %s decided nothing: %s", dir, last)
+		}
+		return
+	}
+	for _, d := range misses {
+		total := prev.w * prev.h
+		if resized || apksimMatches(apksimStill(d, moved), total) {
+			log.Printf("apksim: real frame check on %s decided nothing: the screen moved between screenshots, and a try differed only where it moved (%s)", dir, last)
+			return
 		}
 	}
-	if differ == apksimRealFrameTries {
-		v.MarkNoVideo(packDir, "real frame check: "+last)
-	} else if ctx.Err() == nil {
-		log.Printf("apksim: real frame check on %s decided nothing: %s", dir, last)
+	v.MarkNoVideo(packDir, "real frame check: "+last)
+}
+
+// apksimStill counts the pixels set in diff and not in moved.
+func apksimStill(diff, moved apksimMask) int {
+	n := 0
+	for k := range diff {
+		n += bits.OnesCount64(diff[k] &^ moved[k])
 	}
+	return n
 }
 
 // ApksimStreamConfig is what OpenApksimStream needs about one running
@@ -650,10 +725,13 @@ type apksimHelper struct {
 // up, then a failure. On no_frames it asks again, waiting apksimHealthWait,
 // while ctx lasts; if an app was in the foreground for a whole wait, the
 // frames check fails instead. A no_frames answer that shows apksimFormatRose
-// with an app in the foreground as it arrives fails the real-frame check at
-// once, without waiting for a whole wait. A ring that goes away after it was seen means the
-// engine stopped, and wraps ErrApksimNotRunning. A failure turns video off for the pack, and a
-// failure another check caches meanwhile ends the wait. producer_gone wraps
+// over the previous no_frames answer, with an app in the foreground as it
+// arrives, fails the real-frame check. The rise is checked on the next health
+// answer, which a published frame ends early and otherwise comes after the
+// same -wait; it needs no app in the foreground for the whole wait. A ring
+// that goes away after it was seen means the engine stopped, and wraps
+// ErrApksimNotRunning. A failure turns video off for the pack, and a failure
+// another check caches meanwhile ends the wait. producer_gone wraps
 // ErrApksimNotRunning.
 func (v *ApksimVideo) OpenApksimStream(ctx context.Context, cfg ApksimStreamConfig, opts target.Options) (*ApksimVideoStream, error) {
 	v.ensureChecked(ctx)
