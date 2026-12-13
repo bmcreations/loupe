@@ -51,6 +51,12 @@ type APKSimHost struct {
 	on bool
 	// adopted is true once this run of the setting has adopted engines.
 	adopted bool
+	// run counts the setting's changes to on, so a files check knows whether
+	// the run it started for is still the current one.
+	run uint64
+	// filesChecked is true once this run of the setting has checked the
+	// video helper files.
+	filesChecked bool
 	// stopping is closed when the stop the last change to off started has
 	// ended; nil when none is in flight.
 	stopping chan struct{}
@@ -103,6 +109,10 @@ func (s *Server) SetAPKSim(on bool) {
 	was := h.on
 	h.on = on
 	if on {
+		if !was {
+			h.run++
+			h.filesChecked = false
+		}
 		h.mu.Unlock()
 		if !was {
 			h.spawn(func() { s.syncAPKSim() })
@@ -144,6 +154,7 @@ func (s *Server) syncAPKSim() bool {
 	if h == nil {
 		return false
 	}
+	h.checkVideoFiles()
 	adopted := false
 	// Registered first, so it runs after the unlock below.
 	defer func() {
@@ -186,6 +197,28 @@ func (s *Server) syncAPKSim() bool {
 		}
 	}
 	return added
+}
+
+// checkVideoFiles runs the video helper files check once per run of the
+// setting, before syncAPKSim lists a row, so a missing or replaced helper
+// shows on every row without waiting for a boot. It runs without mu held: the
+// check can take 25 s, and turning the setting off must not wait on it.
+func (h *APKSimHost) checkVideoFiles() {
+	h.mu.Lock()
+	run, need := h.run, h.on && !h.filesChecked && h.offered()
+	h.mu.Unlock()
+	if !need {
+		return
+	}
+	_ = h.rt.Video().CheckFiles(h.ctx)
+	if h.ctx.Err() != nil {
+		return // cut short: check again next time
+	}
+	h.mu.Lock()
+	if h.run == run {
+		h.filesChecked = true
+	}
+	h.mu.Unlock()
 }
 
 // apksimOffered reports whether the apksim platform is offered now.

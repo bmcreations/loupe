@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -45,8 +47,11 @@ func newAPKSimHostEnv(t *testing.T, names ...string) *apksimHostEnv {
 	return e
 }
 
+// ids lists the apksim rows, sorted: the manager lists them in map order.
 func (e *apksimHostEnv) ids() []string {
-	return e.s.mgr.APKSimIDs()
+	ids := e.s.mgr.APKSimIDs()
+	slices.Sort(ids)
+	return ids
 }
 
 func deviceOptions(t *testing.T, s *Server) (int, DeviceOptionsResponse) {
@@ -309,5 +314,48 @@ func TestAPKSimAdoptionRunsTheHookAfterAdopting(t *testing.T) {
 				t.Errorf("hook ran %d times after a second sync, want 1", calls)
 			}
 		})
+	}
+}
+
+func apksimRowLimits(t *testing.T, e *apksimHostEnv) []string {
+	t.Helper()
+	ids := e.ids()
+	if len(ids) != 1 {
+		t.Fatalf("rows = %q, want one", ids)
+	}
+	tg, ok := e.s.mgr.Target(ids[0])
+	if !ok {
+		t.Fatalf("row %s does not resolve", ids[0])
+	}
+	return tg.(*android.APKSim).Limitations()
+}
+
+// The helper files are checked when the setting comes on, before the rows
+// list, so a missing helper shows as noVideo without a boot, and restoring it
+// clears noVideo at the next off and on.
+func TestAPKSimSettingChecksTheVideoFiles(t *testing.T) {
+	dir := t.TempDir()
+	enc := filepath.Join(dir, "loupe-apksim-enc")
+	capLib := filepath.Join(dir, "loupe-apksim-capture.dylib")
+	t.Setenv("LOUPE_APKSIM_ENC", enc)
+	t.Setenv("LOUPE_APKSIM_CAPTURE", capLib)
+	if err := os.WriteFile(capLib, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	e := newAPKSimHostEnv(t, "Pixel")
+
+	e.s.SetAPKSim(true)
+	if got := apksimRowLimits(t, e); !slices.Contains(got, android.LimitNoVideo) {
+		t.Fatalf("encoder missing: limitations = %q, want %s", got, android.LimitNoVideo)
+	}
+
+	script := "#!/bin/sh\ncase \"$1\" in -caps) printf 'health remove\\n' ;; esac\nexit 0\n"
+	if err := os.WriteFile(enc, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	e.s.SetAPKSim(false)
+	e.s.SetAPKSim(true)
+	if got := apksimRowLimits(t, e); slices.Contains(got, android.LimitNoVideo) {
+		t.Fatalf("encoder restored: limitations = %q, want no %s", got, android.LimitNoVideo)
 	}
 }
