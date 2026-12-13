@@ -847,6 +847,7 @@ anything reaches the device. It is recorded in the event trace as
 | 404 | `code: "notInstalled"`. |
 | 409 | Claimed by another agent, hands off, or held by a person. |
 | 422 | The package manager refused (a device-policy app, say). `code` is the `DELETE_FAILED_*` reason. |
+| 501 | The target is an apksim simulator, which has no uninstall. |
 
 ### `POST /api/media?target=<id>`
 
@@ -1081,9 +1082,8 @@ it claims one. Both are omitted on every other kind.
 | `noVideo` | Present only while a capability check has failed; screenshots and input still work |
 
 A call an apksim simulator cannot make answers 501: long press, pinch,
-rotate, terminate, open URL, clipboard, a key with modifiers, and a launch
-with a package but no activity. Uninstall answers 400 `unsupported`, as it does
-on every target that is not an adb device.
+rotate, terminate, open URL, clipboard, a key with modifiers, uninstall, and a
+launch with a package but no activity.
 
 ## Revyl cloud devices
 

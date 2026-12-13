@@ -1975,6 +1975,14 @@ func (s *Server) handleUninstall(w http.ResponseWriter, r *http.Request) {
 	// Each refusal no retry can change comes before arbitration, so a claim
 	// or a hold never hides it.
 	un, ok := t.(target.Uninstaller)
+	if !ok && t.Kind() == target.KindAPKSim {
+		// An apksim simulator is Android, so the 400 below would be wrong:
+		// it is a call this kind cannot make, 501 like long press.
+		writeJSON(w, http.StatusNotImplemented, ErrorResponse{
+			Error: fmt.Sprintf("target %q cannot uninstall an app: an apksim simulator has no uninstall", t.ID()),
+		})
+		return
+	}
 	if !ok {
 		writeJSON(w, http.StatusBadRequest, ErrorResponse{
 			Error: fmt.Sprintf("target %q cannot uninstall an app through loupe: Android only", t.ID()),

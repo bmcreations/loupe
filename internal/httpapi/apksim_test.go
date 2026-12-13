@@ -180,7 +180,7 @@ func TestAPKSimUnsupportedCallsAreRefusedBeforeABoot(t *testing.T) {
 		{"open URL", http.MethodPost, "/api/input", `{"action":"openURL","url":"https://example.com"}`, http.StatusNotImplemented},
 		{"modifier key", http.MethodPost, "/api/input", `{"action":"key","keycode":29,"modifiers":["ctrl"]}`, http.StatusNotImplemented},
 		{"clipboard", http.MethodGet, "/api/clipboard", "", http.StatusNotImplemented},
-		{"uninstall", http.MethodDelete, "/api/install", "", http.StatusBadRequest},
+		{"uninstall", http.MethodDelete, "/api/install", "", http.StatusNotImplemented},
 	}
 	for _, c := range cases {
 		path := c.path + "?target=apksim:pixel"
@@ -191,10 +191,6 @@ func TestAPKSimUnsupportedCallsAreRefusedBeforeABoot(t *testing.T) {
 		if w.Code != c.want || strings.Contains(w.Body.String(), "CLI was not found") {
 			t.Errorf("%s: status = %d %s; want %d without a boot", c.name, w.Code, w.Body, c.want)
 			continue
-		}
-		// A bare 400 could be any refusal; uninstall's says it is unsupported.
-		if c.want == http.StatusBadRequest && errCode(t, w) != ErrCodeUnsupported {
-			t.Errorf("%s: code = %q, want %q", c.name, errCode(t, w), ErrCodeUnsupported)
 		}
 	}
 }
