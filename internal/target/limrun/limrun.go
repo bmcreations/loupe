@@ -98,6 +98,8 @@ type Provider struct {
 	startTunnelFn func(ctx context.Context, env []string, instanceID string) (string, func() error, error)
 	dialIOSStream func(ctx context.Context, endpoint, token string) (IOSConn, error)
 	now           func() time.Time
+	// keepAliveEvery overrides the iOS headless keepAlive period; tests only.
+	keepAliveEvery time.Duration
 
 	mu           sync.Mutex
 	items        []*persistedItem
@@ -1225,6 +1227,8 @@ func (p *Provider) finishStartIOS(key, instanceID string, info limInstanceInfo) 
 		width:         w,
 		height:        h,
 		scale:         info.Scale,
+
+		keepAliveEvery: p.keepAliveEvery,
 	}
 
 	p.mu.Lock()
@@ -1262,9 +1266,11 @@ func (p *Provider) finishStartIOS(key, instanceID string, info limInstanceInfo) 
 		if p.unregister != nil {
 			p.unregister(tgt.ID(), "shutDown")
 		}
-		tgt.closeStream()
+		tgt.shutdown()
 		return
 	}
+	// Keep the instance alive for headless use (no viewer stream).
+	tgt.startKeepAlive()
 	p.record(map[string]any{"op": "active", "key": key, "platform": "ios", "target": tgt.ID(), "sessionId": instanceID})
 }
 
@@ -1586,7 +1592,7 @@ func (p *Provider) releaseClaimed(ctx context.Context, key string) error {
 		_ = tunnelClose()
 	}
 	if iosTgt != nil {
-		iosTgt.closeStream()
+		iosTgt.shutdown()
 	}
 	if targetID != "" && p.unregister != nil {
 		p.unregister(targetID, "shutDown")
@@ -1865,6 +1871,19 @@ func (p *Provider) StopAll(ctx context.Context) {
 	select {
 	case <-done:
 	case <-ctx.Done():
+	}
+
+	// Anything a release did not reach (an item already dropped from the
+	// table) still has a keepAlive loop to stop.
+	p.mu.Lock()
+	var left []*IOSTarget
+	for k, tgt := range p.iosTargets {
+		left = append(left, tgt)
+		delete(p.iosTargets, k)
+	}
+	p.mu.Unlock()
+	for _, tgt := range left {
+		tgt.shutdown()
 	}
 }
 

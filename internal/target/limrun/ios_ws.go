@@ -349,6 +349,13 @@ func (s *iosStream) Frames() <-chan target.Frame { return s.frames }
 
 func (s *iosStream) AcceptsInput() bool { return true }
 
+// ended reports whether the stream can no longer carry a request.
+func (s *iosStream) ended() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.dead || s.closed
+}
+
 func (s *iosStream) Err() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
