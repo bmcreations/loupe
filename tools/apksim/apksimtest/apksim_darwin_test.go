@@ -32,6 +32,7 @@ var built struct {
 	capture, enc           string
 	fakeEngine, realEngine string // realEngine is "" without an apksim pack
 	uidEngine              string // fakeEngine linked with test/fake_uid.c
+	ownerEngine            string // fakeEngine linked with test/fake_owner.c
 	realSDLDir             string
 }
 
@@ -109,9 +110,14 @@ func build(t *testing.T) {
 				filepath.Join(src, "fake_uid.c"), "-o", filepath.Join(dir, "libfake_uid.dylib")),
 			append(cf, filepath.Join(src, "fake_engine.c"), filepath.Join(dir, "libfake_uid.dylib"), "-Wl,-rpath,"+fakeLib,
 				"-o", filepath.Join(dir, "fake_engine_uid")),
+			append(cf, "-dynamiclib", "-install_name", filepath.Join(dir, "libfake_owner.dylib"),
+				filepath.Join(src, "fake_owner.c"), "-o", filepath.Join(dir, "libfake_owner.dylib")),
+			append(cf, filepath.Join(src, "fake_engine.c"), filepath.Join(dir, "libfake_owner.dylib"), "-Wl,-rpath,"+fakeLib,
+				"-o", filepath.Join(dir, "fake_engine_owner")),
 		}
 		built.fakeEngine = filepath.Join(dir, "fake_engine")
 		built.uidEngine = filepath.Join(dir, "fake_engine_uid")
+		built.ownerEngine = filepath.Join(dir, "fake_engine_owner")
 		if d := packSDLDir(); d != "" {
 			built.realSDLDir = d
 			built.realEngine = filepath.Join(dir, "fake_engine_real")
@@ -479,18 +485,31 @@ func TestDiagnostics(t *testing.T) {
 		}
 	})
 
-	// An engine whose process answers getuid itself: the directory is the
-	// user's and closed, and the dylib still turns capture off.
+	// An engine whose process answers getuid and geteuid itself, as
+	// apksim_engine does through the pack's libc_compat.dylib: the dylib
+	// checks the owner against the kernel's euid, so it still captures.
 	t.Run("another uid", func(t *testing.T) {
 		dir, dylib := withMarker(t)
 		r, _, lines := diagRun(t, built.uidEngine, dir, dylib, nil, 3, "")
+		if r.Ring != "ok" || r.FramesPublished != 3 || r.UpdatesFailed != 0 {
+			t.Errorf("ring %+v", r)
+		}
+		wantLine(t, lines, "dir: capture=on reason=none", "owner="+uid+" mode=700 euid=10000 uid=10000 kuid="+uid, "ring=/lapk-")
+		wantLine(t, lines, "frame: first published size=64x48 full=1")
+	})
+
+	// A directory whose owner is not the kernel's euid: capture stays off.
+	t.Run("another owner", func(t *testing.T) {
+		dir, dylib := withMarker(t)
+		r, _, lines := diagRun(t, built.ownerEngine, dir, dylib, nil, 3, "")
 		if r.Ring != "absent" || r.UpdatesFailed != 0 || r.Passthrough != 3 {
 			t.Errorf("ring %+v", r)
 		}
 		if h, code := health(t, dir, 0); h.State != "no_ring" || code != 4 {
 			t.Errorf("health %+v exit %d, want no_ring 4", h, code)
 		}
-		wantLine(t, lines, "dir: capture=off reason=owner", "owner="+uid+" mode=700 euid=10000 uid=10000")
+		owner := fmt.Sprint(os.Getuid() + 1)
+		wantLine(t, lines, "dir: capture=off reason=owner", "owner="+owner+" mode=700 euid="+uid+" uid="+uid+" kuid="+uid, "ring=none")
 	})
 
 	t.Run("environment", func(t *testing.T) {

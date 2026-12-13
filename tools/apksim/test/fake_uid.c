@@ -2,8 +2,9 @@
 // itself, through dyld's interposing: every image in the process, the capture
 // dylib included, then sees uid 10000, an Android app's, while the files stay
 // the real user's. fake_engine_uid links it, so the tests can check what the
-// capture dylib does and reports when the two disagree. Whether apksim_engine
-// does this is not known; its log only says it takes uid 10000.
+// capture dylib does and reports when the two disagree. apksim_engine does
+// this: the pack's libc_compat.dylib interposes getuid and geteuid the same
+// way, while the engine's kernel uids stay the user's.
 
 #include <unistd.h>
 

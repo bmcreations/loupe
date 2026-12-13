@@ -12,9 +12,12 @@
 // cannot be made, capture stops and the calls go straight through.
 //
 // The ring's directory is the one this dylib copy sits in. The producer
-// captures only when that directory is owned by its uid with no group or
-// other bits (loupe makes one 0700 directory per instance and copies the dylib
-// into it), so a dylib loaded from a shared build directory passes through.
+// captures only when that directory is owned by its effective uid with no
+// group or other bits (loupe makes one 0700 directory per instance and copies
+// the dylib into it), so a dylib loaded from a shared build directory passes
+// through. The effective uid is the kernel's, read with sysctl: apksim_engine
+// loads the pack's libc_compat.dylib, which interposes geteuid and getuid to
+// answer 10000, an Android app's uid, in every image of the process.
 //
 // Every reason capture stops is silent unless diagnostics are asked for, in
 // one of two ways, before the engine starts:
@@ -24,7 +27,8 @@
 //   LOUPE_APKSIM_DIAG=1 in the engine's environment: lines go to stderr
 //
 // The lines say what resolve found (the directory, its owner and mode, the
-// uids this process reports, capture on or off and why), the first textures
+// uids this process reports and the kernel's euid, capture on or off and
+// why), the first textures
 // created, the first update, each reason an update was not captured, and the
 // ring's creation or the call that failed. Each event is written once and a
 // process writes at most DIAG_MAX_LINES lines, so nothing grows per frame.
@@ -43,6 +47,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -162,6 +167,21 @@ static void diag_open(const char *dylib) {
     g_diag_fd = fd;
 }
 
+// kernel_euid reads this process's effective uid from the kernel's process
+// table. sysctl is not among the calls libc_compat.dylib interposes, so the
+// answer is the real one. It returns 0, or an errno when the kernel gave no
+// answer for this pid, and then capture stays off.
+static int kernel_euid(uid_t *out) {
+    struct kinfo_proc kp;
+    size_t len = sizeof kp;
+    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, (int)getpid()};
+    memset(&kp, 0, sizeof kp);
+    if (sysctl(mib, 4, &kp, &len, NULL, 0) != 0) return errno ? errno : EIO;
+    if (len != sizeof kp || kp.kp_proc.p_pid != getpid()) return ESRCH;
+    *out = kp.kp_eproc.e_ucred.cr_uid;
+    return 0;
+}
+
 // resolve finds Google's functions. A direct call would bind to the
 // definitions above, so it looks up a symbol this dylib only re-exports
 // (SDL_GetError) to learn which image is Google's, then asks that image.
@@ -207,6 +227,7 @@ static void resolve(void) {
     const char *why = NULL;
     char *dir = NULL;
     int err = 0;
+    uid_t kuid = (uid_t)-1;
     if (!realpath(self.dli_fname, path)) {
         why = "realpath";
         err = errno;
@@ -215,7 +236,9 @@ static void resolve(void) {
     } else if (stat(dir, &st) != 0) {
         why = "stat";
         err = errno;
-    } else if (st.st_uid != geteuid()) {
+    } else if ((err = kernel_euid(&kuid)) != 0) {
+        why = "kuid";
+    } else if (st.st_uid != kuid) {
         why = "owner";
     } else if ((st.st_mode & 077) != 0) {
         why = "mode";
@@ -228,9 +251,10 @@ static void resolve(void) {
         strcpy(g_dir, dir);
         lapk_shm_name(g_dir, g_name);
     }
-    diag("dir: capture=%s reason=%s errno=%d dir=%s owner=%u mode=%o euid=%u uid=%u ring=%s", why ? "off" : "on",
-         why ? why : "none", err, dir ? dir : "none", (unsigned)st.st_uid, (unsigned)(st.st_mode & 07777),
-         (unsigned)geteuid(), (unsigned)getuid(), why ? "none" : g_name);
+    diag("dir: capture=%s reason=%s errno=%d dir=%s owner=%u mode=%o euid=%u uid=%u kuid=%u ring=%s",
+         why ? "off" : "on", why ? why : "none", err, dir ? dir : "none", (unsigned)st.st_uid,
+         (unsigned)(st.st_mode & 07777), (unsigned)geteuid(), (unsigned)getuid(), (unsigned)kuid,
+         why ? "none" : g_name);
 }
 
 static void retire_ring(void) {
