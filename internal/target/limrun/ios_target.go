@@ -73,6 +73,15 @@ type IOSTarget struct {
 
 	// rtc tunes the WebRTC receiver; zero in production, set by tests.
 	rtc rtcSettings
+
+	// keepAliveEvery is the headless keepAlive period; zero means
+	// headlessKeepAliveEvery. Set before startKeepAlive.
+	keepAliveEvery time.Duration
+	kaMu           sync.Mutex
+	kaStarted      bool
+	kaStopped      bool
+	kaCancel       context.CancelFunc
+	kaDone         chan struct{}
 }
 
 var (
@@ -269,6 +278,100 @@ func (t *IOSTarget) forgetStream(s *iosStream) {
 		t.stream = nil
 	}
 	t.mu.Unlock()
+}
+
+// headlessKeepAliveEvery is how often an active target pings its instance with
+// no viewer attached. Limrun stops an iOS instance after three minutes without
+// activity, so a session driven only through /api/input, /api/ui and
+// /api/screenshot would otherwise be reclaimed under the agent.
+const headlessKeepAliveEvery = 20 * time.Second
+
+// startKeepAlive begins pinging the instance over a control connection of its
+// own, whether or not a viewer stream is open. It is idempotent, does nothing
+// after shutdown, and ends only through shutdown.
+func (t *IOSTarget) startKeepAlive() {
+	t.kaMu.Lock()
+	defer t.kaMu.Unlock()
+	if t.kaStarted || t.kaStopped {
+		return
+	}
+	t.kaStarted = true
+	ctx, cancel := context.WithCancel(context.Background())
+	t.kaCancel = cancel
+	t.kaDone = make(chan struct{})
+	every := t.keepAliveEvery
+	if every <= 0 {
+		every = headlessKeepAliveEvery
+	}
+	go t.keepAliveLoop(ctx, every, t.kaDone)
+}
+
+// shutdown ends everything the target runs on its own: the headless keepAlive
+// loop and any open stream. It must not be called with the provider lock held,
+// since it waits (bounded) for the loop to exit.
+func (t *IOSTarget) shutdown() {
+	t.kaMu.Lock()
+	t.kaStopped = true
+	cancel, done := t.kaCancel, t.kaDone
+	t.kaMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	t.closeStream()
+	if done != nil {
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+		}
+	}
+}
+
+func (t *IOSTarget) keepAliveLoop(ctx context.Context, every time.Duration, done chan<- struct{}) {
+	defer close(done)
+	var s *iosStream
+	defer func() {
+		if s != nil {
+			_ = s.Close()
+		}
+	}()
+	tick := time.NewTicker(every)
+	defer tick.Stop()
+	failing := false
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+		}
+		err := func() error {
+			if s != nil && s.ended() {
+				_ = s.Close()
+				s = nil
+			}
+			if s == nil {
+				dctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+				defer cancel()
+				conn, err := t.dialConn(dctx)
+				if err != nil {
+					return err
+				}
+				s = newStream(conn, t, target.Meta{}, t.token, t.now, true)
+			}
+			if err := s.write(newReqID(), "keepAlive", nil); err != nil {
+				_ = s.Close()
+				s = nil
+				return err
+			}
+			return nil
+		}()
+		if err != nil && !failing && ctx.Err() == nil && t.trace != nil {
+			t.trace(map[string]any{
+				"kind": "cloud", "provider": "limrun", "op": "ios-keepalive-error",
+				"err": scrubToken(err.Error(), t.token),
+			})
+		}
+		failing = err != nil
+	}
 }
 
 func (t *IOSTarget) closeStream() {
