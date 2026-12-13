@@ -31,7 +31,7 @@ Common refusals on routes that change a device:
 | 409 | `claimLapsed` | The caller's own claim ran out (no call for 10 minutes) and nobody has claimed since. Claim again. |
 | 409 | `handsOff` | The target is marked off limits. No retry time. |
 | 409 | `interrupted` | A person sent an interrupt flag the agent has not read ([flags.md](flags.md)). |
-| 503 | `claimLockBusy` | `POST` or `DELETE /api/claims`, or the holder's boot: another loupe server on the Mac held the claims lock for 5 seconds. Nothing changed. Has a `Retry-After` header. Retry. |
+| 503 | `claimLockBusy` | `POST` or `DELETE /api/claims`, the holder's boot, or a shutdown, reset or delete: another loupe server on the Mac held the claims lock for 5 seconds. Nothing changed. Has a `Retry-After` header. Retry. |
 | 503 | none | A tree read (`/api/ui`, `match`, `expect`, `scroll`) on a simulator found no app in front for 3 seconds: an app is still launching or SpringBoard is restarting. `Retry-After: 2`. Retry. |
 
 ## Routes
@@ -1030,7 +1030,7 @@ Other errors:
 
 | Status | `code` | Meaning |
 |---|---|---|
-| 409 | `busy` | A shutdown or delete of that target is already running. |
+| 409 | `busy` | A shutdown or delete of that target is already running, through this or another loupe server on the Mac, or a claim on the target was made and released again while this one began. Try again. |
 | 409 | `recording` | A recording is in progress (response has its `id`). It is never ended as a side effect. |
 | 400 | | `wait` is not a duration or is out of range. |
 | 502 | | The boot, stop or delete failed. |
@@ -1795,21 +1795,34 @@ agent sessions off one device. It is a lease:
 | `DELETE /api/claims?target=` | Releases it. Someone else's needs `?force=1`, which is what the picker's Release sends. Works on a target that is no longer listed; `DELETE /api/devices` releases the device's claim itself. |
 | `GET /api/claims` | Lists claims. |
 
-A new claim on a target that is being shut down or deleted answers 409
-`code: "busy"`, with or without `wait`, and holds nothing: claim it again once
-that has ended. If another loupe server holds the claims lock at that moment,
-loupe cannot give the claim back: the answer is the same, and the claim stays
-listed until its holder releases it or lets it lapse. Claiming again while the
-shutdown still runs is refused again and gives the claim back; claiming again
-after it has ended keeps the claim. This covers `POST /api/devices/shutdown`,
-`DELETE /api/devices`, the idle shutdown and the stop of an emulator stuck
-offline (see `docs/targets.md`), for as long as each runs. The holder renewing its
-own claim is answered as usual, but only once its claim has been answered: two
-claims from one session that arrive together during a shutdown are both 409
-`busy`, since the second would otherwise be told it holds a claim the first is
-about to give back. Only the server doing the shutdown refuses: a
-claim taken through another loupe server in that time is granted, and the
-emulator stops under it.
+A new claim on a target that is being shut down, reset or deleted through any
+loupe server on the Mac answers 409 `code: "busy"`, with or without `wait`, and
+holds nothing: claim it again once that has ended. This covers
+`POST /api/devices/shutdown`, `POST /api/devices/reset`, `DELETE /api/devices`,
+the idle shutdown and the stop of an emulator stuck offline (see
+`docs/targets.md`), for as long as each runs. The server doing the stop writes
+it to `claims.json` before it stops anything, so every server refuses the same
+claims, and refuses to open a new stream of the device. The holder renewing
+its own claim is answered as usual. Agents already waiting in line keep their
+place and are granted the claim when the stop ends; a delete answers 404 to
+every agent waiting on the device, whichever server it is waiting through.
+
+A stop does not start on a target someone else holds. A shutdown, reset or
+delete from an agent that does not hold the claim answers 409 `claimedBy`,
+whichever server the claim was made through, and the idle shutdown and the
+offline stop leave a claimed emulator running. When the claims lock is busy
+before the stop starts, a shutdown, reset or delete answers 503 `claimLockBusy`
+with nothing changed, and the automatic stops wait for their next check. A
+shutdown, reset or delete that takes more than 60 seconds to end the device's
+sessions answers 409 `busy` with the device left running (viewers have already
+been disconnected), since another server may have claimed it in the meantime;
+one that ends them in time renews the reservation to a fresh 60 seconds. If the
+claims lock is busy at that renewal, the stop still goes on when at least 50
+seconds remain on the saved reservation, and otherwise answers 503
+`claimLockBusy` with the device left running; a failed write to `claims.json`
+with less than 50 seconds saved answers 409 `busy` the same way. A server that
+dies during a stop leaves the target refused for at most 60 seconds, and other
+servers drop the entry sooner once that server's process has exited.
 
 A claim as any of these show it, and as `/api/targets` and a `claimedBy` 409
 show it, carries `idleMs` and `leaseExpiresAt`: the earliest the lease lapses
@@ -1869,13 +1882,14 @@ until the 10-minute lease runs out from the holder's last saved call. Claims
 are kept out of `handsoff.json`, which holds only what the person marked.
 
 A server changes `claims.json` with a lock beside it (`claims.json.lock`)
-held. A claim, a release or the holder's boot waits up to 5 seconds for
-another server to let go, which only a server stopped mid-change makes it do,
-and then answers 503 `code: "claimLockBusy"` with nothing changed, so two
-servers never give one device to two agents. While it waits, that server's
-other claim checks, input refusals and `GET /api/claims` among them, wait
-with it. Reads on other servers do not wait for the lock, and a renewal that
-cannot get it at once is saved on a later call. When the cache directory
+held. A claim, a release, the holder's boot, a shutdown, a reset or a delete
+waits up to 5 seconds for another server to let go, which only a server
+stopped mid-change makes it do, and then answers 503 `code: "claimLockBusy"`
+with nothing changed, so two servers never give one device to two agents.
+While it waits, that server's other claim checks, input refusals and
+`GET /api/claims` among them, wait with it. Reads on other servers do not
+wait for the lock, and a renewal that cannot get it at once is saved on a
+later call. When the cache directory
 cannot be written, claims still work, kept in that server's memory as they
 were before claims were shared, and other servers do not see them.
 
@@ -1913,8 +1927,8 @@ same session takes the first one's place, and the first answers 409
 | 200, the claim | The target was free, or the holder's claim ended. |
 | 409 `claimedBy` | The wait ran out, or a newer wait from the session replaced it. `claim` is the holder, with `claim.waiters`. |
 | 409 `handsOff` | The target is marked hands off, before or during the wait. |
-| 409 `busy` | The claim came up while the target was being shut down or deleted, or a renewal lost a race with the holder's own release. Claim again once that has ended. Nothing is held, unless the claims lock was busy (see Claims). |
-| 404 | The device was deleted or shut down during the wait. |
+| 409 `busy` | The target was being shut down or deleted, through this or another loupe server, when the wait began. Claim again once that has ended. Nothing is held. |
+| 404 | The device was deleted during the wait (through this or another loupe server). A shutdown keeps the line, and the claim is granted once it ends. |
 | 503, `Retry-After` | The server is shutting down. Wait again once it is back. |
 | 400 | No session, a bad `wait`, or a target on another loupe server: claim that through its own server. |
 

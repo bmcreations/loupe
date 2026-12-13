@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -682,14 +683,19 @@ type fakeProc struct {
 
 // claimingFixture is the unready fixture behind a Server, so a claim can come
 // in through the route while the watchdog works. The Manager reads claims
-// from the Server's book, as it does in the running server.
+// from the Server's book and reserves its stops there, as it does in the
+// running server.
 func claimingFixture(t *testing.T) (*unreadyFixture, *Server) {
 	t.Helper()
 	f := newUnreadyFixture(t)
 	s := &Server{mgr: f.m, claims: newClaimBook(nil)}
-	f.m.SetClaimed(s.claims.held)
+	wireBook(f.m, s.claims)
 	return f, s
 }
+
+// wireBook hands m the book's claims and stop reservations through the same
+// useClaims NewServer calls.
+func wireBook(m *Manager, b *claimBook) { m.useClaims(b) }
 
 // pastTheLimit runs the watchdog twice: once to start the clock and once
 // past unreadyStopAfter.
@@ -728,6 +734,9 @@ func TestAClaimMadeWhileTheWatchdogStopsAnEmulatorIsRefused(t *testing.T) {
 			if heldDuring || s.claims.held(id) {
 				t.Fatal("the refused claim was left in the book")
 			}
+			if s.claims.isStopping(id) {
+				t.Fatal("the reservation outlived the stop")
+			}
 			f.idle(t)
 			// The refusal says to claim again, and that works once the stop has ended.
 			claimedTo(t, claimReq(s, http.MethodPost, "target="+id+wait, "", who), "s1")
@@ -735,8 +744,8 @@ func TestAClaimMadeWhileTheWatchdogStopsAnEmulatorIsRefused(t *testing.T) {
 	}
 }
 
-// The probe comes before the last read of the claims. A claim made during it
-// must not end as a 200 and a stop both.
+// The probe runs after the reservation is made. A claim made during it must
+// not end as a 200 and a stop both.
 func TestAClaimMadeWhileTheWatchdogProbesNeverGetsBothA200AndAStop(t *testing.T) {
 	f, s := claimingFixture(t)
 	id := f.e.ID()
@@ -764,306 +773,132 @@ func TestAClaimMadeWhileTheWatchdogProbesNeverGetsBothA200AndAStop(t *testing.T)
 	f.idle(t)
 }
 
-// Only a new claim is refused. The holder that asked for the shutdown, or
-// holds the target while loupe deletes it, renews its claim as before.
+// A claim that came first refuses an automatic stop. A reservation refuses a
+// new claim, with or without ?wait=, and leaves nothing in the book; the
+// holder that asked for the shutdown renews its claim as before.
 func TestAReservedTargetRefusesANewClaimAndRenewsAHeldOne(t *testing.T) {
 	s, _ := claimServer(t)
 	a, b := as("a", "sa"), as("b", "sb")
 	claimedTo(t, claimReq(s, http.MethodPost, "target=dev1", "", a), "sa")
-	for _, id := range []string{"dev1", "dev2"} {
-		if !s.lifeBegin(id) {
-			t.Fatalf("lifeBegin(%s)", id)
-		}
+	if _, err := s.claims.reserveStop("dev1", stopOpts); !errors.Is(err, errTargetClaimed) {
+		t.Fatalf("an automatic stop of a claimed target: err %v, want errTargetClaimed", err)
+	}
+	keep, err := s.claims.reserveStop("dev1", stopReserveOpts{callerKey: callerKey("a", "sa")})
+	if err != nil {
+		t.Fatalf("the holder's own shutdown: %v", err)
+	}
+	defer keep()
+	end, err := s.claims.reserveStop("dev2", stopOpts)
+	if err != nil {
+		t.Fatalf("a stop of an unclaimed target: %v", err)
 	}
 
 	claimedTo(t, claimReq(s, http.MethodPost, "target=dev1", "", a), "sa")
 	claimedTo(t, answer(t, waitReq(t.Context(), s, "target=dev1&wait=1m", a)), "sa")
 
-	rec := claimReq(s, http.MethodPost, "target=dev2", "", b)
-	if e := decodeErr(t, rec); rec.Code != http.StatusConflict || e.Code != ErrCodeBusy || e.Claim != nil {
-		t.Fatalf("new claim on a reserved target = %d %s, want 409 %s with no holder", rec.Code, rec.Body.String(), ErrCodeBusy)
+	for _, q := range []string{"target=dev2", "target=dev2&wait=1m"} {
+		rec := claimReq(s, http.MethodPost, q, "", b)
+		if e := decodeErr(t, rec); rec.Code != http.StatusConflict || e.Code != ErrCodeBusy || e.Claim != nil {
+			t.Fatalf("%s on a reserved target = %d %s, want 409 %s with no holder", q, rec.Code, rec.Body.String(), ErrCodeBusy)
+		}
 	}
-	if s.claims.held("dev2") {
-		t.Fatal("the refused claim was left in the book")
+	if s.claims.held("dev2") || len(lineOf(s, "dev2")) != 0 {
+		t.Fatal("a refused claim left a claim or a place in line")
 	}
 	if !s.claims.held("dev1") {
 		t.Fatal("the holder's claim on dev1 ended")
 	}
 
-	s.mgr.lifeEnd("dev2")
+	end()
+	end() // a second release is a no-op
 	claimedTo(t, claimReq(s, http.MethodPost, "target=dev2", "", b), "sb")
 }
 
-// Two calls from one session arrive during a shutdown. The first has taken
-// the claim and not yet been checked against the reservation, so the second
-// is not renewing something its caller holds: it is answered busy too, and
-// neither is left holding the claim.
-func TestASecondClaimFromTheSameSessionDuringAShutdownIsRefusedToo(t *testing.T) {
-	s, _ := claimServer(t)
-	a := as("a", "sa")
-	if !s.lifeBegin("dev1") {
-		t.Fatal("lifeBegin")
+// lineOf is the line for id by session, read from the book: GET /api/claims
+// shows a line only beside a claim.
+func lineOf(s *Server, id string) []string {
+	s.claims.mu.Lock()
+	defer s.claims.mu.Unlock()
+	var out []string
+	for _, w := range s.claims.waiters(id) {
+		out = append(out, w.Session)
 	}
-	// The first call's take, before its claimTaken has run.
-	first, holder, err := s.claims.take("dev1", "a", "sa", "")
-	if err != nil || holder != nil || !first.fresh {
-		t.Fatalf("first take = %+v %v %v", first, holder, err)
-	}
-
-	rec := claimReq(s, http.MethodPost, "target=dev1", "", a)
-	if e := decodeErr(t, rec); rec.Code != http.StatusConflict || e.Code != ErrCodeBusy {
-		t.Fatalf("second claim = %d %s, want 409 %s", rec.Code, rec.Body.String(), ErrCodeBusy)
-	}
-
-	// The first call's own answer is the same, whichever came first.
-	w := httptest.NewRecorder()
-	s.claimTaken(w, httptest.NewRequest(http.MethodPost, "/api/claims?target=dev1", nil), "dev1", first)
-	if e := decodeErr(t, w); w.Code != http.StatusConflict || e.Code != ErrCodeBusy {
-		t.Fatalf("first claim = %d %s, want 409 %s", w.Code, w.Body.String(), ErrCodeBusy)
-	}
-	if s.claims.held("dev1") {
-		t.Fatal("a refused claim was left in the book")
-	}
+	return out
 }
 
-// The ordering that left a caller with a 200 and no claim: two calls from one
-// session are both fresh (the second renewed a claim the first had not yet
-// checked), the first is checked during a shutdown, the shutdown ends, and only
-// then is the second checked. The first's refusal gives back only the claim its
-// own take made, and the second took that over, so the claim stands for the
-// second to check. It passes, and the answer matches the book.
-func TestASecondFreshClaimCheckedAfterTheShutdownEndedIsNotAnsweredWithNoClaim(t *testing.T) {
-	s, _ := claimServer(t)
-	if !s.lifeBegin("dev1") {
-		t.Fatal("lifeBegin")
-	}
-	first, _, err := s.claims.take("dev1", "a", "sa", "")
-	if err != nil || first == nil || !first.fresh {
-		t.Fatalf("first take = %+v %v", first, err)
-	}
-	// The second take lands on the first's unchecked claim: fresh too.
-	second, _, err := s.claims.take("dev1", "a", "sa", "")
-	if err != nil || second == nil || !second.fresh {
-		t.Fatalf("second take = %+v %v, want fresh", second, err)
-	}
-
-	// The first call is checked during the shutdown and is refused.
-	w := httptest.NewRecorder()
-	s.claimTaken(w, httptest.NewRequest(http.MethodPost, "/api/claims?target=dev1", nil), "dev1", first)
-	if e := decodeErr(t, w); w.Code != http.StatusConflict || e.Code != ErrCodeBusy {
-		t.Fatalf("first claim = %d %s, want 409 %s", w.Code, w.Body.String(), ErrCodeBusy)
-	}
-
-	// The shutdown ends before the second call is checked.
-	s.mgr.lifeEnd("dev1")
-	w = httptest.NewRecorder()
-	s.claimTaken(w, httptest.NewRequest(http.MethodPost, "/api/claims?target=dev1", nil), "dev1", second)
-	claimedTo(t, w, "sa")
-	if !s.claims.held("dev1") {
-		t.Fatalf("second claim answered 200 %s but the book holds no claim", w.Body.String())
-	}
-	// A renewal passes now that the claim is settled.
-	claimedTo(t, claimReq(s, http.MethodPost, "target=dev1", "", as("a", "sa")), "sa")
-}
-
-// The ordering behind a 200 for a claim the book no longer holds. Two calls
-// from one session are both fresh (the second renewed a claim the first had
-// not yet checked). The first reads that a shutdown is running and is about to
-// give the claim back; before it does, the shutdown ends and the second is
-// checked, passes, and is answered 200. The first's give-back must then leave
-// the claim alone: it releases the claim its own take made, which the second
-// took over.
-func TestAnUndoneClaimDoesNotReleaseALaterCallsSettledClaim(t *testing.T) {
-	s, _ := claimServer(t)
-	first, _, err := s.claims.take("dev1", "a", "sa", "")
-	if err != nil || first == nil || !first.fresh {
-		t.Fatalf("first take = %+v %v", first, err)
-	}
-	second, _, err := s.claims.take("dev1", "a", "sa", "")
-	if err != nil || second == nil || !second.fresh {
-		t.Fatalf("second take = %+v %v, want fresh", second, err)
-	}
-
-	// No shutdown is running when the second is checked: it settles and is
-	// answered 200.
-	w := httptest.NewRecorder()
-	s.claimTaken(w, httptest.NewRequest(http.MethodPost, "/api/claims?target=dev1", nil), "dev1", second)
-	claimedTo(t, w, "sa")
-
-	// The first had read the shutdown before it ended. Its give-back runs now.
-	w = httptest.NewRecorder()
-	s.claimUndone(w, httptest.NewRequest(http.MethodPost, "/api/claims?target=dev1", nil), "dev1", first)
-	if e := decodeErr(t, w); w.Code != http.StatusConflict || e.Code != ErrCodeBusy {
-		t.Fatalf("first claim = %d %s, want 409 %s", w.Code, w.Body.String(), ErrCodeBusy)
-	}
-	if !s.claims.held("dev1") {
-		t.Fatal("the first call's give-back released the claim the second call was answered 200 for")
-	}
-	// The caller's next call is a plain renewal of the claim it holds.
-	claimedTo(t, claimReq(s, http.MethodPost, "target=dev1", "", as("a", "sa")), "sa")
-}
-
-// A plain renewal that loses its claim to the holder's own release was not
-// caught in a shutdown or delete, and its 409 must not say it was.
-func TestARenewalThatRacesTheHoldersReleaseDoesNotBlameAShutdown(t *testing.T) {
-	s, _ := claimServer(t)
-	a := as("a", "sa")
-	claimedTo(t, claimReq(s, http.MethodPost, "target=dev1", "", a), "sa")
-
-	// The renewal's take, before its claimTaken has run.
-	got, holder, err := s.claims.take("dev1", "a", "sa", "")
-	if err != nil || holder != nil || got == nil || got.fresh {
-		t.Fatalf("renewal take = %+v %v %v, want a plain renewal", got, holder, err)
-	}
-	if rec := claimReq(s, http.MethodDelete, "target=dev1", "", a); rec.Code != http.StatusNoContent {
-		t.Fatalf("release = %d %s", rec.Code, rec.Body.String())
-	}
-
-	w := httptest.NewRecorder()
-	s.claimTaken(w, httptest.NewRequest(http.MethodPost, "/api/claims?target=dev1", nil), "dev1", got)
-	e := decodeErr(t, w)
-	if w.Code != http.StatusConflict || e.Code != ErrCodeBusy {
-		t.Fatalf("renewal = %d %s, want 409 %s", w.Code, w.Body.String(), ErrCodeBusy)
-	}
-	for _, blamed := range []string{"shut down", "deleted"} {
-		if strings.Contains(e.Error, blamed) {
-			t.Errorf("error %q names a %q that did not happen", e.Error, blamed)
-		}
-	}
-	if !strings.Contains(e.Error, "released") {
-		t.Errorf("error %q does not say the claim was released", e.Error)
-	}
-	if s.claims.held("dev1") {
-		t.Fatal("a refused renewal left a claim in the book")
-	}
-}
-
-// With no shutdown running, the second call is answered as before, and once
-// the claim has been checked a renewal during a shutdown still passes.
-func TestASecondClaimFromTheSameSessionOutsideAShutdownIsGranted(t *testing.T) {
-	s, _ := claimServer(t)
-	a := as("a", "sa")
-	first, _, err := s.claims.take("dev1", "a", "sa", "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	claimedTo(t, claimReq(s, http.MethodPost, "target=dev1", "", a), "sa")
-	// The first call's answer settles it too.
-	w := httptest.NewRecorder()
-	s.claimTaken(w, httptest.NewRequest(http.MethodPost, "/api/claims?target=dev1", nil), "dev1", first)
-	claimedTo(t, w, "sa")
-
-	if !s.lifeBegin("dev1") {
-		t.Fatal("lifeBegin")
-	}
-	claimedTo(t, claimReq(s, http.MethodPost, "target=dev1", "", a), "sa")
-}
-
-// A waiter is granted the claim inside the book, where the Manager cannot be
-// asked. Its answer goes through the same check.
-func TestAWaiterGrantedAReservedTargetIsRefused(t *testing.T) {
+// A waiter already in line when a stop begins keeps its place. The holder's
+// release during the stop grants it nothing, and it gets the claim once the
+// stop ends.
+func TestAWaiterInLineIsGrantedOnlyOnceTheStopEnds(t *testing.T) {
 	fastWaitTick(t)
 	s, _ := claimServer(t)
-	claimReq(s, http.MethodPost, "target=dev1", "", as("a", "sa"))
+	claimedTo(t, claimReq(s, http.MethodPost, "target=dev1", "", as("a", "sa")), "sa")
 	b := waitReq(t.Context(), s, "target=dev1&wait=1m", as("b", "sb"))
 	inLine(t, s, "dev1", "sb")
-	if !s.lifeBegin("dev1") {
-		t.Fatal("lifeBegin")
+	end, err := s.claims.reserveStop("dev1", stopReserveOpts{callerKey: callerKey("a", "sa")})
+	if err != nil {
+		t.Fatalf("the holder's shutdown: %v", err)
 	}
 
-	claimReq(s, http.MethodDelete, "target=dev1", "", as("a", "sa"))
-	rec := answer(t, b)
-	if rec.Code != http.StatusConflict || decodeErr(t, rec).Code != ErrCodeBusy {
-		t.Fatalf("granted wait on a reserved target = %d %s, want 409 %s", rec.Code, rec.Body.String(), ErrCodeBusy)
+	if rec := claimReq(s, http.MethodDelete, "target=dev1", "", as("a", "sa")); rec.Code != http.StatusNoContent {
+		t.Fatalf("release = %d %s", rec.Code, rec.Body.String())
+	}
+	notAnswered(t, b)
+	if s.claims.held("dev1") {
+		t.Fatal("the waiter was granted the claim during the stop")
+	}
+	if got := lineOf(s, "dev1"); len(got) != 1 || got[0] != "sb" {
+		t.Fatalf("line during the stop = %v, want [sb]", got)
+	}
+
+	end()
+	claimedTo(t, answer(t, b), "sb")
+}
+
+// A delete on the server the waiter waits through ends the wait with a 404,
+// not a claim on the deleted target.
+func TestAWaiterInLineDuringADeleteIsToldItWasDeleted(t *testing.T) {
+	fastWaitTick(t)
+	s, _ := claimServer(t)
+	claimedTo(t, claimReq(s, http.MethodPost, "target=dev1", "", as("a", "sa")), "sa")
+	b := waitReq(t.Context(), s, "target=dev1&wait=1m", as("b", "sb"))
+	inLine(t, s, "dev1", "sb")
+	end, err := s.claims.reserveStop("dev1", stopReserveOpts{allowClaimed: true})
+	if err != nil {
+		t.Fatalf("a person's delete: %v", err)
+	}
+	s.claims.drop("dev1", "deleted")
+	end()
+	if rec := answer(t, b); rec.Code != http.StatusNotFound {
+		t.Fatalf("wait on a deleted target = %d %s, want 404", rec.Code, rec.Body.String())
 	}
 	if s.claims.held("dev1") {
-		t.Fatal("the refused claim was left in the book")
-	}
-	if got := waitersOf(s, "dev1"); len(got) != 0 {
-		t.Fatalf("still in line: %v", got)
+		t.Fatal("the deleted target was granted to its waiter")
 	}
 }
 
-// A refusal gives the claim back, which needs the claims lock. When another
-// server holds the lock past the wait, the claim stays in the book, and the
-// caller's next try is a renewal as far as the book knows. It is still
-// refused, and given back, while the target is reserved.
-func TestARefusedClaimThatCouldNotBeGivenBackIsRefusedOnTheNextTry(t *testing.T) {
-	shortLockWait(t, 200*time.Millisecond)
+// An automatic stop that cannot reach the claims file does not run: it
+// cannot tell whether a claim through another server landed. The next pass
+// stops the emulator once the file is free.
+func TestTheWatchdogSkipsAStopWhileTheClaimsLockIsHeld(t *testing.T) {
+	f := newUnreadyFixture(t)
 	book, _, _, dir := twoServers(t)
-	m := NewManager(target.Options{})
-	m.Register(&fakeAgentTarget{id: "dev1", screenW: 1080, screenH: 2400})
-	s := &Server{mgr: m, claims: book}
-	a := as("a", "sa")
-	if !s.lifeBegin("dev1") {
-		t.Fatal("lifeBegin")
-	}
-
-	// The route's two halves, with the lock taken by another server between
-	// them.
-	got, holder, err := s.claims.take("dev1", "a", "sa", "")
-	if got == nil || holder != nil || err != nil {
-		t.Fatalf("take: got %+v holder %+v err %v", got, holder, err)
-	}
+	wireBook(f.m, book)
 	unlock := holdClaimLock(t, filepath.Join(dir, "cache", "claims.json"))
-	rec := httptest.NewRecorder()
-	s.claimTaken(rec, httptest.NewRequest(http.MethodPost, "/api/claims?target=dev1", nil), "dev1", got)
-	if rec.Code != http.StatusConflict || decodeErr(t, rec).Code != ErrCodeBusy {
-		t.Fatalf("claim on a reserved target = %d %s, want 409 %s", rec.Code, rec.Body.String(), ErrCodeBusy)
+	t0 := time.Now()
+	f.m.checkUnready(t.Context(), t0)
+	f.m.checkUnready(t.Context(), t0.Add(unreadyStopAfter+time.Second))
+	if f.stops.Load() != 0 {
+		t.Fatalf("stops = %d with the claims lock held, want 0", f.stops.Load())
 	}
-	if !s.claims.held("dev1") {
-		t.Fatal("the claim was given back with the lock held; this test needs it left in the book")
-	}
+	f.idle(t)
+
 	unlock()
-
-	rec = claimReq(s, http.MethodPost, "target=dev1", "", a)
-	if rec.Code != http.StatusConflict || decodeErr(t, rec).Code != ErrCodeBusy {
-		t.Fatalf("the next try on a reserved target = %d %s, want 409 %s", rec.Code, rec.Body.String(), ErrCodeBusy)
+	f.m.checkUnready(t.Context(), t0.Add(unreadyStopAfter+2*time.Second))
+	if f.stops.Load() != 1 {
+		t.Fatalf("stops = %d once the lock was free, want 1", f.stops.Load())
 	}
-	if s.claims.held("dev1") {
-		t.Fatal("the claim refused twice was left in the book")
-	}
-
-	s.mgr.lifeEnd("dev1")
-	claimedTo(t, claimReq(s, http.MethodPost, "target=dev1", "", a), "sa")
-	// Nothing is left over: the holder's renewal passes during a later
-	// reservation, as any holder's does.
-	if !s.lifeBegin("dev1") {
-		t.Fatal("lifeBegin again")
-	}
-	claimedTo(t, claimReq(s, http.MethodPost, "target=dev1", "", a), "sa")
-}
-
-// The same, when the caller does not try again until the reservation has
-// ended: the claim it was refused is its own, and it passes.
-func TestARefusedClaimThatCouldNotBeGivenBackPassesOnceTheReservationEnds(t *testing.T) {
-	shortLockWait(t, 200*time.Millisecond)
-	book, _, _, dir := twoServers(t)
-	m := NewManager(target.Options{})
-	m.Register(&fakeAgentTarget{id: "dev1", screenW: 1080, screenH: 2400})
-	s := &Server{mgr: m, claims: book}
-	if !s.lifeBegin("dev1") {
-		t.Fatal("lifeBegin")
-	}
-	got, _, err := s.claims.take("dev1", "a", "sa", "")
-	if got == nil || err != nil {
-		t.Fatalf("take: got %+v err %v", got, err)
-	}
-	unlock := holdClaimLock(t, filepath.Join(dir, "cache", "claims.json"))
-	rec := httptest.NewRecorder()
-	s.claimTaken(rec, httptest.NewRequest(http.MethodPost, "/api/claims?target=dev1", nil), "dev1", got)
-	if rec.Code != http.StatusConflict {
-		t.Fatalf("claim on a reserved target = %d %s, want 409", rec.Code, rec.Body.String())
-	}
-	unlock()
-	s.mgr.lifeEnd("dev1")
-	claimedTo(t, claimReq(s, http.MethodPost, "target=dev1", "", as("a", "sa")), "sa")
-	// The check was owed once. The holder's renewal during a later
-	// reservation passes, as any holder's does.
-	if !s.lifeBegin("dev1") {
-		t.Fatal("lifeBegin again")
-	}
-	claimedTo(t, claimReq(s, http.MethodPost, "target=dev1", "", as("a", "sa")), "sa")
+	f.idle(t)
 }
 
 type fakeSignal struct {

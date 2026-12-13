@@ -30,6 +30,36 @@ func (m *Manager) SetClaimed(f func(id string) bool) {
 	m.claimed = f
 }
 
+// useClaims wires the Manager to the claims book every server on the machine
+// shares: a claim holds an emulator off the idle clock, an automatic stop
+// reserves its target in the book, and an open is refused while any server
+// stops the target.
+func (m *Manager) useClaims(b *claimBook) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.claimed = b.held
+	m.stopReserver = func(id string) (func(), error) { return b.reserveStop(id, stopOpts) }
+	m.stopping = b.isStopping
+}
+
+// reserveStop reserves id for an automatic stop, or reports false when it
+// may not stop it now: a claim holds it, another stop runs, or the claims
+// lock is busy. The next pass tries again. With no reserver set it reserves
+// nothing and goes ahead. Called without mu held.
+func (m *Manager) reserveStop(id string) (release func(), ok bool) {
+	m.mu.Lock()
+	f := m.stopReserver
+	m.mu.Unlock()
+	if f == nil {
+		return func() {}, true
+	}
+	release, err := f(id)
+	if err != nil {
+		return nil, false
+	}
+	return release, true
+}
+
 // WakeEmulator resumes the emulator behind id if it is paused and restarts
 // its idle clock. It does nothing for any other target.
 func (m *Manager) WakeEmulator(ctx context.Context, id string) {
@@ -144,6 +174,11 @@ func (m *Manager) pauseIdle(ctx context.Context) {
 		if !headless[e.AVD()] {
 			continue
 		}
+		// A claim taken since the candidates were picked, here or through
+		// another server, holds the emulator awake.
+		if m.isClaimed(e.ID()) {
+			continue
+		}
 		// PauseIfIdle checks again under the lock a wake takes, so a call
 		// that arrived since the check above is not paused under.
 		_, _ = e.PauseIfIdle(pctx, pause)
@@ -168,8 +203,20 @@ func (m *Manager) stopIdle(ctx context.Context, e *android.Emulator, idle time.D
 	if !ok {
 		return
 	}
-	defer m.lifeEnd(id)
-	defer m.ClearEnded(id, armed)
+	// The reservation reads the claims under the lock a claim is taken
+	// under, so a claim through any server either lands first and stops
+	// this, or is refused until the stop ends.
+	unreserve, ok := m.reserveStop(id)
+	if !ok {
+		m.ClearEnded(id, armed)
+		m.lifeEnd(id)
+		return
+	}
+	defer func() {
+		m.ClearEnded(id, armed)
+		m.lifeEnd(id)
+		unreserve()
+	}()
 	sctx, cancel := context.WithTimeout(ctx, deviceLifeTimeout)
 	defer cancel()
 	// StopIfIdle checks again under the lock a wake takes.

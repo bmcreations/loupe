@@ -106,12 +106,14 @@ func (b *claimBook) prune(id string) {
 
 // grantWaiters gives each free target with a waiter to the first in line
 // still waiting, and reports whether it granted any. A hands-off target goes
-// to nobody. Called with mu held and the files locked, from update.
+// to nobody, and one a server is stopping (reserveStop) to nobody until the
+// stop ends: its waiters keep their places. Called with mu held and the files
+// locked, from update.
 func (b *claimBook) grantWaiters() bool {
 	granted := false
 	for id := range b.queues {
 		b.prune(id)
-		if b.claims[id] != nil || b.handsOff[id] {
+		if b.claims[id] != nil || b.handsOff[id] || b.stoppingNow(id) {
 			continue
 		}
 		line := b.queues[id]
@@ -121,7 +123,7 @@ func (b *claimBook) grantWaiters() bool {
 		}
 		q := line[i]
 		now := b.now()
-		c := &claim{agent: q.agent, session: q.session, link: q.link, since: now, seen: now, via: b.self, provisional: true, token: b.newToken()}
+		c := &claim{agent: q.agent, session: q.session, link: q.link, since: now, seen: now, via: b.self}
 		b.claims[id] = c
 		delete(b.lapsed, lapseKey{id, c.key()})
 		b.queues[id] = slices.Delete(line, i, i+1)
@@ -130,9 +132,7 @@ func (b *claimBook) grantWaiters() bool {
 		}
 		b.trace(map[string]any{"action": "claimGranted", "target": id, "agent": q.agent, "session": q.session, "waitedMs": now.Sub(q.since).Milliseconds(), "after": b.freed[id]})
 		delete(b.freed, id)
-		got := b.info(id, c)
-		got.fresh = true
-		q.done <- waitEnd{got: got}
+		q.done <- waitEnd{got: b.info(id, c)}
 		granted = true
 	}
 	return granted
@@ -149,6 +149,28 @@ func (b *claimBook) endWaits(id, reason string) {
 		}
 	}
 	delete(b.queues, id)
+}
+
+// endWaitsBefore ends every wait for id that started at or before at with
+// reason, leaving any newer wait in place. Called with mu held.
+func (b *claimBook) endWaitsBefore(id string, at time.Time, reason string) {
+	now := b.now()
+	line := slices.DeleteFunc(b.queues[id], func(q *queued) bool {
+		if q.since.After(at) {
+			return false
+		}
+		if q.gone.IsZero() {
+			q.done <- waitEnd{reason: reason}
+			q.gone = now
+			b.trace(map[string]any{"action": "claimWaitEnded", "target": id, "agent": q.agent, "session": q.session, "reason": reason, "waitedMs": now.Sub(q.since).Milliseconds()})
+		}
+		return true
+	})
+	if len(line) == 0 {
+		delete(b.queues, id)
+		return
+	}
+	b.queues[id] = line
 }
 
 // EndClaimWaits ends every wait, for a server shutting down: http.Server's

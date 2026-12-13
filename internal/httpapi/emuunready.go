@@ -115,9 +115,22 @@ func (m *Manager) stopUnready(ctx context.Context, e *android.Emulator, r androi
 	if !ok {
 		return
 	}
-	defer m.lifeEnd(id)
-	defer m.ClearEnded(id, armed)
-	// A claim may have landed between the check and the guard.
+	// The reservation reads the claims under the lock a claim is taken
+	// under: a claim through any server either landed first and refuses
+	// this, or is refused (409 busy) until the stop ends.
+	unreserve, ok := m.reserveStop(id)
+	if !ok {
+		m.ClearEnded(id, armed)
+		m.lifeEnd(id)
+		return
+	}
+	defer func() {
+		m.ClearEnded(id, armed)
+		m.lifeEnd(id)
+		unreserve()
+	}()
+	// Without a reserver, a claim may have landed between the check and the
+	// guard.
 	if m.isClaimed(id) {
 		return
 	}

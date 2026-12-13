@@ -50,6 +50,18 @@ type Manager struct {
 	// claimed reports whether a target has a live claim. Nil means none do.
 	// A claimed emulator is never paused or shut down by the idle clock.
 	claimed func(id string) bool
+	// stopReserver reserves a target for a stop in the claims book every
+	// server on the machine reads, so no claim is granted on it until the
+	// returned release runs; see claimBook.reserveStop. Nil reserves nothing,
+	// for a Manager with no claims. Called without mu held: the book's lock
+	// comes after the Manager's, never before.
+	stopReserver func(id string) (release func(), err error)
+	// stopping reports whether a server on the machine, this one included,
+	// holds a stop reservation on a target (claimBook.isStopping). Acquire
+	// refuses to open one: another server's shutdown or delete arms no guard
+	// in this Manager's shutAt. Nil means none is. Called without mu held,
+	// since the book may wait on another server's claims lock.
+	stopping func(id string) bool
 	// rescanAVDs re-reads the AVD directory and registers any AVD not yet a
 	// target, so one made by avdmanager or Android Studio appears without a
 	// restart. Nil means no rescan. rescanAt throttles a lookup's rescan and
@@ -1071,6 +1083,23 @@ func (m *Manager) AllStats() []map[string]any {
 func (m *Manager) Acquire(ctx context.Context, targetID string) (*session.Session, error) {
 	m.mu.Lock()
 	targetID = m.canonical(targetID)
+	if stopping := m.stopping; stopping != nil {
+		if t, ok := m.targets[targetID]; ok {
+			label := t.Label()
+			m.mu.Unlock()
+			// A shutdown or delete through another server on the machine arms
+			// no guard here, only its reservation in the claims file. Refused
+			// before reusing a live session or cancelling its reaper, so no
+			// viewer or recording joins a stream about to go, nor boots the
+			// target under the stop. Asked with m.mu released: the book can
+			// wait on another server's claims lock.
+			if stopping(targetID) {
+				return nil, &refusedError{label, "shutDown"}
+			}
+			m.mu.Lock()
+			targetID = m.canonical(targetID)
+		}
+	}
 
 	// A pending teardown means a viewer left moments ago. Cancel it: this is
 	// the page-refresh case, and reusing the live session makes the reload
