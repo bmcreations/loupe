@@ -3,7 +3,6 @@ package ios
 import (
 	"context"
 	"fmt"
-	"os/exec"
 	"strings"
 
 	"github.com/bmcreations/loupe/internal/target"
@@ -12,7 +11,7 @@ import (
 // AddMedia goes through `simctl addmedia`, which puts photos and videos in
 // the simulator's Photos library. It needs the simulator booted.
 func (s *Simulator) AddMedia(ctx context.Context, path, name string, kind target.MediaKind) error {
-	out, err := exec.CommandContext(ctx, "xcrun", "simctl", "addmedia", s.UDID(), path).CombinedOutput()
+	out, err := simctlCmd(ctx, s.UDID(), "addmedia", s.UDID(), path).CombinedOutput()
 	if err != nil {
 		msg := strings.TrimSpace(string(out))
 		if msg == "" {

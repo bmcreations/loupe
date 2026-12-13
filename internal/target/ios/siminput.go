@@ -895,11 +895,11 @@ func (s *Simulator) Screenshot(ctx context.Context) ([]byte, error) {
 	}
 	defer os.RemoveAll(dir)
 	path := filepath.Join(dir, "shot.png")
-	args := []string{"simctl", "io", s.UDID(), "screenshot", "--type=png"}
+	args := []string{"io", s.UDID(), "screenshot", "--type=png"}
 	if id := s.litDisplay(ctx); id > 0 {
 		args = append(args, fmt.Sprintf("--display=%d", id))
 	}
-	if out, err := exec.CommandContext(ctx, "xcrun", append(args, path)...).CombinedOutput(); err != nil {
+	if out, err := simctlCmd(ctx, s.UDID(), append(args, path)...).CombinedOutput(); err != nil {
 		return nil, fmt.Errorf("simctl screenshot: %v: %s", err, strings.TrimSpace(string(out)))
 	}
 	raw, err := os.ReadFile(path)
@@ -924,7 +924,7 @@ const hubFlag = "com.apple.coredevice.dtuhidd.active"
 var ErrHubHoldsInput = errors.New("Device Hub holds this simulator's buttons and keyboard")
 
 func (s *Simulator) hubActive(ctx context.Context) (bool, error) {
-	out, err := simctl(ctx, "spawn", s.UDID(), "notifyutil", "-g", hubFlag)
+	out, err := simctlOn(ctx, s.UDID(), "spawn", s.UDID(), "notifyutil", "-g", hubFlag)
 	if err != nil {
 		return false, fmt.Errorf("read %s: %v: %s", hubFlag, err, strings.TrimSpace(string(out)))
 	}
@@ -1024,11 +1024,11 @@ func (s *Simulator) Reclaim(ctx context.Context) error {
 	app := s.frontApp(ctx)
 	springboard := s.springBoardPid(ctx)
 	for _, args := range [][]string{
-		{"simctl", "spawn", udid, "notifyutil", "-s", hubFlag, "0"},
-		{"simctl", "spawn", udid, "launchctl", "kickstart", "-k", "system/com.apple.backboardd"},
+		{"spawn", udid, "notifyutil", "-s", hubFlag, "0"},
+		{"spawn", udid, "launchctl", "kickstart", "-k", "system/com.apple.backboardd"},
 	} {
-		if out, err := exec.CommandContext(ctx, "xcrun", args...).CombinedOutput(); err != nil {
-			return fmt.Errorf("%s: %v: %s", strings.Join(args[3:], " "), err, strings.TrimSpace(string(out)))
+		if out, err := simctlCmd(ctx, udid, args...).CombinedOutput(); err != nil {
+			return fmt.Errorf("%s: %v: %s", strings.Join(args[2:], " "), err, strings.TrimSpace(string(out)))
 		}
 	}
 	// The input process's HID client belonged to the backboardd that just
@@ -1043,7 +1043,7 @@ func (s *Simulator) Reclaim(ctx context.Context) error {
 		return err
 	}
 	if app != "" {
-		if out, err := exec.CommandContext(ctx, "xcrun", "simctl", "launch", udid, app).CombinedOutput(); err != nil {
+		if out, err := simctlCmd(ctx, udid, "launch", udid, app).CombinedOutput(); err != nil {
 			return fmt.Errorf("reopen %s: %v: %s", app, err, strings.TrimSpace(string(out)))
 		}
 	}
@@ -1059,7 +1059,7 @@ func (s *Simulator) frontApp(ctx context.Context) string {
 	if err != nil {
 		return ""
 	}
-	out, err := exec.CommandContext(ctx, "xcrun", "simctl", "spawn", s.UDID(), "launchctl", "list").Output()
+	out, err := simctlCmd(ctx, s.UDID(), "spawn", s.UDID(), "launchctl", "list").Output()
 	if err != nil {
 		return ""
 	}
@@ -1088,7 +1088,7 @@ func appForPid(list, pid string) string {
 }
 
 func (s *Simulator) springBoardPid(ctx context.Context) string {
-	out, err := exec.CommandContext(ctx, "xcrun", "simctl", "spawn", s.UDID(), "launchctl", "list").Output()
+	out, err := simctlCmd(ctx, s.UDID(), "spawn", s.UDID(), "launchctl", "list").Output()
 	if err != nil {
 		return ""
 	}

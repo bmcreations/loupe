@@ -208,7 +208,7 @@ func (s *Simulator) cameraLaunch(ctx context.Context, bundle string) (handled bo
 	if err != nil {
 		return true, nil, err
 	}
-	cmd := exec.CommandContext(ctx, "xcrun", "simctl", "launch", "--terminate-running-process", s.UDID(), bundle)
+	cmd := simctlCmd(ctx, s.UDID(), "launch", "--terminate-running-process", s.UDID(), bundle)
 	cmd.Env = append(os.Environ(),
 		"SIMCTL_CHILD_DYLD_INSERT_LIBRARIES="+lib,
 		"SIMCTL_CHILD_LOUPE_CAMERA_FILE="+file,

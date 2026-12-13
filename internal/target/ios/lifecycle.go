@@ -3,21 +3,13 @@ package ios
 import (
 	"context"
 	"fmt"
-	"os/exec"
 	"strings"
-)
-
-var (
-	defaultSimctl = func(ctx context.Context, args ...string) ([]byte, error) {
-		return exec.CommandContext(ctx, "xcrun", append([]string{"simctl"}, args...)...).CombinedOutput()
-	}
-	simctl = defaultSimctl
 )
 
 // Stop shuts the simulator down. One already shut down is done.
 func (s *Simulator) Stop(ctx context.Context) error {
 	udid := s.UDID()
-	if out, err := simctl(ctx, "shutdown", udid); err != nil &&
+	if out, err := simctlOn(ctx, udid, "shutdown", udid); err != nil &&
 		!strings.Contains(string(out), "current state: Shutdown") {
 		return fmt.Errorf("simctl shutdown: %v: %s", err, strings.TrimSpace(string(out)))
 	}
@@ -37,7 +29,7 @@ func (s *Simulator) Delete(ctx context.Context) error {
 	if err := s.Stop(ctx); err != nil {
 		return err
 	}
-	if out, err := simctl(ctx, "delete", s.UDID()); err != nil {
+	if out, err := simctlOn(ctx, s.UDID(), "delete", s.UDID()); err != nil {
 		return fmt.Errorf("simctl delete: %v: %s", err, strings.TrimSpace(string(out)))
 	}
 	return nil

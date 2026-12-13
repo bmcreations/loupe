@@ -50,7 +50,7 @@ func (s *Simulator) grantPaste(ctx context.Context, bundle string) error {
 	if err != nil {
 		return err
 	}
-	out, err := exec.CommandContext(ctx, "xcrun", "simctl", "getenv", s.UDID(), "HOME").Output()
+	out, err := simctlCmd(ctx, s.UDID(), "getenv", s.UDID(), "HOME").Output()
 	if err != nil {
 		return fmt.Errorf("simulator home: %w", err)
 	}

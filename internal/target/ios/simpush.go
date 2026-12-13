@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"os/exec"
 	"strings"
 
 	"github.com/bmcreations/loupe/internal/target"
@@ -52,11 +51,11 @@ func (s *Simulator) Push(ctx context.Context, bundle string, payload []byte) err
 
 // simctlPush and simctlAppContainer are vars so tests do not run simctl.
 var simctlPush = func(ctx context.Context, udid, bundle string, payload []byte) ([]byte, error) {
-	cmd := exec.CommandContext(ctx, "xcrun", "simctl", "push", udid, bundle, "-")
+	cmd := simctlCmd(ctx, udid, "push", udid, bundle, "-")
 	cmd.Stdin = bytes.NewReader(payload)
 	return cmd.CombinedOutput()
 }
 
 var simctlAppContainer = func(ctx context.Context, udid, bundle string) error {
-	return exec.CommandContext(ctx, "xcrun", "simctl", "get_app_container", udid, bundle).Run()
+	return simctlCmd(ctx, udid, "get_app_container", udid, bundle).Run()
 }

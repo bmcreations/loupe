@@ -66,13 +66,13 @@ var simDisplayFields = []simDisplayField{
 			return nil
 		},
 		write: func(ctx context.Context, udid string, v any) error {
-			return simctlRun(ctx, "ui", udid, "content_size", v.(string))
+			return simctlRun(ctx, udid, "ui", udid, "content_size", v.(string))
 		},
 		restore: func(ctx context.Context, udid, raw string) error {
 			if !slices.Contains(simContentSizes, raw) {
 				return fmt.Errorf("contentSize was %q, which simctl can't set", raw)
 			}
-			return simctlRun(ctx, "ui", udid, "content_size", raw)
+			return simctlRun(ctx, udid, "ui", udid, "content_size", raw)
 		},
 	},
 	{
@@ -81,13 +81,13 @@ var simDisplayFields = []simDisplayField{
 		parse:    func(raw string) (any, bool) { return raw == "dark", raw == "dark" || raw == "light" },
 		validate: validateSimBool,
 		write: func(ctx context.Context, udid string, v any) error {
-			return simctlRun(ctx, "ui", udid, "appearance", simAppearance(v.(bool)))
+			return simctlRun(ctx, udid, "ui", udid, "appearance", simAppearance(v.(bool)))
 		},
 		restore: func(ctx context.Context, udid, raw string) error {
 			if raw != "dark" && raw != "light" {
 				return fmt.Errorf("appearance was %q, which simctl can't set", raw)
 			}
-			return simctlRun(ctx, "ui", udid, "appearance", raw)
+			return simctlRun(ctx, udid, "ui", udid, "appearance", raw)
 		},
 	},
 	{
@@ -138,7 +138,7 @@ func simAppearance(dark bool) string {
 // simUIRead runs `simctl ui <udid> <option>` and returns the last line it
 // printed, which is the value.
 func simUIRead(ctx context.Context, udid, option string) (string, error) {
-	out, err := simctl(ctx, "ui", udid, option)
+	out, err := simctlOn(ctx, udid, "ui", udid, option)
 	if err != nil {
 		return "", fmt.Errorf("simctl ui %s: %v: %s", option, err, strings.TrimSpace(string(out)))
 	}
@@ -146,8 +146,8 @@ func simUIRead(ctx context.Context, udid, option string) (string, error) {
 	return strings.TrimSpace(lines[len(lines)-1]), nil
 }
 
-func simctlRun(ctx context.Context, args ...string) error {
-	out, err := simctl(ctx, args...)
+func simctlRun(ctx context.Context, udid string, args ...string) error {
+	out, err := simctlOn(ctx, udid, args...)
 	if err != nil {
 		return fmt.Errorf("simctl %s: %v: %s", args[0], err, strings.TrimSpace(string(out)))
 	}
@@ -158,7 +158,7 @@ func simctlRun(ctx context.Context, args ...string) error {
 // override and "" when it has none. `simctl status_bar list` prints a
 // two-line header, then one line per overridden field.
 func simStatusBarRead(ctx context.Context, udid string) (string, error) {
-	out, err := simctl(ctx, "status_bar", udid, "list")
+	out, err := simctlOn(ctx, udid, "status_bar", udid, "list")
 	if err != nil {
 		return "", fmt.Errorf("simctl status_bar list: %v: %s", err, strings.TrimSpace(string(out)))
 	}
@@ -174,9 +174,9 @@ func simStatusBarRead(ctx context.Context, udid string) (string, error) {
 
 func simStatusBarWrite(ctx context.Context, udid string, pinned bool) error {
 	if !pinned {
-		return simctlRun(ctx, "status_bar", udid, "clear")
+		return simctlRun(ctx, udid, "status_bar", udid, "clear")
 	}
-	return simctlRun(ctx, append([]string{"status_bar", udid, "override"}, simPinnedStatusBar...)...)
+	return simctlRun(ctx, udid, append([]string{"status_bar", udid, "override"}, simPinnedStatusBar...)...)
 }
 
 // displaySettings reads each display setting. A read simctl refuses, or a

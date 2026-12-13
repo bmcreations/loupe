@@ -63,7 +63,7 @@ func (s *Simulator) probeState(ctx context.Context) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, simProbeTimeout)
 	defer cancel()
 	udid := s.UDID()
-	out, err := simctl(ctx, "list", "-j", "devices", udid)
+	out, err := simctlListSeam(ctx, "-j", "devices", udid)
 	if err != nil {
 		return "", fmt.Errorf("simctl list: %v", err)
 	}

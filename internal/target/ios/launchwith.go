@@ -3,8 +3,6 @@ package ios
 import (
 	"context"
 	"fmt"
-	"os"
-	"os/exec"
 	"slices"
 	"sort"
 	"strings"
@@ -19,14 +17,6 @@ import (
 // running app to the front, and it would not load what the extension asked
 // for. The camera shim rides along when an image is staged, its
 // DYLD_INSERT_LIBRARIES joined with the extensions' rather than replaced.
-
-// simctlLaunch runs `xcrun simctl` with env added to loupe's own. A var so
-// tests can stand in for simctl.
-var simctlLaunch = func(ctx context.Context, env []string, args ...string) ([]byte, error) {
-	cmd := exec.CommandContext(ctx, "xcrun", append([]string{"simctl"}, args...)...)
-	cmd.Env = append(os.Environ(), env...)
-	return cmd.CombinedOutput()
-}
 
 // LaunchFacts implements target.LaunchInjector.
 func (s *Simulator) LaunchFacts(ctx context.Context) (target.LaunchFacts, error) {
@@ -64,7 +54,7 @@ func (s *Simulator) LaunchWith(ctx context.Context, bundle, activity string, ext
 	}
 	running := pidForApp(list, bundle) > 0
 	began := time.Now()
-	out, err := simctlLaunch(ctx, env, "launch", "--terminate-running-process", s.UDID(), bundle)
+	out, err := simctlLaunchOn(ctx, s.UDID(), env, "launch", "--terminate-running-process", s.UDID(), bundle)
 	if err != nil {
 		return nil, s.launchFailed(ctx, bundle, out, err, began)
 	}
