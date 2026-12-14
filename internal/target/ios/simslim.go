@@ -463,6 +463,9 @@ func slimHonoured(ctx context.Context, udid string, wanted []string) (int, error
 	return n, nil
 }
 
+// slimReadback is slimHonoured, a var so tests can answer the read back.
+var slimReadback = slimHonoured
+
 // parseDisabled reads launchctl print-disabled lines, `"label" => disabled`.
 func parseDisabled(out string) map[string]bool {
 	off := map[string]bool{}

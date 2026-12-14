@@ -900,7 +900,7 @@ func TestRecordBootWaitsForTheLock(t *testing.T) {
 		t.Fatal(err)
 	}
 	done := make(chan struct{})
-	go func() { recordBoot(context.Background(), udidA, true); close(done) }()
+	go func() { recordBoot(context.Background(), udidA, true, 100); close(done) }()
 	time.Sleep(50 * time.Millisecond)
 	if _, ok := readBootRecord(udidA); ok {
 		unlock()

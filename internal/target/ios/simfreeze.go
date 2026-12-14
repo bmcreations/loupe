@@ -478,7 +478,12 @@ type bootRecord struct {
 // recordBoot writes the boot record for a boot this server just ran. It
 // takes the lock so a late forget, which removes the record only when no
 // launchd_sim runs, cannot remove it after this write.
-func recordBoot(ctx context.Context, udid string, slim bool) {
+//
+// pin is the launchd_sim this server's simctl boot started. A different root
+// now, or none found then, means an outside shutdown and boot may have
+// replaced it, and the read back may describe that boot instead: the record
+// is then not slim, so nothing freezes or idle-stops it.
+func recordBoot(ctx context.Context, udid string, slim bool, pin int) {
 	unlock, err := lockSim(ctx, udid)
 	if err != nil {
 		return
@@ -492,7 +497,20 @@ func recordBoot(ctx context.Context, udid string, slim bool) {
 	if !ok {
 		return
 	}
-	_ = writeJSONFile(freezeFile(udid, ".booted"), bootRecord{Root: root.pid, Slim: slim})
+	_ = writeJSONFile(freezeFile(udid, ".booted"), bootRecord{Root: root.pid, Slim: slim && pin != 0 && root.pid == pin})
+}
+
+// liveRoot is udid's launchd_sim pid, or 0 if it has none or ps fails.
+func liveRoot(ctx context.Context, udid string) int {
+	ps, err := psTable(ctx)
+	if err != nil {
+		return 0
+	}
+	root, ok := simRoot(ps, udid)
+	if !ok {
+		return 0
+	}
+	return root.pid
 }
 
 func readBootRecord(udid string) (bootRecord, bool) {
@@ -1150,6 +1168,17 @@ func reserveStop(ctx context.Context, udid string, c freezeChecks) (release func
 		os.Remove(freezeFile(udid, ".frozen"))
 	}
 	if freezeOf(udid).holds.Load() > 0 || freshFile(freezeFile(udid, ".used"), c.idle, time.Now()) || c.still != nil && !c.still() {
+		release()
+		return nil, 0, false, nil
+	}
+	// An outside shutdown and boot during the hub read leaves a launchd_sim
+	// loupe did not boot, which the shutdown by UDID would stop.
+	ps, err := psTable(ctx)
+	if err != nil {
+		release()
+		return nil, 0, false, err
+	}
+	if now, ok := simRoot(ps, udid); !ok || now.pid != root.pid || !eligible(ps, udid) {
 		release()
 		return nil, 0, false, nil
 	}

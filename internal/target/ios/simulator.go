@@ -177,10 +177,12 @@ type Simulator struct {
 	boot bootTrack
 	// slimWanted, slimRec and ownBoot are the slim check of a boot whose
 	// wait ran out, and whether this server's simctl boot started it, for
-	// the Boot that waits it out. Guarded by bootMu.
+	// the Boot that waits it out. bootRoot is the launchd_sim that boot
+	// started, 0 if none was found. Guarded by bootMu.
 	slimWanted []string
 	slimRec    map[string]any
 	ownBoot    bool
+	bootRoot   int
 
 	// slim reports, at each boot this target starts, whether the boot should
 	// be slim (simslim.go). trace receives what that boot did. Nil skips both.
@@ -482,9 +484,14 @@ func (s *Simulator) ensureBooted(ctx context.Context) error {
 		if err != nil && !strings.Contains(string(out), "current state: Booted") {
 			return s.bootFailed(ctx, began, fmt.Errorf("boot %s: %v: %s", s.Label(), err, strings.TrimSpace(string(out))))
 		}
-		s.ownBoot = err == nil
+		s.ownBoot, s.bootRoot = err == nil, 0
+		if s.ownBoot {
+			// Read at once, so an outside shutdown and boot later in the wait
+			// or the read back leaves a different root than the one pinned.
+			s.bootRoot = liveRoot(ctx, udid)
+		}
 	} else if !unfinished {
-		s.slimWanted, s.slimRec, s.ownBoot = nil, nil, false
+		s.slimWanted, s.slimRec, s.ownBoot, s.bootRoot = nil, nil, false, 0
 	}
 	// -b boots it if needed and returns once SpringBoard is up, which is
 	// when the framebuffer shows the home screen rather than a boot logo.
@@ -493,13 +500,13 @@ func (s *Simulator) ensureBooted(ctx context.Context) error {
 	}
 	unboot()
 	s.boot.finish()
-	wanted, slimRec, own := s.slimWanted, s.slimRec, s.ownBoot
-	s.slimWanted, s.slimRec, s.ownBoot = nil, nil, false
+	wanted, slimRec, own, pin := s.slimWanted, s.slimRec, s.ownBoot, s.bootRoot
+	s.slimWanted, s.slimRec, s.ownBoot, s.bootRoot = nil, nil, false, 0
 	// Only a boot this server ran, and that came up slim by the read back,
 	// may freeze or idle-stop later; the preference alone proves nothing.
 	slim := false
 	if len(wanted) > 0 {
-		n, err := slimHonoured(ctx, udid, wanted)
+		n, err := slimReadback(ctx, udid, wanted)
 		slim = err == nil && n == len(wanted)
 		if slimRec != nil {
 			slimRec["honoured"] = n
@@ -509,7 +516,7 @@ func (s *Simulator) ensureBooted(ctx context.Context) error {
 		}
 	}
 	if own {
-		recordBoot(ctx, udid, slim)
+		recordBoot(ctx, udid, slim, pin)
 	}
 	s.bootedHere()
 	if slimRec != nil {
