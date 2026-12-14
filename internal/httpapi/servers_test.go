@@ -339,8 +339,22 @@ func TestPeerRowsAreSkippedByCodeThatReadsLocalState(t *testing.T) {
 		t.Errorf("SimulatorNames = %v", got)
 	}
 	for _, ti := range m.Targets(context.Background()) {
-		if ti.Server != "" && (len(deviceActions(ti)) != 0 || lifeAllowed(ti, "reset")) {
-			t.Errorf("%s offers a device action", ti.ID)
+		if ti.Server == "" {
+			continue
+		}
+		if lifeAllowed(ti, "reset") || lifeAllowed(ti, "delete") {
+			t.Errorf("%s offers forbidden destructive peer action", ti.ID)
+		}
+		actions := strings.Join(deviceActions(ti), ",")
+		switch ti.ID {
+		case "mini/avd:Pixel":
+			if actions != "save,shutdown" {
+				t.Errorf("%s actions = %q, want save,shutdown", ti.ID, actions)
+			}
+		case "mini/sim:UDID":
+			if actions != "shutdown" {
+				t.Errorf("%s actions = %q, want shutdown", ti.ID, actions)
+			}
 		}
 	}
 	m.pauseIdle(context.Background())

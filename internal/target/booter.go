@@ -25,6 +25,22 @@ func RunningOnly(ctx context.Context) bool {
 	return on
 }
 
+type explicitStartKey struct{}
+
+// WithExplicitStart marks ctx so a peer relay sends QUICOpen.Start=true on
+// this open, lifting the owner's shut-down reopen guard after an explicit
+// Start on the hub. Ordinary reconnects leave it unset so both hub and
+// owner guards stay in force.
+func WithExplicitStart(ctx context.Context) context.Context {
+	return context.WithValue(ctx, explicitStartKey{}, true)
+}
+
+// ExplicitStart reports whether ctx was marked by WithExplicitStart.
+func ExplicitStart(ctx context.Context) bool {
+	on, _ := ctx.Value(explicitStartKey{}).(bool)
+	return on
+}
+
 // Booter reports whether opening a target will trigger a boot rather than
 // join something already running. It is optional -- implemented only by
 // Emulator -- because a physical device or the synthetic target never boots

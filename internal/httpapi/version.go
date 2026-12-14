@@ -30,6 +30,7 @@ var Capabilities = []string{
 	"launch-inject",
 	"managed-extensions",
 	"overlays",
+	"snapshots",
 }
 
 // distributions are the values Distribution may hold.
@@ -75,6 +76,7 @@ func (s *Server) SetDistribution(d string) {
 func DistributionFromEnv() string { return os.Getenv(DistributionEnv) }
 
 func (s *Server) handleVersion(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set(HeaderServerID, s.ServerID())
 	writeJSON(w, http.StatusOK, VersionResponse{
 		Version:      s.version,
 		Protocol:     APIProtocol,

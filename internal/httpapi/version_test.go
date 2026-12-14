@@ -50,7 +50,7 @@ func TestVersionCarriesTheContract(t *testing.T) {
 			t.Errorf("%s = %s, want a JSON integer: %v", k, raw[k], err)
 		}
 	}
-	want := []string{"apksim", "camfeed", "claims", "ext-pages", "extensions", "launch-inject", "managed-extensions", "overlays"}
+	want := []string{"apksim", "camfeed", "claims", "ext-pages", "extensions", "launch-inject", "managed-extensions", "overlays", "snapshots"}
 	if !slices.Equal(got.Capabilities, want) {
 		t.Fatalf("capabilities = %v, want %v", got.Capabilities, want)
 	}

@@ -15,6 +15,7 @@ the file beats the default.** The file is described under Configuration below.
 | `-addr` | `:8080` | Listen address. Without TLS only a loopback address is allowed |
 | `-config` | per-user dir | Settings file to read and write |
 | `-tls-cert` / `-tls-key` | | Serve HTTPS directly. Required for WebTransport, and for any address but loopback unless `-insecure-http` |
+| `-bonjour` | `true` | Advertise `_loupe._tcp` on `local.` on macOS when serving TLS on a non-loopback address (`config.json` `bonjour`) |
 | `-insecure-http` | `false` | Serve plain HTTP on an address other machines can reach |
 | `-token` | cache file | Shared token every request must present |
 | `-no-auth` | `false` | Serve with no token at all; anyone who can reach the port can drive any device |

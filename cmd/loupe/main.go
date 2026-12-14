@@ -34,6 +34,7 @@ import (
 	"github.com/bmcreations/loupe/internal/target/android/apksim"
 
 	"github.com/bmcreations/loupe/internal/awake"
+	"github.com/bmcreations/loupe/internal/bonjour"
 	"github.com/bmcreations/loupe/internal/clipshare"
 	"github.com/bmcreations/loupe/internal/config"
 	"github.com/bmcreations/loupe/internal/extmgr"
@@ -283,6 +284,7 @@ func main() {
 		feedbackRelay = flag.Bool("feedback-relay", false, "send agents' loupe feedback reports to loupe's maintainer (default: on, or off when LOUPE_FEEDBACK=0 or another app bundles loupe)")
 		tlsCert       = flag.String("tls-cert", "", "TLS certificate; serve HTTPS directly instead of behind a proxy")
 		tlsKey        = flag.String("tls-key", "", "TLS private key, required with -tls-cert")
+		bonjourFlag   = flag.Bool("bonjour", def.Bonjour, "advertise _loupe._tcp on the local network when serving TLS on a non-loopback address")
 		insecureHTTP  = flag.Bool("insecure-http", false, "serve plain HTTP on an address other machines can reach; without it, plain HTTP is loopback only")
 		token         = flag.String("token", "", "shared token every request must present (default: read or create one in the cache dir)")
 		noAuth        = flag.Bool("no-auth", false, "serve with no token at all; anyone who can reach the port can drive any device")
@@ -375,6 +377,9 @@ func main() {
 	}
 	if !pinned["tlsKey"] {
 		*tlsKey = cfg.TLSKey
+	}
+	if !pinned["bonjour"] {
+		*bonjourFlag = cfg.Bonjour
 	}
 	if !pinned["tracePath"] {
 		*tracePath = cfg.TracePath
@@ -707,6 +712,7 @@ func main() {
 		APKSim:               *apksimFlag,
 		TLSCert:              *tlsCert,
 		TLSKey:               *tlsKey,
+		Bonjour:              *bonjourFlag,
 		TracePath:            *tracePath,
 		T3Projects:           *t3Projects,
 		FeedbackRelay:        relaySetting,
@@ -990,6 +996,21 @@ func main() {
 		fmt.Fprintf(os.Stderr, "server: %v\n", err)
 		os.Exit(1)
 	}
+	var bonjourReg *bonjour.Registration
+	if bonjour.ShouldAdvertise(*bonjourFlag, useTLS, *addr) {
+		if tcpAddr, ok := ln.Addr().(*net.TCPAddr); ok && tcpAddr.Port > 0 {
+			reg, bErr := bonjour.Start(ctx, bonjour.Options{
+				Port:   tcpAddr.Port,
+				HostID: clipshare.HostID(ctx),
+				Trace:  tracer.Record,
+			})
+			if bErr != nil {
+				fmt.Fprintf(os.Stderr, "warning: bonjour disabled: %v\n", bErr)
+			} else {
+				bonjourReg = reg
+			}
+		}
+	}
 	if extMgr != nil {
 		extMgr.Start(ctx)
 	}
@@ -1056,6 +1077,9 @@ func main() {
 	}
 	<-billed
 	cancel()
+	if bonjourReg != nil {
+		bonjourReg.Stop()
+	}
 	mgr.Shutdown()
 	// Sessions closing end every recording as sessionEnded; this waits for
 	// each to finish its file and metadata.

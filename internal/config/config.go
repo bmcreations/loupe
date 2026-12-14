@@ -80,6 +80,7 @@ type Config struct {
 	Addr                 string `json:"addr"`
 	TLSCert              string `json:"tlsCert"`
 	TLSKey               string `json:"tlsKey"`
+	Bonjour              bool   `json:"bonjour"`
 	TracePath            string `json:"tracePath"`
 	T3Projects           string `json:"t3Projects"`
 	// APKSim lists the apksim platform: apps run natively on this Mac by the
@@ -109,6 +110,7 @@ func Default() Config {
 		EmulatorShutdownSec:  DefaultEmulatorShutdownSec,
 		SimulatorPauseSec:    DefaultSimulatorPauseSec,
 		SimulatorShutdownSec: DefaultSimulatorShutdownSec,
+		Bonjour:              true,
 		Addr:                 ":8080",
 	}
 }
@@ -171,6 +173,7 @@ func Fields() []Field {
 		{"addr", AppliesRestart, "Listen address.", "addr"},
 		{"tlsCert", AppliesRestart, "TLS certificate. Serves HTTPS directly rather than behind a proxy.", "tls-cert"},
 		{"tlsKey", AppliesRestart, "TLS private key. Required with tlsCert.", "tls-key"},
+		{"bonjour", AppliesRestart, "Advertise _loupe._tcp on the local network when serving TLS on a non-loopback address.", "bonjour"},
 		{"tracePath", AppliesRestart, "Where to write the per-second NDJSON metrics trace. Empty disables it.", "trace"},
 		{"t3Projects", AppliesNow, "T3 Code projects a flag can be sent to, as comma-separated paths. The flag card lists each one's open threads and offers a new thread in it. Empty offers none.", "t3-projects"},
 		{"apksim", AppliesNow, "Offer apksim devices, which run one Android app natively on this Mac with no emulator. Off by default. Nothing is offered until the installed android CLI has the apksim command (apksimSupported in GET /api/android/cli), and its engine pack is a separate download of about 277 MB.", "apksim"},

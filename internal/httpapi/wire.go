@@ -250,3 +250,9 @@ const ErrCodeCertChanged = "certChanged"
 // the fingerprint the request carried. No token has been sent to the peer.
 // Sending the request again with the answer's fingerprint pins it.
 const ErrCodeConfirmFingerprint = "confirmFingerprint"
+
+// ErrCodePeerAuthFailed is a forwarded peer call's 502 when the owner
+// rejected the hub's credentials (401), such as a revoked peer session.
+// Returning 502 rather than 401 prevents hub clients from treating the
+// hub's own auth token as revoked.
+const ErrCodePeerAuthFailed = "peerAuthFailed"
