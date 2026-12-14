@@ -352,7 +352,7 @@ func TestMCPMetadataTokenBudget(t *testing.T) {
 	insTokens := ceilDiv4(ins)
 	total := toolsTokens + insTokens
 	t.Logf("MCP metadata: %d tools (%d tokens) + instructions (%d tokens) = %d tokens", len(res.Tools), toolsTokens, insTokens, total)
-	if total > 7500 {
-		t.Errorf("MCP metadata = %d tokens, want <= 7500", total)
+	if total > 7650 {
+		t.Errorf("MCP metadata = %d tokens, want <= 7650", total)
 	}
 }
