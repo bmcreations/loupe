@@ -30,8 +30,8 @@ func (f *fakeSnapTarget) Label() string     { return f.id }
 func (f *fakeSnapTarget) Open(context.Context, target.Options) (target.Stream, error) {
 	return nil, nil
 }
-func (f *fakeSnapTarget) SnapshotKind() string                    { return f.kind }
-func (f *fakeSnapTarget) MaxSnapshots() int                       { return 4 }
+func (f *fakeSnapTarget) SnapshotKind() string                          { return f.kind }
+func (f *fakeSnapTarget) MaxSnapshots() int                             { return 4 }
 func (f *fakeSnapTarget) NeedsStreamReset(context.Context, string) bool { return true }
 
 func (f *fakeSnapTarget) ListSnapshots(context.Context) ([]target.SnapshotInfo, error) {
