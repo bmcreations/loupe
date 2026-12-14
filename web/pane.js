@@ -32,7 +32,8 @@
 //   raf(fn), cancelRaf(handle), now(), setTimeout, clearTimeout
 //   hidden() -> bool, visibility() -> string, pipActive() -> bool
 //   preferWebTransport, build
-//   report(rec)                       the page's report; pane.report wraps it
+//   viewOnly                          a view share's pane: every init reads control: false
+//   report(rec)                      the page's report; pane.report wraps it
 //   label(targetId) -> string         the name the overlay shows for a target
 //   openPicker()                      the ended screen's Pick another device
 //   onInit(pane, info)                a session's init, for the modules that read it
@@ -514,7 +515,9 @@ export function createPane(deps) {
       info.codedWidth !== next.codedWidth ||
       info.codedHeight !== next.codedHeight;
 
-    info = next;
+    // A view share's page never sends input, whatever the server's init
+    // says: every gate (touches, nav row, keyboard) reads info.control.
+    info = deps.viewOnly ? { ...next, control: false } : next;
     // The ceiling is a server setting: the operator knows whether this is a LAN
     // or a cellular link, and the client cannot. An older server sends nothing,
     // so keep the compiled-in default rather than collapsing the buffer to zero.
@@ -1112,6 +1115,23 @@ export function createPane(deps) {
     return true;
   }
 
+  // endWith ends the pane's target from the page's side, for an end the
+  // server could not send: a share revoked or expired while the stream was
+  // down has no connection to carry MsgEnded, and the page learns it from
+  // /api/auth instead. The same screen as a server-sent end, and the same
+  // rule: no reconnect until the person acts.
+  function endWith(reason) {
+    if (closed || ended) return;
+    ended = reason;
+    endedVia = 'page';
+    clearTimeout(reconnectTimer);
+    connGen++;
+    connectPending = false;
+    if (ws) { try { ws.close(); } catch (_) {} }
+    setStatus('error');
+    showEnded();
+  }
+
   // close ends the pane for good: no reconnect, the decoder closed, the render
   // loop cancelled.
   function close() {
@@ -1201,6 +1221,7 @@ export function createPane(deps) {
     tick,
     ping: sendPing,
     close,
+    endWith,
     report,
   };
 

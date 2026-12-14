@@ -22,6 +22,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
 	"github.com/bmcreations/loupe/internal/httpapi"
 )
 
@@ -43,8 +45,14 @@ type Client struct {
 	noFollow *http.Client
 	// editRoot, when set, turns on edit_source for files under it (SetEditRoot).
 	editRoot string
-	// noPush keeps Run from pushing flags, for tests that count requests.
+	// noPush keeps Run from pushing flags, for tests that count requests,
+	// and for a share's token, which cannot read flags.
 	noPush bool
+	// scope is the share scope LoadScope read; nil for an unscoped token.
+	scope *httpapi.ScopeInfo
+	// extraTools are registered by NewServer on an unscoped server
+	// (AddServerTools).
+	extraTools []func(*mcp.Server)
 
 	// shared is set by SetSharedSession: the session is the agent's own, so it
 	// may already hold a claim this process did not take.
@@ -88,6 +96,13 @@ func NewClient(rawURL, token, agent string) (*Client, error) {
 		claims:       map[string]bool{},
 		claimWaitMax: time.Minute,
 	}, nil
+}
+
+// AddServerTools has NewServer call add with the server it builds, so the
+// process can register tools of its own, such as `loupe mcp -share`'s share
+// tool. A scoped token's server never gets them.
+func (c *Client) AddServerTools(add func(*mcp.Server)) {
+	c.extraTools = append(c.extraTools, add)
 }
 
 // SetClaimWaitMax sets the longest the claim tool waits in line. It is a

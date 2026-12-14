@@ -35,6 +35,9 @@ const (
 type credential struct {
 	method  string
 	session *pairing.Session
+	// bound is the share id a request arrived bound to (HeaderShare), or
+	// empty.
+	bound string
 }
 
 type credKey struct{}
@@ -74,6 +77,8 @@ func (s *Server) SetSessionsPath(path string) error {
 	}
 	s.pairing = st
 	s.pairLimit = newPairLimiter()
+	// A share created before a restart still ends at its deadline.
+	s.armLiveShares()
 	return nil
 }
 
@@ -119,6 +124,15 @@ func (s *Server) sessionFromCookie(r *http.Request) *pairing.Session {
 
 // setSessionCookie writes the browser's session cookie.
 func setSessionCookie(w http.ResponseWriter, r *http.Request, token string) {
+	setSessionCookieFor(w, r, token, pairing.SessionTTL)
+}
+
+// setSessionCookieFor writes the session cookie to last maxAge: a share's
+// ends at the share's deadline.
+func setSessionCookieFor(w http.ResponseWriter, r *http.Request, token string, maxAge time.Duration) {
+	if maxAge < time.Second {
+		maxAge = time.Second
+	}
 	http.SetCookie(w, &http.Cookie{
 		Name:     sessionCookie,
 		Value:    token,
@@ -128,7 +142,7 @@ func setSessionCookie(w http.ResponseWriter, r *http.Request, token string) {
 		// cookie unstorable.
 		Secure:   isHTTPS(r),
 		HttpOnly: true,
-		MaxAge:   int(pairing.SessionTTL / time.Second),
+		MaxAge:   int(maxAge / time.Second),
 	})
 }
 
@@ -287,6 +301,9 @@ type SessionInfo struct {
 	RemoteAddr string     `json:"remoteAddr,omitempty"`
 	// Current marks the caller's own session.
 	Current bool `json:"current,omitempty"`
+	// Scope is set on a share's sessions and on the share's own row (kind
+	// "share").
+	Scope *ScopeInfo `json:"scope,omitempty"`
 }
 
 func sessionInfo(row pairing.Session, current string) SessionInfo {
@@ -295,6 +312,7 @@ func sessionInfo(row pairing.Session, current string) SessionInfo {
 		CanPair: row.CanPair, Agent: row.Agent, CreatedAt: row.CreatedAt, LastUsedAt: row.LastUsedAt,
 		ExpiresAt: row.ExpiresAt, RevokedAt: row.RevokedAt, UserAgent: row.UserAgent,
 		RemoteAddr: row.RemoteAddr, Current: current != "" && row.ID == current,
+		Scope: scopeInfo(row.Scope),
 	}
 }
 
@@ -309,6 +327,9 @@ type AuthResponse struct {
 	Pairing bool `json:"pairing"`
 	// CanPair says whether the caller may mint codes.
 	CanPair bool `json:"canPair"`
+	// Scope is set when the caller's session is a share's: the one target,
+	// the permission and the deadline, so a client can adapt.
+	Scope *ScopeInfo `json:"scope,omitempty"`
 }
 
 // RevokeResponse lists the sessions a DELETE signed out, cascade included.
@@ -330,6 +351,7 @@ func (s *Server) handleAuth(w http.ResponseWriter, r *http.Request) {
 	if c.session != nil {
 		info := sessionInfo(*c.session, c.session.ID)
 		resp.Session = &info
+		resp.Scope = scopeInfo(c.session.Scope)
 	}
 	writeJSON(w, http.StatusOK, resp)
 }
@@ -419,18 +441,36 @@ func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ip := remoteHost(r)
+	c := credOf(r)
+	// Through a share's listener only that share's codes redeem, and a
+	// share's session pairing again stays inside its share.
+	share := c.bound
+	if sc := c.scope(); share == "" && sc != nil {
+		share = sc.Share
+	}
+	// Every tunnel caller reaches loupe from loopback, which would make one
+	// bucket of them all. A bound request from loopback is the listener's,
+	// so its CF-Connecting-IP names the caller; the bucket stays within the
+	// share, and a direct caller who forges it can only spend guesses on
+	// that share's codes.
+	limitKey := ip
+	if c.bound != "" && isLoopbackRemote(r.RemoteAddr) {
+		if cf := strings.TrimSpace(r.Header.Get("CF-Connecting-IP")); cf != "" && net.ParseIP(cf) != nil {
+			limitKey = "share:" + c.bound + "/" + cf
+		}
+	}
 	now := time.Now()
-	if !s.pairLimit.take(ip, now) {
+	if !s.pairLimit.take(limitKey, now) {
 		s.trace.Record(map[string]any{"kind": "pairing", "op": "limited", "remote": ip})
 		w.Header().Set("Retry-After", "60")
 		writeJSON(w, http.StatusTooManyRequests, ErrorResponse{Error: "too many failed pairing attempts; wait a minute"})
 		return
 	}
 	row, token, code, err := s.pairing.Redeem(req.Code, pairing.RedeemRequest{
-		Kind: req.Kind, Label: req.Label, UserAgent: r.UserAgent(), RemoteAddr: ip,
+		Kind: req.Kind, Label: req.Label, UserAgent: r.UserAgent(), RemoteAddr: ip, Share: share,
 	})
 	if !errors.Is(err, pairing.ErrBadCode) {
-		s.pairLimit.refund(ip, now)
+		s.pairLimit.refund(limitKey, now)
 	}
 	if errors.Is(err, pairing.ErrBadCode) {
 		s.trace.Record(map[string]any{"kind": "pairing", "op": "refused", "remote": ip, "pairKind": req.Kind})
@@ -443,7 +483,11 @@ func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
 	}
 	s.trace.Record(map[string]any{"kind": "pairing", "op": "redeem", "code": code.ID, "session": row.ID, "parent": row.Parent, "pairKind": row.Kind, "label": row.Label, "remote": ip})
 	if req.Kind == pairing.KindBrowser {
-		setSessionCookie(w, r, token)
+		if row.Scope != nil {
+			setSessionCookieFor(w, r, token, time.Until(row.Scope.NotAfter))
+		} else {
+			setSessionCookie(w, r, token)
+		}
 		s.cookieMu.Lock()
 		if s.cookieSet == nil {
 			s.cookieSet = map[string]time.Time{}
@@ -529,6 +573,8 @@ func (s *Server) handleSessionItem(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) recordRevoke(r *http.Request, ids []string) {
+	// A share's streams close and its claims go with the revoke.
+	s.endRevoked(ids)
 	s.cookieMu.Lock()
 	for _, id := range ids {
 		delete(s.cookieSet, id)

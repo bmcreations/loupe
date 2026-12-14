@@ -446,9 +446,13 @@ export function mount(nav, more, deps) {
     });
     deps.record.onChange(() => { recordItem.querySelector('span').textContent = deps.record.label(); });
   }
-  addMenuItem(actions, 'rotate', 'Rotate', () => {
-    Promise.resolve().then(deps.rotate).catch((err) => fail(err, 'more', 'rotate-error'));
-  });
+  // rotate: false leaves Rotate out. A share's page does: it turns the
+  // device for everyone.
+  if (deps.rotate !== false) {
+    addMenuItem(actions, 'rotate', 'Rotate', () => {
+      Promise.resolve().then(deps.rotate).catch((err) => fail(err, 'more', 'rotate-error'));
+    });
+  }
   if (deps.fullScreen) {
     addMenuItem(actions, 'fullscreen', 'Full screen', () => {
       try { deps.fullScreen(); } catch (err) { fail(err, 'more', 'fullscreen-error'); }

@@ -418,6 +418,12 @@ func (s *Simulator) ensureBooted(ctx context.Context) error {
 	if !unfinished && s.booted.Load() && (state == "Booted" || state == "") {
 		return nil
 	}
+	// Everything past here waits on a boot or starts one. A caller that asked
+	// for a running simulator only is refused under bootMu, so a shutdown
+	// between its own check and this lock cannot become a boot.
+	if target.RunningOnly(ctx) {
+		return fmt.Errorf("%s: %w", s.Label(), target.ErrNotRunning)
+	}
 	if state == "Shutting Down" {
 		var err error
 		if state, err = s.settleShutdown(ctx); err != nil {

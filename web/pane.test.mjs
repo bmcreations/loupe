@@ -518,6 +518,84 @@ await test('sendTouchNorm and sendScrollNorm send nothing without control', asyn
   assert.equal(h.calls[0].conn.sent.filter((b) => [0x10, 0x12].includes(new Uint8Array(b)[0])).length, 0);
 });
 
+await test('a view share pane reads every init as without control', async () => {
+  const h = harness();
+  const pane = h.make('p1', 'emulator-5554', { hooks: { viewOnly: true } });
+  // live's init says control: true, which sendTouchNorm otherwise sends on.
+  await live(h, pane);
+  sized(pane);
+  assert.equal(pane.sendTouchNorm(0, 0.5, 0.5), false);
+  assert.equal(pane.sendScrollNorm(0.5, 0.5, 0, 1), false);
+  assert.equal(h.calls[0].conn.sent.filter((b) => [0x10, 0x11, 0x12].includes(new Uint8Array(b)[0])).length, 0);
+});
+
+await test('endWith shows the ended screen and stops the retries', async () => {
+  const h = harness();
+  const pane = h.make('p1', 'emulator-5554');
+  const { conn } = await live(h, pane);
+  const calls = h.calls.length;
+  pane.endWith('shareEnded');
+  assert.equal(pane.overlay.state(), 'shutDown');
+  assert.equal(pane.ended, 'shareEnded');
+  assert.equal(conn.closed, true);
+  // The socket's own close lands after; it must not schedule a reconnect.
+  h.calls[calls - 1].opts.onClose({ code: 1000, reason: '' });
+  await h.runTimers();
+  assert.equal(h.calls.length, calls, 'no reconnect');
+  assert.equal(pane.overlay.state(), 'shutDown');
+});
+
+await test('a share that runs out while offline ends the pane and stops its retries', async () => {
+  const h = harness();
+  const pane = h.make('p1', 'emulator-5554');
+  await live(h, pane);
+  // The link drops: a reconnect is armed and the pane shows Reconnecting.
+  h.calls[0].opts.onClose({});
+  assert.equal(pane.overlay.state(), 'reconnecting');
+  const reconnects = h.timers.length;
+  assert.equal(reconnects, 1);
+  // The deadline passes by the page's own clock, still offline. app.js wires
+  // shareDeadline to endWith the same way.
+  const deadline = [];
+  let clock = 1000;
+  states.shareDeadline({ notAfter: 2000 }, () => pane.endWith('shareEnded'), {
+    now: () => clock,
+    setTimer: (fn, ms) => { deadline.push({ fn, ms }); return deadline.length; },
+    clearTimer: () => {},
+  });
+  assert.equal(deadline[0].ms, 1000);
+  clock = 2000;
+  deadline.shift().fn();
+  assert.equal(pane.ended, 'shareEnded');
+  assert.equal(pane.overlay.state(), 'shutDown');
+  assert.equal(h.timers.length, 0, 'the armed reconnect is cleared');
+  const calls = h.calls.length;
+  // Nothing brings it back on its own: no timer, no resume, no retry.
+  await h.runTimers();
+  pane.connect();
+  await tick();
+  assert.equal(h.calls.length, calls, 'no connect after the share ended');
+  assert.equal(pane.overlay.state(), 'shutDown');
+});
+
+await test('a share that runs out mid-reconnect drops the connect in flight', async () => {
+  const h = harness();
+  const pane = h.make('p1', 'emulator-5554');
+  await live(h, pane);
+  h.calls[0].opts.onClose({});
+  // The reconnect timer fires and a connect starts; the deadline lands before
+  // its handshake settles.
+  h.timers.shift().fn();
+  pane.endWith('shareEnded');
+  await tick();
+  const late = h.calls.at(-1);
+  assert.equal(late.conn.closed, true, 'the connect that landed after the end is closed');
+  assert.equal(pane.ended, 'shareEnded');
+  assert.equal(pane.overlay.state(), 'shutDown');
+  await h.runTimers();
+  assert.equal(h.timers.length, 0);
+});
+
 await test('onPointer and onWheel fire after the send, at a relative point', async () => {
   const h = harness();
   const seen = [];
