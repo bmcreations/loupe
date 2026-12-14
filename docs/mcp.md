@@ -55,7 +55,8 @@ Any other MCP client takes the same command, `~/.local/bin/loupe mcp`, with
 `shutdown`, `clipboard`, `settings`, `presets`, `add_media`, `camera_sources`,
 `record_start`, `record_stop`, `record_save`, `recordings`, `record_frames`, `record_delete`,
 `claim`, `release`, `flags`, `flag`, `submit_feedback`, `list_extensions` and `call_extension`, plus
-`edit_source` with `-edit` (MCP only; see [Editing source](#editing-source)). `logcat` takes `tag` and
+`edit_source` with `-edit` (MCP only; see [Editing source](#editing-source)) and `share` with `-share`
+(see [Scoped tokens and the share tool](#scoped-tokens-and-the-share-tool)). `logcat` takes `tag` and
 `text` as `/api/logcat` does
 ([agent-api.md](agent-api.md#get-apilogcattargetid)): in Expo Go, where
 `package` narrows only to Expo Go, `tag: "ReactNativeJS"` narrows to the
@@ -200,8 +201,82 @@ tools other than `launch` answer with a terse acknowledgment (`ok`, `ok #id`,
 or `ok swipes=N`), and a successful `sequence` answers directly with the
 compact screen (or `ok` with `noScreen: true`).
 
+| `-share` | off | Adds the owner-only `share` tool; see [Scoped tokens and the share tool](#scoped-tokens-and-the-share-tool). |
+
 TLS is verified except for a loopback host, whose certificate names the ts.net
 host instead.
+
+## Scoped tokens and the share tool
+
+Two things in `loupe mcp` come from [loupe share](cli.md#share-one-device).
+One is for the agent a share was given to, the other for the owner who
+starts shares from a session. [security.md](security.md#sharing-one-device)
+says what a share does and does not guarantee.
+
+### Running with a share's token
+
+An agent given a share's setup lines runs `loupe mcp -url <public url>
+-target <target>` with `LOUPE_TOKEN` set to its `lsn_` token. At startup
+`loupe mcp` reads `/api/auth` (15 second limit). If the token is scoped,
+the server it exposes changes:
+
+- **Tools.** A view share lists `targets`, `ui` and `screenshot`. A control
+  share adds `point`, `tap`, `long_press`, `swipe`, `scroll`, `type_text`,
+  `key`, `button`, `sequence`, `claim` and `release`. Every other tool is
+  removed, including `launch`, `terminate`, `open_url`, installs, files,
+  settings, recording, extensions and `share`. The server also refuses those
+  input actions if sent by hand.
+- **Target.** The share's target is the default for every call, and a call
+  that names another target is refused. `-target` is ignored, with a note in
+  the log.
+- **Session.** Requests carry the share id as their session, so claims are
+  held under it.
+- **Flags.** Flags are not polled, and are not pushed over channels.
+- **Instructions.** The server's usual instructions are replaced with ones
+  that describe the scoped tool list.
+- **`-share`** is ignored with a note: a scoped token cannot start a share.
+- **Failure.** If `/api/auth` answers 401, or its answer can't be read,
+  `loupe mcp` exits 1 rather than run with an unknown scope.
+
+When the share ends, the token stops working. A call then fails either
+with the server's 401 or, once the tunnel has closed, at the connection.
+
+### The `share` tool
+
+With `-share`, the owner's `loupe mcp` (running with the master token) adds
+`share`, which runs what [`loupe share`](cli.md#share-one-device) runs, inside
+the MCP process. `action` is `start`, `status` or `stop`.
+
+| Field | Meaning |
+|---|---|
+| `target` | What to share. Optional under the same rule as the CLI: omitted, it uses the one available target. |
+| `for` | Duration, such as `30m`; default 1 hour, at most 24 hours. |
+| `view_only` | No input, for the browser and the agent. |
+| `label` | A name for the share. |
+| `no_agent` | Mint no agent token. |
+
+- **One share per `loupe mcp` process.** A second `start` fails with
+  `share <id> is running; stop it first`.
+- **`start`** answers with the link, the public URL and, unless `no_agent`,
+  the agent `{token, setup}`, once, with a note that they are secrets. The
+  link and token go into the tool's result, so into the model's context and
+  the client's transcript. Use it only where that is acceptable, and prefer
+  `no_agent` when no agent needs the token.
+- **`status` and `stop`** answer `{running, id, target, perm, label,
+  notAfter, publicUrl, streams, ended, error}`, with no link or token.
+- **Ending.** The share ends on `stop`, at its deadline, when it is revoked
+  elsewhere (`loupe share stop <id>`), or when `loupe mcp` exits, including on
+  stdin EOF.
+  Like the CLI, the tool creates the share with `hold: true` over a
+  dedicated local connection from the MCP process
+  ([cli.md](cli.md#share-one-device)). The server revokes the share when that
+  connection ends, so the link and token stop working when `loupe mcp` dies
+  (a `kill -9` included) or the server restarts, even if the revoke request
+  never lands. After a restart, call `start` again. A `cloudflared` the dead
+  process left behind can keep forwarding to the old listener port; the
+  share's access has ended, but the process stays until stopped. A `start` whose call is cancelled before it answers is stopped,
+  and `stop` sent while a `start` is still pending cancels that start.
+- The tunnel's log lines go to the MCP process's stderr.
 
 ## Editing source
 

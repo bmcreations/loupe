@@ -121,6 +121,13 @@ pattern is always there. A host reached some other way needs its own
 certificate and TCP and UDP open on the port; see
 [architecture.md](architecture.md#running-it).
 
+`make agent-install` leaves another loupe alone. It stops before building
+when another loupe is listening on 18456 (Loupe.app, a Homebrew service,
+another agent), or when a checkout's supervisor is set up under
+`dev.bmcreations.loupe`, the label Loupe.app now uses; it says which. The
+supervisor starts nothing while another loupe holds the port, and starts the
+server once the port is free.
+
 Under launchd the run log never holds the token. Read it from
 `~/Library/Caches/loupe/token`, or fetch the phone link with
 `GET /api/handoff`. While anyone is watching, loupe keeps the Mac from

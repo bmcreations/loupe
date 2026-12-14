@@ -1,6 +1,29 @@
 package target
 
-import "context"
+import (
+	"context"
+	"errors"
+)
+
+// ErrNotRunning is what Open returns, wrapped, for a context marked
+// WithRunningOnly when the target would have to boot first.
+var ErrNotRunning = errors.New("target is not running")
+
+type runningOnlyKey struct{}
+
+// WithRunningOnly marks ctx so that Open, and anything else that would boot
+// a target, refuses instead with ErrNotRunning. A target checks it under the
+// lock its boot path holds, so a shutdown between a caller's own check and
+// the open cannot turn into a boot. It survives context.WithoutCancel.
+func WithRunningOnly(ctx context.Context) context.Context {
+	return context.WithValue(ctx, runningOnlyKey{}, true)
+}
+
+// RunningOnly reports whether ctx was marked by WithRunningOnly.
+func RunningOnly(ctx context.Context) bool {
+	on, _ := ctx.Value(runningOnlyKey{}).(bool)
+	return on
+}
 
 // Booter reports whether opening a target will trigger a boot rather than
 // join something already running. It is optional -- implemented only by

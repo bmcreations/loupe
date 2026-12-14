@@ -3,7 +3,7 @@
 <plist version="1.0">
 <dict>
   <key>Label</key>
-  <string>dev.bmcreations.loupe</string>
+  <string>dev.bmcreations.loupe.dev</string>
 
   <!-- launchd runs the supervisor, not the server. The supervisor runs a copy
        of ./loupe so the binary stays replaceable while the server is up. -->

@@ -16,6 +16,9 @@ func NewServer(c *Client) *mcp.Server {
 	if c.editRoot != "" {
 		ins += editInstructions
 	}
+	if c.scope != nil {
+		ins = scopedInstructions(c.scope)
+	}
 	s := mcp.NewServer(&mcp.Implementation{Name: "loupe", Version: Version}, &mcp.ServerOptions{
 		Instructions: ins,
 		// Tools stays nil so the SDK still infers it from addTools.
@@ -30,6 +33,19 @@ func NewServer(c *Client) *mcp.Server {
 	addTools(s, c)
 	addFlagTools(s, c)
 	addEditTool(s, c)
+	if c.scope != nil {
+		names := []string{"edit_source"}
+		for _, tr := range toolRoutes {
+			names = append(names, tr.Tool)
+		}
+		removeOutOfScope(s, c, names)
+	} else {
+		// Tools the process adds for itself, such as `loupe mcp -share`'s
+		// share tool: never on a scoped token.
+		for _, add := range c.extraTools {
+			add(s)
+		}
+	}
 	s.AddReceivingMiddleware(defaultTargetMiddleware(c))
 	return s
 }

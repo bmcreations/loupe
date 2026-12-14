@@ -8,6 +8,7 @@ import (
 	"errors"
 	"log"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -857,4 +858,87 @@ func TestApksimRemoveRing(t *testing.T) {
 		t.Errorf("enc.log = %q", got)
 	}
 	_ = os.Remove(cfg.Dir)
+}
+
+// isolateApksimLookup points the user config dir at a temp dir and runs from
+// another, so what this Mac has in Application Support or a checkout's
+// .build cannot decide the result. It returns the config dir's loupe/bin.
+func isolateApksimLookup(t *testing.T) string {
+	t.Helper()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	t.Setenv("AppData", filepath.Join(home, "AppData"))
+	t.Setenv("LOUPE_APKSIM_ENC", "")
+	t.Chdir(t.TempDir())
+	bin := apksimConfigBin()
+	if bin == "" || !strings.HasPrefix(bin, home) {
+		t.Fatalf("apksimConfigBin = %q, want a dir under %s", bin, home)
+	}
+	return bin
+}
+
+func writeApksimFake(t *testing.T, path string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestApksimHelperPathFindsTheConfigBin is the step that lets a brew or dev
+// loupe use Loupe.app's helpers: nothing beside the test binary, nothing in
+// .build, the file in loupe/bin under the user config dir.
+func TestApksimHelperPathFindsTheConfigBin(t *testing.T) {
+	bin := isolateApksimLookup(t)
+	want := filepath.Join(bin, apksimEncName)
+	writeApksimFake(t, want)
+	if got := apksimHelperPath(apksimEncName, "LOUPE_APKSIM_ENC"); got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+}
+
+// TestApksimHelperPathConfigBinBeatsBuild pins the order: the config dir's
+// copy is tried before a checkout's .build.
+func TestApksimHelperPathConfigBinBeatsBuild(t *testing.T) {
+	bin := isolateApksimLookup(t)
+	want := filepath.Join(bin, apksimEncName)
+	writeApksimFake(t, want)
+	writeApksimFake(t, filepath.Join(".build", apksimEncName))
+	if got := apksimHelperPath(apksimEncName, "LOUPE_APKSIM_ENC"); got != want {
+		t.Fatalf("got %q, want the config bin's %q", got, want)
+	}
+}
+
+// TestApksimHelperPathEnvBeatsConfigBin keeps the override first.
+func TestApksimHelperPathEnvBeatsConfigBin(t *testing.T) {
+	bin := isolateApksimLookup(t)
+	writeApksimFake(t, filepath.Join(bin, apksimEncName))
+	override := filepath.Join(t.TempDir(), "enc")
+	t.Setenv("LOUPE_APKSIM_ENC", override)
+	if got := apksimHelperPath(apksimEncName, "LOUPE_APKSIM_ENC"); got != override {
+		t.Fatalf("got %q, want the override %q", got, override)
+	}
+}
+
+// TestApksimHelperPathFallsBackToBuild keeps a checkout working with an
+// empty config bin.
+func TestApksimHelperPathFallsBackToBuild(t *testing.T) {
+	isolateApksimLookup(t)
+	writeApksimFake(t, filepath.Join(".build", apksimEncName))
+	got := apksimHelperPath(apksimEncName, "LOUPE_APKSIM_ENC")
+	if !filepath.IsAbs(got) || !strings.HasSuffix(got, filepath.Join(".build", apksimEncName)) {
+		t.Fatalf("got %q, want the absolute .build path", got)
+	}
+}
+
+// TestApksimNotFoundNamesTheConfigBin keeps the error a user reads in step
+// with the lookup.
+func TestApksimNotFoundNamesTheConfigBin(t *testing.T) {
+	_, err := checkApksimFiles(context.Background(), "", "")
+	if err == nil || !strings.Contains(err.Error(), "loupe/bin in the user config dir") {
+		t.Fatalf("err = %v, want it to name loupe/bin", err)
+	}
 }

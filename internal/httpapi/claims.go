@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -283,6 +284,8 @@ const (
 	waitClosing  = "closing"  // the server is shutting down
 	waitTimeout  = "timeout"
 	waitHungUp   = "hungUp"
+	// waitShareEnded: the share the waiting session belongs to ended.
+	waitShareEnded = "shareEnded"
 )
 
 // lapseKey is a target and the callerKey that held it.
@@ -355,6 +358,10 @@ type claimBook struct {
 	// through this server does not call it. It must not block or call back
 	// into the book.
 	ended func(id string)
+	// barred holds the sessions whose share has ended. They are granted no
+	// claim and wait in no line, so a request that passed authentication
+	// before the end cannot take a claim after its share's were released.
+	barred map[string]bool
 }
 
 func newClaimBook(record func(map[string]any)) *claimBook {
@@ -372,6 +379,7 @@ func newClaimBook(record func(map[string]any)) *claimBook {
 		dropped:  map[string]time.Time{},
 		pid:      os.Getpid(),
 		pidAlive: pidAlive,
+		barred:   map[string]bool{},
 	}
 }
 
@@ -878,11 +886,15 @@ func (b *claimBook) trace(rec map[string]any) {
 // take claims id for the caller, or renews the caller's own claim and
 // replaces its link. It fails with the holder when someone else holds it, and
 // with errClaimLockBusy, granting nothing, when another server holds the lock
-// past claimLockWait. While a server stops the target (reserveStop) it fails
-// with errTargetStopping, granting nothing; the holder's renewal still passes.
+// past claimLockWait, and with errSessionEnded for a barred session. While a
+// server stops the target (reserveStop) it fails with errTargetStopping,
+// granting nothing; the holder's renewal still passes.
 func (b *claimBook) take(id, agent, session, link string) (got, holder *ClaimInfo, err error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.barred[session] {
+		return nil, nil, errSessionEnded
+	}
 	key := callerKey(agent, session)
 	stopping := false
 	err = b.update(claimLockWait, func() bool {
@@ -1121,6 +1133,54 @@ func (b *claimBook) has(id string) bool {
 		return false
 	}
 	return b.held(id)
+}
+
+// heldBySession lists the targets whose claim session holds, so a share's
+// claims can be released when it ends.
+func (b *claimBook) heldBySession(session string) []string {
+	if b == nil || session == "" {
+		return nil
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.view()
+	var ids []string
+	for id, c := range b.claims {
+		if c.session == session {
+			ids = append(ids, id)
+		}
+	}
+	sort.Strings(ids)
+	return ids
+}
+
+// sessionsHereWithPrefix lists the distinct sessions starting with prefix
+// that hold a claim taken through this server, so a restart can release the
+// claims of shares that ended while it was down. A claim another server took
+// through the shared file is left to that server.
+func (b *claimBook) sessionsHereWithPrefix(prefix string) []string {
+	if b == nil || prefix == "" {
+		return nil
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.view()
+	set := map[string]bool{}
+	for id, c := range b.claims {
+		if !strings.HasPrefix(c.session, prefix) {
+			continue
+		}
+		if b.shared != nil && b.fileFor(id) == b.shared && c.via != b.self {
+			continue
+		}
+		set[c.session] = true
+	}
+	out := make([]string, 0, len(set))
+	for s := range set {
+		out = append(out, s)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // drop removes id's claim, whoever holds it, because the target is gone, and
@@ -1425,6 +1485,16 @@ func lockBusy(w http.ResponseWriter, err error) bool {
 	return true
 }
 
+// shareGone answers a claim refused because the caller's share ended with
+// 401, as the next request on its credential is, and reports whether it did.
+func shareGone(w http.ResponseWriter, err error) bool {
+	if !errors.Is(err, errSessionEnded) {
+		return false
+	}
+	writeJSON(w, http.StatusUnauthorized, ErrorResponse{Error: "loupe: " + errSessionEnded.Error()})
+	return true
+}
+
 // decorate fills each row's claim, hands-off and driving fields.
 func (b *claimBook) decorate(rows []TargetInfo) {
 	if b == nil {
@@ -1483,7 +1553,18 @@ type ClaimRequest struct {
 // holds, DELETE ?target= releases one.
 func (s *Server) handleClaims(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet {
-		writeJSON(w, http.StatusOK, s.claims.list())
+		list := s.claims.list()
+		// A share sees the claim on its own target only.
+		if sc := credOf(r).scope(); sc != nil {
+			kept := []ClaimInfo{}
+			for _, c := range list {
+				if c.Target == sc.Target {
+					kept = append(kept, c)
+				}
+			}
+			list = kept
+		}
+		writeJSON(w, http.StatusOK, list)
 		return
 	}
 	if r.Method == http.MethodDelete {
@@ -1532,7 +1613,9 @@ func (s *Server) handleClaims(w http.ResponseWriter, r *http.Request) {
 	if req.Agent != "" {
 		agent = agentName(req.Agent)
 	}
-	if req.Session != "" {
+	// A share's claim is held as the share (serveScoped), so the body may
+	// not name another session.
+	if req.Session != "" && credOf(r).scope() == nil {
 		session = agentName(req.Session)
 	}
 	if agent == "" && session == "" {
@@ -1554,7 +1637,7 @@ func (s *Server) handleClaims(w http.ResponseWriter, r *http.Request) {
 		s.claimStopping(w, r, id, agent, session)
 		return
 	}
-	if lockBusy(w, err) {
+	if lockBusy(w, err) || shareGone(w, err) {
 		return
 	}
 	if holder != nil {
@@ -1578,7 +1661,7 @@ func (s *Server) waitForClaim(w http.ResponseWriter, r *http.Request, id, agent,
 		s.claimStopping(w, r, id, agent, session)
 		return
 	}
-	if lockBusy(w, err) {
+	if lockBusy(w, err) || shareGone(w, err) {
 		return
 	}
 	if got != nil {
@@ -1588,6 +1671,8 @@ func (s *Server) waitForClaim(w http.ResponseWriter, r *http.Request, id, agent,
 	switch reason {
 	case waitHungUp:
 		return
+	case waitShareEnded:
+		shareGone(w, errSessionEnded)
 	case waitHandsOff:
 		s.trace.Record(map[string]any{"kind": "agent", "target": id, "action": "claim", "refused": ErrCodeHandsOff, "agent": agent, "session": session, "ua": r.UserAgent()})
 		writeJSON(w, http.StatusConflict, ErrorResponse{

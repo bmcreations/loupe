@@ -54,6 +54,7 @@ Common refusals on routes that change a device:
 | `POST`, `DELETE /api/camera` | Feed the back camera an image, or an AVD one of the Mac's cameras |
 | `GET /api/camera/sources` | The Mac cameras an AVD can use as its back camera |
 | `DELETE /api/camera/feed` | Blank Handset Camera's live feed and keep it as the AVD's camera |
+| `POST /api/camera/helper` | Handset registers its `loupe-camfeed` for the live feed (`DELETE` forgets it); loupe's own token as a Bearer only |
 | `POST /api/devices/boot`, `shutdown`, `reset`, `DELETE /api/devices` | Device lifecycle |
 | `GET`, `POST /api/android/cli` | Install the android CLI and adb on a Mac with no SDK, and read their versions ([targets](targets.md#without-an-sdk)) |
 | `POST /api/android/cli/upgrade` | Upgrade the installed android CLI and the SDK's platform-tools |
@@ -67,7 +68,7 @@ Common refusals on routes that change a device:
 | `GET`, `POST`, `DELETE /api/record` and `/api/record/{id}` | Screen recording to MP4 ([recording.md](recording.md)) |
 | `GET /api/handoff` | Link that moves a session to another browser |
 | `GET /api/lan` | Addresses on the local network, and the key to check there |
-| `GET /api/version` | The running server's version |
+| `GET /api/version` | The server's version, API protocol and capabilities |
 | `GET /api/agents` | How loupe draws an agent: the name its cursor shows and its colour |
 | `GET`, `POST /api/feedback` | An agent's report on loupe itself |
 | `DELETE /api/flags` | Delete one flag by `?id=`, or every flag on a `?target=` |
@@ -77,6 +78,7 @@ Common refusals on routes that change a device:
 | `GET`, `POST`, `DELETE /api/claims` | Claims |
 | `GET`, `POST`, `DELETE /api/transactions` | Say what an agent is in the middle of on a target, and wait for it to change ([transactions](#agent-transactions)) |
 | `POST /api/devices/handsoff` | Hands-off marker |
+| `GET`, `POST /api/shares`, `DELETE /api/shares/{id}`, `POST /api/shares/{id}/codes` | One-device shares, master token only ([shares](#shares-and-scoped-sessions)) |
 | `POST /api/control/release` | A viewer hands the target back before its hold runs out |
 
 ## Read the screen
@@ -940,7 +942,7 @@ devices, `emulator-` serials and synthetic answer 501. Not arbitrated.
 | 404 | `hostCamera` names a camera the emulator does not list. |
 | 413 | Over 32 MiB. |
 | 501 | `hostCamera` on anything but an AVD. |
-| 503 | Handset Camera's live feed is set up but unreachable: not installed on the Mac, its helper is missing, or another feeder on the Mac holds it. |
+| 503 | Handset Camera's live feed is set up but unreachable: not installed on the Mac, no helper (Handset has not registered one, see `POST /api/camera/helper`), or another feeder on the Mac holds it. |
 
 `applies` says when an app sees the image:
 
@@ -976,6 +978,57 @@ and stays staged, so the next frame posted plays with no restart. The feed is
 the Mac's, so every AVD on Handset Camera goes blank. Answers 200 `{target,
 ok, applies: "live", live: true, hostCamera}`; 409 when the AVD is not on
 Handset Camera; 501 on other targets.
+
+### `POST /api/camera/helper`, `DELETE /api/camera/helper`
+
+Handset Camera's live feed runs through `loupe-camfeed`, a helper that stays
+in Handset.app. A loupe outside Handset has no helper beside it, so Handset
+posts where its copy is each time it connects:
+
+```json
+{"path": "/Applications/Handset.app/Contents/Helpers/loupe-camfeed"}
+```
+
+loupe takes the path only when it is an absolute path to a regular executable
+file named `loupe-camfeed`, not a symlink, and `codesign` finds it signed with
+the identifier `dev.bmcreations.loupe.camfeed` by Handset's team
+(`2X56L589EV`), both fixed in loupe. It checks the signature again before each
+start of the helper, on the copy that start picked, even when Handset
+registered another copy while the start was under way. While the registered file is gone, the lookup skips it.
+A registered file that fails the check before a start is dropped: the frame
+that started it is already accepted, and the next one goes on down the lookup
+below, answering 503 with no helper when nothing else is found. Handset
+registers again on its next connect.
+
+`DELETE` forgets the helper, so no later start runs it. A helper already
+running is not stopped: it exits once no frame has reached it for a minute,
+and while a still is held (`POST /api/camera?hold=1`) that wait starts only
+when the feed is stopped (`DELETE /api/camera/feed`, or unstaging the camera).
+
+Both methods take loupe's own token as `Authorization: Bearer` and no other
+credential: not a paired session, the `loupe_token` or `loupe_session`
+cookie, `?token=`, or a share. The helper is a program loupe runs, so the
+route asks for what only the user's own processes can read from loupe's
+token file. A loupe run with `-no-auth` has no token, so it refuses both
+methods. A caller reads loupe's token file and sends its contents as the
+header.
+
+The registration is held in memory, so a restarted loupe has none until
+Handset posts again.
+
+Both answer 200 `{ok, path}` (`path` absent after `DELETE`). Not tied to a
+target and not arbitrated.
+
+The helper is looked up in this order: `$LOUPE_CAMFEED`, the registered
+helper, the file beside the loupe binary, then `.build/loupe-camfeed` in the
+working directory.
+
+| Status | Meaning |
+|---|---|
+| 400 | No `path`, or the path is not a `loupe-camfeed` file as above. |
+| 401 | No credential the API takes. |
+| 403 | A credential other than loupe's own token as a Bearer, or a loupe run with `-no-auth`. Nothing is registered or forgotten. |
+| 422 | The file's signature does not carry the identifier and team, or this is not a Mac. |
 
 ### `GET /api/camera/sources?target=<id>`
 
@@ -1632,10 +1685,35 @@ without TLS, or has no private address.
 
 ### `GET /api/version`
 
-Returns `{"version"}`: what `loupe version` prints, the release tag or `dev`
-for a plain `go build`. A supervisor that ships loupe beside itself compares it
-with the binary it bundles, to tell an old server still running after an update
-from the new one.
+What this server speaks, for a client deciding whether it can use the loupe
+that answers on its port, whoever installed it:
+
+```json
+{"version": "0.12.0", "protocol": 1, "minProtocol": 1,
+ "capabilities": ["apksim", "camfeed", "claims", "ext-pages", "extensions",
+                  "launch-inject", "managed-extensions", "overlays"],
+ "distribution": "app"}
+```
+
+- `version` is what `loupe version` prints: a release tag, a `git describe`
+  string, or `dev` for a plain `go build`. It is for display only. Do not
+  order or compare it.
+- `protocol` is an integer that goes up only when an existing route changes
+  in a way an old client cannot follow. `minProtocol` is the oldest client
+  protocol the server still serves. A client that speaks protocol `p` proceeds
+  when `minProtocol <= p <= protocol`. It is unrelated to the session wire
+  protocol in [protocol.md](protocol.md).
+- `capabilities` is sorted, one name per feature a client may need to switch
+  on. A name arrives with its feature and is never reused. The list is the
+  same for every run of one build; whether a feature is usable right now is
+  the feature's own route's answer.
+- `distribution` is `app` (Loupe.app), `brew` (the Homebrew service) or `dev`
+  (a checkout's `loupe-supervisor.sh`), from the `LOUPE_DISTRIBUTION`
+  environment variable its launcher sets. It is absent when the launcher set
+  none, or a value other than those three.
+
+A server older than this contract returns only `version`. Read it as protocol
+0 with no capabilities.
 
 ### `GET /api/agents[?agent=<id>...]`
 
@@ -2171,10 +2249,110 @@ and a request that arrives while one runs waits for it. A route waits on
 simctl at most 3s in all, that listing and its own together, and stops
 waiting when its request ends.
 
+## Shares and scoped sessions
+
+A share gives a holder of its code or agent token one target, for view or
+control, until a deadline. `loupe share` ([cli.md](cli.md#share-one-device))
+and the MCP `share` tool call these routes. All of them need the master
+token; any other caller, scoped or not, gets 403 `only the master token can
+share a device`.
+
+| Route | Purpose |
+|---|---|
+| `POST /api/shares` | Start a share |
+| `GET /api/shares` | List shares |
+| `DELETE /api/shares/{id}` | Revoke a share and everything under it |
+| `POST /api/shares/{id}/codes` | Mint another one-use browser code for a live share |
+
+**`POST /api/shares`** takes `{"target", "perm", "ttlSeconds", "label",
+"agent", "hold"}`. `perm` is `control` (default) or `view`. `ttlSeconds` of 0 means
+3600; the most is 86400. `agent: true` also mints an agent token. It answers
+201 `{"id", "target", "perm", "notAfter", "label", "codeId", "code",
+"agentSession", "agentToken"}`; `code` and `agentToken` are shown once.
+A bad `perm` or `ttlSeconds` is 400, an unknown target 404, and a target on
+a peer server 400.
+
+**`hold: true`** ties the share to this request. The answer is 201
+`application/x-ndjson` with `Cache-Control: no-store`, and stays open. Its
+first line is the share object above. After that the server writes
+`{"event":"alive"}` every 2 seconds, and a last line
+`{"event":"ended","why":"revoke"}` or `"why":"deadline"` when the share ends
+under the connection. The share lives exactly as long as that request: when
+it ends for any reason (the client closes it or dies, the server shuts down,
+a write fails, the share ends), the server revokes the share as
+`DELETE /api/shares/{id}` does, and signs its sessions out even if saving the
+revoke fails (the next start revokes it on disk). A new hold while the server
+is shutting down is 503. A server restart cannot carry the connection over:
+at startup the server revokes every held share, and the caller shares again.
+`loupe share` and the MCP `share` tool always set `hold`; they read the
+first line, treat 10 seconds without a line as a lost server, and give up on
+a first line that takes more than 15 seconds.
+
+Without `hold`, the share is a plain record with no owner connection. It
+ends at its deadline or a revoke and survives a server restart.
+
+**`GET /api/shares`** answers rows of `{"id", "label", "target", "perm",
+"createdAt", "notAfter", "revokedAt", "live", "sessions", "pendingCodes"}`.
+
+**`DELETE /api/shares/{id}`** answers `{"revoked": [ids]}` and 404 for an
+unknown id. Revoking closes the share's open streams with the ended reason
+`shareEnded` ([protocol.md](protocol.md#share-ended)) and releases its claims.
+**`POST /api/shares/{id}/codes`** answers 201 `{"id", "code",
+"expiresAt"}`, or 404 `share has ended`. The CLI has no command for it.
+
+A share's deadline is absolute: neither its cookie nor its sessions slide
+past it. Redeeming a share's code through `POST /api/pair` always gives a
+`browser` session, and works only while the share is live.
+
+### What a scoped session may call
+
+A scoped caller is a share's browser session or agent token. `GET
+/api/auth` answers it with a `scope` of `{"target", "perm", "notAfter",
+"share"}`. A request outside the table below answers 403 `{"error":
+"outside this share's scope"}`.
+
+| Needs | Routes |
+|---|---|
+| nothing | `GET /healthz`, `/api/version`, `/api/auth`; `POST /api/pair` |
+| `view` | `GET /api/targets`, `/ws`, `/wt`, `/api/screenshot`, `/api/ui`, `/api/frame`, `/api/frame/asset` |
+| `control` | `POST /api/input`, `/api/sequence`, `/api/control/release`; `GET`, `POST`, `DELETE /api/claims` |
+
+The viewer's static files are also served. The public tunnel carries a
+narrower set than the server accepts: `/wt` is not reachable through it.
+
+- **Target.** A route that takes `?target=` has a missing or empty one filled
+  with the share's target. Any other value is 403. `/api/targets` lists only
+  the share's target, and `/api/claims` only claims on it.
+- **Session.** `X-Loupe-Session` is set to the share id whatever the caller
+  sends, so claims and the trace carry it. `X-Loupe-Agent` defaults to
+  `share`. A `POST /api/claims` body that names a `session` is accepted, and
+  the name is ignored: the claim is held as the share id.
+  `X-Loupe-Viewer` must belong to a viewer streaming through this share.
+- **Input actions.** `/api/input` and `/api/sequence` accept `tap`, `swipe`,
+  `text`, `key`, `button`, `pinch`, `longPress`, `rotate`, `scroll`, `wait`,
+  `move` and `hardwareKeyboard`. `launch`, `terminate`, `openURL` and
+  `reclaim` are refused. The `start` and `force` query parameters are
+  dropped, so a scoped caller cannot boot a device. A stream request on a
+  target whose open would boot it (one that is not running) is refused,
+  and the viewer reads it as "just shut down".
+- **Ending.** When a share ends, its requests that are still running are
+  cancelled: waits in line for a claim, `/api/sequence` steps in progress
+  and match waits stop, and the share can no longer take a claim. Its
+  claims are then released. A release the claims lock refuses (another
+  loupe server holds it) is retried at 1, 2, 4, 8, 16 and 30 seconds;
+  past that, a claim left over lapses on its own after the claim lease.
+- **Over the tunnel.** The share listener adds the `X-Loupe-Share` header.
+  With it, only a session of that share authenticates: the master token,
+  an ordinary session, or another share's session is 401, and the token
+  prompt is never served. A client must not send it.
+- **Streams.** A scoped viewer's stream carries input only with `control`,
+  and omits clipboard, event and overlay messages.
+
 ## See also
 
 - [mcp.md](mcp.md): `loupe mcp`, its tools, and pushing flags over channels.
 - [cli.md](cli.md): the same tools as shell commands.
 - [flags.md](flags.md): flags, watches and interrupts, and where they can be sent.
 - [security.md](security.md): pairing a device with its own session, and revoking it.
+- [Shares and scoped sessions](#shares-and-scoped-sessions): the routes that mint and revoke a share.
 - [recording.md](recording.md): recording a target to MP4.

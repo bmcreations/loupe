@@ -59,7 +59,96 @@ const (
 	KindBrowser = "browser"
 	KindBearer  = "bearer"
 	KindPeer    = "peer"
+	// KindShare is a share's root row (CreateShare). It has no token: it
+	// exists so its browser code and agent token are its children, and one
+	// revoke of it ends the whole share.
+	KindShare = "share"
 )
+
+// Shares: one device, one permission, an absolute deadline.
+const (
+	// SharePrefix starts a share's id, so `loupe sessions revoke shr_…`
+	// reads as a share and a root row is never mistaken for a device.
+	SharePrefix = "shr_"
+	// PermView streams and reads the screen and UI tree; PermControl adds
+	// input and claims on the same target.
+	PermView    = "view"
+	PermControl = "control"
+	// ShareTTL is a share's deadline when none is asked for, and
+	// ShareMaxTTL the longest one allowed.
+	ShareTTL    = time.Hour
+	ShareMaxTTL = 24 * time.Hour
+	// sharesFile sits next to sessions.json and holds every scoped row.
+	// An older binary reads only sessions.json, so a downgrade drops scoped
+	// sessions instead of loading them without their scope.
+	sharesFile = "shares.json"
+)
+
+// ErrBadScope refuses a share whose target, permission or deadline is not
+// one CreateShare can grant.
+var ErrBadScope = errors.New("pairing: share scope is not valid")
+
+// ErrNoShare refuses a code mint for a share that is not live.
+var ErrNoShare = errors.New("pairing: no live share with that id")
+
+// Scope narrows a session to one target, one permission and a deadline.
+// A nil Scope is an unscoped session, with the master token's authority.
+type Scope struct {
+	// Target is the one target id the session may reach.
+	Target string `json:"target"`
+	// Perm is PermView or PermControl.
+	Perm string `json:"perm"`
+	// NotAfter is absolute. Authenticate never slides past it.
+	NotAfter time.Time `json:"notAfter"`
+	// Share is the shr_ id of the share the session belongs to.
+	Share string `json:"share"`
+}
+
+func permRank(p string) int {
+	switch p {
+	case PermView:
+		return 1
+	case PermControl:
+		return 2
+	}
+	return 0
+}
+
+// Allows reports whether the scope grants perm: control includes view.
+func (sc *Scope) Allows(perm string) bool {
+	return sc != nil && permRank(perm) > 0 && permRank(sc.Perm) >= permRank(perm)
+}
+
+// Within reports whether sc is at least as narrow as parent: the same
+// target and share, no more permission, and no later deadline.
+func (sc Scope) Within(parent Scope) bool {
+	return sc.Target != "" && sc.Target == parent.Target &&
+		sc.Share != "" && sc.Share == parent.Share &&
+		permRank(sc.Perm) > 0 && permRank(sc.Perm) <= permRank(parent.Perm) &&
+		!sc.NotAfter.IsZero() && !sc.NotAfter.After(parent.NotAfter)
+}
+
+func (sc *Scope) clone() *Scope {
+	if sc == nil {
+		return nil
+	}
+	c := *sc
+	return &c
+}
+
+// validTargetID keeps a share's target to what a target id looks like:
+// printable, no spaces, bounded.
+func validTargetID(id string) bool {
+	if id == "" || len(id) > 256 {
+		return false
+	}
+	for _, r := range id {
+		if r <= ' ' || r > '~' {
+			return false
+		}
+	}
+	return true
+}
 
 // ErrBadCode is every reason a redemption fails: unknown, expired, already
 // spent, or minted by a session since revoked. One error for all of them, so
@@ -91,11 +180,28 @@ type Session struct {
 	// UserAgent and RemoteAddr are the redeeming request's, at pairing.
 	UserAgent  string `json:"userAgent,omitempty"`
 	RemoteAddr string `json:"remoteAddr,omitempty"`
+	// Scope narrows the session to one target until a deadline. Nil keeps
+	// the master token's authority. Rows with a scope live in shares.json.
+	Scope *Scope `json:"scope,omitempty"`
+	// Held marks a share root whose owner holds a connection open to this
+	// server for the share's life. It never outlives that connection, so
+	// the next start revokes it (RevokeHeldShares).
+	Held bool `json:"held,omitempty"`
 }
 
-// Live reports whether the session can still authenticate at now.
+// Live reports whether the session can still authenticate at now. A scoped
+// session also ends at its scope's deadline, whatever ExpiresAt says.
 func (s *Session) Live(now time.Time) bool {
-	return s.RevokedAt == nil && now.Before(s.ExpiresAt)
+	if s.RevokedAt != nil || !now.Before(s.ExpiresAt) {
+		return false
+	}
+	return s.Scope == nil || now.Before(s.Scope.NotAfter)
+}
+
+func (s *Session) clone() Session {
+	c := *s
+	c.Scope = s.Scope.clone()
+	return c
 }
 
 // Code is a pending pairing code. The code itself is never kept.
@@ -109,6 +215,16 @@ type Code struct {
 	Parent    string    `json:"parent"`
 	CreatedAt time.Time `json:"createdAt"`
 	ExpiresAt time.Time `json:"expiresAt"`
+	// Scope is set on a share's browser code and passed to the session it
+	// is redeemed for. Scoped codes live in shares.json.
+	Scope *Scope `json:"scope,omitempty"`
+}
+
+func (c *Code) clone() Code {
+	cp := *c
+	cp.Target = append([]string(nil), c.Target...)
+	cp.Scope = c.Scope.clone()
+	return cp
 }
 
 // MintRequest is what a code is minted for.
@@ -129,6 +245,10 @@ type RedeemRequest struct {
 	Label      string
 	UserAgent  string
 	RemoteAddr string
+	// Share, when set, redeems only a code of that share: the share
+	// listener's binding (X-Loupe-Share). Any other code fails as a bad
+	// code and stays unspent.
+	Share string
 }
 
 // Store holds sessions and pending codes behind one lock, and writes every
@@ -136,7 +256,12 @@ type RedeemRequest struct {
 type Store struct {
 	mu   sync.Mutex
 	path string
-	now  func() time.Time
+	// sharesPath is shares.json beside path; empty when path is.
+	sharesPath string
+	// sharesOnDisk is whether shares.json exists or has been written, so
+	// a server that never shares never creates it.
+	sharesOnDisk bool
+	now          func() time.Time
 
 	sessions map[string]*Session // by hash
 	byID     map[string]*Session
@@ -161,19 +286,41 @@ func Open(path string) (*Store, error) {
 	if path == "" {
 		return s, nil
 	}
+	s.sharesPath = filepath.Join(filepath.Dir(path), sharesFile)
+	if err := s.load(path, false); err != nil {
+		return nil, err
+	}
+	// shares.json is read the same way: unreadable is an error, so a
+	// broken file never turns into an empty one on the next write.
+	if err := s.load(s.sharesPath, true); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+// load reads one file into the store. From shares.json only scoped rows are
+// taken: an unscoped row there would be a credential with the master
+// token's authority that sessions.json never listed.
+func (s *Store) load(path string, shares bool) error {
 	raw, err := os.ReadFile(path)
 	if os.IsNotExist(err) {
-		return s, nil
+		return nil
 	}
 	if err != nil {
-		return nil, err
+		return err
+	}
+	if shares {
+		s.sharesOnDisk = true
 	}
 	var f file
 	if err := json.Unmarshal(raw, &f); err != nil {
-		return nil, fmt.Errorf("%s: %w", path, err)
+		return fmt.Errorf("%s: %w", path, err)
 	}
 	for _, row := range f.Sessions {
 		if row == nil || row.ID == "" || row.Hash == "" {
+			continue
+		}
+		if shares != (row.Scope != nil) || (row.Kind == KindShare && row.Scope == nil) {
 			continue
 		}
 		s.sessions[row.Hash] = row
@@ -181,12 +328,12 @@ func Open(path string) (*Store, error) {
 		s.flushed[row.ID] = row.LastUsedAt
 	}
 	for _, c := range f.Codes {
-		if c == nil || c.Hash == "" {
+		if c == nil || c.Hash == "" || shares != (c.Scope != nil) {
 			continue
 		}
 		s.codes[c.Hash] = c
 	}
-	return s, nil
+	return nil
 }
 
 // SetClock replaces the store's clock, for tests.
@@ -211,7 +358,9 @@ func (s *Store) Mint(req MintRequest) (Code, string, error) {
 		req.Parent = ParentMaster
 	}
 	if req.Parent != ParentMaster {
-		if p := s.byID[req.Parent]; p == nil || !p.Live(now) || !p.CanPair {
+		// A scoped session never mints through Mint: its codes would carry
+		// no scope. A share's codes come from CreateShare and MintShareCode.
+		if p := s.byID[req.Parent]; p == nil || !p.Live(now) || !p.CanPair || p.Scope != nil {
 			return Code{}, "", ErrParentGone
 		}
 	}
@@ -251,10 +400,22 @@ func (s *Store) Redeem(code string, req RedeemRequest) (Session, string, Code, e
 	if c == nil || !now.Before(c.ExpiresAt) {
 		return Session{}, "", Code{}, ErrBadCode
 	}
-	if c.Parent != ParentMaster {
+	// The listener's binding: through a share's tunnel only that share's
+	// codes redeem.
+	if req.Share != "" && (c.Scope == nil || c.Scope.Share != req.Share) {
+		return Session{}, "", Code{}, ErrBadCode
+	}
+	switch {
+	case c.Scope != nil:
+		// A share's code redeems only into a browser session, only while
+		// its share is live, and only for a scope inside the share's.
+		if req.Kind != KindBrowser || !now.Before(c.Scope.NotAfter) || !s.shareHoldsLocked(c.Parent, *c.Scope, now) {
+			return Session{}, "", Code{}, ErrBadCode
+		}
+	case c.Parent != ParentMaster:
 		// A code outlives nothing it was minted by: a session revoked after
 		// minting must not reach a new device through a code it left behind.
-		if p := s.byID[c.Parent]; p == nil || !p.Live(now) || !p.CanPair {
+		if p := s.byID[c.Parent]; p == nil || !p.Live(now) || !p.CanPair || p.Scope != nil {
 			return Session{}, "", Code{}, ErrBadCode
 		}
 	}
@@ -277,6 +438,11 @@ func (s *Store) Redeem(code string, req RedeemRequest) (Session, string, Code, e
 		UserAgent:  req.UserAgent,
 		RemoteAddr: req.RemoteAddr,
 	}
+	if c.Scope != nil {
+		row.Scope = c.Scope.clone()
+		row.CanPair, row.Agent = false, false
+		row.ExpiresAt = c.Scope.NotAfter
+	}
 	delete(s.codes, h)
 	s.sessions[row.Hash] = row
 	s.byID[row.ID] = row
@@ -287,7 +453,167 @@ func (s *Store) Redeem(code string, req RedeemRequest) (Session, string, Code, e
 		return Session{}, "", Code{}, err
 	}
 	s.flushed[row.ID] = now
-	return *row, token, *c, nil
+	return row.clone(), token, c.clone(), nil
+}
+
+// shareHoldsLocked reports whether shareID is a live share root whose scope
+// contains sc.
+func (s *Store) shareHoldsLocked(shareID string, sc Scope, now time.Time) bool {
+	root := s.byID[shareID]
+	return root != nil && root.Kind == KindShare && root.ID == sc.Share &&
+		root.Scope != nil && root.Live(now) && sc.Within(*root.Scope)
+}
+
+// ShareRequest is what CreateShare grants.
+type ShareRequest struct {
+	// Target is the one target id, already resolved by the caller.
+	Target string
+	// Perm is PermView or PermControl.
+	Perm string
+	// TTL is how long the share lasts. Zero is ShareTTL; more than
+	// ShareMaxTTL is refused.
+	TTL   time.Duration
+	Label string
+	// Agent also mints a bearer token for a remote agent.
+	Agent bool
+	// Held marks the root Held: its owner keeps a connection open for it.
+	Held bool
+}
+
+// ShareGrant is a new share and its credentials. CodeRaw and AgentToken
+// are returned here once and never again.
+type ShareGrant struct {
+	Share      Session
+	Code       Code
+	CodeRaw    string
+	Agent      *Session
+	AgentToken string
+}
+
+// CreateShare makes a share root and its credentials: one browser code,
+// redeemable once until the deadline, and, when asked, an agent bearer
+// token. Both are the root's children, so revoking the root ends them.
+func (s *Store) CreateShare(req ShareRequest) (ShareGrant, error) {
+	if req.TTL == 0 {
+		req.TTL = ShareTTL
+	}
+	if !validTargetID(req.Target) || permRank(req.Perm) == 0 || req.TTL < 0 || req.TTL > ShareMaxTTL {
+		return ShareGrant{}, ErrBadScope
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.now()
+	id := SharePrefix + newID()
+	scope := Scope{Target: req.Target, Perm: req.Perm, NotAfter: now.Add(req.TTL), Share: id}
+	root := &Session{
+		ID: id,
+		// No token is ever issued for a root; the hash is of a secret
+		// nobody holds, so the row cannot be presented.
+		Hash:       hashString("share-root:" + hex.EncodeToString(randomBytes(32))),
+		Kind:       KindShare,
+		Label:      req.Label,
+		Parent:     ParentMaster,
+		CreatedAt:  now,
+		LastUsedAt: now,
+		ExpiresAt:  scope.NotAfter,
+		Scope:      scope.clone(),
+		Held:       req.Held,
+	}
+	code, raw := s.newShareCodeLocked(root, now)
+	var agent *Session
+	var token string
+	if req.Agent {
+		token = SessionPrefix + base64.RawURLEncoding.EncodeToString(randomBytes(32))
+		agent = &Session{
+			ID: newID(), Hash: hashString(token), Kind: KindBearer, Label: req.Label,
+			Parent: id, Agent: true, CreatedAt: now, LastUsedAt: now,
+			ExpiresAt: scope.NotAfter, Scope: scope.clone(),
+		}
+	}
+	s.sessions[root.Hash] = root
+	s.byID[root.ID] = root
+	s.codes[code.Hash] = code
+	if agent != nil {
+		s.sessions[agent.Hash] = agent
+		s.byID[agent.ID] = agent
+	}
+	if err := s.saveLocked(); err != nil {
+		delete(s.sessions, root.Hash)
+		delete(s.byID, root.ID)
+		delete(s.codes, code.Hash)
+		if agent != nil {
+			delete(s.sessions, agent.Hash)
+			delete(s.byID, agent.ID)
+		}
+		return ShareGrant{}, err
+	}
+	s.flushed[root.ID] = now
+	g := ShareGrant{Share: root.clone(), Code: code.clone(), CodeRaw: formatCode(raw)}
+	if agent != nil {
+		s.flushed[agent.ID] = now
+		a := agent.clone()
+		g.Agent, g.AgentToken = &a, token
+	}
+	return g, nil
+}
+
+// MintShareCode makes another one-use browser code for a live share, for a
+// second person. It expires with the share.
+func (s *Store) MintShareCode(shareID string) (Code, string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.now()
+	root := s.byID[shareID]
+	if root == nil || root.Kind != KindShare || root.Scope == nil || !root.Live(now) {
+		return Code{}, "", ErrNoShare
+	}
+	code, raw := s.newShareCodeLocked(root, now)
+	s.codes[code.Hash] = code
+	if err := s.saveLocked(); err != nil {
+		delete(s.codes, code.Hash)
+		return Code{}, "", err
+	}
+	return code.clone(), formatCode(raw), nil
+}
+
+// newShareCodeLocked builds a browser code for root. It lasts as long as
+// the share does rather than CodeTTL, since a share link is sent and opened
+// later; it still redeems once.
+func (s *Store) newShareCodeLocked(root *Session, now time.Time) (*Code, string) {
+	raw := newCode()
+	return &Code{
+		ID:        newID(),
+		Hash:      hashString(raw),
+		Target:    []string{root.Scope.Target},
+		Label:     root.Label,
+		Parent:    root.ID,
+		CreatedAt: now,
+		ExpiresAt: root.Scope.NotAfter,
+		Scope:     root.Scope.clone(),
+	}, raw
+}
+
+// Shares lists share roots, oldest first, live and revoked until pruned.
+func (s *Store) Shares() []Session {
+	var out []Session
+	for _, row := range s.Sessions() {
+		if row.Kind == KindShare {
+			out = append(out, row)
+		}
+	}
+	return out
+}
+
+// ScopedLive reports whether the scoped session id can still authenticate:
+// itself live, and its share live and containing its scope. It does not
+// touch the session. An unscoped or unknown id is false.
+func (s *Store) ScopedLive(id string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	row := s.byID[id]
+	now := s.now()
+	return row != nil && row.Kind != KindShare && row.Scope != nil && row.Live(now) &&
+		s.shareHoldsLocked(row.Scope.Share, *row.Scope, now)
 }
 
 // Authenticate looks a session token up and, when it is live, slides its
@@ -302,11 +628,19 @@ func (s *Store) Authenticate(token string) (Session, bool) {
 	defer s.mu.Unlock()
 	row := s.sessions[h]
 	now := s.now()
-	if row == nil || !row.Live(now) {
+	if row == nil || row.Kind == KindShare || !row.Live(now) {
+		return Session{}, false
+	}
+	// A scoped session is good only while its share is, and only for a
+	// scope inside the share's.
+	if row.Scope != nil && !s.shareHoldsLocked(row.Scope.Share, *row.Scope, now) {
 		return Session{}, false
 	}
 	row.LastUsedAt = now
-	row.ExpiresAt = now.Add(SessionTTL)
+	// A scoped session's deadline is absolute: it never slides.
+	if row.Scope == nil {
+		row.ExpiresAt = now.Add(SessionTTL)
+	}
 	if now.Sub(s.flushed[row.ID]) >= touchEvery {
 		// A failed write costs only the slide since the last one.
 		// Either way the next try waits touchEvery, so a failing disk is not
@@ -314,7 +648,7 @@ func (s *Store) Authenticate(token string) (Session, bool) {
 		_ = s.saveLocked()
 		s.flushed[row.ID] = now
 	}
-	return *row, true
+	return row.clone(), true
 }
 
 // Get returns a session by id, live or not.
@@ -325,7 +659,7 @@ func (s *Store) Get(id string) (Session, bool) {
 	if row == nil {
 		return Session{}, false
 	}
-	return *row, true
+	return row.clone(), true
 }
 
 // Sessions lists every row, oldest first: live ones, and revoked ones until
@@ -336,7 +670,7 @@ func (s *Store) Sessions() []Session {
 	s.pruneLocked(s.now())
 	out := make([]Session, 0, len(s.byID))
 	for _, row := range s.byID {
-		out = append(out, *row)
+		out = append(out, row.clone())
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].CreatedAt.Equal(out[j].CreatedAt) {
@@ -355,7 +689,7 @@ func (s *Store) Codes() []Code {
 	s.pruneLocked(s.now())
 	out := make([]Code, 0, len(s.codes))
 	for _, c := range s.codes {
-		out = append(out, *c)
+		out = append(out, c.clone())
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].CreatedAt.Equal(out[j].CreatedAt) {
@@ -454,6 +788,46 @@ func (s *Store) RevokeOthers(keep string) ([]string, error) {
 }
 
 func (s *Store) revokeLocked(set map[string]bool) ([]string, error) {
+	return s.revokeSetLocked(set, true)
+}
+
+// RevokeNow is Revoke for a share whose owner is gone: a failed save still
+// leaves the sessions signed out here, since access has to end now, and
+// returns the error. A held share left live on disk by that failure is
+// revoked at the next start. ok is false when no session has that id.
+func (s *Store) RevokeNow(id string) (revoked []string, ok bool, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.byID[id] == nil {
+		return nil, false, nil
+	}
+	revoked, err = s.revokeSetLocked(s.subtreeLocked(id), false)
+	return revoked, true, err
+}
+
+// RevokeHeldShares revokes every held share and everything under it. It
+// runs at startup: no owner connection survives a restart, so no held share
+// may either. Like RevokeNow, a failed save keeps them revoked here.
+func (s *Store) RevokeHeldShares() ([]string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	set := map[string]bool{}
+	for _, row := range s.byID {
+		if row.Kind == KindShare && row.Held && row.RevokedAt == nil {
+			for id := range s.subtreeLocked(row.ID) {
+				set[id] = true
+			}
+		}
+	}
+	if len(set) == 0 {
+		return nil, nil
+	}
+	return s.revokeSetLocked(set, false)
+}
+
+// revokeSetLocked revokes set and drops the codes its sessions left
+// pending. rollback puts them back when the save fails.
+func (s *Store) revokeSetLocked(set map[string]bool, rollback bool) ([]string, error) {
 	now := s.now()
 	type undo struct {
 		row *Session
@@ -482,6 +856,10 @@ func (s *Store) revokeLocked(set map[string]bool) ([]string, error) {
 		return nil, nil
 	}
 	if err := s.saveLocked(); err != nil {
+		if !rollback {
+			sort.Strings(revoked)
+			return revoked, err
+		}
 		for _, u := range undos {
 			u.row.RevokedAt = u.was
 		}
@@ -546,28 +924,51 @@ func (s *Store) pruneLocked(now time.Time) {
 // saveLocked prunes and writes the store atomically, 0600, the way
 // peer.Store does. Nothing in the file is a credential, so the mode is
 // defence in depth.
+//
+// Scoped rows go to shares.json and the rest to sessions.json, so an older
+// binary, which reads only sessions.json, never loads a scoped session as an
+// unscoped one.
 func (s *Store) saveLocked() error {
 	s.pruneLocked(s.now())
 	if s.path == "" {
 		return nil
 	}
-	f := file{Sessions: []*Session{}, Codes: []*Code{}}
+	plain := file{Sessions: []*Session{}, Codes: []*Code{}}
+	scoped := file{Sessions: []*Session{}, Codes: []*Code{}}
 	for _, row := range s.byID {
-		f.Sessions = append(f.Sessions, row)
+		if row.Scope != nil {
+			scoped.Sessions = append(scoped.Sessions, row)
+		} else {
+			plain.Sessions = append(plain.Sessions, row)
+		}
 	}
 	for _, c := range s.codes {
-		f.Codes = append(f.Codes, c)
+		if c.Scope != nil {
+			scoped.Codes = append(scoped.Codes, c)
+		} else {
+			plain.Codes = append(plain.Codes, c)
+		}
 	}
+	if len(scoped.Sessions) > 0 || len(scoped.Codes) > 0 || s.sharesOnDisk {
+		if err := writeFile(s.sharesPath, scoped); err != nil {
+			return err
+		}
+		s.sharesOnDisk = true
+	}
+	return writeFile(s.path, plain)
+}
+
+func writeFile(path string, f file) error {
 	sort.Slice(f.Sessions, func(i, j int) bool { return f.Sessions[i].ID < f.Sessions[j].ID })
 	sort.Slice(f.Codes, func(i, j int) bool { return f.Codes[i].ID < f.Codes[j].ID })
 	raw, err := json.MarshalIndent(f, "", "  ")
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(s.path), 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
-	tmp := s.path + ".tmp"
+	tmp := path + ".tmp"
 	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
 		return err
 	}
@@ -575,7 +976,7 @@ func (s *Store) saveLocked() error {
 	if err := os.Chmod(tmp, 0o600); err != nil {
 		return err
 	}
-	return os.Rename(tmp, s.path)
+	return os.Rename(tmp, path)
 }
 
 // NormalizeCode reads a code the way a person types it: any case, with or

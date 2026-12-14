@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -25,6 +26,7 @@ type mcpFlags struct {
 	target  string
 	edit    bool
 	session string
+	share   bool
 }
 
 func parseMCPFlags(args []string) (mcpFlags, error) {
@@ -37,6 +39,9 @@ func parseMCPFlags(args []string) (mcpFlags, error) {
 	fs.StringVar(&f.target, "target", os.Getenv("LOUPE_TARGET"), "the target a device tool drives when its call names none (default: LOUPE_TARGET, else the one running device)")
 	fs.BoolVar(&f.edit, "edit", false, "add the edit_source tool, which changes files under the working directory without a Read first, and quote the lines around a flag's likely source so the model can edit from the message")
 	fs.StringVar(&f.session, "session", mcpSession(), "X-Loupe-Session on every call, so the tools act under the claim the agent holds over HTTP with the same session (default: LOUPE_SESSION, then CLAUDE_CODE_SESSION_ID, else a new one per process)")
+	// Off by default: a share publishes a device on a public link, so an
+	// agent gets the tool only when the person who set it up says so.
+	fs.BoolVar(&f.share, "share", false, "add the share tool, which starts, reports and stops one public share link (the same as `loupe share`); the share ends when this process exits")
 	if err := fs.Parse(args); err != nil {
 		return mcpFlags{}, err
 	}
@@ -81,7 +86,38 @@ func runMCP(args []string) int {
 	// default for it exits without releasing a claim.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	defer stop()
-	if err := mcpserver.Run(ctx, c, &mcp.StdioTransport{}); err != nil && !errors.Is(err, context.Canceled) {
+
+	// A share's token carries its scope: one target, view or control, until
+	// a deadline. Read it before serving, so the tool list is cut to what
+	// the server would allow and the target is the shared one.
+	lctx, lcancel := context.WithTimeout(ctx, 15*time.Second)
+	err = c.LoadScope(lctx)
+	lcancel()
+	if err != nil {
+		logger.Print(err)
+		return 1
+	}
+	var share *mcpShare
+	if sc := c.Scope(); sc != nil {
+		if f.target != "" && f.target != sc.Target {
+			logger.Printf("this token is scoped to %s; -target %s is ignored", sc.Target, f.target)
+		}
+		if f.share {
+			logger.Print("-share is ignored: a scoped token cannot start a share")
+		}
+	} else if f.share {
+		share = newMCPShare(ctx, f.addr, tok)
+		c.AddServerTools(share.register)
+	}
+
+	err = mcpserver.Run(ctx, c, &mcp.StdioTransport{})
+	// Run returns on stdin EOF without a signal, so the share is ended here
+	// rather than by ctx: the tunnel and the server-side share go with this
+	// process either way.
+	if share != nil {
+		share.Close()
+	}
+	if err != nil && !errors.Is(err, context.Canceled) {
 		logger.Print(err)
 		return 1
 	}

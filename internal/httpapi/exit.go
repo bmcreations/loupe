@@ -9,7 +9,7 @@ import (
 // ExitStopBudget is how long exit gives the billed-device stops, counted
 // from the signal. Under launchd it binds only with a long enough
 // ExitTimeOut: launchd SIGKILLs a job that long after its SIGTERM, 5 s
-// unless the plist sets one. launchd/dev.bmcreations.loupe.plist sets 30 s,
+// unless the plist sets one. launchd/dev.bmcreations.loupe.dev.plist sets 30 s,
 // and loupe-supervisor.sh, which that plist runs, passes the SIGTERM on up
 // to 2 s late and gives loupe 25 s to exit before it SIGKILLs it.
 const ExitStopBudget = 10 * time.Second
