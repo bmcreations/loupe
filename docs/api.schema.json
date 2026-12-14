@@ -189,6 +189,9 @@
       },
       "type": "array"
     },
+    "GET /api/pairings/approval": {
+      "$ref": "#/$defs/httpapi.ApprovalInfo"
+    },
     "GET /api/presets": {
       "$ref": "#/$defs/httpapi.PresetsResponse"
     },
@@ -458,6 +461,12 @@
     },
     "POST /api/pairings request": {
       "$ref": "#/$defs/httpapi.PairingRequest"
+    },
+    "POST /api/pairings/approval": {
+      "$ref": "#/$defs/httpapi.ApprovalEvent"
+    },
+    "POST /api/pairings/approval request": {
+      "$ref": "#/$defs/httpapi.ApprovalRequest"
     },
     "POST /api/presets/apply": {
       "$ref": "#/$defs/httpapi.PresetApplyResponse"
@@ -1010,6 +1019,70 @@
         "package",
         "pid"
       ],
+      "type": "object"
+    },
+    "httpapi.ApprovalEvent": {
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "digits": {
+          "type": "string"
+        },
+        "error": {
+          "type": "string"
+        },
+        "fingerprint": {
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "httpapi.ApprovalInfo": {
+      "properties": {
+        "address": {
+          "type": "string"
+        },
+        "digits": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "label",
+        "digits",
+        "address"
+      ],
+      "type": "object"
+    },
+    "httpapi.ApprovalRequest": {
+      "properties": {
+        "approve": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        },
+        "url": {
+          "type": "string"
+        }
+      },
       "type": "object"
     },
     "httpapi.AppsResponse": {

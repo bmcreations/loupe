@@ -306,6 +306,9 @@ var endpoints = []endpoint{
 	{"POST /api/pairings 201", dirResponse, httpapi.PairingResponse{}},
 	// 403: the caller is a session without canPair.
 	{"POST /api/pairings 403", dirResponse, httpapi.ErrorResponse{}},
+	{"GET /api/pairings/approval", dirResponse, httpapi.ApprovalInfo{}},
+	{"POST /api/pairings/approval request", dirRequest, httpapi.ApprovalRequest{}},
+	{"POST /api/pairings/approval", dirResponse, httpapi.ApprovalEvent{}},
 	{"GET /api/pairings", dirResponse, []httpapi.PairingInfo{}},
 	{"DELETE /api/pairings/ 200", dirResponse, httpapi.OKResponse{}},
 	{"DELETE /api/pairings/ 404", dirResponse, httpapi.ErrorResponse{}},

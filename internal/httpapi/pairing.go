@@ -429,6 +429,9 @@ func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch req.Kind {
+	case "approval":
+		s.receiveApproval(w, r, req.Label)
+		return
 	case pairing.KindBrowser, pairing.KindBearer, pairing.KindPeer:
 	default:
 		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: `kind must be "browser", "bearer" or "peer"`})

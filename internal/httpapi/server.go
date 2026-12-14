@@ -106,6 +106,7 @@ type Server struct {
 	pairing *pairing.Store
 	// pairLimit throttles failed POST /api/pair attempts.
 	pairLimit *pairLimiter
+	approvals approvalInbox
 	// cookieSet is when each browser session's cookie was last sent, so its
 	// Max-Age is refreshed once a day rather than on every response.
 	cookieMu  sync.Mutex
@@ -388,6 +389,7 @@ var routes = []route{
 	{"/api/version", []string{http.MethodGet}, (*Server).handleVersion, ""},
 	{"/api/pair", []string{http.MethodPost}, (*Server).handlePair, ""},
 	{"/api/pairings", []string{http.MethodGet, http.MethodPost}, (*Server).handlePairings, ""},
+	{"/api/pairings/approval", []string{http.MethodGet, http.MethodPost}, (*Server).handleApproval, ""},
 	{"/api/pairings/", []string{http.MethodDelete}, (*Server).handlePairingItem, ""},
 	{"/api/sessions", []string{http.MethodGet, http.MethodDelete}, (*Server).handleSessions, ""},
 	{"/api/sessions/", []string{http.MethodDelete}, (*Server).handleSessionItem, ""},
