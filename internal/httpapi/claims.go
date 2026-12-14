@@ -106,6 +106,18 @@ type ClaimInfo struct {
 	// (POST /api/claims?wait=), first in line first. A claim taken through
 	// another server lists only the waiters on that one.
 	Waiters []WaitingInfo `json:"waiters,omitempty"`
+	// grant is the grant or renewal this info answers, set by take and by a
+	// wait's grant; see claimBook.rollback.
+	grant claimGrant
+}
+
+// claimGrant is one grant or renewal of a claim through this server. gen is
+// the claim's gen when it was made, so a later renewal on any server tells
+// it apart. fresh is set when it made the claim rather than renewing one.
+type claimGrant struct {
+	fresh bool
+	since time.Time
+	gen   uint64
 }
 
 // WaitingInfo is an agent refused because a person holds the target, from
@@ -157,6 +169,10 @@ type claim struct {
 	holdUntil time.Time
 	// via is the server the claim was last taken through; see savedClaim.Via.
 	via string
+	// gen changes, from claimBook.grants, each time the claim is granted or
+	// renewed: through this server, or through another as the file shows. A
+	// rollback ends the claim only while gen is still the one it granted.
+	gen uint64
 }
 
 // stopReserveWork is the longest a shutdown or delete runs once its sessions
@@ -299,7 +315,9 @@ type refusalNote struct {
 // only while something streams, and an agent driving a device nobody is
 // watching is exactly the case this has to cover.
 type claimBook struct {
-	mu       sync.Mutex
+	mu sync.Mutex
+	// grants numbers the claims' gens. Guarded by mu.
+	grants   uint64
 	now      func() time.Time
 	record   func(map[string]any)
 	claims   map[string]*claim
@@ -498,7 +516,8 @@ func (b *claimBook) fold(f *claimFile, d claimData) {
 		}
 		c.agent, c.link, c.saved, c.holdUntil, c.via = sc.Agent, sc.Link, sc.Seen, sc.HoldUntil, sc.Via
 		if sc.Seen.After(c.seen) {
-			c.seen = sc.Seen
+			// The holder renewed it through another server.
+			c.seen, c.gen = sc.Seen, b.nextGrant()
 		}
 	}
 	for id := range b.claims {
@@ -902,14 +921,15 @@ func (b *claimBook) take(id, agent, session, link string) (got, holder *ClaimInf
 				return false
 			}
 			changed := c.agent != agent || (link != "" && link != c.link) || c.via != b.self
-			c.agent, c.seen, c.via = agent, now, b.self
+			c.agent, c.seen, c.via, c.gen = agent, now, b.self, b.nextGrant()
 			if link != "" {
 				c.link = link
 			}
 			got = b.info(id, c)
+			got.grant = claimGrant{since: c.since, gen: c.gen}
 			return changed || now.Sub(c.saved) >= claimSaveEvery
 		}
-		c = &claim{agent: agent, session: session, link: link, since: now, seen: now, via: b.self}
+		c = &claim{agent: agent, session: session, link: link, since: now, seen: now, via: b.self, gen: b.nextGrant()}
 		b.claims[id] = c
 		delete(b.lapsed, lapseKey{id, key})
 		// A caller whose wait ran out takes its place in line with it.
@@ -919,6 +939,7 @@ func (b *claimBook) take(id, agent, session, link string) (got, holder *ClaimInf
 		}
 		b.trace(map[string]any{"action": "claim", "target": id, "agent": agent, "session": session})
 		got = b.info(id, c)
+		got.grant = claimGrant{fresh: true, since: c.since, gen: c.gen}
 		return true
 	})
 	if err == nil && stopping {
@@ -959,6 +980,45 @@ func (b *claimBook) release(id, agent, session string, force bool) (holder *Clai
 		return true
 	})
 	return holder, gone, released, err
+}
+
+// rollback ends the claim got made, after the thaw behind it failed. It
+// ends it only while it is still that grant: got's holder and since, last
+// taken through this server, with no renewal and no hold since on any
+// server. A renewal in between was answered 200 and drives on the claim, so
+// the claim stays. A renewal (got.grant.fresh unset) ends nothing. It reports
+// whether the claim ended, and fails with errClaimLockBusy, ending nothing,
+// as release does.
+func (b *claimBook) rollback(id string, got *ClaimInfo) (ended bool, err error) {
+	g := got.grant
+	if !g.fresh {
+		return false, nil
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	key := callerKey(got.Agent, got.Session)
+	err = b.update(claimLockWait, func() bool {
+		c := b.claims[id]
+		if c == nil || c.key() != key || !c.since.Equal(g.since) || c.via != b.self || c.gen != g.gen ||
+			c.holds > 0 || b.now().Before(c.holdUntil) {
+			return false
+		}
+		delete(b.claims, id)
+		if d, ok := b.driving[id]; ok && d.agent == cmpOr(c.agent, "agent") {
+			delete(b.driving, id)
+		}
+		b.freed[id] = "release"
+		b.trace(map[string]any{"action": "claimRollback", "target": id, "agent": c.agent, "session": c.session})
+		ended = true
+		return true
+	})
+	return ended, err
+}
+
+// nextGrant returns a new claim gen. Called with mu held.
+func (b *claimBook) nextGrant() uint64 {
+	b.grants++
+	return b.grants
 }
 
 // reserveStop marks id as being stopped in the claims file, so no server on
@@ -1175,7 +1235,7 @@ func (b *claimBook) seen(id, agent, session string) {
 	if c == nil || c.key() != key {
 		return
 	}
-	c.seen = b.now()
+	c.seen, c.gen = b.now(), b.nextGrant()
 	if c.seen.Sub(c.saved) >= claimSaveEvery {
 		_ = b.update(0, func() bool {
 			c := b.claims[id]
@@ -1233,7 +1293,7 @@ func (b *claimBook) hold(id, agent, session string) (func(), error) {
 				if b.claims[id] != c {
 					return false
 				}
-				c.seen = b.now()
+				c.seen, c.gen = b.now(), b.nextGrant()
 				if c.holds == 0 {
 					c.holdUntil = time.Time{}
 				}
@@ -1563,7 +1623,6 @@ func (s *Server) handleClaims(w http.ResponseWriter, r *http.Request) {
 		s.waitForClaim(w, r, id, agent, session, req.Link, wait)
 		return
 	}
-	fresh := !s.claims.heldBy(id, agent, session)
 	got, holder, err := s.claims.take(id, agent, session, req.Link)
 	if errors.Is(err, errTargetStopping) {
 		s.claimStopping(w, r, id, agent, session)
@@ -1576,7 +1635,7 @@ func (s *Server) handleClaims(w http.ResponseWriter, r *http.Request) {
 		s.claimRefused(w, r, id, agent, session, holder, "")
 		return
 	}
-	s.claimTaken(w, r, id, got, fresh)
+	s.claimTaken(w, r, id, got)
 }
 
 // waitForClaim is POST /api/claims?wait=: the claim now, or once its holder's
@@ -1588,7 +1647,6 @@ func (s *Server) waitForClaim(w http.ResponseWriter, r *http.Request, id, agent,
 		})
 		return
 	}
-	fresh := !s.claims.heldBy(id, agent, session)
 	got, holder, reason, err := s.claims.wait(r.Context(), id, agent, session, link, wait)
 	if errors.Is(err, errTargetStopping) {
 		s.claimStopping(w, r, id, agent, session)
@@ -1598,7 +1656,7 @@ func (s *Server) waitForClaim(w http.ResponseWriter, r *http.Request, id, agent,
 		return
 	}
 	if got != nil {
-		s.claimTaken(w, r, id, got, fresh)
+		s.claimTaken(w, r, id, got)
 		return
 	}
 	switch reason {
@@ -1645,9 +1703,10 @@ func (s *Server) claimRefused(w http.ResponseWriter, r *http.Request, id, agent,
 }
 
 // claimTaken answers a claim taken or renewed with its 200, or with 502
-// when the simulator behind it stays frozen; a claim fresh from this call
-// then ends, and a renewed one stays the caller's.
-func (s *Server) claimTaken(w http.ResponseWriter, r *http.Request, id string, got *ClaimInfo, fresh bool) {
+// when the simulator behind it stays frozen. A claim this call made then
+// ends, unless the caller renewed it since (claimBook.rollback); a renewed
+// one stays the caller's. A rollback that fails says so in the 502.
+func (s *Server) claimTaken(w http.ResponseWriter, r *http.Request, id string, got *ClaimInfo) {
 	// A claim keeps the emulator out of the idle pause (see pauseIdle), so one
 	// the clock paused before the claim is resumed now: raw `adb install` on
 	// a paused VM hangs. Best effort; the pause pass never starts on a claimed
@@ -1656,10 +1715,12 @@ func (s *Server) claimTaken(w http.ResponseWriter, r *http.Request, id string, g
 	// The same for a frozen simulator, and its idle clock restarts: an
 	// agent's raw simctl call does not pass through loupe's thaw.
 	if err := s.mgr.WakeSimulator(r.Context(), id); err != nil {
-		if fresh {
-			_, _, _, _ = s.claims.release(id, got.Agent, got.Session, false)
+		msg := fmt.Sprintf("claim %s: %v", id, err)
+		if _, rerr := s.claims.rollback(id, got); rerr != nil {
+			msg += fmt.Sprintf("; the claim could not be ended, so it stands until you release it or it lapses: %v", rerr)
+			s.trace.Record(map[string]any{"kind": "agent", "target": id, "action": "claimRollback", "agent": got.Agent, "session": got.Session, "error": rerr.Error()})
 		}
-		writeJSON(w, http.StatusBadGateway, ErrorResponse{Error: fmt.Sprintf("claim %s: %v", id, err)})
+		writeJSON(w, http.StatusBadGateway, ErrorResponse{Error: msg})
 		return
 	}
 	// A claim that lapsed before this one left its settings to put back.
