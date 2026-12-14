@@ -38,6 +38,7 @@ func (s *Simulator) Delete(ctx context.Context) error {
 	if out, err := simctlOn(ctx, s.UDID(), "delete", s.UDID()); err != nil {
 		return fmt.Errorf("simctl delete: %v: %s", err, strings.TrimSpace(string(out)))
 	}
+	s.deleteAllSnapshots()
 	forgetDeleted(s.UDID())
 	return nil
 }

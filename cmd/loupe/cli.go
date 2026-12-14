@@ -75,6 +75,7 @@ var cliCommands = []cliCommand{
 	{"record list", "recordings", []string{"id?"}},
 	{"record frames", "record_frames", []string{"id"}},
 	{"record delete", "record_delete", []string{"id"}},
+	{"snapshot", "snapshot", []string{"target", "action", "name?"}},
 	{"shutdown", "shutdown", []string{"target"}},
 	{"clipboard", "clipboard", []string{"target", "text?"}},
 	{"settings", "settings", []string{"target"}},

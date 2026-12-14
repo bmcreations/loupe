@@ -369,6 +369,8 @@ var routes = []route{
 	{"/api/devices/shutdown", []string{http.MethodPost}, (*Server).handleDeviceShutdown, ""},
 	{"/api/devices/boot", []string{http.MethodGet, http.MethodPost}, (*Server).handleDeviceBoot, ""},
 	{"/api/devices/reset", []string{http.MethodPost}, (*Server).handleDeviceReset, ""},
+	{"/api/snapshots", []string{http.MethodGet, http.MethodPost}, (*Server).handleSnapshots, ""},
+	{"/api/snapshots/", []string{http.MethodPost, http.MethodDelete}, (*Server).handleSnapshotItem, ""},
 	{"/api/devices", []string{http.MethodPost, http.MethodDelete}, (*Server).handleDevices, ""},
 	{"/api/devices/handsoff", []string{http.MethodPost}, (*Server).handleHandsOff, ""},
 	{"/api/claims", []string{http.MethodGet, http.MethodPost, http.MethodDelete}, (*Server).handleClaims, ""},

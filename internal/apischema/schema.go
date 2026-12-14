@@ -235,6 +235,15 @@ var endpoints = []endpoint{
 	{"POST /api/devices/reset 200", dirResponse, httpapi.TargetInfo{}},
 	// 409 with code "recording", "busy" or "humanHeld", as for shutdown.
 	{"POST /api/devices/reset 409", dirResponse, httpapi.ErrorResponse{}},
+	{"GET /api/snapshots", dirResponse, httpapi.SnapshotsResponse{}},
+	{"POST /api/snapshots request", dirRequest, httpapi.SnapshotSaveRequest{}},
+	{"POST /api/snapshots 201", dirResponse, httpapi.SnapshotSaveResponse{}},
+	{"POST /api/snapshots 409", dirResponse, httpapi.ErrorResponse{}},
+	{"POST /api/snapshots/ 200", dirResponse, httpapi.SnapshotLoadResponse{}},
+	{"POST /api/snapshots/ 404", dirResponse, httpapi.ErrorResponse{}},
+	{"POST /api/snapshots/ 409", dirResponse, httpapi.ErrorResponse{}},
+	{"DELETE /api/snapshots/ 404", dirResponse, httpapi.ErrorResponse{}},
+	{"DELETE /api/snapshots/ 409", dirResponse, httpapi.ErrorResponse{}},
 	// 200 also when the target was already running.
 	{"POST /api/devices/boot 200", dirResponse, httpapi.TargetInfo{}},
 	// wait=0: the boot runs in the background and the answer is its status.

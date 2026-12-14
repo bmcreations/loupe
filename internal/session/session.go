@@ -244,6 +244,10 @@ type Session struct {
 	ended       bool
 	closing     bool
 	relaunching bool
+	// swapping is non-nil while ResetStream is running an operation (such as a
+	// snapshot load) that tears down the current encoder before opening a new
+	// one. nextStream waits for it to close instead of ending the session.
+	swapping chan struct{}
 
 	// runningOnly records that Open's context carried target.WithRunningOnly
 	// (a share opened the session), so a relaunch, which cannot use that
@@ -1803,14 +1807,27 @@ func (s *Session) pump() {
 // latched here so a relaunch racing this decision aborts rather than installing
 // an encoder no one will read.
 func (s *Session) nextStream(prev target.Stream) target.Stream {
-	s.streamMu.Lock()
-	defer s.streamMu.Unlock()
-
-	if s.closing || (prev != nil && s.stream == prev) {
-		s.ended = true
-		return nil
+	for {
+		s.streamMu.Lock()
+		if s.closing {
+			s.ended = true
+			s.streamMu.Unlock()
+			return nil
+		}
+		if prev != nil && s.stream == prev {
+			if ch := s.swapping; ch != nil {
+				s.streamMu.Unlock()
+				<-ch
+				continue
+			}
+			s.ended = true
+			s.streamMu.Unlock()
+			return nil
+		}
+		st := s.stream
+		s.streamMu.Unlock()
+		return st
 	}
-	return s.stream
 }
 
 // noteSize republishes init when the stream's dimensions change under it.
