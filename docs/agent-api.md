@@ -1969,7 +1969,11 @@ as if nobody held the target ([flags.md](flags.md)).
 agent, a claim's holder included. Input answers 409 `code: "handsOff"` with no
 retry time. The mark is saved to `handsoff.json` beside the config file and
 survives a restart. Unlike a claim it is that server's own: another loupe
-server on the Mac does not see it.
+server on the Mac does not see it. On a simulator, marking it also counts as
+a use on every server before the route answers, so no server freezes it or
+shuts it down for idleness after the 200. A freeze or idle shutdown already
+under way finishes first, and `warning` says so when the simulator froze
+before the mark. The route never thaws a frozen simulator.
 
 The shutdown, delete, uninstall and install `?launch=1` routes go through the same check
 as `/api/input`. `GET /api/files` is refused on hands off and on another

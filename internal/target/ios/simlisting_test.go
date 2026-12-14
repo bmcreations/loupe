@@ -215,8 +215,8 @@ func TestAListingAfterTheWaitWaitsAgain(t *testing.T) {
 		return true
 	}
 	mustFreeze(t, udidA, c)
-	if n := calls.Load(); n != 2 {
-		t.Errorf("still ran %d times, want 2 (one per wait)", n)
+	if n := calls.Load(); n != 3 {
+		t.Errorf("still ran %d times, want 3 (one per wait, one after the marker)", n)
 	}
 }
 

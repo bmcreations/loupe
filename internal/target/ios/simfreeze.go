@@ -624,8 +624,10 @@ func freezeOnce(ctx context.Context, udid string, c freezeChecks, waited time.Du
 	}
 	// A use that stamped before the marker landed is seen here; one after it
 	// sees the marker and waits on the lock to thaw. ThawMine sets exiting
-	// before it lists markers, so it sees this one or this sees exiting.
-	if exiting.Load() || f.holds.Load() > 0 || freshFile(freezeFile(udid, ".used"), c.idle, time.Now()) {
+	// before it lists markers, so it sees this one or this sees exiting. The
+	// caller's checks run again too: a claim or a hands-off mark can land
+	// during the hub read.
+	if exiting.Load() || f.holds.Load() > 0 || freshFile(freezeFile(udid, ".used"), c.idle, time.Now()) || c.still != nil && !c.still() {
 		os.Remove(freezeFile(udid, ".frozen"))
 		return false, nil
 	}
@@ -1051,6 +1053,30 @@ func (s *Simulator) Paused() bool { return Paused(s.UDID()) }
 // MarkUsed stamps the simulator used now, for every server to see. The idle
 // pass calls it for each simulator with a viewer or a claim.
 func (s *Simulator) MarkUsed() { stampUsed(s.UDID()) }
+
+// MarkHeld puts a hold that only this server can read, such as the
+// hands-off mark, into every server's idle decision before the caller
+// answers. It stamps the shared idle clock, then waits for a freeze or an
+// idle shutdown already deciding: one holding the lock now either sees the
+// stamp when it checks again or has finished by the time this returns, and
+// a shutdown already reserved has ended. It neither wakes nor thaws.
+func (s *Simulator) MarkHeld(ctx context.Context) error {
+	udid := s.UDID()
+	stampUsed(udid)
+	unlock, err := lockSim(ctx, udid)
+	if err != nil {
+		return err
+	}
+	unlock()
+	if stopping(udid) {
+		unlock, err := lockFile(ctx, freezeFile(udid, ".stopping"), false, stopWait)
+		if err != nil {
+			return err
+		}
+		unlock()
+	}
+	return nil
+}
 
 // FreezeIfIdle freezes the simulator when nothing has used it for idle and
 // nothing holds it, and reports whether it did. Only a simulator a loupe

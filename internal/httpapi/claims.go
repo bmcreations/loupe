@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/bmcreations/loupe/internal/target"
+	"github.com/bmcreations/loupe/internal/target/ios"
 )
 
 // Claims and hands-off keep agents off each other's devices, and all of them
@@ -1738,6 +1739,17 @@ func (s *Server) handleHandsOff(w http.ResponseWriter, r *http.Request) {
 	resp := HandsOffResponse{Target: t.ID(), HandsOff: on == "1"}
 	if err := s.claims.setHandsOff(t.ID(), on == "1"); err != nil {
 		resp.Warning = "applied, but not saved, so a restart forgets it: " + err.Error()
+	}
+	// Other servers on the Mac cannot read this server's mark, so it goes
+	// into the shared idle clock before the answer, and a freeze or idle
+	// shutdown already deciding is waited out. Outside m.mu and b.mu, which
+	// a freeze takes under the simulator's lock.
+	if sim, ok := t.(*ios.Simulator); ok && on == "1" {
+		if err := sim.MarkHeld(r.Context()); err != nil {
+			resp.Warning = strings.TrimPrefix(resp.Warning+"; ", "; ") + "marked here, but a freeze or shutdown already under way could not be waited out: " + err.Error()
+		} else if sim.Paused() {
+			resp.Warning = strings.TrimPrefix(resp.Warning+"; ", "; ") + "marked, but it froze before the mark; the next use thaws it"
+		}
 	}
 	writeJSON(w, http.StatusOK, resp)
 }
