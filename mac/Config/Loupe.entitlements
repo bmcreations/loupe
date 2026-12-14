@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- Hardened runtime refuses the camera without it: an AVD that loupe
+	     boots with a Mac camera is loupe's child, so macOS asks on
+	     Loupe.app's behalf. `make mac-signed` signs the app and the loupe
+	     helper with it. -->
+	<key>com.apple.security.device.camera</key>
+	<true/>
+</dict>
+</plist>

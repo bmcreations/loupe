@@ -52,3 +52,41 @@ jobs:
 
       - name: test
         run: make test
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      # release_pair.py and the promote and publish scripts against a stub
+      # gh, on the cryptography package from scripts/release-requirements.txt,
+      # as release.yml's promote job runs them.
+      - name: release scripts
+        run: make release-test
+
+  # Loupe.app: LoupeKit's tests, then an ad hoc signed build whose
+  # loupe-agent is run the way launchd runs it (make mac-agent-check, which
+  # mac-app ends with). Signing and notarizing happen only in make
+  # mac-release, on a Mac with the keys.
+  mac:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: LoupeKit tests
+        run: make mac-test
+
+      - name: Install xcodegen
+        run: brew install xcodegen
+
+      - name: Loupe.app
+        run: make mac-app

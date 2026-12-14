@@ -1,7 +1,8 @@
 name: Release
 
 # A v* tag builds loupe for macOS and Linux, attaches the archives to a
-# GitHub release, and updates the loupe formula in bmcreations/homebrew-tap.
+# GitHub release, updates the loupe formula in bmcreations/homebrew-tap, and
+# marks the release the latest (promote).
 # v1 is the GitHub Action's moving tag, not a loupe release.
 on:
   push:
@@ -58,3 +59,36 @@ jobs:
           tar -czf simcap_darwin_arm64_cd26.tar.gz -C dist-simcap simcap simcap-ref.txt
           shasum -a 256 simcap_darwin_arm64_cd26.tar.gz > simcap_checksums.txt
           gh release upload "$TAG" simcap_darwin_arm64_cd26.tar.gz simcap_checksums.txt --clobber
+
+  promote:
+    # Marks this tag the latest once simcap's assets are attached (setup.sh
+    # reads them from latest/download, and builds simcap itself when they are
+    # missing, so a failed simcap job doesn't hold this). Loupe.app reads
+    # latest/download/appcast.xml: a tag that ships no Loupe.app gets the
+    # previous release's Loupe.zip and appcast.xml copied byte for byte and
+    # checked first (scripts/release-promote.sh). `make mac-publish` later
+    # replaces the copy on a tag that does ship one. Nothing here signs.
+    # The check runs on the cryptography package that release-test installs
+    # from scripts/release-requirements.txt, and its tests pass first.
+    needs: [release, simcap]
+    if: ${{ !cancelled() && needs.release.result == 'success' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Release script tests
+        run: make release-test
+
+      - name: Mark the release the latest
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          eval "$(make -s release-facts)"
+          scripts/release-promote.sh

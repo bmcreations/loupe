@@ -9,7 +9,9 @@ LEGACY_PLIST := $(HOME)/Library/LaunchAgents/dev.bmcreations.loupe.plist
 GUI   := gui/$(shell id -u)
 
 .PHONY: build composeagent a11ydump extrelay simcap camfeed apksim xcrunner test vet windows-check fmt run synthetic clean dist \
-	agent-install agent-uninstall agent-restart agent-status agent-log
+	agent-install agent-uninstall agent-restart agent-status agent-log \
+	mac-test mac-helpers mac-app mac-agent-check mac-sign-preflight mac-signed mac-zip mac-appcast mac-release mac-publish release-facts \
+	release-venv release-test
 
 # A checkout can add its own targets in private.mk, which is not part of this
 # repo. One that sets SIMCAP_FROM_SOURCE replaces the simcap target below with
@@ -213,7 +215,7 @@ agent-install:
 	@legacy=$$(launchctl print $(GUI)/dev.bmcreations.loupe 2>/dev/null | grep -o '[^ "]*loupe-supervisor\.sh' | head -n 1); \
 	if [ -n "$$legacy" ]; then \
 		echo "agent-install: dev.bmcreations.loupe, Loupe.app's label, is running a checkout's supervisor: $$legacy"; \
-		echo "agent-install does not unload that label. Stop that agent yourself, then delete $(LEGACY_PLIST) if it is still there."; \
+		echo "agent-install does not unload that label and changed nothing."; \
 		exit 1; \
 	fi; \
 	if [ -f $(LEGACY_PLIST) ] && grep -q loupe-supervisor.sh $(LEGACY_PLIST); then \
@@ -257,3 +259,247 @@ agent-status:
 
 agent-log:
 	@tail -n 40 -f loupe-run.log
+
+# --- Loupe.app -------------------------------------------------------------
+# The menu bar app that runs loupe as a login item (mac/). Its bundle holds
+# Contents/Helpers/{loupe,loupe-agent,loupe-apksim-enc,loupe-apksim-capture.dylib},
+# simcap's source in Contents/Resources/simcap-src, which the app builds with
+# the person's own Xcode, and Sparkle.
+#
+# The version is loupe's tag without the v, as the release archives carry it,
+# and the bundled loupe is built with the same -X main.version, so the app can
+# tell after an update whether the loupe serving is the bundled one. simcap's
+# source is taken at the commit action/setup pins, not SIMCAP_REF's main.
+MAC_BUILD          := mac/build
+MAC_STAGE          := $(MAC_BUILD)/stage
+MAC_DD             := $(MAC_BUILD)/dd
+MAC_APP            := $(MAC_BUILD)/Loupe.app
+MAC_HELPERS        := $(MAC_APP)/Contents/Helpers
+MAC_VERSION        ?= $(patsubst v%,%,$(shell git describe --tags --always --match 'v[0-9]*.[0-9]*.[0-9]*' 2>/dev/null))
+MAC_SIMCAP_REPO    ?= https://github.com/bmcreations/simcap.git
+MAC_SIMCAP_REF     ?= $(shell sed -n 's/^SIMCAP_REF_DEFAULT=//p' action/setup/setup.sh)
+MAC_TEAM           ?= 2X56L589EV
+MAC_NOTARY_PROFILE ?= loupe-notary
+MAC_SIGN_ID         = $(shell security find-identity -v -p codesigning | awk '/Developer ID Application: .*\($(MAC_TEAM)\)/ { print $$2; exit }')
+# The hardened runtime refuses the camera without it, for the app and for
+# loupe, whose emulators may use a Mac camera.
+MAC_ENTITLEMENTS    = mac/Config/Loupe.entitlements
+# SUFeedURL and SUPublicEDKey. With no feed the updater never starts, so a
+# build from source doesn't check for updates. The key is Handset's release
+# key (generate_keys --account handset-release), the one whose private half
+# is MAC_ED_KEY_FILE.
+MAC_FEED_URL       ?=
+MAC_ED_PUBLIC_KEY  ?= NwMCUdJkuXoSzZLRRuhWRT18fvPpny8L1azKCt1bQyE=
+MAC_ED_KEY_FILE    ?= $(HOME)/.config/handset/sparkle-ed-key
+MAC_RELEASE_URL     = https://github.com/bmcreations/loupe/releases
+MAC_RELEASE_FEED    = $(MAC_RELEASE_URL)/latest/download/appcast.xml
+MAC_RELEASE_DIR    ?= $(MAC_BUILD)/release
+MAC_SPARKLE        = $(MAC_APP)/Contents/Frameworks/Sparkle.framework
+MAC_SPARKLE_NESTED = $(MAC_SPARKLE)/Versions/B/XPCServices/Installer.xpc $(MAC_SPARKLE)/Versions/B/XPCServices/Downloader.xpc \
+	$(MAC_SPARKLE)/Versions/B/Autoupdate $(MAC_SPARKLE)/Versions/B/Updater.app
+MAC_SPARKLE_BIN    = $(MAC_DD)/SourcePackages/artifacts/sparkle/Sparkle/bin
+MAC_SIGN           = codesign --force --options runtime --timestamp --sign $(MAC_SIGN_ID)
+LSREGISTER         = /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
+
+# LoupeKit's tests: migration, bin links and the update hold, each against a
+# temporary home. Nothing here reads the real ~/Library. Then release-test.
+mac-test:
+	swift test --package-path mac/LoupeKit
+	bash -n scripts/mac-agent-order-check.sh
+	$(MAKE) release-test
+
+# The release scripts check Sparkle signatures with the cryptography package.
+# release-venv installs scripts/release-requirements.txt (exact versions,
+# wheels with listed hashes only) into .build/release-venv from
+# RELEASE_PYTHON_BASE, a python3 of 3.11 or later; nothing is installed
+# outside it. RELEASE_PYTHON=<python3> uses that interpreter instead, once it
+# imports cryptography.
+RELEASE_PYTHON_BASE ?= python3
+RELEASE_VENV        := .build/release-venv
+RELEASE_VENV_PYTHON := $(CURDIR)/$(RELEASE_VENV)/bin/python3
+RELEASE_PYTHON      ?= $(RELEASE_VENV_PYTHON)
+release-venv: $(if $(filter $(RELEASE_VENV_PYTHON),$(RELEASE_PYTHON)),$(RELEASE_VENV)/installed)
+	@'$(RELEASE_PYTHON)' -c 'from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey' 2>/dev/null || \
+		{ echo "release-venv: $(RELEASE_PYTHON) cannot import cryptography (if that is the venv, remove $(RELEASE_VENV) and rerun)"; exit 2; }
+
+$(RELEASE_VENV)/installed: scripts/release-requirements.txt
+	@'$(RELEASE_PYTHON_BASE)' -c 'import sys; sys.exit(sys.version_info < (3, 11))' || \
+		{ echo "release-venv: $(RELEASE_PYTHON_BASE) is older than Python 3.11 (set RELEASE_PYTHON_BASE)"; exit 2; }
+	rm -rf $(RELEASE_VENV)
+	'$(RELEASE_PYTHON_BASE)' -m venv $(RELEASE_VENV)
+	$(RELEASE_VENV)/bin/python3 -m pip install --isolated --quiet --disable-pip-version-check --no-input \
+		--require-hashes --only-binary :all: -r scripts/release-requirements.txt
+	touch $@
+
+# The release scripts' tests: release_pair.py, release-promote.sh and
+# release-publish.sh against a stub gh and a throwaway key, with the
+# cryptography package from release-venv. Nothing reads the release key or
+# reaches GitHub. Runs on Linux too.
+release-test: release-venv
+	bash -n scripts/release-promote.sh
+	bash -n scripts/release-publish.sh
+	RELEASE_PYTHON='$(RELEASE_PYTHON)' '$(RELEASE_PYTHON)' -m unittest discover -s scripts/tests -p 'test_release*.py'
+
+# A universal loupe from this tree (no cgo, so lipo joins two static
+# binaries; lipo drops the linker's ad hoc signature, so it is signed again),
+# the apksim helpers ad hoc signed, and simcap's source.
+mac-helpers:
+	rm -rf $(MAC_STAGE) && mkdir -p $(MAC_STAGE)
+	CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build $(GOFLAGS) -ldflags "-s -w -X main.version=$(MAC_VERSION)" -o $(MAC_STAGE)/loupe-arm64 ./cmd/loupe
+	CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build $(GOFLAGS) -ldflags "-s -w -X main.version=$(MAC_VERSION)" -o $(MAC_STAGE)/loupe-amd64 ./cmd/loupe
+	lipo -create -output $(MAC_STAGE)/loupe $(MAC_STAGE)/loupe-arm64 $(MAC_STAGE)/loupe-amd64
+	rm -f $(MAC_STAGE)/loupe-arm64 $(MAC_STAGE)/loupe-amd64
+	codesign --force --identifier dev.bmcreations.loupe --sign - $(MAC_STAGE)/loupe
+	$(MAKE) apksim APKSIM_OUT=$(MAC_STAGE) SIGN_ID=
+	@test -n "$(MAC_SIMCAP_REF)" || { echo "mac-helpers: no SIMCAP_REF_DEFAULT in action/setup/setup.sh; set MAC_SIMCAP_REF"; exit 2; }
+	git clone -q $(MAC_SIMCAP_REPO) $(MAC_STAGE)/simcap-src
+	git -C $(MAC_STAGE)/simcap-src checkout -q --detach $(MAC_SIMCAP_REF)
+	rm -rf $(MAC_STAGE)/simcap-src/.git $(MAC_STAGE)/simcap-src/.github
+
+# An unsigned (ad hoc) Loupe.app at $(MAC_APP). It manages nothing until it
+# runs from /Applications, so it is safe to open from here.
+mac-app: mac-helpers
+	cd mac && xcodegen generate --quiet
+	xcodebuild -project mac/Loupe.xcodeproj -scheme Loupe -configuration Release -destination 'generic/platform=macOS' -derivedDataPath $(MAC_DD) -quiet \
+		LOUPE_APP_VERSION='$(MAC_VERSION)' \
+		LOUPE_FEED_URL='$(MAC_FEED_URL)' LOUPE_ED_PUBLIC_KEY='$(MAC_ED_PUBLIC_KEY)' build
+	@# xcodebuild registers what it builds with LaunchServices; a stray copy
+	@# could then be the Loupe.app that Handset opens by bundle id.
+	-@$(LSREGISTER) -u $(MAC_DD)/Build/Products/Release/Loupe.app 2>/dev/null
+	-@$(LSREGISTER) -u $(MAC_DD)/Build/Products/Release/Loupe.app/Contents/Frameworks/Sparkle.framework/Versions/B/Updater.app 2>/dev/null
+	rm -rf $(MAC_APP) && cp -R $(MAC_DD)/Build/Products/Release/Loupe.app $(MAC_APP)
+	cp $(MAC_STAGE)/loupe $(MAC_STAGE)/loupe-apksim-enc $(MAC_STAGE)/loupe-apksim-capture.dylib $(MAC_HELPERS)/
+	mkdir -p $(MAC_APP)/Contents/Resources
+	cp -R $(MAC_STAGE)/simcap-src $(MAC_APP)/Contents/Resources/simcap-src
+	echo '$(MAC_SIMCAP_REF)' > $(MAC_APP)/Contents/Resources/simcap-version
+	codesign --force --sign - $(MAC_APP)
+	$(MAKE) mac-agent-check
+
+# mac-agent-check runs loupe-agent the way launchd runs a BundleProgram:
+# argv[0] relative to the bundle and a working directory of /, with HOME an
+# empty directory. It must find the loupe beside it, and every flag it passes
+# must be one that loupe defines: an unknown flag makes loupe exit 2 on every
+# start. mac-agent-order-check.sh then checks it defers to a loupe already
+# listening on either loopback family and starts once that one has gone.
+mac-agent-check:
+	@tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; mkdir "$$tmp/home"; \
+		out=$$(cd / && HOME="$$tmp/home" LOUPE_AGENT_DRY_RUN=1 bash -c 'exec -a Contents/Helpers/loupe-agent "$$0"' $(CURDIR)/$(MAC_HELPERS)/loupe-agent | tail -n 1); \
+		test "$${out%% *}" -ef $(MAC_HELPERS)/loupe || { echo "mac-agent-check: expected the bundled loupe, got: $$out"; exit 1; }; \
+		flags=$$($(MAC_HELPERS)/loupe -h 2>&1); \
+		for f in $$(echo "$$out" | tr ' ' '\n' | sed -n 's/^-\([a-z-]*\).*/\1/p'); do \
+			echo "$$flags" | grep -qE -- "^  -$$f( |$$)" || { echo "mac-agent-check: the bundled loupe has no -$$f"; exit 1; }; \
+		done; \
+		test -z "$$(ls -A "$$tmp/home")" || { echo "mac-agent-check: the dry run wrote under HOME"; exit 1; }
+	@scripts/mac-agent-order-check.sh $(MAC_HELPERS)/loupe-agent
+	@echo "mac-agent-check: ok"
+
+# Signs one throwaway file first, so a key codesign can't use fails once with
+# the fix instead of prompting for every file below.
+mac-sign-preflight:
+	@test -n "$(MAC_SIGN_ID)" || { echo "mac-signed: no Developer ID Application identity for team $(MAC_TEAM) in the keychain (set MAC_TEAM for another team)"; exit 2; }
+	@f=$$(mktemp); cp /usr/bin/true "$$f"; \
+		codesign --force --timestamp --sign $(MAC_SIGN_ID) "$$f" 2>/dev/null || { rm -f "$$f"; \
+		echo "mac-signed: codesign can't use the Developer ID key without a prompt. Run once in your own terminal:"; \
+		echo "  security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k '<login password>' ~/Library/Keychains/login.keychain-db"; \
+		echo "or allow /usr/bin/codesign on the key's Access Control tab in Keychain Access, then rerun."; exit 2; }; rm -f "$$f"
+
+# mac-signed: Developer ID signed, not notarized, at $(MAC_APP). Sparkle's
+# nested code is signed inside out, as Sparkle's docs give it; Downloader.xpc
+# keeps its entitlements.
+mac-signed: mac-app mac-sign-preflight
+	$(MAC_SIGN) --identifier dev.bmcreations.loupe --entitlements $(MAC_ENTITLEMENTS) $(MAC_HELPERS)/loupe
+	$(MAC_SIGN) --identifier dev.bmcreations.loupe.agent $(MAC_HELPERS)/loupe-agent
+	$(MAC_SIGN) --identifier dev.bmcreations.loupe.apksim-enc $(MAC_HELPERS)/loupe-apksim-enc
+	$(MAC_SIGN) --identifier dev.bmcreations.loupe.apksim-capture $(MAC_HELPERS)/loupe-apksim-capture.dylib
+	for c in $(MAC_SPARKLE_NESTED) $(MAC_SPARKLE); do \
+		meta=; case $$c in *Downloader.xpc) meta=--preserve-metadata=entitlements;; esac; \
+		$(MAC_SIGN) $$meta "$$c" || exit 1; \
+	done
+	$(MAC_SIGN) --entitlements $(MAC_ENTITLEMENTS) $(MAC_APP)
+	codesign --verify --strict --deep $(MAC_APP)
+	@find $(MAC_APP)/Contents/Helpers $(MAC_APP)/Contents/Frameworks -type f -perm +111 | while read -r f; do \
+		codesign -dv "$$f" 2>&1 | grep -qx 'TeamIdentifier=$(MAC_TEAM)' || { echo "mac-signed: $$f isn't signed by $(MAC_TEAM)"; exit 1; }; \
+		codesign -dv "$$f" 2>&1 | grep -q 'flags=.*runtime' || { echo "mac-signed: $$f lacks the hardened runtime"; exit 1; }; \
+	done
+
+# mac-zip: $(MAC_BUILD)/Loupe.zip, notarized and stapled.
+mac-zip: mac-signed
+	rm -f $(MAC_BUILD)/Loupe-notarize.zip $(MAC_BUILD)/Loupe.zip
+	ditto -c -k --keepParent $(MAC_APP) $(MAC_BUILD)/Loupe-notarize.zip
+	xcrun notarytool submit $(MAC_BUILD)/Loupe-notarize.zip --keychain-profile "$(MAC_NOTARY_PROFILE)" --wait
+	xcrun stapler staple $(MAC_APP)
+	rm -f $(MAC_BUILD)/Loupe-notarize.zip
+	ditto -c -k --sequesterRsrc --keepParent $(MAC_APP) $(MAC_BUILD)/Loupe.zip
+	spctl -a -vv -t exec $(MAC_APP)
+	@echo "mac-zip: $(MAC_BUILD)/Loupe.zip"
+
+# mac-appcast: $(MAC_RELEASE_DIR)/appcast.xml with this version's Loupe.zip
+# on it, its enclosure at the vX.Y.Z release, signed with MAC_ED_KEY_FILE.
+# generate_appcast keeps the items already in a seeded appcast.xml.
+mac-appcast:
+	@test -f "$(MAC_ED_KEY_FILE)" || { echo "mac-appcast: no private EdDSA key file at $(MAC_ED_KEY_FILE)"; exit 2; }
+	@test -f $(MAC_RELEASE_DIR)/Loupe.zip || { echo "mac-appcast: no $(MAC_RELEASE_DIR)/Loupe.zip"; exit 2; }
+	$(MAC_SPARKLE_BIN)/generate_appcast --ed-key-file "$(MAC_ED_KEY_FILE)" --maximum-versions 0 --maximum-deltas 0 \
+		--download-url-prefix '$(MAC_RELEASE_URL)/download/v$(MAC_VERSION)/' -o $(MAC_RELEASE_DIR)/appcast.xml $(MAC_RELEASE_DIR)
+	$(MAC_SPARKLE_BIN)/sign_update --ed-key-file "$(MAC_ED_KEY_FILE)" $(MAC_RELEASE_DIR)/appcast.xml
+	$(MAC_SPARKLE_BIN)/sign_update --verify --ed-key-file "$(MAC_ED_KEY_FILE)" $(MAC_RELEASE_DIR)/appcast.xml
+
+# mac-release: Loupe.zip and appcast.xml for the tagged version in
+# MAC_RELEASE_DIR, ready for `make mac-publish`. Nothing is uploaded. The feed
+# is seeded from the newest release that has Loupe.zip or appcast.xml, which
+# must have both and pass scripts/release_pair.py's check; a tag that
+# release.yml copied the previous pair to counts. With no such release it
+# stops unless MAC_APPCAST names the previous feed or MAC_FIRST_FEED=1 says
+# this version is the first.
+MAC_APPCAST    ?=
+MAC_FIRST_FEED ?=
+MAC_REPO        = bmcreations/loupe
+mac-release: release-venv
+	@echo '$(MAC_VERSION)' | grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+' || { echo "mac-release: check out a vX.Y.Z tag; MAC_VERSION is '$(MAC_VERSION)'"; exit 2; }
+	@test -f "$(MAC_ED_KEY_FILE)" || { echo "mac-release: no private EdDSA key file at $(MAC_ED_KEY_FILE) (set MAC_ED_KEY_FILE)"; exit 2; }
+	@test -z "$(MAC_APPCAST)" -o -f "$(MAC_APPCAST)" || { echo "mac-release: no appcast at $(MAC_APPCAST)"; exit 2; }
+	@ioreg -n Root -d1 -a | plutil -extract IOConsoleLocked raw - 2>/dev/null | grep -qx true && { echo "mac-release: screen locked: unlock the Mac (a locked screen makes notarytool report the $(MAC_NOTARY_PROFILE) profile missing)"; exit 2; } || true
+	@xcrun notarytool history --keychain-profile "$(MAC_NOTARY_PROFILE)" >/dev/null || { echo "mac-release: notarytool cannot use the $(MAC_NOTARY_PROFILE) keychain profile (see above)"; exit 2; }
+	rm -rf $(MAC_RELEASE_DIR) && mkdir -p $(MAC_RELEASE_DIR)
+	@if [ -n '$(MAC_APPCAST)' ]; then cp '$(MAC_APPCAST)' $(MAC_RELEASE_DIR)/appcast.xml; \
+	else gh api 'repos/$(MAC_REPO)/releases?per_page=100' > $(MAC_BUILD)/seed-releases.json || exit 1; \
+		seed=$$(jq -r '[.[] | select(.draft | not) | select(.prerelease | not) | select(any(.assets[]; .name == "appcast.xml" or .name == "Loupe.zip"))][0] // empty | "\(.tag_name) \([.assets[].name | select(. == "appcast.xml" or . == "Loupe.zip")] | length)"' $(MAC_BUILD)/seed-releases.json) || exit 1; \
+		tag=$${seed% *}; \
+		if [ -n "$$seed" ]; then \
+			test "$${seed#* }" = 2 || { echo "mac-release: $$tag has only one of Loupe.zip and appcast.xml; not seeding the feed from half a pair"; exit 1; }; \
+			echo "mac-release: adding $(MAC_VERSION) to $$tag's appcast.xml"; \
+			gh release download "$$tag" -R $(MAC_REPO) -p Loupe.zip -p appcast.xml -D $(MAC_BUILD)/seed --clobber || exit 1; \
+			'$(RELEASE_PYTHON)' scripts/release_pair.py check --zip $(MAC_BUILD)/seed/Loupe.zip --appcast $(MAC_BUILD)/seed/appcast.xml \
+				--release-url '$(MAC_RELEASE_URL)' --feed '$(MAC_RELEASE_FEED)' --public-key '$(MAC_ED_PUBLIC_KEY)' \
+				--releases $(MAC_BUILD)/seed-releases.json || { echo "mac-release: $$tag's pair fails the check above"; exit 1; }; \
+			cp $(MAC_BUILD)/seed/appcast.xml $(MAC_RELEASE_DIR)/appcast.xml; \
+		else test -n '$(MAC_FIRST_FEED)' || { echo "mac-release: no release of $(MAC_REPO) has an appcast.xml. Pass MAC_APPCAST=<previous appcast.xml>, or MAC_FIRST_FEED=1 if this is the first Loupe.app release"; exit 2; }; \
+		fi; fi
+	caffeinate -dimu $(MAKE) mac-zip MAC_FEED_URL=$(MAC_RELEASE_FEED)
+	@for kv in CFBundleVersion=$(MAC_VERSION) SUFeedURL=$(MAC_RELEASE_FEED) SUPublicEDKey=$(MAC_ED_PUBLIC_KEY); do \
+		got=$$(/usr/libexec/PlistBuddy -c "Print :$${kv%%=*}" $(MAC_APP)/Contents/Info.plist); \
+		test "$$got" = "$${kv#*=}" || { echo "mac-release: $${kv%%=*} is '$$got', not '$${kv#*=}'"; exit 1; }; \
+	done
+	@test "$$($(MAC_HELPERS)/loupe version)" = '$(MAC_VERSION)' || { echo "mac-release: the bundled loupe doesn't report $(MAC_VERSION)"; exit 1; }
+	cp $(MAC_BUILD)/Loupe.zip $(MAC_RELEASE_DIR)/Loupe.zip
+	$(MAKE) mac-appcast
+	@echo "mac-release: $(MAC_RELEASE_DIR)/Loupe.zip and $(MAC_RELEASE_DIR)/appcast.xml"
+
+# mac-publish: checks the staged Loupe.zip and appcast.xml (version, feed,
+# key, enclosure URL and length, signature), uploads the zip and then the
+# appcast to the vX.Y.Z release, reads them back and marks the release the
+# latest (scripts/release-publish.sh). The release may already be the latest
+# with the previous pair that release.yml copied to it; that pair is
+# replaced. Another release's files are never touched. GH names the gh to run.
+GH ?= gh
+mac-publish: release-venv
+	@test -f $(MAC_RELEASE_DIR)/Loupe.zip -a -f $(MAC_RELEASE_DIR)/appcast.xml || { echo "mac-publish: run make mac-release first"; exit 2; }
+	@TAG=v$(MAC_VERSION) VERSION=$(MAC_VERSION) REPO=$(MAC_REPO) DIR=$(MAC_RELEASE_DIR) GH='$(GH)' RELEASE_PYTHON='$(RELEASE_PYTHON)' \
+		MAC_RELEASE_URL='$(MAC_RELEASE_URL)' MAC_RELEASE_FEED='$(MAC_RELEASE_FEED)' MAC_ED_PUBLIC_KEY='$(MAC_ED_PUBLIC_KEY)' \
+		scripts/release-publish.sh
+
+# release-facts: the feed and key every Loupe.app is built with, and the
+# python3 that checks them (run release-venv first), as shell exports for
+# scripts/release-promote.sh in release.yml.
+release-facts:
+	@echo "export MAC_RELEASE_URL='$(MAC_RELEASE_URL)' MAC_RELEASE_FEED='$(MAC_RELEASE_FEED)' MAC_ED_PUBLIC_KEY='$(MAC_ED_PUBLIC_KEY)' RELEASE_PYTHON='$(RELEASE_PYTHON)'"

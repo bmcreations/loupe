@@ -1,0 +1,75 @@
+# Loupe.app: `make mac-app` generates Loupe.xcodeproj from this with xcodegen.
+name: Loupe
+options:
+  bundleIdPrefix: dev.bmcreations
+  deploymentTarget:
+    macOS: "13.0"
+  createIntermediateGroups: true
+packages:
+  # The updater (Updater.swift). `make mac-signed` signs its nested code by hand.
+  Sparkle:
+    url: https://github.com/sparkle-project/Sparkle
+    exactVersion: 2.10.1
+targets:
+  Loupe:
+    type: application
+    platform: macOS
+    sources:
+      - App/Sources
+      - LoupeKit/Sources/LoupeKit
+      # The login item that runs loupe (LoginItem.swift).
+      - path: Agent/dev.bmcreations.loupe.plist
+        buildPhase:
+          copyFiles:
+            destination: wrapper
+            subpath: Contents/Library/LaunchAgents
+    dependencies:
+      - package: Sparkle
+      - target: LoupeAgent
+        embed: true
+        codeSign: false
+        copy:
+          destination: wrapper
+          subpath: Contents/Helpers
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.bmcreations.loupe.app
+        PRODUCT_NAME: Loupe
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_FILE: App/Info.plist
+        INFOPLIST_KEY_LSUIElement: YES
+        INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.developer-tools
+        INFOPLIST_KEY_NSHumanReadableCopyright: ""
+        INFOPLIST_KEY_NSCameraUsageDescription: "Feeds your Mac's camera to an emulator that loupe boots."
+        # Loupe.app carries loupe's version without the leading v, as the
+        # release archives do. Sparkle orders by CFBundleVersion, so it is
+        # the version itself. `make mac-app` sets both from git describe.
+        LOUPE_APP_VERSION: "0.0.0"
+        MARKETING_VERSION: $(LOUPE_APP_VERSION)
+        CURRENT_PROJECT_VERSION: $(LOUPE_APP_VERSION)
+        # SUFeedURL and SUPublicEDKey. Empty, the updater never starts.
+        LOUPE_FEED_URL: ""
+        LOUPE_ED_PUBLIC_KEY: ""
+        SWIFT_VERSION: "5.0"
+        CODE_SIGN_STYLE: Automatic
+        CODE_SIGN_IDENTITY: "-"
+        ENABLE_HARDENED_RUNTIME: NO
+        ENABLE_APP_SANDBOX: NO
+        COMBINE_HIDPI_IMAGES: YES
+
+  LoupeAgent:
+    type: tool
+    platform: macOS
+    sources:
+      - path: Agent
+        excludes:
+          - "*.plist"
+      - LoupeKit/Sources/LoupeKit
+    settings:
+      base:
+        PRODUCT_NAME: loupe-agent
+        PRODUCT_BUNDLE_IDENTIFIER: dev.bmcreations.loupe.agent
+        SWIFT_VERSION: "5.0"
+        CODE_SIGN_STYLE: Automatic
+        CODE_SIGN_IDENTITY: "-"
+        SKIP_INSTALL: YES

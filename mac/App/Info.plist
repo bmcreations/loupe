@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <!-- Merged with the generated Info.plist. loupe answers plain HTTP on
+       127.0.0.1:18456 without a tailnet certificate, which App Transport
+       Security refuses without this. -->
+  <key>NSAppTransportSecurity</key>
+  <dict>
+    <key>NSAllowsLocalNetworking</key>
+    <true/>
+  </dict>
+  <!-- Sparkle (Updater.swift). Empty feed, no updater: a build from source
+       never checks for updates. Installs are never automatic, so each one
+       goes through the delegate that waits for device claims to end. -->
+  <key>SUFeedURL</key>
+  <string>$(LOUPE_FEED_URL)</string>
+  <key>SUPublicEDKey</key>
+  <string>$(LOUPE_ED_PUBLIC_KEY)</string>
+  <key>SURequireSignedFeed</key>
+  <true/>
+  <key>SUVerifyUpdateBeforeExtraction</key>
+  <true/>
+  <key>SUAutomaticallyUpdate</key>
+  <false/>
+  <key>SUAllowsAutomaticUpdates</key>
+  <false/>
+</dict>
+</plist>

@@ -25,6 +25,15 @@ archives:
 checksum:
   name_template: checksums.txt
 
+# Not the latest yet: Loupe.app reads releases/latest/download/appcast.xml.
+# release.yml's promote job marks this release the latest once it carries
+# a checked Loupe.zip and appcast.xml (the previous release's, copied, when
+# this tag ships no Loupe.app), so latest never points at a release without
+# them once one has them. `make mac-publish` replaces the copy with this
+# version's pair.
+release:
+  make_latest: false
+
 changelog:
   sort: asc
   filters:
