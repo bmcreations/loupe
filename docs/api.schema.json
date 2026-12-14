@@ -501,7 +501,16 @@
     "POST /api/servers 201": {
       "$ref": "#/$defs/httpapi.ServerInfo"
     },
+    "POST /api/servers 400": {
+      "$ref": "#/$defs/httpapi.ErrorResponse"
+    },
+    "POST /api/servers 401": {
+      "$ref": "#/$defs/httpapi.ErrorResponse"
+    },
     "POST /api/servers 409": {
+      "$ref": "#/$defs/httpapi.ErrorResponse"
+    },
+    "POST /api/servers 429": {
       "$ref": "#/$defs/httpapi.ErrorResponse"
     },
     "POST /api/servers 502": {
@@ -578,6 +587,9 @@
         },
         "bitRate": {
           "type": "integer"
+        },
+        "bonjour": {
+          "type": "boolean"
         },
         "emulatorKeepState": {
           "type": "boolean"
@@ -6420,7 +6432,13 @@
     },
     "httpapi.ServerAddRequest": {
       "properties": {
+        "code": {
+          "type": "string"
+        },
         "fingerprint": {
+          "type": "string"
+        },
+        "label": {
           "type": "string"
         },
         "name": {
@@ -6434,13 +6452,15 @@
         }
       },
       "required": [
-        "url",
-        "token"
+        "url"
       ],
       "type": "object"
     },
     "httpapi.ServerInfo": {
       "properties": {
+        "authFailed": {
+          "type": "boolean"
+        },
         "name": {
           "type": "string"
         },

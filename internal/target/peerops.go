@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 )
 
 // Headers a PeerTarget forwards so the owner arbitrates the caller as the hub
@@ -23,6 +24,15 @@ const (
 // failed, the connection dropped or the call timed out. The hub answers it
 // 502 serverDown.
 var ErrPeerDown = errors.New("serverDown")
+
+// ErrPeerCertChanged is a call whose TLS handshake failed because the owner's
+// leaf certificate no longer matches its pin. The hub answers 502 certChanged.
+var ErrPeerCertChanged = errors.New("certChanged")
+
+// ErrPeerAuthFailed is a forwarded call that the owner rejected with 401
+// Unauthorized (e.g. a revoked peer session). The hub answers 502
+// peerAuthFailed rather than passing 401 through and logging hub clients out.
+var ErrPeerAuthFailed = errors.New("peerAuthFailed")
 
 // PeerError is the owner's own non-2xx answer to a forwarded call. The hub
 // writes Status and Body back verbatim, so a caller sees the owner's 409
@@ -96,6 +106,12 @@ func (p *PeerTarget) do(ctx context.Context, method, route string, q url.Values,
 	if p.call == nil {
 		return nil, fmt.Errorf("%w: this server cannot reach %s", ErrPeerDown, p.server)
 	}
+	if strings.Contains(p.ownerID, "/") {
+		return nil, &PeerError{
+			Status: http.StatusBadRequest,
+			Body:   []byte(`{"error":"invalid peer target id"}`),
+		}
+	}
 	if q == nil {
 		q = url.Values{}
 	}
@@ -124,7 +140,7 @@ func (p *PeerTarget) do(ctx context.Context, method, route string, q url.Values,
 	resp, err := p.call(ctx, p.server, req)
 	if err != nil {
 		var pe *PeerError
-		if errors.As(err, &pe) || errors.Is(err, ErrPeerDown) {
+		if errors.As(err, &pe) || errors.Is(err, ErrPeerDown) || errors.Is(err, ErrPeerCertChanged) || errors.Is(err, ErrPeerAuthFailed) {
 			return nil, err
 		}
 		return nil, fmt.Errorf("%w: %v", ErrPeerDown, err)

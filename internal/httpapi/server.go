@@ -3,6 +3,7 @@ package httpapi
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
@@ -74,6 +75,12 @@ type Server struct {
 
 	// version is what /api/version reports (version.go).
 	version string
+
+	// serverID is a random per-process UUID emitted as X-Loupe-Server-ID on
+	// /api/targets, /api/version, and /api/config so POST /api/servers can
+	// reject self-peering while allowing two processes on one machine.
+	serverIDMu sync.Mutex
+	serverID   string
 
 	// handoffURL is the link /api/handoff builds on (handoff.go).
 	handoffURL string
@@ -540,6 +547,7 @@ func (s *Server) handleTargets(w http.ResponseWriter, r *http.Request) {
 		"kind": "http", "path": "/api/targets", "status": 200,
 		"targets": ids, "proto": r.Proto, "ua": r.UserAgent(),
 	})
+	w.Header().Set(HeaderServerID, s.ServerID())
 	writeJSON(w, http.StatusOK, targets)
 }
 
@@ -604,15 +612,18 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	}
 
 	attempt := map[string]any{"kind": "ws-attempt", "target": targetID, "ua": r.UserAgent()}
-	if s.explicitStart(r, targetID) {
+	start := s.explicitStart(r, targetID)
+	if start {
 		attempt["start"] = true
 	}
 	s.trace.Record(attempt)
 
 	// A share's setup is tracked until its stream is registered, so a revoke
 	// or the deadline cancels an open still in progress.
-	setup, setupDone := s.scopedSetup(r.Context(), credOf(r))
-	sess, err := s.acquireFor(setup, credOf(r), targetID)
+	cred := credOf(r)
+	setup, setupDone := s.scopedSetup(r.Context(), cred)
+	setup = s.withExplicitStartCtx(setup, start, cred, targetID)
+	sess, err := s.acquireFor(setup, cred, targetID)
 	setupDone()
 	if err != nil {
 		s.trace.Record(map[string]any{"kind": "ws-error", "stage": "acquire", "err": err.Error()})
@@ -729,6 +740,21 @@ func setNoStore(w http.ResponseWriter) {
 	w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
 	w.Header().Set("Pragma", "no-cache")
 	w.Header().Set("Expires", "0")
+}
+
+// ServerID returns this server instance's random UUID, generating one lazily
+// so servers constructed directly in tests also get a unique identity.
+func (s *Server) ServerID() string {
+	s.serverIDMu.Lock()
+	defer s.serverIDMu.Unlock()
+	if s.serverID == "" {
+		var b [16]byte
+		_, _ = rand.Read(b[:])
+		b[6] = (b[6] & 0x0f) | 0x40
+		b[8] = (b[8] & 0x3f) | 0x80
+		s.serverID = fmt.Sprintf("%08x-%04x-%04x-%04x-%012x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+	}
+	return s.serverID
 }
 
 // Build returns the content hash of the client assets.

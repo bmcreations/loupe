@@ -80,6 +80,7 @@ type Config struct {
 	Addr                 string `json:"addr"`
 	TLSCert              string `json:"tlsCert"`
 	TLSKey               string `json:"tlsKey"`
+	Bonjour              bool   `json:"bonjour"`
 	TracePath            string `json:"tracePath"`
 	T3Projects           string `json:"t3Projects"`
 	// FeedbackRelay is nil until the person sets it; ResolveFeedbackRelay
@@ -104,6 +105,7 @@ func Default() Config {
 		EmulatorShutdownSec:  DefaultEmulatorShutdownSec,
 		SimulatorPauseSec:    DefaultSimulatorPauseSec,
 		SimulatorShutdownSec: DefaultSimulatorShutdownSec,
+		Bonjour:              true,
 		Addr:                 ":8080",
 	}
 }
@@ -166,6 +168,7 @@ func Fields() []Field {
 		{"addr", AppliesRestart, "Listen address.", "addr"},
 		{"tlsCert", AppliesRestart, "TLS certificate. Serves HTTPS directly rather than behind a proxy.", "tls-cert"},
 		{"tlsKey", AppliesRestart, "TLS private key. Required with tlsCert.", "tls-key"},
+		{"bonjour", AppliesRestart, "Advertise _loupe._tcp on the local network when serving TLS on a non-loopback address.", "bonjour"},
 		{"tracePath", AppliesRestart, "Where to write the per-second NDJSON metrics trace. Empty disables it.", "trace"},
 		{"t3Projects", AppliesNow, "T3 Code projects a flag can be sent to, as comma-separated paths. The flag card lists each one's open threads and offers a new thread in it. Empty offers none.", "t3-projects"},
 		{"feedbackRelay", AppliesNow, "Send agents' loupe feedback reports to loupe's maintainer, who gets them as issues and in Slack. A report carries its title, problem, repro, proposed fix, tool and loupe's version; never the device, screenshots or local paths. Unset, LOUPE_FEEDBACK=1 or 0 decides; then off when another app bundles loupe (LOUPE_INSTALL_SOURCE), else on. null clears it. A feedback entry in destinations.json takes precedence.", "feedback-relay"},

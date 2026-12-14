@@ -542,44 +542,54 @@ func (s *Server) handleInput(w http.ResponseWriter, r *http.Request) {
 	// extensions it names, for the same reason.
 	var launchExts []*registeredExtension
 	if req.Action == "launch" {
-		ln, ok := t.(target.Launcher)
-		if !ok {
-			writeJSON(w, http.StatusNotImplemented, ErrorResponse{
-				Error: fmt.Sprintf("target %q cannot launch an app", t.ID()),
-			})
-			return
-		}
-		if err := ln.CheckLaunch(req.Package, req.Activity); err != nil {
-			writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: err.Error()})
-			return
-		}
-		if opts := launchOptions(req); !opts.Empty() {
-			// A simulator's launch with extensions already starts a new
-			// process with their env; mixing the request's args and env in
-			// is not built. Relaunch is: it stops the app first.
-			if req.With != nil && len(*req.With) > 0 && (len(req.Args) > 0 || len(req.Env) > 0) {
-				writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: "args and env do not combine with with"})
-				return
-			}
-			ol, ok := t.(target.OptionLauncher)
-			if !ok {
+		if _, isPeer := t.(*target.PeerTarget); isPeer {
+			if req.With != nil && len(*req.With) > 0 {
 				writeJSON(w, http.StatusNotImplemented, ErrorResponse{
-					Error: fmt.Sprintf("target %q takes no args, env or relaunch on a launch", t.ID()),
+					Error: "launch extensions are local to a server and cannot run on a peer target",
+					Code:  ErrCodeNotSupported,
 				})
 				return
 			}
-			if err := ol.CheckLaunchOptions(opts); err != nil {
+		} else {
+			ln, ok := t.(target.Launcher)
+			if !ok {
+				writeJSON(w, http.StatusNotImplemented, ErrorResponse{
+					Error: fmt.Sprintf("target %q cannot launch an app", t.ID()),
+				})
+				return
+			}
+			if err := ln.CheckLaunch(req.Package, req.Activity); err != nil {
 				writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: err.Error()})
 				return
 			}
-		}
-		if req.With != nil && len(*req.With) > 0 {
-			exts, lerr := s.launchExtensions(t, *req.With)
-			if lerr != nil {
-				writeJSON(w, lerr.status, ErrorResponse{Error: lerr.Error()})
-				return
+			if opts := launchOptions(req); !opts.Empty() {
+				// A simulator's launch with extensions already starts a new
+				// process with their env; mixing the request's args and env in
+				// is not built. Relaunch is: it stops the app first.
+				if req.With != nil && len(*req.With) > 0 && (len(req.Args) > 0 || len(req.Env) > 0) {
+					writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: "args and env do not combine with with"})
+					return
+				}
+				ol, ok := t.(target.OptionLauncher)
+				if !ok {
+					writeJSON(w, http.StatusNotImplemented, ErrorResponse{
+						Error: fmt.Sprintf("target %q takes no args, env or relaunch on a launch", t.ID()),
+					})
+					return
+				}
+				if err := ol.CheckLaunchOptions(opts); err != nil {
+					writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: err.Error()})
+					return
+				}
 			}
-			launchExts = exts
+			if req.With != nil && len(*req.With) > 0 {
+				exts, lerr := s.launchExtensions(t, *req.With)
+				if lerr != nil {
+					writeJSON(w, lerr.status, ErrorResponse{Error: lerr.Error()})
+					return
+				}
+				launchExts = exts
+			}
 		}
 	}
 	// A terminate the same way: its app is named as a launch names one.
@@ -694,6 +704,12 @@ func (s *Server) handleInput(w http.ResponseWriter, r *http.Request) {
 	if req.Action == "launch" || req.Action == "openURL" {
 		timeout = launchTimeout
 	}
+	if _, isPeer := t.(*target.PeerTarget); isPeer && (req.Action == "launch" || req.Action == "terminate") {
+		timeout = max(timeout, launchTimeout+15*time.Second)
+		if t.Kind() == target.KindIOSDevice {
+			timeout = max(timeout, 60*time.Second)
+		}
+	}
 	if t.Kind() == target.KindIOSDevice {
 		// A phone's call can run a timed-out command, a devicectl wake and a
 		// retry; agentTimeout would end it with a bare context error first.
@@ -728,6 +744,9 @@ func (s *Server) handleInput(w http.ResponseWriter, r *http.Request) {
 	var redaction *textRedaction
 	// extra is added to this action's trace record.
 	var extra map[string]any
+	// launchOK is InputResponse.OK; only a peer launch whose owner explicitly
+	// answered {"ok":false} clears it.
+	launchOK := true
 	// launchPID is a launch's app process ID, 0 where the target cannot tell.
 	var launchPID int
 	// relaunched is a launch that stopped a running process.
@@ -909,6 +928,39 @@ func (s *Server) handleInput(w http.ResponseWriter, r *http.Request) {
 		// true for it, and an agent's launch during the hold is a 409
 		// humanHeld before anything reaches the device. Whether it can
 		// launch at all, and the names, were checked above.
+		if pt, isPeer := t.(*target.PeerTarget); isPeer {
+			var status int
+			var rawOut []byte
+			var retry string
+			status, rawOut, retry, err = pt.Forward(ctx, http.MethodPost, "/api/input", nil, body)
+			if err == nil && status != http.StatusOK {
+				err = &target.PeerError{Status: status, Body: rawOut, RetryAfter: retry}
+			}
+			if err == nil {
+				var ir struct {
+					OK         *bool                      `json:"ok"`
+					PID        int                        `json:"pid"`
+					Relaunched bool                       `json:"relaunched"`
+					With       []target.LaunchedExtension `json:"with"`
+				}
+				if uerr := json.Unmarshal(rawOut, &ir); uerr != nil {
+					err = fmt.Errorf("%s answered /api/input with invalid launch response: %w", pt.Server(), uerr)
+				} else if ir.OK == nil {
+					err = fmt.Errorf("%s answered /api/input without ok", pt.Server())
+				} else if ir.PID < 0 {
+					err = fmt.Errorf("%s answered /api/input with invalid pid %d", pt.Server(), ir.PID)
+				} else {
+					launchOK = *ir.OK
+					launchPID = ir.PID
+					relaunched = ir.Relaunched
+					launchedWith = ir.With
+				}
+			}
+			extra = launchTrace(req.Package, req.Activity, &target.LaunchResult{PID: launchPID}, began)
+			launchOptionsTrace(extra, launchOptions(req), relaunched)
+			launchWithTrace(extra, launchedWith)
+			break
+		}
 		var out launchOutcome
 		out, err = s.launchApp(base, t, req, launchExts, timeout)
 		if out.Result != nil {
@@ -1026,15 +1078,17 @@ func (s *Server) handleInput(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.traceInputWith(r, t.ID(), req.Action, c, nil, extra)
-	acted = true
-	switch {
-	case req.Action == "tap" || req.Action == "longPress":
-		s.inputs.touchTap(t.ID(), time.Now(), req.X, req.Y)
-	case movesScreen(req.Action):
-		s.inputs.touch(t.ID(), time.Now())
+	if launchOK {
+		acted = true
+		switch {
+		case req.Action == "tap" || req.Action == "longPress":
+			s.inputs.touchTap(t.ID(), time.Now(), req.X, req.Y)
+		case movesScreen(req.Action):
+			s.inputs.touch(t.ID(), time.Now())
+		}
+		s.agentActed(t.ID(), req.Action, c)
 	}
-	s.agentActed(t.ID(), req.Action, c)
-	resp := InputResponse{OK: true, Matched: matched, PID: launchPID, Relaunched: relaunched, With: launchedWith}
+	resp := InputResponse{OK: launchOK, Matched: matched, PID: launchPID, Relaunched: relaunched, With: launchedWith}
 	writeJSON(w, http.StatusOK, resp)
 }
 
@@ -1624,6 +1678,23 @@ func (s *Server) agentTarget(w http.ResponseWriter, r *http.Request) (target.Tar
 		})
 		return nil, false
 	}
+	// Loop prevention for peer targets: refuse any already-forwarded hop
+	// (508) and any owner ID containing '/' (400) before any handler dials
+	// an upstream peer.
+	if pt, peer := t.(*target.PeerTarget); peer {
+		if r.Header.Get(HeaderPeerHop) != "" {
+			writeJSON(w, http.StatusLoopDetected, ErrorResponse{
+				Error: "peer forwarding loop detected",
+			})
+			return nil, false
+		}
+		if strings.Contains(pt.OwnerID(), "/") {
+			writeJSON(w, http.StatusBadRequest, ErrorResponse{
+				Error: fmt.Sprintf("invalid peer target id %q", pt.ID()),
+			})
+			return nil, false
+		}
+	}
 	// Any call from a claim's holder renews it, reads included. A peer
 	// target's claim is the owner's, and the call forwarded to it carries the
 	// same headers, so it renews there.
@@ -1774,6 +1845,10 @@ func (s *Server) handleInstall(w http.ResponseWriter, r *http.Request) {
 	began := time.Now()
 	t, ok := s.agentTarget(w, r)
 	if !ok {
+		return
+	}
+	if pt, isPeer := t.(*target.PeerTarget); isPeer {
+		s.peerInstall(w, r, pt, began)
 		return
 	}
 	inst, ok := t.(target.Installer)
@@ -1999,6 +2074,10 @@ func (s *Server) handleUninstall(w http.ResponseWriter, r *http.Request) {
 	began := time.Now()
 	t, ok := s.agentTarget(w, r)
 	if !ok {
+		return
+	}
+	if pt, isPeer := t.(*target.PeerTarget); isPeer {
+		s.peerUninstall(w, r, pt, began)
 		return
 	}
 	// Each refusal no retry can change comes before arbitration, so a claim
@@ -2400,6 +2479,10 @@ func (s *Server) handleLogcat(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if pt, isPeer := t.(*target.PeerTarget); isPeer {
+		s.peerLogcat(w, r, pt)
+		return
+	}
 	lc, ok := t.(target.Logcatter)
 	if !ok {
 		writeJSON(w, http.StatusNotImplemented, ErrorResponse{
@@ -2662,4 +2745,205 @@ func launchErrCode(err error) (code string, status int, ok bool) {
 		return ErrCodeNoCameraShim, http.StatusUnprocessableEntity, true
 	}
 	return "", 0, false
+}
+
+// peerInstall streams POST /api/install directly to the owner without
+// buffering the artifact in RAM or on hub disk, up to maxInstallBytes (1 GiB).
+func (s *Server) peerInstall(w http.ResponseWriter, r *http.Request, pt *target.PeerTarget, began time.Time) {
+	if r.ContentLength > maxInstallBytes {
+		writeJSON(w, http.StatusRequestEntityTooLarge, ErrorResponse{
+			Error: fmt.Sprintf("upload is over %d bytes", maxInstallBytes),
+		})
+		return
+	}
+	s.awake.Touch(agentAwake)
+
+	q := url.Values{"target": {pt.OwnerID()}}
+	for _, key := range []string{"allowTest", "downgrade", "launch", "package"} {
+		if v := r.URL.Query().Get(key); v != "" {
+			q.Set(key, v)
+		}
+	}
+	c := s.inputCaller(r, pt.ID())
+	hdr := peerForwardHeaders(s.peerInputAs(pt, c))
+	if ct := r.Header.Get("Content-Type"); ct != "" {
+		hdr.Set("Content-Type", ct)
+	}
+
+	body := &countingReader{r: http.MaxBytesReader(w, r.Body, maxInstallBytes)}
+	ctx, cancel := context.WithTimeout(r.Context(), installTimeout+30*time.Second)
+	defer cancel()
+	resp, err := s.peerStream(ctx, pt, http.MethodPost, "/api/install?"+q.Encode(), hdr, body, r.ContentLength)
+	if err != nil {
+		var tooBig *http.MaxBytesError
+		if errors.As(err, &tooBig) {
+			s.trace.Record(map[string]any{
+				"kind": "agent", "target": pt.ID(), "action": "install", "ua": r.UserAgent(),
+				"bytes": body.n, "tookMs": time.Since(began).Milliseconds(), "outcome": "tooLarge",
+			})
+			writeJSON(w, http.StatusRequestEntityTooLarge, ErrorResponse{
+				Error: fmt.Sprintf("upload is over %d bytes", maxInstallBytes),
+			})
+			return
+		}
+		s.trace.Record(map[string]any{
+			"kind": "agent", "target": pt.ID(), "action": "install", "ua": r.UserAgent(),
+			"bytes": body.n, "tookMs": time.Since(began).Milliseconds(), "outcome": "error", "err": err.Error(),
+		})
+		if !writeOwnerError(w, err) {
+			writeJSON(w, http.StatusBadGateway, ErrorResponse{Error: err.Error()})
+		}
+		return
+	}
+	if resp.StatusCode == http.StatusUnauthorized {
+		_ = resp.Body.Close()
+		s.trace.Record(map[string]any{
+			"kind": "agent", "target": pt.ID(), "action": "install", "ua": r.UserAgent(),
+			"bytes": body.n, "tookMs": time.Since(began).Milliseconds(), "outcome": "error", "code": ErrCodePeerAuthFailed,
+		})
+		writeJSON(w, http.StatusBadGateway, ErrorResponse{
+			Error: fmt.Sprintf("peer %s rejected credentials (session may have been revoked)", pt.Server()),
+			Code:  ErrCodePeerAuthFailed,
+		})
+		return
+	}
+	respBody, rerr := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
+	_ = resp.Body.Close()
+	if rerr != nil {
+		s.trace.Record(map[string]any{
+			"kind": "agent", "target": pt.ID(), "action": "install", "ua": r.UserAgent(),
+			"bytes": body.n, "tookMs": time.Since(began).Milliseconds(), "outcome": "error", "err": rerr.Error(),
+		})
+		writeJSON(w, http.StatusBadGateway, ErrorResponse{Error: rerr.Error(), Code: ErrCodeServerDown})
+		return
+	}
+	outcome := "ok"
+	if resp.StatusCode != http.StatusOK {
+		outcome = "error"
+	}
+	s.trace.Record(map[string]any{
+		"kind": "agent", "target": pt.ID(), "action": "install", "ua": r.UserAgent(),
+		"bytes": body.n, "tookMs": time.Since(began).Milliseconds(), "outcome": outcome,
+	})
+	ct := resp.Header.Get("Content-Type")
+	if ct == "" {
+		ct = "application/json"
+	}
+	w.Header().Set("Content-Type", ct)
+	if ra := resp.Header.Get("Retry-After"); ra != "" {
+		w.Header().Set("Retry-After", ra)
+	}
+	w.WriteHeader(resp.StatusCode)
+	_, _ = w.Write(pt.HubID(respBody))
+}
+
+// peerUninstall forwards DELETE /api/install to the peer's owner.
+func (s *Server) peerUninstall(w http.ResponseWriter, r *http.Request, pt *target.PeerTarget, began time.Time) {
+	c := s.inputCaller(r, pt.ID())
+	if !s.arbitrate(w, r, pt.ID(), "uninstall", c) {
+		return
+	}
+	s.awake.Touch(agentAwake)
+
+	q := url.Values{"target": {pt.OwnerID()}}
+	if pkg := r.URL.Query().Get("package"); pkg != "" {
+		q.Set("package", pkg)
+	}
+	hdr := peerForwardHeaders(s.peerInputAs(pt, c))
+	ctx, cancel := context.WithTimeout(r.Context(), installTimeout)
+	defer cancel()
+	resp, err := s.peerStream(ctx, pt, http.MethodDelete, "/api/install?"+q.Encode(), hdr, nil, 0)
+	if err != nil {
+		s.agentFailed(pt.ID(), "uninstall", c)
+		s.traceInputWith(r, pt.ID(), "uninstall", c, err, map[string]any{"tookMs": time.Since(began).Milliseconds()})
+		if !writeOwnerError(w, err) {
+			writeJSON(w, http.StatusBadGateway, ErrorResponse{Error: err.Error()})
+		}
+		return
+	}
+	if resp.StatusCode != http.StatusOK {
+		s.agentFailed(pt.ID(), "uninstall", c)
+		s.traceInputWith(r, pt.ID(), "uninstall", c, fmt.Errorf("owner answered %d", resp.StatusCode), map[string]any{"tookMs": time.Since(began).Milliseconds()})
+		writePeerStreamError(w, pt, resp)
+		return
+	}
+	respBody, rerr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	_ = resp.Body.Close()
+	if rerr != nil {
+		s.agentFailed(pt.ID(), "uninstall", c)
+		s.traceInputWith(r, pt.ID(), "uninstall", c, rerr, map[string]any{"tookMs": time.Since(began).Milliseconds()})
+		writeJSON(w, http.StatusBadGateway, ErrorResponse{Error: rerr.Error(), Code: ErrCodeServerDown})
+		return
+	}
+	s.agentActed(pt.ID(), "uninstall", c)
+	s.traceInputWith(r, pt.ID(), "uninstall", c, nil, map[string]any{"tookMs": time.Since(began).Milliseconds()})
+	ct := resp.Header.Get("Content-Type")
+	if ct == "" {
+		ct = "application/json"
+	}
+	w.Header().Set("Content-Type", ct)
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(pt.HubID(respBody))
+}
+
+// peerLogcat forwards GET /api/logcat in dump mode (bounded by
+// logcatDumpTimeout+5s and maxLogcatBytes) or follow mode (unbounded stream
+// cancelled when the hub client disconnects).
+func (s *Server) peerLogcat(w http.ResponseWriter, r *http.Request, pt *target.PeerTarget) {
+	s.awake.Touch(agentAwake)
+	q := r.URL.Query()
+	q.Set("target", pt.OwnerID())
+	follow := q.Get("follow") == "1"
+	hdr := peerForwardHeaders(target.PeerAs{
+		Agent:   agentName(r.Header.Get(HeaderAgent)),
+		Session: agentName(r.Header.Get(HeaderSession)),
+	})
+
+	ctx := r.Context()
+	if !follow {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, logcatDumpTimeout+5*time.Second)
+		defer cancel()
+	}
+	resp, err := s.peerStream(ctx, pt, http.MethodGet, "/api/logcat?"+q.Encode(), hdr, nil, 0)
+	if err != nil {
+		s.traceAgent(r, pt.ID(), "logcat", err)
+		if !writeOwnerError(w, err) {
+			writeJSON(w, http.StatusBadGateway, ErrorResponse{Error: err.Error()})
+		}
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		s.traceAgent(r, pt.ID(), "logcat", fmt.Errorf("owner answered %d", resp.StatusCode))
+		writePeerStreamError(w, pt, resp)
+		return
+	}
+
+	h := w.Header()
+	ct := resp.Header.Get("Content-Type")
+	if ct == "" {
+		ct = "text/plain; charset=utf-8"
+	}
+	h.Set("Content-Type", ct)
+	h.Set("X-Content-Type-Options", "nosniff")
+	if pid := resp.Header.Get("X-Loupe-Pid"); pid != "" {
+		h.Set("X-Loupe-Pid", pid)
+	}
+	if pkg := resp.Header.Get("X-Loupe-Package"); pkg != "" {
+		h.Set("X-Loupe-Package", pkg)
+	}
+	if follow {
+		h.Set("Cache-Control", "no-cache")
+		s.traceAgent(r, pt.ID(), "logcat", nil)
+		followLogcat(w, resp.Body)
+		return
+	}
+	h.Set("Cache-Control", "no-store")
+	if trunc := resp.Header.Get(HeaderLogTruncated); trunc != "" {
+		h.Set(HeaderLogTruncated, trunc)
+	}
+	s.traceAgent(r, pt.ID(), "logcat", nil)
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.Copy(w, io.LimitReader(resp.Body, int64(maxLogcatBytes)))
 }

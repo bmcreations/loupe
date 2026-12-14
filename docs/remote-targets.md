@@ -32,25 +32,37 @@ its own agents see the mini's simulators.
 ```
 GET    /api/servers
   -> 200 [{"name":"mini","url":"https://mac-mini.local:18456","state":"up","targets":4,"rttMs":2}]
+POST   /api/servers {"name":"mini","url":"https://mac-mini.local:18456","code":"AB12-CD34","label":"Main Mac"}
 POST   /api/servers {"name":"mini","url":"https://mac-mini.local:18456","token":"…"}
-  -> 201, after the hub has reached the peer and read its /api/targets
+  -> 201, after the hub has verified TLS, redeemed any pairing code, and read /api/targets?local=1
   -> 409 {"error":"…","code":"confirmFingerprint","fingerprint":"<sha256 hex>"}
-     when no trusted authority signed the peer's certificate; no token sent
+     when no trusted authority signed the peer's certificate; no code or token sent
 POST   /api/servers {…same…,"fingerprint":"<sha256 hex>"}
   -> 201, with the certificate pinned to that fingerprint
 DELETE /api/servers?name=mini
-  -> 204
+  -> 204 (best-effort async revoke of the peer session when added by code)
 ```
 
 - `name` is the prefix on every target the peer owns, so it must be unique,
   short and free of `/`. The hub picks one from the host when none is given.
+- Provide either `code` (a one-time pairing code redeemed at the peer's
+  `POST /api/pair` with `kind: "peer"`) or `token`, never both (`400`).
+  Optional `label` names the hub on the peer's session list when pairing by
+  `code` (defaults to `"loupe hub (<hostname>)"`, trimmed to 64 bytes).
 - The list persists in `servers.json` beside `handsoff.json`, mode 0600,
-  because it holds the peers' tokens. `/api/config` never returns a token,
-  and the trace records only the name and URL.
+  holding `token`, `pin`, and (when paired by code) `sessionId`. `/api/config`
+  never returns a token, and the trace records only the name and URL.
 - `POST` fails with the peer's own error when it cannot be reached or the
-  token is refused, so a typo does not sit in the list looking healthy.
-- The web client has an Add server form in the picker's menu and a server
-  filter. The Mac app reads the same `/api/servers`.
+  code/token is refused, so a typo does not sit in the list looking healthy.
+  If a step after `POST /api/pair` fails (self-peer check, incompatible QUIC
+  protocol, name race, or disk write), the hub revokes the newly minted
+  session with `DELETE /api/sessions/{id}` before returning the error.
+- Adding a server as its own peer is refused with `400` by comparing the
+  per-process `X-Loupe-Server-ID` header emitted on `/api/targets`,
+  `/api/version`, and `/api/config`.
+- The web client's Add server sheet defaults to Pairing code with a toggle to
+  Token, and reuses the `409 confirmFingerprint` flow before sending the code.
+  The Mac app reads the same `/api/servers`.
 
 ### Reaching a peer: no Tailscale needed
 
@@ -67,7 +79,8 @@ A self-signed certificate, which is what a mini on the LAN without Tailscale
 has, takes two steps:
 
 1. `POST /api/servers` answers 409 `confirmFingerprint` with the
-   certificate's SHA-256 in `fingerprint`. The token has not left the hub.
+   certificate's SHA-256 in `fingerprint`. Neither the pairing code nor the
+   token has left the hub, so the code stays unspent.
 2. Compare it with the output of `openssl x509 -in <cert> -noout
    -fingerprint -sha256` run on the peer against the file its `-tls-cert`
    names. The Add server form prints it in that colon-separated form, and the
@@ -79,8 +92,13 @@ carrying the one it does present.
 
 A pinned peer must present exactly the pinned certificate, even if a trusted
 authority signed another. If it changes, dials fail with `certChanged` until
-the server is added again. A rotated token is fixed the same way: remove the
-server and add it again, since there is no `PUT`.
+the server is added again. A rotated or revoked token is fixed the same way:
+remove the server and add it again, since there is no `PUT`.
+
+On macOS, a server started with TLS on a non-loopback address advertises
+`_loupe._tcp` on `local.` via Bonjour (`-bonjour`, on by default) with minimal
+TXT records (`v=1`, 16-hex host `id`, and advisory `.local` `host` — never
+tokens, pairing codes, device names, or fingerprints).
 
 `POST /api/servers` also checks that the owner's QUIC listener speaks a
 protocol version the hub does. An owner that shares none is refused when
@@ -89,17 +107,16 @@ a phone opens a target. An owner that does not answer over QUIC at all (UDP
 blocked, an older build) is added with a warning: listing and driving work
 and only streaming may not.
 
-The hub's token is the peer's one shared token, so a hub can do anything on
-its peers that the token can. Scoped tokens do not exist yet.
-
 Errors:
 
 | Status | Reason |
 | --- | --- |
-| the owner's own 4xx or 5xx | passed through with its body |
+| the owner's own 4xx or 5xx | passed through with its body (on `POST /api/servers`, `401` and `429` + `Retry-After` pass through; on forwarded device calls, owner `401` maps to `502 peerAuthFailed` so hub clients are not logged out) |
 | 502 | `serverDown`: a dial failure or a timeout |
 | 409 | `confirmFingerprint`: certificate not confirmed, or not matching |
 | 502 | `certChanged`: the certificate no longer matches its pin |
+| 502 | `peerAuthFailed`: owner rejected the hub's credentials on a forwarded call |
+| 508 | loop detected (`X-Loupe-Peer-Hop` arriving at a peer target) |
 
 ### Merged targets
 
@@ -125,15 +142,22 @@ matching route. The response carries the hub's ID.
 | --- | --- |
 | stream (`/wt`, `/ws`) | yes, see Streams |
 | `GET /api/ui` | yes |
-| `POST /api/input` (taps, swipes, text, keys, buttons, URLs) | yes |
+| `POST /api/input` (taps, swipes, text, keys, buttons, URLs, launch, terminate) | yes; `with` launch extensions return 501 `notSupported` |
 | `GET /api/screenshot` | yes |
 | `GET /api/frame`, `/api/frame/asset` (device frames) | yes |
 | `/api/clipboard` | yes, forwarded to the owner |
 | `/api/claims`, `/api/devices/handsoff` | yes, the owner arbitrates (see Claims) |
-| `/api/install`, `launch`, `/api/logcat`, `/api/crashes`, boot and shutdown | not yet |
+| `POST` / `GET /api/devices/boot` | yes; rewrites `id`/`server` and triggers an immediate peer poll |
+| `POST /api/devices/shutdown[&save=1]` | yes; ends hub streams before calling the owner so `save=1` does not hit `409 busy` |
+| `POST` / `DELETE /api/install` | yes; streams raw and `multipart/form-data` bodies up to 1 GiB without hub buffering |
+| `GET /api/logcat` | yes; dump and `?follow=1` stream, cancelling the owner log on client disconnect |
+| `GET /api/crashes`, `/api/crashes/{id}` | yes; rewrites `target` and preserves `warning` |
 | delete, reset, create device | off on purpose: deleting another machine's simulator from a phone linked to a different machine is a mistake waiting to happen |
 
-A capability the owner lacks passes the owner's 501 through.
+Every forwarded call carries `X-Loupe-Peer-Hop: 1`. A request with that header
+that resolves to a peer target is rejected with `508 Loop Detected`, and a peer
+owner ID containing `/` is rejected with `400`. A capability the owner lacks
+passes the owner's 501 through.
 
 ### Streams
 

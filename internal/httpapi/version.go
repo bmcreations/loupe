@@ -19,6 +19,7 @@ var serverCapabilities = []string{"snapshots"}
 func (s *Server) SetVersion(v string) { s.version = v }
 
 func (s *Server) handleVersion(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set(HeaderServerID, s.ServerID())
 	writeJSON(w, http.StatusOK, VersionResponse{
 		Version:      s.version,
 		Capabilities: serverCapabilities,
