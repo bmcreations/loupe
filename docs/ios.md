@@ -230,6 +230,12 @@ use, so a simulator another server is driving is not frozen.
 - A server that exits thaws what it froze, and one that starts thaws what a
   crashed server left frozen. One shut down outside loupe is thawed once
   the listing shows it `Shutting Down`, so the shutdown can finish.
+- Every server on the host shares the freeze state in
+  `~/Library/Application Support/loupe/simfreeze`. It is not under
+  `~/Library/Caches`, which macOS may purge while a simulator is frozen.
+  A freeze marker that does not parse is thawed only when this state's boot
+  record names the stopped `launchd_sim`; otherwise the thaw answers 502 and
+  the marker stays.
 - Each freeze, thaw and idle shutdown is traced as `kind: "sim-pause"` with
   `action` (`freeze`, `thaw`, `thaw-all`, `shutdown`), `tookMs` and `procs`.
   A freeze or shutdown waits up to 5 s for a `simctl list` that covers the

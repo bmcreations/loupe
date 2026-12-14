@@ -52,17 +52,20 @@ const (
 	hubPeekBudget = time.Second
 )
 
-// freezeDir holds the shared files. LOUPE_SIMFREEZE_DIR moves it, so a test
-// server can keep its state apart from the servers already running.
+// freezeDir holds the shared files. It sits under Application Support, not
+// the cache: macOS may purge a cache, and a frozen simulator whose marker
+// went with it would read as awake while every call into it hung.
+// LOUPE_SIMFREEZE_DIR moves it, so a test server can keep its state apart
+// from the servers already running; each directory is its own namespace.
 func freezeDir() string {
 	if d := os.Getenv("LOUPE_SIMFREEZE_DIR"); d != "" {
 		return d
 	}
-	cache, err := os.UserCacheDir()
+	conf, err := os.UserConfigDir()
 	if err != nil {
 		return filepath.Join(os.TempDir(), "loupe", "simfreeze")
 	}
-	return filepath.Join(cache, "loupe", "simfreeze")
+	return filepath.Join(conf, "loupe", "simfreeze")
 }
 
 func freezeFile(udid, ext string) string { return filepath.Join(freezeDir(), udid+ext) }
@@ -409,14 +412,50 @@ type frozenMarker struct {
 	At    time.Time `json:"at"`
 }
 
+// readMarker reads udid's marker; ok is false when there is none. A marker
+// that does not parse, or names no launchd_sim, comes back with Root 0 (see
+// valid).
 func readMarker(udid string) (frozenMarker, bool) {
 	var m frozenMarker
 	b, err := os.ReadFile(freezeFile(udid, ".frozen"))
 	if err != nil {
 		return m, false
 	}
-	_ = json.Unmarshal(b, &m)
+	if json.Unmarshal(b, &m) != nil {
+		m = frozenMarker{}
+	}
 	return m, true
+}
+
+// valid reports whether the marker names the launchd_sim it froze.
+func (m frozenMarker) valid() bool { return m.Root > 0 }
+
+// errBadMarker is a malformed marker over a stopped launchd_sim that this
+// freeze directory has no boot record for: it may be another namespace's
+// freeze, a debugger's or a person's, so it is not signalled.
+var errBadMarker = errors.New("its freeze marker does not parse, and its stopped launchd_sim is not one this freeze state booted; resume that process or remove the marker")
+
+// markerRoot is the launchd_sim a thaw signals for a marker that does not
+// name one, decided on the tree as it stands: 0 when nothing of this
+// namespace's is left to thaw (no launchd_sim, or a running one this freeze
+// state did not boot), the root when the slim boot record names it, and
+// errBadMarker for a stopped root the record does not name.
+func markerRoot(ctx context.Context, udid string) (int, error) {
+	ps, err := psTable(ctx)
+	if err != nil {
+		return 0, err
+	}
+	root, ok := simRoot(ps, udid)
+	if !ok {
+		return 0, nil
+	}
+	if r, ok := readBootRecord(udid); ok && r.Slim && r.Root == root.pid {
+		return root.pid, nil
+	}
+	if root.stopped() {
+		return 0, errBadMarker
+	}
+	return 0, nil
 }
 
 func writeJSONFile(path string, v any) error {
@@ -721,8 +760,22 @@ func thawSim(ctx context.Context, udid, reason string, hold bool) error {
 	}
 	started := time.Now()
 	m, _ := readMarker(udid)
-	n, stale, err := contTree(ctx, udid, m.Root)
-	rec := map[string]any{"action": "thaw", "target": "sim:" + udid, "tookMs": time.Since(started).Milliseconds(), "procs": n, "reason": reason}
+	rec := map[string]any{"action": "thaw", "target": "sim:" + udid, "reason": reason}
+	root := m.Root
+	if !m.valid() {
+		rec["badMarker"] = true
+		if root, err = markerRoot(ctx, udid); err != nil {
+			unlock()
+			rec["tookMs"], rec["procs"], rec["error"] = time.Since(started).Milliseconds(), 0, err.Error()
+			traceFreeze(rec)
+			return fmt.Errorf("%w: %v", ErrNotThawed, err)
+		}
+	}
+	n, stale := 0, root == 0
+	if root != 0 {
+		n, stale, err = contTree(ctx, udid, root)
+	}
+	rec["tookMs"], rec["procs"] = time.Since(started).Milliseconds(), n
 	if stale {
 		rec["stale"] = true
 	}
@@ -870,7 +923,8 @@ func ThawMine(ctx context.Context) {
 
 // SweepAtStart thaws what a server that died left frozen: markers whose
 // owner is gone, and trees stopped with no marker. A marker whose owner
-// still runs is that server's to thaw.
+// still runs is that server's to thaw. One that does not parse names no
+// owner, so it is tried here, and thawSim decides on the tree.
 func SweepAtStart(ctx context.Context) {
 	for _, u := range frozenUDIDs() {
 		if m, ok := readMarker(u); ok && !pidAlive(m.Owner) {
