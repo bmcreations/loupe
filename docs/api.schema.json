@@ -78,6 +78,12 @@
     "DELETE /api/shares/ 404": {
       "$ref": "#/$defs/httpapi.ErrorResponse"
     },
+    "DELETE /api/snapshots/ 404": {
+      "$ref": "#/$defs/httpapi.ErrorResponse"
+    },
+    "DELETE /api/snapshots/ 409": {
+      "$ref": "#/$defs/httpapi.ErrorResponse"
+    },
     "DELETE /api/transactions 200": {
       "$ref": "#/$defs/httpapi.Transaction"
     },
@@ -239,6 +245,9 @@
         "$ref": "#/$defs/httpapi.ShareInfo"
       },
       "type": "array"
+    },
+    "GET /api/snapshots": {
+      "$ref": "#/$defs/httpapi.SnapshotsResponse"
     },
     "GET /api/targets": {
       "items": {
@@ -523,6 +532,24 @@
       "$ref": "#/$defs/httpapi.ShareCodeResponse"
     },
     "POST /api/shares/ 404": {
+      "$ref": "#/$defs/httpapi.ErrorResponse"
+    },
+    "POST /api/snapshots 201": {
+      "$ref": "#/$defs/httpapi.SnapshotSaveResponse"
+    },
+    "POST /api/snapshots 409": {
+      "$ref": "#/$defs/httpapi.ErrorResponse"
+    },
+    "POST /api/snapshots request": {
+      "$ref": "#/$defs/httpapi.SnapshotSaveRequest"
+    },
+    "POST /api/snapshots/ 200": {
+      "$ref": "#/$defs/httpapi.SnapshotLoadResponse"
+    },
+    "POST /api/snapshots/ 404": {
+      "$ref": "#/$defs/httpapi.ErrorResponse"
+    },
+    "POST /api/snapshots/ 409": {
       "$ref": "#/$defs/httpapi.ErrorResponse"
     },
     "POST /api/transactions 200": {
@@ -6755,6 +6782,100 @@
       ],
       "type": "object"
     },
+    "httpapi.SnapshotLoadResponse": {
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "streamReconnected": {
+          "type": "boolean"
+        },
+        "target": {
+          "type": "string"
+        },
+        "tookMs": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "target",
+        "name",
+        "tookMs"
+      ],
+      "type": "object"
+    },
+    "httpapi.SnapshotSaveRequest": {
+      "properties": {
+        "app": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
+    "httpapi.SnapshotSaveResponse": {
+      "properties": {
+        "evicted": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "snapshot": {
+          "$ref": "#/$defs/target.SnapshotInfo"
+        },
+        "streamReconnected": {
+          "type": "boolean"
+        },
+        "target": {
+          "type": "string"
+        },
+        "tookMs": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "target",
+        "snapshot",
+        "tookMs"
+      ],
+      "type": "object"
+    },
+    "httpapi.SnapshotsResponse": {
+      "properties": {
+        "kind": {
+          "type": "string"
+        },
+        "maxSnapshots": {
+          "type": "integer"
+        },
+        "snapshots": {
+          "items": {
+            "$ref": "#/$defs/target.SnapshotInfo"
+          },
+          "type": "array"
+        },
+        "target": {
+          "type": "string"
+        },
+        "totalBytes": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "target",
+        "kind",
+        "maxSnapshots",
+        "totalBytes",
+        "snapshots"
+      ],
+      "type": "object"
+    },
     "httpapi.StartRevylRequest": {
       "properties": {
         "model": {
@@ -7172,6 +7293,12 @@
     },
     "httpapi.VersionResponse": {
       "properties": {
+        "capabilities": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "version": {
           "type": "string"
         }
@@ -7953,6 +8080,33 @@
         "value",
         "supported",
         "applies"
+      ],
+      "type": "object"
+    },
+    "target.SnapshotInfo": {
+      "properties": {
+        "app": {
+          "type": "string"
+        },
+        "createdAt": {
+          "format": "date-time",
+          "type": "string"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "sizeBytes": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "name",
+        "kind",
+        "sizeBytes",
+        "createdAt"
       ],
       "type": "object"
     }
