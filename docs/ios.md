@@ -255,8 +255,11 @@ whole host, so avoid them:
 - Check `paused: true` in `/api/targets`; any loupe call on the target thaws
   it.
 - `simulatorPauseSec` 0 turns the freeze off.
-- Booting a simulator outside loupe while others are frozen can give the new
-  one a slow first input, up to 5 s, until the next listing thaws the others.
+- Booting a simulator outside loupe while others are frozen can stall the
+  new one until loupe thaws the others, which it does when a listing first
+  shows the new simulator booting. Listings run every 5 s, but that is not a
+  bound on the stall: a listing that fails or hangs, or no loupe server
+  running, holds the thaw back. Boot through loupe, which thaws first.
 - A loupe build from before this feature, such as a spare server from an
   older worktree, is an outside caller too: it neither records use nor thaws.
   Do not run one against simulators while a newer server has the freeze on.
