@@ -48,10 +48,16 @@ func cameraEnvCalls(staged, lib, current string) [][]string {
 }
 
 // syncCameraEnv sets or clears the shim in the simulator's launchd to match
-// the staged image. It needs the simulator booted.
+// the staged image. It needs the simulator booted, and wakes it as a call
+// into it does.
 func (s *Simulator) syncCameraEnv(ctx context.Context) error {
+	return s.syncCameraEnvWith(ctx, launchctlOn)
+}
+
+// syncCameraEnvWith is syncCameraEnv with launchctl run through launchctl.
+func (s *Simulator) syncCameraEnvWith(ctx context.Context, launchctl func(context.Context, string, ...string) ([]byte, error)) error {
 	udid := s.UDID()
-	out, err := launchctlOn(ctx, udid, "getenv", "DYLD_INSERT_LIBRARIES")
+	out, err := launchctl(ctx, udid, "getenv", "DYLD_INSERT_LIBRARIES")
 	if err != nil {
 		return err
 	}
@@ -65,7 +71,7 @@ func (s *Simulator) syncCameraEnv(ctx context.Context) error {
 	}
 	calls := cameraEnvCalls(staged, lib, current)
 	for _, c := range calls {
-		if _, err := launchctlOn(ctx, udid, c...); err != nil {
+		if _, err := launchctl(ctx, udid, c...); err != nil {
 			return err
 		}
 	}
@@ -75,10 +81,11 @@ func (s *Simulator) syncCameraEnv(ctx context.Context) error {
 	return nil
 }
 
-// syncCameraEnvSoon runs syncCameraEnv off the caller's path, for the
-// listing, which must not wait on simctl.
+// syncCameraEnvSoon syncs the environment off the caller's path, for the
+// listing, which must not wait on simctl. Nobody asked for the simulator,
+// so it neither wakes it nor stamps a use: a frozen one gets the sync after
+// its next thaw, by any server (runThawed).
 func (s *Simulator) syncCameraEnvSoon() {
-	// A frozen simulator gets it after the next thaw; this must not wake it.
 	if deferUntilThaw(s.UDID(), s.syncCameraEnvSoon) {
 		return
 	}
@@ -86,10 +93,28 @@ func (s *Simulator) syncCameraEnvSoon() {
 	goBG(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
-		if err := s.syncCameraEnv(ctx); err != nil {
+		if err := s.syncCameraEnvPassive(ctx); err != nil {
 			s.traceCamera(map[string]any{"kind": "camera-env", "target": s.ID(), "error": err.Error()})
 		}
 	})
+}
+
+// syncCameraEnvPassive is syncCameraEnv without a wake or a use. It holds
+// the simulator's lock, so no freeze from any server lands mid-call, and a
+// simulator frozen before it got the lock defers it to the next thaw again.
+// An input waiting on the lock waits out the few launchctl calls.
+func (s *Simulator) syncCameraEnvPassive(ctx context.Context) error {
+	udid := s.UDID()
+	unlock, err := lockSim(ctx, udid)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if Paused(udid) {
+		deferUntilThaw(udid, s.syncCameraEnvSoon)
+		return nil
+	}
+	return s.syncCameraEnvWith(ctx, launchctlPassive)
 }
 
 // markerAlive reports whether the shim's marker next to file names a

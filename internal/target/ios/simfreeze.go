@@ -848,6 +848,28 @@ func deferUntilThaw(udid string, fn func()) bool {
 	return true
 }
 
+// runThawed runs the work deferred to udid's thaw once the simulator is no
+// longer frozen. A thaw through this process runs it itself; this is for a
+// thaw by another server, which never sees this process's work. A listing
+// that finds the simulator booted calls it.
+func runThawed(udid string) {
+	freezeMu.Lock()
+	f := freezeMap[udid]
+	freezeMu.Unlock()
+	if f == nil {
+		return
+	}
+	f.mu.Lock()
+	run := f.onThaw
+	if run == nil || Paused(udid) {
+		f.mu.Unlock()
+		return
+	}
+	f.onThaw = nil
+	f.mu.Unlock()
+	goBG(run)
+}
+
 // frozenUDIDs lists the simulators with a marker, by any server.
 func frozenUDIDs() []string {
 	m, _ := filepath.Glob(filepath.Join(freezeDir(), "*.frozen"))

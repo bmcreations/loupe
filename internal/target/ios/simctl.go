@@ -93,6 +93,14 @@ func launchctlOn(ctx context.Context, udid string, args ...string) ([]byte, erro
 	return simLaunchctl(ctx, udid, args...)
 }
 
+// launchctlPassive runs launchctl inside udid's simulator without waking it
+// or stamping a use, for work nobody asked for, such as the camera sync a
+// listing starts. On a frozen simulator it would hang, so the caller holds
+// the simulator's lock and checks Paused first, as simctlHubFlag's does.
+func launchctlPassive(ctx context.Context, udid string, args ...string) ([]byte, error) {
+	return simLaunchctl(ctx, udid, args...)
+}
+
 // simctlLaunchOn runs simctl with env added, through the simctlLaunch seam.
 func simctlLaunchOn(ctx context.Context, udid string, env []string, args ...string) ([]byte, error) {
 	defer holdOn(udid)()

@@ -295,6 +295,9 @@ func (s *Simulator) UpdateListed(info SimInfo, listedAt time.Time) {
 		s.bootedChanged(b, in, stale)
 	}
 	s.outsideBootOrShutdown(prev, info.State, was, b, in)
+	if b {
+		runThawed(s.UDID())
+	}
 }
 
 // outsideBootOrShutdown keeps the freeze state right when someone other
