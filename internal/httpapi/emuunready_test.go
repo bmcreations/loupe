@@ -906,11 +906,10 @@ type fakeSignal struct {
 	hard bool
 }
 
-func TestMain(m *testing.M) {
-	restore := android.FakeProcesses(fakeProcessTable, signalFakeProc)
-	code := m.Run()
-	restore()
-	os.Exit(code)
+// fakeAndroidProcesses swaps the Android process table for fakeProcs until
+// the returned func runs; TestMain (simpause_test.go) sets it for the package.
+func fakeAndroidProcesses() func() {
+	return android.FakeProcesses(fakeProcessTable, signalFakeProc)
 }
 
 func fakeProcessTable() string {

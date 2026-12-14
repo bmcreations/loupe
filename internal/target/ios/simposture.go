@@ -2,6 +2,7 @@ package ios
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -72,26 +73,31 @@ func (s *Simulator) HasSettings(ctx context.Context) bool {
 }
 
 // hasTwoPanels reports whether the simulator is booted and has two panels.
-// The panel count comes from the device type and is read once.
-func (s *Simulator) hasTwoPanels(ctx context.Context) bool {
+// The panel count comes from the device type and is read once. Only a
+// simulator that would not thaw is an error; any other failed read counts
+// as one panel.
+func (s *Simulator) hasTwoPanels(ctx context.Context) (bool, error) {
 	if s.requireBooted() != nil {
-		return false
+		return false, nil
 	}
 	if n := s.panels.Load(); n > 0 {
-		return n >= 2
+		return n >= 2, nil
 	}
 	out, err := s.input().do(ctx, 0, "panels")
+	if errors.Is(err, ErrNotThawed) {
+		return false, err
+	}
 	if err != nil {
-		return false
+		return false, nil
 	}
 	n, err := strconv.Atoi(strings.TrimSpace(out))
 	if err != nil || n <= 0 {
 		// An older simcap answers err for an unknown command; nothing is
 		// cached so a rebuilt one is asked again.
-		return false
+		return false, nil
 	}
 	s.panels.Store(int32(n))
-	return n >= 2
+	return n >= 2, nil
 }
 
 // readPosture asks simcap which posture the lit panel means. simcap answers
@@ -207,14 +213,22 @@ func (s *Simulator) Settings(ctx context.Context) ([]target.Setting, error) {
 		return nil, nil
 	}
 	var out []target.Setting
-	if s.hasTwoPanels(ctx) {
+	two, err := s.hasTwoPanels(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if two {
 		posture, err := s.postureSettings(ctx)
 		if err != nil {
 			return nil, err
 		}
 		out = posture
 	}
-	return append(out, s.displaySettings(ctx)...), nil
+	display, err := s.displaySettings(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return append(out, display...), nil
 }
 
 // postureSettings reads posture and, when it is known, hingeAngle.
@@ -291,8 +305,14 @@ func (s *Simulator) ApplySettings(ctx context.Context, changes map[string]any) (
 		return nil, nil, fmt.Errorf("%w: %s is not booted", target.ErrInvalidSetting, s.Label())
 	}
 	moveHinge := want != "" || hinge >= 0
-	if moveHinge && !s.hasTwoPanels(ctx) {
-		return nil, nil, fmt.Errorf("%w: %s has one panel", target.ErrInvalidSetting, s.Label())
+	if moveHinge {
+		two, err := s.hasTwoPanels(ctx)
+		if err != nil {
+			return nil, nil, err
+		}
+		if !two {
+			return nil, nil, fmt.Errorf("%w: %s has one panel", target.ErrInvalidSetting, s.Label())
+		}
 	}
 	hingeID := target.HingeAngleID
 	if want != "" {
@@ -340,7 +360,11 @@ func (s *Simulator) WriteHingeAngle(ctx context.Context, v any) (int, error) {
 	if err != nil {
 		return 0, fmt.Errorf("%w: %s", target.ErrInvalidSetting, err)
 	}
-	if !s.hasTwoPanels(ctx) {
+	two, err := s.hasTwoPanels(ctx)
+	if err != nil {
+		return 0, err
+	}
+	if !two {
 		return 0, fmt.Errorf("%w: %s has one panel", target.ErrInvalidSetting, s.Label())
 	}
 	return s.hinge.Set(ctx, deg, s.sendHinge)

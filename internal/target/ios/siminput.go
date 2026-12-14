@@ -59,6 +59,15 @@ type simInput struct {
 	// taking back. It is read from simcap's `route` reply each time the
 	// process starts, and stays false when CoreDevice cannot be opened.
 	viaHub atomic.Bool
+
+	// keepWarm, when it reports true, keeps the idle close from stopping
+	// the helper: a simulator that may freeze keeps its helper open across
+	// the freeze, so the first input after a thaw needs no new HID client.
+	keepWarm func() bool
+
+	// booted, when set, reports whether the simulator is booted. do asks it
+	// around its wake, which can wait out an idle shutdown.
+	booted func() bool
 }
 
 type simInputProc struct {
@@ -317,8 +326,24 @@ func (p *simInputProc) stop(grace time.Duration) <-chan struct{} {
 // is stopped and nothing is sent. After the command is written, a missing
 // reply, a context that ends, or simcap exiting is a *simInputFailure with
 // sent set, since the action may have happened.
+//
+// A simulator's input is held and woken before in.mu is taken, and stays
+// held through the retry below. An idle shutdown closes this helper under
+// in.mu after its simctl shutdown, so a command that waited for that
+// shutdown while holding in.mu would stall it until the wait gave up.
 func (in *simInput) do(ctx context.Context, budget time.Duration, format string, a ...any) (string, error) {
 	line := fmt.Sprintf(format, a...)
+	if in.mode != "-phone-input" {
+		defer holdOn(in.udid)()
+		was := in.booted != nil && in.booted()
+		if err := wake(ctx, in.udid); err != nil {
+			return "", err
+		}
+		// The wait above may have outlasted a shutdown.
+		if was && !in.booted() {
+			return "", fmt.Errorf("%s shut down while this input waited", in.udid)
+		}
+	}
 	in.mu.Lock()
 	defer in.mu.Unlock()
 	reply, err := in.send(ctx, budget, line)
@@ -366,7 +391,7 @@ func (in *simInput) staleReply(line, reply string, err error) bool {
 }
 
 // send writes line to the helper, starting it first if there is none, and
-// reads the reply. in.mu is held.
+// reads the reply. in.mu is held, and do has already woken the simulator.
 func (in *simInput) send(ctx context.Context, budget time.Duration, line string) (string, error) {
 	if in.proc == nil {
 		if in.gone != nil {
@@ -405,7 +430,7 @@ func (in *simInput) send(ctx context.Context, budget time.Duration, line string)
 	if in.idle != nil {
 		in.idle.Stop()
 	}
-	in.idle = time.AfterFunc(simInputIdle, in.close)
+	in.idle = time.AfterFunc(simInputIdle, in.idleClose)
 
 	p := in.proc
 	fail := func(err error, sent bool) (string, error) {
@@ -454,6 +479,25 @@ func (in *simInput) send(ctx context.Context, budget time.Duration, line string)
 	}
 }
 
+// simInputWarmCheck is how often a helper kept warm past simInputIdle asks
+// again whether it still should be.
+var simInputWarmCheck = 30 * time.Second
+
+// idleClose stops a helper nothing has used for simInputIdle, unless
+// keepWarm holds it open; then it asks again later, so turning the pause
+// off restores the close.
+func (in *simInput) idleClose() {
+	if in.keepWarm != nil && in.keepWarm() {
+		in.mu.Lock()
+		if in.proc != nil {
+			in.idle = time.AfterFunc(simInputWarmCheck, in.idleClose)
+		}
+		in.mu.Unlock()
+		return
+	}
+	in.close()
+}
+
 func (in *simInput) close() {
 	in.mu.Lock()
 	defer in.mu.Unlock()
@@ -466,7 +510,12 @@ func (in *simInput) close() {
 // invalidate marks every helper started so far as stale and returns the epoch
 // closeBefore takes. A caller that decides a shutdown under its own lock calls
 // this there, so a helper a newer listing starts afterwards is not stale.
-func (in *simInput) invalidate() uint64 { return in.epoch.Add(1) }
+// The route stale helpers took goes with them: a viaHub left true from the
+// last boot would skip the flag read on one where only Device Hub raised it.
+func (in *simInput) invalidate() uint64 {
+	in.viaHub.Store(false)
+	return in.epoch.Add(1)
+}
 
 // closeBefore stops the helper running now if it began before epoch e, without
 // waiting for a command in flight to give up the lock. A helper started after
@@ -648,7 +697,10 @@ func (k iosKey) command() string {
 
 // input returns the simulator's input process, creating it on first use.
 func (s *Simulator) input() *simInput {
-	s.inputOnce.Do(func() { s.in = &simInput{bin: s.simcap, udid: s.UDID()} })
+	s.inputOnce.Do(func() {
+		udid := s.UDID()
+		s.in = &simInput{bin: s.simcap, udid: udid, booted: s.booted.Load, keepWarm: func() bool { return freezeManaged(udid) }}
+	})
 	return s.in
 }
 

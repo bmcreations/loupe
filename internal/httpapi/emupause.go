@@ -86,7 +86,8 @@ func (m *Manager) SetEmulatorShutdown(d time.Duration) {
 }
 
 // PauseIdleEmulators pauses idle headless emulators, and shuts down ones
-// idle for longer, until ctx ends.
+// idle for longer, until ctx ends. Simulators have their own loop
+// (WatchIdleSimulators).
 func (m *Manager) PauseIdleEmulators(ctx context.Context) {
 	t := time.NewTicker(pauseCheckEvery)
 	defer t.Stop()

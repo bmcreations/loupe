@@ -103,6 +103,12 @@ type Manager struct {
 	// emulatorShutdown is how long one goes unused before it is shut down,
 	// or 0 for never.
 	emulatorShutdown time.Duration
+	// simulatorPause and simulatorShutdown are the same for simulators a
+	// loupe server booted slim. See simpause.go.
+	simulatorPause, simulatorShutdown time.Duration
+	// handsOff reports whether the person marked a target hands off. Nil
+	// means none is. A hands-off simulator is never frozen or shut down.
+	handsOff func(id string) bool
 	// iosSimcap is the simcap physical iPhones stream through, or "".
 	iosSimcap string
 	// xcrunner is the built XCUITest runner phones below iOS 27 take
@@ -543,7 +549,9 @@ func (m *Manager) SyncSimulatorsAt(listedAt time.Time, sims []ios.SimInfo, simca
 	if listedAt.Before(m.simListedAt) {
 		return
 	}
+	first := m.simListedAt.IsZero()
 	m.simListedAt = listedAt
+	arrivedUp := false
 
 	seen := map[string]bool{}
 	for _, info := range sims {
@@ -564,8 +572,19 @@ func (m *Manager) SyncSimulatorsAt(listedAt time.Time, sims []ios.SimInfo, simca
 			sim := ios.NewSimulator(info, simcap)
 			sim.SetBootHooks(m.simSlim.Load, func(r map[string]any) { m.trace.Record(r) })
 			m.targets[id] = sim
+			// Booted outside loupe since the last listing: a boot beside a
+			// frozen simulator stalls, so thaw them. The first listing
+			// finds every simulator already up, and thaws nothing.
+			arrivedUp = arrivedUp || !first && (info.State == "Booting" || info.State == "Booted")
 		}
 		m.setPresence(id, "device")
+	}
+	if arrivedUp && ios.AnyFrozen() {
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), pauseBudget)
+			defer cancel()
+			ios.ThawAll(ctx, "outside-boot")
+		}()
 	}
 	for id, t := range m.targets {
 		if _, ok := t.(*ios.Simulator); !ok || seen[id] {
@@ -575,11 +594,31 @@ func (m *Manager) SyncSimulatorsAt(listedAt time.Time, sims []ios.SimInfo, simca
 			m.setPresence(id, "missing")
 			continue
 		}
+		// Deleted or gone without loupe, or a listing missed it. Nothing
+		// holds this object after the delete, so its input helper goes
+		// now; the freeze files go only once that is shown safe.
+		sim := t.(*ios.Simulator)
+		go func() {
+			sim.Drop()
+			ios.ForgetDeleted(context.Background(), sim.UDID(), listedAt)
+		}()
 		delete(m.targets, id)
 		delete(m.presence, id)
 		delete(m.lastErr, id)
 		delete(m.shutAt, id)
 		m.gone[id] = time.Now()
+	}
+	// Simulator.app and Device Hub may show any simulator, frozen ones
+	// included, so either one's start thaws them. The process table is read
+	// only while one is frozen.
+	if ios.AnyFrozen() {
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), pauseBudget)
+			defer cancel()
+			if app := ios.ViewerApp(ctx); app != "" {
+				ios.ThawAll(ctx, app)
+			}
+		}()
 	}
 }
 
@@ -1050,6 +1089,10 @@ func (m *Manager) targetRows(ctx context.Context, withPeers bool) []TargetInfo {
 	for i := range out {
 		if e, ok := targets[out[i].ID].(*android.Emulator); ok && !out[i].BootsOnOpen {
 			out[i].Paused = e.Paused()
+		}
+		// One stat each: a listing must not wake a frozen simulator.
+		if sim, ok := targets[out[i].ID].(*ios.Simulator); ok {
+			out[i].Paused = sim.Paused()
 		}
 	}
 	// After the local rows and not sorted in with them: a peer's rows keep

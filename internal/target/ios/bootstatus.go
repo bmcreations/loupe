@@ -105,13 +105,7 @@ func (s *Simulator) BootStatus(ctx context.Context) target.BootStatus {
 			st.State = "booting"
 		}
 	case state == "Booted":
-		st.State = "booting"
-		bctx, cancel := context.WithTimeout(ctx, simBootProbe)
-		_, berr := simctlOn(bctx, s.UDID(), "bootstatus", s.UDID())
-		cancel()
-		if berr == nil {
-			st.State = "up"
-		}
+		st.State, st.Paused = s.bootedStatus(ctx)
 	case state == "Booting" || inFlight:
 		st.State = "booting"
 	default:
@@ -124,6 +118,28 @@ func (s *Simulator) BootStatus(ctx context.Context) target.BootStatus {
 		st.ElapsedMs = max(1, time.Since(since).Milliseconds())
 	}
 	return st
+}
+
+// bootedStatus reads whether a Booted simulator is up. A poll is a read, not
+// a use: it stamps nothing, and holds the simulator's lock, which a freeze on
+// any server takes, so the simulator cannot freeze between the marker check
+// and bootstatus, which would hang on it.
+func (s *Simulator) bootedStatus(ctx context.Context) (state string, paused bool) {
+	bctx, cancel := context.WithTimeout(ctx, simBootProbe)
+	defer cancel()
+	unlock, err := lockSim(bctx, s.UDID())
+	if err != nil {
+		return "booting", false
+	}
+	defer unlock()
+	if Paused(s.UDID()) {
+		// Frozen after a boot that finished: a status read must not wake it.
+		return "up", true
+	}
+	if _, err := simctlBootStatus(bctx, s.UDID()); err != nil {
+		return "booting", false
+	}
+	return "up", false
 }
 
 // bootFailed is the error for a `simctl boot` or `bootstatus -b` that failed.

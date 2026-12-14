@@ -222,6 +222,13 @@ func (s *ConfigStore) put(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: err.Error()})
 		return
 	}
+	// The file takes the patch; the running server keeps what flags pin.
+	applied := s.inForce(next)
+	if err := config.SimulatorIdle(applied.SimulatorPauseSec, applied.SimulatorShutdownSec); err != nil {
+		s.mu.Unlock()
+		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: "with the flags in force: " + err.Error()})
+		return
+	}
 	if err := config.Save(s.path, next); err != nil {
 		s.mu.Unlock()
 		writeJSON(w, http.StatusInternalServerError, ErrorResponse{Error: "save: " + err.Error()})
@@ -230,8 +237,7 @@ func (s *ConfigStore) put(w http.ResponseWriter, r *http.Request) {
 	s.cur = next
 	s.mu.Unlock()
 
-	// The file takes the patch; the running server keeps what flags pin.
-	s.apply(s.inForce(next))
+	s.apply(applied)
 
 	applies := map[string]config.Apply{}
 	for _, f := range config.Fields() {

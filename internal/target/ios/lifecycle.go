@@ -17,12 +17,18 @@ func (s *Simulator) Stop(ctx context.Context) error {
 	// inputOnce, and reading it bare races that write. An unstarted input
 	// process closes as a no-op.
 	s.input().close()
+	Forget(ctx, udid)
 	s.setBooted(false)
 	info := s.Info()
 	info.State = "Shutdown"
 	s.Update(info)
 	return nil
 }
+
+// Drop stops the input helper of a simulator the manager no longer lists.
+// While freezes are on, the idle close keeps a helper open, so one left on a
+// dropped object would run for as long as the boot does.
+func (s *Simulator) Drop() { s.input().close() }
 
 // Delete shuts the simulator down and deletes it.
 func (s *Simulator) Delete(ctx context.Context) error {
@@ -32,5 +38,6 @@ func (s *Simulator) Delete(ctx context.Context) error {
 	if out, err := simctlOn(ctx, s.UDID(), "delete", s.UDID()); err != nil {
 		return fmt.Errorf("simctl delete: %v: %s", err, strings.TrimSpace(string(out)))
 	}
+	forgetDeleted(s.UDID())
 	return nil
 }

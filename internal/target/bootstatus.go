@@ -50,6 +50,9 @@ type BootStatus struct {
 	// LastError is why the last boot failed, for a kind that keeps it on
 	// the target (apksim). Absent otherwise.
 	LastError string `json:"lastError,omitempty"`
+	// Paused is set for a simulator loupe froze while idle. It is up, and
+	// the next call into it thaws it.
+	Paused bool `json:"paused,omitempty"`
 }
 
 // BootReporter is a target that can say how its boot is going.

@@ -144,6 +144,9 @@ A wedged emulator is one whose process is alive while adb lists its serial as
   nothing for one of those reasons, when adb lists the emulator ready, when
   its process ends and when a different process takes its place.
 
+Simulators have their own freeze and shutdown, off by default: see
+[Idle freeze and shutdown](ios.md#idle-freeze-and-shutdown).
+
 ### Shut down, delete and reset
 
 | Action | Route | Result |

@@ -133,7 +133,7 @@ func (b *claimBook) grantWaiters() bool {
 		}
 		q := line[i]
 		now := b.now()
-		c := &claim{agent: q.agent, session: q.session, link: q.link, since: now, seen: now, via: b.self}
+		c := &claim{agent: q.agent, session: q.session, link: q.link, since: now, seen: now, via: b.self, gen: b.nextGrant()}
 		b.claims[id] = c
 		delete(b.lapsed, lapseKey{id, c.key()})
 		b.queues[id] = slices.Delete(line, i, i+1)
@@ -142,7 +142,9 @@ func (b *claimBook) grantWaiters() bool {
 		}
 		b.trace(map[string]any{"action": "claimGranted", "target": id, "agent": q.agent, "session": q.session, "waitedMs": now.Sub(q.since).Milliseconds(), "after": b.freed[id]})
 		delete(b.freed, id)
-		q.done <- waitEnd{got: b.info(id, c)}
+		got := b.info(id, c)
+		got.grant = claimGrant{fresh: true, since: c.since, gen: c.gen}
+		q.done <- waitEnd{got: got}
 		granted = true
 	}
 	return granted
