@@ -18,19 +18,27 @@ import (
 func TestStartAndStopTerminatesChildCleanly(t *testing.T) {
 	dir := t.TempDir()
 	argsFile := filepath.Join(dir, "args.txt")
+	argsTmp := filepath.Join(dir, "args.txt.tmp")
 	pidFile := filepath.Join(dir, "pid.txt")
+	pidTmp := filepath.Join(dir, "pid.txt.tmp")
 	termFile := filepath.Join(dir, "term.txt")
+	termTmp := filepath.Join(dir, "term.txt.tmp")
 	fake := filepath.Join(dir, "dns-sd")
 
 	script := `#!/bin/sh
-printf '%s\n' "$$" > "` + pidFile + `"
+spid=""
+trap '[ -n "$spid" ] && kill "$spid" 2>/dev/null; printf "term\n" > "` + termTmp + `" && mv "` + termTmp + `" "` + termFile + `"; exit 0' TERM
+: > "` + argsTmp + `"
 for a in "$@"; do
-  printf '%s\n' "$a" >> "` + argsFile + `"
+  printf '%s\n' "$a" >> "` + argsTmp + `"
 done
-trap 'printf "term\n" > "` + termFile + `"; exit 0' TERM
+printf '%s\n' "$$" > "` + pidTmp + `"
+mv "` + pidTmp + `" "` + pidFile + `"
+mv "` + argsTmp + `" "` + argsFile + `"
 while :; do
   sleep 1 &
-  wait $!
+  spid=$!
+  wait "$spid"
 done
 `
 	if err := os.WriteFile(fake, []byte(script), 0o755); err != nil {
@@ -59,10 +67,12 @@ done
 		t.Fatalf("Start: %v", err)
 	}
 
-	// Wait for the fake dns-sd to write its args and pid.
+	// Wait for the fake dns-sd to atomically publish its pid and args.
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
-		if _, err := os.Stat(argsFile); err == nil {
+		_, pErr := os.Stat(pidFile)
+		_, aErr := os.Stat(argsFile)
+		if pErr == nil && aErr == nil {
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
@@ -118,7 +128,10 @@ func TestHelperBonjourParent(t *testing.T) {
 	}
 	defer reg.Stop()
 	if ready := os.Getenv("LOUPE_TEST_BONJOUR_READY"); ready != "" {
-		_ = os.WriteFile(ready, []byte("ok\n"), 0o644)
+		readyTmp := ready + ".tmp"
+		if err := os.WriteFile(readyTmp, []byte("ok\n"), 0o644); err == nil {
+			_ = os.Rename(readyTmp, ready)
+		}
 	}
 	select {}
 }
@@ -126,16 +139,21 @@ func TestHelperBonjourParent(t *testing.T) {
 func TestParentDeathTerminatesChild(t *testing.T) {
 	dir := t.TempDir()
 	pidFile := filepath.Join(dir, "pid.txt")
+	pidTmp := filepath.Join(dir, "pid.txt.tmp")
 	termFile := filepath.Join(dir, "term.txt")
+	termTmp := filepath.Join(dir, "term.txt.tmp")
 	readyFile := filepath.Join(dir, "ready.txt")
 	fake := filepath.Join(dir, "dns-sd")
 
 	script := `#!/bin/sh
-printf '%s\n' "$$" > "` + pidFile + `"
-trap 'printf "term\n" > "` + termFile + `"; exit 0' TERM
+spid=""
+trap '[ -n "$spid" ] && kill "$spid" 2>/dev/null; printf "term\n" > "` + termTmp + `" && mv "` + termTmp + `" "` + termFile + `"; exit 0' TERM
+printf '%s\n' "$$" > "` + pidTmp + `"
+mv "` + pidTmp + `" "` + pidFile + `"
 while :; do
   sleep 1 &
-  wait $!
+  spid=$!
+  wait "$spid"
 done
 `
 	if err := os.WriteFile(fake, []byte(script), 0o755); err != nil {
