@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <!-- Loupe.app's login item: the loupe server on this Mac. Registered with
+       SMAppService.agent from Contents/Library/LaunchAgents. A loupe
+       checkout's `make agent-install` uses dev.bmcreations.loupe.dev, so
+       the two never replace each other. -->
+  <key>Label</key>
+  <string>dev.bmcreations.loupe</string>
+
+  <key>BundleProgram</key>
+  <string>Contents/Helpers/loupe-agent</string>
+
+  <!-- Login Items in System Settings shows this under Loupe. -->
+  <key>AssociatedBundleIdentifiers</key>
+  <array>
+    <string>dev.bmcreations.loupe.app</string>
+  </array>
+
+  <key>RunAtLoad</key>
+  <true/>
+  <!-- Restart after a crash, not after loupe-agent exits 0 to defer to a
+       loupe that is already running. -->
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+  <key>ThrottleInterval</key>
+  <integer>10</integer>
+
+  <!-- How long launchd waits after SIGTERM before SIGKILL, here and on a
+       kickstart -k. The default is 5 s, and loupe's exit stops the cloud
+       devices it holds (Revyl, Firebase), which bill until they stop, on a
+       10 s budget before closing sessions and recordings. loupe-agent
+       execs loupe, so the signal reaches loupe itself. -->
+  <key>ExitTimeOut</key>
+  <integer>30</integer>
+
+  <!-- The token, sessions and traces loupe writes are the owner's alone. -->
+  <key>Umask</key>
+  <string>077</string>
+
+  <key>ProcessType</key>
+  <string>Interactive</string>
+</dict>
+</plist>

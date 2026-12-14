@@ -35,6 +35,13 @@ simcap, built with your own Xcode:
 brew install --HEAD bmcreations/tap/simcap && brew services restart loupe
 ```
 
+Or install Loupe.app instead of the formula: download
+[Loupe.zip](https://github.com/bmcreations/loupe/releases/latest/download/Loupe.zip),
+move Loupe.app to /Applications or ~/Applications and open it. It runs loupe
+as a login item, builds simcap with your Xcode, and adds a menu bar item with
+loupe's status and updates. Updates install only while no device is claimed. While another loupe (`brew services`, a checkout) answers on
+port 18456, the app's loupe stays stopped and that one serves.
+
 Without a certificate the service answers on loopback only. To reach it from
 your phone, give it TLS:
 [docs/getting-started.md](docs/getting-started.md) walks through it with
