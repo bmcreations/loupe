@@ -583,11 +583,13 @@ func (s *Server) handleWebTransport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_, protoErr := session.NegotiateProtocol(r.URL.Query().Get("proto"))
+	start := false
 	if protoErr != nil {
 		s.trace.Record(map[string]any{"kind": "wt-error", "stage": "protocol", "target": targetID, "err": protoErr.Error()})
 	} else {
 		attempt := map[string]any{"kind": "wt-attempt", "target": targetID, "ua": r.UserAgent()}
 		if s.explicitStart(r, targetID) {
+			start = true
 			attempt["start"] = true
 		}
 		s.trace.Record(attempt)
@@ -617,8 +619,10 @@ func (s *Server) handleWebTransport(w http.ResponseWriter, r *http.Request) {
 	// A share's setup -- the wait for the control stream and the acquire --
 	// is tracked until its stream is registered, so a revoke or the deadline
 	// cancels it rather than letting it finish first.
-	setup, setupDone := s.scopedSetup(r.Context(), credOf(r))
+	cred := credOf(r)
+	setup, setupDone := s.scopedSetup(r.Context(), cred)
 	defer setupDone()
+	setup = s.withExplicitStartCtx(setup, start, cred, targetID)
 
 	// The client opens the control stream immediately after connecting. Bound
 	// the wait so a client that connects and then does nothing cannot hold

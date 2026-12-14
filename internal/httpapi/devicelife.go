@@ -425,6 +425,17 @@ func (s *Server) startTarget(start bool, id string) bool {
 	return true
 }
 
+// withExplicitStartCtx returns ctx marked with target.WithExplicitStart when
+// start was requested by an unscoped caller and no shutdown or delete of id is
+// currently running. It lets a peer relay forward QUICOpen.Start once on that
+// open without affecting ordinary reconnects.
+func (s *Server) withExplicitStartCtx(ctx context.Context, start bool, cred credential, id string) context.Context {
+	if start && cred.scope() == nil && !s.lifeInFlight(id) {
+		return target.WithExplicitStart(ctx)
+	}
+	return ctx
+}
+
 func (s *Server) lifeEnd(id string) { s.mgr.lifeEnd(id) }
 
 // bootTimeout bounds POST /api/devices/boot. An emulator's own BootBudget is
@@ -661,6 +672,52 @@ func (s *Server) bootInBackground(w http.ResponseWriter, r *http.Request, id, pl
 	writeJSON(w, http.StatusAccepted, fresh)
 }
 
+// refreshPeerRow asks the owner's GET /api/targets?local=1 for pt's current
+// TargetInfo and updates the hub's cached row when found. Used before refusing
+// a non-destructive peer shutdown/save on a cached stopped row so a delayed
+// poll or out-of-band boot cannot trigger a false 422.
+func (s *Server) refreshPeerRow(ctx context.Context, pt *target.PeerTarget) (TargetInfo, bool, error) {
+	rctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	resp, err := s.peerStream(rctx, pt, http.MethodGet, "/api/targets?local=1", nil, nil, 0)
+	if err != nil {
+		return TargetInfo{}, false, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		if resp.StatusCode == http.StatusUnauthorized {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+			_ = resp.Body.Close()
+			return TargetInfo{}, false, fmt.Errorf("%w: peer %s rejected credentials (session may have been revoked)", target.ErrPeerAuthFailed, pt.Server())
+		}
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		_ = resp.Body.Close()
+		return TargetInfo{}, false, &target.PeerError{
+			Status:      resp.StatusCode,
+			Body:        body,
+			RetryAfter:  resp.Header.Get("Retry-After"),
+			ContentType: resp.Header.Get("Content-Type"),
+		}
+	}
+	body, rerr := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	_ = resp.Body.Close()
+	if rerr != nil {
+		return TargetInfo{}, false, fmt.Errorf("%w: %v", target.ErrPeerDown, rerr)
+	}
+	var rows []TargetInfo
+	if err := json.Unmarshal(body, &rows); err != nil {
+		return TargetInfo{}, false, err
+	}
+	for _, row := range rows {
+		if row.ID == pt.OwnerID() && row.Server == "" {
+			row.ID = pt.ID()
+			row.Server = pt.Server()
+			s.mgr.UpdatePeerRow(row)
+			return row, true, nil
+		}
+	}
+	return TargetInfo{}, false, nil
+}
+
 // peerDeviceLife forwards POST /api/devices/shutdown[&save=1] for a peer
 // target. Reset and delete are refused before this runs via lifeAllowed.
 // The hub closes its own session (EndSession) before calling the owner so
@@ -672,6 +729,32 @@ func (s *Server) peerDeviceLife(w http.ResponseWriter, r *http.Request, pt *targ
 		writeJSON(w, status, resp)
 	}
 	ti, listed := s.mgr.Info(r.Context(), id)
+	// Destructive peer actions (reset, delete) are always refused locally
+	// without contacting the owner.
+	if action == "reset" || action == "delete" {
+		reason := notSupportedReason(ti, id, action)
+		if !listed {
+			reason = fmt.Sprintf("%s is not in the target list", id)
+		}
+		refuse(http.StatusUnprocessableEntity, ErrorResponse{Error: reason, Code: ErrCodeNotSupported})
+		return
+	}
+	// Revalidate with the owner when the cached row rejects a supported
+	// shutdown/save (for example BootsOnOpen=true while an async peer poll
+	// lags behind a sync or out-of-band boot).
+	canTry := listed && ti.Available && ti.State != "creating" &&
+		((action == "shutdown" && lifeManaged(pt.OwnerID())) ||
+			(action == "save" && strings.HasPrefix(pt.OwnerID(), "avd:")))
+	if !lifeAllowed(ti, action) && canTry {
+		fresh, ok, err := s.refreshPeerRow(r.Context(), pt)
+		if err != nil {
+			if writeOwnerError(w, err) {
+				return
+			}
+		} else if ok {
+			ti = fresh
+		}
+	}
 	booting := false
 	if action == "shutdown" && !lifeAllowed(ti, action) && listed && ti.Available && ti.State != "creating" && strings.HasPrefix(pt.OwnerID(), "avd:") {
 		bctx, bcancel := context.WithTimeout(r.Context(), 5*time.Second)
@@ -761,16 +844,20 @@ func (s *Server) peerDeviceLife(w http.ResponseWriter, r *http.Request, pt *targ
 	}
 	s.mgr.FinishEnded(id, armed)
 	s.mgr.clearLastErr(id)
-	if s.peers != nil {
-		s.peers.PollNow(pt.Server())
-	}
 	s.traceInputWith(r, id, action, c, nil, map[string]any{"tookMs": time.Since(began).Milliseconds(), "outcome": "ok", "save": action == "save"})
 	var fresh TargetInfo
 	if json.Unmarshal(body, &fresh) == nil && fresh.ID != "" {
 		fresh.ID = id
 		fresh.Server = pt.Server()
+		s.mgr.UpdatePeerRow(fresh)
+		if s.peers != nil {
+			s.peers.PollNow(pt.Server())
+		}
 		writeJSON(w, http.StatusOK, fresh)
 		return
+	}
+	if s.peers != nil {
+		s.peers.PollNow(pt.Server())
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
@@ -839,15 +926,19 @@ func (s *Server) peerDeviceBoot(w http.ResponseWriter, r *http.Request, pt *targ
 	s.traceInputWith(r, id, "boot", c, nil, map[string]any{"tookMs": time.Since(began).Milliseconds(), "outcome": "ok"})
 	if resp.StatusCode == http.StatusOK {
 		s.mgr.clearLastErr(id)
-		if s.peers != nil {
-			s.peers.PollNow(pt.Server())
-		}
 		var fresh TargetInfo
 		if json.Unmarshal(body, &fresh) == nil && fresh.ID != "" {
 			fresh.ID = id
 			fresh.Server = pt.Server()
+			s.mgr.UpdatePeerRow(fresh)
+			if s.peers != nil {
+				s.peers.PollNow(pt.Server())
+			}
 			writeJSON(w, http.StatusOK, fresh)
 			return
+		}
+		if s.peers != nil {
+			s.peers.PollNow(pt.Server())
 		}
 	}
 	w.Header().Set("Content-Type", "application/json")

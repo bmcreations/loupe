@@ -20,6 +20,7 @@ import (
 	"github.com/bmcreations/loupe/internal/target/android"
 
 	"github.com/bmcreations/loupe/internal/clipshare"
+	"github.com/bmcreations/loupe/internal/peer"
 	"github.com/bmcreations/loupe/internal/session"
 	"github.com/bmcreations/loupe/internal/target"
 	"github.com/bmcreations/loupe/internal/trace"
@@ -1049,6 +1050,21 @@ func (m *Manager) SetPeerRows(rows []TargetInfo) {
 	}
 }
 
+// UpdatePeerRow replaces one cached peer target row in place when a forwarded
+// lifecycle call (boot or shutdown) returns a fresh TargetInfo from the owner,
+// so reads and immediate follow-up actions do not see a stale BootsOnOpen or
+// state while the asynchronous peer poll catches up.
+func (m *Manager) UpdatePeerRow(row TargetInfo) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for i := range m.peerRows {
+		if m.peerRows[i].ID == row.ID {
+			m.peerRows[i] = row
+			return
+		}
+	}
+}
+
 // markHeadless sets Headless on each running AVD whose emulator has no
 // window. It reads the process table once, and only when an AVD is running.
 func (m *Manager) markHeadless(ctx context.Context, out []TargetInfo, targets map[string]target.Target) {
@@ -1203,6 +1219,11 @@ func (m *Manager) Acquire(ctx context.Context, targetID string) (*session.Sessio
 	s, err := session.Open(ctx, targetID, t, opts)
 	m.mu.Lock()
 	if err != nil {
+		var ended *peer.StreamEndedError
+		if isPeer && errors.As(err, &ended) && (ended.Reason == "shutDown" || ended.Reason == "deleted") {
+			m.mu.Unlock()
+			return nil, &refusedError{t.Label(), ended.Reason}
+		}
 		// A caller that went away says nothing about the target. The test
 		// is the context, not err: a boot's error is flattened to text and
 		// no longer wraps context.Canceled. A boot that ran out of its

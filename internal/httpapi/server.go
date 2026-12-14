@@ -610,15 +610,18 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	}
 
 	attempt := map[string]any{"kind": "ws-attempt", "target": targetID, "ua": r.UserAgent()}
-	if s.explicitStart(r, targetID) {
+	start := s.explicitStart(r, targetID)
+	if start {
 		attempt["start"] = true
 	}
 	s.trace.Record(attempt)
 
 	// A share's setup is tracked until its stream is registered, so a revoke
 	// or the deadline cancels an open still in progress.
-	setup, setupDone := s.scopedSetup(r.Context(), credOf(r))
-	sess, err := s.acquireFor(setup, credOf(r), targetID)
+	cred := credOf(r)
+	setup, setupDone := s.scopedSetup(r.Context(), cred)
+	setup = s.withExplicitStartCtx(setup, start, cred, targetID)
+	sess, err := s.acquireFor(setup, cred, targetID)
 	setupDone()
 	if err != nil {
 		s.trace.Record(map[string]any{"kind": "ws-error", "stage": "acquire", "err": err.Error()})

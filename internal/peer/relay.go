@@ -74,6 +74,17 @@ func (e *UnsupportedProtocolError) Error() string {
 	return fmt.Sprintf("server %s cannot serve this server's protocol: %s", e.Server, e.Reason)
 }
 
+// StreamEndedError is the owner ending a connection with session.QUICCloseEnded
+// (for example "shutDown" or "deleted").
+type StreamEndedError struct {
+	Server string
+	Reason string
+}
+
+func (e *StreamEndedError) Error() string {
+	return fmt.Sprintf("server %s ended the stream (code %d): %s", e.Server, session.QUICCloseEnded, e.Reason)
+}
+
 // quicDial connects to the owner's raw-QUIC listener, the same host and port
 // as its HTTPS address, with the TLS config the HTTP client uses.
 func quicDial(ctx context.Context, srv Server) (*quic.Conn, error) {
@@ -122,12 +133,12 @@ func readControl(r io.Reader) ([]byte, error) {
 }
 
 // openControl opens the control stream and sends the open message and Hello.
-func openControl(ctx context.Context, qc *quic.Conn, srv Server, ownerID string) (*quic.Stream, error) {
+func openControl(ctx context.Context, qc *quic.Conn, srv Server, ownerID string, start bool) (*quic.Stream, error) {
 	control, err := qc.OpenStreamSync(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("open control stream: %w", err)
 	}
-	open, _ := json.Marshal(session.QUICOpen{Target: ownerID, Token: srv.Token, Proto: "1"})
+	open, _ := json.Marshal(session.QUICOpen{Target: ownerID, Token: srv.Token, Start: start, Proto: "1"})
 	buf := append([]byte{session.QUICStreamControl}, controlMsg(open...)...)
 	buf = append(buf, controlMsg(session.MsgHello)...)
 	if _, err := control.Write(buf); err != nil {
@@ -140,8 +151,11 @@ func openControl(ctx context.Context, qc *quic.Conn, srv Server, ownerID string)
 func closeError(server string, cause error) error {
 	var ae *quic.ApplicationError
 	if errors.As(cause, &ae) && ae.Remote {
-		if uint64(ae.ErrorCode) == session.QUICCloseEnded && ae.ErrorMessage == session.EndedUnsupportedProtocol {
-			return &UnsupportedProtocolError{Server: server, Reason: ae.ErrorMessage}
+		if uint64(ae.ErrorCode) == session.QUICCloseEnded {
+			if ae.ErrorMessage == session.EndedUnsupportedProtocol {
+				return &UnsupportedProtocolError{Server: server, Reason: ae.ErrorMessage}
+			}
+			return &StreamEndedError{Server: server, Reason: ae.ErrorMessage}
 		}
 		return fmt.Errorf("server %s ended the stream (code %d): %s", server, ae.ErrorCode, ae.ErrorMessage)
 	}
@@ -161,7 +175,7 @@ func ProbeProtocol(ctx context.Context, srv Server) error {
 		return err
 	}
 	defer qc.CloseWithError(0, "probe done")
-	if _, err := openControl(ctx, qc, srv, probeTarget); err != nil {
+	if _, err := openControl(ctx, qc, srv, probeTarget, false); err != nil {
 		return err
 	}
 	select {
@@ -220,7 +234,7 @@ func DialStream(ctx context.Context, srv Server, ownerID string, _ target.Option
 	if err != nil {
 		return nil, err
 	}
-	ctl, err := openControl(ctx, qc, srv, ownerID)
+	ctl, err := openControl(ctx, qc, srv, ownerID, target.ExplicitStart(ctx))
 	if err != nil {
 		_ = qc.CloseWithError(0, "")
 		return nil, err

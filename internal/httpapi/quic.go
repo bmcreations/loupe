@@ -104,7 +104,8 @@ func (s *Server) ServeQUIC(qc *quic.Conn) {
 	}
 
 	attempt := map[string]any{"kind": "quic-open-attempt", "target": open.Target}
-	if s.startTarget(open.Start, open.Target) {
+	start := s.startTarget(open.Start, open.Target)
+	if start {
 		attempt["start"] = true
 	}
 	s.trace.Record(attempt)
@@ -112,6 +113,7 @@ func (s *Server) ServeQUIC(qc *quic.Conn) {
 	// A share's acquire is tracked until its stream is registered, so a
 	// revoke or the deadline cancels an open still in progress.
 	setup, setupDone := s.scopedSetup(qc.Context(), cred)
+	setup = s.withExplicitStartCtx(setup, start, cred, open.Target)
 	sess, err := s.acquireFor(setup, cred, open.Target)
 	setupDone()
 	if err != nil {
