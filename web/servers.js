@@ -17,9 +17,29 @@
 // fingerprint and the Add button becomes Trust and add, which sends the same
 // form again with that fingerprint; the peer is then pinned to it.
 
+const DEFAULT_PORT = '18456';
+
+// hasExplicitPort checks the raw URL's authority before WHATWG URL strips a
+// scheme-default port (:443 for https), so explicit :443 stays :443 while an
+// omitted port defaults to loupe's 18456.
+function hasExplicitPort(rawURL) {
+  const cleaned = rawURL.replace(/[\t\r\n]/g, '');
+  const rest = cleaned.replace(/^[a-z][a-z0-9+.-]*:\/\//i, '').replace(/^[/\\]+/, '');
+  const authority = rest.split(/[/?#\\]/, 1)[0];
+  const at = authority.lastIndexOf('@');
+  const hostPort = at >= 0 ? authority.slice(at + 1) : authority;
+  if (hostPort.startsWith('[')) {
+    const close = hostPort.indexOf(']');
+    return close >= 0 && /^:\d+$/.test(hostPort.slice(close + 1));
+  }
+  return /:\d+$/.test(hostPort);
+}
+
 // validateServerForm(form) -> {ok, value} | {ok: false, field, error}.
 // The URL is https only, since the code or token rides to the peer; the
-// server checks the same and the page says so before the round trip. mode is
+// server checks the same and the page says so before the round trip. An
+// omitted port defaults to 18456 (matching Mac pairing), while any explicit
+// port — including :443, which URL.origin strips — is preserved. mode is
 // 'code' (pairing code) or 'token' (shared/session token); when omitted,
 // passing code without token selects 'code' and passing token selects 'token'.
 // name is optional (the server derives one from the host) and becomes the
@@ -46,9 +66,11 @@ export function validateServerForm({ url, mode, code, token, name, label, finger
     return { ok: false, field: 'token', error: 'Enter that server’s token.' };
   }
   if (rawName.includes('/')) return { ok: false, field: 'name', error: 'The name cannot contain a slash.' };
+  const port = u.port || (hasExplicitPort(rawURL) ? '443' : DEFAULT_PORT);
+  const normalizedURL = `${u.protocol}//${u.hostname}:${port}`;
   const value = authMode === 'code'
-    ? { url: u.origin, code: rawCode }
-    : { url: u.origin, token: rawToken };
+    ? { url: normalizedURL, code: rawCode }
+    : { url: normalizedURL, token: rawToken };
   if (rawName) value.name = rawName;
   if (authMode === 'code' && rawLabel) value.label = rawLabel;
   if (fingerprint) value.fingerprint = String(fingerprint);

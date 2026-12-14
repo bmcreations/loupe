@@ -70,6 +70,79 @@ test('validateServerForm takes an https URL and a token, and trims', () => {
 test('validateServerForm leaves name out when blank and assumes https for a bare host', () => {
   assert.deepEqual(validateServerForm({ url: 'mac-mini.local:18456', token: 't' }).value, { url: 'https://mac-mini.local:18456', token: 't' });
 });
+test('validateServerForm defaults omitted port to 18456 and preserves explicit ports including :443', () => {
+  // Omitted port defaults to 18456 for both pairing code and token modes.
+  assert.deepEqual(
+    validateServerForm({ url: 'macbook.local', mode: 'code', code: 'AB12-CD34' }).value,
+    { url: 'https://macbook.local:18456', code: 'AB12-CD34' },
+  );
+  assert.deepEqual(
+    validateServerForm({ url: 'https://macbook.local/', mode: 'code', code: 'AB12-CD34' }).value,
+    { url: 'https://macbook.local:18456', code: 'AB12-CD34' },
+  );
+  assert.deepEqual(
+    validateServerForm({ url: 'macbook.local', token: 't' }).value,
+    { url: 'https://macbook.local:18456', token: 't' },
+  );
+  assert.deepEqual(
+    validateServerForm({ url: 'https://macbook.local/foo:443', mode: 'token', token: 't' }).value,
+    { url: 'https://macbook.local:18456', token: 't' },
+  );
+  assert.deepEqual(
+    validateServerForm({ url: 'https://user:443@macbook.local', token: 't' }).value,
+    { url: 'https://macbook.local:18456', token: 't' },
+  );
+
+  // Explicit :443 is preserved even though URL.origin strips scheme-default ports.
+  assert.deepEqual(
+    validateServerForm({ url: 'macbook.local:443', mode: 'code', code: 'AB12-CD34' }).value,
+    { url: 'https://macbook.local:443', code: 'AB12-CD34' },
+  );
+  assert.deepEqual(
+    validateServerForm({ url: 'https://macbook.local:443/', mode: 'code', code: 'AB12-CD34' }).value,
+    { url: 'https://macbook.local:443', code: 'AB12-CD34' },
+  );
+  assert.deepEqual(
+    validateServerForm({ url: 'https://macbook.local:0443/path', token: 't' }).value,
+    { url: 'https://macbook.local:443', token: 't' },
+  );
+  assert.deepEqual(
+    validateServerForm({ url: 'macbook.local:443', mode: 'token', token: 't' }).value,
+    { url: 'https://macbook.local:443', token: 't' },
+  );
+
+  // Explicit non-default ports are preserved.
+  assert.deepEqual(
+    validateServerForm({ url: 'macbook.local:8443', mode: 'code', code: 'AB12-CD34' }).value,
+    { url: 'https://macbook.local:8443', code: 'AB12-CD34' },
+  );
+  assert.deepEqual(
+    validateServerForm({ url: 'https://macbook.local:9443/', token: 't' }).value,
+    { url: 'https://macbook.local:9443', token: 't' },
+  );
+
+  // IPv6 literals: omitted port -> 18456, explicit :443 and custom ports preserved.
+  assert.deepEqual(
+    validateServerForm({ url: '[::1]', mode: 'code', code: 'AB12-CD34' }).value,
+    { url: 'https://[::1]:18456', code: 'AB12-CD34' },
+  );
+  assert.deepEqual(
+    validateServerForm({ url: 'https://[2001:db8::1]/', token: 't' }).value,
+    { url: 'https://[2001:db8::1]:18456', token: 't' },
+  );
+  assert.deepEqual(
+    validateServerForm({ url: '[::1]:443', mode: 'code', code: 'AB12-CD34' }).value,
+    { url: 'https://[::1]:443', code: 'AB12-CD34' },
+  );
+  assert.deepEqual(
+    validateServerForm({ url: 'https://[2001:db8::1]:443/pair', token: 't' }).value,
+    { url: 'https://[2001:db8::1]:443', token: 't' },
+  );
+  assert.deepEqual(
+    validateServerForm({ url: '[2001:db8::1]:9443', token: 't' }).value,
+    { url: 'https://[2001:db8::1]:9443', token: 't' },
+  );
+});
 test('validateServerForm refuses http, a missing token, a missing URL and a slash in the name', () => {
   assert.equal(validateServerForm({ url: 'http://x.local', token: 't' }).field, 'url');
   assert.match(validateServerForm({ url: 'http://x.local', token: 't' }).error, /https/);
