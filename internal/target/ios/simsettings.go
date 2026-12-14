@@ -2,6 +2,7 @@ package ios
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -140,7 +141,7 @@ func simAppearance(dark bool) string {
 func simUIRead(ctx context.Context, udid, option string) (string, error) {
 	out, err := simctlOn(ctx, udid, "ui", udid, option)
 	if err != nil {
-		return "", fmt.Errorf("simctl ui %s: %v: %s", option, err, strings.TrimSpace(string(out)))
+		return "", fmt.Errorf("simctl ui %s: %w: %s", option, err, strings.TrimSpace(string(out)))
 	}
 	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
 	return strings.TrimSpace(lines[len(lines)-1]), nil
@@ -149,7 +150,7 @@ func simUIRead(ctx context.Context, udid, option string) (string, error) {
 func simctlRun(ctx context.Context, udid string, args ...string) error {
 	out, err := simctlOn(ctx, udid, args...)
 	if err != nil {
-		return fmt.Errorf("simctl %s: %v: %s", args[0], err, strings.TrimSpace(string(out)))
+		return fmt.Errorf("simctl %s: %w: %s", args[0], err, strings.TrimSpace(string(out)))
 	}
 	return nil
 }
@@ -160,7 +161,7 @@ func simctlRun(ctx context.Context, udid string, args ...string) error {
 func simStatusBarRead(ctx context.Context, udid string) (string, error) {
 	out, err := simctlOn(ctx, udid, "status_bar", udid, "list")
 	if err != nil {
-		return "", fmt.Errorf("simctl status_bar list: %v: %s", err, strings.TrimSpace(string(out)))
+		return "", fmt.Errorf("simctl status_bar list: %w: %s", err, strings.TrimSpace(string(out)))
 	}
 	for _, line := range strings.Split(string(out), "\n") {
 		line = strings.TrimSpace(line)
@@ -181,14 +182,17 @@ func simStatusBarWrite(ctx context.Context, udid string, pinned bool) error {
 
 // displaySettings reads each display setting. A read simctl refuses, or a
 // value it reports as unknown or unsupported, gives that row supported false
-// and the reason, so the other rows and posture still answer.
-func (s *Simulator) displaySettings(ctx context.Context) []target.Setting {
+// and the reason, so the other rows and posture still answer. A simulator
+// that would not thaw answers no row, so that error is returned instead.
+func (s *Simulator) displaySettings(ctx context.Context) ([]target.Setting, error) {
 	udid := s.UDID()
 	out := make([]target.Setting, 0, len(simDisplayFields))
 	for _, f := range simDisplayFields {
 		row := target.Setting{ID: f.id, Type: f.typ, Options: f.options, Applies: "immediately"}
 		raw, err := f.read(ctx, udid)
 		switch {
+		case errors.Is(err, ErrNotThawed):
+			return nil, err
 		case err != nil:
 			row.Reason = err.Error()
 		default:
@@ -200,7 +204,7 @@ func (s *Simulator) displaySettings(ctx context.Context) []target.Setting {
 		}
 		out = append(out, row)
 	}
-	return out
+	return out, nil
 }
 
 // simDisplayChange is the rollback record for one display setting already

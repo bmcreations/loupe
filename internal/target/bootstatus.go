@@ -43,6 +43,9 @@ type BootStatus struct {
 	UnreadyForSec int `json:"unreadyForSec,omitempty"`
 	// LogPath is where the emulator's stdout and stderr go.
 	LogPath string `json:"logPath,omitempty"`
+	// Paused is set for a simulator loupe froze while idle. It is up, and
+	// the next call into it thaws it.
+	Paused bool `json:"paused,omitempty"`
 }
 
 // BootReporter is a target that can say how its boot is going.

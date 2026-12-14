@@ -592,6 +592,12 @@
         "sharedClipboard": {
           "type": "boolean"
         },
+        "simulatorPauseSec": {
+          "type": "integer"
+        },
+        "simulatorShutdownSec": {
+          "type": "integer"
+        },
         "simulatorSlim": {
           "type": "boolean"
         },
@@ -7533,6 +7539,9 @@
         },
         "logPath": {
           "type": "string"
+        },
+        "paused": {
+          "type": "boolean"
         },
         "pid": {
           "type": "integer"

@@ -202,6 +202,13 @@ func (s *ConfigStore) put(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: err.Error()})
 		return
 	}
+	applied := next
+	applied.SimulatorPauseSec, applied.SimulatorShutdownSec = s.simulatorIdleInForce(next)
+	if err := config.SimulatorIdle(applied.SimulatorPauseSec, applied.SimulatorShutdownSec); err != nil {
+		s.mu.Unlock()
+		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: "with the flags in force: " + err.Error()})
+		return
+	}
 	if err := config.Save(s.path, next); err != nil {
 		s.mu.Unlock()
 		writeJSON(w, http.StatusInternalServerError, ErrorResponse{Error: "save: " + err.Error()})
@@ -210,7 +217,7 @@ func (s *ConfigStore) put(w http.ResponseWriter, r *http.Request) {
 	s.cur = next
 	s.mu.Unlock()
 
-	s.apply(next)
+	s.apply(applied)
 
 	applies := map[string]config.Apply{}
 	for _, f := range config.Fields() {
@@ -238,6 +245,22 @@ func (s *ConfigStore) put(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+// simulatorIdleInForce is the simulator pause and shutdown the process runs
+// with after c is saved: a timer a flag pins keeps the flag's value whatever
+// the file says. The two are checked as a pair, so a PUT cannot set a pause
+// at or past a pinned shutdown, and applied as that pair. Every other field
+// is applied as written.
+func (s *ConfigStore) simulatorIdleInForce(c config.Config) (pause, shutdown int) {
+	pause, shutdown = c.SimulatorPauseSec, c.SimulatorShutdownSec
+	if s.pinned["simulatorPauseSec"] {
+		pause = s.startup.SimulatorPauseSec
+	}
+	if s.pinned["simulatorShutdownSec"] {
+		shutdown = s.startup.SimulatorShutdownSec
+	}
+	return pause, shutdown
 }
 
 // SetConfig attaches a settings store. Without one, /api/config answers 404

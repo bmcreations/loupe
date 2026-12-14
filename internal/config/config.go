@@ -46,6 +46,14 @@ const DefaultEmulatorPauseSec = 300
 // open boots from loupe-warm in about 2s.
 const DefaultEmulatorShutdownSec = 1800
 
+// DefaultSimulatorPauseSec and DefaultSimulatorShutdownSec ship off. A frozen
+// simulator stops simctl calls from outside loupe that do not claim it first,
+// so a host turns the freeze on once its agents claim before they drive.
+const (
+	DefaultSimulatorPauseSec    = 0
+	DefaultSimulatorShutdownSec = 0
+)
+
 // Config is the whole persisted configuration. Every field carries a json tag
 // that is also its name in the API and in Fields.
 //
@@ -53,25 +61,27 @@ const DefaultEmulatorShutdownSec = 1800
 // permissions, and writing it into a config the app reads back would widen its
 // exposure for no gain.
 type Config struct {
-	MaxSize             int    `json:"maxSize"`
-	MaxFPS              int    `json:"maxFps"`
-	BitRate             int    `json:"bitRate"`
-	VideoCodec          string `json:"videoCodec"`
-	KeyframeIntervalSec int    `json:"keyframeIntervalSec"`
-	MaxBufferMs         int    `json:"maxBufferMs"`
-	HumanHoldMs         int    `json:"humanHoldMs"`
-	AdaptiveBitRate     bool   `json:"adaptiveBitRate"`
-	EmulatorWindow      bool   `json:"emulatorWindow"`
-	EmulatorPauseSec    int    `json:"emulatorPauseSec"`
-	EmulatorShutdownSec int    `json:"emulatorShutdownSec"`
-	EmulatorKeepState   bool   `json:"emulatorKeepState"`
-	SimulatorSlim       bool   `json:"simulatorSlim"`
-	SharedClipboard     bool   `json:"sharedClipboard"`
-	Addr                string `json:"addr"`
-	TLSCert             string `json:"tlsCert"`
-	TLSKey              string `json:"tlsKey"`
-	TracePath           string `json:"tracePath"`
-	T3Projects          string `json:"t3Projects"`
+	MaxSize              int    `json:"maxSize"`
+	MaxFPS               int    `json:"maxFps"`
+	BitRate              int    `json:"bitRate"`
+	VideoCodec           string `json:"videoCodec"`
+	KeyframeIntervalSec  int    `json:"keyframeIntervalSec"`
+	MaxBufferMs          int    `json:"maxBufferMs"`
+	HumanHoldMs          int    `json:"humanHoldMs"`
+	AdaptiveBitRate      bool   `json:"adaptiveBitRate"`
+	EmulatorWindow       bool   `json:"emulatorWindow"`
+	EmulatorPauseSec     int    `json:"emulatorPauseSec"`
+	EmulatorShutdownSec  int    `json:"emulatorShutdownSec"`
+	EmulatorKeepState    bool   `json:"emulatorKeepState"`
+	SimulatorSlim        bool   `json:"simulatorSlim"`
+	SimulatorPauseSec    int    `json:"simulatorPauseSec"`
+	SimulatorShutdownSec int    `json:"simulatorShutdownSec"`
+	SharedClipboard      bool   `json:"sharedClipboard"`
+	Addr                 string `json:"addr"`
+	TLSCert              string `json:"tlsCert"`
+	TLSKey               string `json:"tlsKey"`
+	TracePath            string `json:"tracePath"`
+	T3Projects           string `json:"t3Projects"`
 	// FeedbackRelay is nil until the person sets it; ResolveFeedbackRelay
 	// then decides from the environment. A false the file holds stays off,
 	// whoever wrote it: builds before this one saved false on first run.
@@ -82,17 +92,19 @@ type Config struct {
 // in cmd/loupe, which remain the fallback when no file exists.
 func Default() Config {
 	return Config{
-		MaxSize:             1080,
-		MaxFPS:              60,
-		BitRate:             4_000_000,
-		VideoCodec:          scrcpy.DefaultVideoCodec,
-		KeyframeIntervalSec: 0,
-		MaxBufferMs:         DefaultMaxBufferMs,
-		HumanHoldMs:         DefaultHumanHoldMs,
-		AdaptiveBitRate:     true,
-		EmulatorPauseSec:    DefaultEmulatorPauseSec,
-		EmulatorShutdownSec: DefaultEmulatorShutdownSec,
-		Addr:                ":8080",
+		MaxSize:              1080,
+		MaxFPS:               60,
+		BitRate:              4_000_000,
+		VideoCodec:           scrcpy.DefaultVideoCodec,
+		KeyframeIntervalSec:  0,
+		MaxBufferMs:          DefaultMaxBufferMs,
+		HumanHoldMs:          DefaultHumanHoldMs,
+		AdaptiveBitRate:      true,
+		EmulatorPauseSec:     DefaultEmulatorPauseSec,
+		EmulatorShutdownSec:  DefaultEmulatorShutdownSec,
+		SimulatorPauseSec:    DefaultSimulatorPauseSec,
+		SimulatorShutdownSec: DefaultSimulatorShutdownSec,
+		Addr:                 ":8080",
 	}
 }
 
@@ -148,6 +160,8 @@ func Fields() []Field {
 		{"emulatorShutdownSec", AppliesNow, "Shut down a headless emulator that nothing has used for this many seconds, which frees its memory. The next open boots it from its snapshot, so whatever changed since it booted, an installed APK included, is gone unless emulatorKeepState is on. 0 never shuts one down. An emulator with its window open is never shut down.", "emulator-shutdown"},
 		{"emulatorKeepState", AppliesNow, "Save an emulator's state into its snapshot before shutting it down, idle or from the picker, so the next open resumes where it left off, installed apps included. Off, every boot returns to the snapshot taken after its first boot. A save takes a second or two and the snapshot is about 2 GB either way. Reset discards a kept state.", "emulator-keep-state"},
 		{"simulatorSlim", AppliesNow, "Boot simulators with 168 background daemons disabled, which cut one iPhone 17 Pro simulator from 8.9 GB to 2.8 GB and its first minutes of idle CPU from up to 160% of a core to 2%. Stream frame rate did not change. It takes effect on the next boot loupe performs; a simulator already booted, or booted from Xcode, keeps what it has. iOS 18.5 and newer only. Turning it off restores only the daemons loupe disabled.", "simulator-slim"},
+		{"simulatorPauseSec", AppliesNow, "Freeze a simulator this server booted slim once no viewer, recording, log follow, claim or agent call has used it for this many seconds, and thaw it on the next one. A frozen simulator uses no CPU and keeps its memory. 0 never freezes. A simulator open in Simulator.app or Device Hub, or marked hands-off, is never frozen. A tool outside loupe that drives the simulator without claiming it first hangs until loupe thaws it.", "simulator-pause"},
+		{"simulatorShutdownSec", AppliesNow, "Shut down a simulator this server booted slim once nothing has used it for this many seconds, which frees its memory. The next open boots it again. 0 never shuts one down. When both are set it must be longer than simulatorPauseSec.", "simulator-shutdown"},
 		{"sharedClipboard", AppliesNow, "Share one clipboard across every open target and this Mac's pasteboard. Off by default: the Mac's pasteboard can hold passwords.", "shared-clipboard"},
 		{"addr", AppliesRestart, "Listen address.", "addr"},
 		{"tlsCert", AppliesRestart, "TLS certificate. Serves HTTPS directly rather than behind a proxy.", "tls-cert"},
@@ -191,6 +205,9 @@ func (c Config) Validate() error {
 	}
 	if c.EmulatorShutdownSec != 0 && (c.EmulatorShutdownSec < 30 || c.EmulatorShutdownSec > 86_400) {
 		return fmt.Errorf("emulatorShutdownSec %d: want 0 for never, or 30 to 86400", c.EmulatorShutdownSec)
+	}
+	if err := SimulatorIdle(c.SimulatorPauseSec, c.SimulatorShutdownSec); err != nil {
+		return err
 	}
 	if c.Addr == "" {
 		return fmt.Errorf("addr: must not be empty")
@@ -393,4 +410,20 @@ func FieldForFlag(flag string) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+// SimulatorIdle checks the simulator freeze and shutdown timers as a pair.
+// The server runs with the pair in force, flags included, so the caller
+// passes those values, not only the file's.
+func SimulatorIdle(pause, shut int) error {
+	if pause != 0 && (pause < 60 || pause > 86_400) {
+		return fmt.Errorf("simulatorPauseSec %d: want 0 for never, or 60 to 86400", pause)
+	}
+	if shut != 0 && (shut < 60 || shut > 86_400) {
+		return fmt.Errorf("simulatorShutdownSec %d: want 0 for never, or 60 to 86400", shut)
+	}
+	if pause != 0 && shut != 0 && shut <= pause {
+		return fmt.Errorf("simulatorShutdownSec %d: want more than simulatorPauseSec %d", shut, pause)
+	}
+	return nil
 }

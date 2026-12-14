@@ -1055,11 +1055,12 @@ once that passes 2 minutes and only while adb still lists it so), `bootCompleted
 paused) and `logPath`, the file the emulator's stdout and stderr go to
 (`~/Library/Caches/loupe/emulator-<name>.log`). For a simulator it has
 `simState` (simctl's word: `Shutdown`, `Booting`, `Booted`, `Shutting Down`),
-`processAlive` (simctl says `Booting` or `Booted`) and `bootCompleted` (`state`
-is `up`); it has no `avd`, `pid`, `serial`, `adbState` or `logPath`. A
+`processAlive` (simctl says `Booting` or `Booted`), `bootCompleted` (`state`
+is `up`) and `paused` (frozen; see below); it has no `avd`, `pid`, `serial`, `adbState` or `logPath`. A
 simulator is `up` once simctl lists it `Booted` and `simctl bootstatus`
 returns within 1s, `booting` while it is `Booting`, `Booted` without that, or a
-boot loupe started is in flight, and `stopped` otherwise. `elapsedMs` counts
+boot loupe started is in flight, and `stopped` otherwise. A frozen simulator
+reads `up` with `paused: true`, without running `bootstatus` or thawing it. `elapsedMs` counts
 from the boot loupe started, while it is `booting`. A target that is neither
 an AVD nor a simulator answers 422 `notSupported`.
 
@@ -1818,7 +1819,7 @@ every agent waiting on the device, whichever server it is waiting through.
 A stop does not start on a target someone else holds. A shutdown, reset or
 delete from an agent that does not hold the claim answers 409 `claimedBy`,
 whichever server the claim was made through, and the idle shutdown and the
-offline stop leave a claimed emulator running. When the claims lock is busy
+offline stop leave a claimed emulator or simulator running. When the claims lock is busy
 before the stop starts, a shutdown, reset or delete answers 503 `claimLockBusy`
 with nothing changed, and the automatic stops wait for their next check. A
 shutdown, reset or delete that takes more than 60 seconds to end the device's
@@ -1858,6 +1859,14 @@ A detached one is listed like a shut-down AVD, so only the direct
 `POST /api/devices/shutdown` stops it. A `lastError` on a row clears when a
 boot or shutdown of that AVD succeeds and when the device list shows it attach or
 stop; a boot canceled by its caller records none.
+
+A claim keeps a simulator awake the same way when `simulatorPauseSec` or
+`simulatorShutdownSec` is set: the freeze and the idle shutdown skip a
+claimed simulator, and taking a claim thaws a frozen one. Raw `simctl` or
+Xcode against a frozen simulator hangs, so claim it first. `/api/targets`
+reports `paused: true` on a frozen simulator, and a call whose thaw fails
+answers 502 `simulator did not thaw`. See
+[ios.md](ios.md#idle-freeze-and-shutdown).
 
 While a claim lasts, any other agent's input on the target answers 409
 `code: "claimedBy"` with the holder in `claim`, before anything reaches the
@@ -1961,7 +1970,11 @@ as if nobody held the target ([flags.md](flags.md)).
 agent, a claim's holder included. Input answers 409 `code: "handsOff"` with no
 retry time. The mark is saved to `handsoff.json` beside the config file and
 survives a restart. Unlike a claim it is that server's own: another loupe
-server on the Mac does not see it.
+server on the Mac does not see it. On a simulator, marking it also counts as
+a use on every server before the route answers, so no server freezes it or
+shuts it down for idleness after the 200. A freeze or idle shutdown already
+under way finishes first, and `warning` says so when the simulator froze
+before the mark. The route never thaws a frozen simulator.
 
 The shutdown, delete, uninstall and install `?launch=1` routes go through the same check
 as `/api/input`. `GET /api/files` is refused on hands off and on another

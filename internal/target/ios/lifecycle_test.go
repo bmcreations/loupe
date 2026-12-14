@@ -22,7 +22,7 @@ func TestSimulatorStopTreatsAlreadyShutDownAsDone(t *testing.T) {
 		}
 		return nil, nil
 	}
-	t.Cleanup(func() { simctl = defaultSimctl })
+	t.Cleanup(restoreSimctl)
 
 	s := NewSimulator(SimInfo{UDID: "U1", Name: "swipe", State: "Booted"}, "")
 	s.booted.Store(true)
@@ -127,6 +127,7 @@ func listJSON(state string) string {
 func installFakeBoot(t *testing.T, states ...string) *fakeBoot {
 	t.Helper()
 	f := &fakeBoot{states: states}
+	bg.Wait()
 	simctl = func(ctx context.Context, args ...string) ([]byte, error) {
 		if f.hook != nil {
 			f.hook(args[0])
@@ -164,7 +165,7 @@ func installFakeBoot(t *testing.T, states ...string) *fakeBoot {
 		}
 		return nil, nil
 	}
-	t.Cleanup(func() { simctl = defaultSimctl })
+	t.Cleanup(restoreSimctl)
 	return f
 }
 

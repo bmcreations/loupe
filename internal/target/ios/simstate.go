@@ -135,6 +135,9 @@ func (s *Simulator) applyState(state string, gen uint64, began time.Time, tookMs
 		// Async: a swipe in flight holds the helper's lock for seconds, and the
 		// shutdown is already known. A helper started after the demotion is spared.
 		in.closeBefore(stale)
+		// A listing after this one sees no edge, so the thaw starts here.
+		udid := s.UDID()
+		goBG(func() { Forget(context.Background(), udid) })
 		s.emit(map[string]any{
 			"kind": "simulator", "action": "probe", "target": s.ID(),
 			"from": "Booted", "to": state, "tookMs": tookMs,

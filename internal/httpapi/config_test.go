@@ -396,3 +396,70 @@ func TestConfigGetReportsMirroredHost(t *testing.T) {
 		t.Fatalf("hostPasteboard = %q with no mirror, want none", got)
 	}
 }
+
+// A flag-pinned simulator timer still takes part in the pair check: the file
+// may hold any value for it, but the server runs with the flag's, so a PUT
+// that makes the pair in force invalid is refused, and an accepted one never
+// applies the file's value over the flag's.
+func TestConfigPutChecksTheSimulatorPairInForce(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	inForce := config.Default()
+	inForce.SimulatorShutdownSec = 120
+	inForce.MaxFPS = 45
+	var applied []config.Config
+	st := NewConfigStore(path, config.Default(),
+		map[string]bool{"simulatorShutdownSec": true, "maxFps": true}, inForce,
+		func(c config.Config) { applied = append(applied, c) })
+
+	w := serveConfig(t, st, http.MethodPut, `{"simulatorPauseSec":300}`)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("pause 300 under a pinned shutdown of 120: status %d (%s), want 400", w.Code, w.Body.String())
+	}
+	if len(applied) != 0 {
+		t.Fatalf("a refused PUT applied %+v", applied)
+	}
+	if _, err := os.Stat(path); err == nil {
+		t.Fatal("a refused PUT wrote the file")
+	}
+
+	if _, err := putConfig(t, st, `{"simulatorPauseSec":60,"simulatorShutdownSec":0,"maxFps":30}`); err != nil {
+		t.Fatal(err)
+	}
+	if len(applied) != 1 {
+		t.Fatalf("applied %d times, want 1", len(applied))
+	}
+	// Only the simulator timers take their pinned value; every other field,
+	// pinned or not, is applied as written, as before the pair was checked.
+	got := applied[0]
+	if got.SimulatorPauseSec != 60 || got.SimulatorShutdownSec != 120 || got.MaxFPS != 30 {
+		t.Errorf("applied pause %d shutdown %d maxFps %d, want 60, 120 (pinned) and 30 (as written)",
+			got.SimulatorPauseSec, got.SimulatorShutdownSec, got.MaxFPS)
+	}
+	if cur := st.Current(); cur.SimulatorShutdownSec != 0 || cur.MaxFPS != 30 {
+		t.Errorf("file holds shutdown %d maxFps %d, want 0 and 30 as written", cur.SimulatorShutdownSec, cur.MaxFPS)
+	}
+}
+
+// A pinned pause is the other half of the pair: a PUT's shutdown is checked
+// against the flag's pause, and the pause applied is the flag's.
+func TestConfigPutChecksAShutdownAgainstAPinnedPause(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	inForce := config.Default()
+	inForce.SimulatorPauseSec = 600
+	var applied []config.Config
+	st := NewConfigStore(path, config.Default(), map[string]bool{"simulatorPauseSec": true}, inForce,
+		func(c config.Config) { applied = append(applied, c) })
+
+	if w := serveConfig(t, st, http.MethodPut, `{"simulatorShutdownSec":300}`); w.Code != http.StatusBadRequest {
+		t.Fatalf("shutdown 300 under a pinned pause of 600: status %d (%s), want 400", w.Code, w.Body.String())
+	}
+	if len(applied) != 0 {
+		t.Fatalf("a refused PUT applied %+v", applied)
+	}
+	if _, err := putConfig(t, st, `{"simulatorPauseSec":60,"simulatorShutdownSec":1200}`); err != nil {
+		t.Fatal(err)
+	}
+	if len(applied) != 1 || applied[0].SimulatorPauseSec != 600 || applied[0].SimulatorShutdownSec != 1200 {
+		t.Fatalf("applied %+v, want pause 600 (pinned) and shutdown 1200", applied)
+	}
+}
