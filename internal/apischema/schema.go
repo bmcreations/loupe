@@ -310,6 +310,26 @@ var endpoints = []endpoint{
 	{"DELETE /api/sessions/ 404", dirResponse, httpapi.ErrorResponse{}},
 	// 403: a session revoking one it neither is nor paired.
 	{"DELETE /api/sessions/ 403", dirResponse, httpapi.ErrorResponse{}},
+	// Shares: master token only (403 for any other caller). The browser
+	// code and agent token in the 201 are returned once.
+	{"POST /api/shares request", dirRequest, httpapi.ShareRequest{}},
+	{"POST /api/shares 201", dirResponse, httpapi.ShareResponse{}},
+	// With hold, the 201 is NDJSON: the ShareResponse, then one of these
+	// every few seconds until the share ends. The share is revoked when the
+	// connection closes.
+	{"POST /api/shares 201 hold", dirResponse, httpapi.ShareHoldEvent{}},
+	// 400 for a bad perm, ttlSeconds or a peer's target; 404 for an unknown
+	// target.
+	{"POST /api/shares 400", dirResponse, httpapi.ErrorResponse{}},
+	{"POST /api/shares 403", dirResponse, httpapi.ErrorResponse{}},
+	{"POST /api/shares 404", dirResponse, httpapi.ErrorResponse{}},
+	{"GET /api/shares", dirResponse, []httpapi.ShareInfo{}},
+	// DELETE /api/shares/{id} revokes the share, its sessions and codes.
+	{"DELETE /api/shares/ 200", dirResponse, httpapi.RevokeResponse{}},
+	{"DELETE /api/shares/ 404", dirResponse, httpapi.ErrorResponse{}},
+	// POST /api/shares/{id}/codes mints another one-use browser code.
+	{"POST /api/shares/ 201", dirResponse, httpapi.ShareCodeResponse{}},
+	{"POST /api/shares/ 404", dirResponse, httpapi.ErrorResponse{}},
 	{"GET /api/overlays", dirResponse, httpapi.OverlaysResponse{}},
 	{"POST /api/overlays request", dirRequest, httpapi.OverlayRequest{}},
 	{"POST /api/overlays 200", dirResponse, httpapi.Overlay{}},

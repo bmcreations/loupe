@@ -78,6 +78,7 @@ Common refusals on routes that change a device:
 | `GET`, `POST`, `DELETE /api/claims` | Claims |
 | `GET`, `POST`, `DELETE /api/transactions` | Say what an agent is in the middle of on a target, and wait for it to change ([transactions](#agent-transactions)) |
 | `POST /api/devices/handsoff` | Hands-off marker |
+| `GET`, `POST /api/shares`, `DELETE /api/shares/{id}`, `POST /api/shares/{id}/codes` | One-device shares, master token only ([shares](#shares-and-scoped-sessions)) |
 | `POST /api/control/release` | A viewer hands the target back before its hold runs out |
 
 ## Read the screen
@@ -2248,10 +2249,110 @@ and a request that arrives while one runs waits for it. A route waits on
 simctl at most 3s in all, that listing and its own together, and stops
 waiting when its request ends.
 
+## Shares and scoped sessions
+
+A share gives a holder of its code or agent token one target, for view or
+control, until a deadline. `loupe share` ([cli.md](cli.md#share-one-device))
+and the MCP `share` tool call these routes. All of them need the master
+token; any other caller, scoped or not, gets 403 `only the master token can
+share a device`.
+
+| Route | Purpose |
+|---|---|
+| `POST /api/shares` | Start a share |
+| `GET /api/shares` | List shares |
+| `DELETE /api/shares/{id}` | Revoke a share and everything under it |
+| `POST /api/shares/{id}/codes` | Mint another one-use browser code for a live share |
+
+**`POST /api/shares`** takes `{"target", "perm", "ttlSeconds", "label",
+"agent", "hold"}`. `perm` is `control` (default) or `view`. `ttlSeconds` of 0 means
+3600; the most is 86400. `agent: true` also mints an agent token. It answers
+201 `{"id", "target", "perm", "notAfter", "label", "codeId", "code",
+"agentSession", "agentToken"}`; `code` and `agentToken` are shown once.
+A bad `perm` or `ttlSeconds` is 400, an unknown target 404, and a target on
+a peer server 400.
+
+**`hold: true`** ties the share to this request. The answer is 201
+`application/x-ndjson` with `Cache-Control: no-store`, and stays open. Its
+first line is the share object above. After that the server writes
+`{"event":"alive"}` every 2 seconds, and a last line
+`{"event":"ended","why":"revoke"}` or `"why":"deadline"` when the share ends
+under the connection. The share lives exactly as long as that request: when
+it ends for any reason (the client closes it or dies, the server shuts down,
+a write fails, the share ends), the server revokes the share as
+`DELETE /api/shares/{id}` does, and signs its sessions out even if saving the
+revoke fails (the next start revokes it on disk). A new hold while the server
+is shutting down is 503. A server restart cannot carry the connection over:
+at startup the server revokes every held share, and the caller shares again.
+`loupe share` and the MCP `share` tool always set `hold`; they read the
+first line, treat 10 seconds without a line as a lost server, and give up on
+a first line that takes more than 15 seconds.
+
+Without `hold`, the share is a plain record with no owner connection. It
+ends at its deadline or a revoke and survives a server restart.
+
+**`GET /api/shares`** answers rows of `{"id", "label", "target", "perm",
+"createdAt", "notAfter", "revokedAt", "live", "sessions", "pendingCodes"}`.
+
+**`DELETE /api/shares/{id}`** answers `{"revoked": [ids]}` and 404 for an
+unknown id. Revoking closes the share's open streams with the ended reason
+`shareEnded` ([protocol.md](protocol.md#share-ended)) and releases its claims.
+**`POST /api/shares/{id}/codes`** answers 201 `{"id", "code",
+"expiresAt"}`, or 404 `share has ended`. The CLI has no command for it.
+
+A share's deadline is absolute: neither its cookie nor its sessions slide
+past it. Redeeming a share's code through `POST /api/pair` always gives a
+`browser` session, and works only while the share is live.
+
+### What a scoped session may call
+
+A scoped caller is a share's browser session or agent token. `GET
+/api/auth` answers it with a `scope` of `{"target", "perm", "notAfter",
+"share"}`. A request outside the table below answers 403 `{"error":
+"outside this share's scope"}`.
+
+| Needs | Routes |
+|---|---|
+| nothing | `GET /healthz`, `/api/version`, `/api/auth`; `POST /api/pair` |
+| `view` | `GET /api/targets`, `/ws`, `/wt`, `/api/screenshot`, `/api/ui`, `/api/frame`, `/api/frame/asset` |
+| `control` | `POST /api/input`, `/api/sequence`, `/api/control/release`; `GET`, `POST`, `DELETE /api/claims` |
+
+The viewer's static files are also served. The public tunnel carries a
+narrower set than the server accepts: `/wt` is not reachable through it.
+
+- **Target.** A route that takes `?target=` has a missing or empty one filled
+  with the share's target. Any other value is 403. `/api/targets` lists only
+  the share's target, and `/api/claims` only claims on it.
+- **Session.** `X-Loupe-Session` is set to the share id whatever the caller
+  sends, so claims and the trace carry it. `X-Loupe-Agent` defaults to
+  `share`. A `POST /api/claims` body that names a `session` is accepted, and
+  the name is ignored: the claim is held as the share id.
+  `X-Loupe-Viewer` must belong to a viewer streaming through this share.
+- **Input actions.** `/api/input` and `/api/sequence` accept `tap`, `swipe`,
+  `text`, `key`, `button`, `pinch`, `longPress`, `rotate`, `scroll`, `wait`,
+  `move` and `hardwareKeyboard`. `launch`, `terminate`, `openURL` and
+  `reclaim` are refused. The `start` and `force` query parameters are
+  dropped, so a scoped caller cannot boot a device. A stream request on a
+  target whose open would boot it (one that is not running) is refused,
+  and the viewer reads it as "just shut down".
+- **Ending.** When a share ends, its requests that are still running are
+  cancelled: waits in line for a claim, `/api/sequence` steps in progress
+  and match waits stop, and the share can no longer take a claim. Its
+  claims are then released. A release the claims lock refuses (another
+  loupe server holds it) is retried at 1, 2, 4, 8, 16 and 30 seconds;
+  past that, a claim left over lapses on its own after the claim lease.
+- **Over the tunnel.** The share listener adds the `X-Loupe-Share` header.
+  With it, only a session of that share authenticates: the master token,
+  an ordinary session, or another share's session is 401, and the token
+  prompt is never served. A client must not send it.
+- **Streams.** A scoped viewer's stream carries input only with `control`,
+  and omits clipboard, event and overlay messages.
+
 ## See also
 
 - [mcp.md](mcp.md): `loupe mcp`, its tools, and pushing flags over channels.
 - [cli.md](cli.md): the same tools as shell commands.
 - [flags.md](flags.md): flags, watches and interrupts, and where they can be sent.
 - [security.md](security.md): pairing a device with its own session, and revoking it.
+- [Shares and scoped sessions](#shares-and-scoped-sessions): the routes that mint and revoke a share.
 - [recording.md](recording.md): recording a target to MP4.

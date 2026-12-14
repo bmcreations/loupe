@@ -28,6 +28,17 @@ close code 3 on `/wt`, `QUICCloseEnded` on raw QUIC. The web client shows
 "This page is out of date" with a Reload button. Init carries the version in
 use as `protocol`.
 
+## Share ended
+
+A viewer connected through a share ([security.md](security.md#sharing-one-device))
+gets the ended reason `shareEnded` when the share is revoked or reaches its
+deadline. A held share whose owner connection ends counts as revoked. It ends only that viewer's stream, not the target, and travels as
+the other ended reasons do: `MsgEnded` on `/ws`, close code 3 on `/wt`,
+`QUICCloseEnded` on raw QUIC. A client must not reconnect after it. The web
+client shows an ended screen. If the viewer has not closed within 1 second of
+the message, the server closes the connection. A share's viewers connect over
+`/ws`; the share listener does not carry `/wt`.
+
 Bump `ProtocolVersion` for any change an older client would misread. Raise
 `MinProtocolVersion` only once no installed client still needs the old
 version: a native app can stay on a phone for months.

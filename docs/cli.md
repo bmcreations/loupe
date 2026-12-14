@@ -185,6 +185,113 @@ paired session's token, any other host, and every caller while it runs
 with `-no-auth`. Managed extensions in
 [extensions.md](extensions.md) has what loupe does with one.
 
+## Share one device
+
+`loupe share` gives a person a browser link to one device on this Mac, and
+an agent a scoped token for it. It is not an MCP tool; the MCP side is the
+owner-only `share` tool in [mcp.md](mcp.md#scoped-tokens-and-the-share-tool).
+What a share does and does not guarantee is in
+[security.md](security.md#sharing-one-device).
+
+```sh
+loupe share avd:Pixel_10                  # control, for 1 hour
+loupe share sim:<udid> -for 30m -label "design review"
+loupe share avd:Pixel_10 -view-only       # screen only, for the browser and the agent
+loupe share avd:Pixel_10 -no-agent        # browser link only
+loupe share stop                          # the one live share
+loupe share stop shr_…                    # a named one
+```
+
+It needs `cloudflared` on `PATH` and runs in the foreground until the share
+ends. It must run on the Mac the server runs on: a non-loopback `-url` is
+refused. Only this server's own targets that are available can be shared,
+not a peer's. With no target named it uses the one available target; with
+none or several it exits 2 and lists `loupe share <id>` choices, as it does
+for a named target that isn't available.
+
+| Flag | Meaning |
+|---|---|
+| `-for` | How long the share lasts. Whole seconds from `1s` to `24h`; default `1h`. |
+| `-view-only` | No input, for the browser and the agent. Default is control. |
+| `-label` | A name for the share, shown in `loupe sessions`. |
+| `-png` | Also write the link's QR code to this file. |
+| `-no-agent` | Mint no agent token. |
+| `-url`, `-token` | The server and the master token, as for `loupe pair`. |
+
+It prints the share id, label, target, permission and end time, then:
+
+```text
+link:    <public url>/share#code=<code>
+agent:   export LOUPE_TOKEN=lsn_…        # shown once
+         loupe mcp -url <public url> -target <target>
+revoke:  Ctrl-C, or loupe share stop <id>
+```
+
+plus a QR code for the link, and a `curl` line for the agent that calls
+`/api/ui` with `$LOUPE_TOKEN` (the agent lines are left out with
+`-no-agent`). The link's code works once; the agent token is shown only
+here. Treat both as secrets: they stay valid until the share ends.
+
+**The share lives as long as the command.** `loupe share` creates the share
+with `hold: true` over its own connection to the local server
+([agent-api.md](agent-api.md#shares-and-scoped-sessions)) and keeps that
+connection open for as long as it runs. The server revokes the share when the
+connection ends, however it ends: `Ctrl-C`, the command being killed, the
+server stopping, or the server restarting. A restart does not carry the
+connection over, so the share is gone and you run `loupe share` again. This
+holds even when the revoke request in teardown never lands. The server sends
+a line every 2 seconds on that connection; loupe treats 10 seconds of
+silence as a lost server and ends the share. A viewer whose own connection
+drops can reconnect with the same redeemed session until the share ends.
+
+**Ending.** The command stops on `Ctrl-C` (also `SIGTERM` and `SIGHUP`), when
+the time is up, when someone revokes the share, when the server goes quiet
+or closes the connection, or when the tunnel or its local listener fails. It
+also checks the server every 2 seconds for a revoke. On a stop, loupe closes
+the owner connection and sends the revoke request beside it, then leaves the
+public streams open for up to 1.5 seconds so most viewers can read their
+ended message first; that is a limit on the wait, not a delivery guarantee.
+It then closes the listener and the tunnel. The revoke request waits up to 5
+seconds. If the request fails, loupe asks the server whether the share is
+still live, for up to 2 seconds. Only when neither the request nor that
+check confirms the revoke does it print ``could not confirm share <id> was
+revoked`` with ``run `loupe sessions revoke <id>` ``. `loupe share stop <id>`
+does the same. Run either once the server answers. Both were checked against
+a fake `cloudflared` in `TestShareCLILifecycle/revoke` and
+`TestShareStopEndsTheRunningShare`.
+
+If the command dies without teardown (`kill -9`), the server still revokes
+the share when it sees the connection end, so the link, code and agent token
+stop working. `cloudflared` is a separate process with no parent-death
+signal; it can keep running and keep forwarding to the old listener port.
+No loupe listens on that port any more, but the stray process stays until
+you stop it, and another local process that takes the port would be
+reachable through the old URL ([security.md](security.md#sharing-one-device)). A server too old to hold a share is refused with ``this loupe
+server cannot tie a share to the command that made it; update the server``,
+and a share it made anyway is revoked at once. A server that gives no
+first line within 15 seconds fails the start.
+
+A share made by calling `POST /api/shares` yourself without `hold` is a
+different record: it has no owner connection, ends at its deadline or a
+revoke, and survives a server restart
+([agent-api.md](agent-api.md#shares-and-scoped-sessions)).
+
+| Exit | Meaning |
+|---|---|
+| 0 | Stopped, expired or revoked, and the revoke confirmed. A line on stderr says which. |
+| 1 | The share did not start (for example a non-loopback `-url`, no `cloudflared`, or the server refused it); or it ended on a failure, which prints `share <id> ended: <error>`: the tunnel or listener failed, or the owner connection was lost (`the loupe server closed the share's owner connection` or `no word from the loupe server for 10s`, each followed by ``the share has ended; run `loupe share` again to share again``); or a stop could not confirm the revoke (the `could not confirm share <id> was revoked` line above). |
+| 2 | Bad arguments or a bad `-for`, or no single target to share (none, several, or one that isn't available). |
+
+`loupe share stop [id]` revokes a share from another shell. With no id and
+exactly one live share it stops that; with none it prints `no live shares`
+and exits 0; with several it exits 2 and lists them. An id must start with
+`shr_`. An already ended share prints `was already ended`. On success it
+prints `revoked <ids>`.
+
+`loupe sessions` has a SCOPE column: `all` for an ordinary session,
+`<perm> <target>` for a share's rows, whose state column shows
+`ends <date time>`.
+
 ## Server, token and identity
 
 | Flag | Environment | Default |

@@ -325,6 +325,38 @@ body {
 }
 .pillTag[hidden] { display: none; }
 
+/* A share (app.js): the guest's "Shared with you · ends 14:31", or the
+   owner's "Shared until 14:31 · Stop". Tabular digits, as the recording's. */
+.pillShare {
+  position: relative;
+  flex: none;
+  font-variant-numeric: tabular-nums;
+  font-size: var(--text-caption1); line-height: var(--leading-caption1); letter-spacing: var(--tracking-caption1);
+  font-weight: 600;
+  color: var(--label-secondary);
+  white-space: nowrap;
+}
+.pillShare[hidden], .pillShare .shareStop[hidden] { display: none; }
+.pillShare .shareStop { color: var(--status-danger); }
+/* A guest's badge has a long form and a short one; a phone gets the short. */
+.pillShare .shareShort { display: none; }
+@media (max-width: 480px) {
+  .pillShare .shareLong { display: none; }
+  .pillShare .shareShort { display: inline; }
+}
+/* The owner's span stops the share, so it widens what a finger can hit. */
+.pillShare.owner::after { content: ''; position: absolute; inset: -10px -6px; }
+/* A guest's page holds one device: the pill opens no picker, so it shows no
+   chevron, and every way to reach another device or the server is gone. */
+html.shared .pill .chevron,
+html.shared #leftPanelBtn,
+html.shared #drawer { display: none; }
+/* Until /api/auth says whose page this is (index.html's head script), and for
+   good on a page it never said, the top bar and corner buttons stay hidden:
+   a guest must never see the owner's controls, even inert ones. */
+html.authWait #topbar,
+html.authWait #cornerMore { visibility: hidden; }
+
 .pill .chevron {
   width: 14px; height: 14px;
   flex: none;

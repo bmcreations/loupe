@@ -200,6 +200,11 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == "pair" {
 		os.Exit(runPair(os.Args[2:]))
 	}
+	// `loupe share` mints a share with the master token and holds a tunnel
+	// open to it until Ctrl-C; the token itself never leaves this process.
+	if len(os.Args) > 1 && os.Args[1] == "share" {
+		os.Exit(runShare(os.Args[2:]))
+	}
 	if len(os.Args) > 1 && os.Args[1] == "sessions" {
 		os.Exit(runSessions(os.Args[2:]))
 	}
@@ -906,6 +911,9 @@ func main() {
 	// A claim wait can run for an hour, and Shutdown waits for running
 	// requests, so they end first, with a 503 that says to wait again.
 	srv.RegisterOnShutdown(api.EndClaimWaits)
+	// A held share's owner connection runs as long as the share does; ending
+	// it revokes the share, which a restart would do anyway.
+	srv.RegisterOnShutdown(api.EndShareHolds)
 
 	// WebTransport runs over HTTP/3, which is QUIC over UDP, so it needs its
 	// own listener on the same port number and a real certificate. It cannot

@@ -531,7 +531,8 @@ the viewer, reach into the web client around its frame, and read the
 `loupe_token` cookie, which isn't HttpOnly because the web client puts the
 token on the `/wt` URL itself. A paired browser's `loupe_session` cookie is
 HttpOnly, so a page can't read it, but the cookie still rides on the page's
-requests, and a session has the token's full authority.
+requests, and an ordinary session has the token's full authority. A share's
+scoped session cannot call extension routes: they answer 403.
 
 Registering already takes the token, so this gives an extension's page the
 reach its process already has. It also means an XSS bug in an extension's
@@ -599,7 +600,7 @@ loupe's token. Only `https://`, `ssh://` and scp-style `user@host:path`
 URLs are accepted, plus `http://` and `git://` to a repo on this Mac, since
 anyone on the network path could swap unencrypted code. `file://` is
 refused, and so is a URL with a password in it: the URL is stored and
-listed to every paired session.
+listed to every ordinary paired session (a share's session cannot list them).
 
 A github.com repo is fetched as a tarball of the resolved commit, first
 without credentials, then with `gh auth token --hostname github.com`, then
