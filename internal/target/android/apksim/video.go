@@ -29,10 +29,12 @@ import (
 
 const apksimEncName = "loupe-apksim-enc"
 
-// apksimHelperPath finds a helper file the way camfeed finds loupe-camfeed:
-// the environment override, then beside the running loupe (Handset bundles
-// both in Contents/Helpers), then a checkout's .build. It returns an absolute
-// path, or "". A var so tests can point it at fakes.
+// apksimHelperPath finds a helper file: the environment override, then
+// beside the running loupe (Loupe.app bundles them in Contents/Helpers), then
+// loupe's bin in the user config dir (apksimConfigBin, where Loupe.app links
+// its copies so a brew or dev loupe finds them too), then a checkout's
+// .build. It returns an absolute path, or "". A var so tests can point it at
+// fakes.
 var apksimHelperPath = func(name, env string) string {
 	if p := os.Getenv(env); p != "" {
 		if abs, err := filepath.Abs(p); err == nil {
@@ -47,6 +49,9 @@ var apksimHelperPath = func(name, env string) string {
 		}
 		candidates = append(candidates, filepath.Join(filepath.Dir(exe), name))
 	}
+	if bin := apksimConfigBin(); bin != "" {
+		candidates = append(candidates, filepath.Join(bin, name))
+	}
 	candidates = append(candidates, filepath.Join(".build", name))
 	for _, p := range candidates {
 		if _, err := os.Stat(p); err == nil {
@@ -58,6 +63,19 @@ var apksimHelperPath = func(name, env string) string {
 	}
 	return ""
 }
+
+// apksimConfigBin is <user config dir>/loupe/bin, the directory loupe
+// already keeps downloaded tools in, or "" when there is no config dir.
+func apksimConfigBin() string {
+	dir, err := os.UserConfigDir()
+	if err != nil {
+		return ""
+	}
+	return filepath.Join(dir, "loupe", "bin")
+}
+
+// apksimLookupOrder is the lookup order a not-found error names.
+const apksimLookupOrder = "beside loupe, loupe/bin in the user config dir, or .build"
 
 // The encoder's exit codes.
 const (
@@ -147,10 +165,10 @@ func (v *Video) CheckFiles(ctx context.Context) error {
 
 func checkApksimFiles(ctx context.Context, enc, capLib string) (map[string]bool, error) {
 	if enc == "" {
-		return nil, fmt.Errorf("%s not found (LOUPE_APKSIM_ENC, beside loupe, or .build)", apksimEncName)
+		return nil, fmt.Errorf("%s not found (LOUPE_APKSIM_ENC, %s)", apksimEncName, apksimLookupOrder)
 	}
 	if capLib == "" {
-		return nil, fmt.Errorf("%s not found (LOUPE_APKSIM_CAPTURE, beside loupe, or .build)", apksimCaptureName)
+		return nil, fmt.Errorf("%s not found (LOUPE_APKSIM_CAPTURE, %s)", apksimCaptureName, apksimLookupOrder)
 	}
 	cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()

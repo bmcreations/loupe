@@ -73,6 +73,9 @@ type Server struct {
 
 	// version is what /api/version reports (version.go).
 	version string
+	// distribution is what /api/version reports as distribution: app, brew,
+	// dev, or empty (version.go).
+	distribution string
 
 	// handoffURL is the link /api/handoff builds on (handoff.go).
 	handoffURL string
@@ -314,6 +317,7 @@ var routes = []route{
 	{"/api/camera", []string{http.MethodPost, http.MethodDelete}, (*Server).handleCamera, ""},
 	{"/api/camera/sources", []string{http.MethodGet}, (*Server).handleCameraSources, ""},
 	{"/api/camera/feed", []string{http.MethodDelete}, (*Server).handleCameraFeed, ""},
+	{"/api/camera/helper", []string{http.MethodPost, http.MethodDelete}, (*Server).handleCameraHelper, ""},
 	{"/api/logcat", []string{http.MethodGet}, (*Server).handleLogcat, ""},
 	{"/api/crashes", []string{http.MethodGet}, (*Server).handleCrashes, ""},
 	{"/api/crashes/", []string{http.MethodGet}, (*Server).handleCrash, ""},

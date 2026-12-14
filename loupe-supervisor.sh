@@ -138,12 +138,21 @@ port_holders() {
   } 2>/dev/null | sort -u
 }
 
+# The holders last logged, so a port held for hours logs once per holder
+# rather than once per retry.
+PORT_HELD=""
+
 wait_for_port() {
+  local held
   for _ in $(seq 1 30); do
-    [ -z "$(port_holders)" ] && return 0
+    [ -z "$(port_holders)" ] && { PORT_HELD=""; return 0; }
     sleep 0.5
   done
-  log "WARNING port $PORT still held by pid(s): $(port_holders | tr '\n' ' ')"
+  held="$(port_holders | tr '\n' ' ')"
+  if [ "$held" != "$PORT_HELD" ]; then
+    log "port $PORT held by pid(s): ${held}not starting; trying again until it is free"
+    PORT_HELD="$held"
+  fi
   return 1
 }
 
@@ -174,6 +183,10 @@ start_child() {
   # reads an unset sha and silently produces a constant filename.
   local sha="$1"
   local copy="$RUNDIR/loupe-${sha:0:12}"
+  # Another loupe on the port (Loupe.app, a Homebrew service, another agent)
+  # is left alone: nothing is staged, pruned or rotated, and the main loop
+  # tries again. Starting anyway would only fail to bind, over and over.
+  wait_for_port || return 1
   mkdir -p "$RUNDIR"
   # Name the copy after the build it came from, so a new build is a new path
   # and never an overwrite of something running.
@@ -183,7 +196,6 @@ start_child() {
   fi
   find "$RUNDIR" -maxdepth 1 -type f -name 'loupe-*' ! -name "$(basename "$copy")" -delete 2>/dev/null
 
-  wait_for_port
   rotate_trace
 
   log "starting ${sha:0:12} on :$PORT"
@@ -198,7 +210,8 @@ start_child() {
   # and were exactly that: the two settings worth tuning per link, unreachable
   # from the API. What stays is what the supervisor genuinely owns -- the
   # port, the cert it issues, and the trace file it rotates.
-  "$copy" -addr ":$PORT" -synthetic \
+  # LOUPE_DISTRIBUTION tells /api/version clients this loupe is a checkout.
+  LOUPE_DISTRIBUTION=dev "$copy" -addr ":$PORT" -synthetic \
           -tls-cert "$CERT" -tls-key "$KEY" \
           -trace "$TRACE" &
   CHILD=$!

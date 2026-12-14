@@ -126,7 +126,7 @@ someone shut down.
 
 ## Running it
 
-The server runs under launchd as `dev.bmcreations.loupe` through
+The server runs under launchd as `dev.bmcreations.loupe.dev` through
 `loupe-supervisor.sh`. It starts at login and comes back after a crash. The
 commands (`make agent-install`, `agent-status`, `agent-log`, `agent-uninstall`)
 are in [getting-started.md](getting-started.md#4-run-it-as-a-service).

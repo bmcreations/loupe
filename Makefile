@@ -1,8 +1,11 @@
 BINARY := loupe
 GOFLAGS := -trimpath
 
-LABEL := dev.bmcreations.loupe
+# A checkout's agent label. dev.bmcreations.loupe is Loupe.app's.
+LABEL := dev.bmcreations.loupe.dev
 PLIST := $(HOME)/Library/LaunchAgents/$(LABEL).plist
+# Where a checkout's agent-install wrote its plist before the label moved.
+LEGACY_PLIST := $(HOME)/Library/LaunchAgents/dev.bmcreations.loupe.plist
 GUI   := gui/$(shell id -u)
 
 .PHONY: build composeagent a11ydump extrelay simcap camfeed apksim xcrunner test vet windows-check fmt run synthetic clean dist \
@@ -191,7 +194,41 @@ clean:
 #
 # The agent runs from this checkout and finds simcap, simcap-bridge and the
 # XCUITest runner in its .build, which a fresh checkout or worktree lacks.
-agent-install: build
+#
+# A checkout's agent used to run as dev.bmcreations.loupe, the label Loupe.app
+# now owns. agent-install never unloads that label, because it may be
+# Loupe.app's. It stops when the label is running a checkout's
+# loupe-supervisor.sh, or when the plist under it would start one at the next
+# login.
+#
+# It also stops when another loupe (Loupe.app, a Homebrew service, another
+# agent) is listening on $(AGENT_PORT), and leaves that loupe running. A
+# listener that is $(LABEL)'s own job, or its child, is the agent being
+# replaced.
+#
+# Both checks run before the build: an old checkout supervisor watching this
+# ./loupe would restart onto a new build the moment it was written.
+AGENT_PORT := 18456
+agent-install:
+	@legacy=$$(launchctl print $(GUI)/dev.bmcreations.loupe 2>/dev/null | grep -o '[^ "]*loupe-supervisor\.sh' | head -n 1); \
+	if [ -n "$$legacy" ]; then \
+		echo "agent-install: dev.bmcreations.loupe, Loupe.app's label, is running a checkout's supervisor: $$legacy"; \
+		echo "agent-install does not unload that label. Stop that agent yourself, then delete $(LEGACY_PLIST) if it is still there."; \
+		exit 1; \
+	fi; \
+	if [ -f $(LEGACY_PLIST) ] && grep -q loupe-supervisor.sh $(LEGACY_PLIST); then \
+		echo "agent-install: $(LEGACY_PLIST) would start a checkout's loupe under Loupe.app's label at the next login."; \
+		echo "It is not loaded, so deleting that file stops nothing. Delete it, then run agent-install again."; \
+		exit 1; \
+	fi
+	@job=$$(launchctl print $(GUI)/$(LABEL) 2>/dev/null | awk '$$1 == "pid" && $$2 == "=" { print $$3; exit }'); \
+	for p in $$(lsof -nP -t -iTCP:$(AGENT_PORT) -sTCP:LISTEN 2>/dev/null | sort -u); do \
+		if [ -n "$$job" ] && { [ "$$p" = "$$job" ] || [ "$$(ps -o ppid= -p $$p 2>/dev/null | tr -d ' ')" = "$$job" ]; }; then continue; fi; \
+		echo "agent-install: port $(AGENT_PORT) is held by pid $$p ($$(ps -o comm= -p $$p 2>/dev/null)), not by $(LABEL)'s agent."; \
+		echo "agent-install leaves it running. Quit that loupe, then run agent-install again."; \
+		exit 1; \
+	done
+	@$(MAKE) --no-print-directory build
 	@mkdir -p $(HOME)/Library/LaunchAgents
 	@sed 's|__ROOT__|$(CURDIR)|g' launchd/$(LABEL).plist > $(PLIST)
 	@launchctl bootout $(GUI)/$(LABEL) 2>/dev/null || true

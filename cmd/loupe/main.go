@@ -686,6 +686,7 @@ func main() {
 
 	api := httpapi.NewServer(mgr, web.FS, tracer)
 	api.SetVersion(loupeVersion())
+	api.SetDistribution(httpapi.DistributionFromEnv())
 	// Detected once, off the startup path; a GET /api/config that arrives
 	// first waits for this one run rather than starting its own.
 	hostModel := sync.OnceValue(func() string { return httpapi.DetectHostModel(context.Background()) })

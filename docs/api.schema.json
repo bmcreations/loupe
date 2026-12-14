@@ -6,6 +6,9 @@
     "DELETE /api/camera/feed 200": {
       "$ref": "#/$defs/httpapi.CameraResponse"
     },
+    "DELETE /api/camera/helper 200": {
+      "$ref": "#/$defs/httpapi.CameraHelperResponse"
+    },
     "DELETE /api/claims 409": {
       "$ref": "#/$defs/httpapi.ErrorResponse"
     },
@@ -275,6 +278,12 @@
     },
     "POST /api/camera request": {
       "$ref": "#/$defs/httpapi.CameraHostRequest"
+    },
+    "POST /api/camera/helper 200": {
+      "$ref": "#/$defs/httpapi.CameraHelperResponse"
+    },
+    "POST /api/camera/helper request": {
+      "$ref": "#/$defs/httpapi.CameraHelperRequest"
     },
     "POST /api/claims 200": {
       "$ref": "#/$defs/httpapi.ClaimInfo"
@@ -962,6 +971,31 @@
         "method",
         "pairing",
         "canPair"
+      ],
+      "type": "object"
+    },
+    "httpapi.CameraHelperRequest": {
+      "properties": {
+        "path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "type": "object"
+    },
+    "httpapi.CameraHelperResponse": {
+      "properties": {
+        "ok": {
+          "type": "boolean"
+        },
+        "path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "ok"
       ],
       "type": "object"
     },
@@ -6963,12 +6997,30 @@
     },
     "httpapi.VersionResponse": {
       "properties": {
+        "capabilities": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "distribution": {
+          "type": "string"
+        },
+        "minProtocol": {
+          "type": "integer"
+        },
+        "protocol": {
+          "type": "integer"
+        },
         "version": {
           "type": "string"
         }
       },
       "required": [
-        "version"
+        "version",
+        "protocol",
+        "minProtocol",
+        "capabilities"
       ],
       "type": "object"
     },
