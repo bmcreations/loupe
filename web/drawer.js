@@ -267,8 +267,15 @@ export function agentActions(t) {
 // deviceActions is the same rule; keep them together.
 export function rowActions(t) {
   const id = typeof t.id === 'string' ? t.id : '';
-  if (!id.startsWith('avd:') && !id.startsWith('sim:')) return [];
   if (t.state === 'creating' || t.available === false) return [];
+  if (t.server) {
+    const prefix = `${t.server}/`;
+    const ownerId = id.startsWith(prefix) ? id.slice(prefix.length) : id;
+    if (!ownerId.startsWith('avd:') && !ownerId.startsWith('sim:') && !ownerId.startsWith('apksim:')) return [];
+    if (t.bootsOnOpen) return [];
+    return ownerId.startsWith('avd:') ? ['save', 'shutdown'] : ['shutdown'];
+  }
+  if (!id.startsWith('avd:') && !id.startsWith('sim:')) return [];
   const avd = id.startsWith('avd:');
   if (t.bootsOnOpen) return avd ? ['reset', 'delete'] : ['delete'];
   return avd ? ['save', 'shutdown', 'delete'] : ['shutdown', 'delete'];

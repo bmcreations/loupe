@@ -117,12 +117,19 @@ func probeCert(ctx context.Context, rawURL string) (string, error) {
 	return unverified, nil
 }
 
-// normalFingerprint is fp as Fingerprint renders it, from either that form or
-// openssl's colon-separated uppercase one, or "" when it is not a SHA-256.
-func normalFingerprint(fp string) string {
-	fp = strings.ToLower(strings.ReplaceAll(strings.TrimSpace(fp), ":", ""))
+// ParseFingerprint normalizes fp into the 64-char lowercase hex SHA-256 form
+// Fingerprint renders, accepting colons and spaces, or returns "" when fp is
+// not a SHA-256 hex digest.
+func ParseFingerprint(fp string) string {
+	fp = strings.ReplaceAll(fp, ":", "")
+	fp = strings.ReplaceAll(fp, " ", "")
+	fp = strings.ToLower(strings.TrimSpace(fp))
 	if b, err := hex.DecodeString(fp); err != nil || len(b) != sha256.Size {
 		return ""
 	}
 	return fp
 }
+
+// normalFingerprint is fp as Fingerprint renders it, from either that form or
+// openssl's colon-separated uppercase one, or "" when it is not a SHA-256.
+func normalFingerprint(fp string) string { return ParseFingerprint(fp) }

@@ -18,14 +18,21 @@
 // form again with that fingerprint; the peer is then pinned to it.
 
 // validateServerForm(form) -> {ok, value} | {ok: false, field, error}.
-// The URL is https only, since the token rides every request to the peer; the
-// server checks the same and the page says so before the round trip. name is
-// optional (the server derives one from the host) and becomes the prefix of
-// every id, so it cannot hold a '/'.
-export function validateServerForm({ url, token, name, fingerprint } = {}) {
+// The URL is https only, since the code or token rides to the peer; the
+// server checks the same and the page says so before the round trip. mode is
+// 'code' (pairing code) or 'token' (shared/session token); when omitted,
+// passing code without token selects 'code' and passing token selects 'token'.
+// name is optional (the server derives one from the host) and becomes the
+// prefix of every id, so it cannot hold a '/'.
+export function validateServerForm({ url, mode, code, token, name, label, fingerprint } = {}) {
   const rawURL = String(url || '').trim();
+  const rawCode = String(code || '').trim();
   const rawToken = String(token || '').trim();
   const rawName = String(name || '').trim();
+  const rawLabel = String(label || '').trim();
+  const authMode = mode === 'code' || mode === 'token'
+    ? mode
+    : (code !== undefined && token === undefined ? 'code' : 'token');
   if (!rawURL) return { ok: false, field: 'url', error: 'Enter the server’s address.' };
   let u;
   try { u = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(rawURL) ? rawURL : `https://${rawURL}`); } catch (_) {
@@ -33,18 +40,28 @@ export function validateServerForm({ url, token, name, fingerprint } = {}) {
   }
   if (u.protocol !== 'https:') return { ok: false, field: 'url', error: 'The address must start with https://.' };
   if (!u.hostname) return { ok: false, field: 'url', error: 'That isn’t an address.' };
-  if (!rawToken) return { ok: false, field: 'token', error: 'Enter that server’s token.' };
+  if (authMode === 'code') {
+    if (!rawCode) return { ok: false, field: 'code', error: 'Enter the pairing code.' };
+  } else if (!rawToken) {
+    return { ok: false, field: 'token', error: 'Enter that server’s token.' };
+  }
   if (rawName.includes('/')) return { ok: false, field: 'name', error: 'The name cannot contain a slash.' };
-  const value = { url: u.origin, token: rawToken };
+  const value = authMode === 'code'
+    ? { url: u.origin, code: rawCode }
+    : { url: u.origin, token: rawToken };
   if (rawName) value.name = rawName;
+  if (authMode === 'code' && rawLabel) value.label = rawLabel;
   if (fingerprint) value.fingerprint = String(fingerprint);
   return { ok: true, value };
 }
 
 // serverError is the message for a refused add or remove. body is the parsed
 // {error, code} or null.
-export function serverError(status, body, { removing = false } = {}) {
-  if (status === 401 && !removing) return 'The server refused the token.';
+export function serverError(status, body, { removing = false, mode = 'token' } = {}) {
+  if (status === 401 && !removing) {
+    if (mode === 'code') return (body && body.error) ? String(body.error) : 'That pairing code is not valid.';
+    return 'The server refused the token.';
+  }
   if (body && body.error) return String(body.error);
   return `${removing ? 'Could not remove that server' : 'Could not add that server'} (${status})`;
 }
@@ -75,10 +92,11 @@ export async function postServer(fetchImpl, value) {
     return { ok: false, status: 0, message: 'Could not reach this server.' };
   }
   const body = await readBody(res);
+  const mode = value && value.code && !value.token ? 'code' : 'token';
   if (res.status === 409 && body && body.code === 'confirmFingerprint' && body.fingerprint) {
-    return { ok: false, status: 409, message: serverError(res.status, body), fingerprint: String(body.fingerprint) };
+    return { ok: false, status: 409, message: serverError(res.status, body, { mode }), fingerprint: String(body.fingerprint) };
   }
-  if (!res.ok) return { ok: false, status: res.status, message: serverError(res.status, body) };
+  if (!res.ok) return { ok: false, status: res.status, message: serverError(res.status, body, { mode }) };
   return { ok: true, server: body, warning: body && typeof body.warning === 'string' ? body.warning : '' };
 }
 
@@ -112,7 +130,8 @@ export async function deleteServer(fetchImpl, name) {
 export function serverRowModel(s) {
   const up = s.state === 'up';
   const n = Number.isFinite(s.targets) ? s.targets : 0;
-  const parts = [up ? 'Up' : 'Unreachable', `${n} ${n === 1 ? 'device' : 'devices'}`];
+  const statusLabel = up ? 'Up' : (s.authFailed ? 'Auth failed' : 'Unreachable');
+  const parts = [statusLabel, `${n} ${n === 1 ? 'device' : 'devices'}`];
   if (up && Number.isFinite(s.rttMs) && s.rttMs > 0) parts.push(`${s.rttMs} ms`);
   let host = s.url || '';
   try { host = new URL(host).host; } catch (_) {}
@@ -165,10 +184,17 @@ export function mount(root, { fetch: fetchImpl = globalThis.fetch && globalThis.
       <p class="switchError" id="serverListError" hidden></p>
       <form class="switchForm" id="serverForm" autocomplete="off" novalidate>
         <label class="pickerGroupTitle" for="serverUrl">Add server</label>
+        <div class="serverAuthMode" role="group" aria-label="Authentication method">
+          <button type="button" class="serverAuthBtn" data-mode="code" aria-pressed="true">Pairing code</button>
+          <button type="button" class="serverAuthBtn" data-mode="token" aria-pressed="false">Token</button>
+        </div>
         <input id="serverUrl" class="switchInput" name="url" type="text" inputmode="url"
                autocapitalize="off" autocorrect="off" spellcheck="false"
                placeholder="https://mac-mini.local:18456" aria-label="Server address">
-        <input id="serverToken" class="switchInput" name="token" type="password"
+        <input id="serverCode" class="switchInput" name="code" type="text" autocomplete="one-time-code"
+               autocapitalize="characters" autocorrect="off" spellcheck="false"
+               placeholder="Pairing code" aria-label="Pairing code">
+        <input id="serverToken" class="switchInput" name="token" type="password" hidden
                autocapitalize="off" autocorrect="off" spellcheck="false"
                placeholder="Token" aria-label="Token">
         <input id="serverName" class="switchInput" name="name" type="text"
@@ -182,11 +208,12 @@ export function mount(root, { fetch: fetchImpl = globalThis.fetch && globalThis.
         </div>
         <button type="submit" class="ovButton ovButton--primary">Add</button>
       </form>
-      <p class="pickerFootnote">Needs https. The token is the other server’s own, from its link or its token file. Its devices appear in the picker under its name.</p>
+      <p class="pickerFootnote">Needs https. Use a pairing code from the other server, or switch to its token. Its devices appear in the picker under its name.</p>
     </div>`;
   const $ = (sel) => root.querySelector(sel);
   const form = $('#serverForm');
-  const fields = { url: $('#serverUrl'), token: $('#serverToken'), name: $('#serverName') };
+  const fields = { url: $('#serverUrl'), code: $('#serverCode'), token: $('#serverToken'), name: $('#serverName') };
+  const modeBtns = Array.from(root.querySelectorAll('.serverAuthBtn'));
   const errorEl = $('#serverError');
   const warningEl = $('#serverWarning');
   const confirmEl = $('#serverConfirm');
@@ -197,8 +224,9 @@ export function mount(root, { fetch: fetchImpl = globalThis.fetch && globalThis.
   const listError = $('#serverListError');
 
   let isOpen = false;
+  let authMode = 'code';
   // pending is the fingerprint shown for confirming, sent with the next
-  // submit. Editing the address or token drops it: it was for that server.
+  // submit. Editing the address, code or token drops it: it was for that server.
   let pending = '';
   function setPending(fp) {
     pending = fp;
@@ -206,7 +234,21 @@ export function mount(root, { fetch: fetchImpl = globalThis.fetch && globalThis.
     fingerprintEl.textContent = formatFingerprint(fp);
     submit.textContent = fp ? 'Trust and add' : 'Add';
   }
+  function setAuthMode(next) {
+    authMode = next === 'token' ? 'token' : 'code';
+    fields.code.hidden = authMode !== 'code';
+    fields.token.hidden = authMode !== 'token';
+    for (const b of modeBtns) {
+      b.setAttribute('aria-pressed', String(b.getAttribute('data-mode') === authMode));
+    }
+    errorEl.hidden = true;
+    setPending('');
+  }
+  for (const b of modeBtns) {
+    b.addEventListener('click', () => setAuthMode(b.getAttribute('data-mode')));
+  }
   fields.url.addEventListener('input', () => setPending(''));
+  fields.code.addEventListener('input', () => setPending(''));
   fields.token.addEventListener('input', () => setPending(''));
   function onKeydown(ev) {
     if (ev.key === 'Escape') { ev.stopPropagation(); ev.preventDefault(); close(); }
@@ -226,6 +268,7 @@ export function mount(root, { fetch: fetchImpl = globalThis.fetch && globalThis.
     isOpen = false;
     root.hidden = true;
     window.removeEventListener('keydown', onKeydown, true);
+    fields.code.value = '';
     fields.token.value = '';
     setPending('');
     if (onClose) onClose();
@@ -268,7 +311,14 @@ export function mount(root, { fetch: fetchImpl = globalThis.fetch && globalThis.
     if (submit.disabled) return;
     errorEl.hidden = true;
     warningEl.hidden = true;
-    const v = validateServerForm({ url: fields.url.value, token: fields.token.value, name: fields.name.value, fingerprint: pending });
+    const v = validateServerForm({
+      url: fields.url.value,
+      mode: authMode,
+      code: fields.code.value,
+      token: fields.token.value,
+      name: fields.name.value,
+      fingerprint: pending,
+    });
     if (!v.ok) {
       errorEl.textContent = v.error;
       errorEl.hidden = false;
@@ -295,7 +345,8 @@ export function mount(root, { fetch: fetchImpl = globalThis.fetch && globalThis.
       errorEl.hidden = false;
       return;
     }
-    // The token is gone from the page as soon as the server has it.
+    // The code or token is gone from the page as soon as the server has it.
+    fields.code.value = '';
     fields.token.value = '';
     fields.url.value = '';
     fields.name.value = '';

@@ -118,6 +118,12 @@ for (const [name, t, want] of [
   ['a creating avd offers nothing', { ...base, id: 'avd:a', state: 'creating' }, []],
   ['an unavailable avd offers nothing', { ...base, id: 'avd:a', available: false }, []],
   ['an adb serial offers nothing', { ...base, id: 'emulator-5554' }, []],
+  ['a running peer avd offers save and shutdown without delete', { ...base, id: 'macbook/avd:a', server: 'macbook' }, ['save', 'shutdown']],
+  ['a stopped peer avd offers nothing (no reset or delete)', { ...base, id: 'macbook/avd:a', server: 'macbook', bootsOnOpen: true }, []],
+  ['a running peer simulator offers shutdown only', { kind: 'simulator', label: 'iPhone', id: 'macbook/sim:U', server: 'macbook' }, ['shutdown']],
+  ['a stopped peer simulator offers nothing (no delete)', { kind: 'simulator', label: 'iPhone', id: 'macbook/sim:U', server: 'macbook', bootsOnOpen: true }, []],
+  ['a running peer apksim offers shutdown only', { ...base, id: 'macbook/apksim:p', server: 'macbook' }, ['shutdown']],
+  ['an unavailable peer avd offers nothing', { ...base, id: 'macbook/avd:a', server: 'macbook', available: false, reason: 'serverDown' }, []],
   ['synthetic offers nothing', { ...base, id: 'synthetic', kind: 'synthetic' }, []],
   ['a physical iPhone offers nothing', { ...base, id: 'ios:U' }, []],
 ]) {

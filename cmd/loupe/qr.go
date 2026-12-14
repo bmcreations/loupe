@@ -2,6 +2,8 @@ package main
 
 import (
 	"crypto/tls"
+	"crypto/x509"
+	"net"
 	"net/url"
 	"strings"
 
@@ -16,15 +18,19 @@ import (
 // and the banner then prints no code rather than a wrong one.
 func phoneURL(cert *tls.Certificate, useTLS bool, addr, token string, advertised []string) string {
 	port := addr
-	if i := strings.LastIndex(addr, ":"); i >= 0 {
+	if _, p, err := net.SplitHostPort(addr); err == nil {
+		port = p
+	} else if i := strings.LastIndex(addr, ":"); i >= 0 {
 		port = addr[i+1:]
 	}
 	var u string
 	switch {
-	case useTLS && cert != nil && cert.Leaf != nil && len(cert.Leaf.DNSNames) > 0:
-		u = "https://" + cert.Leaf.DNSNames[0] + ":" + port + "/"
 	case useTLS:
-		return ""
+		host := certReachableHost(cert)
+		if host == "" {
+			return ""
+		}
+		u = "https://" + net.JoinHostPort(host, port) + "/"
 	default:
 		for _, a := range advertised {
 			if !strings.Contains(a, "://localhost:") {
@@ -40,6 +46,49 @@ func phoneURL(cert *tls.Certificate, useTLS bool, addr, token string, advertised
 		u += "?token=" + url.QueryEscape(token)
 	}
 	return u
+}
+
+// certReachableHost picks the first reachable host from cert's leaf SANs: the
+// first non-loopback, non-wildcard DNSName, falling back to the first
+// non-loopback, non-unspecified IPAddress. It parses cert.Certificate[0] if
+// cert.Leaf is nil.
+func certReachableHost(cert *tls.Certificate) string {
+	if cert == nil {
+		return ""
+	}
+	leaf := cert.Leaf
+	if leaf == nil && len(cert.Certificate) > 0 {
+		parsed, err := x509.ParseCertificate(cert.Certificate[0])
+		if err != nil {
+			return ""
+		}
+		leaf = parsed
+	}
+	if leaf == nil {
+		return ""
+	}
+	for _, name := range leaf.DNSNames {
+		if isReachableDNSName(name) {
+			return name
+		}
+	}
+	for _, ip := range leaf.IPAddresses {
+		if ip != nil && !ip.IsLoopback() && !ip.IsUnspecified() {
+			return ip.String()
+		}
+	}
+	return ""
+}
+
+func isReachableDNSName(name string) bool {
+	if name == "" || strings.HasPrefix(name, "*.") {
+		return false
+	}
+	lower := strings.TrimSuffix(strings.ToLower(name), ".")
+	if lower == "" || lower == "localhost" || strings.HasSuffix(lower, ".localhost") {
+		return false
+	}
+	return true
 }
 
 // bannerQR draws u as a QR code in half blocks, two modules to a line, so a

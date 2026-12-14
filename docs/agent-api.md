@@ -485,7 +485,7 @@ sees them. `"relaunched": true` says a running process was stopped.
 | Status | Meaning |
 |---|---|
 | 400 | `args` or `env` on Android, an arg or env key that fails its check, or `args` or `env` with names in `with`. Checked before arbitration. |
-| 501 | The target cannot launch with them, such as a peer's. |
+| 501 | The target cannot launch with them. |
 
 The trace record adds `args` (the count), `envKeys`, `relaunch` and
 `relaunched`, never an arg or an env value.

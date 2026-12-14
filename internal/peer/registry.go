@@ -5,10 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
+	"os"
 	"slices"
+	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 // How the poller treats a peer that stops answering. They are vars so a test
@@ -21,15 +25,21 @@ var (
 	staleAfter = 10 * time.Second
 	// dropAfter is when a silent peer's rows leave the list.
 	dropAfter = time.Minute
+	// orphanRevokeTimeout bounds cleanup of a newly minted peer session when
+	// Add fails after POST /api/pair succeeded.
+	orphanRevokeTimeout = 3 * time.Second
+	// deleteRevokeTimeout bounds async session revocation after Remove.
+	deleteRevokeTimeout = 2 * time.Second
 )
 
 // Info is a peer as GET /api/servers shows it. It carries no token.
 type Info struct {
-	Name    string
-	URL     string
-	State   string
-	Targets int
-	RTTMs   int64
+	Name       string
+	URL        string
+	State      string
+	Targets    int
+	RTTMs      int64
+	AuthFailed bool
 }
 
 // Rows is one peer's last polled rows. Stale means the peer has stopped
@@ -55,6 +65,7 @@ type Registry struct {
 	probe func(context.Context, Server) error
 
 	mu       sync.Mutex
+	selfID   string
 	peers    map[string]*poller
 	onChange func()
 	ctx      context.Context
@@ -95,6 +106,24 @@ func (r *Registry) SetProbe(f func(context.Context, Server) error) {
 	r.mu.Unlock()
 }
 
+// SetSelfID sets this server's per-process UUID so Add refuses self-peering
+// when a candidate peer returns the same X-Loupe-Server-ID header.
+func (r *Registry) SetSelfID(id string) {
+	r.mu.Lock()
+	r.selfID = id
+	r.mu.Unlock()
+}
+
+// PollNow triggers an immediate asynchronous poll of the named peer.
+func (r *Registry) PollNow(name string) {
+	r.mu.Lock()
+	p, ok := r.peers[name]
+	r.mu.Unlock()
+	if ok {
+		p.kickNow()
+	}
+}
+
 // Server returns the stored server named name, token and pin included, for a
 // stream to dial. It is not for a response body.
 func (r *Registry) Server(name string) (Server, bool) {
@@ -118,6 +147,18 @@ func (r *Registry) Call(ctx context.Context, name, method, path string, header h
 		return nil, ErrServerDown
 	}
 	return p.client.Call(ctx, method, path, header, body)
+}
+
+// DoStream sends one streaming request to the named peer through its pinned,
+// bearer client with no client-wide timeout (strictly bounded by ctx).
+func (r *Registry) DoStream(ctx context.Context, name, method, path string, header http.Header, body io.Reader, contentLength int64) (*http.Response, error) {
+	r.mu.Lock()
+	p, ok := r.peers[name]
+	r.mu.Unlock()
+	if !ok {
+		return nil, ErrServerDown
+	}
+	return p.client.DoStream(ctx, method, path, header, body, contentLength)
 }
 
 // Start begins polling every stored peer, and any added later, until ctx ends.
@@ -221,8 +262,10 @@ func (r *Registry) Add(ctx context.Context, s Server) (Server, error) {
 		return s, &InvalidError{err.Error()}
 	}
 	s.URL = url
-	if s.Token == "" {
-		return s, &InvalidError{"a server needs a token"}
+	hasToken := strings.TrimSpace(s.Token) != ""
+	hasCode := strings.TrimSpace(s.Code) != ""
+	if hasToken == hasCode {
+		return s, &InvalidError{"provide either token or code, not both"}
 	}
 	derived := s.Name == ""
 	if derived {
@@ -233,6 +276,7 @@ func (r *Registry) Add(ctx context.Context, s Server) (Server, error) {
 	}
 	r.mu.Lock()
 	_, taken := r.peers[s.Name]
+	selfID := r.selfID
 	r.mu.Unlock()
 	if taken {
 		return s, &NameTakenError{s.Name}
@@ -258,14 +302,43 @@ func (r *Registry) Add(ctx context.Context, s Server) (Server, error) {
 		return s, &ConfirmFingerprintError{Fingerprint: presented, Changed: true}
 	default:
 		// The dial below requires exactly this certificate, so one swapped
-		// in after the probe fails the handshake before the token is sent.
+		// in after the probe fails the handshake before the code or token is sent.
 		s.Pin = confirmed
 	}
 	c := NewClient(s)
 	defer c.Close()
-	rows, err := c.Targets(ctx)
+
+	mintedSession := ""
+	if hasCode {
+		label := defaultPairLabel(s.Label)
+		sid, tok, perr := c.Pair(ctx, s.Code, label)
+		if perr != nil {
+			return s, perr
+		}
+		s.Token = tok
+		s.SessionID = sid
+		c.srv.Token = tok
+		mintedSession = sid
+	}
+	revokeOrphan := func() {
+		if mintedSession == "" {
+			return
+		}
+		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), orphanRevokeTimeout)
+		defer cancel()
+		_ = c.RevokeSession(rctx, mintedSession)
+	}
+
+	began := time.Now()
+	rows, peerServerID, err := c.TargetsWithID(ctx)
 	if err != nil {
+		revokeOrphan()
 		return s, err
+	}
+	rtt := time.Since(began)
+	if selfID != "" && peerServerID != "" && peerServerID == selfID {
+		revokeOrphan()
+		return s, &InvalidError{"cannot add this server as its own peer"}
 	}
 
 	r.mu.Lock()
@@ -275,36 +348,69 @@ func (r *Registry) Add(ctx context.Context, s Server) (Server, error) {
 		if perr := probe(ctx, s); perr != nil {
 			var up *UnsupportedProtocolError
 			if errors.As(perr, &up) {
+				revokeOrphan()
 				return s, perr
 			}
 			s.Warning = "streaming may not work: " + perr.Error()
 		}
 	}
 
+	// Never persist or retain transient pairing inputs.
+	s.Code = ""
+	s.Label = ""
+
 	r.mu.Lock()
 	if _, taken := r.peers[s.Name]; taken {
 		r.mu.Unlock()
+		revokeOrphan()
 		return s, &NameTakenError{s.Name}
 	}
 	p := newPoller(r, s)
-	p.record(rows, true, 0)
+	p.record(rows, true, rtt)
 	r.peers[s.Name] = p
 	err = r.saveLocked()
 	if err != nil {
 		delete(r.peers, s.Name)
 		r.mu.Unlock()
+		revokeOrphan()
 		return s, err
 	}
 	if r.ctx != nil {
 		p.start(r.ctx)
 	}
 	r.mu.Unlock()
-	r.trace(map[string]any{"kind": "peer", "server": s.Name, "url": s.URL, "state": "added", "pinned": s.Pin != ""})
+	r.trace(map[string]any{"kind": "peer", "server": s.Name, "url": s.URL, "state": "added", "pinned": s.Pin != "", "paired": mintedSession != ""})
 	r.changed()
 	return s, nil
 }
 
+func defaultPairLabel(label string) string {
+	label = strings.TrimSpace(label)
+	if label == "" {
+		if h, err := os.Hostname(); err == nil && strings.TrimSpace(h) != "" {
+			label = "loupe hub (" + strings.TrimSpace(h) + ")"
+		} else {
+			label = "loupe hub"
+		}
+	}
+	if len(label) <= 64 {
+		return label
+	}
+	n := 0
+	for i, r := range label {
+		rl := utf8.RuneLen(r)
+		if i+rl > 64 {
+			break
+		}
+		n = i + rl
+	}
+	return label[:n]
+}
+
 // Remove drops a server and its rows. It reports whether there was one.
+// If the peer was added via a pairing code (SessionID set), it fires a
+// best-effort asynchronous DELETE /api/sessions/<sessionId> after removing
+// the peer from memory and servers.json.
 func (r *Registry) Remove(name string) (bool, error) {
 	r.mu.Lock()
 	p, ok := r.peers[name]
@@ -316,6 +422,16 @@ func (r *Registry) Remove(name string) (bool, error) {
 	err := r.saveLocked()
 	r.mu.Unlock()
 	p.stop()
+	if p.srv.SessionID != "" {
+		srv := p.srv
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), deleteRevokeTimeout)
+			defer cancel()
+			c := NewClient(srv)
+			defer c.Close()
+			_ = c.RevokeSession(ctx, srv.SessionID)
+		}()
+	}
 	r.trace(map[string]any{"kind": "peer", "server": name, "url": p.srv.URL, "state": "removed"})
 	r.changed()
 	return true, err
@@ -360,18 +476,27 @@ type poller struct {
 	reg    *Registry
 	srv    Server
 	client *Client
+	kick   chan struct{}
 
-	mu     sync.Mutex
-	rowsAt time.Time
-	last   []json.RawMessage
-	up     bool
-	rtt    time.Duration
-	cancel context.CancelFunc
-	done   chan struct{}
+	mu         sync.Mutex
+	rowsAt     time.Time
+	last       []json.RawMessage
+	up         bool
+	authFailed bool
+	rtt        time.Duration
+	cancel     context.CancelFunc
+	done       chan struct{}
 }
 
 func newPoller(r *Registry, s Server) *poller {
-	return &poller{reg: r, srv: s, client: NewClient(s)}
+	return &poller{reg: r, srv: s, client: NewClient(s), kick: make(chan struct{}, 1)}
+}
+
+func (p *poller) kickNow() {
+	select {
+	case p.kick <- struct{}{}:
+	default:
+	}
 }
 
 func (p *poller) start(ctx context.Context) {
@@ -405,6 +530,7 @@ func (p *poller) run(ctx context.Context, done chan struct{}) {
 		select {
 		case <-ctx.Done():
 			return
+		case <-p.kick:
 		case <-t.C:
 		}
 	}
@@ -416,19 +542,29 @@ func (p *poller) poll(ctx context.Context) {
 	if ctx.Err() != nil {
 		return
 	}
+	var se *StatusError
+	isAuthErr := errors.As(err, &se) && se.Status == http.StatusUnauthorized
 	p.mu.Lock()
 	was := p.up
 	if err == nil {
 		p.record(rows, true, time.Since(began))
+		p.authFailed = false
 	} else {
 		p.up = false
+		if isAuthErr {
+			p.authFailed = true
+		}
 	}
 	p.mu.Unlock()
 	if err == nil && !was {
 		p.reg.trace(map[string]any{"kind": "peer", "server": p.srv.Name, "url": p.srv.URL, "state": "up"})
 	}
 	if err != nil && was {
-		p.reg.trace(map[string]any{"kind": "peer", "server": p.srv.Name, "url": p.srv.URL, "state": "down", "error": err.Error()})
+		rec := map[string]any{"kind": "peer", "server": p.srv.Name, "url": p.srv.URL, "state": "down", "error": err.Error()}
+		if isAuthErr {
+			rec["authFailed"] = true
+		}
+		p.reg.trace(rec)
 	}
 	p.reg.changed()
 }
@@ -445,7 +581,7 @@ func (p *poller) info() Info {
 	if p.up {
 		state = "up"
 	}
-	return Info{Name: p.srv.Name, URL: p.srv.URL, State: state, Targets: p.count(), RTTMs: p.rtt.Milliseconds()}
+	return Info{Name: p.srv.Name, URL: p.srv.URL, State: state, Targets: p.count(), RTTMs: p.rtt.Milliseconds(), AuthFailed: p.authFailed}
 }
 
 // rows is what the peer last said, aged: unchanged for staleAfter, then

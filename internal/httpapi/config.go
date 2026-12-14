@@ -127,6 +127,7 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 		if s.hostModel != nil {
 			resp.HostModel = s.hostModel()
 		}
+		w.Header().Set(HeaderServerID, s.ServerID())
 		writeJSON(w, http.StatusOK, resp)
 	case http.MethodPut:
 		s.cfg.put(w, r)

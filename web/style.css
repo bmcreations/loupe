@@ -2196,6 +2196,25 @@ html.multi .pane .overlay .card { max-width: 100%; }
   font-size: var(--text-callout); line-height: var(--leading-callout); letter-spacing: var(--tracking-callout); /* 16px or more, or iOS zooms the page on focus */
 }
 .switchInput::placeholder { color: var(--label-secondary); }
+.switchInput[hidden] { display: none; }
+.serverAuthMode {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 2px;
+  padding: 2px;
+  border-radius: 9px;
+  background: var(--background-tertiary);
+}
+.serverAuthBtn {
+  border: none;
+  border-radius: 7px;
+  padding: 6px 0;
+  background: transparent;
+  color: var(--label-primary);
+  font-size: var(--text-footnote); line-height: var(--leading-footnote); letter-spacing: var(--tracking-footnote);
+  font-weight: 500;
+}
+.serverAuthBtn[aria-pressed="true"] { background: var(--background-secondary); font-weight: 600; }
 .switchError { margin: 0; padding: 0 16px; color: var(--status-danger); font-size: var(--text-footnote); line-height: var(--leading-footnote); letter-spacing: var(--tracking-footnote); }
 .switchError[hidden] { display: none; }
 .serverWarning { margin: 0; padding: 0 16px; color: var(--status-warning); font-size: var(--text-footnote); line-height: var(--leading-footnote); letter-spacing: var(--tracking-footnote); }
