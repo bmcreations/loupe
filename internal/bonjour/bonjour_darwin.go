@@ -37,7 +37,7 @@ func startPlatform(ctx context.Context, opts Options) (*Registration, error) {
 	}
 
 	rctx, cancel := context.WithCancel(ctx)
-	cmd, err := spawnDNSSD(args)
+	proc, err := spawnDNSSD(args)
 	if err != nil {
 		cancel()
 		return nil, err
@@ -51,14 +51,15 @@ func startPlatform(ctx context.Context, opts Options) (*Registration, error) {
 			waitCh := make(chan error, 1)
 			go func(c *exec.Cmd) {
 				waitCh <- c.Wait()
-			}(cmd)
+			}(proc.cmd)
 
 			select {
 			case <-rctx.Done():
-				terminateProcess(cmd, waitCh)
+				terminateProcess(proc, waitCh)
 				trace(map[string]any{"kind": "bonjour", "state": "stopped"})
 				return
 			case werr := <-waitCh:
+				proc.closePipe()
 				if rctx.Err() != nil {
 					trace(map[string]any{"kind": "bonjour", "state": "stopped"})
 					return
@@ -70,19 +71,22 @@ func startPlatform(ctx context.Context, opts Options) (*Registration, error) {
 				trace(rec)
 			}
 
-			select {
-			case <-rctx.Done():
-				return
-			case <-time.After(restartDelay):
-			}
+			for {
+				select {
+				case <-rctx.Done():
+					return
+				case <-time.After(restartDelay):
+				}
 
-			next, err := spawnDNSSD(args)
-			if err != nil {
-				trace(map[string]any{"kind": "bonjour", "state": "error", "error": err.Error()})
-				continue
+				next, err := spawnDNSSD(args)
+				if err != nil {
+					trace(map[string]any{"kind": "bonjour", "state": "error", "error": err.Error()})
+					continue
+				}
+				proc = next
+				trace(map[string]any{"kind": "bonjour", "state": "restarted", "port": opts.Port})
+				break
 			}
-			cmd = next
-			trace(map[string]any{"kind": "bonjour", "state": "restarted", "port": opts.Port})
 		}
 	}()
 
@@ -98,21 +102,102 @@ func startPlatform(ctx context.Context, opts Options) (*Registration, error) {
 	}, nil
 }
 
-func spawnDNSSD(args []string) (*exec.Cmd, error) {
-	cmd := exec.Command(dnsSDBinary, args...)
-	if err := cmd.Start(); err != nil {
-		return nil, err
-	}
-	return cmd, nil
+// parentWatchScript runs dns-sd under a lightweight POSIX shell supervisor that
+// monitors fd 3 (the read end of a pipe whose write end is held exclusively by
+// loupe). If loupe exits suddenly (e.g. SIGKILL or crash), the kernel closes
+// the write end, fd 3 hits EOF, and the watcher sends SIGTERM (and SIGKILL
+// after a brief grace) to dns-sd so no orphan advertisement survives.
+const parentWatchScript = `
+stopped=0
+child=""
+watcher=""
+on_term() {
+	stopped=1
+	[ -n "$child" ] && kill -TERM "$child" 2>/dev/null
+}
+trap on_term TERM INT
+[ "$stopped" -ne 0 ] && exit 0
+"$@" </dev/null 3<&- &
+child=$!
+if [ "$stopped" -ne 0 ]; then
+	kill -TERM "$child" 2>/dev/null
+fi
+(
+	trap - TERM INT
+	while IFS= read -r _; do :; done <&3
+	exec 3<&-
+	kill -TERM "$child" 2>/dev/null
+	i=0
+	while [ "$i" -lt 20 ]; do
+		kill -0 "$child" 2>/dev/null || exit 0
+		sleep 0.1
+		i=$((i + 1))
+	done
+	kill -KILL "$child" 2>/dev/null
+) &
+watcher=$!
+exec 3<&-
+status=0
+while :; do
+	wait "$child"
+	status=$?
+	kill -0 "$child" 2>/dev/null || break
+done
+child=""
+kill -TERM "$watcher" 2>/dev/null
+wait "$watcher" 2>/dev/null
+exit "$status"
+`
+
+type dnsSDProcess struct {
+	cmd       *exec.Cmd
+	lifeWrite *os.File
+	closeOnce sync.Once
 }
 
-func terminateProcess(cmd *exec.Cmd, waitCh <-chan error) {
-	if cmd == nil || cmd.Process == nil {
+func (p *dnsSDProcess) closePipe() {
+	if p == nil {
 		return
 	}
-	err := cmd.Process.Signal(syscall.SIGTERM)
+	p.closeOnce.Do(func() {
+		if p.lifeWrite != nil {
+			_ = p.lifeWrite.Close()
+		}
+	})
+}
+
+func spawnDNSSD(args []string) (*dnsSDProcess, error) {
+	bin, err := exec.LookPath(dnsSDBinary)
+	if err != nil {
+		return nil, err
+	}
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		return nil, err
+	}
+	shArgs := make([]string, 0, len(args)+4)
+	shArgs = append(shArgs, "-c", parentWatchScript, "--", bin)
+	shArgs = append(shArgs, args...)
+	cmd := exec.Command("/bin/sh", shArgs...)
+	cmd.ExtraFiles = []*os.File{pr}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		_ = pr.Close()
+		_ = pw.Close()
+		return nil, err
+	}
+	_ = pr.Close()
+	return &dnsSDProcess{cmd: cmd, lifeWrite: pw}, nil
+}
+
+func terminateProcess(proc *dnsSDProcess, waitCh <-chan error) {
+	if proc == nil || proc.cmd == nil || proc.cmd.Process == nil {
+		return
+	}
+	defer proc.closePipe()
+	err := proc.cmd.Process.Signal(syscall.SIGTERM)
 	if err != nil && !errors.Is(err, os.ErrProcessDone) {
-		_ = cmd.Process.Kill()
+		_ = syscall.Kill(-proc.cmd.Process.Pid, syscall.SIGKILL)
 	}
 	timer := time.NewTimer(stopGrace)
 	defer timer.Stop()
@@ -120,7 +205,7 @@ func terminateProcess(cmd *exec.Cmd, waitCh <-chan error) {
 	case <-waitCh:
 		return
 	case <-timer.C:
-		_ = cmd.Process.Kill()
+		_ = syscall.Kill(-proc.cmd.Process.Pid, syscall.SIGKILL)
 		<-waitCh
 	}
 }

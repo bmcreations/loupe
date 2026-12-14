@@ -23,6 +23,7 @@ import (
 	"github.com/bmcreations/loupe/internal/pairing"
 	"github.com/bmcreations/loupe/internal/peer"
 	"github.com/bmcreations/loupe/internal/target"
+	"github.com/bmcreations/loupe/internal/target/android"
 )
 
 // pairingOwnerServer builds an owner Server with real pairing sessions enabled.
@@ -248,13 +249,35 @@ func TestAddServerRejectsSelfPeer(t *testing.T) {
 	}
 }
 
+// peerLifeTarget wraps lifeTarget with an atomic boots flag so background peer
+// polling (GET /api/targets calling BootsOnOpen) cannot race with Boot.
+type peerLifeTarget struct {
+	*lifeTarget
+	boots   atomic.Bool
+	bootUpF bool
+}
+
+func (p *peerLifeTarget) BootsOnOpen() bool { return p.boots.Load() }
+
+func (p *peerLifeTarget) Boot(ctx context.Context) error {
+	if p.bootUpF {
+		p.boots.Store(false)
+	}
+	return p.lifeTarget.Boot(ctx)
+}
+
+func (p *peerLifeTarget) BootStatus(context.Context) target.BootStatus {
+	return target.BootStatus{State: android.BootStateBooting, ProcessAlive: true, PID: 42}
+}
+
 func TestPeerBootShutdownAndDestructiveGuards(t *testing.T) {
 	// Stand up an owner with a running AVD, a stopped simulator, and a claim book.
 	ownerMgr := NewManager(target.Options{})
-	avd := &lifeTarget{describingTarget: describingTarget{id: "avd:Pixel"}}
-	sim := &lifeTarget{describingTarget: describingTarget{id: "sim:UDID-1"}, boots: true, bootUp: true}
-	ownerMgr.Register(stuckBootTarget{avd})
-	ownerMgr.Register(stuckBootTarget{sim})
+	avd := &peerLifeTarget{lifeTarget: &lifeTarget{describingTarget: describingTarget{id: "avd:Pixel"}}}
+	sim := &peerLifeTarget{lifeTarget: &lifeTarget{describingTarget: describingTarget{id: "sim:UDID-1"}}, bootUpF: true}
+	sim.boots.Store(true)
+	ownerMgr.Register(avd)
+	ownerMgr.Register(sim)
 	t.Cleanup(ownerMgr.Shutdown)
 	owner := NewServer(ownerMgr, fstest.MapFS{}, nil)
 	owner.SetToken("tok")
@@ -310,8 +333,18 @@ func TestPeerBootShutdownAndDestructiveGuards(t *testing.T) {
 	if w.Code != http.StatusAccepted {
 		t.Fatalf("boot wait=0 = %d %s, want 202", w.Code, w.Body)
 	}
+	select {
+	case <-sim.bootEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("background boot worker did not enter Boot")
+	}
 	close(sim.holdBoot)
+	eventually(t, "background boot worker finished", func() bool {
+		_, running := owner.bgBoots.Load("sim:UDID-1")
+		return !running
+	})
 	sim.holdBoot = nil
+	sim.bootEntered = nil
 
 	// Sync POST /api/devices/boot returns 200 with hub id and server rewritten.
 	w = h.do(http.MethodPost, "/api/devices/boot?target=mb/sim:UDID-1", "")
@@ -378,7 +411,7 @@ func TestPeerBootShutdownAndDestructiveGuards(t *testing.T) {
 	}
 
 	// Owner shutdown failure lifts hub reopen guard (ClearEnded).
-	avd.boots = false
+	avd.boots.Store(false)
 	avd.stopErr = errors.New("stop boom")
 	h.mgr.ClearShutDown("mb/avd:Pixel")
 	w = h.do(http.MethodPost, "/api/devices/shutdown?target=mb/avd:Pixel", "")
@@ -521,6 +554,57 @@ func TestPeerInstallStreamingLargeBodyAndUninstall(t *testing.T) {
 	_ = json.Unmarshal(dw.Body.Bytes(), &ur)
 	if ur.Target != "mb/avd:P" || ur.Package != "com.example.app" || !ur.OK {
 		t.Fatalf("uninstall response = %+v", ur)
+	}
+}
+
+func TestPeerInstallUnknownLengthOverflowReturns413(t *testing.T) {
+	origLimit := maxInstallBytes
+	maxInstallBytes = 64 << 10 // 64 KiB for fast streaming overflow test
+	t.Cleanup(func() { maxInstallBytes = origLimit })
+
+	ownerMux := http.NewServeMux()
+	ownerMux.HandleFunc("/api/targets", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `[{"id":"avd:P","kind":"emulator","label":"P","available":true}]`)
+	})
+	ownerMux.HandleFunc("/api/install", func(w http.ResponseWriter, r *http.Request) {
+		n, err := io.Copy(io.Discard, r.Body)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		writeJSON(w, http.StatusOK, InstallResponse{
+			Target: r.URL.Query().Get("target"),
+			OK:     true,
+			Bytes:  n,
+		})
+	})
+	ts := startTLS(t, "", testCert(t), ownerMux)
+	h := newHub(t)
+	if w := h.add(t, "mb", ts.URL, "tok"); w.Code != http.StatusCreated {
+		t.Fatalf("add = %d %s", w.Code, w.Body)
+	}
+
+	// Unknown-length (ContentLength == -1) stream exceeding maxInstallBytes must
+	// surface *http.MaxBytesError through peer.Client.DoStream and Server.peerStream
+	// and answer 413 Request Entity Too Large (not 502 serverDown).
+	overSize := maxInstallBytes + 32<<10
+	req := httptest.NewRequest(http.MethodPost, "/api/install?target=mb/avd:P", io.LimitReader(zeroReader{}, overSize))
+	req.ContentLength = -1
+	req.Header.Set("Content-Type", "application/octet-stream")
+	w := httptest.NewRecorder()
+	h.h.ServeHTTP(w, req)
+	if w.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("unknown-length overflow = %d %s, want 413", w.Code, w.Body)
+	}
+
+	// Also confirm known-length overflow still returns 413 directly.
+	knownReq := httptest.NewRequest(http.MethodPost, "/api/install?target=mb/avd:P", io.LimitReader(zeroReader{}, overSize))
+	knownReq.ContentLength = overSize
+	knownW := httptest.NewRecorder()
+	h.h.ServeHTTP(knownW, knownReq)
+	if knownW.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("known-length overflow = %d %s, want 413", knownW.Code, knownW.Body)
 	}
 }
 

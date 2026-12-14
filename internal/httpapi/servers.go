@@ -228,10 +228,10 @@ func callPeer(ctx context.Context, reg *peer.Registry, server string, req target
 	rep, err := reg.Call(ctx, server, req.Method, req.Path, req.Header, req.Body)
 	if err != nil {
 		if errors.Is(err, peer.ErrCertChanged) {
-			return nil, fmt.Errorf("%w: %v", target.ErrPeerCertChanged, err)
+			return nil, fmt.Errorf("%w: %w", target.ErrPeerCertChanged, err)
 		}
 		if errors.Is(err, peer.ErrServerDown) {
-			return nil, fmt.Errorf("%w: %v", target.ErrPeerDown, err)
+			return nil, fmt.Errorf("%w: %w", target.ErrPeerDown, err)
 		}
 		return nil, err
 	}
@@ -328,10 +328,10 @@ func (s *Server) peerStream(ctx context.Context, pt *target.PeerTarget, method, 
 	resp, err := s.peers.DoStream(ctx, pt.Server(), method, path, header, body, contentLength)
 	if err != nil {
 		if errors.Is(err, peer.ErrCertChanged) {
-			return nil, fmt.Errorf("%w: %v", target.ErrPeerCertChanged, err)
+			return nil, fmt.Errorf("%w: %w", target.ErrPeerCertChanged, err)
 		}
 		if errors.Is(err, peer.ErrServerDown) {
-			return nil, fmt.Errorf("%w: %v", target.ErrPeerDown, err)
+			return nil, fmt.Errorf("%w: %w", target.ErrPeerDown, err)
 		}
 		return nil, err
 	}

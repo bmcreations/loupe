@@ -26,7 +26,7 @@ func phoneURL(cert *tls.Certificate, useTLS bool, addr, token string, advertised
 	var u string
 	switch {
 	case useTLS:
-		host := certReachableHost(cert)
+		host := certReachableHost(cert, advertised)
 		if host == "" {
 			return ""
 		}
@@ -50,9 +50,9 @@ func phoneURL(cert *tls.Certificate, useTLS bool, addr, token string, advertised
 
 // certReachableHost picks the first reachable host from cert's leaf SANs: the
 // first non-loopback, non-wildcard DNSName, falling back to the first
-// non-loopback, non-unspecified IPAddress. It parses cert.Certificate[0] if
-// cert.Leaf is nil.
-func certReachableHost(cert *tls.Certificate) string {
+// currently advertised non-loopback, non-unspecified IP covered by
+// leaf.IPAddresses. It parses cert.Certificate[0] if cert.Leaf is nil.
+func certReachableHost(cert *tls.Certificate, advertised []string) string {
 	if cert == nil {
 		return ""
 	}
@@ -72,9 +72,19 @@ func certReachableHost(cert *tls.Certificate) string {
 			return name
 		}
 	}
-	for _, ip := range leaf.IPAddresses {
-		if ip != nil && !ip.IsLoopback() && !ip.IsUnspecified() {
-			return ip.String()
+	for _, raw := range advertised {
+		parsed, err := url.Parse(raw)
+		if err != nil {
+			continue
+		}
+		ip := net.ParseIP(parsed.Hostname())
+		if ip == nil || ip.IsLoopback() || ip.IsUnspecified() {
+			continue
+		}
+		for _, sanIP := range leaf.IPAddresses {
+			if sanIP != nil && sanIP.Equal(ip) {
+				return ip.String()
+			}
 		}
 	}
 	return ""

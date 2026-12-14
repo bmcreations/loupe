@@ -128,7 +128,7 @@ func (c *Client) DoStream(ctx context.Context, method, path string, header http.
 		if errors.Is(err, ErrCertChanged) {
 			return nil, err
 		}
-		return nil, fmt.Errorf("%w: %v", ErrServerDown, err)
+		return nil, fmt.Errorf("%w: %w", ErrServerDown, err)
 	}
 	return resp, nil
 }
@@ -226,7 +226,7 @@ func (c *Client) send(hc *http.Client, ctx context.Context, method, path string,
 		if errors.Is(err, ErrCertChanged) {
 			return nil, err
 		}
-		return nil, fmt.Errorf("%w: %v", ErrServerDown, err)
+		return nil, fmt.Errorf("%w: %w", ErrServerDown, err)
 	}
 	defer resp.Body.Close()
 	limit := int64(8 << 20)
