@@ -744,6 +744,9 @@ func (s *Server) handleInput(w http.ResponseWriter, r *http.Request) {
 	var redaction *textRedaction
 	// extra is added to this action's trace record.
 	var extra map[string]any
+	// launchOK is InputResponse.OK; only a peer launch whose owner explicitly
+	// answered {"ok":false} clears it.
+	launchOK := true
 	// launchPID is a launch's app process ID, 0 where the target cannot tell.
 	var launchPID int
 	// relaunched is a launch that stopped a running process.
@@ -933,12 +936,25 @@ func (s *Server) handleInput(w http.ResponseWriter, r *http.Request) {
 			if err == nil && status != http.StatusOK {
 				err = &target.PeerError{Status: status, Body: rawOut, RetryAfter: retry}
 			}
-			var ir InputResponse
 			if err == nil {
-				_ = json.Unmarshal(rawOut, &ir)
-				launchPID = ir.PID
-				relaunched = ir.Relaunched
-				launchedWith = ir.With
+				var ir struct {
+					OK         *bool                      `json:"ok"`
+					PID        int                        `json:"pid"`
+					Relaunched bool                       `json:"relaunched"`
+					With       []target.LaunchedExtension `json:"with"`
+				}
+				if uerr := json.Unmarshal(rawOut, &ir); uerr != nil {
+					err = fmt.Errorf("%s answered /api/input with invalid launch response: %w", pt.Server(), uerr)
+				} else if ir.OK == nil {
+					err = fmt.Errorf("%s answered /api/input without ok", pt.Server())
+				} else if ir.PID < 0 {
+					err = fmt.Errorf("%s answered /api/input with invalid pid %d", pt.Server(), ir.PID)
+				} else {
+					launchOK = *ir.OK
+					launchPID = ir.PID
+					relaunched = ir.Relaunched
+					launchedWith = ir.With
+				}
 			}
 			extra = launchTrace(req.Package, req.Activity, &target.LaunchResult{PID: launchPID}, began)
 			launchOptionsTrace(extra, launchOptions(req), relaunched)
@@ -1062,15 +1078,17 @@ func (s *Server) handleInput(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.traceInputWith(r, t.ID(), req.Action, c, nil, extra)
-	acted = true
-	switch {
-	case req.Action == "tap" || req.Action == "longPress":
-		s.inputs.touchTap(t.ID(), time.Now(), req.X, req.Y)
-	case movesScreen(req.Action):
-		s.inputs.touch(t.ID(), time.Now())
+	if launchOK {
+		acted = true
+		switch {
+		case req.Action == "tap" || req.Action == "longPress":
+			s.inputs.touchTap(t.ID(), time.Now(), req.X, req.Y)
+		case movesScreen(req.Action):
+			s.inputs.touch(t.ID(), time.Now())
+		}
+		s.agentActed(t.ID(), req.Action, c)
 	}
-	s.agentActed(t.ID(), req.Action, c)
-	resp := InputResponse{OK: true, Matched: matched, PID: launchPID, Relaunched: relaunched, With: launchedWith}
+	resp := InputResponse{OK: launchOK, Matched: matched, PID: launchPID, Relaunched: relaunched, With: launchedWith}
 	writeJSON(w, http.StatusOK, resp)
 }
 
