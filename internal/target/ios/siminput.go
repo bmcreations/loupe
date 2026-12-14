@@ -64,6 +64,10 @@ type simInput struct {
 	// the helper: a simulator that may freeze keeps its helper open across
 	// the freeze, so the first input after a thaw needs no new HID client.
 	keepWarm func() bool
+
+	// booted, when set, reports whether the simulator is booted. do asks it
+	// around its wake, which can wait out an idle shutdown.
+	booted func() bool
 }
 
 type simInputProc struct {
@@ -322,8 +326,24 @@ func (p *simInputProc) stop(grace time.Duration) <-chan struct{} {
 // is stopped and nothing is sent. After the command is written, a missing
 // reply, a context that ends, or simcap exiting is a *simInputFailure with
 // sent set, since the action may have happened.
+//
+// A simulator's input is held and woken before in.mu is taken, and stays
+// held through the retry below. An idle shutdown closes this helper under
+// in.mu after its simctl shutdown, so a command that waited for that
+// shutdown while holding in.mu would stall it until the wait gave up.
 func (in *simInput) do(ctx context.Context, budget time.Duration, format string, a ...any) (string, error) {
 	line := fmt.Sprintf(format, a...)
+	if in.mode != "-phone-input" {
+		defer holdOn(in.udid)()
+		was := in.booted != nil && in.booted()
+		if err := wake(ctx, in.udid); err != nil {
+			return "", err
+		}
+		// The wait above may have outlasted a shutdown.
+		if was && !in.booted() {
+			return "", fmt.Errorf("%s shut down while this input waited", in.udid)
+		}
+	}
 	in.mu.Lock()
 	defer in.mu.Unlock()
 	reply, err := in.send(ctx, budget, line)
@@ -371,14 +391,8 @@ func (in *simInput) staleReply(line, reply string, err error) bool {
 }
 
 // send writes line to the helper, starting it first if there is none, and
-// reads the reply. in.mu is held.
+// reads the reply. in.mu is held, and do has already woken the simulator.
 func (in *simInput) send(ctx context.Context, budget time.Duration, line string) (string, error) {
-	if in.mode != "-phone-input" {
-		defer holdOn(in.udid)()
-		if err := wake(ctx, in.udid); err != nil {
-			return "", err
-		}
-	}
 	if in.proc == nil {
 		if in.gone != nil {
 			select {
@@ -685,7 +699,7 @@ func (k iosKey) command() string {
 func (s *Simulator) input() *simInput {
 	s.inputOnce.Do(func() {
 		udid := s.UDID()
-		s.in = &simInput{bin: s.simcap, udid: udid, keepWarm: func() bool { return freezeManaged(udid) }}
+		s.in = &simInput{bin: s.simcap, udid: udid, booted: s.booted.Load, keepWarm: func() bool { return freezeManaged(udid) }}
 	})
 	return s.in
 }

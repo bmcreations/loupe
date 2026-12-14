@@ -350,8 +350,8 @@ func wakeSim(ctx context.Context, udid string) error {
 type stopKey struct{}
 
 // stopWait bounds a use's wait for an idle shutdown, as long as the idle
-// pass gives one.
-const stopWait = 45 * time.Second
+// pass gives one. A var so tests can shorten it.
+var stopWait = 45 * time.Second
 
 // stopping reports whether an idle shutdown, by any server, holds udid's
 // reservation (stopOnce).
