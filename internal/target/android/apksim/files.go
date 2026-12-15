@@ -188,12 +188,7 @@ func (s Store) List() ([]Simulator, error) {
 		if !ok || e.IsDir() || ValidName(name) != nil {
 			continue
 		}
-		data, err := os.ReadFile(filepath.Join(s.ConfigDir, e.Name()))
-		if err != nil {
-			log.Printf("apksim: skipping %s: %v", e.Name(), err)
-			continue
-		}
-		sim, err := parseApksimFile(name, data)
+		sim, err := s.Get(name)
 		if err != nil {
 			log.Printf("apksim: skipping %s: %v", e.Name(), err)
 			continue

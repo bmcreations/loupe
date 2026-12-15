@@ -113,23 +113,6 @@ func TestApksimFilesCheckNeedsSnapshot(t *testing.T) {
 	}
 }
 
-// A helper known to the stream without snapshot in its caps turns video off
-// for the pack instead of skipping the real-frame check.
-func TestApksimRealFrameCheckWithoutSnapshotIsNoVideo(t *testing.T) {
-	f, v, cfg := newApksimVideoTest(t)
-	v.mu.Lock()
-	v.checked, v.encPath, v.capPath = true, f.enc, f.capl
-	v.caps = map[string]bool{"health": true, "remove": true}
-	v.mu.Unlock()
-	v.realFrameCheck(context.Background(), cfg.Dir, cfg.PackDir, shotOf(stillScreen))
-	if why := v.NoVideo(cfg.PackDir); !strings.Contains(why, `"snapshot"`) {
-		t.Errorf("NoVideo = %q, want the missing snapshot capability", why)
-	}
-	if n := f.count("enc.log", "snapshot"); n != 0 {
-		t.Errorf("%d snapshots from a helper without the capability", n)
-	}
-}
-
 func TestApksimFilesCheckCutShortIsNotAResult(t *testing.T) {
 	_, v, _ := newApksimVideoTest(t)
 	ctx, cancel := context.WithCancel(context.Background())

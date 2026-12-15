@@ -193,7 +193,7 @@ func TestForegroundAppBeforeTheEngineIsUp(t *testing.T) {
 	if _, err := a.ForegroundApp(context.Background()); err == nil {
 		t.Fatal("want an error before any launch names the app")
 	}
-	apksimLaunchStateOf(a.proc).send(a.proc.current(), "com.example/.Main")
+	a.proc.launch.send(a.proc.current(), "com.example/.Main")
 	app, err := a.ForegroundApp(context.Background())
 	if err != nil || app.Package != "com.example" || app.Activity != ".Main" {
 		t.Fatalf("app = %+v, err %v; want com.example/.Main", app, err)

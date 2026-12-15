@@ -104,22 +104,16 @@ var ErrNotRunning = errors.New("apksim simulator is not running")
 
 // Health is one line of `loupe-apksim-enc -health`.
 type Health struct {
-	OK              bool   `json:"ok"`
-	State           string `json:"state"`
-	Ring            string `json:"ring"`
-	ProducerPID     int    `json:"producer_pid"`
-	ProducerAlive   bool   `json:"producer_alive"`
-	Frames          uint64 `json:"frames"`
-	LastFrameAgeMS  int64  `json:"last_frame_age_ms"`
-	Width           int    `json:"width"`
-	Height          int    `json:"height"`
-	TexturesCreated uint64 `json:"textures_created"`
-	IgnoredFormat   uint64 `json:"ignored_format"`
-	IgnoredSmall    uint64 `json:"ignored_small"`
-	PartialUpdates  uint64 `json:"partial_updates"`
-	RingsReplaced   uint64 `json:"rings_replaced"`
-	RingAgeMS       int64  `json:"ring_age_ms"`
-	Error           string `json:"error"`
+	State         string `json:"state"`
+	Ring          string `json:"ring"`
+	ProducerPID   int    `json:"producer_pid"`
+	ProducerAlive bool   `json:"producer_alive"`
+	Frames        uint64 `json:"frames"`
+	Width         int    `json:"width"`
+	Height        int    `json:"height"`
+	IgnoredFormat uint64 `json:"ignored_format"`
+	RingsReplaced uint64 `json:"rings_replaced"`
+	Error         string `json:"error"`
 }
 
 // Video holds what every simulator's video shares: where the two helper
@@ -249,17 +243,9 @@ func (v *Video) paths() (enc, capLib string, caps map[string]bool) {
 	return v.encPath, v.capPath, v.caps
 }
 
-// Health runs `-health -ring dir`, with -wait when wait > 0. The helper prints
+// apksimHealth runs `-health -ring dir`, with -wait when wait > 0. The helper prints
 // its JSON line on every exit it has a state for, so a non-zero exit with a
 // line is not an error.
-func (v *Video) Health(ctx context.Context, dir string, wait time.Duration) (Health, error) {
-	enc, _, _ := v.paths()
-	if enc == "" {
-		return Health{}, fmt.Errorf("%w: %v", ErrNoVideo, v.FilesErr())
-	}
-	return apksimHealth(ctx, enc, dir, wait)
-}
-
 func apksimHealth(ctx context.Context, enc, dir string, wait time.Duration) (Health, error) {
 	args := []string{"-health", "-ring", dir}
 	if wait > 0 {
@@ -570,10 +556,9 @@ func apksimMatches(off, total int) bool {
 // unless another try matches, the check ends undecided and the next first
 // frame tries again. When every try compared and none matched, video turns
 // off for the pack, whatever moved on the screen between tries; a ring frame
-// of another size than the screenshot is a miss. The files check requires
-// -snapshot, so a helper without it turns video off here too.
+// of another size than the screenshot is a miss.
 func (v *Video) realFrameCheck(ctx context.Context, dir, packDir string, shot func(context.Context) ([]byte, error)) {
-	enc, _, caps := v.paths()
+	enc, _, _ := v.paths()
 	if enc == "" || packDir == "" || shot == nil {
 		return
 	}
@@ -581,10 +566,6 @@ func (v *Video) realFrameCheck(ctx context.Context, dir, packDir string, shot fu
 	done := v.verified[packDir]
 	v.mu.Unlock()
 	if done || v.NoVideo(packDir) != "" {
-		return
-	}
-	if !caps["snapshot"] {
-		v.MarkNoVideo(packDir, fmt.Sprintf("real frame check: %s -caps lists no %q", enc, "snapshot"))
 		return
 	}
 	differ, last := 0, ""

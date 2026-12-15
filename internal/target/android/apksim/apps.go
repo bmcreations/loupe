@@ -154,7 +154,7 @@ func (a *Target) ForegroundApp(ctx context.Context) (*target.App, error) {
 	case n > 1:
 		return nil, fmt.Errorf("apksim %s runs %d engines (pids %v); which app is on screen is not known", a.name, n, scan.own)
 	}
-	sent := appOf(apksimLaunchStateOf(a.proc).lastSent(run))
+	sent := appOf(a.proc.launch.lastSent(run))
 	// Before the engine accepts, an adb launch holds the control turn, so
 	// asking would wait behind it.
 	if a.proc.engineUp(run).IsZero() {

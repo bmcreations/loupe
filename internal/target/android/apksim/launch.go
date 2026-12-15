@@ -79,19 +79,6 @@ func (st *apksimLaunchState) lastSent(run *apksimRun) string {
 	return st.sent
 }
 
-// apksimLaunchStates holds an apksimLaunchState per *Process. It is
-// keyed by the process and not kept on the Target because a scan can build a
-// second Target for a simulator, and both share the process.
-var apksimLaunchStates sync.Map
-
-func apksimLaunchStateOf(p *Process) *apksimLaunchState {
-	if st, ok := apksimLaunchStates.Load(p); ok {
-		return st.(*apksimLaunchState)
-	}
-	st, _ := apksimLaunchStates.LoadOrStore(p, &apksimLaunchState{turn: make(chan struct{}, 1)})
-	return st.(*apksimLaunchState)
-}
-
 func (st *apksimLaunchState) lostRun() *apksimRun {
 	st.mu.Lock()
 	defer st.mu.Unlock()
@@ -149,7 +136,7 @@ func (a *Target) Launch(ctx context.Context, app, activity string) (*target.Laun
 		return nil, err
 	}
 	defer a.begin()()
-	st := apksimLaunchStateOf(a.proc)
+	st := &a.proc.launch
 	select {
 	case st.turn <- struct{}{}:
 	case <-ctx.Done():
@@ -212,7 +199,7 @@ func (a *Target) launchOverControl(ctx context.Context, run *apksimRun, pid int,
 		case <-time.After(apksimLaunchPoll):
 		}
 	}
-	undo := apksimLaunchStateOf(a.proc).send(run, component)
+	undo := a.proc.launch.send(run, component)
 	out, err := ctl.Do(ctx, "am start -n "+component)
 	var reply *ReplyError
 	if errors.As(err, &reply) {

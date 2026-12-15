@@ -244,7 +244,7 @@ func TestApksimRefusedADBLaunchKeepsTheLastApp(t *testing.T) {
 	a, _ := newTestAPKSim(t, okAll)
 	withFakeADB(t, a, "Starting: Intent { cmp=com.example/.Nope }\nError type 3\nError: Activity class {com.example/com.example.Nope} does not exist.\n", 0)
 	apksimEngineTable(t, a, func() ([]int, error) { return nil, nil })
-	st := apksimLaunchStateOf(a.proc)
+	st := &a.proc.launch
 	run := a.proc.current()
 	st.send(run, "com.example/.Main")
 	if _, err := a.Launch(context.Background(), "com.example", ".Nope"); err == nil {

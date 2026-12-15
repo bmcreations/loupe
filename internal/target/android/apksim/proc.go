@@ -181,6 +181,7 @@ func (r *Runtime) Process(name string) *Process {
 	p := r.procs[name]
 	if p == nil {
 		p = &Process{rt: r, name: name}
+		p.launch.turn = make(chan struct{}, 1)
 		r.procs[name] = p
 	}
 	return p
@@ -262,8 +263,9 @@ type Process struct {
 	rt   *Runtime
 	name string
 
-	opMu    sync.Mutex // Boot, Stop, Adopt and Delete, one at a time
-	videoMu sync.Mutex // OpenVideo, one at a time: the ring admits one encoder
+	launch  apksimLaunchState // shared by every Target for this process
+	opMu    sync.Mutex        // Boot, Stop, Adopt and Delete, one at a time
+	videoMu sync.Mutex        // OpenVideo, one at a time: the ring admits one encoder
 
 	mu         sync.Mutex
 	bootCancel context.CancelCauseFunc // set while Boot runs
