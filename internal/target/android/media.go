@@ -31,7 +31,7 @@ func (t *Device) AddMedia(ctx context.Context, path, name string, kind target.Me
 	if out, err := exec.CommandContext(ctx, t.adb.bin(), "-s", t.info.Serial, "push", path, dest).CombinedOutput(); err != nil {
 		return fmt.Errorf("adb push: %w: %s", err, target.LastLine(strings.TrimSpace(string(out))))
 	}
-	scan := "am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d " + shellQuote("file://"+dest)
+	scan := "am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d " + ShellQuote("file://"+dest)
 	if out, err := exec.CommandContext(ctx, t.adb.bin(), "-s", t.info.Serial, "shell", scan).CombinedOutput(); err != nil {
 		return fmt.Errorf("media scan: %w: %s", err, target.LastLine(strings.TrimSpace(string(out))))
 	}

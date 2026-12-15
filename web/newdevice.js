@@ -49,7 +49,12 @@ export function createError(status, body) {
 // Options -> view model (pure)
 // ---------------------------------------------------------------------------
 
-const GROUPS = [['phone', 'Phone'], ['foldable', 'Foldable'], ['tablet', 'Tablet']];
+const GROUPS = [['phone', 'Phone'], ['foldable', 'Foldable'], ['tablet', 'Tablet'], ['tv', 'TV'], ['wear', 'Wear']];
+
+// androidNamed is a platform whose names follow Android's AVD style:
+// `Pixel_9_API_36.1`, deduplicated with `_2`. apksim names its simulators
+// the same way.
+const androidNamed = (platformId) => platformId === 'android' || platformId === 'apksim';
 
 // platformsOf(opts) -> the platforms the server offers, [] for none.
 export function platformsOf(opts) {
@@ -70,7 +75,7 @@ export function defaultOs(platform) {
 }
 
 // devicesFor(platform, osId) -> [{group, title, devices}] for the devices
-// this OS pairs with, in Phone, Foldable, Tablet order, empty groups left
+// this OS pairs with, in Phone, Foldable, Tablet, TV, Wear order, empty groups left
 // out. Pairs are sparse (iOS 27.1 offers only a foldable), and an OS with no
 // entry in `pairs` offers nothing; a server that sends no `pairs` at all
 // offers every device.
@@ -142,14 +147,17 @@ export function sanitizeName(name, rule) {
   return out || name;
 }
 
-// taken(name, existing) -> whether a device already has this name.
-// existing is existingNames, {android: [...], ios: [...]}. The server refuses
-// a name held on either platform (409 avdExists), without regard to case, so
-// both lists are compared lowercased.
-function taken(name, existing) {
+// taken(name, existing, platformId) -> whether a device already has this
+// name. existing is existingNames, {android: [...], ios: [...], apksim: [...]}.
+// The server refuses an Android or iOS name held on either of those two
+// platforms (409 avdExists), and an apksim name held by another apksim
+// simulator, in each case without regard to case, so the lists are compared
+// lowercased.
+function taken(name, existing, platformId) {
   const e = existing || {};
   const lower = name.toLowerCase();
-  return [...(e.android || []), ...(e.ios || [])].some((n) => String(n).toLowerCase() === lower);
+  const names = platformId === 'apksim' ? (e.apksim || []) : [...(e.android || []), ...(e.ios || [])];
+  return names.some((n) => String(n).toLowerCase() === lower);
 }
 
 // fit(base, suffix, re) -> base + suffix, with base cut from the end until
@@ -164,24 +172,27 @@ function fit(base, suffix, re) {
 }
 
 // dedupeName(name, existing, platformId, rule) -> name, or name with _2, _3...
-// (Android) or " 2", " 3"... (iOS) until it collides with nothing. With the
-// platform's nameRule, the base is shortened so the suffixed name fits it.
+// (Android, apksim) or " 2", " 3"... (iOS) until it collides with nothing.
+// With the platform's nameRule, the base is shortened so the suffixed name
+// fits it.
 export function dedupeName(name, existing, platformId, rule) {
-  if (!taken(name, existing)) return name;
+  if (!taken(name, existing, platformId)) return name;
   const re = compileRule(rule);
-  const sep = platformId === 'android' ? '_' : ' ';
+  const sep = androidNamed(platformId) ? '_' : ' ';
   for (let n = 2; ; n++) {
     const next = fit(name, `${sep}${n}`, re);
-    if (!taken(next, existing)) return next;
+    if (!taken(next, existing, platformId)) return next;
   }
 }
 
 // osVersion(platformId, os) -> the version part of an OS entry: Android's
-// `android-36.1` segment of a system image id, iOS's `iOS-27-0` runtime id
-// as 27.0. iOS falls back to the label's trailing number, then ''.
+// `android-36.1` segment of a system image id, apksim's id (the API level,
+// `37`), iOS's `iOS-27-0` runtime id as 27.0. iOS falls back to the label's
+// trailing number, then ''.
 export function osVersion(platformId, os) {
   if (!os) return '';
   const id = String(os.id || '');
+  if (platformId === 'apksim') return /^\d+$/.test(id) ? id : '';
   if (platformId === 'android') {
     // The id's own segment: `36.1`, `34`, or `CANARY` for a preview image.
     // Never the label, whose trailing number is not an API level.
@@ -196,7 +207,8 @@ export function osVersion(platformId, os) {
 }
 
 // prefillName(opts, platformId, osId, deviceId) -> the name offered for this
-// choice: `Pixel_9_API_36.1` on Android, `iPhone 17 iOS 27.0` on iOS, cut to
+// choice: `Pixel_9_API_36.1` on Android, `Phone_API_37` on apksim,
+// `iPhone 17 iOS 27.0` on iOS, cut to
 // the platform's name rule and then moved off any name already taken.
 export function prefillName(opts, platformId, osId, deviceId) {
   const platform = platformById(opts, platformId);
@@ -206,7 +218,7 @@ export function prefillName(opts, platformId, osId, deviceId) {
   if (!dev) return '';
   const ver = osVersion(platformId, os);
   let base;
-  if (platformId === 'android') {
+  if (androidNamed(platformId)) {
     base = dev.label.trim().replace(/\s+/g, '_') + (ver ? `_API_${ver}` : '');
   } else {
     base = ver ? `${dev.label} iOS ${ver}` : dev.label;
@@ -227,11 +239,11 @@ export function validateName(opts, platformId, name) {
   if (!n.trim()) return 'Enter a name';
   const re = compileRule(platform && platform.nameRule);
   if (re && !re.test(n)) {
-    return platformId === 'android'
-      ? 'Use letters, numbers, “.”, “_” and “-” only, up to 64'
-      : 'That name has characters this platform doesn’t accept';
+    if (platformId === 'android') return 'Use letters, numbers, “.”, “_” and “-” only, up to 64';
+    if (platformId === 'apksim') return 'Use letters, numbers, “.”, “_” and “-” only, up to 58';
+    return 'That name has characters this platform doesn’t accept';
   }
-  if (taken(n, existingFor(opts))) return `A device named “${n}” already exists`;
+  if (taken(n, existingFor(opts), platformId)) return `A device named “${n}” already exists`;
   return '';
 }
 

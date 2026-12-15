@@ -65,7 +65,8 @@ func parseInstall(out string, runErr error) (*target.InstallResult, error) {
 		return nil, fmt.Errorf("adb install: %w", runErr)
 	}
 	for _, line := range strings.Split(out, "\n") {
-		if strings.TrimSpace(line) == "Success" {
+		// apksim's package manager prints "Success: <package> uid=... path=...".
+		if line = strings.TrimSpace(line); line == "Success" || strings.HasPrefix(line, "Success:") {
 			return &target.InstallResult{Output: out}, nil
 		}
 	}

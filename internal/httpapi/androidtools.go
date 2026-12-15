@@ -1,16 +1,21 @@
 package httpapi
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+
+	"github.com/bmcreations/loupe/internal/target/android/apksim"
 )
 
 // ErrCodeInstalling is the 409 of POST /api/android/cli while an install
@@ -54,7 +59,15 @@ type AndroidToolsConfig struct {
 	// ADBInstalled, if set, runs once the platform-tools step leaves adb
 	// where FindADB sees it. It must not block.
 	ADBInstalled func()
-	Trace        func(map[string]any)
+	// PacksDir is where the CLI keeps its engine packs, one directory per CLI
+	// version. Nil or "" means ~/.android/cli/packs.
+	PacksDir func() string
+	// Changed, if set, runs after every install or upgrade ends, once the
+	// slot is free, so whatever depends on the CLI can look again. It also
+	// runs when an apksim support answer a caller was told is not known yet
+	// comes in. It must not block.
+	Changed func()
+	Trace   func(map[string]any)
 }
 
 // AndroidTools installs what loupe needs for Android on a Mac with neither
@@ -67,11 +80,18 @@ type AndroidTools struct {
 	cfg AndroidToolsConfig
 	// run executes the CLI; tests replace it.
 	run func(ctx context.Context, cli string, args ...string) (stdout, stderr []byte, err error)
+	// runEnv is run with extra environment variables; tests replace it.
+	runEnv func(ctx context.Context, cli string, env []string, args ...string) (stdout, stderr []byte, err error)
 
 	// versions remembers each probed binary's version until the file changes,
 	// so GET does not run the CLI and adb on every poll.
 	vmu      sync.Mutex
 	versions map[versionKey]*versionEntry
+	// apksimHelp remembers, for each build, whether its help lists apksim.
+	apksimHelp map[versionKey]*apksimEntry
+
+	// apksim is the apksim setting, set by SetAPKSim.
+	apksim atomic.Bool
 
 	mu sync.Mutex
 	// step is the step running, or "" when no install is. upgrading is true
@@ -87,7 +107,7 @@ type AndroidTools struct {
 
 // NewAndroidTools returns an installer owner for cfg.
 func NewAndroidTools(cfg AndroidToolsConfig) *AndroidTools {
-	return &AndroidTools{cfg: cfg, run: runCLI}
+	return &AndroidTools{cfg: cfg, run: runCLI, runEnv: runCLIEnv}
 }
 
 // SetAndroidTools enables /api/android/cli. Nil leaves it answering 404.
@@ -125,6 +145,14 @@ type AndroidCLIResponse struct {
 	// It is left out when there is no adb, it did not answer, or an install
 	// or upgrade is running.
 	ADBVersion string `json:"adbVersion,omitempty"`
+	// APKSimSupported is true when the installed CLI has the apksim command.
+	// It is asked of the build's help once, and again when the file changes,
+	// so it turns true after an upgrade that brings the command.
+	APKSimSupported bool `json:"apksimSupported"`
+	// APKSimPackInstalled is true when the CLI's apksim engine pack is on disk
+	// for the installed CLI's version. An upgrade changes the version, so it
+	// can turn false again until the pack is fetched.
+	APKSimPackInstalled bool `json:"apksimPackInstalled"`
 }
 
 func (t *AndroidTools) findCLI() string {
@@ -170,6 +198,10 @@ func (t *AndroidTools) status() AndroidCLIResponse {
 		}
 		if resp.ADBInstalled {
 			resp.ADBVersion = t.probeVersion(resp.ADBPath, parseADBVersion, "version")
+		}
+		if resp.Installed {
+			resp.APKSimSupported = t.apksimSupported(resp.Path)
+			resp.APKSimPackInstalled = t.apksimPackInstalled(resp.Version)
 		}
 	}
 	return resp
@@ -227,6 +259,184 @@ func (t *AndroidTools) probeVersion(bin string, parse func(out []byte) string, a
 	e.v, e.probing, e.retry = v, false, time.Now().Add(versionRetry)
 	t.vmu.Unlock()
 	return v
+}
+
+// apksimEnv makes the CLI list its apksim command, which it hides without it.
+const apksimEnv = "ANDROID_CLI_APKSIM=1"
+
+// apksimEntry is what one build's help said. answered is false for a probe that
+// gave no help, such as a CLI's first-ever run, left alone until retry;
+// probing is true while one runs. asked is true once a caller was told the
+// answer is not known yet, so the answer, when it comes, calls Changed;
+// rechecking is true once a probe that gave no help has scheduled the one
+// Changed that asks again after retry.
+type apksimEntry struct {
+	answered, supported bool
+	retry               time.Time
+	probing             bool
+	asked, rechecking   bool
+}
+
+// apksimSupported reports whether the CLI at bin lists an apksim command in
+// `android --help` with ANDROID_CLI_APKSIM=1. The help is read, not a version
+// number, because the first CLI version with apksim is unknown. It is asked
+// once per binary path, size and modification time, so it runs again only
+// after an install or an upgrade. Like probeVersion, a probe that gave nothing
+// waits versionRetry, and one already running is not waited for.
+func (t *AndroidTools) apksimSupported(bin string) bool {
+	supported, _ := t.apksimSupport(bin)
+	return supported
+}
+
+// apksimSupport is apksimSupported, and whether the answer is known: false
+// while a probe runs, or after one that gave no help until it is retried.
+// A caller told "not known" hears from Changed once the answer is.
+func (t *AndroidTools) apksimSupport(bin string) (supported, known bool) {
+	fi, err := os.Stat(bin)
+	if err != nil {
+		return false, true
+	}
+	key := versionKey{bin, fi.ModTime(), fi.Size()}
+	t.vmu.Lock()
+	if t.apksimHelp == nil {
+		t.apksimHelp = map[versionKey]*apksimEntry{}
+	}
+	e := t.apksimHelp[key]
+	if e != nil && (e.answered || e.probing || time.Now().Before(e.retry)) {
+		ok, known := e.answered && e.supported, e.answered
+		if !known {
+			e.asked = true
+		}
+		t.vmu.Unlock()
+		return ok, known
+	}
+	if e == nil {
+		e = &apksimEntry{}
+		t.apksimHelp[key] = e
+	}
+	e.probing = true
+	t.vmu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), versionTimeout)
+	defer cancel()
+	out, stderr, _ := t.runEnv(ctx, bin, []string{apksimEnv}, "--help")
+	supported, answered := parseAPKSimHelp(append(out, stderr...))
+
+	t.vmu.Lock()
+	e.answered, e.supported, e.probing, e.retry = answered, supported, false, time.Now().Add(versionRetry)
+	// This caller is told "not known" too when the help said nothing.
+	notify := answered && e.asked
+	recheck := !answered && !e.rechecking
+	if !answered {
+		e.asked = true
+		e.rechecking = true
+	}
+	t.vmu.Unlock()
+	if changed := t.cfg.Changed; changed != nil {
+		if notify {
+			changed()
+		}
+		if recheck {
+			time.AfterFunc(versionRetry, changed)
+		}
+	}
+	return supported, answered
+}
+
+// SetAPKSim sets whether the apksim setting is on. It applies at once.
+func (t *AndroidTools) SetAPKSim(on bool) { t.apksim.Store(on) }
+
+// APKSimOffered is whether apksim rows are listed and the apksim platform is
+// offered: the setting is on and the installed CLI has the apksim command. The
+// manager and the device creator ask this; with the setting on and no support,
+// they offer nothing, and Settings says why.
+func (t *AndroidTools) APKSimOffered() bool {
+	offered, _ := t.APKSimSupport()
+	return offered
+}
+
+// APKSimSupport is APKSimOffered, and whether that answer is known. It is not
+// known while an install runs, while the CLI's help is being read, or after a
+// help that said nothing until it is read again; each of those calls Changed
+// when it ends. Rows are unlisted only on a known "not offered".
+func (t *AndroidTools) APKSimSupport() (offered, known bool) {
+	if t == nil || !t.apksim.Load() {
+		return false, true
+	}
+	t.mu.Lock()
+	installing := t.step != ""
+	t.mu.Unlock()
+	if installing {
+		return false, false
+	}
+	cli := t.findCLI()
+	if cli == "" {
+		return false, true
+	}
+	return t.apksimSupport(cli)
+}
+
+// apksimPackInstalled is whether <packs>/<cliVersion>/apksim exists. The pack
+// path carries the CLI's version, so an unknown version has no pack to find.
+func (t *AndroidTools) apksimPackInstalled(cliVersion string) bool {
+	return apksim.PackDir(t.packsDir(), cliVersion) != ""
+}
+
+// packsDir is PacksDir, else ~/.android/cli/packs, or "" with no home.
+func (t *AndroidTools) packsDir() string {
+	if t.cfg.PacksDir != nil {
+		if dir := t.cfg.PacksDir(); dir != "" {
+			return dir
+		}
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ""
+	}
+	return filepath.Join(home, ".android", "cli", "packs")
+}
+
+// APKSimPackDir is the installed CLI's apksim engine pack, or "" when there
+// is no CLI, it gave no version, or the pack is not on disk. The version is
+// probed once per build, as for GET /api/android/cli.
+func (t *AndroidTools) APKSimPackDir() string {
+	if t == nil {
+		return ""
+	}
+	cli := t.findCLI()
+	if cli == "" {
+		return ""
+	}
+	return apksim.PackDir(t.packsDir(), t.probeVersion(cli, parseCLIVersion, "--version"))
+}
+
+var apksimCommandRE = regexp.MustCompile(`^ {1,4}apksim(\s|$)`)
+
+// parseAPKSimHelp reads `android --help`. answered is true when the output is
+// a help listing, which has a "Commands:" heading, so a timeout, a crash or a
+// first-run banner is not taken for "the CLI has no apksim". supported is true
+// when a command line under it names apksim.
+func parseAPKSimHelp(out []byte) (supported, answered bool) {
+	in := false
+	for _, line := range strings.Split(string(out), "\n") {
+		switch {
+		case strings.TrimSpace(line) == "Commands:":
+			in, answered = true, true
+		case in && apksimCommandRE.MatchString(line):
+			return true, true
+		}
+	}
+	return false, answered
+}
+
+// runCLIEnv is runCLI with extra environment variables added to the process's.
+func runCLIEnv(ctx context.Context, cli string, env []string, args ...string) ([]byte, []byte, error) {
+	cmd := exec.CommandContext(ctx, cli, args...)
+	cmd.Env = append(os.Environ(), env...)
+	var out, errb bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &errb
+	err := cmd.Run()
+	return out.Bytes(), errb.Bytes(), err
 }
 
 var (
@@ -292,6 +502,9 @@ func (t *AndroidTools) finish(step string, err error) {
 		}
 	}
 	t.mu.Unlock()
+	if t.cfg.Changed != nil {
+		t.cfg.Changed()
+	}
 }
 
 func (t *AndroidTools) record(rec map[string]any) {

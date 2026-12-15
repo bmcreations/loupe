@@ -62,7 +62,7 @@ func TestDirWalkCommandText(t *testing.T) {
 		t.Errorf("command does not start with the quoted root: %.60q", cmd)
 	}
 	if n := strings.Count(cmd, real); n != 1 {
-		t.Errorf("root appears %d times; want once, through shellQuote", n)
+		t.Errorf("root appears %d times; want once, through ShellQuote", n)
 	}
 	for _, want := range []string{"readlink /proc/self/cwd; echo .)", "readlink /proc/self/fd/0 <&3; echo .)", `$nl."`, "LOUPE_END="} {
 		if !strings.Contains(cmd, want) {

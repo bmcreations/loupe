@@ -182,6 +182,11 @@ it('a fresh link opens a booted simulator before booting an AVD', () => {
   assert.equal(chooseTarget([asleep, sim, synthetic], null), 'sim:A');
 });
 
+it('a fresh link opens a running apksim simulator over the pattern', () => {
+  const running = { id: 'apksim:pixel', kind: 'apksim', label: 'pixel', available: true };
+  assert.equal(chooseTarget([synthetic, running], null), 'apksim:pixel');
+});
+
 it('with nothing running a fresh link still boots an emulator over the pattern', () => {
   const asleep = { id: 'avd:Pixel_10', kind: 'emulator', label: 'Pixel 10', available: true, bootsOnOpen: true };
   assert.equal(chooseTarget([synthetic, asleep], null), 'avd:Pixel_10');

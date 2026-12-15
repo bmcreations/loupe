@@ -43,6 +43,13 @@ type BootStatus struct {
 	UnreadyForSec int `json:"unreadyForSec,omitempty"`
 	// LogPath is where the emulator's stdout and stderr go.
 	LogPath string `json:"logPath,omitempty"`
+	// Stage names a step of the boot a caller may wait through, such as an
+	// apksim's "downloadingPack" while its first boot fetches the engine.
+	// Absent for the other kinds.
+	Stage string `json:"stage,omitempty"`
+	// LastError is why the last boot failed, for a kind that keeps it on
+	// the target (apksim). Absent otherwise.
+	LastError string `json:"lastError,omitempty"`
 	// Paused is set for a simulator loupe froze while idle. It is up, and
 	// the next call into it thaws it.
 	Paused bool `json:"paused,omitempty"`

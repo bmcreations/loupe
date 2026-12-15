@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"encoding/json"
 	"io"
 	"net/http"
 	"sync"
@@ -75,6 +76,29 @@ func (s *ConfigStore) Current() config.Config {
 	return s.cur
 }
 
+// inForce is cur with each pinned setting put back to the value the command
+// line gave it: what the running server uses while the file says cur.
+func (s *ConfigStore) inForce(cur config.Config) config.Config {
+	values := cur.Values()
+	startup := s.startup.Values()
+	for name, on := range s.pinned {
+		if !on {
+			continue
+		}
+		if v, ok := startup[name]; ok {
+			values[name] = v
+		} else {
+			delete(values, name) // omitempty: the flag left it unset
+		}
+	}
+	// Decoded into a fresh value, so cur's pointers (feedbackRelay) are not
+	// written through. Values uses the same json tags, so nothing is lost.
+	var out config.Config
+	b, _ := json.Marshal(values)
+	_ = json.Unmarshal(b, &out)
+	return out
+}
+
 // configField is one setting as the API reports it.
 type configField struct {
 	Name string `json:"name"`
@@ -142,7 +166,7 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 func (s *ConfigStore) fields() []configField {
 	cur := s.Current()
 	values := cur.Values()
-	inForce := s.startup.Values()
+	inForce := s.inForce(cur).Values()
 	def := config.Default().Values()
 
 	out := make([]configField, 0, len(config.Fields()))
@@ -156,13 +180,9 @@ func (s *ConfigStore) fields() []configField {
 		}
 		// A pinned setting keeps the value the command line gave it for the
 		// life of the process, however many times the file is rewritten.
-		effective := values[f.Name]
-		if s.pinned[f.Name] {
-			effective = inForce[f.Name]
-		}
 		field := configField{
 			Name:      f.Name,
-			Value:     effective,
+			Value:     inForce[f.Name],
 			FileValue: values[f.Name],
 			Applies:   f.Applies,
 			Doc:       f.Doc,
@@ -203,8 +223,8 @@ func (s *ConfigStore) put(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: err.Error()})
 		return
 	}
-	applied := next
-	applied.SimulatorPauseSec, applied.SimulatorShutdownSec = s.simulatorIdleInForce(next)
+	// The file takes the patch; the running server keeps what flags pin.
+	applied := s.inForce(next)
 	if err := config.SimulatorIdle(applied.SimulatorPauseSec, applied.SimulatorShutdownSec); err != nil {
 		s.mu.Unlock()
 		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: "with the flags in force: " + err.Error()})
@@ -246,22 +266,6 @@ func (s *ConfigStore) put(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, http.StatusOK, resp)
-}
-
-// simulatorIdleInForce is the simulator pause and shutdown the process runs
-// with after c is saved: a timer a flag pins keeps the flag's value whatever
-// the file says. The two are checked as a pair, so a PUT cannot set a pause
-// at or past a pinned shutdown, and applied as that pair. Every other field
-// is applied as written.
-func (s *ConfigStore) simulatorIdleInForce(c config.Config) (pause, shutdown int) {
-	pause, shutdown = c.SimulatorPauseSec, c.SimulatorShutdownSec
-	if s.pinned["simulatorPauseSec"] {
-		pause = s.startup.SimulatorPauseSec
-	}
-	if s.pinned["simulatorShutdownSec"] {
-		shutdown = s.startup.SimulatorShutdownSec
-	}
-	return pause, shutdown
 }
 
 // SetConfig attaches a settings store. Without one, /api/config answers 404

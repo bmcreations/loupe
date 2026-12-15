@@ -85,8 +85,9 @@ export function isAvailable(t) {
 // when it cannot open, so the overlay can say why instead of quietly showing
 // another screen. Without one, it prefers a target that can actually stream
 // over one that cannot, one already running over one that would boot, and a
-// real device over an emulator over a simulator over the pattern. Opening the
-// page should show what is on, not start a second emulator beside it.
+// real device over an emulator over a simulator over an apksim simulator over
+// the pattern. Opening the page should show what is on, not start a second
+// emulator beside it.
 // A running AVD also matches the serial it is attached as, which is what a
 // page saved before AVDs had ids of their own is still asking for.
 // A strict pick returns null for a wanted target the list does not have,
@@ -109,7 +110,7 @@ export function alternative(list, id) {
 }
 
 function best(list) {
-  for (const kind of ['device', 'emulator', 'simulator']) {
+  for (const kind of ['device', 'emulator', 'simulator', 'apksim']) {
     const t = list.find(t => t.kind === kind && isRunning(t));
     if (t) return t.id;
   }

@@ -36,19 +36,32 @@ type toolsEnv struct {
 	exit func(args []string) error
 	// hold, when set, makes `android update` wait for it to close.
 	hold chan struct{}
+	// help is what `android --help` prints with ANDROID_CLI_APKSIM=1, and
+	// helpCalls the environment and arguments each ask carried.
+	help      string
+	helpCalls [][]string
+	// packs is the engine packs directory the tools look in.
+	packs string
 }
 
 func newToolsEnv(t *testing.T) *toolsEnv {
 	t.Helper()
 	in, asked := testInstaller(t, caskFor(t, fakeCLIBin), fakeCLIBin)
-	e := &toolsEnv{in: in, adb: filepath.Join(t.TempDir(), "adb"), casks: asked}
+	e := &toolsEnv{in: in, adb: filepath.Join(t.TempDir(), "adb"), casks: asked, packs: t.TempDir(), help: helpWithoutAPKSim}
 	e.tools = NewAndroidTools(AndroidToolsConfig{
 		Installer:    in,
 		FindCLI:      func() string { return fileOrEmpty(in.PrivatePath) },
 		SDK:          func() string { return "/sdk" },
 		FindADB:      func() string { return fileOrEmpty(e.adb) },
 		ADBInstalled: func() { e.kicks.Add(1) },
+		PacksDir:     func() string { return e.packs },
 	})
+	e.tools.runEnv = func(_ context.Context, cli string, env []string, args ...string) ([]byte, []byte, error) {
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		e.helpCalls = append(e.helpCalls, append(append([]string{cli}, env...), args...))
+		return []byte(e.help), nil, nil
+	}
 	e.tools.run = func(_ context.Context, cli string, args ...string) ([]byte, []byte, error) {
 		e.mu.Lock()
 		e.calls = append(e.calls, append([]string{cli}, args...))
@@ -726,5 +739,319 @@ func TestAndroidCLIRouteDoesNotQueueBehindARunningProbe(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("GET queued behind a running probe")
+	}
+}
+
+// Real `android --help` output from CLI 1.1.17205650: without
+// ANDROID_CLI_APKSIM=1 the apksim line is not there.
+const (
+	helpWithoutAPKSim = "Usage: android [-Vhv] [--sdk=PARAM] [COMMAND]\n  -h, --help       Shows the help message for the specified command\nCommands:\n  analyze     Analyzes the file(s) (AAB, APK, JAR, AAR) at the given location(s)\n              and reports back all available details\n  auth        Authentication commands. Log in to and out of Google services for\n              Android CLI\n"
+	helpWithAPKSim    = "Usage: android [-Vhv] [--sdk=PARAM] [COMMAND]\n  -h, --help       Shows the help message for the specified command\nCommands:\n  analyze     Analyzes the file(s) (AAB, APK, JAR, AAR) at the given location(s)\n              and reports back all available details\n  apksim      Runs a single Android app natively on Linux x86_64 or macOS arm64\n              with apksim (API 37)\n  auth        Authentication commands. Log in to and out of Google services for\n              Android CLI\n"
+)
+
+func (e *toolsEnv) helpAsks() [][]string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return append([][]string(nil), e.helpCalls...)
+}
+
+func TestAndroidCLIRouteReportsAPKSimSupportAndPack(t *testing.T) {
+	e := toolsWithVersions(t)
+	e.help = helpWithAPKSim
+	st := androidStatus(t, e.s)
+	if !st.APKSimSupported || st.APKSimPackInstalled {
+		t.Fatalf("GET = %+v, want supported with no pack", st)
+	}
+	// The pack sits under the CLI's version, which is 1.1.16919734 here.
+	if err := os.MkdirAll(filepath.Join(e.packs, "1.1.16919734", "apksim"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if st := androidStatus(t, e.s); !st.APKSimSupported || !st.APKSimPackInstalled {
+		t.Fatalf("GET with the pack = %+v", st)
+	}
+	// A pack for another CLI version is not this one's.
+	e.result = func(args []string) string {
+		if slices.Equal(args, []string{"--version"}) {
+			return "1.2.0\n"
+		}
+		return realADBVersion
+	}
+	if err := os.WriteFile(e.in.PrivatePath, append([]byte("newer "), fakeCLIBin...), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	st = androidStatus(t, e.s)
+	if st.Version != "1.2.0" || st.APKSimPackInstalled {
+		t.Errorf("GET after an upgrade = %+v, want no pack for 1.2.0", st)
+	}
+	if want := (AndroidCLIResponse{}).APKSimSupported; want {
+		t.Fatal("zero value is not false")
+	}
+}
+
+// The help is asked once per build, with the variable that unhides apksim, and
+// again only when the file changes.
+func TestAPKSimHelpIsAskedOncePerBuild(t *testing.T) {
+	e := toolsWithVersions(t)
+	e.help = helpWithAPKSim
+	for range 3 {
+		androidStatus(t, e.s)
+	}
+	asks := e.helpAsks()
+	if len(asks) != 1 || !slices.Equal(asks[0][1:], []string{"ANDROID_CLI_APKSIM=1", "--help"}) {
+		t.Fatalf("3 GETs asked for help %q, want one with ANDROID_CLI_APKSIM=1 --help", asks)
+	}
+	// An upgrade that drops the command is seen at the next GET.
+	e.mu.Lock()
+	e.help = helpWithoutAPKSim
+	e.mu.Unlock()
+	if err := os.WriteFile(e.in.PrivatePath, append([]byte("older "), fakeCLIBin...), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if st := androidStatus(t, e.s); st.APKSimSupported {
+		t.Errorf("after the build changed = %+v", st)
+	}
+	if n := len(e.helpAsks()); n != 2 {
+		t.Errorf("asked for help %d times, want 2", n)
+	}
+}
+
+// A CLI without the command answers "no" once and is not asked again, which is
+// what keeps a poll from running the CLI.
+func TestAPKSimAbsentIsAnswerNotAFailure(t *testing.T) {
+	e := toolsWithVersions(t)
+	for range 3 {
+		if st := androidStatus(t, e.s); st.APKSimSupported {
+			t.Fatalf("GET = %+v", st)
+		}
+	}
+	if n := len(e.helpAsks()); n != 1 {
+		t.Errorf("asked for help %d times, want 1", n)
+	}
+}
+
+// A help that never came, such as a CLI's first-ever run, is not "no apksim":
+// it is asked again after versionRetry, and answers true once it lists it.
+func TestAPKSimUnansweredHelpIsRetried(t *testing.T) {
+	e := toolsWithVersions(t)
+	e.help = ""
+	old := versionRetry
+	t.Cleanup(func() { versionRetry = old })
+	versionRetry = time.Hour // so the second GET is inside the window however slow the run
+
+	if st := androidStatus(t, e.s); st.APKSimSupported {
+		t.Fatalf("GET = %+v", st)
+	}
+	androidStatus(t, e.s) // inside the retry window
+	if n := len(e.helpAsks()); n != 1 {
+		t.Fatalf("asked %d times inside the retry window, want 1", n)
+	}
+	e.mu.Lock()
+	e.help = helpWithAPKSim
+	e.mu.Unlock()
+	// A new build of the CLI is a new cache key, so it is asked at once, and
+	// with no retry window left over from the first answer.
+	versionRetry = 0
+	if err := os.WriteFile(e.in.PrivatePath, append([]byte("again "), fakeCLIBin...), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if st := androidStatus(t, e.s); !st.APKSimSupported {
+		t.Errorf("GET after the retry = %+v", st)
+	}
+}
+
+func TestAPKSimNotAskedWithoutTheCLI(t *testing.T) {
+	e := newToolsEnv(t)
+	st := androidStatus(t, e.s)
+	if st.APKSimSupported || st.APKSimPackInstalled {
+		t.Errorf("GET = %+v", st)
+	}
+	if n := len(e.helpAsks()); n != 0 {
+		t.Errorf("asked for help %d times with no CLI", n)
+	}
+	// Both keys are always present, false rather than left out.
+	m := map[string]any{}
+	if err := json.Unmarshal(do(e.s, http.MethodGet, "/api/android/cli", "").Body.Bytes(), &m); err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range []string{"apksimSupported", "apksimPackInstalled"} {
+		if v, ok := m[k]; !ok || v != false {
+			t.Errorf("%s = %v, %v; want false", k, v, ok)
+		}
+	}
+}
+
+// Rows and the platform need the setting on and the command present.
+func TestAPKSimOfferedNeedsTheSettingAndTheCommand(t *testing.T) {
+	e := toolsWithVersions(t)
+	e.help = helpWithAPKSim
+	if e.tools.APKSimOffered() {
+		t.Error("offered with the setting off")
+	}
+	e.tools.SetAPKSim(true)
+	if !e.tools.APKSimOffered() {
+		t.Error("not offered with the setting on and the command there")
+	}
+	e.tools.SetAPKSim(false)
+	if e.tools.APKSimOffered() {
+		t.Error("still offered after the setting went off")
+	}
+	// On, with no support: nothing is offered.
+	e = toolsWithVersions(t)
+	e.tools.SetAPKSim(true)
+	if e.tools.APKSimOffered() {
+		t.Error("offered with the setting on and no apksim command")
+	}
+	var none *AndroidTools
+	if none.APKSimOffered() {
+		t.Error("a nil AndroidTools offers apksim")
+	}
+}
+
+func TestParseAPKSimHelp(t *testing.T) {
+	for name, tc := range map[string]struct {
+		out                 string
+		supported, answered bool
+	}{
+		"listed":       {helpWithAPKSim, true, true},
+		"absent":       {helpWithoutAPKSim, false, true},
+		"no output":    {"", false, false},
+		"first-run":    {"Setting up the Android CLI...\n", false, false},
+		"not a column": {"Commands:\n  auth   Logs in\n              apksim is mentioned here\n              apksim\n", false, true},
+		"before list":  {"  apksim   not under Commands:\n", false, false},
+	} {
+		supported, answered := parseAPKSimHelp([]byte(tc.out))
+		if supported != tc.supported || answered != tc.answered {
+			t.Errorf("%s: parse = %v, %v; want %v, %v", name, supported, answered, tc.supported, tc.answered)
+		}
+	}
+}
+
+// The pack path carries the CLI version, which is output from another
+// program: one that names a path out of the packs directory finds nothing.
+func TestAPKSimPackInstalledStaysInsideThePacksDirectory(t *testing.T) {
+	root := t.TempDir()
+	packs := filepath.Join(root, "packs")
+	if err := os.MkdirAll(filepath.Join(packs, "1.0", "apksim"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// A file where the directory should be is not a pack.
+	if err := os.MkdirAll(filepath.Join(packs, "2.0"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(packs, "2.0", "apksim"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Not under packs/, but reachable by "..": root/1.0/apksim.
+	if err := os.MkdirAll(filepath.Join(root, "1.0", "apksim"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	tools := NewAndroidTools(AndroidToolsConfig{PacksDir: func() string { return packs }})
+	for ver, want := range map[string]bool{"1.0": true, "2.0": false, "": false, "..": false, ".": false, "../1.0": false, "1.0/../../1.0": false, "9.9": false} {
+		if got := tools.apksimPackInstalled(ver); got != want {
+			t.Errorf("apksimPackInstalled(%q) = %v, want %v", ver, got, want)
+		}
+	}
+}
+
+// runCLIEnv adds to the process's environment, and the variable reaches the
+// CLI. It runs a real child, a shell script standing in for the CLI.
+func TestRunCLIEnvPassesTheVariable(t *testing.T) {
+	bin := filepath.Join(t.TempDir(), "android")
+	script := "#!/bin/sh\nprintf '%s|%s|%s' \"$ANDROID_CLI_APKSIM\" \"$LOUPE_TEST_KEPT\" \"$1\"\n"
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("LOUPE_TEST_KEPT", "kept")
+	out, _, err := runCLIEnv(context.Background(), bin, []string{apksimEnv}, "--help")
+	if err != nil || string(out) != "1|kept|--help" {
+		t.Fatalf("runCLIEnv = %q, %v", out, err)
+	}
+}
+
+// A help that hangs holds up only the GET that started it. Another GET, and
+// APKSimOffered, which row listing will call, answer false without waiting or
+// queueing, and the answer is there once the help comes.
+func TestAPKSimHungHelpDoesNotBlockOthers(t *testing.T) {
+	e := toolsWithVersions(t)
+	started, release := make(chan struct{}), make(chan struct{})
+	e.tools.runEnv = func(ctx context.Context, cli string, env []string, args ...string) ([]byte, []byte, error) {
+		close(started)
+		select {
+		case <-release:
+		case <-ctx.Done():
+		}
+		return []byte(helpWithAPKSim), nil, nil
+	}
+	e.tools.SetAPKSim(true)
+	first := make(chan AndroidCLIResponse, 1)
+	go func() { first <- androidStatus(t, e.s) }()
+	<-started
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if st := androidStatus(t, e.s); st.APKSimSupported {
+			t.Errorf("GET behind a running probe = %+v", st)
+		}
+		if e.tools.APKSimOffered() {
+			t.Error("offered while the help is still being read")
+		}
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("a GET or APKSimOffered waited on the running help")
+	}
+	close(release)
+	if st := <-first; !st.APKSimSupported {
+		t.Errorf("the GET that ran the help = %+v", st)
+	}
+	if !e.tools.APKSimOffered() {
+		t.Error("not offered once the help answered")
+	}
+}
+
+// A caller that asked while the help was being read got "not supported" and
+// would not ask again, so the probe calls Changed once it has an answer: the
+// first row scan that lost the race to a GET then lists the rows.
+func TestAPKSimPendingProbeCallsChangedWhenAnswered(t *testing.T) {
+	e := toolsWithVersions(t)
+	var changed atomic.Int32
+	e.tools.cfg.Changed = func() { changed.Add(1) }
+	started, release := make(chan struct{}), make(chan struct{})
+	e.tools.runEnv = func(ctx context.Context, cli string, env []string, args ...string) ([]byte, []byte, error) {
+		close(started)
+		<-release
+		return []byte(helpWithAPKSim), nil, nil
+	}
+	e.tools.SetAPKSim(true)
+	probed := make(chan struct{})
+	go func() { defer close(probed); _ = androidStatus(t, e.s) }()
+	<-started
+	if offered, known := e.tools.APKSimSupport(); offered || known {
+		t.Errorf("APKSimSupport during the probe = %v, %v; want false, false", offered, known)
+	}
+	close(release)
+	<-probed
+	waitFor(t, func() bool { return changed.Load() == 1 })
+	if offered, known := e.tools.APKSimSupport(); !offered || !known {
+		t.Errorf("APKSimSupport after the answer = %v, %v; want true, true", offered, known)
+	}
+}
+
+// Nobody asked while the probe ran, so the answer changes nothing anyone
+// acted on and Changed is not called.
+func TestAPKSimProbeWithoutWaitersDoesNotCallChanged(t *testing.T) {
+	e := toolsWithVersions(t)
+	e.help = helpWithAPKSim
+	var changed atomic.Int32
+	e.tools.cfg.Changed = func() { changed.Add(1) }
+	e.tools.SetAPKSim(true)
+	if !e.tools.APKSimOffered() {
+		t.Fatal("not offered")
+	}
+	time.Sleep(20 * time.Millisecond)
+	if n := changed.Load(); n != 0 {
+		t.Errorf("Changed ran %d times", n)
 	}
 }

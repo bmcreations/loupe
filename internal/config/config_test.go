@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -199,6 +200,7 @@ func TestApplyClassesAreWhatTheServerCanActuallyDo(t *testing.T) {
 		"tracePath":           AppliesRestart,
 		"simulatorSlim":       AppliesNow,
 		"sharedClipboard":     AppliesNow,
+		"apksim":              AppliesNow,
 	}
 	for _, f := range Fields() {
 		if w, ok := want[f.Name]; ok && f.Applies != w {
@@ -212,6 +214,29 @@ func TestApplyClassesAreWhatTheServerCanActuallyDo(t *testing.T) {
 func TestSharedClipboardIsOffByDefault(t *testing.T) {
 	if Default().SharedClipboard {
 		t.Fatal("sharedClipboard is on by default")
+	}
+}
+
+// apksim is off until a person turns it on, is pinned by -apksim, and a file
+// from a build before it keeps it off.
+func TestAPKSimIsOffByDefaultAndPinnedByItsFlag(t *testing.T) {
+	if Default().APKSim {
+		t.Fatal("apksim is on by default")
+	}
+	if name, ok := FieldForFlag("apksim"); !ok || name != "apksim" {
+		t.Errorf("FieldForFlag(apksim) = %q, %v", name, ok)
+	}
+	p := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(p, []byte(`{"maxFps":30}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c, _, err := Load(p)
+	if err != nil || c.APKSim {
+		t.Fatalf("Load of a file without apksim = %+v, %v", c, err)
+	}
+	next, changed, err := Merge(c, []byte(`{"apksim":true}`))
+	if err != nil || !next.APKSim || !slices.Equal(changed, []string{"apksim"}) {
+		t.Fatalf("Merge apksim = %+v, %v, %v", next, changed, err)
 	}
 }
 

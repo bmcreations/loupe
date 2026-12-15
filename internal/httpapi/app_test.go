@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/bmcreations/loupe/internal/target"
@@ -216,5 +217,33 @@ func TestHandleAppNamedAppWithoutTheInterfaceIs501(t *testing.T) {
 
 	if w.Code != http.StatusNotImplemented {
 		t.Fatalf("status = %d, want 501; body: %s", w.Code, w.Body.String())
+	}
+}
+
+// An apksim simulator up with no app running reports an empty App: 200
+// with both required fields empty, not an error.
+func TestHandleAppIdleIsAnEmptyApp(t *testing.T) {
+	s := appServer(t, &appTarget{app: &target.App{}})
+	w := httptest.NewRecorder()
+	s.handleApp(w, httptest.NewRequest(http.MethodGet, "/api/app?target=app-target", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d: %s", w.Code, w.Body.String())
+	}
+	if got := strings.TrimSpace(w.Body.String()); got != `{"package":"","activity":""}` {
+		t.Errorf("body = %s", got)
+	}
+}
+
+func TestHandleAppsReturns501WithoutTheInterface(t *testing.T) {
+	s := appServer(t, &stubTarget{})
+	w := httptest.NewRecorder()
+	s.handleApps(w, httptest.NewRequest(http.MethodGet, "/api/apps?target=stub", nil))
+	if w.Code != http.StatusNotImplemented {
+		t.Fatalf("status = %d, want 501; body: %s", w.Code, w.Body.String())
+	}
+	w = httptest.NewRecorder()
+	s.handleApps(w, httptest.NewRequest(http.MethodPost, "/api/apps?target=stub", nil))
+	if w.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("POST: status = %d, want 405", w.Code)
 	}
 }

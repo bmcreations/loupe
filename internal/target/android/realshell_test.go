@@ -222,7 +222,7 @@ func TestTalkBackSupportedRealShellFailingPmPath(t *testing.T) {
 // live in an unquoted argument -- silently truncating the restored service
 // list. Round both readRestoreTalkBack's restore function and writeTalkBack
 // through a real sh and require the value that actually reaches `settings
-// put` is byte-identical to what was read, proving shellQuote is what makes
+// put` is byte-identical to what was read, proving ShellQuote is what makes
 // it survive.
 func TestTalkBackRollbackQuotesAnInnerClassServiceThroughRealShell(t *testing.T) {
 	dir := t.TempDir()
@@ -295,9 +295,9 @@ esac`)
 }
 
 // item 2 (round 3): accessibility_enabled's own rollback write is a second,
-// separate shellQuote call from the list's -- "1" alone, the only value the
+// separate ShellQuote call from the list's -- "1" alone, the only value the
 // forward write ever sends, has no shell metacharacters, so a test using it
-// cannot distinguish shellQuote(rawEnabled) from rawEnabled unquoted. Reading
+// cannot distinguish ShellQuote(rawEnabled) from rawEnabled unquoted. Reading
 // the value back as "1$X" (a value only reachable by round-tripping whatever
 // the device itself reports, never by this package's own forward writes)
 // forces a real shell to prove the rollback quotes it.

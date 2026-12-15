@@ -42,6 +42,7 @@ Common refusals on routes that change a device:
 | `GET /api/screenshot` | One PNG |
 | `POST /api/input` | Tap, swipe, text, keys, buttons, launch, open URL, wait |
 | `GET /api/app` | The foreground app, or a named app's process ID |
+| `GET /api/apps` | The apps installed on an apksim simulator |
 | `PUT`, `GET /api/app-file` | Write or read one file in a physical iPhone app's data container |
 | `GET /api/files` | Read a file or folder off the device: what `adb pull` reads on Android plus a debuggable app's private data, an app container on iOS. `list=1` lists one level of an Android folder as JSON |
 | `POST /api/sequence` | Several input steps in one request |
@@ -53,6 +54,7 @@ Common refusals on routes that change a device:
 | `POST`, `DELETE /api/camera` | Feed the back camera an image, or an AVD one of the Mac's cameras |
 | `GET /api/camera/sources` | The Mac cameras an AVD can use as its back camera |
 | `DELETE /api/camera/feed` | Blank Handset Camera's live feed and keep it as the AVD's camera |
+| `POST /api/camera/helper` | Handset registers its `loupe-camfeed` for the live feed (`DELETE` forgets it); loupe's own token as a Bearer only |
 | `POST /api/devices/boot`, `shutdown`, `reset`, `DELETE /api/devices` | Device lifecycle |
 | `GET`, `POST /api/android/cli` | Install the android CLI and adb on a Mac with no SDK, and read their versions ([targets](targets.md#without-an-sdk)) |
 | `POST /api/android/cli/upgrade` | Upgrade the installed android CLI and the SDK's platform-tools |
@@ -66,7 +68,7 @@ Common refusals on routes that change a device:
 | `GET`, `POST`, `DELETE /api/record` and `/api/record/{id}` | Screen recording to MP4 ([recording.md](recording.md)) |
 | `GET /api/handoff` | Link that moves a session to another browser |
 | `GET /api/lan` | Addresses on the local network, and the key to check there |
-| `GET /api/version` | The running server's version |
+| `GET /api/version` | The server's version, API protocol and capabilities |
 | `GET /api/agents` | How loupe draws an agent: the name its cursor shows and its colour |
 | `GET`, `POST /api/feedback` | An agent's report on loupe itself |
 | `DELETE /api/flags` | Delete one flag by `?id=`, or every flag on a `?target=` |
@@ -597,6 +599,12 @@ The foreground app on an Android target: package, resumed activity, and best
 effort `versionName`, `versionCode`, `pid` and `apkPath`. A simulator answers
 501 here.
 
+An apksim simulator answers with `package` and `activity` only, from the
+engine's shown window or else the last launch Loupe sent. Running with no app
+started (no engine yet), it answers 200 `{"package":"","activity":""}`.
+Stopped, it answers 502, as a stopped emulator does. The read does not count
+as use, so polling it does not hold off the idle stop.
+
 `?package=<name>` asks for one app's process ID instead, in front or not:
 
 ```
@@ -616,6 +624,23 @@ It is a read and needs no claim.
 | 409 | `appNotRunning` | The app has no process, including when it isn't installed. Launching it changes the answer. |
 | 501 | | The target cannot look one up: a physical iPhone, Revyl, synthetic, or a target on another Mac. |
 | 502 | | The lookup itself failed. |
+
+### `GET /api/apps?target=<id>`
+
+The apps installed on an apksim simulator, sorted by package, read from its
+sandbox's `data/system/packages.json`, so it answers with the simulator
+stopped too. The framework package `android` is left out. `launchable` is
+true when the app has a MAIN activity, which a launch with only `package`
+starts. It is a read and needs no claim.
+
+```
+GET /api/apps?target=apksim:phone
+
+{"apps":[{"package":"run.handset.porchlight","label":"Porchlight","versionName":"1.0","versionCode":1,"launchable":true}]}
+```
+
+With nothing installed, `apps` is `[]`. Other targets answer 501; 502 means
+the list could not be read.
 
 ### `PUT /api/app-file?target=<id>&package=<bundle>&path=<path>`, `GET` the same
 
@@ -869,6 +894,7 @@ anything reaches the device. It is recorded in the event trace as
 | 404 | `code: "notInstalled"`. |
 | 409 | Claimed by another agent, hands off, or held by a person. |
 | 422 | The package manager refused (a device-policy app, say). `code` is the `DELETE_FAILED_*` reason. |
+| 501 | The target is an apksim simulator, which has no uninstall. |
 
 ### `POST /api/media?target=<id>`
 
@@ -916,7 +942,7 @@ devices, `emulator-` serials and synthetic answer 501. Not arbitrated.
 | 404 | `hostCamera` names a camera the emulator does not list. |
 | 413 | Over 32 MiB. |
 | 501 | `hostCamera` on anything but an AVD. |
-| 503 | Handset Camera's live feed is set up but unreachable: not installed on the Mac, its helper is missing, or another feeder on the Mac holds it. |
+| 503 | Handset Camera's live feed is set up but unreachable: not installed on the Mac, no helper (Handset has not registered one, see `POST /api/camera/helper`), or another feeder on the Mac holds it. |
 
 `applies` says when an app sees the image:
 
@@ -952,6 +978,57 @@ and stays staged, so the next frame posted plays with no restart. The feed is
 the Mac's, so every AVD on Handset Camera goes blank. Answers 200 `{target,
 ok, applies: "live", live: true, hostCamera}`; 409 when the AVD is not on
 Handset Camera; 501 on other targets.
+
+### `POST /api/camera/helper`, `DELETE /api/camera/helper`
+
+Handset Camera's live feed runs through `loupe-camfeed`, a helper that stays
+in Handset.app. A loupe outside Handset has no helper beside it, so Handset
+posts where its copy is each time it connects:
+
+```json
+{"path": "/Applications/Handset.app/Contents/Helpers/loupe-camfeed"}
+```
+
+loupe takes the path only when it is an absolute path to a regular executable
+file named `loupe-camfeed`, not a symlink, and `codesign` finds it signed with
+the identifier `dev.bmcreations.loupe.camfeed` by Handset's team
+(`2X56L589EV`), both fixed in loupe. It checks the signature again before each
+start of the helper, on the copy that start picked, even when Handset
+registered another copy while the start was under way. While the registered file is gone, the lookup skips it.
+A registered file that fails the check before a start is dropped: the frame
+that started it is already accepted, and the next one goes on down the lookup
+below, answering 503 with no helper when nothing else is found. Handset
+registers again on its next connect.
+
+`DELETE` forgets the helper, so no later start runs it. A helper already
+running is not stopped: it exits once no frame has reached it for a minute,
+and while a still is held (`POST /api/camera?hold=1`) that wait starts only
+when the feed is stopped (`DELETE /api/camera/feed`, or unstaging the camera).
+
+Both methods take loupe's own token as `Authorization: Bearer` and no other
+credential: not a paired session, the `loupe_token` or `loupe_session`
+cookie, `?token=`, or a share. The helper is a program loupe runs, so the
+route asks for what only the user's own processes can read from loupe's
+token file. A loupe run with `-no-auth` has no token, so it refuses both
+methods. A caller reads loupe's token file and sends its contents as the
+header.
+
+The registration is held in memory, so a restarted loupe has none until
+Handset posts again.
+
+Both answer 200 `{ok, path}` (`path` absent after `DELETE`). Not tied to a
+target and not arbitrated.
+
+The helper is looked up in this order: `$LOUPE_CAMFEED`, the registered
+helper, the file beside the loupe binary, then `.build/loupe-camfeed` in the
+working directory.
+
+| Status | Meaning |
+|---|---|
+| 400 | No `path`, or the path is not a `loupe-camfeed` file as above. |
+| 401 | No credential the API takes. |
+| 403 | A credential other than loupe's own token as a Bearer, or a loupe run with `-no-auth`. Nothing is registered or forgotten. |
+| 422 | The file's signature does not carry the identifier and team, or this is not a Mac. |
 
 ### `GET /api/camera/sources?target=<id>`
 
@@ -1020,8 +1097,9 @@ This is a sketch and has not been exercised in an app.
 
 ## Device lifecycle
 
-These routes take an `avd:` or `sim:` target that is available and not
-`creating`. Anything else (a `device`, `iosDevice`, `revyl`, `synthetic`,
+These routes take an `avd:`, `sim:` or `apksim:` target that is available and not
+`creating`. An `apksim:` simulator has no saved state, so `save=1` and reset
+are 422 on it, and a shutdown is accepted while it boots. Anything else (a `device`, `iosDevice`, `revyl`, `synthetic`,
 `sim-new:` or bare `emulator-NNNN` row, or an unknown id) is 422 `notSupported` with the
 reason. They are arbitrated like `launch`, so `humanHeld`, `claimedBy` and
 `handsOff` apply.
@@ -1093,6 +1171,49 @@ Viewers get `MsgEnded` before the session closes. An AVD booted this way is
 paused and shut down by the idle clock like any other. With
 `emulatorKeepState` on, shutdown saves the AVD's state first. A boot lifts the
 reopen guard that a shutdown set, as `start=1` does.
+
+### apksim limitations
+
+An `apksim:` row in `GET /api/targets` carries `profile`, the device profile
+it was created with, and `limitations`, fixed codes an agent can read before
+it claims one. Both are omitted on every other kind.
+
+| Code | Meaning |
+|---|---|
+| `android17Only` | Android 17, API 37, and no other version |
+| `noPlayServices` | No Google Play services |
+| `noCamera` | No camera |
+| `noWindowBlur` | Window blur is not drawn |
+| `noUIAutomator` | The view tree comes from `dump-views`, not uiautomator |
+| `singleApp` | One app at a time |
+| `fakedServices` | System services are simulated |
+| `noVideo` | Present only while a capability check has failed; screenshots and input still work |
+
+A call an apksim simulator cannot make answers 501: long press, pinch,
+rotate, terminate, open URL, clipboard, a key with modifiers, and uninstall.
+
+A launch runs `am start -n <package>/<activity>`, so the result names the
+component and carries no pid. With no `activity`, Loupe takes the app's MAIN
+LAUNCHER activity, else its first MAIN one, from the simulator's
+`packages.json`: 404 `notInstalled` when the package is not listed, 422
+`noLaunchActivity` when it has no MAIN activity. It goes through adb while the
+simulator's engine is not running, and over the engine's control connection
+once it is. It answers 501, with the reason in `error`, when making it could
+start a second engine for the simulator;
+[targets.md](targets.md#calls-that-differ-on-apksim) lists the cases.
+
+`GET /api/logcat` on an apksim simulator is a dump of the engine's log buffer:
+the last 500 lines by default, at most 20000 with `lines`. `since`, `tag` and
+`text` apply on the host. `follow`, `pid`, `package`, `foreground` and
+`format=ndjson` answer 422 `notSupported`, not 501.
+
+`wm size` and `wm density` report 1080 × 2400 at 420 dpi on all six profiles
+(Android CLI `1.1.17205650`). The app-visible window, the screenshots and
+`densityDpi` matched each profile's size and density in
+[targets.md](targets.md#apksim-simulators) for all six, measured through
+Loupe `a9666ac7`; read a simulator's size from a screenshot or the app
+instead of `wm`. [Setting up apksim](targets.md#setting-up-apksim) covers the
+opt-in, the engine pack download and the video helpers.
 
 ## Revyl cloud devices
 
@@ -1168,7 +1289,10 @@ Returns the device log as plain text.
 | `tag` | Only entries with this tag. Exact, ignoring case. See the table below for what a tag is on each target. |
 | `text` | Only entries whose message holds this text on any of its lines, ignoring case. The header (time, pid, tag) is not searched. |
 | `follow=1` | Keeps the response open and flushes each read. |
-| `format=ndjson` | Simulators only. One JSON object per entry (`application/x-ndjson`). |
+| `format=ndjson` | iOS simulators only. One JSON object per entry (`application/x-ndjson`). |
+
+An apksim simulator takes only `lines`, `since`, `tag` and `text`, and answers
+a dump; see [apksim limitations](#apksim-limitations).
 
 The pid used and the package, when there is one, come back in `X-Loupe-Pid`
 and `X-Loupe-Package`. A package with no process is 409. A follow fixes the pid
@@ -1248,6 +1372,7 @@ Per platform:
 | Android | `logcat -v threadtime` | `format=ndjson` is 422. |
 | iOS simulator | Unified log at Default and Info, with errors and faults. `package` is a bundle ID. | No Debug lines. `since` with `follow` is 422 `notSupported`. |
 | Physical iPhone | The device's syslog relay, over USB or Wi-Fi | Text only. `format=ndjson`, `since`, `package` and `foreground` are 422 `notSupported`. A dump waits for the backlog to go quiet, up to 3 seconds. An unlisted phone is 502. |
+| apksim simulator | The engine's log buffer, dumped over its control connection | Dump only; see [apksim limitations](#apksim-limitations). |
 | Synthetic | | 501 |
 
 A shut-down AVD answers 502 "open it in the viewer to boot it".
@@ -1561,10 +1686,35 @@ without TLS, or has no private address.
 
 ### `GET /api/version`
 
-Returns `{"version"}`: what `loupe version` prints, the release tag or `dev`
-for a plain `go build`. A supervisor that ships loupe beside itself compares it
-with the binary it bundles, to tell an old server still running after an update
-from the new one.
+What this server speaks, for a client deciding whether it can use the loupe
+that answers on its port, whoever installed it:
+
+```json
+{"version": "0.12.0", "protocol": 1, "minProtocol": 1,
+ "capabilities": ["apksim", "camfeed", "claims", "ext-pages", "extensions",
+                  "launch-inject", "managed-extensions", "overlays", "snapshots"],
+ "distribution": "app"}
+```
+
+- `version` is what `loupe version` prints: a release tag, a `git describe`
+  string, or `dev` for a plain `go build`. It is for display only. Do not
+  order or compare it.
+- `protocol` is an integer that goes up only when an existing route changes
+  in a way an old client cannot follow. `minProtocol` is the oldest client
+  protocol the server still serves. A client that speaks protocol `p` proceeds
+  when `minProtocol <= p <= protocol`. It is unrelated to the session wire
+  protocol in [protocol.md](protocol.md).
+- `capabilities` is sorted, one name per feature a client may need to switch
+  on. A name arrives with its feature and is never reused. The list is the
+  same for every run of one build; whether a feature is usable right now is
+  the feature's own route's answer.
+- `distribution` is `app` (Loupe.app), `brew` (the Homebrew service) or `dev`
+  (a checkout's `loupe-supervisor.sh`), from the `LOUPE_DISTRIBUTION`
+  environment variable its launcher sets. It is absent when the launcher set
+  none, or a value other than those three.
+
+A server older than this contract returns only `version`. Read it as protocol
+0 with no capabilities.
 
 ### `GET /api/agents[?agent=<id>...]`
 

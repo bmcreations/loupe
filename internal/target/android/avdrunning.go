@@ -30,6 +30,26 @@ var listProcesses = func(ctx context.Context) ([]process, error) {
 
 // parseProcessTable reads `ps -o pid=,ppid=,args=`: parseProcesses with the
 // parent pid as a second column.
+// ProcessInfo is one row of the process table.
+type ProcessInfo struct {
+	PID  int
+	PPID int
+	Args []string
+}
+
+// ListProcessTable reads the process table.
+func ListProcessTable(ctx context.Context) ([]ProcessInfo, error) {
+	rows, err := listProcesses(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]ProcessInfo, len(rows))
+	for i, r := range rows {
+		out[i] = ProcessInfo{PID: r.pid, PPID: r.ppid, Args: r.args}
+	}
+	return out, nil
+}
+
 func parseProcessTable(out string) []process {
 	ps := parseProcesses(out)
 	keep := ps[:0]

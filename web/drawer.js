@@ -155,6 +155,7 @@ const TRANSPORT_WORDS = {
   emulator: 'Emulator',
   simulator: 'Simulator',
   cloud: 'Cloud',
+  apksim: 'apksim',
 };
 
 const KNOWN_ICONS = new Set(['phone', 'foldable', 'tablet', 'pattern']);
@@ -275,7 +276,7 @@ export function rowActions(t) {
     if (t.bootsOnOpen) return [];
     return ownerId.startsWith('avd:') ? ['save', 'shutdown'] : ['shutdown'];
   }
-  if (!id.startsWith('avd:') && !id.startsWith('sim:')) return [];
+  if (!id.startsWith('avd:') && !id.startsWith('sim:') && !id.startsWith('apksim:')) return [];
   const avd = id.startsWith('avd:');
   if (t.bootsOnOpen) return avd ? ['reset', 'delete'] : ['delete'];
   return avd ? ['save', 'shutdown', 'delete'] : ['shutdown', 'delete'];

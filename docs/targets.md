@@ -192,7 +192,9 @@ installed. Nothing is downloaded.
 
 - `GET /api/devices/options` lists the platforms that can create, each with
   `os`, `devices` and `pairs` (which devices an OS takes). A platform with no
-  OS installed is listed with `os: []`.
+  OS installed is listed with `os: []` and no `pairs`. The `apksim` platform
+  has no `pairs`: every device takes its one OS (see
+  [apksim simulators](#apksim-simulators)).
 - `POST /api/devices {platform, os, device, name}` answers 202 with the row id:
   `avd:<name>`, or `sim-new:<name>` for a simulator, which has no UDID yet. The
   finished job reports `createdId` as `sim:<udid>`.
@@ -279,6 +281,16 @@ Firebase account.
   `step` (`cli`, then `platform-tools`), and `error` from the last install or
   upgrade. Both versions are left out when unknown, and while an install or
   upgrade runs.
+- `apksimSupported` is true when the installed CLI has the `apksim` command,
+  which it lists in `android --help` only when `ANDROID_CLI_APKSIM=1` is set.
+  It is asked once per file, like the versions: again when the file's size or
+  modification time changes, and not repeated for 30s after an answer that
+  never came. A CLI without the command answers false and is not asked again.
+  `apksimPackInstalled` is true when `~/.android/cli/packs/<cli version>/apksim/`
+  exists. The pack is a separate download of about 280 MB (about 590 MB on
+  disk), so it can be absent
+  with the command present. Both are false with no CLI. The `apksim` setting
+  decides whether anything is offered; it also needs `apksimSupported`.
 - `POST` installs whatever is missing in the background and answers 202, or
   200 when nothing is. A missing CLI that this server cannot install is 501.
 - The CLI comes from Homebrew's `android-cli` cask when brew is installed, else
@@ -361,6 +373,137 @@ stands, and a new one comes up on a new port. Two things follow:
 ### No devices
 
 With no targets at all, the picker shows New device and How to connect a phone.
+
+## apksim simulators
+
+An apksim simulator runs one Android 17 app natively on the Mac, with no
+emulator. Its row has the id `apksim:<name>`, kind `apksim` and transport
+`apksim`, and ranks with the emulators. `profile` is the profile it was
+created with, and `serial` is its `emulator-NNNN` adb serial while it runs.
+The picker offers Delete while it is stopped and Shut Down and Delete while it
+runs; it has no saved state to reset or save. Loupe shuts one down after the
+`emulatorShutdown` setting's idle time, counted the same way as an emulator's,
+and never pauses one.
+
+Rows list while the `apksim` setting is on and the installed `android` CLI
+has the `apksim` command (`apksimSupported`). A CLI install or upgrade that
+adds the command lists them without a restart. Turning the setting off
+unlists every row at once, a claimed or booting one included, releases its
+claim, ends its viewers with `deleted`, and stops the simulators in the
+background; the files in `<config dir>/loupe/apksim/` and the sandboxes stay,
+and the rows come back when the setting is on again. A simulator a previous
+loupe started is adopted when the rows list.
+
+New device offers the platform `apksim`, labelled "Android Simulator
+(apksim)", with the one OS `37` (Android 17) and six devices: `phone`
+(1080 × 2400, 420 dpi), `phone-small` (720 × 1280, 320 dpi), `foldable`
+(2208 × 1840, 420 dpi), `tablet` (2560 × 1600, 320 dpi), `tv` (1920 × 1080,
+320 dpi) and `wear` (454 × 454, 320 dpi). A device
+whose profile file the installed pack lacks is left out.
+`existingNames.apksim` lists the simulators' names.
+
+- `POST /api/devices {"platform":"apksim","os":"37","device":"<id>","name":"<name>"}`
+  writes the simulator's file and answers 202 `{"id":"apksim:<name>"}` with
+  the row already listed and stopped. It does not take the create slot and
+  starts no job, so it never answers 409 `creating`.
+- Names match `^[A-Za-z0-9][A-Za-z0-9._-]{0,57}$` and collide only with other
+  apksim simulators, without regard to case: 409 `avdExists`.
+- An os other than `37`, a device not offered, or a name outside the rule
+  answers 400. With the setting off or the CLI lacking `apksim`, the platform
+  is not listed and a create answers 400 `unknown platform "apksim"`.
+- `DELETE /api/devices?target=apksim:<name>` stops it and removes its file and
+  sandbox.
+
+`limitations` lists what it cannot do, so an agent can pick another target
+before it claims one:
+
+| Code | Meaning |
+|---|---|
+| `android17Only` | Android 17, API 37, and no other version |
+| `noPlayServices` | No Google Play services |
+| `noCamera` | No camera |
+| `noWindowBlur` | Window blur is not drawn |
+| `noUIAutomator` | The view tree comes from `dump-views`, not uiautomator |
+| `singleApp` | One app at a time |
+| `fakedServices` | System services are simulated |
+| `noVideo` | Present only while a capability check has failed; screenshots and input still work |
+
+### Setting up apksim
+
+- **Opt-in.** The `apksim` setting is off by default. Turn it on with the
+  setting, which applies at once, or start loupe with `-apksim`.
+- **Supported CLI.** Support is read from the installed `android` CLI, not from
+  its version: loupe runs `ANDROID_CLI_APKSIM=1 android --help` and looks for
+  the `apksim` command (`apksimSupported` in `GET /api/android/cli`). It was
+  checked against CLI `1.1.17205650`.
+- **Engine pack.** The pack is a separate download of about 280 MB, about
+  590 MB on disk. The CLI fetches it the first time a simulator starts (stage `downloadingPack`), so
+  that first boot waits on the download, for up to 30 minutes. Later starts
+  reuse it, and `apksimPackInstalled` in `GET /api/android/cli` says whether
+  it is there.
+- **Video helpers.** The live stream needs two helpers that `make apksim`
+  builds: a capture library (arm64 and x86_64) and `loupe-apksim-enc`, a Swift
+  H.264 encoder on VideoToolbox. It needs no ffmpeg. Loupe finds them through
+  `LOUPE_APKSIM_ENC` and `LOUPE_APKSIM_CAPTURE`, then beside the loupe binary,
+  then in `~/Library/Application Support/loupe/bin/` (where Loupe.app links its
+  copies, so a brew or dev loupe uses them too), then in `.build/`. Without them the row carries `noVideo`; screenshots, input
+  and the other agent calls still work.
+
+### What was measured about profiles
+
+On Android CLI `1.1.17205650`, `wm size` and `wm density` report 1080 × 2400
+at 420 dpi for all six profiles, whatever the profile is. The app-visible
+window, the screenshots and `densityDpi` matched the sizes and densities
+listed under New device above for all six, measured through Loupe `a9666ac7`.
+So read a simulator's size from its screenshot or the app, not from `wm`.
+
+### Calls that differ on apksim
+
+- **Launch.** `POST /api/input` with `{"action":"launch"}` starts the app
+  with `am start -n <package>/<activity>`, so the result names the component
+  and has no pid. With only a package, Loupe reads the activity from the
+  sandbox's `data/system/packages.json` (the MAIN LAUNCHER activity, else the
+  first MAIN one), because `cmd package resolve-activity` does not work on
+  apksim.
+
+  The first launch after a boot goes through adb, which starts the engine.
+  While the engine runs, a launch goes over the engine's control connection.
+  adbd relays an adb launch to the engine over that same socket, which
+  serves one connection at a time and which Loupe holds: on Android CLI
+  `1.1.17205650` a second adb launch hung for 30 s and a second engine
+  started 45 s after it, so the picture and the input went to different
+  engines.
+
+  A launch answers 501, with the reason in `error`, when Loupe cannot make
+  it without risking a second engine: two engines already run for the
+  simulator, the engine does not accept on its control socket within 5 s, or
+  an earlier adb launch ended without `am`'s answer and no engine shows yet.
+  Shutting the simulator down and booting it again clears all three.
+- **Apps.** `GET /api/apps` lists the installed apps from the same
+  `packages.json`, running or stopped. `GET /api/app` names the shown
+  window's activity, and answers `{"package":"","activity":""}` while the
+  simulator runs with no app started.
+- **Logcat.** `GET /api/logcat` returns a dump of the engine's log buffer,
+  read over the engine's control connection: the last 500 lines by default,
+  at most 20000 with `lines`. `since`, `tag` and `text` filter on the host
+  side, and `text` is case-insensitive. `follow`, `pid`, `package`,
+  `foreground` and the `ndjson` format answer 422 `notSupported`. The dump
+  holds the app's own log lines, including those it logs at launch and on a
+  tap.
+- **Other 501s.** Long press, pinch, rotate, terminate, open URL, a modifier
+  key, the clipboard and uninstall answer 501; see
+  [apksim limitations](agent-api.md#apksim-limitations).
+- **Streams.** A viewer that opens a stopped simulator boots it. A simulator
+  with a stream or a call in flight is not shut down for being idle. This page
+  makes no frame-rate or latency claim for the stream.
+- **Shutdown.** Shutting down a simulator sends SIGTERM, then SIGKILL after a
+  5 s grace, and also ends the detached `apksim_engine` and removes its
+  shared-memory file and video ring; nothing is left to clean up by hand.
+  A shutdown of a stopped simulator answers 422. There is no pause.
+- **Turning the setting off.** While a simulator is claimed and running,
+  setting `apksim` to false removes its row and claim, ends its engine and
+  processes, and keeps its files, so turning the setting on again lists it
+  stopped.
 
 ## Extensions on Firebase devices
 

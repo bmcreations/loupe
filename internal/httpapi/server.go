@@ -75,6 +75,9 @@ type Server struct {
 
 	// version is what /api/version reports (version.go).
 	version string
+	// distribution is what /api/version reports as distribution: app, brew,
+	// dev, or empty (version.go).
+	distribution string
 
 	// serverID is a random per-process UUID emitted as X-Loupe-Server-ID on
 	// /api/targets, /api/version, and /api/config so POST /api/servers can
@@ -119,6 +122,9 @@ type Server struct {
 	// android installs the android CLI and adb (androidtools.go), one install
 	// at a time shared with remote. Nil leaves /api/android/cli answering 404.
 	android *AndroidTools
+	// apksim lists, creates and turns off apksim simulators (apksimhost.go).
+	// Nil offers no apksim platform.
+	apksim *APKSimHost
 	// remote reserves Firebase remote devices through the same CLI
 	// (remote.go). Set even without the CLI, which is looked up per call:
 	// /api/remote/account then reports cliInstalled false and the routes
@@ -323,6 +329,7 @@ var routes = []route{
 	{"/api/camera", []string{http.MethodPost, http.MethodDelete}, (*Server).handleCamera, ""},
 	{"/api/camera/sources", []string{http.MethodGet}, (*Server).handleCameraSources, ""},
 	{"/api/camera/feed", []string{http.MethodDelete}, (*Server).handleCameraFeed, ""},
+	{"/api/camera/helper", []string{http.MethodPost, http.MethodDelete}, (*Server).handleCameraHelper, ""},
 	{"/api/logcat", []string{http.MethodGet}, (*Server).handleLogcat, ""},
 	{"/api/crashes", []string{http.MethodGet}, (*Server).handleCrashes, ""},
 	{"/api/crashes/", []string{http.MethodGet}, (*Server).handleCrash, ""},
@@ -338,6 +345,7 @@ var routes = []route{
 	{"/api/config", []string{http.MethodGet, http.MethodPut}, (*Server).handleConfig, ""},
 	{"/api/events", []string{http.MethodGet}, (*Server).handleEvents, "GET only"},
 	{"/api/app", []string{http.MethodGet}, (*Server).handleApp, ""},
+	{"/api/apps", []string{http.MethodGet}, (*Server).handleApps, ""},
 	{"/api/app-file", []string{http.MethodGet, http.MethodPut}, (*Server).handleAppFile, ""},
 	{"/api/files", []string{http.MethodGet}, (*Server).handleFiles, ""},
 	{"/api/settings", []string{http.MethodGet, http.MethodPut}, (*Server).handleSettings, ""},

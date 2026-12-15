@@ -18,6 +18,7 @@ import (
 	"github.com/bmcreations/loupe/internal/target/ios"
 
 	"github.com/bmcreations/loupe/internal/target/android"
+	"github.com/bmcreations/loupe/internal/target/android/apksim"
 
 	"github.com/bmcreations/loupe/internal/clipshare"
 	"github.com/bmcreations/loupe/internal/peer"
@@ -68,9 +69,12 @@ type Manager struct {
 	// restart. Nil means no rescan. rescanAt throttles a lookup's rescan and
 	// listRescanAt a listing's, apart, so the picker's poll never spends a
 	// lookup's turn.
-	rescanAVDs   func()
-	rescanAt     time.Time
-	listRescanAt time.Time
+	rescanAVDs func()
+	// rescanAPKSims lists apksim simulators not yet rows and reports whether
+	// it added one, so a lookup finds one listed late. Nil means none.
+	rescanAPKSims func(id string) bool
+	rescanAt      time.Time
+	listRescanAt  time.Time
 	// avdScanDone is open while an AVD scan runs and closes when it ends, so
 	// a lookup or listing arriving meanwhile waits for it rather than
 	// answering without an AVD the scan is about to register. avdScanBy is
@@ -151,6 +155,10 @@ type Manager struct {
 	presence map[string]string
 	// missingAt is when each adb serial went missing, for the ones that are.
 	missingAt map[string]time.Time
+	// pendingSerials holds the emulator-* serials SyncDevices is keeping off
+	// the list until they are known not to be droidsim, so each is logged once
+	// on the way in and once on the way out.
+	pendingSerials map[string]bool
 	// lastErr is why the most recent Acquire of a target failed, cleared by
 	// the next one that succeeds. A browser cannot read the 502 that carries
 	// it: a WebSocket that fails before upgrading reports only that it closed,
@@ -237,19 +245,20 @@ func endedReason(err error) string {
 // NewManager builds an empty manager with the given default stream options.
 func NewManager(opts target.Options) *Manager {
 	return &Manager{
-		opts:      opts,
-		targets:   make(map[string]target.Target),
-		sessions:  make(map[string]*session.Session),
-		reapers:   make(map[string]*time.Timer),
-		presence:  make(map[string]string),
-		missingAt: make(map[string]time.Time),
-		lastErr:   make(map[string]string),
-		adbStates: make(map[string]string),
-		shutAt:    make(map[string]endedAt),
-		lifeBusy:  make(map[string]bool),
-		gone:      make(map[string]time.Time),
-		goneWhy:   make(map[string]string),
-		overlays:  newOverlayStore(),
+		opts:           opts,
+		targets:        make(map[string]target.Target),
+		sessions:       make(map[string]*session.Session),
+		reapers:        make(map[string]*time.Timer),
+		presence:       make(map[string]string),
+		missingAt:      make(map[string]time.Time),
+		pendingSerials: make(map[string]bool),
+		lastErr:        make(map[string]string),
+		adbStates:      make(map[string]string),
+		shutAt:         make(map[string]endedAt),
+		lifeBusy:       make(map[string]bool),
+		gone:           make(map[string]time.Time),
+		goneWhy:        make(map[string]string),
+		overlays:       newOverlayStore(),
 	}
 }
 
@@ -335,11 +344,26 @@ func (m *Manager) Register(t target.Target) {
 // once it has been missing for lostTunnelFor: see dropLostTunnels.
 //
 // An emulator is the exception. One whose AVD has a target -- devices carry
-// the name once target.AVDResolver has read it -- is that target running,
+// the name once android.AVDResolver has read it -- is that target running,
 // not a device of its own, so it is attached to the AVD rather than listed
 // twice. An AVD adb no longer lists has stopped, and is detached so the next
 // Open boots it again.
-func (m *Manager) SyncDevices(devices []android.DeviceInfo, build func(android.DeviceInfo) target.Target) {
+//
+// Every other emulator-* serial is listed only once it is known not to be a
+// droidsim instance (android.AVDResolver fills in Class). One that a target
+// of loupe's own started (android.SerialOwner) is handed to that target. Any
+// other droidsim serial is dropped, and one not yet known is held as pending:
+// no row at all, in any adb state, until it resolves. A device row already
+// registered for such a serial, from a different emulator on a reused port,
+// is removed. The count of serials held pending is returned, so the caller
+// knows to try them again.
+func (m *Manager) SyncDevices(devices []android.DeviceInfo, build func(android.DeviceInfo) target.Target) (pending int) {
+	var stale []*session.Session
+	defer func() {
+		for _, s := range stale {
+			_ = s.Close()
+		}
+	}()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -347,6 +371,8 @@ func (m *Manager) SyncDevices(devices []android.DeviceInfo, build func(android.D
 	// An emulator this server is booting shows up in adb before it can say
 	// which AVD it is, so its serial is claimed by the port it was given.
 	booting := map[string]*android.Emulator{}
+	// A simulator this server started knows its serial before adb lists it.
+	owners := map[string]android.SerialOwner{}
 	for _, t := range m.targets {
 		if e, ok := t.(*android.Emulator); ok {
 			avds[e.AVD()] = e
@@ -354,21 +380,36 @@ func (m *Manager) SyncDevices(devices []android.DeviceInfo, build func(android.D
 				booting[s] = e
 			}
 		}
+		if o, ok := t.(android.SerialOwner); ok {
+			if s := o.OwnedSerial(); s != "" {
+				owners[s] = o
+			}
+		}
 	}
 
 	running := map[string]bool{}
 	seen := map[string]bool{}
-	// Before the loop: an attached AVD's serial that went offline is skipped
-	// by its `continue`, and checkUnready needs that state too.
+	listed := map[string]bool{}
+	// Every serial's state is recorded first in the loop: one a simulator of
+	// loupe's owns, an attached AVD's that went offline and a pending one each
+	// end in `continue`, and checkUnready needs their states too.
 	m.adbStates = make(map[string]string, len(devices))
 	m.adbSynced = time.Now()
 	for _, d := range devices {
+		listed[d.Serial] = true
 		m.adbStates[d.Serial] = d.State
+		if o := owners[d.Serial]; o != nil {
+			m.dropSerialRow(d.Serial, &stale)
+			m.settlePending(d.Serial, "loupe's own simulator")
+			o.SyncSerial(d, true)
+			continue
+		}
 		e := avds[d.AVD]
 		if e == nil {
 			e = booting[d.Serial]
 		}
 		if e != nil {
+			m.settlePending(d.Serial, "avd:"+e.AVD())
 			running[e.AVD()] = true
 			if d.Ready() && d.AVD == e.AVD() {
 				was := e.Serial()
@@ -387,6 +428,23 @@ func (m *Manager) SyncDevices(devices []android.DeviceInfo, build func(android.D
 				delete(m.missingAt, d.Serial)
 			}
 			continue
+		}
+		// A named AVD with no target of its own is listed as a device, as it
+		// always was; only an emulator nothing has named is held.
+		if d.Emulator && d.AVD == "" {
+			switch d.Class {
+			case android.EmulatorDroidsim:
+				m.dropSerialRow(d.Serial, &stale)
+				m.settlePending(d.Serial, "a droidsim instance loupe did not start; not listed")
+				continue
+			case android.EmulatorOther:
+				m.settlePending(d.Serial, "another device")
+			default:
+				m.dropSerialRow(d.Serial, &stale)
+				m.holdPending(d)
+				pending++
+				continue
+			}
 		}
 		// A remote device this server just released stays in adb's list
 		// until its tunnel closes; do not bring its row back.
@@ -416,6 +474,58 @@ func (m *Manager) SyncDevices(devices []android.DeviceInfo, build func(android.D
 			delete(m.lastErr, e.ID())
 		}
 	}
+	for s, o := range owners {
+		if !listed[s] {
+			o.SyncSerial(android.DeviceInfo{Serial: s}, false)
+		}
+	}
+	for s := range m.pendingSerials {
+		if !listed[s] {
+			fmt.Printf("target: %s left adb while pending\n", s)
+			delete(m.pendingSerials, s)
+		}
+	}
+	return pending
+}
+
+// holdPending records an emulator serial nothing has classified yet, logging
+// it the first time. Called with mu held.
+func (m *Manager) holdPending(d android.DeviceInfo) {
+	if m.pendingSerials[d.Serial] {
+		return
+	}
+	m.pendingSerials[d.Serial] = true
+	fmt.Printf("target: %s pending (adb state %q): not yet known as an AVD, a droidsim instance or another device; not listed until it is\n", d.Serial, d.State)
+	m.trace.Record(map[string]any{"kind": "target-state", "target": d.Serial, "state": "pending", "adb": d.State})
+}
+
+// settlePending logs a pending serial resolving, once. Called with mu held.
+func (m *Manager) settlePending(serial, as string) {
+	if !m.pendingSerials[serial] {
+		return
+	}
+	delete(m.pendingSerials, serial)
+	fmt.Printf("target: %s resolved as %s\n", serial, as)
+	m.trace.Record(map[string]any{"kind": "target-state", "target": serial, "state": "resolved", "as": as})
+}
+
+// dropSerialRow removes the device row registered for serial, if there is
+// one, because the serial now belongs to something that is not that device:
+// an emulator on a reused port that is droidsim or not yet known. A viewer
+// still streaming it is ended once mu is released. Called with mu held.
+func (m *Manager) dropSerialRow(serial string, stale *[]*session.Session) {
+	cur, ok := m.targets[serial]
+	if !ok || !isADB(cur) {
+		return
+	}
+	delete(m.targets, serial)
+	delete(m.presence, serial)
+	delete(m.missingAt, serial)
+	if s, live := m.sessions[serial]; live {
+		delete(m.sessions, serial)
+		*stale = append(*stale, s)
+	}
+	fmt.Printf("target: %s no longer listed as a device: the serial now belongs to another emulator\n", serial)
 }
 
 // SyncSimulators brings the registered iOS simulators in line with a simctl
@@ -793,6 +903,13 @@ type TargetInfo struct {
 	Kind   string `json:"kind"`
 	Label  string `json:"label"`
 	Active bool   `json:"active"`
+	// Profile is the device profile an apksim simulator was created with,
+	// such as phone or tablet. Omitted for every other kind.
+	Profile string `json:"profile,omitempty"`
+	// Limitations lists what an agent cannot do on this target, as fixed
+	// codes it can read before claiming it (an apksim simulator has no long
+	// press or pinch, for one). Omitted when there are none.
+	Limitations []string `json:"limitations,omitempty"`
 	// BootsOnOpen is true for a registered AVD that ensureBooted has never
 	// seen attached, so opening it will boot the emulator rather than join
 	// something already running. Omitted (rather than false) for every target
@@ -912,6 +1029,14 @@ func (m *Manager) targetRows(ctx context.Context, withPeers bool) []TargetInfo {
 			// the better explanation.
 			if info.Reason == "" {
 				info.Reason = e.UnreadyNote(time.Now())
+			}
+		}
+		if a, ok := t.(*apksim.Target); ok {
+			info.Profile = a.Profile()
+			info.Limitations = a.Limitations()
+			info.Serial = a.Serial()
+			if info.LastError == "" {
+				info.LastError = a.LastError()
 			}
 		}
 		out = append(out, info)
@@ -1108,7 +1233,7 @@ func kindRank(k string) int {
 		return 0
 	case target.KindIOSDevice:
 		return 1
-	case target.KindEmulator:
+	case target.KindEmulator, target.KindAPKSim:
 		return 2
 	case target.KindSimulator:
 		return 3
@@ -1782,6 +1907,11 @@ func (m *Manager) TargetContext(ctx context.Context, id string) (target.Target, 
 		rescanned = m.RescanAVDs(id)
 	case strings.HasPrefix(id, "sim:"):
 		rescanned = m.RescanSimulators(ctx, id)
+	case strings.HasPrefix(id, apksim.Prefix):
+		m.mu.Lock()
+		f := m.rescanAPKSims
+		m.mu.Unlock()
+		rescanned = f != nil && f(id)
 	}
 	if !rescanned {
 		return nil, false
@@ -1805,6 +1935,27 @@ func (m *Manager) RegisteredTarget(id string) (target.Target, bool) {
 	defer m.mu.Unlock()
 	t, ok := m.targets[m.canonical(id)]
 	return t, ok
+}
+
+// SetAPKSimRescan sets the function a lookup of an unknown apksim: id calls
+// to list simulators that are not rows yet.
+func (m *Manager) SetAPKSimRescan(f func(id string) bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.rescanAPKSims = f
+}
+
+// APKSimIDs lists the registered apksim rows' ids.
+func (m *Manager) APKSimIDs() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []string
+	for id := range m.targets {
+		if strings.HasPrefix(id, apksim.Prefix) {
+			out = append(out, id)
+		}
+	}
+	return out
 }
 
 // avdRescanEvery bounds how often an unknown avd: id or a listing triggers a

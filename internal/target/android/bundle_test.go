@@ -446,3 +446,30 @@ func TestJavaCandidates(t *testing.T) {
 		}
 	}
 }
+
+// avdmanager takes a JDK home, not a java: each candidate that exists gives
+// its home once, a link's home is its own directory (avdmanager runs
+// $JAVA_HOME/bin/java, so the link works), and a missing one gives none.
+func TestJavaHomes(t *testing.T) {
+	dir := t.TempDir()
+	jdk := filepath.Join(dir, "jdk")
+	java := filepath.Join(jdk, "bin", "java")
+	if err := os.MkdirAll(filepath.Dir(java), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(java, nil, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	local := filepath.Join(dir, "local")
+	link := filepath.Join(local, "bin", "java")
+	if err := os.MkdirAll(filepath.Dir(link), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(java, link); err != nil {
+		t.Fatal(err)
+	}
+	got := javaHomes([]string{filepath.Join(dir, "gone", "bin", "java"), link, java, java, filepath.Join(jdk, "bin")})
+	if len(got) != 2 || got[0] != local || got[1] != jdk {
+		t.Errorf("homes = %q; want %s then %s", got, local, jdk)
+	}
+}

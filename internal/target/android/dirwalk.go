@@ -76,7 +76,7 @@ p "LOUPE_D=$(stat -c %Y .)|."; w "$R" ""; p 'LOUPE_END='`
 // only value put in the text, quoted once; no name read from the device
 // ever is.
 func dirWalk(real string) string {
-	return "R=" + shellQuote(real) + "; " + walkScript
+	return "R=" + ShellQuote(real) + "; " + walkScript
 }
 
 // maxWalkLine bounds one record line. Real lines stay under it: the names

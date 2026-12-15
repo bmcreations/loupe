@@ -749,7 +749,7 @@ async function onPickerAction(id, action) {
     // offers shutting down in place of deleting while there is something
     // running to shut down (node 153:1025).
     const running = !!t && !t.bootsOnOpen;
-    const noun = id.startsWith('sim:') ? 'simulator' : 'emulator';
+    const noun = id.startsWith('sim:') || id.startsWith('apksim:') ? 'simulator' : 'emulator';
     const actions = [{ id: 'delete', label: 'Delete', destructive: true }];
     if (running) actions.push({ id: 'shutdown', label: 'Shut down' });
     const answer = await ask({

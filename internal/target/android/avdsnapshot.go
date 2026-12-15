@@ -249,7 +249,7 @@ func (e *Emulator) saveWarm(ctx context.Context, strict bool) error {
 func (e *Emulator) awaitScrcpyExit(ctx context.Context, serial string) bool {
 	deadline := time.Now().Add(scrcpyGone)
 	for time.Now().Before(deadline) && ctx.Err() == nil {
-		out, err := e.adb.Shell(ctx, serial, "pgrep", "-f", shellQuote(scrcpyPattern(e.version)))
+		out, err := e.adb.Shell(ctx, serial, "pgrep", "-f", ShellQuote(scrcpyPattern(e.version)))
 		if err != nil || strings.TrimSpace(out) == "" {
 			return false
 		}

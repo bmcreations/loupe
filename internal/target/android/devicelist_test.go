@@ -426,7 +426,7 @@ done`
 // log, one per line, and "NEWLINE" for any argument holding a newline.
 func argvLogStub(log string) string {
 	return "nl=$(echo; echo .); nl=${nl%.}; for a; do case $a in *\"$nl\"*) echo NEWLINE;; *) printf '%s\\n' \"$a\";; esac; done >> " +
-		shellQuote(log) + "\n" + statStub
+		ShellQuote(log) + "\n" + statStub
 }
 
 // listShells is the shells a listing is tried under: sh, and any of the
@@ -566,7 +566,7 @@ func TestListProbeRealShell(t *testing.T) {
 			os.WriteFile(filepath.Join(gone, name), nil, 0o644)
 		}
 		rmBin := t.TempDir()
-		writeStub(t, rmBin, "stat", "rm -f "+shellQuote(filepath.Join(gone, "drop"))+"\n"+statStub)
+		writeStub(t, rmBin, "stat", "rm -f "+ShellQuote(filepath.Join(gone, "drop"))+"\n"+statStub)
 		out, _ := execRealScript(rmBin, listProbe(gone))
 		if _, err := parseListing(out); !errors.Is(err, errListingIncomplete) {
 			t.Fatalf("parseListing = %v; want incomplete\n%s", err, out)
@@ -662,7 +662,7 @@ func TestListProbeRealShell(t *testing.T) {
 				os.WriteFile(filepath.Join(d, f), nil, 0o644)
 			}
 			bin := t.TempDir()
-			writeStub(t, bin, "stat", ": > "+shellQuote(filepath.Join(d, "*"))+"\n"+statStub)
+			writeStub(t, bin, "stat", ": > "+ShellQuote(filepath.Join(d, "*"))+"\n"+statStub)
 			out := runListProbe(t, shell, bin, d)
 			l, err := parseListing(out)
 			if err != nil {
@@ -683,8 +683,8 @@ func TestListProbeRealShell(t *testing.T) {
 				os.WriteFile(filepath.Join(d, f), nil, 0o644)
 			}
 			bin := t.TempDir()
-			writeStub(t, bin, "stat", "rm -f "+shellQuote(filepath.Join(d, ".e"))+"; : > "+
-				shellQuote(filepath.Join(d, "*"))+"\n"+statStub)
+			writeStub(t, bin, "stat", "rm -f "+ShellQuote(filepath.Join(d, ".e"))+"; : > "+
+				ShellQuote(filepath.Join(d, "*"))+"\n"+statStub)
 			out := runListProbe(t, shell, bin, d)
 			if _, err := parseListing(out); !errors.Is(err, errListingIncomplete) {
 				t.Fatalf("%s: parseListing = %v; want incomplete\n%s", shell, err, out)

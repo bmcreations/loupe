@@ -114,6 +114,8 @@ for (const [name, t, want] of [
   ['a shut-down avd offers reset and delete', { ...base, id: 'avd:a', bootsOnOpen: true }, ['reset', 'delete']],
   ['a shut-down simulator offers delete only', { ...base, id: 'sim:U', bootsOnOpen: true }, ['delete']],
   ['a running simulator offers both', { ...base, id: 'sim:U' }, ['shutdown', 'delete']],
+  ['a stopped apksim simulator offers delete only', { ...base, kind: 'apksim', id: 'apksim:pixel', bootsOnOpen: true }, ['delete']],
+  ['a running apksim simulator offers shutdown and delete', { ...base, kind: 'apksim', id: 'apksim:pixel' }, ['shutdown', 'delete']],
   ['a pending simulator offers nothing', { ...base, id: 'sim-new:n' }, []],
   ['a creating avd offers nothing', { ...base, id: 'avd:a', state: 'creating' }, []],
   ['an unavailable avd offers nothing', { ...base, id: 'avd:a', available: false }, []],
@@ -129,6 +131,15 @@ for (const [name, t, want] of [
 ]) {
   test(`rowActions: ${name}`, () => assert.deepEqual(rowActions(t), want));
 }
+
+test('an apksim row is Android, names its transport and offers delete while stopped', () => {
+  const t = { id: 'apksim:pixel', kind: 'apksim', label: 'pixel', os: 'android', osVersion: '17', form: 'wear', transport: 'apksim', bootsOnOpen: true, available: true };
+  const m = rowModel(t, '', 0);
+  assert.equal(m.tile, 'android');
+  assert.equal(m.icon, 'phone');
+  assert.ok(m.detail.startsWith('apksim'), m.detail);
+  assert.ok(m.actions.includes('delete') && !m.actions.includes('reset'), m.actions.join(','));
+});
 
 for (const [name, args, want] of [
   ['a small move stays unlocked', { dx: -4, dy: 1 }, { locked: null, offset: 0, open: false, swallowClick: false }],

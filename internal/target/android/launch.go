@@ -51,7 +51,7 @@ func (t *Device) Launch(ctx context.Context, pkg, activity string) (*target.Laun
 
 // CheckLaunch implements Launcher.
 func (t *Device) CheckLaunch(pkg, activity string) error {
-	return checkAndroidLaunch(pkg, activity)
+	return CheckLaunch(pkg, activity)
 }
 
 // Terminate implements target.Terminator.
@@ -68,22 +68,22 @@ func (t *Device) Terminate(ctx context.Context, pkg string) error {
 // and prints nothing for a package that is not installed, so `pm path`
 // asks first, the way noActivityReason does.
 func terminateAndroid(ctx context.Context, sh shellFunc, pkg string) error {
-	if err := checkAndroidLaunch(pkg, ""); err != nil {
+	if err := CheckLaunch(pkg, ""); err != nil {
 		return err
 	}
-	out, err := sh(ctx, "pm", "path", shellQuote(pkg))
+	out, err := sh(ctx, "pm", "path", ShellQuote(pkg))
 	if err == nil && !strings.Contains(out, "package:") {
 		return fmt.Errorf("%w: %s", target.ErrAppNotInstalled, pkg)
 	}
-	if out, err := sh(ctx, "am", "force-stop", shellQuote(pkg)); err != nil {
+	if out, err := sh(ctx, "am", "force-stop", ShellQuote(pkg)); err != nil {
 		return fmt.Errorf("am force-stop %s: %w: %s", pkg, err, strings.TrimSpace(out))
 	}
 	return nil
 }
 
-// checkAndroidLaunch is the pattern check that keeps pkg and activity safe
+// CheckLaunch is the pattern check that keeps pkg and activity safe
 // to hand to the device's shell.
-func checkAndroidLaunch(pkg, activity string) error {
+func CheckLaunch(pkg, activity string) error {
 	if !ValidPackageName(pkg) {
 		return fmt.Errorf("%w: %q is not a package name", target.ErrBadLaunchName, pkg)
 	}
@@ -131,10 +131,10 @@ func launchAndroidOptions(ctx context.Context, sh shellFunc, pkg, activity strin
 		res, err := launchAndroid(ctx, sh, pkg, activity)
 		return res, false, err
 	}
-	if err := checkAndroidLaunch(pkg, activity); err != nil {
+	if err := CheckLaunch(pkg, activity); err != nil {
 		return nil, false, err
 	}
-	running := parsePidof(sh(ctx, "pidof", shellQuote(pkg))) > 0
+	running := parsePidof(sh(ctx, "pidof", ShellQuote(pkg))) > 0
 	res, err := startAndroid(ctx, sh, pkg, activity, true)
 	if err != nil {
 		return nil, false, err
@@ -144,9 +144,9 @@ func launchAndroidOptions(ctx context.Context, sh shellFunc, pkg, activity strin
 
 // launchAndroid is Launch over a shellFunc, so it can be tested without a
 // device. pkg and activity reach the device's shell only after their
-// pattern check and through shellQuote.
+// pattern check and through ShellQuote.
 func launchAndroid(ctx context.Context, sh shellFunc, pkg, activity string) (*target.LaunchResult, error) {
-	if err := checkAndroidLaunch(pkg, activity); err != nil {
+	if err := CheckLaunch(pkg, activity); err != nil {
 		return nil, err
 	}
 	return startAndroid(ctx, sh, pkg, activity, false)
@@ -160,7 +160,7 @@ func startAndroid(ctx context.Context, sh shellFunc, pkg, activity string, stop 
 		component = pkg + "/" + activity
 	} else {
 		out, err := sh(ctx, "cmd", "package", "resolve-activity", "--brief",
-			"-c", "android.intent.category.LAUNCHER", shellQuote(pkg))
+			"-c", "android.intent.category.LAUNCHER", ShellQuote(pkg))
 		if err != nil {
 			return nil, fmt.Errorf("resolve-activity %s: %w: %s", pkg, err, strings.TrimSpace(out))
 		}
@@ -173,13 +173,13 @@ func startAndroid(ctx context.Context, sh shellFunc, pkg, activity string, stop 
 	if stop {
 		am = append(am, "-S")
 	}
-	out, err := sh(ctx, append(am, "-n", shellQuote(component))...)
+	out, err := sh(ctx, append(am, "-n", ShellQuote(component))...)
 	res, err := parseAmStart(component, out, err)
 	if err != nil {
 		return nil, err
 	}
 	// The launch stands whatever pidof says; a pid it cannot give is 0.
-	res.PID = parsePidof(sh(ctx, "pidof", shellQuote(pkg)))
+	res.PID = parsePidof(sh(ctx, "pidof", ShellQuote(pkg)))
 	return res, nil
 }
 
@@ -213,7 +213,7 @@ func parseResolveActivity(out string) (string, bool) {
 // noActivityReason tells a package that is not installed from one with no
 // launcher activity, which resolve-activity answers identically.
 func noActivityReason(ctx context.Context, sh shellFunc, pkg string) error {
-	out, _ := sh(ctx, "pm", "path", shellQuote(pkg))
+	out, _ := sh(ctx, "pm", "path", ShellQuote(pkg))
 	if strings.Contains(out, "package:") {
 		return fmt.Errorf("%w: %s", ErrNoLaunchActivity, pkg)
 	}
@@ -233,7 +233,7 @@ func noActivityReason(ctx context.Context, sh shellFunc, pkg string) error {
 // server on api34_emoji_check, Chrome answered that way to two of three
 // VIEW intents for https://example.com after 12-24s, and was in front.
 func parseAmStart(component, out string, runErr error) (*target.LaunchResult, error) {
-	res, err := parseAm(component, out, runErr)
+	res, err := ParseAm(component, out, runErr)
 	if err != nil {
 		return nil, err
 	}
@@ -243,10 +243,10 @@ func parseAmStart(component, out string, runErr error) (*target.LaunchResult, er
 	return res, nil
 }
 
-// parseAm is parseAmStart without the fallback to the component asked for,
+// ParseAm is parseAmStart without the fallback to the component asked for,
 // which a VIEW intent does not have. label names what was started in an
 // error, and is all of the request an error carries.
-func parseAm(label, out string, runErr error) (*target.LaunchResult, error) {
+func ParseAm(label, out string, runErr error) (*target.LaunchResult, error) {
 	out = strings.TrimSpace(out)
 	var res target.LaunchResult
 	for _, line := range strings.Split(out, "\n") {
@@ -349,4 +349,72 @@ func APKPackage(ctx context.Context, aapt2, apk string) (string, error) {
 		return "", fmt.Errorf("aapt2 dump packagename printed %q", name)
 	}
 	return name, nil
+}
+
+// ParseAmStarting decides whether `am start` without -W started component.
+// Without -W am prints "Starting: Intent { cmp=<component> }" and no
+// Status line, so the Starting line has to name component, in either the
+// short form (pkg/.Main) or the full one (pkg/pkg.Main). am prints that
+// line before it fails, so it proves nothing alone: any Error or Exception
+// line, or a non-zero exit, fails the launch. An "Error:" line maps the way
+// ParseAm maps it, so a missing activity is still ErrNoSuchActivity.
+//
+// On a wear apksim, `am start -n` for a full class name printed the short
+// form and exited 0.
+func ParseAmStarting(component, out string, runErr error) (*target.LaunchResult, error) {
+	out = strings.TrimSpace(out)
+	started, bad := false, ""
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimSpace(line)
+		switch {
+		case strings.HasPrefix(line, "Error:"):
+			_, err := ParseAm(component, line, nil)
+			return nil, err
+		case strings.HasPrefix(line, "Starting: Intent {"):
+			// Before the Exception case: the component itself may have
+			// Exception in its name.
+			started = started || sameComponent(intentComponent(line), component)
+		case strings.HasPrefix(line, "Error"), strings.Contains(line, "Exception"):
+			// "Error type 3" comes before the "Error:" line that says
+			// what went wrong, so keep reading.
+			if bad == "" {
+				bad = line
+			}
+		}
+	}
+	if bad != "" {
+		return nil, fmt.Errorf("am start %s: %s", component, bad)
+	}
+	if runErr != nil {
+		return nil, fmt.Errorf("am start %s: %w: %s", component, runErr, target.LastLine(out))
+	}
+	if !started {
+		return nil, fmt.Errorf("am start %s: %q", component, out)
+	}
+	return &target.LaunchResult{Activity: component}, nil
+}
+
+// intentComponent is the cmp= field of an intent as am prints it, or "".
+func intentComponent(line string) string {
+	_, rest, ok := strings.Cut(line, " cmp=")
+	if !ok {
+		return ""
+	}
+	if i := strings.IndexAny(rest, " }"); i >= 0 {
+		rest = rest[:i]
+	}
+	return rest
+}
+
+// sameComponent reports whether a and b name one activity, either written
+// relative to its package with a leading dot or in full.
+func sameComponent(a, b string) bool {
+	full := func(c string) string {
+		pkg, cls, ok := strings.Cut(c, "/")
+		if ok && strings.HasPrefix(cls, ".") {
+			return pkg + "/" + pkg + cls
+		}
+		return c
+	}
+	return a != "" && full(a) == full(b)
 }

@@ -582,7 +582,7 @@ func TestWriteTalkBackOnKeepsOthers(t *testing.T) {
 	if err := writeTalkBack(context.Background(), f.run, true); err != nil {
 		t.Fatal(err)
 	}
-	want := "settings put secure enabled_accessibility_services " + shellQuote("com.other/.Svc:"+talkBackComponent)
+	want := "settings put secure enabled_accessibility_services " + ShellQuote("com.other/.Svc:"+talkBackComponent)
 	if countExact(f.calls, want) != 1 {
 		t.Fatalf("calls: %v, want %q", f.calls, want)
 	}
@@ -598,7 +598,7 @@ func TestWriteTalkBackOffRemovesOnlyTalkBack(t *testing.T) {
 	if err := writeTalkBack(context.Background(), f.run, false); err != nil {
 		t.Fatal(err)
 	}
-	want := "settings put secure enabled_accessibility_services " + shellQuote("com.other/.Svc")
+	want := "settings put secure enabled_accessibility_services " + ShellQuote("com.other/.Svc")
 	if countExact(f.calls, want) != 1 {
 		t.Fatalf("calls: %v, want %q", f.calls, want)
 	}
@@ -616,7 +616,7 @@ func TestWriteTalkBackQuotesTheServiceListItWrites(t *testing.T) {
 		t.Fatal(err)
 	}
 	next := dangerous + ":" + talkBackComponent
-	want := "settings put secure enabled_accessibility_services " + shellQuote(next)
+	want := "settings put secure enabled_accessibility_services " + ShellQuote(next)
 	if countExact(f.calls, want) != 1 {
 		t.Fatalf("calls: %v, want exactly one call: %q", f.calls, want)
 	}
@@ -780,7 +780,7 @@ func TestApplySettingsRollsBackOnFailureAndNamesTheRest(t *testing.T) {
 	// darkMode was read as "no" and requested as true (yes): forward writes
 	// "yes", rollback must write "no" back, after the forward writes.
 	forwardDark := indexOfExact(f.calls, "cmd uimode night yes")
-	rollbackDark := lastIndexOfExact(f.calls, "cmd uimode night "+shellQuote("no"))
+	rollbackDark := lastIndexOfExact(f.calls, "cmd uimode night "+ShellQuote("no"))
 	if forwardDark < 0 || rollbackDark < 0 || rollbackDark < forwardDark {
 		t.Fatalf("darkMode rollback missing or out of order: %v", f.calls)
 	}
@@ -788,14 +788,14 @@ func TestApplySettingsRollsBackOnFailureAndNamesTheRest(t *testing.T) {
 	// fontScale was read as "1.0" and requested as 1.2: rollback must put
 	// 1.0 back, after the forward write of 1.2.
 	forwardFont := indexOfExact(f.calls, "settings put system font_scale 1.2")
-	rollbackFont := lastIndexOfExact(f.calls, "settings put system font_scale "+shellQuote("1.0"))
+	rollbackFont := lastIndexOfExact(f.calls, "settings put system font_scale "+ShellQuote("1.0"))
 	if forwardFont < 0 {
 		t.Fatalf("forward fontScale write missing: %v", f.calls)
 	}
 	if rollbackFont < 0 || rollbackFont == forwardFont {
 		t.Fatalf("fontScale rollback missing: %v", f.calls)
 	}
-	if countExact(f.calls, "settings put system font_scale "+shellQuote("1.0")) != 1 {
+	if countExact(f.calls, "settings put system font_scale "+ShellQuote("1.0")) != 1 {
 		t.Fatalf("calls: %v", f.calls)
 	}
 
@@ -837,7 +837,7 @@ func TestApplySettingsRollsBackOnReadFailure(t *testing.T) {
 	if countExact(f.calls, "cmd uimode night yes") != 1 {
 		t.Fatalf("forward darkMode write missing: %v", f.calls)
 	}
-	if countExact(f.calls, "cmd uimode night "+shellQuote("no")) != 1 {
+	if countExact(f.calls, "cmd uimode night "+ShellQuote("no")) != 1 {
 		t.Fatalf("darkMode rollback missing: %v", f.calls)
 	}
 	if countCalls(f.calls, "settings put global window_animation_scale") != 0 {
@@ -867,7 +867,7 @@ func TestApplySettingsRollsBackAPartiallyWrittenField(t *testing.T) {
 	if countExact(f.calls, "settings put global window_animation_scale 0") != 1 {
 		t.Fatalf("forward write missing: %v", f.calls)
 	}
-	if countExact(f.calls, "settings put global window_animation_scale "+shellQuote("1.0")) != 1 {
+	if countExact(f.calls, "settings put global window_animation_scale "+ShellQuote("1.0")) != 1 {
 		t.Fatalf("partial key was not rolled back: %v", f.calls)
 	}
 }
@@ -892,7 +892,7 @@ func TestApplySettingsRollsBackPartialLayoutBoundsWrite(t *testing.T) {
 	if countExact(f.calls, "setprop debug.layout true") != 1 {
 		t.Fatalf("forward setprop missing: %v", f.calls)
 	}
-	if countExact(f.calls, "setprop debug.layout "+shellQuote("false")) != 1 {
+	if countExact(f.calls, "setprop debug.layout "+ShellQuote("false")) != 1 {
 		t.Fatalf("setprop was not rolled back: %v", f.calls)
 	}
 }
@@ -918,7 +918,7 @@ func TestApplySettingsRollsBackPartialTalkBackWrite(t *testing.T) {
 	if !equalSlices(failed, []string{"talkBack"}) {
 		t.Fatalf("failed = %v", failed)
 	}
-	want := "settings put secure enabled_accessibility_services " + shellQuote(talkBackComponent)
+	want := "settings put secure enabled_accessibility_services " + ShellQuote(talkBackComponent)
 	if countExact(f.calls, want) != 1 {
 		t.Fatalf("forward list write missing: %v", f.calls)
 	}
@@ -953,7 +953,7 @@ func TestApplySettingsRollsBackAfterTheRequestContextHasExpired(t *testing.T) {
 		t.Fatalf("failed = %v", failed)
 	}
 	// The rollback of darkMode must still have run, despite the expired ctx.
-	if countExact(f.calls, "cmd uimode night "+shellQuote("no")) != 1 {
+	if countExact(f.calls, "cmd uimode night "+ShellQuote("no")) != 1 {
 		t.Fatalf("rollback did not run against an expired context: %v", f.calls)
 	}
 }
@@ -965,7 +965,7 @@ func TestApplySettingsReportsNotRestoredWhenARollbackWriteFails(t *testing.T) {
 		answers: fullFakeAnswers(),
 		fail: map[string]error{
 			"settings put system font_scale 1.2":   errors.New("device offline"),
-			"cmd uimode night " + shellQuote("no"): errors.New("device offline, still"),
+			"cmd uimode night " + ShellQuote("no"): errors.New("device offline, still"),
 		},
 	}
 	failed, notRestored, err := newFakeSettings(f).ApplySettings(context.Background(), map[string]any{
@@ -1007,14 +1007,14 @@ func TestApplySettingsRollbackRestoresRawValuesNotBoolRoundedOnes(t *testing.T) 
 	if len(notRestored) != 0 {
 		t.Fatalf("notRestored: %v", notRestored)
 	}
-	if countExact(f.calls, "cmd uimode night "+shellQuote("auto")) != 1 {
+	if countExact(f.calls, "cmd uimode night "+ShellQuote("auto")) != 1 {
 		t.Fatalf("darkMode should roll back to auto, not no: %v", f.calls)
 	}
 	if countCalls(f.calls, "settings delete system font_scale") != 1 {
 		t.Fatalf("fontScale should roll back via delete, not a put: %v", f.calls)
 	}
 	for _, key := range []string{"window_animation_scale", "transition_animation_scale"} {
-		if countExact(f.calls, "settings put global "+key+" "+shellQuote("0.5")) != 1 {
+		if countExact(f.calls, "settings put global "+key+" "+ShellQuote("0.5")) != 1 {
 			t.Fatalf("%s should roll back to 0.5: %v", key, f.calls)
 		}
 	}
@@ -1031,9 +1031,9 @@ func TestADBTargetSerializesApplySettings(t *testing.T) {
 	dir := t.TempDir()
 	logPath := dir + "/log.txt"
 	script := "#!/bin/sh\n" +
-		"echo \"$(date +%s%N) start $$\" >> " + shellQuote(logPath) + "\n" +
+		"echo \"$(date +%s%N) start $$\" >> " + ShellQuote(logPath) + "\n" +
 		"sleep 0.05\n" +
-		"echo \"$(date +%s%N) end $$\" >> " + shellQuote(logPath) + "\n" +
+		"echo \"$(date +%s%N) end $$\" >> " + ShellQuote(logPath) + "\n" +
 		"echo 'Night mode: no'\n" +
 		"exit 0\n"
 	fakeAdb := dir + "/adb"
@@ -1135,7 +1135,7 @@ func TestApplySettingsRollbackRunsOnADetachedContextWithItsOwnTimeout(t *testing
 		t.Fatalf("notRestored = %v -- rollback did not complete despite the parent being canceled", notRestored)
 	}
 
-	rollbackCmd := "cmd uimode night " + shellQuote("no")
+	rollbackCmd := "cmd uimode night " + ShellQuote("no")
 	snap, ok := f.ctxSnapshotOfCall[rollbackCmd]
 	if !ok {
 		t.Fatalf("rollback command never ran: %v", f.calls)

@@ -177,7 +177,7 @@ func runAsCheck(ctx context.Context, sh shellFunc, pkg string) error {
 	if err == nil || errors.Is(err, ErrNotDebuggable) {
 		return err
 	}
-	if p, _ := sh(ctx, "pm", "path", shellQuote(pkg)); !strings.Contains(p, "package:") && ctx.Err() == nil {
+	if p, _ := sh(ctx, "pm", "path", ShellQuote(pkg)); !strings.Contains(p, "package:") && ctx.Err() == nil {
 		return fmt.Errorf("%w: %s", target.ErrAppNotInstalled, pkg)
 	}
 	if msg := strings.TrimSpace(out); msg != "" {
@@ -187,7 +187,7 @@ func runAsCheck(ctx context.Context, sh shellFunc, pkg string) error {
 }
 
 func (d *launchInjector) launchWith(ctx context.Context, pkg, activity string, exts []target.LaunchExtension) (*target.LaunchWithResult, error) {
-	if err := checkAndroidLaunch(pkg, activity); err != nil {
+	if err := CheckLaunch(pkg, activity); err != nil {
 		return nil, err
 	}
 	d.attached.launching.Lock()
@@ -266,7 +266,7 @@ func (d *launchInjector) waitPid(ctx context.Context, pkg string) (int, error) {
 	wait := cmp.Or(d.pidWait, launchPidWait)
 	deadline := time.Now().Add(wait)
 	for {
-		out, err := d.sh(ctx, "pidof "+shellQuote(pkg))
+		out, err := d.sh(ctx, "pidof "+ShellQuote(pkg))
 		if f := strings.Fields(out); err == nil && len(f) > 0 {
 			if pid, err := strconv.Atoi(f[0]); err == nil && pid > 0 {
 				return pid, nil
@@ -299,7 +299,7 @@ func (d *launchInjector) attach(ctx context.Context, pkg string, pid int, e targ
 	if err := d.push(ctx, e.Agent.Dex, launchExtTmp+"/"+dex); err != nil {
 		return err
 	}
-	q := shellQuote
+	q := ShellQuote
 	script := "mkdir -p " + q(launchExtDir) + " && cd " + q(launchExtDir) +
 		" && rm -f " + q(so) + " " + q(dex) +
 		" && cp " + q(launchExtTmp+"/"+so) + " " + q(launchExtTmp+"/"+dex) + " ." +
@@ -322,7 +322,7 @@ func (d *launchInjector) attach(ctx context.Context, pkg string, pid int, e targ
 // mapped reports whether so, under the app's code_cache/loupe-ext, is in
 // pid's maps. Only loupe writes that directory.
 func (d *launchInjector) mapped(ctx context.Context, pkg string, pid int, so string) bool {
-	script := "grep -c -F " + shellQuote("/"+launchExtDir+"/"+so) + " /proc/" + strconv.Itoa(pid) + "/maps"
+	script := "grep -c -F " + ShellQuote("/"+launchExtDir+"/"+so) + " /proc/" + strconv.Itoa(pid) + "/maps"
 	out, _ := runAsPkg(ctx, d.sh, pkg, script)
 	n, err := strconv.Atoi(strings.TrimSpace(out))
 	return err == nil && n > 0

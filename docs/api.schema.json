@@ -6,6 +6,9 @@
     "DELETE /api/camera/feed 200": {
       "$ref": "#/$defs/httpapi.CameraResponse"
     },
+    "DELETE /api/camera/helper 200": {
+      "$ref": "#/$defs/httpapi.CameraHelperResponse"
+    },
     "DELETE /api/claims 409": {
       "$ref": "#/$defs/httpapi.ErrorResponse"
     },
@@ -101,6 +104,9 @@
     },
     "GET /api/app ?package=": {
       "$ref": "#/$defs/httpapi.AppPIDResponse"
+    },
+    "GET /api/apps": {
+      "$ref": "#/$defs/httpapi.AppsResponse"
     },
     "GET /api/auth": {
       "$ref": "#/$defs/httpapi.AuthResponse"
@@ -293,6 +299,12 @@
     },
     "POST /api/camera request": {
       "$ref": "#/$defs/httpapi.CameraHostRequest"
+    },
+    "POST /api/camera/helper 200": {
+      "$ref": "#/$defs/httpapi.CameraHelperResponse"
+    },
+    "POST /api/camera/helper request": {
+      "$ref": "#/$defs/httpapi.CameraHelperRequest"
     },
     "POST /api/claims 200": {
       "$ref": "#/$defs/httpapi.ClaimInfo"
@@ -584,6 +596,9 @@
         },
         "addr": {
           "type": "string"
+        },
+        "apksim": {
+          "type": "boolean"
         },
         "bitRate": {
           "type": "integer"
@@ -925,6 +940,12 @@
         "adbVersion": {
           "type": "string"
         },
+        "apksimPackInstalled": {
+          "type": "boolean"
+        },
+        "apksimSupported": {
+          "type": "boolean"
+        },
         "canInstall": {
           "type": "boolean"
         },
@@ -955,7 +976,9 @@
         "canInstall",
         "canUpgrade",
         "installing",
-        "adbInstalled"
+        "adbInstalled",
+        "apksimSupported",
+        "apksimPackInstalled"
       ],
       "type": "object"
     },
@@ -986,6 +1009,20 @@
       "required": [
         "package",
         "pid"
+      ],
+      "type": "object"
+    },
+    "httpapi.AppsResponse": {
+      "properties": {
+        "apps": {
+          "items": {
+            "$ref": "#/$defs/target.InstalledApp"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "apps"
       ],
       "type": "object"
     },
@@ -1025,6 +1062,31 @@
         "method",
         "pairing",
         "canPair"
+      ],
+      "type": "object"
+    },
+    "httpapi.CameraHelperRequest": {
+      "properties": {
+        "path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "type": "object"
+    },
+    "httpapi.CameraHelperResponse": {
+      "properties": {
+        "ok": {
+          "type": "boolean"
+        },
+        "path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "ok"
       ],
       "type": "object"
     },
@@ -1445,7 +1507,6 @@
         "label",
         "os",
         "devices",
-        "pairs",
         "nameRule"
       ],
       "type": "object"
@@ -7043,6 +7104,12 @@
         "lastError": {
           "type": "string"
         },
+        "limitations": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "os": {
           "type": "string"
         },
@@ -7051,6 +7118,9 @@
         },
         "paused": {
           "type": "boolean"
+        },
+        "profile": {
+          "type": "string"
         },
         "reason": {
           "type": "string"
@@ -7319,12 +7389,24 @@
           },
           "type": "array"
         },
+        "distribution": {
+          "type": "string"
+        },
+        "minProtocol": {
+          "type": "integer"
+        },
+        "protocol": {
+          "type": "integer"
+        },
         "version": {
           "type": "string"
         }
       },
       "required": [
-        "version"
+        "version",
+        "protocol",
+        "minProtocol",
+        "capabilities"
       ],
       "type": "object"
     },
@@ -7684,6 +7766,9 @@
         "elapsedMs": {
           "type": "integer"
         },
+        "lastError": {
+          "type": "string"
+        },
         "logPath": {
           "type": "string"
         },
@@ -7700,6 +7785,9 @@
           "type": "string"
         },
         "simState": {
+          "type": "string"
+        },
+        "stage": {
           "type": "string"
         },
         "state": {
@@ -7866,6 +7954,30 @@
       "required": [
         "name",
         "label"
+      ],
+      "type": "object"
+    },
+    "target.InstalledApp": {
+      "properties": {
+        "label": {
+          "type": "string"
+        },
+        "launchable": {
+          "type": "boolean"
+        },
+        "package": {
+          "type": "string"
+        },
+        "versionCode": {
+          "type": "integer"
+        },
+        "versionName": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "package",
+        "launchable"
       ],
       "type": "object"
     },

@@ -10,6 +10,26 @@ type AppInfo interface {
 	ForegroundApp(ctx context.Context) (*App, error)
 }
 
+// AppLister is implemented by targets that can list the apps installed on
+// them, for a picker that launches one by package. Only apksim implements
+// it so far.
+type AppLister interface {
+	// InstalledApps lists the installed apps, sorted by package, and an
+	// empty slice when there are none.
+	InstalledApps(ctx context.Context) ([]InstalledApp, error)
+}
+
+// InstalledApp is one installed app. Label and the versions are filled when
+// the target records them. Launchable says whether the app has an activity a
+// launch by package alone can start.
+type InstalledApp struct {
+	Package     string `json:"package"`
+	Label       string `json:"label,omitempty"`
+	VersionName string `json:"versionName,omitempty"`
+	VersionCode int    `json:"versionCode,omitempty"`
+	Launchable  bool   `json:"launchable"`
+}
+
 // AppPIDFinder is implemented by targets that can name a running app's
 // process ID, looked up on the target itself rather than on the host, so
 // two simulators running the same app are never confused.
@@ -33,6 +53,10 @@ type AppRunningChecker interface {
 // letter tile instead. VersionName, VersionCode, PID and APKPath are filled
 // on a best-effort basis: only the resumed activity is required to build an
 // App at all.
+//
+// An App with an empty Package is a target that is up with no app running:
+// an apksim simulator before its first launch. Android devices answer an
+// error instead when no activity is resumed.
 type App struct {
 	Package     string `json:"package"`
 	Activity    string `json:"activity"`

@@ -15,6 +15,7 @@ import (
 
 	"github.com/bmcreations/loupe/internal/pairing"
 	"github.com/bmcreations/loupe/internal/target/android"
+	"github.com/bmcreations/loupe/internal/target/android/apksim"
 
 	"github.com/bmcreations/loupe/internal/target"
 )
@@ -27,7 +28,7 @@ const deviceLifeTimeout = 45 * time.Second
 // lifeManaged reports whether a target id (local or owner id) is a managed
 // virtual device that supports boot and shutdown.
 func lifeManaged(id string) bool {
-	return strings.HasPrefix(id, "avd:") || strings.HasPrefix(id, "sim:") || strings.HasPrefix(id, "apksim:")
+	return strings.HasPrefix(id, "avd:") || strings.HasPrefix(id, "sim:") || strings.HasPrefix(id, apksim.Prefix)
 }
 
 // deviceActions is which picker actions a target offers. The client's
@@ -46,7 +47,7 @@ func deviceActions(ti TargetInfo) []string {
 		}
 		return []string{"shutdown"}
 	}
-	if !strings.HasPrefix(ti.ID, "avd:") && !strings.HasPrefix(ti.ID, "sim:") {
+	if !lifeManaged(ti.ID) {
 		return nil
 	}
 	avd := strings.HasPrefix(ti.ID, "avd:")
@@ -301,14 +302,23 @@ func (s *Server) deviceLife(w http.ResponseWriter, r *http.Request, action strin
 
 // bootInProgress reports whether an AVD's emulator process is alive though
 // the target has not attached, as when a boot outran ?wait= and adb still
-// calls it offline. The picker offers shutdown only once a device attaches,
-// so without this a stuck boot could only be stopped by its pid.
+// calls it offline, or whether an apksim simulator is still booting. The
+// picker offers shutdown only once a device attaches, so without this a
+// stuck boot could only be stopped by its pid.
 func bootInProgress(ctx context.Context, t target.Target, ti TargetInfo) bool {
-	if !strings.HasPrefix(ti.ID, "avd:") || ti.State == "creating" || !ti.Available {
+	if ti.State == "creating" || !ti.Available {
 		return false
 	}
 	br, ok := t.(target.BootReporter)
-	return ok && br.BootStatus(ctx).ProcessAlive
+	switch {
+	case !ok:
+		return false
+	case strings.HasPrefix(ti.ID, "avd:"):
+		return br.BootStatus(ctx).ProcessAlive
+	case strings.HasPrefix(ti.ID, apksim.Prefix):
+		return br.BootStatus(ctx).State == "booting"
+	}
+	return false
 }
 
 // bootUnfinisher is a simulator whose boot, started by this server, has not
@@ -551,7 +561,7 @@ func (s *Server) handleDeviceBoot(w http.ResponseWriter, r *http.Request) {
 	case !listed:
 		refuse(http.StatusUnprocessableEntity, ErrorResponse{Error: fmt.Sprintf("%s is not in the target list", id), Code: ErrCodeNotSupported})
 		return
-	case !starts || (!strings.HasPrefix(id, "avd:") && !strings.HasPrefix(id, "sim:")):
+	case !starts || !lifeManaged(id):
 		refuse(http.StatusUnprocessableEntity, ErrorResponse{Error: fmt.Sprintf("%s is not a loupe AVD or simulator", id), Code: ErrCodeNotSupported})
 		return
 	case ti.State == "creating" || !ti.Available:

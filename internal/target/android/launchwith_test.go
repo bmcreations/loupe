@@ -119,13 +119,13 @@ func TestLaunchWithAttachesInOrder(t *testing.T) {
 		"launch com.example.app ",
 		"sh pidof 'com.example.app'",
 		"reverse localabstract:ext-sock tcp:18492",
-		"sh run-as 'com.example.app' sh -c " + shellQuote("grep -c -F '/code_cache/loupe-ext/ext.so' /proc/1234/maps"),
+		"sh run-as 'com.example.app' sh -c " + ShellQuote("grep -c -F '/code_cache/loupe-ext/ext.so' /proc/1234/maps"),
 		"push libagent.so /data/local/tmp/loupe-ext/ext.so",
 		"push runtime.dex /data/local/tmp/loupe-ext/ext.dex",
-		"sh run-as 'com.example.app' sh -c " + shellQuote("mkdir -p 'code_cache/loupe-ext' && cd 'code_cache/loupe-ext'"+
+		"sh run-as 'com.example.app' sh -c " + ShellQuote("mkdir -p 'code_cache/loupe-ext' && cd 'code_cache/loupe-ext'"+
 			" && rm -f 'ext.so' 'ext.dex' && cp '/data/local/tmp/loupe-ext/ext.so' '/data/local/tmp/loupe-ext/ext.dex' . && chmod 444 'ext.dex'"),
 		"sh am attach-agent 'com.example.app' '" + dir + "/ext.so=runtime=" + dir + "/ext.dex,server=local:ext-sock'",
-		"sh run-as 'com.example.app' sh -c " + shellQuote("grep -c -F '/code_cache/loupe-ext/ext.so' /proc/1234/maps"),
+		"sh run-as 'com.example.app' sh -c " + ShellQuote("grep -c -F '/code_cache/loupe-ext/ext.so' /proc/1234/maps"),
 	}
 	if !reflect.DeepEqual(f.log, want) {
 		t.Errorf("calls:\n%s\nwant:\n%s", strings.Join(f.log, "\n"), strings.Join(want, "\n"))

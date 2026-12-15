@@ -559,7 +559,13 @@ func (s *Server) handleInput(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			if err := ln.CheckLaunch(req.Package, req.Activity); err != nil {
-				writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: err.Error()})
+				// A launch the target has no way to make is 501 like any
+				// other call it cannot make; a bad name is the caller's 400.
+				status := http.StatusBadRequest
+				if errors.Is(err, target.ErrNoControl) {
+					status = http.StatusNotImplemented
+				}
+				writeJSON(w, status, ErrorResponse{Error: err.Error()})
 				return
 			}
 			if opts := launchOptions(req); !opts.Empty() {
@@ -2083,6 +2089,14 @@ func (s *Server) handleUninstall(w http.ResponseWriter, r *http.Request) {
 	// Each refusal no retry can change comes before arbitration, so a claim
 	// or a hold never hides it.
 	un, ok := t.(target.Uninstaller)
+	if !ok && t.Kind() == target.KindAPKSim {
+		// An apksim simulator is Android, so the 400 below would be wrong:
+		// it is a call this kind cannot make, 501 like long press.
+		writeJSON(w, http.StatusNotImplemented, ErrorResponse{
+			Error: fmt.Sprintf("target %q cannot uninstall an app: an apksim simulator has no uninstall", t.ID()),
+		})
+		return
+	}
 	if !ok {
 		writeJSON(w, http.StatusBadRequest, ErrorResponse{
 			Error: fmt.Sprintf("target %q cannot uninstall an app through loupe: Android only", t.ID()),

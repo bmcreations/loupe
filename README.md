@@ -100,6 +100,26 @@ on an AVD boot still running.
 [docs/cli.md](docs/cli.md) covers the commands, [docs/mcp.md](docs/mcp.md)
 the tools, and [docs/agent-api.md](docs/agent-api.md) every HTTP route.
 
+### Android simulators (apksim, opt-in)
+
+An apksim simulator runs one Android 17 app natively on the Mac, with no
+emulator. It is off until you turn it on, with `-apksim` or the `apksim`
+setting, and then it needs an `android` CLI that lists the `apksim` command
+(`apksimSupported` in `GET /api/android/cli`; checked against CLI
+1.1.17205650). The engine pack is a separate download of about 280 MB, made
+the first time a simulator starts, and takes about 590 MB on disk. Streaming needs two helpers, built with
+`make apksim`; without them screenshots, input and the other agent calls
+still work, and the row carries `noVideo`. The stream is encoded by a helper
+that ships in this repo, so it needs no ffmpeg.
+
+An agent reads what a simulator cannot do before it claims one. Each
+`apksim:<name>` row in `GET /api/targets` (the `targets` tool in MCP) has a
+`profile` (`phone`, `phone-small`, `foldable`, `tablet`, `tv` or `wear`) and
+a `limitations` list, such as `noPlayServices`, `noCamera` and `singleApp`.
+The calls a simulator cannot make, and a log read that is a dump only, are
+listed in [targets.md](docs/targets.md#apksim-simulators) and
+[agent-api.md](docs/agent-api.md#apksim-limitations).
+
 ## What it does
 
 <p align="center">
@@ -115,6 +135,9 @@ the tools, and [docs/agent-api.md](docs/agent-api.md) every HTTP route.
   30. Save & Shut Down keeps what you installed for every later boot, Reset
   returns one to a clean state, and New device creates an AVD from
   the system images you have.
+- **Android simulators (apksim)**, off by default. Each runs one Android 17
+  app natively on the Mac, with no emulator. See
+  [Android simulators](#android-simulators-apksim-opt-in).
 - **iOS simulators** through [simcap](https://github.com/bmcreations/simcap).
   Physical iPhones and iPads over USB, and over Wi-Fi from iOS 27. See
   [docs/ios.md](docs/ios.md).

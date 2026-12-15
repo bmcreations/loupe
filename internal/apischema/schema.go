@@ -87,6 +87,7 @@ var endpoints = []endpoint{
 	{"DELETE /api/servers 404", dirResponse, httpapi.ErrorResponse{}},
 	{"GET /api/ui", dirResponse, httpapi.UIResponse{}},
 	{"GET /api/app", dirResponse, target.App{}},
+	{"GET /api/apps", dirResponse, httpapi.AppsResponse{}},
 	// ?package=<name> answers a named app's process ID instead.
 	{"GET /api/app ?package=", dirResponse, httpapi.AppPIDResponse{}},
 	{"PUT /api/app-file", dirResponse, httpapi.AppFileResponse{}},
@@ -134,6 +135,9 @@ var endpoints = []endpoint{
 	{"POST /api/camera 200", dirResponse, httpapi.CameraResponse{}},
 	{"DELETE /api/camera 200", dirResponse, httpapi.CameraResponse{}},
 	{"DELETE /api/camera/feed 200", dirResponse, httpapi.CameraResponse{}},
+	{"POST /api/camera/helper request", dirRequest, httpapi.CameraHelperRequest{}},
+	{"POST /api/camera/helper 200", dirResponse, httpapi.CameraHelperResponse{}},
+	{"DELETE /api/camera/helper 200", dirResponse, httpapi.CameraHelperResponse{}},
 	{"GET /api/clipboard", dirResponse, httpapi.ClipboardResponse{}},
 	{"POST /api/clipboard request", dirRequest, httpapi.ClipboardRequest{}},
 	{"POST /api/clipboard 200", dirResponse, httpapi.OKResponse{}},

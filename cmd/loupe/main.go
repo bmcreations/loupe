@@ -31,6 +31,7 @@ import (
 	"github.com/bmcreations/loupe/internal/target/ios"
 
 	"github.com/bmcreations/loupe/internal/target/android"
+	"github.com/bmcreations/loupe/internal/target/android/apksim"
 
 	"github.com/bmcreations/loupe/internal/awake"
 	"github.com/bmcreations/loupe/internal/bonjour"
@@ -276,6 +277,7 @@ func main() {
 		simPauseSec   = flag.Int("simulator-pause", def.SimulatorPauseSec, "seconds a simulator this server booted slim goes unused before it is frozen; 0 never freezes")
 		simShutSec    = flag.Int("simulator-shutdown", def.SimulatorShutdownSec, "seconds a simulator this server booted slim goes unused before it is shut down; 0 never shuts one down")
 		shareClipFlag = flag.Bool("shared-clipboard", def.SharedClipboard, "share one clipboard across every open target and this Mac's pasteboard")
+		apksimFlag    = flag.Bool("apksim", def.APKSim, "offer apksim devices, which run one Android app natively on this Mac; needs an android CLI with the apksim command")
 		emuWindowFlag = flag.Bool("emulator-window", def.EmulatorWindow, "open the emulator's window when booting an AVD; off runs it headless with no audio")
 		tracePath     = flag.String("trace", "", "write a JSON-lines trace of per-second stream metrics to this file")
 		t3Projects    = flag.String("t3-projects", "", "comma-separated T3 Code project paths whose threads a flag can be sent to")
@@ -342,6 +344,9 @@ func main() {
 	}
 	if !pinned["sharedClipboard"] {
 		*shareClipFlag = cfg.SharedClipboard
+	}
+	if !pinned["apksim"] {
+		*apksimFlag = cfg.APKSim
 	}
 	if !pinned["emulatorPauseSec"] {
 		*emuPauseSec = cfg.EmulatorPauseSec
@@ -571,6 +576,9 @@ func main() {
 	// already own. Every device is registered, ready or not: one that is
 	// unauthorized is listed with the reason, which is how the user learns to
 	// accept the prompt.
+	// feed is adb's device sync, nil without adb. apksim adoption replays its
+	// last listing.
+	var feed *deviceSync
 	if needScrcpy && !skipADB {
 		build := func(d android.DeviceInfo) target.Target {
 			return android.NewDevice(adb, d, jar, scrcpyVersion)
@@ -581,32 +589,39 @@ func main() {
 		names := func(ctx context.Context, ds []android.DeviceInfo) []android.DeviceInfo {
 			return models.Resolve(ctx, avds.Resolve(ctx, ds))
 		}
+		feed = &deviceSync{names: names, forget: avds.Reset, apply: func(ds []android.DeviceInfo) int {
+			return mgr.SyncDevices(ds, build)
+		}}
 		devices, err := adb.Devices(ctx)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "warning: adb device discovery failed: %v\n", err)
 		}
-		devices = names(ctx, devices)
+		devices = feed.listed(ctx, devices)
 		for _, d := range devices {
 			switch {
 			case d.AVD != "":
 				fmt.Printf("target: %s (running avd:%s)\n", d.Serial, d.AVD)
+			case d.Emulator && d.Class == android.EmulatorDroidsim:
+				fmt.Printf("target: %s (droidsim instance, not listed as a device)\n", d.Serial)
+			case d.Emulator && d.Class == android.EmulatorPending:
+				fmt.Printf("target: %s (emulator not yet identified, adb state is %q; held until it is)\n", d.Serial, d.State)
 			case d.Emulator:
-				// An emulator whose AVD this scan did not find is still an adb
-				// device and streams fine, so register it rather than skipping.
+				// An emulator that is neither an AVD nor droidsim is still an adb
+				// device and streams fine, so register it.
 				fmt.Printf("target: %s (running emulator)\n", d.Label())
 			case !d.Ready():
 				fmt.Printf("target: %s (not ready, adb state is %q)\n", d.Serial, d.State)
 			default:
 				fmt.Printf("target: %s\n", d.Label())
 			}
-			if d.Ready() {
+			if d.Ready() && (!d.Emulator || d.AVD != "" || d.Class == android.EmulatorOther) {
 				registered++
 			}
 		}
-		mgr.SyncDevices(devices, build)
+		go feed.retryPending(ctx)
 		go func() {
 			defer close(watcherDone)
-			watchDevices(ctx, adb, names, mgr, build, tracer, adbKick)
+			watchDevices(ctx, adb, feed, mgr, tracer, adbKick)
 		}()
 	} else {
 		close(watcherDone)
@@ -694,6 +709,7 @@ func main() {
 		SimulatorPauseSec:    *simPauseSec,
 		SimulatorShutdownSec: *simShutSec,
 		SharedClipboard:      *shareClipFlag,
+		APKSim:               *apksimFlag,
 		TLSCert:              *tlsCert,
 		TLSKey:               *tlsKey,
 		Bonjour:              *bonjourFlag,
@@ -704,6 +720,7 @@ func main() {
 
 	api := httpapi.NewServer(mgr, web.FS, tracer)
 	api.SetVersion(loupeVersion())
+	api.SetDistribution(httpapi.DistributionFromEnv())
 	// Detected once, off the startup path; a GET /api/config that arrives
 	// first waits for this one run rather than starting its own.
 	hostModel := sync.OnceValue(func() string { return httpapi.DetectHostModel(context.Background()) })
@@ -783,9 +800,35 @@ func main() {
 		FindCLI:   findCLI, SDK: sdkRoot,
 		FindADB:      func() string { return android.FindADB(*adbPath) },
 		ADBInstalled: kickADB,
-		Trace:        tracer.Record,
+		// An install or upgrade can bring the apksim command: list the rows.
+		Changed: func() { go api.SyncAPKSim() },
+		Trace:   tracer.Record,
 	})
 	api.SetAndroidTools(androidTools)
+	// apksim simulators: rows while the setting is on and the CLI has the
+	// command. Turning the setting on lists them and adopts engines a
+	// previous loupe left running; the config apply func below passes every
+	// change on.
+	if apksimStore, err := apksim.DefaultStore(); err != nil {
+		fmt.Fprintf(os.Stderr, "warning: apksim off, no place for its files: %v\n", err)
+		androidTools.SetAPKSim(*apksimFlag)
+	} else {
+		apksimRT := apksim.NewRuntime(apksim.RuntimeConfig{
+			Store:   apksimStore,
+			Video:   apksim.NewVideo(),
+			CLI:     findCLI,
+			PackDir: androidTools.APKSimPackDir,
+			ADB:     adb,
+		})
+		apksimHost := httpapi.NewAPKSimHost(ctx, apksimRT, androidTools.APKSimOffered, androidTools.APKSimPackDir)
+		if feed != nil {
+			// An adopted engine's serial was dropped from adb's listings as a
+			// droidsim instance nothing owned; offer it to its row now.
+			apksimHost.OnAdopt(func() { feed.replay(ctx) })
+		}
+		api.SetAPKSimHost(apksimHost)
+		api.SetAPKSim(*apksimFlag)
+	}
 	// Firebase remote devices, reserved through the same CLI. Independent of
 	// where AVDs live. Whatever a previous run left reserved is released now.
 	// The CLI is looked up per call: one installed later needs no restart.
@@ -857,6 +900,7 @@ func main() {
 		emuWindow.Store(c.EmulatorWindow)
 		emuKeep.Store(c.EmulatorKeepState)
 		mgr.SetSimulatorSlim(c.SimulatorSlim)
+		api.SetAPKSim(c.APKSim)
 		share.SetEnabled(c.SharedClipboard)
 		mgr.SetEmulatorPause(time.Duration(c.EmulatorPauseSec) * time.Second)
 		mgr.SetEmulatorShutdown(time.Duration(c.EmulatorShutdownSec) * time.Second)
@@ -1279,8 +1323,10 @@ func watchIOSDevices(ctx context.Context, mgr *httpapi.Manager) {
 // connection, which is what target.ADBHealth is for: after a few failures in
 // a row adb targets are reported unavailable with the reason, and after a
 // few more the server is restarted. A receive on kick ends the wait between
-// tries early, for adb that has just been installed.
-func watchDevices(ctx context.Context, adb android.ADB, names func(context.Context, []android.DeviceInfo) []android.DeviceInfo, mgr *httpapi.Manager, build func(android.DeviceInfo) target.Target, tr *trace.Writer, kick <-chan struct{}) {
+// tries early, for adb that has just been installed. Each listing goes
+// through feed, which also tries emulator serials still pending again
+// between listings.
+func watchDevices(ctx context.Context, adb android.ADB, feed *deviceSync, mgr *httpapi.Manager, tr *trace.Writer, kick <-chan struct{}) {
 	health := android.NewADBHealth()
 	backoff := time.Second
 	for {
@@ -1294,8 +1340,9 @@ func watchDevices(ctx context.Context, adb android.ADB, names func(context.Conte
 					tr.Record(map[string]any{"kind": "adb", "state": "reachable"})
 				}
 			}
-			mgr.SyncDevices(names(ctx, ds), build)
+			feed.listed(ctx, ds)
 		})
+		feed.reset()
 		if ctx.Err() != nil {
 			return
 		}
