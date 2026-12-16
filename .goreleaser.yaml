@@ -2,25 +2,49 @@ version: 2
 
 project_name: loupe
 
+before:
+  hooks:
+    - make verify-apksim
+
 builds:
-  - main: ./cmd/loupe
+  - &darwin_build
+    id: darwin
+    main: ./cmd/loupe
     binary: loupe
     env:
       - CGO_ENABLED=0
     flags:
       - -trimpath
-    goos: [darwin, linux]
+    goos: [darwin]
     goarch: [arm64, amd64]
     ldflags:
       - -s -w -X main.version={{.Version}}
 
+  - <<: *darwin_build
+    id: linux
+    goos: [linux]
+
 archives:
-  - formats: [tar.gz]
+  - &linux_archive
+    id: linux
+    ids: [linux]
+    formats: [tar.gz]
     name_template: "{{ .ProjectName }}_{{ .Os }}_{{ .Arch }}"
     files:
       - LICENSE
       - README.md
       - THIRD_PARTY_NOTICES.md
+  - <<: *linux_archive
+    id: darwin
+    ids: [darwin]
+    files:
+      - LICENSE
+      - README.md
+      - THIRD_PARTY_NOTICES.md
+      - src: .build/loupe-apksim-enc
+        strip_parent: true
+      - src: .build/loupe-apksim-capture.dylib
+        strip_parent: true
 
 checksum:
   name_template: checksums.txt
@@ -47,6 +71,9 @@ brews:
     license: Apache-2.0
     install: |
       bin.install "loupe"
+      if OS.mac?
+        bin.install "loupe-apksim-enc", "loupe-apksim-capture.dylib"
+      end
     # Loopback: without a certificate loupe refuses plain HTTP on any other
     # address, so ":18456" would exit at start and crash-loop the service.
     # PATH adds the Android SDK's platform-tools, where adb usually is.

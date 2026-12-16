@@ -1,9 +1,13 @@
 # Releasing
 
 A tag starting `v` and a version number (`v0.2.0`) runs
-`.github/workflows/release.yml`. GoReleaser (`.goreleaser.yaml`) builds
-`loupe` for macOS and Linux on arm64 and amd64 with `CGO_ENABLED=0`,
-stamps `loupe version` from the tag, attaches the archives and
+`.github/workflows/release.yml` on macOS (`macos-15`). The job builds the
+universal `loupe-apksim-capture.dylib` and `loupe-apksim-enc` helpers
+automatically (`make apksim SIGN_ID=`), then runs GoReleaser
+(`.goreleaser.yaml`). GoReleaser checks both helpers (`make verify-apksim`),
+builds `loupe` for macOS and Linux on arm64 and amd64 with `CGO_ENABLED=0`,
+stamps `loupe version` from the tag, packages the helpers beside `loupe` in
+the macOS tarballs and Homebrew formula, attaches the archives and
 `checksums.txt` to a GitHub release, and commits the updated `loupe.rb`
 to [bmcreations/homebrew-tap](https://github.com/bmcreations/homebrew-tap).
 
@@ -16,9 +20,12 @@ with contents write on `bmcreations/homebrew-tap`, the same one trace's
 release uses. `v1` is the GitHub Action's moving tag and does not match
 the workflow's pattern.
 
-Try a release without publishing it:
+Try a release without publishing it on macOS. Run `make apksim` first so
+GoReleaser can verify and pack the helpers from `.build/` (the tag workflow
+runs `make apksim SIGN_ID=` automatically):
 
 ```sh
+make apksim
 HOMEBREW_TAP_TOKEN=x goreleaser release --snapshot --clean --skip=publish
 ```
 
