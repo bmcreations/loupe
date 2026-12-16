@@ -47,7 +47,7 @@ func TestHasFatalLineNeedsAndroidRuntimeTag(t *testing.T) {
 }
 
 func TestBootSeqIsZeroWhenStoppedAndNewPerRun(t *testing.T) {
-	a, _ := newTestAPKSim(t, windowsReply(`{"windows":[]}`))
+	a := NewTarget(NewRuntime(RuntimeConfig{}), Simulator{Name: "pixel", Profile: "phone"})
 	if got := a.BootSeq(); got != 0 {
 		t.Fatalf("BootSeq with no run = %d, want 0", got)
 	}
