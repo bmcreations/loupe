@@ -978,11 +978,13 @@ func (s *Server) previewReuse(run *previewRun, insp target.Inspector) (*PreviewR
 		return nil, run.classify("reuse", run.ctx.Err())
 	}
 	run.seq, run.follows = rec.bootSeq, true
-	readiness := rec.readiness
+	// The answer says what this call checked; the record keeps text once a
+	// run has checked it on this engine.
+	readiness, kept := "auto", rec.readiness
 	if run.expect != nil {
-		readiness = "text"
+		readiness, kept = "text", "text"
 	}
-	if f := s.previewPublish(run, rec.pid, readiness); f != nil {
+	if f := s.previewPublish(run, rec.pid, kept); f != nil {
 		return nil, f
 	}
 	run.trace["reused"], run.trace["readiness"] = true, readiness

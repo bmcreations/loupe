@@ -22,7 +22,7 @@ type previewIn struct {
 	Targeted
 	Ticket    string   `json:"ticket" jsonschema:"from preview_start"`
 	Paths     []string `json:"paths" jsonschema:"local APK(s)"`
-	Expect    string   `json:"expect,omitempty" jsonschema:"text the screen must show"`
+	Expect    *string  `json:"expect,omitempty" jsonschema:"text the screen must show"`
 	ReadyMs   int      `json:"readyMs,omitempty" jsonschema:"deadline, default 10000"`
 	Package   string   `json:"package,omitempty" jsonschema:"only without SDK build-tools"`
 	AllowTest bool     `json:"allowTest,omitempty"`
@@ -31,10 +31,10 @@ type previewIn struct {
 
 type previewStatusIn struct {
 	Targeted
-	Expect string `json:"expect,omitempty"`
-	SHA256 string `json:"sha256,omitempty"`
-	Seq    int64  `json:"seq,omitempty" jsonschema:"with wait: answer once seq passes this"`
-	Wait   string `json:"wait,omitempty" jsonschema:"e.g. 25s, max 30s"`
+	Expect *string `json:"expect,omitempty"`
+	SHA256 string  `json:"sha256,omitempty"`
+	Seq    int64   `json:"seq,omitempty" jsonschema:"with wait: answer once seq passes this"`
+	Wait   string  `json:"wait,omitempty" jsonschema:"e.g. 25s, max 30s"`
 }
 
 // addPreviewTools registers the /api/preview tools. preview_start and
@@ -79,8 +79,9 @@ func addPreviewTools(s *mcp.Server, c *Client) {
 			return errResult(err), nil, nil
 		}
 		q := url.Values{"target": {in.Target}, "ticket": {in.Ticket}}
-		if in.Expect != "" {
-			q.Set("expect", in.Expect)
+		// An explicit "" is sent too, for loupe to refuse.
+		if in.Expect != nil {
+			q.Set("expect", *in.Expect)
 		}
 		if in.ReadyMs > 0 {
 			q.Set("readyMs", strconv.Itoa(in.ReadyMs))
@@ -106,8 +107,9 @@ func addPreviewTools(s *mcp.Server, c *Client) {
 		Description: "apksim: preview state (none, preparing, ready, failed, stale, unconfirmed), ready rechecked live. No claim.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in previewStatusIn) (*mcp.CallToolResult, any, error) {
 		q := url.Values{"target": {in.Target}}
-		if in.Expect != "" {
-			q.Set("expect", in.Expect)
+		// An explicit "" is sent too, for loupe to refuse.
+		if in.Expect != nil {
+			q.Set("expect", *in.Expect)
 		}
 		if in.SHA256 != "" {
 			q.Set("sha256", in.SHA256)

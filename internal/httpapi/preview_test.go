@@ -1086,6 +1086,23 @@ func TestPreviewPackageFromEveryPart(t *testing.T) {
 	}
 }
 
+// TestPreviewReuseReadinessIsThisCalls reuses a build verified with text
+// without expect: the answer is auto, and the record keeps text.
+func TestPreviewReuseReadinessIsThisCalls(t *testing.T) {
+	s, _ := newPreviewServer(t, nil)
+	if w := postPreview(s, startPreview(t, s, previewID).Ticket, "build-a", "&expect=Hello"); w.Code != http.StatusOK {
+		t.Fatalf("first = %d %s", w.Code, w.Body)
+	}
+	var ok PreviewReady
+	w := postPreview(s, startPreview(t, s, previewID).Ticket, "build-a", "")
+	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &ok) != nil || !ok.Reused || ok.Readiness != "auto" {
+		t.Errorf("reuse without expect = %d %s", w.Code, w.Body)
+	}
+	if st := previewStatusOf(t, s, ""); st.Readiness != "text" {
+		t.Errorf("record readiness %q, want text", st.Readiness)
+	}
+}
+
 // postPreviewRaw posts apk under query, with no package= added.
 func postPreviewRaw(s *Server, query, apk string) *httptest.ResponseRecorder {
 	body, ct := previewBody(apk)

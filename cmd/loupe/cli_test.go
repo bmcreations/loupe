@@ -108,6 +108,7 @@ func TestParseCLIArgs(t *testing.T) {
 		{"boot-status", []string{"avd:P"}, `map[target:avd:P]`},
 		{"preview-start", []string{"apksim:demo"}, `map[target:apksim:demo]`},
 		{"preview", []string{"apksim:demo", "a.apk", "--ticket", "pv_1", "--expect", "Hello"}, `map[expect:Hello paths:[a.apk] target:apksim:demo ticket:pv_1]`},
+		{"preview", []string{"apksim:demo", "a.apk", "--ticket", "pv_1", "--expect="}, `map[expect: paths:[a.apk] target:apksim:demo ticket:pv_1]`},
 		{"preview-status", []string{"apksim:demo", "--seq", "3", "--wait", "25s"}, `map[seq:3 target:apksim:demo wait:25s]`},
 		{"push", []string{"sim:X", "com.example.app", `{"aps":{}}`}, `map[package:com.example.app payload:map[aps:map[]] target:sim:X]`},
 		{"ext list", nil, `map[]`},

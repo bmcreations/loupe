@@ -1291,7 +1291,7 @@ failed check ends the run there. A run never reports `ready` after a failure
 at any step.
 
 `PreviewReady` has `state: "ready"`, `readiness` (`auto`, or `text` when
-`expect` was sent), `sha256`, `package`, `start`, `reused`, `restarted`,
+this call sent `expect`), `sha256`, `package`, `start`, `reused`, `restarted`,
 `samples` and `tookMs` per stage. `PreviewFailed` has `state: "failed"`, the
 `stage` it stopped at (`ticket`, `stage`, `reuse`, `stop`, `boot`, `install`,
 `launch`, `ready`), `code`, `error`, `start` and `latestStart`, and at stage
@@ -1366,7 +1366,8 @@ It does not prove:
 ### `GET /api/preview`
 
 `state` is `none`, `preparing`, `ready`, `failed`, `stale` or `unconfirmed`,
-with `sha256`, `package`, `readiness`, `start`, `latestStart` and `seq`. A
+with `sha256`, `package`, `readiness`, `start`, `latestStart` and `seq`. The
+record's `readiness` stays `text` across a reuse without `expect`. A
 failed record keeps its `stage`, `code` and `error`. `sha256=` adds `match`.
 `HEAD` is the same read with no body; only `POST` prepares.
 

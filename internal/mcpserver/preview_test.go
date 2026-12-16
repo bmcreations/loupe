@@ -65,6 +65,26 @@ func TestPreviewSendsTheTicketAndOptions(t *testing.T) {
 	}
 }
 
+// An explicit empty expect reaches loupe, which refuses it, rather than
+// turning into no check at all.
+func TestPreviewSendsAnEmptyExpect(t *testing.T) {
+	apk := filepath.Join(t.TempDir(), "a.apk")
+	if err := os.WriteFile(apk, []byte("PK\x03\x04x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fake := &fakeLoupe{}
+	cs, stop := connect(t, fake)
+	defer stop()
+	call(t, cs, "preview", map[string]any{"target": "apksim:demo", "paths": []string{apk}, "ticket": "pv_1", "expect": ""})
+	call(t, cs, "preview_status", map[string]any{"target": "apksim:demo", "expect": ""})
+	call(t, cs, "preview_status", map[string]any{"target": "apksim:demo"})
+	got := fake.requests()
+	if len(got) != 4 || !strings.Contains(got[1], "expect=&") && !strings.HasSuffix(got[1], "expect=") ||
+		!strings.Contains(got[2], "expect=") || strings.Contains(got[3], "expect") {
+		t.Errorf("requests %v", got)
+	}
+}
+
 // A failed preview reaches the agent whole: its stage, code and signals are
 // how it tells a crash from a slow first frame.
 func TestAFailedPreviewReturnsItsWholeBody(t *testing.T) {
