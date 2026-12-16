@@ -42,7 +42,7 @@ type previewFake struct {
 	// onInstall runs inside Install, onBoot inside Boot, and onPIDs once
 	// inside the next EnginePIDs.
 	onInstall func(ctx context.Context) error
-	onBoot    func()
+	onBoot    func(ctx context.Context) error
 	onPIDs    func()
 	boots     atomic.Int32
 	installs  atomic.Int32
@@ -57,7 +57,9 @@ func (f *previewFake) Boot(ctx context.Context) error {
 	hook := f.onBoot
 	f.mu.Unlock()
 	if hook != nil {
-		hook()
+		if err := hook(ctx); err != nil {
+			return err
+		}
 	}
 	err := f.lifeTarget.Boot(ctx)
 	f.mu.Lock()
@@ -1075,5 +1077,124 @@ func TestPreviewLeavesAShutdownsGuard(t *testing.T) {
 	}
 	if !guardArmed(t, s) {
 		t.Error("the run lifted the guard the shutdown armed")
+	}
+}
+
+// blockUntil waits for ctx to end, or fails after 3s: the run never let go.
+func blockUntil(ctx context.Context) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(3 * time.Second):
+		return errors.New("never canceled")
+	}
+}
+
+// postStalled posts ticket with only the first bytes of the body written,
+// and returns the writer and the response once the handler returns.
+func postStalled(s *Server, ticket string) (*io.PipeWriter, chan *httptest.ResponseRecorder) {
+	full, ct := previewBody("build-stalled")
+	pr, pw := io.Pipe()
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		r := httptest.NewRequest(http.MethodPost, "/api/preview?target="+previewID+"&package=com.example.app&ticket="+ticket, pr)
+		r.Header.Set("Content-Type", ct)
+		w := httptest.NewRecorder()
+		s.Handler().ServeHTTP(w, r)
+		done <- w
+	}()
+	io.CopyN(pw, full, 10)
+	return pw, done
+}
+
+// TestPreviewSupersedesAStalledUpload issues a newer ticket while an upload
+// has stopped half way. The run answers 409 without the rest of the body,
+// and leaves no staged files.
+func TestPreviewSupersedesAStalledUpload(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("TMPDIR", tmp)
+	s, _ := newPreviewServer(t, nil)
+	pw, done := postStalled(s, startPreview(t, s, previewID).Ticket)
+	defer pw.Close()
+	startPreview(t, s, previewID)
+	select {
+	case w := <-done:
+		if fl := decodeFail(t, w); w.Code != http.StatusConflict || fl.Code != ErrCodeSuperseded {
+			t.Errorf("stalled = %d %s", w.Code, w.Body.String())
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("the stalled upload outlived a newer ticket")
+	}
+	if left, _ := os.ReadDir(tmp); len(left) != 0 {
+		t.Errorf("staged files left: %v", left)
+	}
+}
+
+// TestPreviewStalledUploadGetsNoGuard supersedes a run that is installing
+// while the newer ticket's upload has stopped half way. The guard is not
+// handed to a run that may never finish staging.
+func TestPreviewStalledUploadGetsNoGuard(t *testing.T) {
+	s, f := newPreviewServer(t, nil)
+	installing := waitInstall(f)
+	first := make(chan *httptest.ResponseRecorder)
+	go func() { first <- postPreview(s, startPreview(t, s, previewID).Ticket, "build-a", "") }()
+	<-installing
+	pw, done := postStalled(s, startPreview(t, s, previewID).Ticket)
+	if w := <-first; w.Code != http.StatusConflict {
+		t.Fatalf("older = %d %s", w.Code, w.Body.String())
+	}
+	if guardArmed(t, s) || s.previews.preparing(previewID) {
+		t.Error("a stalled upload kept the guard")
+	}
+	pw.CloseWithError(errors.New("client went away"))
+	<-done
+}
+
+// TestPreviewCancelsTheBoot issues a newer ticket while the run boots.
+func TestPreviewCancelsTheBoot(t *testing.T) {
+	s, f := newPreviewServer(t, nil)
+	f.set(func(f *previewFake) {
+		f.onBoot = func(ctx context.Context) error {
+			startPreview(t, s, previewID)
+			return blockUntil(ctx)
+		}
+	})
+	began := time.Now()
+	w := postPreview(s, startPreview(t, s, previewID).Ticket, "build-a", "")
+	if fl := decodeFail(t, w); w.Code != http.StatusConflict || fl.Code != ErrCodeSuperseded || time.Since(began) > time.Second {
+		t.Errorf("= %d %s after %v", w.Code, w.Body.String(), time.Since(began))
+	}
+}
+
+// TestPreviewCancelsTheAAPT2Read issues a newer ticket while aapt2 reads the
+// package: the run is superseded, not a 422 for an unreadable APK.
+func TestPreviewCancelsTheAAPT2Read(t *testing.T) {
+	dir := t.TempDir()
+	mark := filepath.Join(dir, "reading")
+	aapt2 := filepath.Join(dir, "aapt2")
+	if err := os.WriteFile(aapt2, []byte("#!/bin/sh\ntouch "+mark+"\nexec sleep 5\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	s, _ := newPreviewServer(t, nil)
+	s.SetAAPT2(aapt2)
+	tk := startPreview(t, s, previewID)
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() { done <- postPreviewRaw(s, "&ticket="+tk.Ticket, "build-a") }()
+	for deadline := time.Now().Add(3 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		if _, err := os.Stat(mark); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("aapt2 never ran")
+		}
+	}
+	startPreview(t, s, previewID)
+	select {
+	case w := <-done:
+		if fl := decodeFail(t, w); w.Code != http.StatusConflict || fl.Code != ErrCodeSuperseded {
+			t.Errorf("= %d %s", w.Code, w.Body.String())
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("the aapt2 read outlived a newer ticket")
 	}
 }

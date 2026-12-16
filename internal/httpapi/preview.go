@@ -399,6 +399,9 @@ type previewRun struct {
 	follows  bool
 	// noReturn is set once step 4 has marked the record preparing.
 	noReturn bool
+	// staged is set, under the state lock, once the upload is staged: only
+	// such a run is handed the guard, since an upload can stall for good.
+	staged   bool
 	sha, pkg string
 	took     PreviewTook
 	trace    map[string]any
@@ -635,6 +638,9 @@ func (s *Server) previewPost(w http.ResponseWriter, r *http.Request) {
 	if fail != nil {
 		return
 	}
+	p.mu.Lock()
+	run.staged = true
+	p.mu.Unlock()
 
 	// The per-target lock: one run at a time, and the checkpoint after it
 	// decides whether this one still may.
@@ -712,12 +718,16 @@ func (s *Server) previewPost(w http.ResponseWriter, r *http.Request) {
 	}
 	seq0 := run.seq
 	at := time.Now()
-	bctx, bcancel := context.WithTimeout(context.WithoutCancel(ctx), previewBootBound)
+	// A boot that a newer ticket cuts short can leave an engine running;
+	// that run's own engine scan stops it.
+	bctx, bcancel := context.WithTimeout(ctx, previewBootBound)
 	err = st.Boot(bctx)
 	bcancel()
 	run.took.Boot = time.Since(at).Milliseconds()
 	if err != nil {
-		fail = failAt(http.StatusBadGateway, "boot", "", "booting: "+err.Error())
+		if fail = run.classify("boot", err); fail == nil {
+			fail = failAt(http.StatusBadGateway, "boot", "", "booting: "+err.Error())
+		}
 		return
 	}
 	run.seq = host.BootSeq()
@@ -804,25 +814,42 @@ func (s *Server) previewStage(w http.ResponseWriter, r *http.Request, run *previ
 	if err != nil {
 		return "", nil, failAt(http.StatusInternalServerError, "stage", "", err.Error())
 	}
+	// A newer ticket ends a stalled upload too: the read deadline wakes the
+	// blocked read, or closing the body does where the writer has none.
+	stop := context.AfterFunc(run.ctx, func() {
+		if http.NewResponseController(w).SetReadDeadline(time.Now()) != nil {
+			r.Body.Close()
+		}
+	})
+	defer stop()
 	apks, err := stageAPKs(r, body, dir)
 	var tooBig *http.MaxBytesError
+	if err != nil {
+		if f := run.classify("stage", err); f != nil {
+			return dir, nil, f
+		}
+	}
 	switch {
 	case errors.As(err, &tooBig):
 		return dir, nil, failAt(http.StatusRequestEntityTooLarge, "stage", "", fmt.Sprintf("upload is over %d bytes", maxInstallBytes))
 	case err != nil:
-		if f := run.classify("stage", err); f != nil {
-			return dir, nil, f
-		}
 		return dir, nil, failAt(http.StatusBadRequest, "stage", "", err.Error())
 	case slices.ContainsFunc(apks, android.IsBundle):
 		return dir, nil, failAt(http.StatusBadRequest, "stage", "", "a preview takes APKs, not an .aab; build the APK")
 	}
 	run.trace["bytes"], run.trace["apks"] = body.n, len(apks)
-	if run.sha, err = previewHash(apks); err != nil {
+	if run.sha, err = previewHash(run.ctx, apks); err != nil {
+		if f := run.classify("stage", err); f != nil {
+			return dir, nil, f
+		}
 		return dir, nil, failAt(http.StatusInternalServerError, "stage", "", err.Error())
 	}
 	pkg, pkgErr := s.installedPackage(run.ctx, r, apks)
 	if pkgErr != "" || pkg == "" {
+		// aapt2 killed by the cancel is no fault of the APK.
+		if f := run.classify("stage", nil); f != nil {
+			return dir, nil, f
+		}
 		return dir, nil, failAt(http.StatusUnprocessableEntity, "stage", "", "reading the APK's package: "+cmpOr(pkgErr, "no package"))
 	}
 	run.pkg = pkg
@@ -831,7 +858,7 @@ func (s *Server) previewStage(w http.ResponseWriter, r *http.Request, run *previ
 
 // previewHash is the build's identity: the APK's SHA-256, or for a base and
 // splits the SHA-256 of their sorted hex hashes, one per line.
-func previewHash(apks []string) (string, error) {
+func previewHash(ctx context.Context, apks []string) (string, error) {
 	var sums []string
 	for _, p := range apks {
 		f, err := os.Open(p)
@@ -839,7 +866,7 @@ func previewHash(apks []string) (string, error) {
 			return "", err
 		}
 		h := sha256.New()
-		_, err = io.Copy(h, f)
+		_, err = io.Copy(h, ctxReader{ctx, f})
 		f.Close()
 		if err != nil {
 			return "", err
@@ -852,6 +879,19 @@ func previewHash(apks []string) (string, error) {
 	slices.Sort(sums)
 	h := sha256.Sum256([]byte(strings.Join(sums, "\n")))
 	return hex.EncodeToString(h[:]), nil
+}
+
+// ctxReader stops reading once ctx ends.
+type ctxReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (c ctxReader) Read(p []byte) (int, error) {
+	if err := c.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return c.r.Read(p)
 }
 
 // previewReuse is step 3: a ready record of the same build on the same
@@ -951,15 +991,15 @@ func (s *Server) previewPublish(run *previewRun, pid int, readiness string) *pre
 }
 
 // releaseLocked lets go of the guard and preparing flag run owns. A POST
-// with the newest ticket that is already waiting takes them over, so the
-// stream cannot open between the two.
+// with the newest ticket that has staged its build and waits takes them
+// over, so the stream cannot open between the two.
 func (s *Server) releaseLocked(id string, st *previewState, run *previewRun) {
 	if st.owner != run || !st.preparing {
 		return
 	}
 	if st.start != run.start {
 		for next := range st.runs {
-			if next.start == st.start {
+			if next.start == st.start && next.staged {
 				st.owner = next
 				return
 			}
