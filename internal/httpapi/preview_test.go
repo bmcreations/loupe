@@ -39,13 +39,26 @@ type previewFake struct {
 	fatal      bool
 	installErr error
 	launchErr  error
-	installs   atomic.Int32
-	launches   atomic.Int32
-	windows    atomic.Int32
-	inspects   atomic.Int32
+	// onInstall runs inside Install, onBoot inside Boot, and onPIDs once
+	// inside the next EnginePIDs.
+	onInstall func(ctx context.Context) error
+	onBoot    func()
+	onPIDs    func()
+	boots     atomic.Int32
+	installs  atomic.Int32
+	launches  atomic.Int32
+	windows   atomic.Int32
+	inspects  atomic.Int32
 }
 
 func (f *previewFake) Boot(ctx context.Context) error {
+	f.boots.Add(1)
+	f.mu.Lock()
+	hook := f.onBoot
+	f.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
 	err := f.lifeTarget.Boot(ctx)
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -76,6 +89,13 @@ func (f *previewFake) BootSeq() uint64 {
 }
 
 func (f *previewFake) EnginePIDs() ([]int, error) {
+	f.mu.Lock()
+	hook := f.onPIDs
+	f.onPIDs = nil
+	f.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.pid == 0 {
@@ -113,8 +133,16 @@ func (f *previewFake) Inspect(context.Context) (*target.UI, error) {
 	return &target.UI{Root: f.tree}, nil
 }
 
-func (f *previewFake) Install(context.Context, []string, target.InstallOptions) (*target.InstallResult, error) {
+func (f *previewFake) Install(ctx context.Context, _ []string, _ target.InstallOptions) (*target.InstallResult, error) {
 	f.installs.Add(1)
+	f.mu.Lock()
+	hook := f.onInstall
+	f.mu.Unlock()
+	if hook != nil {
+		if err := hook(ctx); err != nil {
+			return nil, err
+		}
+	}
 	return &target.InstallResult{}, f.installErr
 }
 
@@ -895,4 +923,57 @@ func TestPreviewSampler(t *testing.T) {
 			t.Errorf("settled %v", r.settled)
 		}
 	})
+}
+
+// postPreviewRaw posts apk under query, with no package= added.
+func postPreviewRaw(s *Server, query, apk string) *httptest.ResponseRecorder {
+	body, ct := previewBody(apk)
+	r := httptest.NewRequest(http.MethodPost, "/api/preview?target="+previewID+query, body)
+	r.Header.Set("Content-Type", ct)
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, r)
+	return w
+}
+
+// waitInstall makes Install block until its context ends, and returns a
+// channel closed when it is entered.
+func waitInstall(f *previewFake) chan struct{} {
+	installing := make(chan struct{})
+	var once sync.Once
+	f.set(func(f *previewFake) {
+		f.onInstall = func(ctx context.Context) error {
+			once.Do(func() { close(installing) })
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(3 * time.Second):
+				return errors.New("the install was never canceled")
+			}
+		}
+	})
+	return installing
+}
+
+// TestPreviewSameTicketRetryLeavesTheRunAlone posts a ticket a second time
+// while its first POST installs. The retry fails at staging, and the first
+// run keeps its guard and can still be superseded at once.
+func TestPreviewSameTicketRetryLeavesTheRunAlone(t *testing.T) {
+	s, f := newPreviewServer(t, nil)
+	installing := waitInstall(f)
+	tk := startPreview(t, s, previewID)
+	first := make(chan *httptest.ResponseRecorder)
+	go func() { first <- postPreview(s, tk.Ticket, "build-a", "") }()
+	<-installing
+	if w := postPreviewRaw(s, "&ticket="+tk.Ticket, "x"); w.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("retry = %d %s", w.Code, w.Body.String())
+	}
+	if !guardArmed(t, s) || !s.previews.preparing(previewID) {
+		t.Error("the retry's failure lifted the first run's guard")
+	}
+	began := time.Now()
+	startPreview(t, s, previewID)
+	w := <-first
+	if fl := decodeFail(t, w); w.Code != http.StatusConflict || fl.Code != ErrCodeSuperseded || time.Since(began) > time.Second {
+		t.Errorf("first after a newer start = %d %+v after %v", w.Code, fl, time.Since(began))
+	}
 }

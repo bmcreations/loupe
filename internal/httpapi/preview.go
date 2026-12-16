@@ -138,19 +138,17 @@ type previewState struct {
 	lock    chan struct{}
 	start   uint64
 	tickets map[string]uint64
-	// cancels ends each POST in flight, by start, when a newer ticket is
-	// issued.
-	cancels map[uint64]context.CancelFunc
-	// pending counts the POSTs past step 1, by start.
-	pending map[uint64]int
+	// runs holds each POST past step 1 and the cancel a newer ticket ends
+	// it with. Two POSTs of one ticket are two runs.
+	runs    map[*previewRun]context.CancelFunc
 	rec     previewRecord
 	seq     int64
 	changed chan struct{}
 	// preparing and armed are the flag lifeInFlight reads and the reopen
-	// guard's token, owned by the run whose start is owner.
+	// guard's token, owned by the run owner.
 	preparing bool
 	armed     time.Time
-	owner     uint64
+	owner     *previewRun
 }
 
 // previewStore holds every apksim target's tickets, record and guard. Its
@@ -183,7 +181,7 @@ func (p *previewStore) stateLocked(id string) *previewState {
 	if st == nil {
 		st = &previewState{
 			lock: make(chan struct{}, 1), tickets: map[string]uint64{},
-			cancels: map[uint64]context.CancelFunc{}, pending: map[uint64]int{},
+			runs:    map[*previewRun]context.CancelFunc{},
 			changed: make(chan struct{}), seq: time.Now().UnixMilli(),
 		}
 		p.byID[id] = st
@@ -215,7 +213,7 @@ func (p *previewStore) drop(id string) {
 	delete(p.byID, id)
 	p.mu.Unlock()
 	if st != nil {
-		for _, cancel := range st.cancels {
+		for _, cancel := range st.runs {
 			cancel()
 		}
 		close(st.changed)
@@ -311,8 +309,8 @@ func (s *Server) handlePreviewStart(w http.ResponseWriter, r *http.Request) {
 			delete(st.tickets, k)
 		}
 	}
-	for n, cancel := range st.cancels {
-		if n < start {
+	for run, cancel := range st.runs {
+		if run.start < start {
 			cancel()
 		}
 	}
@@ -538,9 +536,9 @@ func (s *Server) previewPost(w http.ResponseWriter, r *http.Request) {
 	ps := p.stateLocked(id)
 	start, known := ps.tickets[ticket]
 	latest := ps.start
+	run := &previewRun{s: s, r: r, ctx: ctx, id: id, ps: ps, t: t, host: host, c: s.inputCaller(r, id), start: start, expect: expect}
 	if known && start == latest {
-		ps.cancels[start] = cancel
-		ps.pending[start]++
+		ps.runs[run] = cancel
 	}
 	p.mu.Unlock()
 	switch {
@@ -554,7 +552,6 @@ func (s *Server) previewPost(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	run := &previewRun{s: s, r: r, ctx: ctx, id: id, ps: ps, t: t, host: host, c: s.inputCaller(r, id), start: start, expect: expect}
 	run.trace = map[string]any{"kind": "agent", "target": id, "action": "preview", "start": start}
 	var dir string
 	var fail *previewFail
@@ -845,8 +842,8 @@ func (s *Server) previewPrepare(run *previewRun) int {
 	}
 	prev := st.rec.pid
 	st.preparing = true
-	old, wasOwner := st.armed, st.owner != 0
-	st.owner = run.start
+	old, wasOwner := st.armed, st.owner != nil
+	st.owner = run
 	if st.rec.start <= run.start {
 		st.rec = previewRecord{state: "preparing", sha: run.sha, pkg: run.pkg, start: run.start}
 	}
@@ -861,7 +858,7 @@ func (s *Server) previewPrepare(run *previewRun) int {
 		s.mgr.ClearEnded(run.id, old)
 	}
 	p.mu.Lock()
-	if run.ownStateLocked() != nil && st.owner == run.start {
+	if run.ownStateLocked() != nil && st.owner == run {
 		st.armed = armed
 	} else {
 		s.mgr.ClearEnded(run.id, armed)
@@ -888,24 +885,28 @@ func (s *Server) previewPublish(run *previewRun, pid int, readiness string) *pre
 		state: "ready", sha: run.sha, pkg: run.pkg, readiness: readiness,
 		start: run.start, bootSeq: run.seq, pid: pid,
 	}
-	s.releaseLocked(run.id, st, run.start)
+	s.releaseLocked(run.id, st, run)
 	st.bumpLocked()
 	return nil
 }
 
-// releaseLocked lets go of the guard and preparing flag the run owns. A
-// POST with the newest ticket that is already waiting takes them over, so
-// the stream cannot open between the two.
-func (s *Server) releaseLocked(id string, st *previewState, start uint64) {
-	if st.owner != start || !st.preparing {
+// releaseLocked lets go of the guard and preparing flag run owns. A POST
+// with the newest ticket that is already waiting takes them over, so the
+// stream cannot open between the two.
+func (s *Server) releaseLocked(id string, st *previewState, run *previewRun) {
+	if st.owner != run || !st.preparing {
 		return
 	}
-	if st.start != start && st.pending[st.start] > 0 {
-		st.owner = st.start
-		return
+	if st.start != run.start {
+		for next := range st.runs {
+			if next.start == st.start {
+				st.owner = next
+				return
+			}
+		}
 	}
 	s.mgr.ClearEnded(id, st.armed)
-	st.preparing, st.armed, st.owner = false, time.Time{}, 0
+	st.preparing, st.armed, st.owner = false, time.Time{}, nil
 }
 
 // previewEnd is a run's deferred cleanup: it writes a failed record if the
@@ -919,10 +920,7 @@ func (s *Server) previewEnd(run *previewRun, fail *previewFail) {
 	if st == nil {
 		return
 	}
-	delete(st.cancels, run.start)
-	if st.pending[run.start]--; st.pending[run.start] <= 0 {
-		delete(st.pending, run.start)
-	}
+	delete(st.runs, run)
 	if fail != nil && run.noReturn && st.rec.start <= run.start {
 		st.rec = previewRecord{
 			state: "failed", sha: run.sha, pkg: run.pkg, start: run.start,
@@ -930,8 +928,8 @@ func (s *Server) previewEnd(run *previewRun, fail *previewFail) {
 		}
 		st.bumpLocked()
 	}
-	if st.owner == run.start {
-		s.releaseLocked(run.id, st, run.start)
+	if st.owner == run {
+		s.releaseLocked(run.id, st, run)
 		st.bumpLocked()
 	}
 }
