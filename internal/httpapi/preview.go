@@ -1140,8 +1140,10 @@ func (r sampleResult) annotate(rec map[string]any) {
 func sampleReadiness(ctx context.Context, p previewProbe, o sampleOpts) sampleResult {
 	res := sampleResult{firstShown: -1, firstDrawn: -1, settled: -1, expectAt: -1}
 	began := o.now()
-	var holdAt, fatalAt time.Time
-	holding, passed := false, false
+	// holdAt and autoAt are when the first sample of the current run of
+	// passes, and of passes but for expect, completed.
+	var holdAt, autoAt, fatalAt time.Time
+	holding, autoHolding, passed := false, false, false
 	lastDraws := 0
 	var last PreviewSignals
 	// Engine reads outlive a canceled run: the checkpoint ends it, and a
@@ -1154,7 +1156,6 @@ func sampleReadiness(ctx context.Context, p previewProbe, o sampleOpts) sampleRe
 		}
 		res.samples++
 		now := o.now()
-		since := now.Sub(began)
 		sig := PreviewSignals{}
 		if o.expect != nil {
 			sig.Text = new(bool)
@@ -1208,21 +1209,12 @@ func sampleReadiness(ctx context.Context, p previewProbe, o sampleOpts) sampleRe
 			}
 			sig.Tree = treeShown(ui.Root)
 			sig.Drawn = win.Shown && win.DrawsFinished > 0
-			if sig.Tree && res.firstShown < 0 {
-				res.firstShown = since
-			}
-			if sig.Drawn && res.firstDrawn < 0 {
-				res.firstDrawn = since
-			}
-			if holding && win.DrawsFinished < lastDraws {
-				holding = false
+			if win.DrawsFinished < lastDraws {
+				holding, autoHolding = false, false
 			}
 			lastDraws = win.DrawsFinished
 			if o.expect != nil {
 				*sig.Text = treeHas(ui.Root, *o.expect)
-				if *sig.Text && res.expectAt < 0 {
-					res.expectAt = since
-				}
 			}
 			ok := sig.Drawn && sig.Tree && (sig.Text == nil || *sig.Text)
 			if ok && completing && fatalLogged() {
@@ -1235,16 +1227,37 @@ func sampleReadiness(ctx context.Context, p previewProbe, o sampleOpts) sampleRe
 			res.fail.signals = &last
 			return res
 		}
+		// Times are from when the sample's reads completed, not when it
+		// began.
+		done := o.now()
+		since := done.Sub(began)
+		if sig.Tree && res.firstShown < 0 {
+			res.firstShown = since
+		}
+		if sig.Drawn && res.firstDrawn < 0 {
+			res.firstDrawn = since
+		}
+		if sig.Text != nil && *sig.Text && res.expectAt < 0 {
+			res.expectAt = since
+		}
+		switch auto := sig.Engine && sig.Answers && sig.Drawn && sig.Tree; {
+		case auto && !autoHolding:
+			autoHolding, autoAt = true, done
+		case !auto:
+			autoHolding = false
+		}
 		switch {
 		case pass && holding && now.Sub(holdAt) >= previewHold:
-			if logged {
+			// The sample began a full hold after the first pass completed,
+			// and its own reads passed too.
+			if logged && since <= o.deadline {
 				res.settled = since
 				return res
 			}
 			// The log could not be read: the hold goes on, and the next
 			// sample decides.
 		case pass && !holding:
-			holding, holdAt, passed = true, now, true
+			holding, holdAt, passed = true, done, true
 		case !pass:
 			holding = false
 		}
@@ -1255,7 +1268,7 @@ func sampleReadiness(ctx context.Context, p previewProbe, o sampleOpts) sampleRe
 				code, msg = ErrCodeCrashed, "the app logged a FATAL EXCEPTION"
 				res.fail = failAt(http.StatusBadGateway, "ready", code, msg)
 			} else {
-				if last.Text != nil && !*last.Text && last.Engine && last.Answers && last.Drawn && last.Tree {
+				if last.Text != nil && !*last.Text && autoHolding && done.Sub(autoAt) >= previewHold {
 					code, msg = ErrCodeExpectMissing, "the app rendered, but its tree never held the expected text"
 				}
 				res.fail = failAt(http.StatusGatewayTimeout, "ready", code, msg)

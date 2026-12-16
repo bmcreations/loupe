@@ -1316,7 +1316,7 @@ run, whose record names no engine.
 | 502 | `engineExited` | The engine went away while the simulator stayed up. |
 | 502 | `crashed` | `AndroidRuntime` logged a `FATAL EXCEPTION`. |
 | 504 | `notReady` | The deadline passed without the rule holding. |
-| 504 | `expectMissing` | Everything held but the expected text. |
+| 504 | `expectMissing` | The rest of the rule held for the last 250 ms, but not the expected text. |
 
 A crash does not always answer `crashed`. In the verify run, a build that
 threw in its launch activity's `onCreate` ended as 504 `notReady` after
@@ -1337,7 +1337,8 @@ Loupe samples every 25 ms. A sample passes when all of these hold:
 5. With `expect`, the tree's text, description or value holds it.
 
 Samples that pass for 250 ms with none failing in between make the build
-`ready`. The log buffer is read for a fatal line about once a second until the
+`ready`, if that is by the deadline. The 250 ms count from when the first
+passing sample's reads completed, so a slow read is not part of the hold. The log buffer is read for a fatal line about once a second until the
 first pass, even while the engine or tree reads fail, and again as the hold
 completes. The build is `ready` only once that last read succeeds; while it
 fails, the hold goes on to the next sample. Loupe sends the app no input and

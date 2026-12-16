@@ -840,6 +840,7 @@ func TestPreviewUnregisterForgetsTickets(t *testing.T) {
 type scriptProbe struct {
 	steps []scriptStep
 	i     int
+	clock *time.Duration
 }
 
 type scriptStep struct {
@@ -850,6 +851,8 @@ type scriptStep struct {
 	fatal bool
 	// logErr and treeErr fail the log and tree reads.
 	logErr, treeErr bool
+	// delay is how long the step's tree read takes.
+	delay time.Duration
 }
 
 func (p *scriptProbe) cur() scriptStep { return p.steps[min(p.i, len(p.steps)-1)] }
@@ -872,6 +875,7 @@ func (p *scriptProbe) FatalLogged(context.Context) (bool, error) {
 }
 func (p *scriptProbe) Inspect(context.Context) (*target.UI, error) {
 	c := p.cur()
+	*p.clock += c.delay
 	if c.treeErr {
 		p.i++
 		return nil, errors.New("dump failed")
@@ -885,11 +889,15 @@ func (p *scriptProbe) Inspect(context.Context) (*target.UI, error) {
 }
 
 func runSampler(steps []scriptStep, expect *string) sampleResult {
-	p := &scriptProbe{steps: steps}
+	return runSamplerFor(steps, expect, time.Second)
+}
+
+func runSamplerFor(steps []scriptStep, expect *string, deadline time.Duration) sampleResult {
 	var clock time.Duration
+	p := &scriptProbe{steps: steps, clock: &clock}
 	probe := previewProbe{PreviewHost: p, Inspector: p, alive: func(pid int) bool { return p.cur().pid == pid }}
 	return sampleReadiness(context.Background(), probe, sampleOpts{
-		pkg: "com.example.app", expect: expect, deadline: time.Second,
+		pkg: "com.example.app", expect: expect, deadline: deadline,
 		now:   func() time.Time { return time.Unix(0, int64(clock)) },
 		sleep: func(context.Context, time.Duration) error { clock += previewInterval; return nil },
 		check: func() *previewFail { return nil },
@@ -951,6 +959,35 @@ func TestPreviewSampler(t *testing.T) {
 		r := runSampler([]scriptStep{{pid: 7, treeErr: true, fatal: true}}, nil)
 		if r.fail == nil || r.fail.resp.Code != ErrCodeCrashed || r.samples != 1 {
 			t.Errorf("samples %d, fail %+v", r.samples, r.fail)
+		}
+	})
+	t.Run("a hold that ends past the deadline", func(t *testing.T) {
+		r := runSamplerFor([]scriptStep{drawn}, nil, previewHold-time.Millisecond)
+		if r.fail == nil || r.fail.resp.Code != ErrCodeNotReady {
+			t.Errorf("settled %v, fail %+v", r.settled, r.fail)
+		}
+		if r := runSamplerFor([]scriptStep{drawn}, nil, previewHold); r.fail != nil || r.settled != previewHold {
+			t.Errorf("at the deadline: settled %v, fail %+v", r.settled, r.fail)
+		}
+	})
+	t.Run("the hold starts when the first pass is read", func(t *testing.T) {
+		slow := drawn
+		slow.delay = 300 * time.Millisecond
+		r := runSampler([]scriptStep{slow, drawn}, nil)
+		if r.fail != nil || r.firstDrawn != slow.delay || r.settled != slow.delay+previewHold {
+			t.Errorf("firstDrawn %v, settled %v, fail %+v", r.firstDrawn, r.settled, r.fail)
+		}
+	})
+	t.Run("expect missing needs the rest of the rule held", func(t *testing.T) {
+		// The app draws only on the last sample before the deadline.
+		var steps []scriptStep
+		for range time.Second/previewInterval - 1 {
+			steps = append(steps, undrawn)
+		}
+		steps = append(steps, drawn)
+		r := runSampler(steps, &bye)
+		if r.fail == nil || r.fail.resp.Code != ErrCodeNotReady {
+			t.Errorf("fail = %+v", r.fail)
 		}
 	})
 	t.Run("expect found", func(t *testing.T) {
