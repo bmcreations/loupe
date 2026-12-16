@@ -44,6 +44,7 @@ type previewFake struct {
 	onInstall func(ctx context.Context) error
 	onBoot    func(ctx context.Context) error
 	onPIDs    func()
+	onInspect func()
 	boots     atomic.Int32
 	installs  atomic.Int32
 	launches  atomic.Int32
@@ -130,6 +131,13 @@ func (f *previewFake) FatalLogged(context.Context) (bool, error) {
 
 func (f *previewFake) Inspect(context.Context) (*target.UI, error) {
 	f.inspects.Add(1)
+	f.mu.Lock()
+	hook := f.onInspect
+	f.onInspect = nil
+	f.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return &target.UI{Root: f.tree}, nil
@@ -1196,5 +1204,86 @@ func TestPreviewCancelsTheAAPT2Read(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("the aapt2 read outlived a newer ticket")
+	}
+}
+
+// outsideInstall installs a build through /api/install, not the preview.
+func outsideInstall(t *testing.T, s *Server) {
+	body, ct := previewBody("build-outside")
+	r := httptest.NewRequest(http.MethodPost, "/api/install?target="+previewID+"&package=com.example.app", body)
+	r.Header.Set("Content-Type", ct)
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, r)
+	if w.Code != http.StatusOK {
+		t.Errorf("outside install = %d %s", w.Code, w.Body.String())
+	}
+}
+
+// outsideLaunch launches the package through /api/input.
+func outsideLaunch(t *testing.T, s *Server) {
+	r := httptest.NewRequest(http.MethodPost, "/api/input?target="+previewID, strings.NewReader(`{"action":"launch","package":"com.example.app"}`))
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, r)
+	if w.Code != http.StatusOK {
+		t.Errorf("outside launch = %d %s", w.Code, w.Body.String())
+	}
+}
+
+// TestPreviewOutsideChanges runs an ordinary install or launch through its
+// handler while a preview is under way. The run must not publish a build it
+// cannot vouch for, and must not cover the stale mark with ready.
+func TestPreviewOutsideChanges(t *testing.T) {
+	cases := []struct {
+		name, stage string
+		reuse       bool
+		act         func(t *testing.T, s *Server)
+		want        string
+	}{
+		{"install after the run installed", "launch", false, outsideInstall, "failed"},
+		{"launch before the run installed", "install", false, outsideLaunch, "failed"},
+		{"install while reuse samples", "publish", true, outsideInstall, "stale"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			s, _ := newPreviewServer(t, nil)
+			if c.reuse {
+				if w := postPreview(s, startPreview(t, s, previewID).Ticket, "build-a", ""); w.Code != http.StatusOK {
+					t.Fatalf("first = %d %s", w.Code, w.Body.String())
+				}
+			}
+			done := false
+			s.previews.step = func(_, at string) {
+				if at == c.stage && !done {
+					done = true
+					c.act(t, s)
+				}
+			}
+			w := postPreview(s, startPreview(t, s, previewID).Ticket, "build-a", "")
+			if !done {
+				t.Fatal("the outside change never ran")
+			}
+			if fl := decodeFail(t, w); w.Code != http.StatusConflict || fl.Code != ErrCodeStale {
+				t.Errorf("= %d %s; want 409 stale", w.Code, w.Body.String())
+			}
+			if st := previewStatusOf(t, s, ""); st.State != c.want {
+				t.Errorf("record = %+v; want %s", st, c.want)
+			}
+			if guardArmed(t, s) || s.previews.preparing(previewID) {
+				t.Error("the guard or the flag outlived the run")
+			}
+		})
+	}
+}
+
+// TestPreviewStatusAfterAnOutsideInstall installs through /api/install while
+// GET reads the tree. The GET must not answer ready for the replaced build.
+func TestPreviewStatusAfterAnOutsideInstall(t *testing.T) {
+	s, f := newPreviewServer(t, nil)
+	if w := postPreview(s, startPreview(t, s, previewID).Ticket, "build-a", ""); w.Code != http.StatusOK {
+		t.Fatalf("preview = %d", w.Code)
+	}
+	f.set(func(f *previewFake) { f.onInspect = func() { outsideInstall(t, s) } })
+	if st := previewStatusOf(t, s, ""); st.State != "stale" || st.StaleBy != "install" {
+		t.Errorf("GET across an install = %+v; want stale by install", st)
 	}
 }

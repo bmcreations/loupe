@@ -35,6 +35,9 @@ const (
 	ErrCodeCrashed            = "crashed"
 	ErrCodeNotReady           = "notReady"
 	ErrCodeExpectMissing      = "expectMissing"
+	// ErrCodeStale is an install or launch through another route while the
+	// run was under way.
+	ErrCodeStale = "stale"
 )
 
 const (
@@ -149,6 +152,10 @@ type previewState struct {
 	preparing bool
 	armed     time.Time
 	owner     *previewRun
+	// outside counts installs and launches through other routes, at their
+	// start and at their end, and busy is how many are running.
+	outside uint64
+	busy    int
 }
 
 // previewStore holds every apksim target's tickets, record and guard. Its
@@ -225,12 +232,39 @@ func (p *previewStore) drop(id string) {
 func (p *previewStore) stale(id, by, pkg string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	st := p.byID[id]
+	staleLocked(p.byID[id], by, pkg)
+}
+
+func staleLocked(st *previewState, by, pkg string) {
 	if st == nil || st.rec.state != "ready" || (by == "launch" && pkg == st.rec.pkg) {
 		return
 	}
 	st.rec.state, st.rec.staleBy = "stale", by
 	st.bumpLocked()
+}
+
+// outside marks an install or launch on id that did not come from
+// /api/preview, until the returned end runs. A preview under way meanwhile
+// fails with stale rather than publish. ok says the change took, which
+// makes a ready record stale.
+func (p *previewStore) outside(id string) (end func(by, pkg string, ok bool)) {
+	if !strings.HasPrefix(id, apksim.Prefix) {
+		return func(string, string, bool) {}
+	}
+	p.mu.Lock()
+	st := p.stateLocked(id)
+	st.outside++
+	st.busy++
+	p.mu.Unlock()
+	return func(by, pkg string, ok bool) {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		st.outside++
+		st.busy--
+		if ok {
+			staleLocked(st, by, pkg)
+		}
+	}
 }
 
 func (p *previewStore) clock() time.Time {
@@ -397,6 +431,8 @@ type previewRun struct {
 	// manager's lifeGen: a shutdown leaves seq as it was.
 	seq, gen uint64
 	follows  bool
+	// outside is the state's outside count the run follows from step 3 or 4.
+	outside uint64
 	// noReturn is set once step 4 has marked the record preparing.
 	noReturn bool
 	// staged is set, under the state lock, once the upload is staged: only
@@ -473,23 +509,26 @@ func (run *previewRun) verify(stage string) *previewFail {
 	return run.follow(stage)
 }
 
-// current fails a run that a newer ticket, a delete or its own caller ended.
+// current fails a run that a newer ticket, a delete, its own caller or an
+// install or launch through another route ended.
 func (run *previewRun) current(stage string) *previewFail {
 	p := &run.s.previews
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	st := run.ownStateLocked()
-	return run.currentWith(stage, st == nil, st != nil && st.start == run.start)
+	return run.currentLocked(stage)
 }
 
-func (run *previewRun) currentWith(stage string, gone, newest bool) *previewFail {
+func (run *previewRun) currentLocked(stage string) *previewFail {
+	st := run.ownStateLocked()
 	switch {
-	case gone:
+	case st == nil:
 		return failAt(http.StatusConflict, stage, ErrCodeShutdown, run.id+" was deleted")
-	case !newest:
+	case st.start != run.start:
 		return failAt(http.StatusConflict, stage, ErrCodeSuperseded, "a newer preview of this target started")
 	case run.ctx.Err() != nil:
 		return failAt(499, stage, ErrCodeCanceled, "the request was canceled")
+	case run.follows && (st.outside != run.outside || st.busy > 0):
+		return failAt(http.StatusConflict, stage, ErrCodeStale, "an install or launch through another route changed "+run.id+" during the preview")
 	}
 	return nil
 }
@@ -509,9 +548,9 @@ func (run *previewRun) follow(stage string) *previewFail {
 	return nil
 }
 
-// checkWith is verify for a caller that holds the state lock.
-func (run *previewRun) checkWith(stage string, gone, newest bool) *previewFail {
-	if f := run.currentWith(stage, gone, newest); f != nil {
+// checkLocked is verify for a caller that holds the state lock.
+func (run *previewRun) checkLocked(stage string) *previewFail {
+	if f := run.currentLocked(stage); f != nil {
 		return f
 	}
 	if f := run.admit(stage); f != nil {
@@ -901,6 +940,7 @@ func (s *Server) previewReuse(run *previewRun, insp target.Inspector) (*PreviewR
 	p.mu.Lock()
 	rec := run.ps.rec
 	run.gen = s.mgr.lifeGen(run.id)
+	run.outside = run.ps.outside
 	p.mu.Unlock()
 	if rec.state != "ready" || rec.sha != run.sha || rec.bootSeq != run.host.BootSeq() {
 		return nil, nil
@@ -931,11 +971,16 @@ func (s *Server) previewReuse(run *previewRun, insp target.Inspector) (*PreviewR
 func (s *Server) previewPrepare(run *previewRun) (int, *previewFail) {
 	p := &s.previews
 	p.mu.Lock()
-	st := run.ownStateLocked()
-	if f := run.currentWith("stop", st == nil, st != nil && st.start == run.start); f != nil {
+	if f := run.currentLocked("stop"); f != nil {
 		p.mu.Unlock()
 		return 0, f
 	}
+	st := run.ps
+	if st.busy > 0 {
+		p.mu.Unlock()
+		return 0, failAt(http.StatusConflict, "stop", ErrCodeStale, "an install or launch through another route is running on "+run.id)
+	}
+	run.outside = st.outside
 	prev := st.rec.pid
 	st.preparing = true
 	old, wasOwner := st.armed, st.owner != nil
@@ -977,10 +1022,10 @@ func (s *Server) previewPublish(run *previewRun, pid int, readiness string) *pre
 	p := &s.previews
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	st := run.ownStateLocked()
-	if f := run.checkWith("ready", st == nil, st != nil && st.start == run.start); f != nil {
+	if f := run.checkLocked("ready"); f != nil {
 		return f
 	}
+	st := run.ps
 	st.rec = previewRecord{
 		state: "ready", sha: run.sha, pkg: run.pkg, readiness: readiness,
 		start: run.start, bootSeq: run.seq, pid: pid,
@@ -1308,6 +1353,7 @@ func (s *Server) previewStatus(w http.ResponseWriter, r *http.Request) {
 		st = p.stateLocked(id)
 	}
 	rec, out := st.rec, PreviewStatus{LatestStart: st.start, Seq: st.seq}
+	outside := st.outside
 	p.mu.Unlock()
 
 	out.State = cmpOr(rec.state, "none")
@@ -1332,6 +1378,18 @@ func (s *Server) previewStatus(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
+	}
+	// The tree read can overlap an install or launch through another
+	// route; a tree from then vouches for nothing.
+	if out.State == "ready" {
+		p.mu.Lock()
+		if now := p.byID[id]; now != st || now.seq != out.Seq || now.outside != outside || now.busy > 0 {
+			out.State = "unconfirmed"
+			if now == st && now.rec.state == "stale" {
+				out.State, out.StaleBy, out.Seq = "stale", now.rec.staleBy, now.seq
+			}
+		}
+		p.mu.Unlock()
 	}
 	writeJSON(w, http.StatusOK, out)
 }

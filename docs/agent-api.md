@@ -1309,6 +1309,7 @@ run, whose record names no engine.
 | 409 | `superseded` | A newer start call was made. |
 | 409 | `shutdown` | Someone else stopped, restarted or deleted the simulator mid-run. |
 | 409 | `canceled` | The request was canceled. |
+| 409 | `stale` | An install or launch through `/api/install` or `/api/input` ran on the target during the run, from the engine stop on, or was still running when the run reached it. |
 | 400, 413, 422 | empty | At stage `stage`: the body is no APK set (an `.aab` included), is over the size limit, or names no readable package. A truncated APK answers 422. |
 | 422 | the package manager's | The install was refused, as on `/api/install`. |
 | 502 | empty, or the launch's | Reading the process table, stopping the old engine, booting, installing or launching failed. |
@@ -1365,8 +1366,9 @@ failed record keeps its `stage`, `code` and `error`. `sha256=` adds `match`.
 
 A `ready` record is checked live on each call: one tree read and a test that
 the engine pid is alive, not a full sample. A dead pid or an empty tree reads
-`unconfirmed`, and `expect=` must also be in that tree. The record itself is
-not changed by what the check finds.
+`unconfirmed`, and `expect=` must also be in that tree. So does a tree read
+that overlapped an install or launch through another route. The record itself
+is not changed by what the check finds.
 
 A record goes `stale` when the simulator stops (`staleBy: "shutdown"`, idle
 stops included), when `/api/install` installs on it outside a preview
