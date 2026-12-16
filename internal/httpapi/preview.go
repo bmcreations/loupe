@@ -1470,5 +1470,10 @@ func (s *Server) previewStatus(w http.ResponseWriter, r *http.Request) {
 		}
 		p.mu.Unlock()
 	}
+	// A scoped session's share can end during the tree read; its request
+	// is canceled then, and like the wait above it answers nothing.
+	if r.Context().Err() != nil {
+		return
+	}
 	writeJSON(w, http.StatusOK, out)
 }

@@ -850,6 +850,40 @@ func TestPreviewScopedLongPollEndsWithTheShare(t *testing.T) {
 	}
 }
 
+// TestPreviewScopedReadEndsWithTheShareDuringTheTreeRead revokes a guest's
+// share while its GET reads the tree. The GET must not answer the state.
+func TestPreviewScopedReadEndsWithTheShareDuringTheTreeRead(t *testing.T) {
+	sf := newShareFixture(t)
+	f := &previewFake{lifeTarget: &lifeTarget{describingTarget: describingTarget{id: previewID}}, up: true, seq: 1, pid: 900}
+	f.tree = &target.Node{Text: "Hello preview", Bounds: [4]int{0, 0, 100, 100}}
+	sf.s.mgr.Register(f)
+	sf.s.previews.alive = func(pid int) bool { return pid == 900 }
+	sf.s.previews.mu.Lock()
+	sf.s.previews.stateLocked(previewID).rec = previewRecord{state: "ready", bootSeq: 1, pid: 900}
+	sf.s.previews.mu.Unlock()
+	sh := sf.create(t, `{"target":"`+previewID+`","perm":"view","agent":true}`)
+	auth := "Bearer " + sh.AgentToken
+	if rec := pdo(sf.h, call{method: http.MethodGet, path: "/api/preview?target=" + previewID, auth: auth}); !strings.Contains(rec.Body.String(), `"state":"ready"`) {
+		t.Fatalf("scoped GET before the revoke = %d %s", rec.Code, rec.Body)
+	}
+	f.set(func(f *previewFake) {
+		f.onInspect = func() {
+			if rec := pdo(sf.h, call{method: http.MethodDelete, path: "/api/shares/" + sh.ID, auth: master}); rec.Code != http.StatusOK {
+				t.Errorf("revoke: %d %s", rec.Code, rec.Body)
+			}
+		}
+	})
+	rec := pdo(sf.h, call{method: http.MethodGet, path: "/api/preview?target=" + previewID, auth: auth})
+	f.set(func(f *previewFake) {
+		if f.onInspect != nil {
+			t.Fatal("the GET never read the tree")
+		}
+	})
+	if strings.Contains(rec.Body.String(), `"state"`) {
+		t.Errorf("a share that ended during the tree read got preview state: %d %s", rec.Code, rec.Body)
+	}
+}
+
 func TestPreviewUnregisterForgetsTickets(t *testing.T) {
 	s, f := newPreviewServer(t, nil)
 	tk := startPreview(t, s, previewID)
