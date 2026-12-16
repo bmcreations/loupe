@@ -625,12 +625,15 @@ func (s *Server) previewPost(w http.ResponseWriter, r *http.Request) {
 	if fail = run.check("stop"); fail != nil {
 		return
 	}
-	s.previewPrepare(run)
+	// restarted means this run's engine replaces an earlier one: the engine
+	// it stops below, or the one the record named that has since exited
+	// (the app went Back, crashed or hit an ANR). A record with no engine,
+	// such as the first build on a prewarmed simulator, leaves it false.
+	restarted := s.previewPrepare(run) != 0
 	if s.stopInFlight(id) {
 		fail = failAt(http.StatusConflict, "stop", ErrCodeShutdown, id+" is being shut down or deleted by someone else")
 		return
 	}
-	restarted := false
 	pids, err := host.EnginePIDs()
 	if err != nil {
 		fail = failAt(http.StatusBadGateway, "stop", "", "reading the process table: "+err.Error())
@@ -830,15 +833,17 @@ func (s *Server) previewReuse(run *previewRun, insp target.Inspector) (*PreviewR
 }
 
 // previewPrepare is step 4: the record becomes preparing and the reopen
-// guard is armed, ending the viewers' sessions with reason preview.
-func (s *Server) previewPrepare(run *previewRun) {
+// guard is armed, ending the viewers' sessions with reason preview. It
+// returns the engine pid the record held before, 0 for none.
+func (s *Server) previewPrepare(run *previewRun) int {
 	p := &s.previews
 	p.mu.Lock()
 	st := run.ownStateLocked()
 	if st == nil {
 		p.mu.Unlock()
-		return
+		return 0
 	}
+	prev := st.rec.pid
 	st.preparing = true
 	old, wasOwner := st.armed, st.owner != 0
 	st.owner = run.start
@@ -862,6 +867,7 @@ func (s *Server) previewPrepare(run *previewRun) {
 		s.mgr.ClearEnded(run.id, armed)
 	}
 	p.mu.Unlock()
+	return prev
 }
 
 // previewPublish is step 7: under the state lock, the checkpoint, then the

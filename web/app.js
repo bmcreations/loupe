@@ -369,6 +369,9 @@ function createPaneFor(targetId, id) {
     report,
     label: (t) => labelFor(t),
     openPicker: () => openPicker(),
+    // Whether this page's share was stopped or ran out, as explainFailure
+    // asks it. False on a page that is no share guest, and on a failed read.
+    shareEnded: async () => !!share && (shareOver || Date.now() >= share.notAfter || await shareGone()),
     onInit: (pp, info) => onPaneInit(pp, info),
     onShape: (pp) => { onPaneShape(pp); if (sync) sync.shape(pp); },
     // Input this pane just sent, which sync mirrors to the other panes.

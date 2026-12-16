@@ -298,13 +298,14 @@ type apksimRun struct {
 
 	grace time.Duration // apksimStopGrace when the run began
 
-	// stopMu guards stopping, stopCause, reapBy and engines: exitCause must
-	// see the first two or neither.
+	// stopMu guards stopping, stopCause, reapBy, engines and listed:
+	// exitCause must see the first two or neither.
 	stopMu    sync.Mutex
 	stopping  bool
 	stopCause error
-	reapBy    time.Time // when a stop's grace ends, for adbd and the engine alike
-	engines   []int     // the engine pids the stop sent SIGTERM
+	reapBy    time.Time    // when a stop's grace ends, for adbd and the engine alike
+	engines   []int        // the engine pids the stop sent SIGTERM
+	listed    map[int]bool // the engine pids ownEngines last found running
 
 	// reapErr is why the detached engine could not be stopped. teardown writes
 	// it before it closes tornDown.
@@ -669,7 +670,7 @@ func (p *Process) watchEngine(ctx context.Context, run *apksimRun) {
 	if videoErr != nil {
 		return
 	}
-	if !p.rt.cfg.Video.loadCheck(ctx, dir, packDir, profile, engineAt) {
+	if !p.rt.cfg.Video.loadCheck(ctx, dir, packDir, profile, engineAt, func() bool { return apksimEngineListens(sock) }) {
 		return
 	}
 	// The boot's first frame came at the profile's size. A new pack also takes
@@ -1109,6 +1110,7 @@ func (p *Process) OpenVideo(ctx context.Context, opts target.Options, foreground
 		Dir: dir, PackDir: packDir, Profile: profile, Name: p.name,
 		Foreground: foreground, OnError: p.setLastError,
 		EngineUp:    func() time.Time { return p.engineUp(run) },
+		EngineAlive: func() bool { return apksimEngineListens(p.rt.cfg.Store.ControlSocket(p.name)) },
 		BeforeStart: func(ctx context.Context) { p.checkRealFrame(ctx, run) },
 		BeforeAttach: func(ctx context.Context, attach func()) {
 			p.videoMu.Lock()

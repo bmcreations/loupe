@@ -1295,16 +1295,32 @@ at any step.
 `launch`, `ready`), `code`, `error`, `start` and `latestStart`, and at stage
 `ready` the `signals` of the last sample.
 
+`restarted` is true when this run's engine replaces an earlier one: an engine
+the run stopped, or the engine the last record named that has since exited.
+After Back exits the app, its engine exits with it, `GET` answers
+`unconfirmed`, and a POST of the same hash boots a fresh engine and answers
+`restarted: true, reused: false`. It is false when no engine ran before, such
+as the first build on a simulator the start call booted, and after a failed
+run, whose record names no engine.
+
 | Status | `code` | Meaning |
 |---|---|---|
+| 409 | `claimedBy`, `handsOff`, `humanHeld` | The target is held, as on the other driving routes. The engine is left alone. A share guest gets 403 instead. |
 | 409 | `superseded` | A newer start call was made. |
 | 409 | `shutdown` | Someone else stopped, restarted or deleted the simulator mid-run. |
 | 409 | `canceled` | The request was canceled. |
+| 400, 413, 422 | empty | At stage `stage`: the body is no APK set (an `.aab` included), is over the size limit, or names no readable package. A truncated APK answers 422. |
 | 422 | the package manager's | The install was refused, as on `/api/install`. |
+| 502 | empty, or the launch's | Reading the process table, stopping the old engine, booting, installing or launching failed. |
 | 502 | `engineExited` | The engine went away while the simulator stayed up. |
 | 502 | `crashed` | `AndroidRuntime` logged a `FATAL EXCEPTION`. |
 | 504 | `notReady` | The deadline passed without the rule holding. |
 | 504 | `expectMissing` | Everything held but the expected text. |
+
+A crash does not always answer `crashed`. In the verify run, a build that
+threw in its launch activity's `onCreate` ended as 504 `notReady` after
+11.8 s, and a build that blocked its main thread before it drew anything
+answered 502 `engineExited` after 5.8 s.
 
 ### How readiness is decided
 
@@ -1329,11 +1345,15 @@ engine that has run only that app, and the engine kept answering for 250 ms.
 It does not prove:
 
 - **Which screen.** An app that draws its own loading, sign-in or error
-  screen is `ready` on it. A caller that needs a given screen sends `expect`
-  with text that is on that screen and nowhere earlier.
+  screen is `ready` on it. In the verify run, an app that answers on its
+  loading screen was `ready` 252 ms in, still on that screen. A caller that
+  needs a given screen sends `expect` with text that is on that screen and
+  nowhere earlier.
 - **That the main thread is free.** Whether `windows` or `dump-views` wait on
   the app's main thread is not known. If they do not, a build that draws once
-  and then blocks passes.
+  and then blocks passes. In the verify run, a build that blocked its main
+  thread after its first draw was `ready` in 268 ms, was then killed
+  by an ANR, and `GET` answered `unconfirmed`.
 - **A crash the engine hides.** A crash that leaves the engine up with its
   last window and no fatal line passes.
 
@@ -1353,7 +1373,8 @@ stops included), when `/api/install` installs on it outside a preview
 (`"install"`), or when a different package is launched (`"launch"`). An app
 installed straight to the simulator's adb serial, from Gradle's install task
 or Android Studio, is not seen: the record says `ready` for the old hash until
-the next stop. Records live in memory, so a server restart reads `none`.
+the next stop. Records live in memory, so a server restart reads `none`, even
+while the engine still runs the prepared build.
 
 `seq` counts changes to the target's record and tickets. With `seq=<n>` and
 `wait=` (at most 30s), the call holds until `seq` moves past `n`.

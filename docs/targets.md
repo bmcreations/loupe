@@ -515,6 +515,12 @@ Every build restarts the simulator, because apksim runs one app per engine and
 has no terminate. The first preview after a Loupe restart restarts it even for
 the same build, since the record of the last one lives in memory.
 
+When a ready build's app exits on its own, by Back, a crash or an ANR, its
+engine exits with it. The next preview boots a fresh engine even for the same
+build, and answers `restarted: true`. An engine a preview saw running that
+exits on its own leaves `droidsim-shm-<pid>-<n>` files; the next preview read
+of the process table removes them, once no engine holds that pid.
+
 The restart ends every open stream with reason `preview`. A pane, the owner's
 or a share guest's, then reads "<label> is updating" and long-polls
 `GET /api/preview`, 25 s per request and 150 s in all:
@@ -523,7 +529,9 @@ or a share guest's, then reads "<label> is updating" and long-polls
 - On `failed` it reads "The new build did not start" with the stage and code,
   and offers **Start it** and **Pick another device**. A `failed` with code
   `superseded` keeps it waiting, since a newer build is on its way.
-- When a poll fails or the 150 s pass, it shows the usual shut-down screen.
+- When a poll fails or the 150 s pass, it shows the usual shut-down screen. A
+  share guest whose share was revoked or ran out gets the share-ended screen
+  instead, and does not reconnect.
 
 While a preview prepares, the reopen guard holds: `start=1` and
 `POST /api/devices/boot` do not open the stream onto a build that has not been

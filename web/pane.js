@@ -315,8 +315,11 @@ export function createPane(deps) {
   // opens onto a build Loupe has not checked. failed shows why, except
   // superseded, which means a newer build has started and is waited for in
   // turn. A poll that fails, or PREVIEW_FOLLOW_MS without ready, falls back to
-  // the shut-down screen. A target switch, Start, close or another end stops
-  // it.
+  // the shut-down screen, unless deps.shareEnded says this page's share was
+  // stopped or ran out: a revoked guest's poll gets 401, and the share's end
+  // cuts its long-poll short with an empty answer, so it shows the
+  // share-ended screen, which offers no Start. A target switch, Start, close
+  // or another end stops it.
   let previewGen = 0;
   async function followPreview() {
     const gen = ++previewGen;
@@ -359,6 +362,13 @@ export function createPane(deps) {
       // long-poll) is not repeated at once.
       if (st.seq === seq) await new Promise((r) => setTimeout(r, 1000));
       seq = st.seq || seq;
+    }
+    if (!following()) return;
+    if (deps.shareEnded && await deps.shareEnded().catch(() => false)) {
+      if (!following()) return;
+      report({ event: 'preview-share-ended', target: id });
+      endWith('shareEnded');
+      return;
     }
     if (!following()) return;
     report({ event: 'preview-gave-up', target: id });

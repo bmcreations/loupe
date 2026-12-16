@@ -173,6 +173,40 @@ func (p *Process) reapOrphan() error {
 	return p.reapEngine(time.Now().Add(apksimStopGrace), nil)
 }
 
+// ownEngines lists this simulator's engines, as the preview reads them. An
+// engine an earlier call listed under this run that no engine of any
+// simulator now holds the pid of exited on its own, as a Back or a crash ends
+// one, and no stop removed its shared-memory file: that file goes here. Only
+// a pid the process table named as this simulator's engine counts.
+func (p *Process) ownEngines() ([]int, error) {
+	run := p.current()
+	scan, err := p.scanEngines()
+	if err != nil {
+		return nil, err
+	}
+	if run == nil || p.current() != run {
+		return scan.own, nil
+	}
+	now := map[int]bool{}
+	for _, pid := range scan.own {
+		now[pid] = true
+	}
+	var gone []int
+	run.stopMu.Lock()
+	for pid := range run.listed {
+		// A pid another simulator's engine holds by now is not this one's.
+		if !now[pid] && !scan.all[pid] {
+			gone = append(gone, pid)
+		}
+	}
+	run.listed = now
+	run.stopMu.Unlock()
+	for _, pid := range gone {
+		removeEngineShm(pid)
+	}
+	return scan.own, nil
+}
+
 // removeEngineShm removes the shared-memory files the engine that ran as pid
 // left, droidsim-shm-<pid>-<n>, and nothing else in the directory.
 func removeEngineShm(pid int) {

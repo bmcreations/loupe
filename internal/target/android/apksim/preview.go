@@ -34,11 +34,7 @@ func (a *Target) BootSeq() uint64 {
 
 // EnginePIDs implements target.PreviewHost from the process table.
 func (a *Target) EnginePIDs() ([]int, error) {
-	scan, err := a.proc.scanEngines()
-	if err != nil {
-		return nil, err
-	}
-	return scan.own, nil
+	return a.proc.ownEngines()
 }
 
 // EngineUp implements target.PreviewHost.

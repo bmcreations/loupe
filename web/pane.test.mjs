@@ -830,6 +830,38 @@ await test('a share that ends during an update stops the wait', async () => {
   assert.equal(pane.ended, 'shareEnded');
 });
 
+await test('a guest whose share ended mid-wait sees share ended, not Start', async () => {
+  const answers = {
+    revoked: () => Promise.resolve({ ok: false, status: 401, json: async () => ({}) }),
+    'cut short': () => Promise.resolve({ ok: true, json: async () => { throw new SyntaxError('Unexpected end of JSON input'); } }),
+    offline: () => Promise.reject(new Error('offline')),
+  };
+  for (const [name, fetch] of Object.entries(answers)) {
+    const h = harness();
+    const pane = h.make('p1', 'apksim:demo', { hooks: { shareEnded: async () => true }, mdeps: { fetch } });
+    await live(h, pane);
+    const calls = h.calls.length;
+    h.calls[0].opts.onClose({ code: 3, reason: 'preview' });
+    await tick(5);
+    assert.equal(pane.ended, 'shareEnded', name);
+    assert.equal(pane.overlay.state(), 'shutDown', name);
+    assert.equal(h.calls.length, calls, `${name}: no rejoin`);
+    assert.equal(h.reports.filter((r) => r.event === 'preview-gave-up').length, 0, name);
+  }
+});
+
+await test('a failed poll on a standing share still shows the shut-down screen', async () => {
+  for (const shareEnded of [async () => false, async () => { throw new Error('offline'); }]) {
+    const h = harness();
+    const pane = h.make('p1', 'apksim:demo', { hooks: { shareEnded }, mdeps: { fetch: () => Promise.reject(new Error('offline')) } });
+    await live(h, pane);
+    h.calls[0].opts.onClose({ code: 3, reason: 'preview' });
+    await tick(5);
+    assert.equal(pane.ended, 'shutDown');
+    assert.equal(h.reports.filter((r) => r.event === 'preview-gave-up').length, 1);
+  }
+});
+
 
 if (failures) {
   console.log(`\n${failures} failed`);

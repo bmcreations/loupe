@@ -328,6 +328,17 @@ func TestPreviewPrewarmedSimulatorIsNotStopped(t *testing.T) {
 	if f.stops.Load() != 0 || f.BootSeq() != 2 {
 		t.Errorf("stops %d seq %d; want the prewarmed boot used as is", f.stops.Load(), f.BootSeq())
 	}
+	// A failed record names no engine either, so the next build on the
+	// same engine-free simulator is not a restart.
+	f.set(func(f *previewFake) { f.pid, f.launchErr = 0, errors.New("no launch") })
+	if w := postPreview(s, startPreview(t, s, previewID).Ticket, "build-b", ""); w.Code == http.StatusOK {
+		t.Fatalf("failed launch = %d %s", w.Code, w.Body.String())
+	}
+	f.set(func(f *previewFake) { f.pid, f.launchErr = 0, nil })
+	ok = PreviewReady{}
+	if w := postPreview(s, startPreview(t, s, previewID).Ticket, "build-a", ""); w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &ok) != nil || ok.Restarted {
+		t.Errorf("after a failed run = %d %s", w.Code, w.Body.String())
+	}
 }
 
 func TestPreviewReusesTheSameBuild(t *testing.T) {
@@ -353,11 +364,18 @@ func TestPreviewReusesTheSameBuild(t *testing.T) {
 	if w = postPreview(s, startPreview(t, s, previewID).Ticket, "build-a", ""); w.Code != http.StatusOK || f.installs.Load() != 3 {
 		t.Fatalf("after the failure = %d %s", w.Code, w.Body.String())
 	}
-	// A dead engine is not reused: the run restarts.
+	// A dead engine is not reused: the app went Back and its engine exited
+	// on its own. GET answers unconfirmed, and the POST starts a new engine
+	// with nothing to stop, which still counts as a restart.
 	f.set(func(f *previewFake) { f.pid = 0 })
+	if st := previewStatusOf(t, s, ""); st.State != "unconfirmed" {
+		t.Errorf("GET after the engine went = %+v", st)
+	}
+	stops := f.stops.Load()
 	w = postPreview(s, startPreview(t, s, previewID).Ticket, "build-a", "")
-	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"reused":false`) || f.installs.Load() != 4 {
-		t.Errorf("after the engine went = %d %s", w.Code, w.Body.String())
+	ok = PreviewReady{}
+	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &ok) != nil || ok.Reused || !ok.Restarted || f.installs.Load() != 4 || f.stops.Load() != stops {
+		t.Errorf("after the engine went = %d %s, stops %d", w.Code, w.Body.String(), f.stops.Load()-stops)
 	}
 }
 
