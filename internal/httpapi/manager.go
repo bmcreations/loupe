@@ -185,6 +185,9 @@ type Manager struct {
 	// a request or the idle check started it, so a second one answers 409
 	// rather than racing the first.
 	lifeBusy map[string]bool
+	// lifeGens counts each target's lifeBegin calls, so a preview can tell
+	// that a shutdown began and ended while it was not looking.
+	lifeGens map[string]uint64
 	// gone is when Unregister forgot each target. A listing or scan that began
 	// before then still names the device, and must not register it again.
 	gone map[string]time.Time
@@ -258,6 +261,7 @@ func NewManager(opts target.Options) *Manager {
 		adbStates:      make(map[string]string),
 		shutAt:         make(map[string]endedAt),
 		lifeBusy:       make(map[string]bool),
+		lifeGens:       make(map[string]uint64),
 		gone:           make(map[string]time.Time),
 		goneWhy:        make(map[string]string),
 		overlays:       newOverlayStore(),
@@ -1719,7 +1723,15 @@ func (m *Manager) Shutdown() {
 // ClearEnded when it did not. Any other reason returns the zero time.
 func (m *Manager) EndSession(id, reason string) time.Time {
 	m.mu.Lock()
-	id = m.canonical(id)
+	end, armed := m.endSessionLocked(m.canonical(id), reason)
+	m.mu.Unlock()
+	end()
+	return armed
+}
+
+// endSessionLocked is EndSession's part under m.mu. The caller runs end
+// after unlocking.
+func (m *Manager) endSessionLocked(id, reason string) (end func(), armed time.Time) {
 	s, ok := m.sessions[id]
 	if ok {
 		delete(m.sessions, id)
@@ -1728,17 +1740,15 @@ func (m *Manager) EndSession(id, reason string) time.Time {
 		t.Stop()
 		delete(m.reapers, id)
 	}
-	var armed time.Time
 	if reason == "shutDown" || reason == "deleted" || reason == "preview" {
 		armed = time.Now()
 		m.shutAt[id] = endedAt{armed: armed, at: armed, reason: reason, pending: true}
 	}
-	m.mu.Unlock()
-
-	if ok {
-		_ = s.End(reason)
-	}
-	return armed
+	return func() {
+		if ok {
+			_ = s.End(reason)
+		}
+	}, armed
 }
 
 // lifeBegin claims the target for one shutdown or delete, and reports false
@@ -1751,7 +1761,33 @@ func (m *Manager) lifeBegin(id string) bool {
 		return false
 	}
 	m.lifeBusy[id] = true
+	m.lifeGens[id]++
 	return true
+}
+
+// lifeGen is how many shutdowns and deletes of the target have begun.
+func (m *Manager) lifeGen(id string) uint64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.lifeGens[m.canonical(id)]
+}
+
+// endPreview is EndSession(id, "preview"), and also returns lifeGen. It
+// arms nothing and reports false while a shutdown or delete is running or
+// its guard is still pending, since that guard is not the preview's to
+// replace.
+func (m *Manager) endPreview(id string) (time.Time, uint64, bool) {
+	m.mu.Lock()
+	id = m.canonical(id)
+	if e, ok := m.shutAt[id]; m.lifeBusy[id] || ok && e.pending && e.reason != "preview" {
+		m.mu.Unlock()
+		return time.Time{}, 0, false
+	}
+	gen := m.lifeGens[id]
+	end, armed := m.endSessionLocked(id, "preview")
+	m.mu.Unlock()
+	end()
+	return armed, gen, true
 }
 
 // lifeInFlight reports whether a shutdown or delete of the target is running.

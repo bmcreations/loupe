@@ -1007,3 +1007,73 @@ func TestPreviewDuringTheEngineScan(t *testing.T) {
 		})
 	}
 }
+
+// TestPreviewAfterAPersonsShutdown shuts the simulator down after the run's
+// point of no return, and nothing else happens: no newer ticket. A shutdown
+// leaves the boot sequence as it was, so the run must notice it some other
+// way, must not boot the simulator again, and must leave the guard.
+func TestPreviewAfterAPersonsShutdown(t *testing.T) {
+	cases := []struct {
+		name   string
+		pid    int
+		during func(f *previewFake, shut func())
+	}{
+		{"at the boot checkpoint", 0, nil},
+		{"during the engine scan", 900, func(f *previewFake, shut func()) { f.onPIDs = shut }},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			s, f := newPreviewServer(t, nil)
+			var shut *httptest.ResponseRecorder
+			do := func() { shut = doRecord(s, http.MethodPost, "/api/devices/shutdown?target="+previewID, nil) }
+			f.set(func(f *previewFake) {
+				f.pid = c.pid
+				if c.during != nil {
+					c.during(f, do)
+				}
+			})
+			if c.during == nil {
+				s.previews.step = func(_, at string) {
+					if at == "boot" && shut == nil {
+						do()
+					}
+				}
+			}
+			w := postPreview(s, startPreview(t, s, previewID).Ticket, "build-a", "")
+			if shut == nil || shut.Code != http.StatusOK {
+				t.Fatalf("shutdown = %v", shut)
+			}
+			if fl := decodeFail(t, w); w.Code != http.StatusConflict || fl.Code != ErrCodeShutdown {
+				t.Errorf("run = %d %s; want 409 shutdown", w.Code, w.Body.String())
+			}
+			if f.boots.Load() != 0 {
+				t.Errorf("boots %d after the person's shutdown", f.boots.Load())
+			}
+			if !guardArmed(t, s) {
+				t.Error("the run lifted the guard the shutdown armed")
+			}
+		})
+	}
+}
+
+// TestPreviewLeavesAShutdownsGuard starts the run while a shutdown is still
+// running. The run fails, and the guard that shutdown armed is still there.
+func TestPreviewLeavesAShutdownsGuard(t *testing.T) {
+	s, f := newPreviewServer(t, nil)
+	s.previews.step = func(_, at string) {
+		if at == "stop" && s.mgr.lifeBegin(previewID) {
+			s.mgr.EndSession(previewID, "shutDown")
+		}
+	}
+	defer s.mgr.lifeEnd(previewID)
+	w := postPreview(s, startPreview(t, s, previewID).Ticket, "build-a", "")
+	if fl := decodeFail(t, w); w.Code != http.StatusConflict || fl.Code != ErrCodeShutdown {
+		t.Errorf("run = %d %s; want 409 shutdown", w.Code, w.Body.String())
+	}
+	if f.stops.Load() != 0 || f.boots.Load() != 0 {
+		t.Errorf("stops %d boots %d", f.stops.Load(), f.boots.Load())
+	}
+	if !guardArmed(t, s) {
+		t.Error("the run lifted the guard the shutdown armed")
+	}
+}

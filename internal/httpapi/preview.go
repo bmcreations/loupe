@@ -393,9 +393,10 @@ type previewRun struct {
 	c      inputCaller
 	start  uint64
 	expect *string
-	// seq is the boot sequence the run follows from step 4 on.
-	seq     uint64
-	follows bool
+	// seq is the boot sequence the run follows from step 4 on, and gen the
+	// manager's lifeGen: a shutdown leaves seq as it was.
+	seq, gen uint64
+	follows  bool
 	// noReturn is set once step 4 has marked the record preparing.
 	noReturn bool
 	sha, pkg string
@@ -499,7 +500,7 @@ func (run *previewRun) admit(stage string) *previewFail {
 
 func (run *previewRun) follow(stage string) *previewFail {
 	// seq is 0 between the run's own stop and its boot.
-	if run.follows && (run.seq != 0 && run.host.BootSeq() != run.seq || run.s.stopInFlight(run.id)) {
+	if run.follows && (run.s.mgr.lifeGen(run.id) != run.gen || run.seq != 0 && run.host.BootSeq() != run.seq || run.s.stopInFlight(run.id)) {
 		return failAt(http.StatusConflict, stage, ErrCodeShutdown, run.id+" was shut down or restarted by someone else")
 	}
 	return nil
@@ -684,11 +685,16 @@ func (s *Server) previewPost(w http.ResponseWriter, r *http.Request) {
 			fail = failAt(http.StatusConflict, "stop", ErrCodeShutdown, id+" is being shut down or deleted by someone else")
 			return
 		}
-		// A ticket issued from here on comes after this stop.
-		if fail = run.current("stop"); fail != nil {
+		// A ticket issued from here on comes after this stop, and a shutdown
+		// that began and ended since the scan shows in the generation.
+		if fail = run.current("stop"); fail == nil && s.mgr.lifeGen(id) != run.gen+1 {
+			fail = failAt(http.StatusConflict, "stop", ErrCodeShutdown, id+" was shut down by someone else")
+		}
+		if fail != nil {
 			s.lifeEnd(id)
 			return
 		}
+		run.gen++
 		at := time.Now()
 		sctx, scancel := context.WithTimeout(context.WithoutCancel(ctx), deviceLifeTimeout)
 		err = stopper.Stop(sctx)
@@ -854,6 +860,7 @@ func (s *Server) previewReuse(run *previewRun, insp target.Inspector) (*PreviewR
 	p := &s.previews
 	p.mu.Lock()
 	rec := run.ps.rec
+	run.gen = s.mgr.lifeGen(run.id)
 	p.mu.Unlock()
 	if rec.state != "ready" || rec.sha != run.sha || rec.bootSeq != run.host.BootSeq() {
 		return nil, nil
@@ -900,9 +907,13 @@ func (s *Server) previewPrepare(run *previewRun) (int, *previewFail) {
 	p.mu.Unlock()
 	run.noReturn = true
 	run.seq, run.follows = run.host.BootSeq(), true
-	// EndSession replaces any guard there, so the one a run handed over
-	// is lifted only if this did not replace it.
-	armed := s.mgr.EndSession(run.id, "preview")
+	// endPreview replaces any guard there but a shutdown's, so the one a run
+	// handed over is lifted only if this did not replace it.
+	armed, gen, ok := s.mgr.endPreview(run.id)
+	if !ok {
+		return 0, failAt(http.StatusConflict, "stop", ErrCodeShutdown, run.id+" is being shut down or deleted by someone else")
+	}
+	run.gen = gen
 	if wasOwner {
 		s.mgr.ClearEnded(run.id, old)
 	}
