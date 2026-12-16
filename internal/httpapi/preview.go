@@ -1159,7 +1159,25 @@ func sampleReadiness(ctx context.Context, p previewProbe, o sampleOpts) sampleRe
 		if o.expect != nil {
 			sig.Text = new(bool)
 		}
+		// logged is the deciding log read: a completing sample settles only
+		// on one that succeeded and found no FATAL EXCEPTION.
+		logged := false
 		pass := func() bool {
+			fatalLogged := func() bool {
+				fatalAt = now
+				fatal, err := p.FatalLogged(rctx)
+				if err == nil && fatal {
+					sig.Fatal = true
+					res.fail = failAt(http.StatusBadGateway, "ready", ErrCodeCrashed, "the app logged a FATAL EXCEPTION")
+				}
+				logged = err == nil && !fatal
+				return sig.Fatal
+			}
+			// Until the rule first holds, the log is read on its own clock,
+			// whatever the engine and tree reads do.
+			if !passed && now.Sub(fatalAt) >= previewFatalEvery && fatalLogged() {
+				return false
+			}
 			if !p.EngineUp() {
 				return false
 			}
@@ -1207,13 +1225,8 @@ func sampleReadiness(ctx context.Context, p previewProbe, o sampleOpts) sampleRe
 				}
 			}
 			ok := sig.Drawn && sig.Tree && (sig.Text == nil || *sig.Text)
-			if (ok && completing) || (!passed && now.Sub(fatalAt) >= previewFatalEvery) {
-				fatalAt = now
-				if fatal, err := p.FatalLogged(rctx); err == nil && fatal {
-					sig.Fatal = true
-					res.fail = failAt(http.StatusBadGateway, "ready", ErrCodeCrashed, "the app logged a FATAL EXCEPTION")
-					return false
-				}
+			if ok && completing && fatalLogged() {
+				return false
 			}
 			return ok
 		}()
@@ -1224,8 +1237,12 @@ func sampleReadiness(ctx context.Context, p previewProbe, o sampleOpts) sampleRe
 		}
 		switch {
 		case pass && holding && now.Sub(holdAt) >= previewHold:
-			res.settled = since
-			return res
+			if logged {
+				res.settled = since
+				return res
+			}
+			// The log could not be read: the hold goes on, and the next
+			// sample decides.
 		case pass && !holding:
 			holding, holdAt, passed = true, now, true
 		case !pass:

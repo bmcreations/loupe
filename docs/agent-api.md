@@ -1338,7 +1338,9 @@ Loupe samples every 25 ms. A sample passes when all of these hold:
 
 Samples that pass for 250 ms with none failing in between make the build
 `ready`. The log buffer is read for a fatal line about once a second until the
-first pass, and again as the hold completes. Loupe sends the app no input and
+first pass, even while the engine or tree reads fail, and again as the hold
+completes. The build is `ready` only once that last read succeeds; while it
+fails, the hold goes on to the next sample. Loupe sends the app no input and
 adds nothing to the APK.
 
 `ready` with `readiness: "auto"` says the new build's own window drew in an

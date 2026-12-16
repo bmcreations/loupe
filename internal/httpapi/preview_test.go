@@ -848,6 +848,8 @@ type scriptStep struct {
 	shown bool
 	text  string
 	fatal bool
+	// logErr and treeErr fail the log and tree reads.
+	logErr, treeErr bool
 }
 
 func (p *scriptProbe) cur() scriptStep { return p.steps[min(p.i, len(p.steps)-1)] }
@@ -862,9 +864,18 @@ func (p *scriptProbe) EnginePIDs() ([]int, error) {
 func (p *scriptProbe) AppWindow(context.Context, string) (target.AppWindow, error) {
 	return p.cur().win, nil
 }
-func (p *scriptProbe) FatalLogged(context.Context) (bool, error) { return p.cur().fatal, nil }
+func (p *scriptProbe) FatalLogged(context.Context) (bool, error) {
+	if p.cur().logErr {
+		return false, errors.New("logcat failed")
+	}
+	return p.cur().fatal, nil
+}
 func (p *scriptProbe) Inspect(context.Context) (*target.UI, error) {
 	c := p.cur()
+	if c.treeErr {
+		p.i++
+		return nil, errors.New("dump failed")
+	}
 	n := &target.Node{Text: c.text}
 	if c.shown {
 		n.Bounds = [4]int{0, 0, 10, 10}
@@ -910,6 +921,7 @@ func TestPreviewSampler(t *testing.T) {
 		{"expect missing", []scriptStep{drawn}, &bye, ErrCodeExpectMissing},
 		{"one pass, then the deadline", []scriptStep{drawn, undrawn}, nil, ErrCodeNotReady},
 		{"fatal before a draw", []scriptStep{{pid: 7, win: undrawn.win, shown: true, fatal: true}}, nil, ErrCodeCrashed},
+		{"every log read fails", []scriptStep{{pid: 7, win: drawn.win, shown: true, logErr: true}}, nil, ErrCodeNotReady},
 	}
 	for _, c := range fails {
 		t.Run(c.name, func(t *testing.T) {
@@ -919,6 +931,28 @@ func TestPreviewSampler(t *testing.T) {
 			}
 		})
 	}
+	t.Run("the deciding log read fails", func(t *testing.T) {
+		// The sample that would settle cannot read the log; the next one
+		// can, and settles the hold that kept running.
+		failing := drawn
+		failing.logErr = true
+		steps := []scriptStep{drawn}
+		for range previewHold / previewInterval {
+			steps = append(steps, drawn)
+		}
+		steps = append(steps, failing, drawn)
+		r := runSampler(steps, nil)
+		if r.fail != nil || r.settled != previewHold+previewInterval {
+			t.Errorf("settled %v, fail %+v", r.settled, r.fail)
+		}
+	})
+	t.Run("fatal while the tree cannot be read", func(t *testing.T) {
+		// The periodic log check does not wait on a tree read.
+		r := runSampler([]scriptStep{{pid: 7, treeErr: true, fatal: true}}, nil)
+		if r.fail == nil || r.fail.resp.Code != ErrCodeCrashed || r.samples != 1 {
+			t.Errorf("samples %d, fail %+v", r.samples, r.fail)
+		}
+	})
 	t.Run("expect found", func(t *testing.T) {
 		if r := runSampler([]scriptStep{drawn}, &hi); r.fail != nil || r.expectAt != 0 {
 			t.Errorf("%+v", r)
