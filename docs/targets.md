@@ -441,13 +441,15 @@ before it claims one:
   that first boot waits on the download, for up to 30 minutes. Later starts
   reuse it, and `apksimPackInstalled` in `GET /api/android/cli` says whether
   it is there.
-- **Video helpers.** The live stream needs two helpers that `make apksim`
-  builds: a capture library (arm64 and x86_64) and `loupe-apksim-enc`, a Swift
-  H.264 encoder on VideoToolbox. It needs no ffmpeg. Loupe finds them through
-  `LOUPE_APKSIM_ENC` and `LOUPE_APKSIM_CAPTURE`, then beside the loupe binary,
-  then in `~/Library/Application Support/loupe/bin/` (where Loupe.app links its
-  copies, so a brew or dev loupe uses them too), then in `.build/`. Without them the row carries `noVideo`; screenshots, input
-  and the other agent calls still work.
+- **Video helpers.** The live stream needs two universal (`arm64` and `x86_64`)
+  helpers: `loupe-apksim-capture.dylib` and `loupe-apksim-enc`, a Swift H.264
+  encoder on VideoToolbox that needs no ffmpeg. macOS release tarballs and
+  Homebrew installs include both beside `loupe`. Source builds still run
+  `make apksim`. Loupe looks for them in `LOUPE_APKSIM_ENC` and
+  `LOUPE_APKSIM_CAPTURE`, then beside the loupe binary, then in
+  `~/Library/Application Support/loupe/bin/` (where Loupe.app links its
+  copies), then in `.build/`. Without them the row carries `noVideo`, and
+  screenshots, input and the other agent calls still work.
 
 ### What was measured about profiles
 

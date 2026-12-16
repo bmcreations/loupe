@@ -8,7 +8,7 @@ PLIST := $(HOME)/Library/LaunchAgents/$(LABEL).plist
 LEGACY_PLIST := $(HOME)/Library/LaunchAgents/dev.bmcreations.loupe.plist
 GUI   := gui/$(shell id -u)
 
-.PHONY: build composeagent a11ydump extrelay simcap camfeed apksim xcrunner test vet windows-check fmt run synthetic clean dist \
+.PHONY: build composeagent a11ydump extrelay simcap camfeed apksim verify-apksim xcrunner test vet windows-check fmt run synthetic clean dist \
 	agent-install agent-uninstall agent-restart agent-status agent-log
 
 # A checkout can add its own targets in private.mk, which is not part of this
@@ -110,28 +110,43 @@ camfeed:
 # (tools/apksim). apksim_engine loads the dylib as its SDL2: it re-exports the
 # pack's libSDL2 and copies the engine's frames into shared memory, which the
 # helper encodes as H.264. APKSIM_OUT moves both (the tests build into a temp
-# dir). The dylib is arm64 and x86_64, for whichever pack loads it; the helper
-# is built for this Mac. SIGN_ID signs both with that identity and the
-# hardened runtime; without it they are signed ad hoc, which the engine
+# dir). Both helpers support arm64 and x86_64.
+# SIGN_ID signs both with that identity and the hardened runtime;
+# without it they are signed ad hoc, which the engine
 # accepts because its entitlements disable library validation. Either way
 # each carries its own identifier.
 APKSIM_OUT ?= .build
-APKSIM_CFLAGS := -O2 -Wall -Wextra -mmacosx-version-min=13.0
+APKSIM_MIN := 13.0
+APKSIM_CFLAGS := -O2 -Wall -Wextra -mmacosx-version-min=$(APKSIM_MIN)
 APKSIM_SIGN = codesign --force --identifier $(1) $(if $(SIGN_ID),--options runtime --sign "$(SIGN_ID)",--sign -) $(2)
 
 apksim:
 	mkdir -p $(APKSIM_OUT)
 	xcrun clang -dynamiclib -arch arm64 -arch x86_64 $(APKSIM_CFLAGS) -fvisibility=hidden -install_name @rpath/loupe-apksim-capture.dylib \
 		-Wl,-reexport_library,tools/apksim/libSDL2.tbd tools/apksim/capture.c -o $(APKSIM_OUT)/loupe-apksim-capture.dylib.new
-	xcrun clang $(APKSIM_CFLAGS) -c tools/apksim/enc/ringread.c -o $(APKSIM_OUT)/loupe-apksim-ringread.o
-	xcrun -sdk macosx swiftc -O -import-objc-header tools/apksim/enc/ringread.h \
-		tools/apksim/enc/main.swift tools/apksim/enc/encoder.swift $(APKSIM_OUT)/loupe-apksim-ringread.o \
-		-o $(APKSIM_OUT)/loupe-apksim-enc.new
-	rm -f $(APKSIM_OUT)/loupe-apksim-ringread.o
+	set -e; for arch in arm64 x86_64; do \
+		target=$$arch-apple-macosx$(APKSIM_MIN); \
+		xcrun clang -target $$target $(APKSIM_CFLAGS) -c tools/apksim/enc/ringread.c -o $(APKSIM_OUT)/ringread-$$arch.o; \
+		xcrun -sdk macosx swiftc -target $$target -O -import-objc-header tools/apksim/enc/ringread.h \
+			tools/apksim/enc/main.swift tools/apksim/enc/encoder.swift $(APKSIM_OUT)/ringread-$$arch.o \
+			-o $(APKSIM_OUT)/loupe-apksim-enc-$$arch; \
+		rm -f $(APKSIM_OUT)/ringread-$$arch.o; \
+	done
+	xcrun lipo -create $(APKSIM_OUT)/loupe-apksim-enc-arm64 $(APKSIM_OUT)/loupe-apksim-enc-x86_64 -o $(APKSIM_OUT)/loupe-apksim-enc.new
+	rm -f $(APKSIM_OUT)/loupe-apksim-enc-arm64 $(APKSIM_OUT)/loupe-apksim-enc-x86_64
 	$(call APKSIM_SIGN,dev.bmcreations.loupe.apksim-capture,$(APKSIM_OUT)/loupe-apksim-capture.dylib.new)
 	$(call APKSIM_SIGN,dev.bmcreations.loupe.apksim-enc,$(APKSIM_OUT)/loupe-apksim-enc.new)
 	mv -f $(APKSIM_OUT)/loupe-apksim-capture.dylib.new $(APKSIM_OUT)/loupe-apksim-capture.dylib
 	mv -f $(APKSIM_OUT)/loupe-apksim-enc.new $(APKSIM_OUT)/loupe-apksim-enc
+
+# Reject missing, thin or unsigned helpers before GoReleaser builds the archives.
+verify-apksim:
+	set -e; for helper in $(APKSIM_OUT)/loupe-apksim-enc $(APKSIM_OUT)/loupe-apksim-capture.dylib; do \
+		test -x "$$helper"; \
+		xcrun lipo "$$helper" -verify_arch arm64; \
+		xcrun lipo "$$helper" -verify_arch x86_64; \
+		codesign --verify --strict --all-architectures "$$helper"; \
+	done
 
 # The XCUITest runner that applies a physical iPhone's touches below iOS 27,
 # signed with TEAM, a development team ID from Xcode's Accounts. Built once
