@@ -1006,6 +1006,30 @@ func TestPreviewSampler(t *testing.T) {
 	})
 }
 
+func TestPreviewHeadIsARead(t *testing.T) {
+	s, f := newPreviewServer(t, nil)
+	ticket := startPreview(t, s, previewID).Ticket
+	if w := postPreview(s, ticket, "apk-1", ""); w.Code != http.StatusOK {
+		t.Fatalf("prepare: %d %s", w.Code, w.Body)
+	}
+	installs, seq := f.installs.Load(), s.previews.byID[previewID].seq
+	body, ct := previewBody("apk-2")
+	r := httptest.NewRequest(http.MethodHead, "/api/preview?target="+previewID+"&ticket="+ticket+"&package=com.example.app", body)
+	r.Header.Set("Content-Type", ct)
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, r)
+	if w.Code != http.StatusOK {
+		t.Errorf("HEAD: %d", w.Code)
+	}
+	s.previews.mu.Lock()
+	st := s.previews.byID[previewID]
+	got, runs := st.seq, len(st.runs)
+	s.previews.mu.Unlock()
+	if f.installs.Load() != installs || got != seq || runs != 0 {
+		t.Errorf("HEAD changed the preview: installs %d -> %d, seq %d -> %d, runs %d", installs, f.installs.Load(), seq, got, runs)
+	}
+}
+
 // postPreviewRaw posts apk under query, with no package= added.
 func postPreviewRaw(s *Server, query, apk string) *httptest.ResponseRecorder {
 	body, ct := previewBody(apk)

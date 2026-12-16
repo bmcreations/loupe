@@ -406,11 +406,14 @@ func (s *Server) previewPrewarm(w http.ResponseWriter, r *http.Request, t target
 // handlePreview serves GET (the prepared check) and POST (install a
 // finished build) on /api/preview.
 func (s *Server) handlePreview(w http.ResponseWriter, r *http.Request) {
-	if r.Method == http.MethodGet {
+	switch r.Method {
+	case http.MethodGet, http.MethodHead:
 		s.previewStatus(w, r)
-		return
+	case http.MethodPost:
+		s.previewPost(w, r)
+	default:
+		writeJSON(w, http.StatusMethodNotAllowed, ErrorResponse{Error: "method not allowed"})
 	}
-	s.previewPost(w, r)
 }
 
 // previewRun is one POST /api/preview from its ticket check to its answer.

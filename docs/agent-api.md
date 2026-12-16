@@ -1366,6 +1366,7 @@ It does not prove:
 `state` is `none`, `preparing`, `ready`, `failed`, `stale` or `unconfirmed`,
 with `sha256`, `package`, `readiness`, `start`, `latestStart` and `seq`. A
 failed record keeps its `stage`, `code` and `error`. `sha256=` adds `match`.
+`HEAD` is the same read with no body; only `POST` prepares.
 
 A `ready` record is checked live on each call: one tree read and a test that
 the engine pid is alive, not a full sample. A dead pid or an empty tree reads
