@@ -104,7 +104,8 @@ func (p *Process) signalEngine(run *apksimRun, sig syscall.Signal) {
 }
 
 // reapEngine stops this simulator's detached engine: SIGTERM, SIGKILL once
-// termBy has passed, and then the shared-memory file each stopped engine left.
+// termBy has passed, and then the shared-memory file each stopped engine left,
+// and each engine ownEngines listed under run that has exited since.
 // Every signal goes to a pid the process table listed as this simulator's
 // engine in the reading just before it. run, when not nil, is the run being
 // torn down, whose stop may have sent an engine SIGTERM already. With no engine
@@ -125,6 +126,9 @@ func (p *Process) reapEngine(termBy time.Time, run *apksimRun) error {
 			if run != nil {
 				run.stopMu.Lock()
 				for _, pid := range run.engines {
+					seen[pid] = true
+				}
+				for pid := range run.listed {
 					seen[pid] = true
 				}
 				run.stopMu.Unlock()

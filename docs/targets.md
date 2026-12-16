@@ -518,8 +518,9 @@ the same build, since the record of the last one lives in memory.
 When a ready build's app exits on its own, by Back, a crash or an ANR, its
 engine exits with it. The next preview boots a fresh engine even for the same
 build, and answers `restarted: true`. An engine a preview saw running that
-exits on its own leaves `droidsim-shm-<pid>-<n>` files; the next preview read
-of the process table removes them, once no engine holds that pid.
+exits on its own leaves `droidsim-shm-<pid>-<n>` files. The next preview
+read of the process table, or the simulator's stop, removes them once no
+engine holds that pid.
 
 The restart ends every open stream with reason `preview`. A pane, the owner's
 or a share guest's, then reads "<label> is updating" and long-polls
