@@ -13,7 +13,7 @@
 //          logList, logBadge, m: {fps, dec, rtt, jit, q, drop, buf, trans, shed, rate} }
 //   lib: { connectTransport, ArrivalJitter, JitterBuffer, createRotator, closedExhausted, MSG_ROTATE,
 //          secondRtt, mountOverlay, reconnectingState, shutDownState, connectingState,
-//          afterClose, afterResume, endedFromClose,
+//          afterClose, afterResume, endedFromClose, previewFailedState,
 //          turnPoint, unturnPoint, unturnVector }   orientation.js's, for a turned simulator picture
 //   modules: { touches, cursor, overlays, control, inspect, eventlog, record, flag }, each that module's mount.
 //     The pane mounts each once, with getters bound to itself; pane.mods holds what they return.
@@ -92,6 +92,11 @@ export function scrollPacket(x, y, h, v) {
 // ROTATE_GRACE_MS is how long a standby has to promote after the connection
 // it was replacing is closed under it, before a plain reconnect.
 const ROTATE_GRACE_MS = 3000;
+// A pane whose target is updating to a new build long-polls /api/preview, each
+// request held up to PREVIEW_POLL_S by the server, and gives up after
+// PREVIEW_FOLLOW_MS in all.
+const PREVIEW_POLL_S = 25;
+const PREVIEW_FOLLOW_MS = 150000;
 
 const noop = () => {};
 
@@ -119,7 +124,7 @@ export function createPane(deps) {
   const onPointer = deps.onPointer || noop;
   const onWheel = deps.onWheel || noop;
   const { connectTransport, closedExhausted, MSG_ROTATE, secondRtt, reconnectingState, shutDownState,
-    connectingState, afterClose, afterResume, endedFromClose } = lib;
+    connectingState, afterClose, afterResume, endedFromClose, previewFailedState } = lib;
 
   // Set by close(). A closed pane never connects again.
   let closed = false;
@@ -232,8 +237,8 @@ export function createPane(deps) {
   // the turned picture out; the pointer reads it here to turn back. 0 for
   // anything that is not a simulator.
   let contentTurn = 0;
-  // Why the server ended this target's session ('shutDown' or 'deleted'),
-  // or null. Set by MsgEnded or a WebTransport close with code 3, read by
+  // Why the server ended this target's session ('shutDown', 'deleted' or
+  // 'preview'), or null. Set by MsgEnded or a WebTransport close with code 3, read by
   // onClose, and cleared by every connect and target switch.
   let ended = null;
   let endedVia = '';
@@ -287,18 +292,78 @@ export function createPane(deps) {
     const reason = ended;
     report({ event: 'ended', target: targetId, reason, via: endedVia });
     overlay.show(shutDownState({ label: label(targetId), reason }), {
-      start: () => {
-        ended = null;
-        endedVia = '';
-        startNext = true;
-        reconnectDelay = 500;
-        reconnectAttempt = 0;
-        overlay.show(connectingState({ label: label(targetId) }));
-        connect();
-      },
+      start: startIt,
       pick: deps.openPicker || noop,
       reload: () => location.reload(),
     });
+    if (reason === 'preview') followPreview();
+  }
+
+  function startIt() {
+    ended = null;
+    endedVia = '';
+    startNext = true;
+    reconnectDelay = 500;
+    reconnectAttempt = 0;
+    overlay.show(connectingState({ label: label(targetId) }));
+    connect();
+  }
+
+  // followPreview waits out a session ended by a preview. It rejoins, without
+  // start=1, only on ready: the server writes that state after it found the
+  // new build drawn and responsive under the newest ticket, so a pane never
+  // opens onto a build Loupe has not checked. failed shows why, except
+  // superseded, which means a newer build has started and is waited for in
+  // turn. A poll that fails, or PREVIEW_FOLLOW_MS without ready, falls back to
+  // the shut-down screen. A target switch, Start, close or another end stops
+  // it.
+  let previewGen = 0;
+  async function followPreview() {
+    const gen = ++previewGen;
+    const id = targetId;
+    const get = (deps.moduleDeps && deps.moduleDeps.fetch) || ((u, init) => fetch(u, init));
+    const until = now() + PREVIEW_FOLLOW_MS;
+    const following = () => !closed && gen === previewGen && ended === 'preview' && targetId === id;
+    let seq = 0;
+    while (following()) {
+      const left = until - now();
+      if (left <= 0) break;
+      const wait = Math.max(1, Math.min(PREVIEW_POLL_S, Math.ceil(left / 1000)));
+      let st = null;
+      try {
+        const res = await get(`/api/preview?target=${encodeURIComponent(id)}&seq=${seq}&wait=${wait}s`, { cache: 'no-store' });
+        if (res.ok) st = await res.json();
+      } catch (_) {}
+      if (!following()) return;
+      if (!st) break;
+      if (st.state === 'ready') {
+        report({ event: 'preview-ready', target: id, start: st.start });
+        ended = null;
+        endedVia = '';
+        reconnectDelay = 500;
+        reconnectAttempt = 0;
+        overlay.show(connectingState({ label: label(id) }));
+        connect();
+        return;
+      }
+      if (st.state === 'failed' && st.code !== 'superseded') {
+        report({ event: 'preview-failed', target: id, stage: st.stage, code: st.code });
+        ended = 'previewFailed';
+        overlay.show(previewFailedState({ label: label(id), stage: st.stage, code: st.code, error: st.error }), {
+          start: startIt,
+          pick: deps.openPicker || noop,
+        });
+        return;
+      }
+      // An answer that did not wait (the first, or a server that holds no
+      // long-poll) is not repeated at once.
+      if (st.seq === seq) await new Promise((r) => setTimeout(r, 1000));
+      seq = st.seq || seq;
+    }
+    if (!following()) return;
+    report({ event: 'preview-gave-up', target: id });
+    ended = 'shutDown';
+    showEnded();
   }
 
   function retryNow() {
@@ -1121,7 +1186,9 @@ export function createPane(deps) {
   // /api/auth instead. The same screen as a server-sent end, and the same
   // rule: no reconnect until the person acts.
   function endWith(reason) {
-    if (closed || ended) return;
+    // A pane waiting for a new build has no stream, but a share that ends
+    // still ends it.
+    if (closed || (ended && ended !== 'preview')) return;
     ended = reason;
     endedVia = 'page';
     clearTimeout(reconnectTimer);

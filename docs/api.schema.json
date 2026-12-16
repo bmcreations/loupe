@@ -192,6 +192,9 @@
     "GET /api/presets": {
       "$ref": "#/$defs/httpapi.PresetsResponse"
     },
+    "GET /api/preview 200": {
+      "$ref": "#/$defs/httpapi.PreviewStatus"
+    },
     "GET /api/record": {
       "items": {
         "$ref": "#/$defs/record.Meta"
@@ -464,6 +467,15 @@
     },
     "POST /api/presets/apply 409": {
       "$ref": "#/$defs/httpapi.SettingsConflictResponse"
+    },
+    "POST /api/preview 200": {
+      "$ref": "#/$defs/httpapi.PreviewReady"
+    },
+    "POST /api/preview failed": {
+      "$ref": "#/$defs/httpapi.PreviewFailed"
+    },
+    "POST /api/preview/start 200": {
+      "$ref": "#/$defs/httpapi.PreviewStartResponse"
     },
     "POST /api/push 200": {
       "$ref": "#/$defs/httpapi.PushResponse"
@@ -5815,6 +5827,296 @@
       },
       "required": [
         "presets"
+      ],
+      "type": "object"
+    },
+    "httpapi.PreviewFailed": {
+      "properties": {
+        "active": {
+          "items": {
+            "$ref": "#/$defs/httpapi.FlagListener"
+          },
+          "type": "array"
+        },
+        "at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/target.Node"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "candidates": {
+          "items": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/target.Node"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "type": "array"
+        },
+        "claim": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/httpapi.ClaimInfo"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "code": {
+          "type": "string"
+        },
+        "error": {
+          "type": "string"
+        },
+        "fingerprint": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "latestStart": {
+          "type": "integer"
+        },
+        "listeners": {
+          "items": {
+            "$ref": "#/$defs/httpapi.FlagListener"
+          },
+          "type": "array"
+        },
+        "names": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "package": {
+          "type": "string"
+        },
+        "retryAfterMs": {
+          "type": "integer"
+        },
+        "sha256": {
+          "type": "string"
+        },
+        "signals": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/httpapi.PreviewSignals"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "stage": {
+          "type": "string"
+        },
+        "start": {
+          "type": "integer"
+        },
+        "state": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "error",
+        "state",
+        "stage",
+        "start",
+        "latestStart"
+      ],
+      "type": "object"
+    },
+    "httpapi.PreviewReady": {
+      "properties": {
+        "package": {
+          "type": "string"
+        },
+        "readiness": {
+          "type": "string"
+        },
+        "restarted": {
+          "type": "boolean"
+        },
+        "reused": {
+          "type": "boolean"
+        },
+        "samples": {
+          "type": "integer"
+        },
+        "sha256": {
+          "type": "string"
+        },
+        "start": {
+          "type": "integer"
+        },
+        "state": {
+          "type": "string"
+        },
+        "tookMs": {
+          "$ref": "#/$defs/httpapi.PreviewTook"
+        }
+      },
+      "required": [
+        "state",
+        "readiness",
+        "sha256",
+        "package",
+        "start",
+        "reused",
+        "restarted",
+        "samples",
+        "tookMs"
+      ],
+      "type": "object"
+    },
+    "httpapi.PreviewSignals": {
+      "properties": {
+        "answers": {
+          "type": "boolean"
+        },
+        "drawn": {
+          "type": "boolean"
+        },
+        "engine": {
+          "type": "boolean"
+        },
+        "fatal": {
+          "type": "boolean"
+        },
+        "text": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "tree": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "engine",
+        "answers",
+        "drawn",
+        "tree",
+        "fatal"
+      ],
+      "type": "object"
+    },
+    "httpapi.PreviewStartResponse": {
+      "properties": {
+        "prewarm": {
+          "type": "string"
+        },
+        "start": {
+          "type": "integer"
+        },
+        "ticket": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "ticket",
+        "start",
+        "prewarm"
+      ],
+      "type": "object"
+    },
+    "httpapi.PreviewStatus": {
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "error": {
+          "type": "string"
+        },
+        "latestStart": {
+          "type": "integer"
+        },
+        "match": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "package": {
+          "type": "string"
+        },
+        "readiness": {
+          "type": "string"
+        },
+        "seq": {
+          "type": "integer"
+        },
+        "sha256": {
+          "type": "string"
+        },
+        "stage": {
+          "type": "string"
+        },
+        "staleBy": {
+          "type": "string"
+        },
+        "start": {
+          "type": "integer"
+        },
+        "state": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "state",
+        "start",
+        "latestStart",
+        "seq"
+      ],
+      "type": "object"
+    },
+    "httpapi.PreviewTook": {
+      "properties": {
+        "boot": {
+          "type": "integer"
+        },
+        "install": {
+          "type": "integer"
+        },
+        "launch": {
+          "type": "integer"
+        },
+        "ready": {
+          "type": "integer"
+        },
+        "stop": {
+          "type": "integer"
+        },
+        "total": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "stop",
+        "boot",
+        "install",
+        "launch",
+        "ready",
+        "total"
       ],
       "type": "object"
     },

@@ -1,0 +1,1233 @@
+package httpapi
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/bmcreations/loupe/internal/target"
+	"github.com/bmcreations/loupe/internal/target/android"
+	"github.com/bmcreations/loupe/internal/target/android/apksim"
+)
+
+// Preview error codes. A failed POST /api/preview carries one, or the
+// package manager's own code at stage install.
+const (
+	ErrCodePreviewUnsupported = "previewUnsupported"
+	ErrCodeTicketRequired     = "ticketRequired"
+	ErrCodeTicketUnknown      = "ticketUnknown"
+	ErrCodeSuperseded         = "superseded"
+	ErrCodeExpectInvalid      = "expectInvalid"
+	ErrCodeCanceled           = "canceled"
+	ErrCodeShutdown           = "shutdown"
+	ErrCodeEngineExited       = "engineExited"
+	ErrCodeCrashed            = "crashed"
+	ErrCodeNotReady           = "notReady"
+	ErrCodeExpectMissing      = "expectMissing"
+)
+
+const (
+	previewExpectMax    = 256
+	previewReadyDefault = 10 * time.Second
+	previewReadyMax     = 2 * time.Minute
+	previewInterval     = 25 * time.Millisecond
+	previewHold         = 250 * time.Millisecond
+	previewFatalEvery   = time.Second
+	previewBootBound    = 60 * time.Second
+	previewWaitMax      = 30 * time.Second
+	// previewTicketsKept bounds the tickets a target remembers. An older
+	// one answers ticketUnknown rather than superseded.
+	previewTicketsKept = 64
+)
+
+// PreviewStartResponse answers POST /api/preview/start.
+type PreviewStartResponse struct {
+	Ticket string `json:"ticket"`
+	Start  uint64 `json:"start"`
+	// Prewarm is booting, running, or skipped while a preview prepares.
+	Prewarm string `json:"prewarm"`
+}
+
+// PreviewTook is a preview's stage timings, in milliseconds.
+type PreviewTook struct {
+	Stop    int64 `json:"stop"`
+	Boot    int64 `json:"boot"`
+	Install int64 `json:"install"`
+	Launch  int64 `json:"launch"`
+	Ready   int64 `json:"ready"`
+	Total   int64 `json:"total"`
+}
+
+// PreviewReady answers a POST /api/preview whose build is verified ready.
+type PreviewReady struct {
+	State string `json:"state"`
+	// Readiness is auto, or text when expect was sent and found.
+	Readiness string      `json:"readiness"`
+	SHA256    string      `json:"sha256"`
+	Package   string      `json:"package"`
+	Start     uint64      `json:"start"`
+	Reused    bool        `json:"reused"`
+	Restarted bool        `json:"restarted"`
+	Samples   int         `json:"samples"`
+	TookMs    PreviewTook `json:"tookMs"`
+}
+
+// PreviewSignals is the last readiness sample of a run that failed at stage
+// ready: which part of the rule never held.
+type PreviewSignals struct {
+	Engine  bool  `json:"engine"`
+	Answers bool  `json:"answers"`
+	Drawn   bool  `json:"drawn"`
+	Tree    bool  `json:"tree"`
+	Fatal   bool  `json:"fatal"`
+	Text    *bool `json:"text,omitempty"`
+}
+
+// PreviewFailed answers a POST /api/preview that did not reach ready, with
+// the failing stage's status.
+type PreviewFailed struct {
+	ErrorResponse
+	State       string          `json:"state"`
+	Stage       string          `json:"stage"`
+	SHA256      string          `json:"sha256,omitempty"`
+	Package     string          `json:"package,omitempty"`
+	Start       uint64          `json:"start"`
+	LatestStart uint64          `json:"latestStart"`
+	Signals     *PreviewSignals `json:"signals,omitempty"`
+}
+
+// PreviewStatus answers GET /api/preview.
+type PreviewStatus struct {
+	// State is none, preparing, ready, failed, stale or unconfirmed.
+	State       string `json:"state"`
+	SHA256      string `json:"sha256,omitempty"`
+	Package     string `json:"package,omitempty"`
+	Readiness   string `json:"readiness,omitempty"`
+	Start       uint64 `json:"start"`
+	LatestStart uint64 `json:"latestStart"`
+	Match       *bool  `json:"match,omitempty"`
+	// StaleBy is install, launch or shutdown.
+	StaleBy string `json:"staleBy,omitempty"`
+	Stage   string `json:"stage,omitempty"`
+	Code    string `json:"code,omitempty"`
+	Error   string `json:"error,omitempty"`
+	Seq     int64  `json:"seq"`
+}
+
+// previewRecord is what a target's last preview left.
+type previewRecord struct {
+	state, sha, pkg, readiness string
+	start, bootSeq             uint64
+	pid                        int
+	staleBy                    string
+	stage, code, err           string
+}
+
+type previewState struct {
+	lock    chan struct{}
+	start   uint64
+	tickets map[string]uint64
+	// cancels ends each POST in flight, by start, when a newer ticket is
+	// issued.
+	cancels map[uint64]context.CancelFunc
+	// pending counts the POSTs past step 1, by start.
+	pending map[uint64]int
+	rec     previewRecord
+	seq     int64
+	changed chan struct{}
+	// preparing and armed are the flag lifeInFlight reads and the reopen
+	// guard's token, owned by the run whose start is owner.
+	preparing bool
+	armed     time.Time
+	owner     uint64
+}
+
+// previewStore holds every apksim target's tickets, record and guard. Its
+// zero value is ready to use. Its lock may be held while taking the
+// manager's, never the other way round.
+type previewStore struct {
+	mu   sync.Mutex
+	byID map[string]*previewState
+	// step, when set, runs at every checkpoint (tests).
+	step func(id, stage string)
+	// now and sleep stand in for the clock in tests.
+	now   func() time.Time
+	sleep func(ctx context.Context, d time.Duration) error
+	// alive tests a pid with signal 0; tests replace it.
+	alive func(pid int) bool
+}
+
+func (p *previewStore) pidAlive(pid int) bool {
+	if p.alive != nil {
+		return p.alive(pid)
+	}
+	return target.SignalPID(pid, 0) == nil
+}
+
+func (p *previewStore) stateLocked(id string) *previewState {
+	if p.byID == nil {
+		p.byID = map[string]*previewState{}
+	}
+	st := p.byID[id]
+	if st == nil {
+		st = &previewState{
+			lock: make(chan struct{}, 1), tickets: map[string]uint64{},
+			cancels: map[uint64]context.CancelFunc{}, pending: map[uint64]int{},
+			changed: make(chan struct{}), seq: time.Now().UnixMilli(),
+		}
+		p.byID[id] = st
+	}
+	return st
+}
+
+// bumpLocked wakes every GET waiting on st.
+func (st *previewState) bumpLocked() {
+	st.seq = max(st.seq+1, time.Now().UnixMilli())
+	close(st.changed)
+	st.changed = make(chan struct{})
+}
+
+// preparing reports whether a preview of id is between its point of no
+// return and its end. lifeInFlight reads it, so start=1 and a boot leave
+// the guard the preview armed.
+func (p *previewStore) preparing(id string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	st := p.byID[id]
+	return st != nil && st.preparing
+}
+
+// drop forgets id's tickets, record and counters, and ends its runs.
+func (p *previewStore) drop(id string) {
+	p.mu.Lock()
+	st := p.byID[id]
+	delete(p.byID, id)
+	p.mu.Unlock()
+	if st != nil {
+		for _, cancel := range st.cancels {
+			cancel()
+		}
+		close(st.changed)
+	}
+}
+
+// stale marks a ready record stale: an install or a launch of another
+// package that did not come through the preview.
+func (p *previewStore) stale(id, by, pkg string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	st := p.byID[id]
+	if st == nil || st.rec.state != "ready" || (by == "launch" && pkg == st.rec.pkg) {
+		return
+	}
+	st.rec.state, st.rec.staleBy = "stale", by
+	st.bumpLocked()
+}
+
+func (p *previewStore) clock() time.Time {
+	if p.now != nil {
+		return p.now()
+	}
+	return time.Now()
+}
+
+func (p *previewStore) wait(ctx context.Context, d time.Duration) error {
+	if p.sleep != nil {
+		return p.sleep(ctx, d)
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func newTicket() string {
+	b := make([]byte, 16)
+	_, _ = rand.Read(b)
+	return "pv_" + hex.EncodeToString(b)
+}
+
+// previewTarget answers 501 for anything but a local apksim target that
+// can be previewed, and returns its probe otherwise.
+func (s *Server) previewTarget(w http.ResponseWriter, r *http.Request) (target.Target, target.PreviewHost, bool) {
+	t, ok := s.agentTarget(w, r)
+	if !ok {
+		return nil, nil, false
+	}
+	host, isHost := t.(target.PreviewHost)
+	_, isPeer := t.(*target.PeerTarget)
+	if isPeer || !isHost || !strings.HasPrefix(t.ID(), apksim.Prefix) {
+		writeJSON(w, http.StatusNotImplemented, ErrorResponse{
+			Error: fmt.Sprintf("%s cannot take a preview; only a local Android Simulator (apksim:) can", t.ID()),
+			Code:  ErrCodePreviewUnsupported,
+		})
+		return nil, nil, false
+	}
+	return t, host, true
+}
+
+// handlePreviewStart is POST /api/preview/start?target=apksim:<name>, called
+// when a build starts. It boots the simulator in the background, as the boot
+// route's wait=0 does, and issues the target's newest ticket, which cancels
+// any older preview still in flight.
+func (s *Server) handlePreviewStart(w http.ResponseWriter, r *http.Request) {
+	t, _, ok := s.previewTarget(w, r)
+	if !ok {
+		return
+	}
+	id := t.ID()
+	c := s.inputCaller(r, id)
+	if refused := s.mayAct(r, id, "preview", c); refused != nil {
+		writeJSON(w, http.StatusConflict, refused)
+		return
+	}
+	prewarm, ok := s.previewPrewarm(w, r, t, c)
+	if !ok {
+		return
+	}
+	p := &s.previews
+	p.mu.Lock()
+	st := p.stateLocked(id)
+	st.start++
+	start, ticket := st.start, newTicket()
+	st.tickets[ticket] = start
+	for k, n := range st.tickets {
+		if n+previewTicketsKept <= start {
+			delete(st.tickets, k)
+		}
+	}
+	for n, cancel := range st.cancels {
+		if n < start {
+			cancel()
+		}
+	}
+	st.bumpLocked()
+	p.mu.Unlock()
+	rec := map[string]any{"kind": "agent", "target": id, "action": "preview-start", "start": start, "prewarm": prewarm}
+	c.annotate(rec)
+	s.trace.Record(rec)
+	writeJSON(w, http.StatusOK, PreviewStartResponse{Ticket: ticket, Start: start, Prewarm: prewarm})
+}
+
+// previewPrewarm boots t as the boot route with wait=0 does, lifting the
+// shut-down guard, and says what it did. A preview that is preparing is
+// left alone. It has written the refusal when it returns false.
+func (s *Server) previewPrewarm(w http.ResponseWriter, r *http.Request, t target.Target, c inputCaller) (string, bool) {
+	id := t.ID()
+	if s.previews.preparing(id) {
+		return "skipped", true
+	}
+	ti, listed := s.mgr.Info(r.Context(), id)
+	st, starts := t.(target.Starter)
+	switch {
+	case !listed || !starts:
+		writeJSON(w, http.StatusUnprocessableEntity, ErrorResponse{Error: fmt.Sprintf("%s is not in the target list", id), Code: ErrCodeNotSupported})
+		return "", false
+	case ti.State == "creating" || !ti.Available:
+		writeJSON(w, http.StatusUnprocessableEntity, ErrorResponse{Error: notSupportedReason(ti, id, "boot"), Code: ErrCodeNotSupported})
+		return "", false
+	case s.stopInFlight(id):
+		writeJSON(w, http.StatusConflict, ErrorResponse{Error: fmt.Sprintf("%s is being shut down or deleted", id), Code: ErrCodeBusy})
+		return "", false
+	}
+	unhold, herr := s.claims.hold(id, c.agent, c.session)
+	if herr != nil {
+		if !lockBusy(w, herr) {
+			writeJSON(w, http.StatusInternalServerError, ErrorResponse{Error: herr.Error()})
+		}
+		return "", false
+	}
+	s.startTarget(true, id)
+	if rf, ok := t.(target.StateRefresher); ok {
+		rf.RefreshState(r.Context())
+	}
+	running := !ti.BootsOnOpen
+	if b, ok := t.(target.Booter); ok {
+		running = !b.BootsOnOpen()
+	}
+	if bu, ok := t.(bootUnfinisher); ok && bu.BootUnfinished() {
+		running = false
+	}
+	if running {
+		unhold()
+		return "running", true
+	}
+	s.bootDetached(r, id, "android", st, c, time.Now(), unhold)
+	return "booting", true
+}
+
+// handlePreview serves GET (the prepared check) and POST (install a
+// finished build) on /api/preview.
+func (s *Server) handlePreview(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet {
+		s.previewStatus(w, r)
+		return
+	}
+	s.previewPost(w, r)
+}
+
+// previewRun is one POST /api/preview from its ticket check to its answer.
+type previewRun struct {
+	s   *Server
+	r   *http.Request
+	ctx context.Context
+	id  string
+	// ps is the target's state when the run began. A delete drops it, and
+	// the run then finds itself gone rather than reading a new one.
+	ps     *previewState
+	t      target.Target
+	host   target.PreviewHost
+	c      inputCaller
+	start  uint64
+	expect *string
+	// seq is the boot sequence the run follows from step 4 on.
+	seq     uint64
+	follows bool
+	// noReturn is set once step 4 has marked the record preparing.
+	noReturn bool
+	sha, pkg string
+	took     PreviewTook
+	trace    map[string]any
+}
+
+// previewFail is a run's failure: the status, the stage and the body.
+type previewFail struct {
+	status  int
+	stage   string
+	resp    ErrorResponse
+	signals *PreviewSignals
+}
+
+func (e *previewFail) Error() string { return e.resp.Error }
+
+func failAt(status int, stage, code, msg string) *previewFail {
+	return &previewFail{status: status, stage: stage, resp: ErrorResponse{Error: msg, Code: code}}
+}
+
+// classify names a run's failure. A cancellation that a newer ticket caused
+// is superseded, whatever stage noticed it.
+func (run *previewRun) classify(stage string, err error) *previewFail {
+	var f *previewFail
+	if errors.As(err, &f) {
+		return f
+	}
+	if !run.newest() {
+		return failAt(http.StatusConflict, stage, ErrCodeSuperseded, "a newer preview of this target started")
+	}
+	if run.ctx.Err() != nil {
+		return failAt(499, stage, ErrCodeCanceled, "the request was canceled")
+	}
+	return nil
+}
+
+func (run *previewRun) newest() bool {
+	p := &run.s.previews
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return run.ownStateLocked() != nil && run.ps.start == run.start
+}
+
+// ownStateLocked is the run's state, or nil once the target was deleted.
+func (run *previewRun) ownStateLocked() *previewState {
+	if run.s.previews.byID[run.id] != run.ps {
+		return nil
+	}
+	return run.ps
+}
+
+// check is the checkpoint that begins steps 3 to 7, and runs before every
+// change to the simulator.
+func (run *previewRun) check(stage string) *previewFail {
+	if f := run.s.previews.step; f != nil {
+		f(run.id, stage)
+	}
+	p := &run.s.previews
+	p.mu.Lock()
+	st := run.ownStateLocked()
+	gone, newest := st == nil, st != nil && st.start == run.start
+	p.mu.Unlock()
+	return run.checkWith(stage, gone, newest)
+}
+
+func (run *previewRun) checkWith(stage string, gone, newest bool) *previewFail {
+	switch {
+	case gone:
+		return failAt(http.StatusConflict, stage, ErrCodeShutdown, run.id+" was deleted")
+	case !newest:
+		return failAt(http.StatusConflict, stage, ErrCodeSuperseded, "a newer preview of this target started")
+	case run.ctx.Err() != nil:
+		return failAt(499, stage, ErrCodeCanceled, "the request was canceled")
+	}
+	if refused := run.s.mayAct(run.r, run.id, "preview", run.c); refused != nil {
+		return &previewFail{status: http.StatusConflict, stage: stage, resp: *refused}
+	}
+	// seq is 0 between the run's own stop and its boot.
+	if run.follows && (run.seq != 0 && run.host.BootSeq() != run.seq || run.s.stopInFlight(run.id)) {
+		return failAt(http.StatusConflict, stage, ErrCodeShutdown, run.id+" was shut down or restarted by someone else")
+	}
+	return nil
+}
+
+// previewPost is POST /api/preview?target=&ticket=. See docs/agent-api.md.
+func (s *Server) previewPost(w http.ResponseWriter, r *http.Request) {
+	began := time.Now()
+	t, host, ok := s.previewTarget(w, r)
+	if !ok {
+		return
+	}
+	id := t.ID()
+	q := r.URL.Query()
+	ticket := q.Get("ticket")
+	if ticket == "" {
+		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: "missing ?ticket=; POST /api/preview/start issues one when the build starts", Code: ErrCodeTicketRequired})
+		return
+	}
+	var expect *string
+	if q.Has("expect") {
+		e := q.Get("expect")
+		if e == "" || len(e) > previewExpectMax {
+			writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: fmt.Sprintf("?expect= must be 1 to %d bytes", previewExpectMax), Code: ErrCodeExpectInvalid})
+			return
+		}
+		expect = &e
+	}
+	readyIn := previewReadyDefault
+	if v := q.Get("readyMs"); v != "" {
+		n, err := strconv.ParseInt(v, 10, 64)
+		if err != nil || n <= 0 || time.Duration(n)*time.Millisecond > previewReadyMax {
+			writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: fmt.Sprintf("?readyMs= must be 1 to %d", previewReadyMax.Milliseconds())})
+			return
+		}
+		readyIn = time.Duration(n) * time.Millisecond
+	}
+	if r.ContentLength > maxInstallBytes {
+		writeJSON(w, http.StatusRequestEntityTooLarge, ErrorResponse{Error: fmt.Sprintf("upload is over %d bytes", maxInstallBytes)})
+		return
+	}
+	inst, isInst := t.(target.Installer)
+	insp, isInsp := t.(target.Inspector)
+	st, isStarter := t.(target.Starter)
+	stopper, isStopper := t.(target.Stopper)
+	_, isLauncher := t.(target.Launcher)
+	if !isInst || !isInsp || !isStarter || !isStopper || !isLauncher {
+		writeJSON(w, http.StatusNotImplemented, ErrorResponse{Error: fmt.Sprintf("%s cannot take a preview", id), Code: ErrCodePreviewUnsupported})
+		return
+	}
+
+	// Step 1 ends with the run registered, so a newer ticket cancels it
+	// from here on.
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	p := &s.previews
+	p.mu.Lock()
+	ps := p.stateLocked(id)
+	start, known := ps.tickets[ticket]
+	latest := ps.start
+	if known && start == latest {
+		ps.cancels[start] = cancel
+		ps.pending[start]++
+	}
+	p.mu.Unlock()
+	switch {
+	case !known:
+		writeJSON(w, http.StatusConflict, ErrorResponse{Error: "unknown ticket: it is from another target, from before a restart, or was never issued", Code: ErrCodeTicketUnknown})
+		return
+	case start != latest:
+		writeJSON(w, http.StatusConflict, PreviewFailed{
+			ErrorResponse: ErrorResponse{Error: "a newer preview of this target started", Code: ErrCodeSuperseded},
+			State:         "failed", Stage: "ticket", Start: start, LatestStart: latest,
+		})
+		return
+	}
+	run := &previewRun{s: s, r: r, ctx: ctx, id: id, ps: ps, t: t, host: host, c: s.inputCaller(r, id), start: start, expect: expect}
+	run.trace = map[string]any{"kind": "agent", "target": id, "action": "preview", "start": start}
+	var dir string
+	var fail *previewFail
+	var ok200 *PreviewReady
+	locked := false
+	defer func() {
+		if dir != "" {
+			os.RemoveAll(dir)
+		}
+		s.previewEnd(run, fail)
+		// After the end, so the next run never sees this one's flag.
+		if locked {
+			<-ps.lock
+		}
+		run.took.Total = time.Since(began).Milliseconds()
+		rec := run.trace
+		rec["tookMs"] = run.took
+		if run.sha != "" {
+			rec["sha256"] = run.sha
+		}
+		if run.pkg != "" {
+			rec["package"] = run.pkg
+		}
+		run.c.annotate(rec)
+		if fail != nil {
+			rec["outcome"], rec["stage"], rec["code"] = "failed", fail.stage, fail.resp.Code
+			s.trace.Record(rec)
+			s.writePreviewFail(w, run, fail)
+			return
+		}
+		rec["outcome"] = "ready"
+		s.trace.Record(rec)
+		ok200.TookMs = run.took
+		writeJSON(w, http.StatusOK, ok200)
+	}()
+	if refused := s.mayAct(r, id, "preview", run.c); refused != nil {
+		fail = &previewFail{status: http.StatusConflict, stage: "ticket", resp: *refused}
+		return
+	}
+	s.awake.Touch(agentAwake)
+
+	// Step 2: stage and name the build.
+	var apks []string
+	dir, apks, fail = s.previewStage(w, r, run)
+	if fail != nil {
+		return
+	}
+
+	// The per-target lock: one run at a time, and the checkpoint after it
+	// decides whether this one still may.
+	select {
+	case ps.lock <- struct{}{}:
+		locked = true
+	case <-ctx.Done():
+		fail = run.classify("stage", ctx.Err())
+		return
+	}
+
+	// Step 3: reuse.
+	if fail = run.check("reuse"); fail != nil {
+		return
+	}
+	if ok200, fail = s.previewReuse(run, insp); fail != nil || ok200 != nil {
+		return
+	}
+
+	// Step 4: the point of no return.
+	if fail = run.check("stop"); fail != nil {
+		return
+	}
+	s.previewPrepare(run)
+	if s.stopInFlight(id) {
+		fail = failAt(http.StatusConflict, "stop", ErrCodeShutdown, id+" is being shut down or deleted by someone else")
+		return
+	}
+	restarted := false
+	pids, err := host.EnginePIDs()
+	if err != nil {
+		fail = failAt(http.StatusBadGateway, "stop", "", "reading the process table: "+err.Error())
+		return
+	}
+	if len(pids) > 0 {
+		if !s.lifeBegin(id) {
+			fail = failAt(http.StatusConflict, "stop", ErrCodeShutdown, id+" is being shut down or deleted by someone else")
+			return
+		}
+		at := time.Now()
+		sctx, scancel := context.WithTimeout(context.WithoutCancel(ctx), deviceLifeTimeout)
+		err = stopper.Stop(sctx)
+		scancel()
+		s.lifeEnd(id)
+		run.took.Stop = time.Since(at).Milliseconds()
+		if err != nil {
+			fail = failAt(http.StatusBadGateway, "stop", "", "stopping the old build: "+err.Error())
+			return
+		}
+		restarted, run.seq = true, 0
+	}
+	if fail = run.check("boot"); fail != nil {
+		return
+	}
+	seq0 := run.seq
+	at := time.Now()
+	bctx, bcancel := context.WithTimeout(context.WithoutCancel(ctx), previewBootBound)
+	err = st.Boot(bctx)
+	bcancel()
+	run.took.Boot = time.Since(at).Milliseconds()
+	if err != nil {
+		fail = failAt(http.StatusBadGateway, "boot", "", "booting: "+err.Error())
+		return
+	}
+	run.seq = host.BootSeq()
+	if seq0 != 0 && run.seq != seq0 {
+		fail = failAt(http.StatusConflict, "boot", ErrCodeShutdown, id+" was restarted by someone else")
+		return
+	}
+
+	// Step 5: install, then launch.
+	if fail = run.check("install"); fail != nil {
+		return
+	}
+	at = time.Now()
+	ictx, icancel := context.WithTimeout(ctx, installTimeout)
+	_, err = inst.Install(ictx, apks, target.InstallOptions{AllowTest: q.Get("allowTest") == "1", Downgrade: q.Get("downgrade") == "1"})
+	icancel()
+	run.took.Install = time.Since(at).Milliseconds()
+	if err != nil {
+		if fail = run.classify("install", err); fail == nil {
+			if refused, ok := target.IsInstallRefused(err); ok {
+				fail = failAt(http.StatusUnprocessableEntity, "install", refused.Code, cmpOr(refused.Reason, cmpOr(refused.Output, err.Error())))
+			} else {
+				fail = failAt(http.StatusBadGateway, "install", "", err.Error())
+			}
+		}
+		return
+	}
+	if fail = run.check("launch"); fail != nil {
+		return
+	}
+	at = time.Now()
+	timeout := launchTimeout
+	if lb, ok := t.(target.LaunchBudgeter); ok {
+		timeout = max(timeout, lb.LaunchBudget())
+	}
+	_, err = s.launchApp(ctx, t, InputRequest{Action: "launch", Package: run.pkg}, nil, timeout)
+	run.took.Launch = time.Since(at).Milliseconds()
+	if err != nil {
+		if fail = run.classify("launch", err); fail == nil {
+			code, status, ok := launchErrCode(err)
+			if !ok {
+				status = http.StatusBadGateway
+			}
+			fail = failAt(status, "launch", code, err.Error())
+		}
+		return
+	}
+
+	// Step 6: verify.
+	at = time.Now()
+	probe := previewProbe{PreviewHost: host, Inspector: insp, alive: s.previews.pidAlive}
+	res := sampleReadiness(ctx, probe, sampleOpts{
+		pkg: run.pkg, expect: run.expect, deadline: readyIn,
+		now: s.previews.clock, sleep: s.previews.wait,
+		check: func() *previewFail { return run.check("ready") },
+	})
+	run.took.Ready = time.Since(at).Milliseconds()
+	res.annotate(run.trace)
+	if res.fail != nil {
+		fail = res.fail
+		return
+	}
+
+	// Step 7: publish under the state lock, with the checkpoint.
+	readiness := "auto"
+	if expect != nil {
+		readiness = "text"
+	}
+	if fail = s.previewPublish(run, res.pid, readiness); fail != nil {
+		return
+	}
+	run.trace["readiness"] = readiness
+	ok200 = &PreviewReady{
+		State: "ready", Readiness: readiness, SHA256: run.sha, Package: run.pkg,
+		Start: start, Restarted: restarted, Samples: res.samples,
+	}
+}
+
+// previewStage stages the upload as /api/install does, hashes it and reads
+// its package, all before anything on the simulator changes.
+func (s *Server) previewStage(w http.ResponseWriter, r *http.Request, run *previewRun) (string, []string, *previewFail) {
+	body := &countingReader{r: http.MaxBytesReader(w, r.Body, maxInstallBytes)}
+	dir, err := os.MkdirTemp("", "loupe-preview-")
+	if err != nil {
+		return "", nil, failAt(http.StatusInternalServerError, "stage", "", err.Error())
+	}
+	apks, err := stageAPKs(r, body, dir)
+	var tooBig *http.MaxBytesError
+	switch {
+	case errors.As(err, &tooBig):
+		return dir, nil, failAt(http.StatusRequestEntityTooLarge, "stage", "", fmt.Sprintf("upload is over %d bytes", maxInstallBytes))
+	case err != nil:
+		if f := run.classify("stage", err); f != nil {
+			return dir, nil, f
+		}
+		return dir, nil, failAt(http.StatusBadRequest, "stage", "", err.Error())
+	case slices.ContainsFunc(apks, android.IsBundle):
+		return dir, nil, failAt(http.StatusBadRequest, "stage", "", "a preview takes APKs, not an .aab; build the APK")
+	}
+	run.trace["bytes"], run.trace["apks"] = body.n, len(apks)
+	if run.sha, err = previewHash(apks); err != nil {
+		return dir, nil, failAt(http.StatusInternalServerError, "stage", "", err.Error())
+	}
+	pkg, pkgErr := s.installedPackage(run.ctx, r, apks)
+	if pkgErr != "" || pkg == "" {
+		return dir, nil, failAt(http.StatusUnprocessableEntity, "stage", "", "reading the APK's package: "+cmpOr(pkgErr, "no package"))
+	}
+	run.pkg = pkg
+	return dir, apks, nil
+}
+
+// previewHash is the build's identity: the APK's SHA-256, or for a base and
+// splits the SHA-256 of their sorted hex hashes, one per line.
+func previewHash(apks []string) (string, error) {
+	var sums []string
+	for _, p := range apks {
+		f, err := os.Open(p)
+		if err != nil {
+			return "", err
+		}
+		h := sha256.New()
+		_, err = io.Copy(h, f)
+		f.Close()
+		if err != nil {
+			return "", err
+		}
+		sums = append(sums, hex.EncodeToString(h.Sum(nil)))
+	}
+	if len(sums) == 1 {
+		return sums[0], nil
+	}
+	slices.Sort(sums)
+	h := sha256.Sum256([]byte(strings.Join(sums, "\n")))
+	return hex.EncodeToString(h[:]), nil
+}
+
+// previewReuse is step 3: a ready record of the same build on the same
+// boot, with one full sample passing on its engine, answers reused.
+func (s *Server) previewReuse(run *previewRun, insp target.Inspector) (*PreviewReady, *previewFail) {
+	p := &s.previews
+	p.mu.Lock()
+	rec := run.ps.rec
+	p.mu.Unlock()
+	if rec.state != "ready" || rec.sha != run.sha || rec.bootSeq != run.host.BootSeq() {
+		return nil, nil
+	}
+	probe := previewProbe{PreviewHost: run.host, Inspector: insp, alive: p.pidAlive}
+	if !sampleOnce(run.ctx, probe, run.pkg, run.expect, rec.pid) {
+		return nil, run.classify("reuse", run.ctx.Err())
+	}
+	run.seq, run.follows = rec.bootSeq, true
+	readiness := rec.readiness
+	if run.expect != nil {
+		readiness = "text"
+	}
+	if f := s.previewPublish(run, rec.pid, readiness); f != nil {
+		return nil, f
+	}
+	run.trace["reused"], run.trace["readiness"] = true, readiness
+	return &PreviewReady{
+		State: "ready", Readiness: readiness, SHA256: run.sha, Package: run.pkg,
+		Start: run.start, Reused: true, Samples: 1,
+	}, nil
+}
+
+// previewPrepare is step 4: the record becomes preparing and the reopen
+// guard is armed, ending the viewers' sessions with reason preview.
+func (s *Server) previewPrepare(run *previewRun) {
+	p := &s.previews
+	p.mu.Lock()
+	st := run.ownStateLocked()
+	if st == nil {
+		p.mu.Unlock()
+		return
+	}
+	st.preparing = true
+	old, wasOwner := st.armed, st.owner != 0
+	st.owner = run.start
+	if st.rec.start <= run.start {
+		st.rec = previewRecord{state: "preparing", sha: run.sha, pkg: run.pkg, start: run.start}
+	}
+	st.bumpLocked()
+	p.mu.Unlock()
+	run.noReturn = true
+	run.seq, run.follows = run.host.BootSeq(), true
+	// EndSession replaces any guard there, so the one a run handed over
+	// is lifted only if this did not replace it.
+	armed := s.mgr.EndSession(run.id, "preview")
+	if wasOwner {
+		s.mgr.ClearEnded(run.id, old)
+	}
+	p.mu.Lock()
+	if run.ownStateLocked() != nil && st.owner == run.start {
+		st.armed = armed
+	} else {
+		s.mgr.ClearEnded(run.id, armed)
+	}
+	p.mu.Unlock()
+}
+
+// previewPublish is step 7: under the state lock, the checkpoint, then the
+// record becomes ready and the guard and preparing flag clear in the same
+// critical section.
+func (s *Server) previewPublish(run *previewRun, pid int, readiness string) *previewFail {
+	if f := s.previews.step; f != nil {
+		f(run.id, "publish")
+	}
+	p := &s.previews
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	st := run.ownStateLocked()
+	if f := run.checkWith("ready", st == nil, st != nil && st.start == run.start); f != nil {
+		return f
+	}
+	st.rec = previewRecord{
+		state: "ready", sha: run.sha, pkg: run.pkg, readiness: readiness,
+		start: run.start, bootSeq: run.seq, pid: pid,
+	}
+	s.releaseLocked(run.id, st, run.start)
+	st.bumpLocked()
+	return nil
+}
+
+// releaseLocked lets go of the guard and preparing flag the run owns. A
+// POST with the newest ticket that is already waiting takes them over, so
+// the stream cannot open between the two.
+func (s *Server) releaseLocked(id string, st *previewState, start uint64) {
+	if st.owner != start || !st.preparing {
+		return
+	}
+	if st.start != start && st.pending[st.start] > 0 {
+		st.owner = st.start
+		return
+	}
+	s.mgr.ClearEnded(id, st.armed)
+	st.preparing, st.armed, st.owner = false, time.Time{}, 0
+}
+
+// previewEnd is a run's deferred cleanup: it writes a failed record if the
+// run passed its point of no return, unless a newer start owns the record,
+// and releases what the run armed.
+func (s *Server) previewEnd(run *previewRun, fail *previewFail) {
+	p := &s.previews
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	st := run.ownStateLocked()
+	if st == nil {
+		return
+	}
+	delete(st.cancels, run.start)
+	if st.pending[run.start]--; st.pending[run.start] <= 0 {
+		delete(st.pending, run.start)
+	}
+	if fail != nil && run.noReturn && st.rec.start <= run.start {
+		st.rec = previewRecord{
+			state: "failed", sha: run.sha, pkg: run.pkg, start: run.start,
+			stage: fail.stage, code: fail.resp.Code, err: fail.resp.Error,
+		}
+		st.bumpLocked()
+	}
+	if st.owner == run.start {
+		s.releaseLocked(run.id, st, run.start)
+		st.bumpLocked()
+	}
+}
+
+func (s *Server) writePreviewFail(w http.ResponseWriter, run *previewRun, f *previewFail) {
+	p := &s.previews
+	p.mu.Lock()
+	latest := run.start
+	if st := run.ownStateLocked(); st != nil {
+		latest = st.start
+	}
+	p.mu.Unlock()
+	status := f.status
+	if status == 499 {
+		// The caller is gone; the status is for the trace and the test.
+		status = http.StatusConflict
+	}
+	writeJSON(w, status, PreviewFailed{
+		ErrorResponse: f.resp, State: "failed", Stage: f.stage,
+		SHA256: run.sha, Package: run.pkg, Start: run.start, LatestStart: latest, Signals: f.signals,
+	})
+}
+
+// previewProbe is what a readiness sample reads: the apksim engine's own
+// signals, its view tree, and whether a pid is alive.
+type previewProbe struct {
+	target.PreviewHost
+	target.Inspector
+	alive func(pid int) bool
+}
+
+func (p previewProbe) pidAlive(pid int) bool { return p.alive(pid) }
+
+type sampleOpts struct {
+	pkg      string
+	expect   *string
+	deadline time.Duration
+	now      func() time.Time
+	sleep    func(ctx context.Context, d time.Duration) error
+	check    func() *previewFail
+}
+
+type sampleResult struct {
+	fail    *previewFail
+	pid     int
+	samples int
+	// Each is from the sampler's start, or negative when it never happened.
+	firstShown, firstDrawn, settled, expectAt time.Duration
+}
+
+func (r sampleResult) annotate(rec map[string]any) {
+	rec["samples"] = r.samples
+	for k, d := range map[string]time.Duration{"firstShownMs": r.firstShown, "firstDrawnMs": r.firstDrawn, "settledMs": r.settled, "expectMs": r.expectAt} {
+		if d >= 0 {
+			rec[k] = d.Milliseconds()
+		}
+	}
+}
+
+// sampleReadiness samples every 25 ms until the readiness rule has held for
+// 250 ms or the deadline passes. See "How readiness is decided" in
+// docs/agent-api.md.
+func sampleReadiness(ctx context.Context, p previewProbe, o sampleOpts) sampleResult {
+	res := sampleResult{firstShown: -1, firstDrawn: -1, settled: -1, expectAt: -1}
+	began := o.now()
+	var holdAt, fatalAt time.Time
+	holding, passed := false, false
+	lastDraws := 0
+	var last PreviewSignals
+	// Engine reads outlive a canceled run: the checkpoint ends it, and a
+	// dropped request must not drop the control connection.
+	rctx := context.WithoutCancel(ctx)
+	for {
+		if f := o.check(); f != nil {
+			res.fail = f
+			return res
+		}
+		res.samples++
+		now := o.now()
+		since := now.Sub(began)
+		sig := PreviewSignals{}
+		if o.expect != nil {
+			sig.Text = new(bool)
+		}
+		pass := func() bool {
+			if !p.EngineUp() {
+				return false
+			}
+			completing := holding && now.Sub(holdAt) >= previewHold
+			switch {
+			case res.pid == 0:
+				pids, err := p.EnginePIDs()
+				if err != nil || len(pids) != 1 {
+					return false
+				}
+				res.pid = pids[0]
+			case completing || !p.pidAlive(res.pid):
+				pids, err := p.EnginePIDs()
+				if err == nil && !slices.Contains(pids, res.pid) {
+					res.fail = failAt(http.StatusBadGateway, "ready", ErrCodeEngineExited, "the engine exited")
+					return false
+				}
+				if err != nil || len(pids) != 1 {
+					return false
+				}
+			}
+			sig.Engine = true
+			win, werr := p.AppWindow(rctx, o.pkg)
+			ui, uerr := p.Inspect(rctx)
+			sig.Answers = werr == nil && uerr == nil
+			if !sig.Answers {
+				return false
+			}
+			sig.Tree = treeShown(ui.Root)
+			sig.Drawn = win.Shown && win.DrawsFinished > 0
+			if sig.Tree && res.firstShown < 0 {
+				res.firstShown = since
+			}
+			if sig.Drawn && res.firstDrawn < 0 {
+				res.firstDrawn = since
+			}
+			if holding && win.DrawsFinished < lastDraws {
+				holding = false
+			}
+			lastDraws = win.DrawsFinished
+			if o.expect != nil {
+				*sig.Text = treeHas(ui.Root, *o.expect)
+				if *sig.Text && res.expectAt < 0 {
+					res.expectAt = since
+				}
+			}
+			ok := sig.Drawn && sig.Tree && (sig.Text == nil || *sig.Text)
+			if (ok && completing) || (!passed && now.Sub(fatalAt) >= previewFatalEvery) {
+				fatalAt = now
+				if fatal, err := p.FatalLogged(rctx); err == nil && fatal {
+					sig.Fatal = true
+					res.fail = failAt(http.StatusBadGateway, "ready", ErrCodeCrashed, "the app logged a FATAL EXCEPTION")
+					return false
+				}
+			}
+			return ok
+		}()
+		last = sig
+		if res.fail != nil {
+			res.fail.signals = &last
+			return res
+		}
+		switch {
+		case pass && holding && now.Sub(holdAt) >= previewHold:
+			res.settled = since
+			return res
+		case pass && !holding:
+			holding, holdAt, passed = true, now, true
+		case !pass:
+			holding = false
+		}
+		if since >= o.deadline {
+			code, msg := ErrCodeNotReady, "the app did not render and answer within the deadline"
+			if fatal, err := p.FatalLogged(rctx); err == nil && fatal {
+				last.Fatal = true
+				code, msg = ErrCodeCrashed, "the app logged a FATAL EXCEPTION"
+				res.fail = failAt(http.StatusBadGateway, "ready", code, msg)
+			} else {
+				if last.Text != nil && !*last.Text && last.Engine && last.Answers && last.Drawn && last.Tree {
+					code, msg = ErrCodeExpectMissing, "the app rendered, but its tree never held the expected text"
+				}
+				res.fail = failAt(http.StatusGatewayTimeout, "ready", code, msg)
+			}
+			res.fail.signals = &last
+			return res
+		}
+		if err := o.sleep(ctx, previewInterval); err != nil {
+			if f := o.check(); f != nil {
+				res.fail = f
+				return res
+			}
+		}
+	}
+}
+
+// sampleOnce is step 3's single sample on the record's engine: every part
+// of the rule, the process table and the log read included.
+func sampleOnce(ctx context.Context, p previewProbe, pkg string, expect *string, pid int) bool {
+	rctx := context.WithoutCancel(ctx)
+	if !p.EngineUp() {
+		return false
+	}
+	pids, err := p.EnginePIDs()
+	if err != nil || len(pids) != 1 || pids[0] != pid {
+		return false
+	}
+	win, werr := p.AppWindow(rctx, pkg)
+	ui, uerr := p.Inspect(rctx)
+	if werr != nil || uerr != nil || !win.Shown || win.DrawsFinished <= 0 || !treeShown(ui.Root) {
+		return false
+	}
+	if expect != nil && !treeHas(ui.Root, *expect) {
+		return false
+	}
+	fatal, err := p.FatalLogged(rctx)
+	return err == nil && !fatal
+}
+
+// treeShown reports whether the tree has a node with an area on screen.
+// apksim's dump leaves out views that are not shown.
+func treeShown(n *target.Node) bool {
+	if n == nil {
+		return false
+	}
+	if n.Bounds[2] > n.Bounds[0] && n.Bounds[3] > n.Bounds[1] {
+		return true
+	}
+	return slices.ContainsFunc(n.Children, treeShown)
+}
+
+// treeHas reports whether a node's text, description or value holds s.
+func treeHas(n *target.Node, s string) bool {
+	if n == nil {
+		return false
+	}
+	if strings.Contains(n.Text, s) || strings.Contains(n.Desc, s) || strings.Contains(n.Value, s) {
+		return true
+	}
+	return slices.ContainsFunc(n.Children, func(c *target.Node) bool { return treeHas(c, s) })
+}
+
+// previewStatus is GET /api/preview: the prepared check. A ready record is
+// confirmed with a signal-0 pid test and one tree read, never a windows
+// read, and the record is not changed by what they find.
+func (s *Server) previewStatus(w http.ResponseWriter, r *http.Request) {
+	t, host, ok := s.previewTarget(w, r)
+	if !ok {
+		return
+	}
+	id := t.ID()
+	q := r.URL.Query()
+	var expect *string
+	if q.Has("expect") {
+		e := q.Get("expect")
+		if e == "" || len(e) > previewExpectMax {
+			writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: fmt.Sprintf("?expect= must be 1 to %d bytes", previewExpectMax), Code: ErrCodeExpectInvalid})
+			return
+		}
+		expect = &e
+	}
+	var after int64
+	if q.Has("seq") {
+		var err error
+		if after, err = strconv.ParseInt(q.Get("seq"), 10, 64); err != nil {
+			writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: fmt.Sprintf("?seq= must be a seq, not %q", q.Get("seq"))})
+			return
+		}
+	}
+	wait, err := parseWait(q.Get("wait"), 0, 24*time.Hour)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: err.Error()})
+		return
+	}
+	wait = min(wait, previewWaitMax)
+	p := &s.previews
+	p.mu.Lock()
+	st := p.stateLocked(id)
+	if q.Has("seq") && wait > 0 && st.seq == after {
+		changed := st.changed
+		p.mu.Unlock()
+		timer := time.NewTimer(wait)
+		select {
+		case <-changed:
+		case <-timer.C:
+		case <-r.Context().Done():
+			timer.Stop()
+			return
+		}
+		timer.Stop()
+		p.mu.Lock()
+		st = p.stateLocked(id)
+	}
+	rec, out := st.rec, PreviewStatus{LatestStart: st.start, Seq: st.seq}
+	p.mu.Unlock()
+
+	out.State = cmpOr(rec.state, "none")
+	out.SHA256, out.Package, out.Readiness, out.Start = rec.sha, rec.pkg, rec.readiness, rec.start
+	out.StaleBy, out.Stage, out.Code, out.Error = rec.staleBy, rec.stage, rec.code, rec.err
+	if sha := q.Get("sha256"); sha != "" && rec.sha != "" {
+		m := strings.EqualFold(sha, rec.sha)
+		out.Match = &m
+	}
+	if rec.state == "ready" {
+		switch {
+		case host.BootSeq() != rec.bootSeq:
+			out.State, out.StaleBy = "stale", "shutdown"
+		case !p.pidAlive(rec.pid):
+			out.State = "unconfirmed"
+		default:
+			out.State = "unconfirmed"
+			if insp, ok := t.(target.Inspector); ok {
+				ui, err := insp.Inspect(r.Context())
+				if err == nil && treeShown(ui.Root) && (expect == nil || treeHas(ui.Root, *expect)) {
+					out.State = "ready"
+				}
+			}
+		}
+	}
+	writeJSON(w, http.StatusOK, out)
+}

@@ -973,6 +973,10 @@ func (s *Server) handleInput(w http.ResponseWriter, r *http.Request) {
 			launchPID = out.Result.PID
 		}
 		relaunched, launchedWith = out.Relaunched, out.With
+		if err == nil {
+			// Another app in front of a prepared build makes it stale.
+			s.previews.stale(t.ID(), "launch", req.Package)
+		}
 		extra = launchTrace(req.Package, req.Activity, out.Result, began)
 		launchOptionsTrace(extra, launchOptions(req), relaunched)
 		launchWithTrace(extra, launchedWith)
@@ -1954,6 +1958,8 @@ func (s *Server) handleInstall(w http.ResponseWriter, r *http.Request) {
 		rec["outcome"] = "ok"
 		resp.OK, resp.Output = true, res.Output
 		resp.Package, resp.PackageError = s.installedPackage(ctx, r, apks)
+		// An install outside the preview leaves its prepared build stale.
+		s.previews.stale(t.ID(), "install", "")
 		if resp.Package != "" {
 			rec["package"] = resp.Package
 		}
@@ -2274,6 +2280,7 @@ func (s *Server) launchInstalled(r *http.Request, t target.Target, pkg, pkgErr s
 	}
 	s.inputs.touch(t.ID(), time.Now())
 	s.agentActed(t.ID(), "launch", c)
+	s.previews.stale(t.ID(), "launch", pkg)
 	out.OK = true
 	if res.Result != nil {
 		out.Activity, out.PID = res.Result.Activity, res.Result.PID

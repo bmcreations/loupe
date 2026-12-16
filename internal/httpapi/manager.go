@@ -35,7 +35,9 @@ var idleGrace = 15 * time.Second
 
 // Manager owns the set of known targets and the sessions running against them.
 type Manager struct {
-	trace *trace.Writer
+	// onUnregister runs after UnregisterAs forgets a target (SetOnUnregister).
+	onUnregister func(id string)
+	trace        *trace.Writer
 
 	mu sync.Mutex
 	// opts is under mu because the settings API replaces it while sessions are
@@ -1710,7 +1712,8 @@ func (m *Manager) Shutdown() {
 // EndSession tells the viewers of one target's session why it is ending, then
 // closes it. The target stays registered. A target with no session is a no-op.
 //
-// For "shutDown" and "deleted" it arms the reopen guard and returns its token.
+// For "shutDown", "deleted" and "preview" (a new build is being installed)
+// it arms the reopen guard and returns its token.
 // The guard refuses every open until the caller reports the outcome:
 // FinishEnded when the device went down, which starts shutDownGrace, or
 // ClearEnded when it did not. Any other reason returns the zero time.
@@ -1726,7 +1729,7 @@ func (m *Manager) EndSession(id, reason string) time.Time {
 		delete(m.reapers, id)
 	}
 	var armed time.Time
-	if reason == "shutDown" || reason == "deleted" {
+	if reason == "shutDown" || reason == "deleted" || reason == "preview" {
 		armed = time.Now()
 		m.shutAt[id] = endedAt{armed: armed, at: armed, reason: reason, pending: true}
 	}
@@ -1841,6 +1844,20 @@ func (m *Manager) UnregisterAs(id, reason string) {
 	} else {
 		m.goneWhy[id] = reason
 	}
+	forget := m.onUnregister
+	m.mu.Unlock()
+	// Outside m.mu: the hook takes its own lock, and nothing may take one
+	// while holding the manager's.
+	if forget != nil {
+		forget(id)
+	}
+}
+
+// SetOnUnregister sets what runs after a target is forgotten, outside the
+// manager's lock. The server drops the target's preview state with it.
+func (m *Manager) SetOnUnregister(f func(id string)) {
+	m.mu.Lock()
+	m.onUnregister = f
 	m.mu.Unlock()
 }
 

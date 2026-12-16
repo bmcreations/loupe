@@ -56,6 +56,8 @@ claim before input, and requests. Routes, parameters and errors are in
 | `push` | `push` | target package payload |
 | `boot`, `claim`, `release` | `boot`, `claim`, `release` | target |
 | `boot-status` | `boot_status` | target |
+| `preview-start`, `preview-status` | `preview_start`, `preview_status` | target |
+| `preview` | `preview` | target path..., `--ticket` required |
 | `preset` | `apply_preset` | target name |
 | `flags` | `flags` | |
 | `flag` | `flag` | id |
@@ -117,6 +119,23 @@ echo '[{"action":"tap","match":{"text":"Email"}},{"action":"text","text":"a@b.co
 --wait 10m` waits up to ten minutes, and `--wait 0` returns at once. `loupe
 boot-status avd:Pixel_10` or `loupe boot-status sim:<udid>` reports on a boot
 still running.
+
+`preview-start`, `preview` and `preview-status` put a new build on an apksim
+simulator ([agent-api.md](agent-api.md#previews-on-apksim)). Take the ticket
+before the build starts and post the APK only when the build succeeded:
+
+```sh
+ticket=$(loupe preview-start apksim:demo) &&
+./gradlew :app:assembleDebug &&
+loupe preview apksim:demo app/build/outputs/apk/debug/app-debug.apk --ticket "$ticket"
+```
+
+`preview-start` prints the ticket alone on stdout and its note on stderr. A
+ticket taken after the build outranks builds that started later, and nothing
+catches that. `preview` exits 1 with the failure's body on stderr unless the
+build reached `ready`. Add `--expect "<text>"` when a given screen has to be up
+before it counts. `preview-status apksim:demo --seq <n> --wait 25s` waits for
+the state to change.
 
 `ext list` and `ext call` are two-word commands. `loupe ext call slipway
 builds/run -method POST -body '{"ref":"main"}'` calls `/api/ext/slipway/builds/run`

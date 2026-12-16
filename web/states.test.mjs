@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 import {
   retryText, shortHost, connectingState, reconnectingState, unreachableState,
   cantStreamState, noDevicesState, unsupportedState,
-  shutDownState, afterClose, afterResume, endedFromClose,
+  shutDownState, afterClose, afterResume, endedFromClose, previewFailedState,
 } from './states.js';
 
 let failures = 0;
@@ -102,6 +102,22 @@ test('shutDownState offers only Pick for a deleted target', () => {
   assert.equal(s.key, 'shutDown');
   assert.equal(s.trace, 'Pixel 10 was deleted');
   assert.deepEqual(s.actions.map((a) => a.id), ['pick']);
+});
+
+test('shutDownState for a preview says it is updating and offers no Start', () => {
+  const s = shutDownState({ label: 'Demo', reason: 'preview' });
+  assert.equal(s.key, 'updating');
+  assert.equal(s.title, 'Demo is updating');
+  assert.equal(s.body, 'A new build is being installed. It reopens when the app is ready.');
+  assert.deepEqual(s.actions.map((a) => a.id), ['pick']);
+});
+
+test('previewFailedState gives the stage, code and error as text', () => {
+  const s = previewFailedState({ label: 'Demo', stage: 'ready', code: 'crashed', error: 'the app crashed' });
+  assert.equal(s.title, 'The new build did not start');
+  assert.equal(s.body, 'the app crashed');
+  assert.equal(s.detail, 'Stopped at ready, crashed');
+  assert.deepEqual(s.actions.map((a) => a.id), ['start', 'pick']);
 });
 
 test('afterClose: ended wins, then a manual close, else reconnect', () => {

@@ -153,6 +153,7 @@ var shareAllowed = map[string]bool{
 	"GET /api/screenshot": true, "GET /api/ui": true, "GET /api/frame": true, "GET /api/frame/asset": true,
 	"POST /api/input": true, "POST /api/sequence": true, "POST /api/control/release": true,
 	"GET /api/claims": true, "POST /api/claims": true, "DELETE /api/claims": true,
+	"GET /api/preview": true,
 }
 
 var shareControlOnly = map[string]bool{

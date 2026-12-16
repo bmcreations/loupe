@@ -282,7 +282,8 @@ var _ android.SerialOwner = (*Process)(nil)
 
 // apksimRun is one boot or adoption, from port reservation to cleanup.
 type apksimRun struct {
-	port    int // console port; adbd listens on port+1
+	seq     uint64 // the run's boot sequence number, see BootSeq
+	port    int    // console port; adbd listens on port+1
 	adopted bool
 	cmd     *exec.Cmd // nil when adopted
 	pids    []int
@@ -552,6 +553,7 @@ func (p *Process) boot(ctx context.Context, adopted *bool) (err error) {
 		done: make(chan struct{}), tornDown: make(chan struct{}), cancel: cancel,
 		grace:    apksimStopGrace,
 		videoErr: videoErr,
+		seq:      nextBootSeq(),
 	}
 	// Published before the process starts, so the first device sync that
 	// lists the serial already finds its owner.
@@ -1030,7 +1032,7 @@ func (p *Process) adoptLocked(ctx context.Context) (bool, error) {
 	run := &apksimRun{
 		port: port, adopted: true, pids: pids, dir: dir, profile: profile, tail: &apksimTail{max: 4096},
 		done: make(chan struct{}), tornDown: make(chan struct{}), cancel: cancel,
-		grace: apksimStopGrace, videoErr: videoErr,
+		grace: apksimStopGrace, videoErr: videoErr, seq: nextBootSeq(),
 	}
 	if engineUp {
 		run.engineAt = time.Now()

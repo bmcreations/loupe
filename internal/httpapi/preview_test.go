@@ -1,0 +1,747 @@
+package httpapi
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"mime/multipart"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/bmcreations/loupe/internal/pairing"
+	"github.com/bmcreations/loupe/internal/target"
+	"github.com/bmcreations/loupe/internal/target/android/apksim"
+	"github.com/bmcreations/loupe/internal/trace"
+)
+
+const previewID = apksim.Prefix + "demo"
+
+// previewFake is an apksim simulator: Boot brings adbd up with a new boot
+// sequence, Launch starts the engine and draws the app's window, and Stop
+// takes both down.
+type previewFake struct {
+	*lifeTarget
+	mu         sync.Mutex
+	up         bool
+	seq        uint64
+	pid, pids  int
+	win        target.AppWindow
+	tree       *target.Node
+	fatal      bool
+	installErr error
+	launchErr  error
+	installs   atomic.Int32
+	launches   atomic.Int32
+}
+
+func (f *previewFake) Boot(ctx context.Context) error {
+	err := f.lifeTarget.Boot(ctx)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err == nil && !f.up {
+		f.up, f.seq = true, f.seq+1
+	}
+	return err
+}
+
+func (f *previewFake) Stop(ctx context.Context) error {
+	err := f.lifeTarget.Stop(ctx)
+	f.mu.Lock()
+	f.up, f.pid = false, 0
+	f.mu.Unlock()
+	return err
+}
+
+func (f *previewFake) BootsOnOpen() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return !f.up
+}
+
+func (f *previewFake) BootSeq() uint64 {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.seq
+}
+
+func (f *previewFake) EnginePIDs() ([]int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.pid == 0 {
+		return nil, nil
+	}
+	return []int{f.pid}, nil
+}
+
+func (f *previewFake) EngineUp() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.pid != 0
+}
+
+func (f *previewFake) AppWindow(_ context.Context, pkg string) (target.AppWindow, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if pkg != "com.example.app" {
+		return target.AppWindow{}, nil
+	}
+	return f.win, nil
+}
+
+func (f *previewFake) FatalLogged(context.Context) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.fatal, nil
+}
+
+func (f *previewFake) Inspect(context.Context) (*target.UI, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return &target.UI{Root: f.tree}, nil
+}
+
+func (f *previewFake) Install(context.Context, []string, target.InstallOptions) (*target.InstallResult, error) {
+	f.installs.Add(1)
+	return &target.InstallResult{}, f.installErr
+}
+
+func (f *previewFake) Launch(context.Context, string, string) (*target.LaunchResult, error) {
+	f.launches.Add(1)
+	if f.launchErr != nil {
+		return nil, f.launchErr
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.pid == 0 {
+		f.pids++
+		f.pid = 1000 + f.pids
+	}
+	f.win = target.AppWindow{Shown: true, DrawsFinished: 1}
+	f.tree = &target.Node{Text: "Hello preview", Bounds: [4]int{0, 0, 100, 100}}
+	return &target.LaunchResult{}, nil
+}
+
+func (f *previewFake) CheckLaunch(string, string) error { return nil }
+
+func (f *previewFake) set(fn func(*previewFake)) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	fn(f)
+}
+
+// newPreviewServer serves one previewFake that is up with an old build's
+// engine running, on a fake clock that each sleep moves forward.
+func newPreviewServer(t *testing.T, tw *trace.Writer) (*Server, *previewFake) {
+	t.Helper()
+	m := NewManager(target.Options{})
+	m.SetTrace(tw)
+	f := &previewFake{lifeTarget: &lifeTarget{describingTarget: describingTarget{id: previewID}}, up: true, seq: 1, pid: 900}
+	m.Register(f)
+	s := &Server{mgr: m, trace: tw}
+	m.SetOnUnregister(s.previews.drop)
+	var clock atomic.Int64
+	s.previews.now = func() time.Time { return time.Unix(0, clock.Load()) }
+	s.previews.sleep = func(ctx context.Context, d time.Duration) error {
+		clock.Add(int64(d))
+		return ctx.Err()
+	}
+	s.previews.alive = func(pid int) bool {
+		pids, _ := f.EnginePIDs()
+		return len(pids) == 1 && pids[0] == pid
+	}
+	t.Cleanup(m.Shutdown)
+	return s, f
+}
+
+func startPreview(t *testing.T, s *Server, id string) PreviewStartResponse {
+	t.Helper()
+	w := doRecord(s, http.MethodPost, "/api/preview/start?target="+id, nil)
+	var out PreviewStartResponse
+	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &out) != nil || !strings.HasPrefix(out.Ticket, "pv_") {
+		t.Fatalf("start = %d %s", w.Code, w.Body.String())
+	}
+	return out
+}
+
+func previewBody(name string) (io.Reader, string) {
+	var b strings.Builder
+	mw := multipart.NewWriter(&b)
+	fw, _ := mw.CreateFormFile("apk", "app-debug.apk")
+	io.WriteString(fw, apk+name)
+	mw.Close()
+	return strings.NewReader(b.String()), mw.FormDataContentType()
+}
+
+func postPreview(s *Server, ticket, apk, extra string) *httptest.ResponseRecorder {
+	body, ct := previewBody(apk)
+	r := httptest.NewRequest(http.MethodPost, "/api/preview?target="+previewID+"&package=com.example.app&ticket="+ticket+extra, body)
+	r.Header.Set("Content-Type", ct)
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, r)
+	return w
+}
+
+func previewStatusOf(t *testing.T, s *Server, query string) PreviewStatus {
+	t.Helper()
+	w := doRecord(s, http.MethodGet, "/api/preview?target="+previewID+query, nil)
+	var out PreviewStatus
+	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &out) != nil {
+		t.Fatalf("GET = %d %s", w.Code, w.Body.String())
+	}
+	return out
+}
+
+func decodeFail(t *testing.T, w *httptest.ResponseRecorder) PreviewFailed {
+	t.Helper()
+	var out PreviewFailed
+	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+		t.Fatalf("%d %s: %v", w.Code, w.Body.String(), err)
+	}
+	return out
+}
+
+// guardArmed reports whether the reopen guard refuses a new session.
+func guardArmed(t *testing.T, s *Server) bool {
+	t.Helper()
+	_, err := s.mgr.Acquire(t.Context(), previewID)
+	if err == nil {
+		s.mgr.Release(previewID)
+	}
+	return errors.Is(err, ErrJustShutDown)
+}
+
+func TestPreviewTicketRules(t *testing.T) {
+	s, _ := newPreviewServer(t, nil)
+	other := &previewFake{lifeTarget: &lifeTarget{describingTarget: describingTarget{id: apksim.Prefix + "other"}}, up: true, seq: 1}
+	s.mgr.Register(other)
+	s.mgr.Register(&lifeTarget{describingTarget: describingTarget{id: "avd:a"}})
+
+	if w := doRecord(s, http.MethodPost, "/api/preview/start?target=avd:a", nil); w.Code != http.StatusNotImplemented || !strings.Contains(w.Body.String(), ErrCodePreviewUnsupported) {
+		t.Errorf("start on an AVD = %d %s", w.Code, w.Body.String())
+	}
+	if w := postPreview(s, "", "apk", ""); w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), ErrCodeTicketRequired) {
+		t.Errorf("no ticket = %d %s", w.Code, w.Body.String())
+	}
+	if w := postPreview(s, "pv_never", "apk", ""); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), ErrCodeTicketUnknown) {
+		t.Errorf("unknown ticket = %d %s", w.Code, w.Body.String())
+	}
+	elsewhere := startPreview(t, s, other.id)
+	if w := postPreview(s, elsewhere.Ticket, "apk", ""); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), ErrCodeTicketUnknown) {
+		t.Errorf("another target's ticket = %d %s", w.Code, w.Body.String())
+	}
+	first := startPreview(t, s, previewID)
+	for _, e := range []string{"&expect=", "&expect=" + strings.Repeat("x", previewExpectMax+1)} {
+		if w := postPreview(s, first.Ticket, "apk", e); w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), ErrCodeExpectInvalid) {
+			t.Errorf("%q = %d %s", e[:min(len(e), 12)], w.Code, w.Body.String())
+		}
+	}
+	second := startPreview(t, s, previewID)
+	if second.Start != first.Start+1 || second.Prewarm != "running" {
+		t.Errorf("second start = %+v after %+v", second, first)
+	}
+	w := postPreview(s, first.Ticket, "apk", "")
+	if f := decodeFail(t, w); w.Code != http.StatusConflict || f.Code != ErrCodeSuperseded || f.Start != first.Start || f.LatestStart != second.Start {
+		t.Errorf("old ticket = %d %+v", w.Code, f)
+	}
+	if got := previewStatusOf(t, s, ""); got.State != "none" || got.LatestStart != second.Start {
+		t.Errorf("refusals changed the record: %+v", got)
+	}
+}
+
+func TestPreviewRestartsTheEngineAndVerifies(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "trace.jsonl")
+	tw, err := trace.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, f := newPreviewServer(t, tw)
+	tk := startPreview(t, s, previewID)
+	w := postPreview(s, tk.Ticket, "build-a", "&expect=Hello")
+	tw.Close()
+	var ok PreviewReady
+	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &ok) != nil {
+		t.Fatalf("preview = %d %s", w.Code, w.Body.String())
+	}
+	if !ok.Restarted || ok.Reused || ok.Readiness != "text" || ok.Package != "com.example.app" || len(ok.SHA256) != 64 {
+		t.Errorf("answer = %+v", ok)
+	}
+	// 250 ms of holding at 25 ms is 11 passing samples.
+	if ok.Samples < 11 {
+		t.Errorf("samples = %d; want the 250 ms hold", ok.Samples)
+	}
+	if f.stops.Load() != 1 || f.installs.Load() != 1 || f.launches.Load() != 1 {
+		t.Errorf("stops %d installs %d launches %d", f.stops.Load(), f.installs.Load(), f.launches.Load())
+	}
+	if guardArmed(t, s) || s.previews.preparing(previewID) {
+		t.Error("the guard or the preparing flag outlived the run")
+	}
+	st := previewStatusOf(t, s, "&sha256="+strings.ToUpper(ok.SHA256)+"&expect=Hello")
+	if st.State != "ready" || st.Match == nil || !*st.Match || st.Start != tk.Start {
+		t.Errorf("GET = %+v", st)
+	}
+	var actions []string
+	for _, rec := range readTraceLines(t, path) {
+		if a, _ := rec["action"].(string); strings.HasPrefix(a, "preview") {
+			actions = append(actions, a)
+			if rec["action"] == "preview" && (rec["outcome"] != "ready" || rec["settledMs"] == nil || rec["samples"] == nil) {
+				t.Errorf("preview record = %v", rec)
+			}
+		}
+	}
+	raw, _ := json.Marshal(readTraceLines(t, path))
+	if strings.Join(actions, ",") != "preview-start,preview" || strings.Contains(string(raw), tk.Ticket) || strings.Contains(string(raw), "Hello preview") {
+		t.Errorf("trace = %s", raw)
+	}
+}
+
+func TestPreviewPrewarmedSimulatorIsNotStopped(t *testing.T) {
+	s, f := newPreviewServer(t, nil)
+	f.set(func(f *previewFake) { f.up, f.pid = false, 0 })
+	tk := startPreview(t, s, previewID)
+	if tk.Prewarm != "booting" {
+		t.Fatalf("prewarm = %q", tk.Prewarm)
+	}
+	for deadline := time.Now().Add(5 * time.Second); f.BootSeq() != 2; {
+		if time.Now().After(deadline) {
+			t.Fatal("the prewarm never booted")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	w := postPreview(s, tk.Ticket, "build-a", "")
+	var ok PreviewReady
+	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &ok) != nil || ok.Restarted || ok.Readiness != "auto" {
+		t.Fatalf("preview = %d %s", w.Code, w.Body.String())
+	}
+	if f.stops.Load() != 0 || f.BootSeq() != 2 {
+		t.Errorf("stops %d seq %d; want the prewarmed boot used as is", f.stops.Load(), f.BootSeq())
+	}
+}
+
+func TestPreviewReusesTheSameBuild(t *testing.T) {
+	s, f := newPreviewServer(t, nil)
+	if w := postPreview(s, startPreview(t, s, previewID).Ticket, "build-a", ""); w.Code != http.StatusOK {
+		t.Fatalf("first = %d %s", w.Code, w.Body.String())
+	}
+	tk := startPreview(t, s, previewID)
+	w := postPreview(s, tk.Ticket, "build-a", "")
+	var ok PreviewReady
+	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &ok) != nil || !ok.Reused || ok.Samples != 1 || ok.Start != tk.Start {
+		t.Fatalf("same build = %d %s", w.Code, w.Body.String())
+	}
+	if f.installs.Load() != 1 || f.stops.Load() != 1 {
+		t.Errorf("reuse installed or stopped: installs %d stops %d", f.installs.Load(), f.stops.Load())
+	}
+	// A dead engine is not reused: the run restarts.
+	f.set(func(f *previewFake) { f.pid = 0 })
+	w = postPreview(s, startPreview(t, s, previewID).Ticket, "build-a", "")
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"reused":false`) || f.installs.Load() != 2 {
+		t.Errorf("after the engine went = %d %s", w.Code, w.Body.String())
+	}
+}
+
+func TestPreviewStageInstallAndLaunchFailures(t *testing.T) {
+	s, f := newPreviewServer(t, nil)
+	body, ct := previewBody("x")
+	r := httptest.NewRequest(http.MethodPost, "/api/preview?target="+previewID+"&ticket="+startPreview(t, s, previewID).Ticket, body)
+	r.Header.Set("Content-Type", ct)
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, r)
+	if fl := decodeFail(t, w); w.Code != http.StatusUnprocessableEntity || fl.Stage != "stage" {
+		t.Errorf("unreadable package = %d %+v", w.Code, fl)
+	}
+	if st := previewStatusOf(t, s, ""); st.State != "none" || f.stops.Load() != 0 {
+		t.Errorf("a stage failure changed something: %+v stops %d", st, f.stops.Load())
+	}
+
+	f.installErr = &target.InstallError{Code: "INSTALL_FAILED_VERSION_DOWNGRADE", Reason: "older version"}
+	w = postPreview(s, startPreview(t, s, previewID).Ticket, "build-a", "")
+	if fl := decodeFail(t, w); w.Code != http.StatusUnprocessableEntity || fl.Stage != "install" || fl.Code != "INSTALL_FAILED_VERSION_DOWNGRADE" {
+		t.Errorf("refused install = %d %+v", w.Code, fl)
+	}
+	if st := previewStatusOf(t, s, ""); st.State != "failed" || st.Stage != "install" {
+		t.Errorf("record after the refusal = %+v", st)
+	}
+
+	f.installErr, f.launchErr = nil, errors.New("am start failed")
+	w = postPreview(s, startPreview(t, s, previewID).Ticket, "build-a", "")
+	if fl := decodeFail(t, w); w.Code != http.StatusBadGateway || fl.Stage != "launch" {
+		t.Errorf("launch failure = %d %+v", w.Code, fl)
+	}
+	if guardArmed(t, s) || s.previews.preparing(previewID) {
+		t.Error("a failed run left the guard or the flag")
+	}
+}
+
+// TestPreviewNewerTicketAtEveryStage issues a newer ticket at each
+// checkpoint. The run answers superseded, and the record is the old one
+// before step 4 and failed after it.
+func TestPreviewNewerTicketAtEveryStage(t *testing.T) {
+	for _, stage := range []string{"reuse", "stop", "boot", "install", "launch", "ready", "publish"} {
+		t.Run(stage, func(t *testing.T) {
+			s, f := newPreviewServer(t, nil)
+			if stage == "reuse" {
+				if w := postPreview(s, startPreview(t, s, previewID).Ticket, "build-a", ""); w.Code != http.StatusOK {
+					t.Fatalf("first = %d", w.Code)
+				}
+			}
+			fired := false
+			s.previews.step = func(id, at string) {
+				if at == stage && !fired {
+					fired = true
+					startPreview(t, s, id)
+				}
+			}
+			w := postPreview(s, startPreview(t, s, previewID).Ticket, "build-b", "")
+			if fl := decodeFail(t, w); w.Code != http.StatusConflict || fl.Code != ErrCodeSuperseded || fl.LatestStart != fl.Start+1 {
+				t.Fatalf("= %d %s", w.Code, w.Body.String())
+			}
+			st := previewStatusOf(t, s, "")
+			want := "failed"
+			if stage == "reuse" {
+				want = "ready"
+			} else if stage == "stop" {
+				want = "none"
+			}
+			if st.State != want {
+				t.Errorf("record = %+v; want %s", st, want)
+			}
+			if guardArmed(t, s) || s.previews.preparing(previewID) {
+				t.Error("the guard or the flag outlived the run")
+			}
+			_ = f
+		})
+	}
+}
+
+// TestPreviewOlderRunFinishingLastChangesNothing uploads an older build
+// slowly, so it finishes after the newer one is ready.
+func TestPreviewOlderRunFinishingLastChangesNothing(t *testing.T) {
+	s, _ := newPreviewServer(t, nil)
+	old := startPreview(t, s, previewID)
+	full, ct := previewBody("build-a")
+	pr, pw := io.Pipe()
+	done := make(chan *httptest.ResponseRecorder)
+	go func() {
+		r := httptest.NewRequest(http.MethodPost, "/api/preview?target="+previewID+"&package=com.example.app&ticket="+old.Ticket, pr)
+		r.Header.Set("Content-Type", ct)
+		w := httptest.NewRecorder()
+		s.Handler().ServeHTTP(w, r)
+		done <- w
+	}()
+	io.CopyN(pw, full, 10)
+	if w := postPreview(s, startPreview(t, s, previewID).Ticket, "build-b", ""); w.Code != http.StatusOK {
+		t.Fatalf("newer = %d %s", w.Code, w.Body.String())
+	}
+	ready := previewStatusOf(t, s, "")
+	io.Copy(pw, full)
+	pw.Close()
+	w := <-done
+	if fl := decodeFail(t, w); w.Code != http.StatusConflict || fl.Code != ErrCodeSuperseded {
+		t.Errorf("older = %d %s", w.Code, w.Body.String())
+	}
+	if after := previewStatusOf(t, s, ""); after.State != "ready" || after.SHA256 != ready.SHA256 || after.Start != ready.Start {
+		t.Errorf("record = %+v; want %+v", after, ready)
+	}
+}
+
+// TestPreviewHandsTheGuardToTheWaitingRun supersedes a run while the newer
+// one waits for the target: the guard stays armed between the two.
+func TestPreviewHandsTheGuardToTheWaitingRun(t *testing.T) {
+	s, _ := newPreviewServer(t, nil)
+	newer := make(chan string)
+	entered := make(chan struct{})
+	var reuses atomic.Int32
+	var handed, armed bool
+	s.previews.step = func(id, at string) {
+		switch {
+		case at == "install" && reuses.Load() == 1:
+			newer <- startPreview(t, s, id).Ticket
+			// Let the newer POST register and block on the lock.
+			<-entered
+			time.Sleep(50 * time.Millisecond)
+		case at == "reuse" && reuses.Add(1) == 2:
+			handed, armed = s.previews.preparing(id), guardArmed(t, s)
+		}
+	}
+	first := make(chan *httptest.ResponseRecorder)
+	go func() { first <- postPreview(s, startPreview(t, s, previewID).Ticket, "build-a", "") }()
+	var ticket string
+	select {
+	case ticket = <-newer:
+	case w := <-first:
+		t.Fatalf("older ended before the install = %d %s", w.Code, w.Body.String())
+	}
+	second := make(chan *httptest.ResponseRecorder)
+	go func() {
+		close(entered)
+		second <- postPreview(s, ticket, "build-b", "")
+	}()
+	if w := <-first; w.Code != http.StatusConflict {
+		t.Fatalf("older = %d %s", w.Code, w.Body.String())
+	}
+	if w := <-second; w.Code != http.StatusOK {
+		t.Fatalf("newer = %d %s", w.Code, w.Body.String())
+	}
+	if !handed || !armed {
+		t.Errorf("between the runs: preparing %v, guard %v; want both kept", handed, armed)
+	}
+	if guardArmed(t, s) || s.previews.preparing(previewID) {
+		t.Error("the guard outlived the newer run")
+	}
+}
+
+func TestPreviewRefusalsStopTheRun(t *testing.T) {
+	cases := []struct {
+		name, stage, want string
+		refuse            func(*Server)
+	}{
+		{"claim before step 4", "reuse", "none", func(s *Server) { s.claims.take(previewID, "codex", "other", "") }},
+		{"claim after step 4", "install", "failed", func(s *Server) { s.claims.take(previewID, "codex", "other", "") }},
+		{"hands off after step 4", "launch", "failed", func(s *Server) { s.claims.setHandsOff(previewID, true) }},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			s, f := newPreviewServer(t, nil)
+			f.set(func(f *previewFake) { f.pid = 0 }) // prewarmed: the install is the first change
+			s.claims = newClaimBook(nil)
+			s.previews.step = func(_, at string) {
+				if at == c.stage {
+					c.refuse(s)
+				}
+			}
+			w := postPreview(s, startPreview(t, s, previewID).Ticket, "build-a", "")
+			if w.Code != http.StatusConflict {
+				t.Fatalf("= %d %s", w.Code, w.Body.String())
+			}
+			if st := previewStatusOf(t, s, ""); st.State != c.want {
+				t.Errorf("record = %+v; want %s", st, c.want)
+			}
+			if guardArmed(t, s) || s.previews.preparing(previewID) {
+				t.Error("the guard or the flag outlived the run")
+			}
+		})
+	}
+}
+
+// A preview waits out the human hold like any driving call; the hold
+// itself is covered with the other arbitrated actions.
+func TestPreviewIsHeld(t *testing.T) {
+	if !arbitrated("preview") || !held("preview") {
+		t.Error("preview skips the claims or the human hold")
+	}
+}
+
+// TestPreviewYieldsToAPersonsShutdown shuts the simulator down mid-run. The
+// shutdown goes ahead, keeps its own guard, and the run ends with shutdown.
+func TestPreviewYieldsToAPersonsShutdown(t *testing.T) {
+	s, f := newPreviewServer(t, nil)
+	var boot, shut *httptest.ResponseRecorder
+	s.previews.step = func(_, at string) {
+		if at == "launch" && shut == nil {
+			boot = doRecord(s, http.MethodPost, "/api/devices/boot?target="+previewID, nil)
+			start := doRecord(s, http.MethodPost, "/api/preview/start?target="+previewID, nil)
+			if !strings.Contains(start.Body.String(), `"prewarm":"skipped"`) {
+				t.Errorf("start during a run = %s", start.Body.String())
+			}
+			shut = doRecord(s, http.MethodPost, "/api/devices/shutdown?target="+previewID, nil)
+		}
+	}
+	w := postPreview(s, startPreview(t, s, previewID).Ticket, "build-a", "")
+	if boot.Code != http.StatusConflict {
+		t.Errorf("boot during a run = %d %s", boot.Code, boot.Body.String())
+	}
+	if shut.Code != http.StatusOK || f.stops.Load() != 2 {
+		t.Errorf("shutdown during a run = %d, stops %d", shut.Code, f.stops.Load())
+	}
+	if fl := decodeFail(t, w); w.Code != http.StatusConflict || fl.Code != ErrCodeSuperseded && fl.Code != ErrCodeShutdown {
+		t.Errorf("run = %d %s", w.Code, w.Body.String())
+	}
+	if !guardArmed(t, s) {
+		t.Error("the run lifted the guard the shutdown armed")
+	}
+}
+
+func TestPreviewStatusStates(t *testing.T) {
+	s, f := newPreviewServer(t, nil)
+	if st := previewStatusOf(t, s, ""); st.State != "none" {
+		t.Fatalf("before = %+v", st)
+	}
+	if w := postPreview(s, startPreview(t, s, previewID).Ticket, "build-a", ""); w.Code != http.StatusOK {
+		t.Fatalf("preview = %d", w.Code)
+	}
+	if st := previewStatusOf(t, s, "&expect=Nope"); st.State != "unconfirmed" {
+		t.Errorf("missing text = %+v", st)
+	}
+	if st := previewStatusOf(t, s, "&sha256=00"); st.State != "ready" || st.Match == nil || *st.Match {
+		t.Errorf("other hash = %+v", st)
+	}
+	f.set(func(f *previewFake) { f.pid = 0 })
+	if st := previewStatusOf(t, s, ""); st.State != "unconfirmed" {
+		t.Errorf("dead engine = %+v", st)
+	}
+	f.set(func(f *previewFake) { f.pid = 1001; f.seq++ })
+	if st := previewStatusOf(t, s, ""); st.State != "stale" || st.StaleBy != "shutdown" {
+		t.Errorf("new boot = %+v", st)
+	}
+	f.set(func(f *previewFake) { f.seq-- })
+	s.previews.stale(previewID, "launch", "com.example.app")
+	if st := previewStatusOf(t, s, ""); st.State != "ready" {
+		t.Errorf("relaunch of the same app = %+v", st)
+	}
+	s.previews.stale(previewID, "install", "")
+	if st := previewStatusOf(t, s, ""); st.State != "stale" || st.StaleBy != "install" {
+		t.Errorf("outside install = %+v", st)
+	}
+}
+
+func TestPreviewStatusLongPoll(t *testing.T) {
+	s, _ := newPreviewServer(t, nil)
+	before := previewStatusOf(t, s, "")
+	go func() {
+		time.Sleep(20 * time.Millisecond)
+		startPreview(t, s, previewID)
+	}()
+	began := time.Now()
+	after := previewStatusOf(t, s, "&wait=5000&seq="+jsonNumber(before.Seq))
+	if after.Seq <= before.Seq || after.LatestStart != 1 || time.Since(began) > 4*time.Second {
+		t.Errorf("long-poll = %+v after %+v", after, before)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	r := httptest.NewRequest(http.MethodGet, "/api/preview?target="+previewID+"&wait=5000&seq="+jsonNumber(after.Seq), nil).WithContext(ctx)
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, r)
+	if w.Body.Len() != 0 {
+		t.Errorf("a gone caller got %s", w.Body.String())
+	}
+}
+
+func jsonNumber(n int64) string { b, _ := json.Marshal(n); return string(b) }
+
+func TestPreviewShareScope(t *testing.T) {
+	if perm, ok := scopedRoute(http.MethodGet, "/api/preview"); !ok || perm != pairing.PermView {
+		t.Errorf("GET = %q %v", perm, ok)
+	}
+	for _, p := range []string{"/api/preview", "/api/preview/start"} {
+		if _, ok := scopedRoute(http.MethodPost, p); ok {
+			t.Errorf("a share guest may POST %s", p)
+		}
+	}
+	if !scopedTargetRoute("/api/preview") {
+		t.Error("GET /api/preview is not bound to the share's target")
+	}
+}
+
+func TestPreviewUnregisterForgetsTickets(t *testing.T) {
+	s, f := newPreviewServer(t, nil)
+	tk := startPreview(t, s, previewID)
+	s.mgr.Unregister(previewID)
+	s.mgr.Register(f)
+	if w := postPreview(s, tk.Ticket, "build-a", ""); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), ErrCodeTicketUnknown) {
+		t.Errorf("ticket after a delete = %d %s", w.Code, w.Body.String())
+	}
+}
+
+// scriptProbe plays one sample per step of its script.
+type scriptProbe struct {
+	steps []scriptStep
+	i     int
+}
+
+type scriptStep struct {
+	pid   int
+	win   target.AppWindow
+	shown bool
+	text  string
+	fatal bool
+}
+
+func (p *scriptProbe) cur() scriptStep { return p.steps[min(p.i, len(p.steps)-1)] }
+func (p *scriptProbe) BootSeq() uint64 { return 1 }
+func (p *scriptProbe) EngineUp() bool  { return p.cur().pid != 0 }
+func (p *scriptProbe) EnginePIDs() ([]int, error) {
+	if p.cur().pid == 0 {
+		return nil, nil
+	}
+	return []int{p.cur().pid}, nil
+}
+func (p *scriptProbe) AppWindow(context.Context, string) (target.AppWindow, error) {
+	return p.cur().win, nil
+}
+func (p *scriptProbe) FatalLogged(context.Context) (bool, error) { return p.cur().fatal, nil }
+func (p *scriptProbe) Inspect(context.Context) (*target.UI, error) {
+	c := p.cur()
+	n := &target.Node{Text: c.text}
+	if c.shown {
+		n.Bounds = [4]int{0, 0, 10, 10}
+	}
+	p.i++
+	return &target.UI{Root: n}, nil
+}
+
+func runSampler(steps []scriptStep, expect *string) sampleResult {
+	p := &scriptProbe{steps: steps}
+	var clock time.Duration
+	probe := previewProbe{PreviewHost: p, Inspector: p, alive: func(pid int) bool { return p.cur().pid == pid }}
+	return sampleReadiness(context.Background(), probe, sampleOpts{
+		pkg: "com.example.app", expect: expect, deadline: time.Second,
+		now:   func() time.Time { return time.Unix(0, int64(clock)) },
+		sleep: func(context.Context, time.Duration) error { clock += previewInterval; return nil },
+		check: func() *previewFail { return nil },
+	})
+}
+
+func TestPreviewSampler(t *testing.T) {
+	drawn := scriptStep{pid: 7, win: target.AppWindow{Shown: true, DrawsFinished: 1}, shown: true, text: "Hi"}
+	undrawn := scriptStep{pid: 7, win: target.AppWindow{Shown: true}, shown: true}
+	hi, bye := "Hi", "Bye"
+	t.Run("undrawn then drawn settles", func(t *testing.T) {
+		r := runSampler([]scriptStep{undrawn, undrawn, drawn}, nil)
+		if r.fail != nil || r.firstDrawn != 2*previewInterval || r.settled != r.firstDrawn+previewHold {
+			t.Errorf("%+v", r)
+		}
+	})
+	fails := []struct {
+		name   string
+		steps  []scriptStep
+		expect *string
+		code   string
+	}{
+		{"never drawn", []scriptStep{undrawn}, nil, ErrCodeNotReady},
+		{"window not shown", []scriptStep{{pid: 7, win: target.AppWindow{DrawsFinished: 3}, shown: true}}, nil, ErrCodeNotReady},
+		{"empty tree", []scriptStep{{pid: 7, win: drawn.win}}, nil, ErrCodeNotReady},
+		{"no engine", []scriptStep{{}}, nil, ErrCodeNotReady},
+		{"two engines then", []scriptStep{drawn, {pid: 8, win: drawn.win, shown: true}}, nil, ErrCodeEngineExited},
+		{"fatal", []scriptStep{drawn, drawn, {pid: 7, win: drawn.win, shown: true, fatal: true}}, nil, ErrCodeCrashed},
+		{"expect missing", []scriptStep{drawn}, &bye, ErrCodeExpectMissing},
+	}
+	for _, c := range fails {
+		t.Run(c.name, func(t *testing.T) {
+			r := runSampler(c.steps, c.expect)
+			if r.fail == nil || r.fail.resp.Code != c.code || r.fail.stage != "ready" || r.fail.signals == nil {
+				t.Errorf("fail = %+v", r.fail)
+			}
+		})
+	}
+	t.Run("expect found", func(t *testing.T) {
+		if r := runSampler([]scriptStep{drawn}, &hi); r.fail != nil || r.expectAt != 0 {
+			t.Errorf("%+v", r)
+		}
+	})
+	t.Run("falling draws restart the hold", func(t *testing.T) {
+		more := drawn
+		more.win.DrawsFinished = 5
+		steps := []scriptStep{more, more, more, drawn}
+		r := runSampler(steps, nil)
+		if r.fail != nil || r.settled != 3*previewInterval+previewHold {
+			t.Errorf("settled %v", r.settled)
+		}
+	})
+}

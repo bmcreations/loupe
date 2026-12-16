@@ -142,6 +142,10 @@ func scopedRoute(method, path string) (perm string, ok bool) {
 		return pairing.PermView, get || method == http.MethodConnect
 	case "/api/screenshot", "/api/ui", "/api/frame", "/api/frame/asset":
 		return pairing.PermView, get
+	case "/api/preview":
+		// A guest's pane waits here for a new build to be ready. Only the
+		// read: starting or installing a preview is the owner's.
+		return pairing.PermView, get
 	case "/api/input", "/api/sequence", "/api/control/release":
 		return pairing.PermControl, method == http.MethodPost
 	case "/api/claims":
@@ -159,7 +163,7 @@ func scopedRoute(method, path string) (perm string, ok bool) {
 func scopedTargetRoute(path string) bool {
 	switch path {
 	case "/ws", "/wt", "/api/screenshot", "/api/ui", "/api/frame", "/api/frame/asset",
-		"/api/input", "/api/sequence", "/api/control/release", "/api/claims":
+		"/api/input", "/api/sequence", "/api/control/release", "/api/claims", "/api/preview":
 		return true
 	}
 	return false

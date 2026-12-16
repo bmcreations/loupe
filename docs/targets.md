@@ -507,6 +507,34 @@ So read a simulator's size from its screenshot or the app, not from `wm`.
   processes, and keeps its files, so turning the setting on again lists it
   stopped.
 
+### Previews
+
+`POST /api/preview` installs a new build on a fresh engine and answers once it
+is drawn and answering ([agent-api.md](agent-api.md#previews-on-apksim)).
+Every build restarts the simulator, because apksim runs one app per engine and
+has no terminate. The first preview after a Loupe restart restarts it even for
+the same build, since the record of the last one lives in memory.
+
+The restart ends every open stream with reason `preview`. A pane, the owner's
+or a share guest's, then reads "<label> is updating" and long-polls
+`GET /api/preview`, 25 s per request and 150 s in all:
+
+- On `ready` it reconnects on the same link, without `start=1`.
+- On `failed` it reads "The new build did not start" with the stage and code,
+  and offers **Start it** and **Pick another device**. A `failed` with code
+  `superseded` keeps it waiting, since a newer build is on its way.
+- When a poll fails or the 150 s pass, it shows the usual shut-down screen.
+
+While a preview prepares, the reopen guard holds: `start=1` and
+`POST /api/devices/boot` do not open the stream onto a build that has not been
+verified, and the boot answers 409 `busy`. A shutdown or delete still goes
+ahead, and the preview then fails with code `shutdown`.
+
+A guest reads `GET /api/preview` for its share's own target and cannot call
+either POST. The preview creates no share, link or code and moves no
+deadline; a share that is revoked or expires during the update ends the
+guest's wait with the share-ended screen.
+
 ## Extensions on Firebase devices
 
 A Firebase Device Streaming device reaches loupe over adb through the

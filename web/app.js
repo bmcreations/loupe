@@ -58,7 +58,7 @@ import { mount as mountPeek } from './peek.js';
 import { mount as mountZoom } from './zoom.js';
 import { collect as collectLayout, check as checkLayout } from './livecheck.js';
 import { connectionRows } from './connstats.js';
-import { mountOverlay, ask, connectingState, reconnectingState, unreachableState, cantStreamState, noDevicesState, unsupportedState, shutDownState, afterClose, afterResume, endedFromClose, shareFromAuth, shareAllows, shareBadge, shareBadgeShort, ownerShare, authRole, unsureState, shareDeadline } from './states.js';
+import { mountOverlay, ask, connectingState, reconnectingState, unreachableState, cantStreamState, noDevicesState, unsupportedState, shutDownState, previewFailedState, afterClose, afterResume, endedFromClose, shareFromAuth, shareAllows, shareBadge, shareBadgeShort, ownerShare, authRole, unsureState, shareDeadline } from './states.js';
 
 const isMac = /Mac|iPhone|iPad/.test(navigator.platform || '');
 
@@ -281,7 +281,7 @@ function createPaneFor(targetId, id) {
     lib: {
       connectTransport, ArrivalJitter, JitterBuffer, createRotator, closedExhausted, MSG_ROTATE,
       secondRtt, mountOverlay, reconnectingState, shutDownState, connectingState,
-      afterClose, afterResume, endedFromClose,
+      afterClose, afterResume, endedFromClose, previewFailedState,
       turnPoint, unturnPoint, unturnVector,
     },
     modules: {
