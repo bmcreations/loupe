@@ -299,6 +299,30 @@ func TestPreviewTicketRules(t *testing.T) {
 	}
 }
 
+// TestPreviewOldTicketsStaySuperseded posts the first of 66 tickets: it is
+// superseded however many starts came after it.
+func TestPreviewOldTicketsStaySuperseded(t *testing.T) {
+	s, _ := newPreviewServer(t, nil)
+	first := startPreview(t, s, previewID)
+	var last PreviewStartResponse
+	for range 65 {
+		last = startPreview(t, s, previewID)
+	}
+	w := postPreview(s, first.Ticket, "apk", "")
+	if f := decodeFail(t, w); w.Code != http.StatusConflict || f.Code != ErrCodeSuperseded || f.Start != first.Start || f.LatestStart != last.Start {
+		t.Errorf("first of 66 = %d %s", w.Code, w.Body)
+	}
+	// A ticket that is not one loupe signed stays unknown.
+	flip := "0"
+	if strings.HasSuffix(first.Ticket, "0") {
+		flip = "1"
+	}
+	forged := first.Ticket[:len(first.Ticket)-1] + flip
+	if w := postPreview(s, forged, "apk", ""); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), ErrCodeTicketUnknown) {
+		t.Errorf("altered ticket = %d %s", w.Code, w.Body)
+	}
+}
+
 func TestPreviewRestartsTheEngineAndVerifies(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "trace.jsonl")
 	tw, err := trace.Open(path)

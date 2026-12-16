@@ -1249,7 +1249,8 @@ loupe preview apksim:demo app/build/outputs/apk/debug/app-debug.apk --ticket "$t
 Each target numbers its start calls, and only the newest ticket may change
 the simulator. A start call cancels every older preview still in flight, even
 if its own build later fails. A POST whose ticket was overtaken answers 409
-`superseded`, before its body is read when it can. An overtaken preview that
+`superseded`, before its body is read when it can, however many starts ago it
+was issued: the ticket carries its start number, signed. An overtaken preview that
 had already stopped the old build leaves the record `failed` with code
 `superseded`, and the simulator has no verified build until a newer POST
 reaches `ready`. A `ready` build stays `ready` under a newer ticket until that

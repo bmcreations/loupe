@@ -2,8 +2,10 @@ package httpapi
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -50,9 +52,6 @@ const (
 	previewFatalEvery   = time.Second
 	previewBootBound    = 60 * time.Second
 	previewWaitMax      = 30 * time.Second
-	// previewTicketsKept bounds the tickets a target remembers. An older
-	// one answers ticketUnknown rather than superseded.
-	previewTicketsKept = 64
 )
 
 // PreviewStartResponse answers POST /api/preview/start.
@@ -139,9 +138,11 @@ type previewRecord struct {
 }
 
 type previewState struct {
-	lock    chan struct{}
-	start   uint64
-	tickets map[string]uint64
+	lock  chan struct{}
+	start uint64
+	// key signs this state's tickets. A new state, after an unregister or
+	// a restart, has a new key, so older tickets read as unknown.
+	key []byte
 	// runs holds each POST past step 1 and the cancel a newer ticket ends
 	// it with. Two POSTs of one ticket are two runs.
 	runs    map[*previewRun]context.CancelFunc
@@ -188,10 +189,11 @@ func (p *previewStore) stateLocked(id string) *previewState {
 	st := p.byID[id]
 	if st == nil {
 		st = &previewState{
-			lock: make(chan struct{}, 1), tickets: map[string]uint64{},
+			lock: make(chan struct{}, 1), key: make([]byte, 32),
 			runs:    map[*previewRun]context.CancelFunc{},
 			changed: make(chan struct{}), seq: time.Now().UnixMilli(),
 		}
+		_, _ = rand.Read(st.key)
 		p.byID[id] = st
 	}
 	return st
@@ -289,10 +291,32 @@ func (p *previewStore) wait(ctx context.Context, d time.Duration) error {
 	}
 }
 
-func newTicket() string {
-	b := make([]byte, 16)
-	_, _ = rand.Read(b)
-	return "pv_" + hex.EncodeToString(b)
+// ticketLocked is start's ticket for id: the start and a MAC over it, so a
+// ticket of any age reads back without a table of issued ones.
+func (st *previewState) ticketLocked(id string, start uint64) string {
+	b := binary.BigEndian.AppendUint64(nil, start)
+	return "pv_" + hex.EncodeToString(append(b, st.macLocked(id, b)...))
+}
+
+// startOfLocked returns the start ticket was issued for, or false for one
+// this state did not sign.
+func (st *previewState) startOfLocked(id, ticket string) (uint64, bool) {
+	raw, err := hex.DecodeString(strings.TrimPrefix(ticket, "pv_"))
+	if !strings.HasPrefix(ticket, "pv_") || err != nil || len(raw) != 8+16 {
+		return 0, false
+	}
+	if !hmac.Equal(raw[8:], st.macLocked(id, raw[:8])) {
+		return 0, false
+	}
+	return binary.BigEndian.Uint64(raw[:8]), true
+}
+
+func (st *previewState) macLocked(id string, start []byte) []byte {
+	m := hmac.New(sha256.New, st.key)
+	m.Write([]byte(id))
+	m.Write([]byte{0})
+	m.Write(start)
+	return m.Sum(nil)[:16]
 }
 
 // previewTarget answers 501 for anything but a local apksim target that
@@ -337,13 +361,8 @@ func (s *Server) handlePreviewStart(w http.ResponseWriter, r *http.Request) {
 	p.mu.Lock()
 	st := p.stateLocked(id)
 	st.start++
-	start, ticket := st.start, newTicket()
-	st.tickets[ticket] = start
-	for k, n := range st.tickets {
-		if n+previewTicketsKept <= start {
-			delete(st.tickets, k)
-		}
-	}
+	start := st.start
+	ticket := st.ticketLocked(id, start)
 	for run, cancel := range st.runs {
 		if run.start < start {
 			cancel()
@@ -616,7 +635,7 @@ func (s *Server) previewPost(w http.ResponseWriter, r *http.Request) {
 	p := &s.previews
 	p.mu.Lock()
 	ps := p.stateLocked(id)
-	start, known := ps.tickets[ticket]
+	start, known := ps.startOfLocked(id, ticket)
 	latest := ps.start
 	run := &previewRun{s: s, r: r, ctx: ctx, id: id, ps: ps, t: t, host: host, c: s.inputCaller(r, id), start: start, expect: expect}
 	if known && start == latest {
