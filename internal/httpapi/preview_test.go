@@ -911,6 +911,8 @@ type scriptStep struct {
 	logErr, treeErr bool
 	// delay is how long the step's tree read takes.
 	delay time.Duration
+	// others are engines the process table lists beside pid.
+	others []int
 }
 
 func (p *scriptProbe) cur() scriptStep { return p.steps[min(p.i, len(p.steps)-1)] }
@@ -920,7 +922,7 @@ func (p *scriptProbe) EnginePIDs() ([]int, error) {
 	if p.cur().pid == 0 {
 		return nil, nil
 	}
-	return []int{p.cur().pid}, nil
+	return append([]int{p.cur().pid}, p.cur().others...), nil
 }
 func (p *scriptProbe) AppWindow(context.Context, string) (target.AppWindow, error) {
 	return p.cur().win, nil
@@ -1062,6 +1064,64 @@ func TestPreviewSampler(t *testing.T) {
 			t.Errorf("settled %v", r.settled)
 		}
 	})
+}
+
+// TestPreviewSamplerExpectMissing pins when a deadline blames the caller's
+// text: only after the rest of the rule held for 250 ms inside the deadline,
+// on one engine, with a clean log read, and a clean read at the deadline.
+// scriptProbe moves to the next step in Inspect, so the log reads a sample
+// makes after its tree read, and the read at the deadline, see the next step.
+func TestPreviewSamplerExpectMissing(t *testing.T) {
+	drawn := scriptStep{pid: 7, win: target.AppWindow{Shown: true, DrawsFinished: 1}, shown: true, text: "Hi"}
+	bye := "Bye"
+	// repeat is n copies of s.
+	repeat := func(s scriptStep, n int) []scriptStep {
+		out := make([]scriptStep, n)
+		for i := range out {
+			out[i] = s
+		}
+		return out
+	}
+	// The hold completes on sample hold, the first to begin 250 ms after
+	// sample 0. The last sample of a 1 s deadline is sample last.
+	hold := int(previewHold / previewInterval)
+	last := int(time.Second / previewInterval)
+	logErr, fatal, slow := drawn, drawn, drawn
+	logErr.logErr, fatal.fatal, slow.delay = true, true, 10*time.Millisecond
+	twoEngines := drawn
+	twoEngines.others = []int{8}
+
+	cases := []struct {
+		name     string
+		steps    []scriptStep
+		deadline time.Duration
+		code     string
+	}{
+		{"the hold completes after a 249 ms deadline", []scriptStep{drawn}, previewHold - time.Millisecond, ErrCodeNotReady},
+		{"the hold completes at a 250 ms deadline", []scriptStep{drawn}, previewHold, ErrCodeExpectMissing},
+		{"the deciding reads end past the deadline", append(repeat(drawn, hold), slow, drawn), previewHold + 5*time.Millisecond, ErrCodeNotReady},
+		{"every log read fails", []scriptStep{logErr}, time.Second, ErrCodeNotReady},
+		{"the deciding log read fails once", append(repeat(drawn, hold+1), logErr, drawn), time.Second, ErrCodeExpectMissing},
+		{"the read at the deadline fails", append(repeat(drawn, last+1), logErr), time.Second, ErrCodeNotReady},
+		{"a second engine is listed", []scriptStep{drawn, twoEngines}, time.Second, ErrCodeNotReady},
+		{"a fatal line at the deadline", append(repeat(drawn, last+1), fatal), time.Second, ErrCodeCrashed},
+		{"clean reads for 1 s", []scriptStep{drawn}, time.Second, ErrCodeExpectMissing},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			r := runSamplerFor(c.steps, &bye, c.deadline)
+			if r.fail == nil || r.fail.resp.Code != c.code || r.fail.stage != "ready" || r.fail.signals == nil {
+				t.Fatalf("samples %d, fail %+v", r.samples, r.fail)
+			}
+			want := http.StatusGatewayTimeout
+			if c.code == ErrCodeCrashed {
+				want = http.StatusBadGateway
+			}
+			if r.fail.status != want {
+				t.Errorf("status %d, want %d", r.fail.status, want)
+			}
+		})
+	}
 }
 
 func TestPreviewHeadIsARead(t *testing.T) {

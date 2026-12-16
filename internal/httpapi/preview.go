@@ -1204,9 +1204,12 @@ func sampleReadiness(ctx context.Context, p previewProbe, o sampleOpts) sampleRe
 	res := sampleResult{firstShown: -1, firstDrawn: -1, settled: -1, expectAt: -1}
 	began := o.now()
 	// holdAt and autoAt are when the first sample of the current run of
-	// passes, and of passes but for expect, completed.
+	// passes, and of passes but for expect, completed. autoProved is set
+	// when a run of the second kind held for 250 ms inside the deadline,
+	// with one engine and a clean log on its deciding sample, and cleared
+	// when that run ends: only then may a deadline blame the text.
 	var holdAt, autoAt, fatalAt time.Time
-	holding, autoHolding, passed := false, false, false
+	holding, autoHolding, autoProved, passed := false, false, false, false
 	lastDraws := 0
 	var last PreviewSignals
 	// Engine reads outlive a canceled run: the checkpoint ends it, and a
@@ -1225,7 +1228,7 @@ func sampleReadiness(ctx context.Context, p previewProbe, o sampleOpts) sampleRe
 		}
 		// logged is the deciding log read: a completing sample settles only
 		// on one that succeeded and found no FATAL EXCEPTION.
-		logged := false
+		logged, autoDeciding := false, false
 		pass := func() bool {
 			fatalLogged := func() bool {
 				fatalAt = now
@@ -1246,6 +1249,9 @@ func sampleReadiness(ctx context.Context, p previewProbe, o sampleOpts) sampleRe
 				return false
 			}
 			completing := holding && now.Sub(holdAt) >= previewHold
+			// autoDeciding is the sample that would prove the rule but for
+			// a missing expect. Without expect, completing covers it.
+			autoDeciding = o.expect != nil && !autoProved && autoHolding && now.Sub(autoAt) >= previewHold
 			switch {
 			case res.pid == 0:
 				pids, err := p.EnginePIDs()
@@ -1253,7 +1259,7 @@ func sampleReadiness(ctx context.Context, p previewProbe, o sampleOpts) sampleRe
 					return false
 				}
 				res.pid = pids[0]
-			case completing || !p.pidAlive(res.pid):
+			case completing || autoDeciding || !p.pidAlive(res.pid):
 				pids, err := p.EnginePIDs()
 				if err == nil && !slices.Contains(pids, res.pid) {
 					res.fail = failAt(http.StatusBadGateway, "ready", ErrCodeEngineExited, "the engine exited")
@@ -1280,7 +1286,9 @@ func sampleReadiness(ctx context.Context, p previewProbe, o sampleOpts) sampleRe
 				*sig.Text = treeHas(ui.Root, *o.expect)
 			}
 			ok := sig.Drawn && sig.Tree && (sig.Text == nil || *sig.Text)
-			if ok && completing && fatalLogged() {
+			// autoDeciding makes the same log read as completing, once per
+			// sample; a fatal line ends the run as crashed either way.
+			if (ok && completing || sig.Drawn && sig.Tree && autoDeciding) && fatalLogged() {
 				return false
 			}
 			return ok
@@ -1305,9 +1313,14 @@ func sampleReadiness(ctx context.Context, p previewProbe, o sampleOpts) sampleRe
 		}
 		switch auto := sig.Engine && sig.Answers && sig.Drawn && sig.Tree; {
 		case auto && !autoHolding:
-			autoHolding, autoAt = true, done
+			autoHolding, autoAt, autoProved = true, done, false
 		case !auto:
-			autoHolding = false
+			autoHolding, autoProved = false, false
+		case autoDeciding && logged && since <= o.deadline:
+			// Like the settling case below: the sample began a full hold
+			// after autoAt, its scan listed this run's engine alone, its
+			// log read was clean and its reads ended inside the deadline.
+			autoProved = true
 		}
 		switch {
 		case pass && holding && now.Sub(holdAt) >= previewHold:
@@ -1331,7 +1344,8 @@ func sampleReadiness(ctx context.Context, p previewProbe, o sampleOpts) sampleRe
 				code, msg = ErrCodeCrashed, "the app logged a FATAL EXCEPTION"
 				res.fail = failAt(http.StatusBadGateway, "ready", code, msg)
 			} else {
-				if last.Text != nil && !*last.Text && autoHolding && done.Sub(autoAt) >= previewHold {
+				// An unreadable log here is not a clean one.
+				if err == nil && autoProved && last.Text != nil && !*last.Text {
 					code, msg = ErrCodeExpectMissing, "the app rendered, but its tree never held the expected text"
 				}
 				res.fail = failAt(http.StatusGatewayTimeout, "ready", code, msg)
