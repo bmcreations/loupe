@@ -188,6 +188,10 @@ type Manager struct {
 	// lifeGens counts each target's lifeBegin calls, so a preview can tell
 	// that a shutdown began and ended while it was not looking.
 	lifeGens map[string]uint64
+	// opening holds an apksim target's session open in flight, closed once
+	// it is published or failed. An apksim engine serves one video stream,
+	// and a second open closes the first one's encoder.
+	opening map[string]chan struct{}
 	// gone is when Unregister forgot each target. A listing or scan that began
 	// before then still names the device, and must not register it again.
 	gone map[string]time.Time
@@ -262,6 +266,7 @@ func NewManager(opts target.Options) *Manager {
 		shutAt:         make(map[string]endedAt),
 		lifeBusy:       make(map[string]bool),
 		lifeGens:       make(map[string]uint64),
+		opening:        make(map[string]chan struct{}),
 		gone:           make(map[string]time.Time),
 		goneWhy:        make(map[string]string),
 		overlays:       newOverlayStore(),
@@ -1341,6 +1346,26 @@ func (m *Manager) Acquire(ctx context.Context, targetID string) (*session.Sessio
 	_, isPeer := t.(*target.PeerTarget)
 	if isPeer {
 		adaptive = false
+	}
+	if !isPeer && strings.HasPrefix(targetID, apksim.Prefix) {
+		// Wait out an open already under way, then take what it published.
+		if ch, ok := m.opening[targetID]; ok {
+			m.mu.Unlock()
+			select {
+			case <-ch:
+				return m.Acquire(ctx, targetID)
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		ch := make(chan struct{})
+		m.opening[targetID] = ch
+		defer func() {
+			m.mu.Lock()
+			delete(m.opening, targetID)
+			m.mu.Unlock()
+			close(ch)
+		}()
 	}
 	m.mu.Unlock()
 	began := time.Now()
