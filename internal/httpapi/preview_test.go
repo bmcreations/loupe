@@ -977,3 +977,33 @@ func TestPreviewSameTicketRetryLeavesTheRunAlone(t *testing.T) {
 		t.Errorf("first after a newer start = %d %+v after %v", w.Code, fl, time.Since(began))
 	}
 }
+
+// TestPreviewDuringTheEngineScan issues a newer ticket, or takes a claim,
+// while the run reads the process table. The run must not go on to stop or
+// boot the simulator.
+func TestPreviewDuringTheEngineScan(t *testing.T) {
+	cases := []struct {
+		name, code string
+		act        func(t *testing.T, s *Server)
+	}{
+		{"newer ticket", ErrCodeSuperseded, func(t *testing.T, s *Server) { startPreview(t, s, previewID) }},
+		{"claim", ErrCodeClaimed, func(_ *testing.T, s *Server) { s.claims.take(previewID, "codex", "other", "") }},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			s, f := newPreviewServer(t, nil)
+			s.claims = newClaimBook(nil)
+			f.set(func(f *previewFake) { f.onPIDs = func() { c.act(t, s) } })
+			w := postPreview(s, startPreview(t, s, previewID).Ticket, "build-a", "")
+			if fl := decodeFail(t, w); w.Code != http.StatusConflict || fl.Code != c.code {
+				t.Errorf("= %d %s; want 409 %s", w.Code, w.Body.String(), c.code)
+			}
+			if f.stops.Load() != 0 || f.boots.Load() != 0 {
+				t.Errorf("stops %d boots %d after the scan lost the run", f.stops.Load(), f.boots.Load())
+			}
+			if guardArmed(t, s) || s.previews.preparing(previewID) {
+				t.Error("the guard or the flag outlived the run")
+			}
+		})
+	}
+}

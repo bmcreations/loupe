@@ -454,15 +454,31 @@ func (run *previewRun) check(stage string) *previewFail {
 	if f := run.s.previews.step; f != nil {
 		f(run.id, stage)
 	}
-	p := &run.s.previews
-	p.mu.Lock()
-	st := run.ownStateLocked()
-	gone, newest := st == nil, st != nil && st.start == run.start
-	p.mu.Unlock()
-	return run.checkWith(stage, gone, newest)
+	return run.verify(stage)
 }
 
-func (run *previewRun) checkWith(stage string, gone, newest bool) *previewFail {
+// verify is check without the test hook. Arbitration can wait out a human
+// hold, so the ticket is read after it.
+func (run *previewRun) verify(stage string) *previewFail {
+	if f := run.admit(stage); f != nil {
+		return f
+	}
+	if f := run.current(stage); f != nil {
+		return f
+	}
+	return run.follow(stage)
+}
+
+// current fails a run that a newer ticket, a delete or its own caller ended.
+func (run *previewRun) current(stage string) *previewFail {
+	p := &run.s.previews
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	st := run.ownStateLocked()
+	return run.currentWith(stage, st == nil, st != nil && st.start == run.start)
+}
+
+func (run *previewRun) currentWith(stage string, gone, newest bool) *previewFail {
 	switch {
 	case gone:
 		return failAt(http.StatusConflict, stage, ErrCodeShutdown, run.id+" was deleted")
@@ -471,14 +487,33 @@ func (run *previewRun) checkWith(stage string, gone, newest bool) *previewFail {
 	case run.ctx.Err() != nil:
 		return failAt(499, stage, ErrCodeCanceled, "the request was canceled")
 	}
+	return nil
+}
+
+func (run *previewRun) admit(stage string) *previewFail {
 	if refused := run.s.mayAct(run.r, run.id, "preview", run.c); refused != nil {
 		return &previewFail{status: http.StatusConflict, stage: stage, resp: *refused}
 	}
+	return nil
+}
+
+func (run *previewRun) follow(stage string) *previewFail {
 	// seq is 0 between the run's own stop and its boot.
 	if run.follows && (run.seq != 0 && run.host.BootSeq() != run.seq || run.s.stopInFlight(run.id)) {
 		return failAt(http.StatusConflict, stage, ErrCodeShutdown, run.id+" was shut down or restarted by someone else")
 	}
 	return nil
+}
+
+// checkWith is verify for a caller that holds the state lock.
+func (run *previewRun) checkWith(stage string, gone, newest bool) *previewFail {
+	if f := run.currentWith(stage, gone, newest); f != nil {
+		return f
+	}
+	if f := run.admit(stage); f != nil {
+		return f
+	}
+	return run.follow(stage)
 }
 
 // previewPost is POST /api/preview?target=&ticket=. See docs/agent-api.md.
@@ -626,7 +661,11 @@ func (s *Server) previewPost(w http.ResponseWriter, r *http.Request) {
 	// it stops below, or the one the record named that has since exited
 	// (the app went Back, crashed or hit an ANR). A record with no engine,
 	// such as the first build on a prewarmed simulator, leaves it false.
-	restarted := s.previewPrepare(run) != 0
+	prev, fail := s.previewPrepare(run)
+	if fail != nil {
+		return
+	}
+	restarted := prev != 0
 	if s.stopInFlight(id) {
 		fail = failAt(http.StatusConflict, "stop", ErrCodeShutdown, id+" is being shut down or deleted by someone else")
 		return
@@ -636,9 +675,18 @@ func (s *Server) previewPost(w http.ResponseWriter, r *http.Request) {
 		fail = failAt(http.StatusBadGateway, "stop", "", "reading the process table: "+err.Error())
 		return
 	}
+	// The scan can outlast a newer ticket, a claim or a hold.
+	if fail = run.verify("stop"); fail != nil {
+		return
+	}
 	if len(pids) > 0 {
 		if !s.lifeBegin(id) {
 			fail = failAt(http.StatusConflict, "stop", ErrCodeShutdown, id+" is being shut down or deleted by someone else")
+			return
+		}
+		// A ticket issued from here on comes after this stop.
+		if fail = run.current("stop"); fail != nil {
+			s.lifeEnd(id)
 			return
 		}
 		at := time.Now()
@@ -831,14 +879,15 @@ func (s *Server) previewReuse(run *previewRun, insp target.Inspector) (*PreviewR
 
 // previewPrepare is step 4: the record becomes preparing and the reopen
 // guard is armed, ending the viewers' sessions with reason preview. It
-// returns the engine pid the record held before, 0 for none.
-func (s *Server) previewPrepare(run *previewRun) int {
+// returns the engine pid the record held before, 0 for none, or the failure
+// of a run a newer ticket, a delete or its caller ended first.
+func (s *Server) previewPrepare(run *previewRun) (int, *previewFail) {
 	p := &s.previews
 	p.mu.Lock()
 	st := run.ownStateLocked()
-	if st == nil {
+	if f := run.currentWith("stop", st == nil, st != nil && st.start == run.start); f != nil {
 		p.mu.Unlock()
-		return 0
+		return 0, f
 	}
 	prev := st.rec.pid
 	st.preparing = true
@@ -864,7 +913,7 @@ func (s *Server) previewPrepare(run *previewRun) int {
 		s.mgr.ClearEnded(run.id, armed)
 	}
 	p.mu.Unlock()
-	return prev
+	return prev, nil
 }
 
 // previewPublish is step 7: under the state lock, the checkpoint, then the
