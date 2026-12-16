@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -886,7 +887,7 @@ func (s *Server) previewStage(w http.ResponseWriter, r *http.Request, run *previ
 		}
 		return dir, nil, failAt(http.StatusInternalServerError, "stage", "", err.Error())
 	}
-	pkg, pkgErr := s.installedPackage(run.ctx, r, apks)
+	pkg, pkgErr := s.previewPackage(run.ctx, r, apks)
 	if pkgErr != "" || pkg == "" {
 		// aapt2 killed by the cancel is no fault of the APK.
 		if f := run.classify("stage", nil); f != nil {
@@ -896,6 +897,30 @@ func (s *Server) previewStage(w http.ResponseWriter, r *http.Request, run *previ
 	}
 	run.pkg = pkg
 	return dir, apks, nil
+}
+
+// previewPackage is the package every part of the build names. ?package=
+// stands in only when there is no aapt2 to read it; with aapt2, a part it
+// cannot read fails the run, and ?package= must match.
+func (s *Server) previewPackage(ctx context.Context, r *http.Request, apks []string) (string, string) {
+	if s.aapt2 == "" {
+		return s.installedPackage(ctx, r, apks)
+	}
+	var pkg string
+	for _, apk := range apks {
+		name, err := android.APKPackage(ctx, s.aapt2, apk)
+		switch {
+		case err != nil:
+			return "", filepath.Base(apk) + ": " + err.Error()
+		case pkg != "" && name != pkg:
+			return "", fmt.Sprintf("%s names %s, not %s", filepath.Base(apk), name, pkg)
+		}
+		pkg = name
+	}
+	if asked := r.URL.Query().Get("package"); asked != "" && asked != pkg {
+		return "", fmt.Sprintf("?package=%s does not match the APK's %s", asked, pkg)
+	}
+	return pkg, ""
 }
 
 // previewHash is the build's identity: the APK's SHA-256, or for a base and

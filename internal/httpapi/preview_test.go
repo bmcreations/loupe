@@ -1030,6 +1030,62 @@ func TestPreviewHeadIsARead(t *testing.T) {
 	}
 }
 
+// postPreviewParts posts one APK part per content, the first as the base,
+// with ?package=com.example.app.
+func postPreviewParts(s *Server, ticket string, parts ...string) *httptest.ResponseRecorder {
+	var b strings.Builder
+	mw := multipart.NewWriter(&b)
+	for i, part := range parts {
+		fw, _ := mw.CreateFormFile("apk", fmt.Sprintf("part%d.apk", i))
+		io.WriteString(fw, apk+part)
+	}
+	mw.Close()
+	r := httptest.NewRequest(http.MethodPost, "/api/preview?target="+previewID+"&package=com.example.app&ticket="+ticket, strings.NewReader(b.String()))
+	r.Header.Set("Content-Type", mw.FormDataContentType())
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, r)
+	return w
+}
+
+// TestPreviewPackageFromEveryPart has aapt2 refuse one part. ?package= stands
+// in only when aapt2 is missing, so the run fails before it touches the
+// prepared build.
+func TestPreviewPackageFromEveryPart(t *testing.T) {
+	aapt2 := filepath.Join(t.TempDir(), "aapt2")
+	script := "#!/bin/sh\nif grep -q truncated \"$3\"; then echo 'not a zip' >&2; exit 1; fi\n" +
+		"if grep -q other \"$3\"; then echo com.example.other; exit 0; fi\necho com.example.app\n"
+	if err := os.WriteFile(aapt2, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name  string
+		parts []string
+	}{
+		{"a truncated APK with package=", []string{"truncated"}},
+		{"a truncated split", []string{"base-2", "split-truncated"}},
+		{"a split of another package", []string{"base-2", "split-other"}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			s, f := newPreviewServer(t, nil)
+			s.SetAAPT2(aapt2)
+			if w := postPreview(s, startPreview(t, s, previewID).Ticket, "apk-1", ""); w.Code != http.StatusOK {
+				t.Fatalf("prepare: %d %s", w.Code, w.Body)
+			}
+			stops, installs := f.stops.Load(), f.installs.Load()
+			w := postPreviewParts(s, startPreview(t, s, previewID).Ticket, c.parts...)
+			var fl PreviewFailed
+			json.Unmarshal(w.Body.Bytes(), &fl)
+			if w.Code != http.StatusUnprocessableEntity || fl.Stage != "stage" {
+				t.Errorf("= %d %s", w.Code, w.Body)
+			}
+			if st := previewStatusOf(t, s, ""); st.State != "ready" || f.stops.Load() != stops || f.installs.Load() != installs {
+				t.Errorf("record %q, stops %d -> %d, installs %d -> %d", st.State, stops, f.stops.Load(), installs, f.installs.Load())
+			}
+		})
+	}
+}
+
 // postPreviewRaw posts apk under query, with no package= added.
 func postPreviewRaw(s *Server, query, apk string) *httptest.ResponseRecorder {
 	body, ct := previewBody(apk)

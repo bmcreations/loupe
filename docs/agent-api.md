@@ -1266,8 +1266,10 @@ target, from before a server restart or never issued answers 409
 ### `POST /api/preview`
 
 The body is what `/api/install` takes: one APK, or a multipart base and its
-splits. An `.aab` answers 400. `allowTest=1`, `downgrade=1` and `package=`
-work as they do there.
+splits. An `.aab` answers 400. `allowTest=1` and `downgrade=1` work as they
+do there. The package is read from every part with aapt2, and all parts must
+name the same one; `package=` must match it. Only without aapt2 does
+`package=` stand in for the read.
 
 | Param | Effect |
 |---|---|
