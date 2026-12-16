@@ -814,12 +814,20 @@ func (s *Server) previewPost(w http.ResponseWriter, r *http.Request) {
 	icancel()
 	run.took.Install = time.Since(at).Milliseconds()
 	if err != nil {
-		if fail = run.classify("install", err); fail == nil {
-			if refused, ok := target.IsInstallRefused(err); ok {
-				fail = failAt(http.StatusUnprocessableEntity, "install", refused.Code, cmpOr(refused.Reason, cmpOr(refused.Output, err.Error())))
-			} else {
-				fail = failAt(http.StatusBadGateway, "install", "", err.Error())
-			}
+		fail = run.classify("install", err)
+		refused, isRefused := target.IsInstallRefused(err)
+		switch {
+		case fail != nil:
+		// A shutdown that began during the install is what ended it. On apksim
+		// adb then reports a refusal, INSTALL_FAILED_INTERNAL_ERROR "droidsim
+		// install exit -15". An engine that left on its own moves neither of
+		// these, so it keeps the package manager's code.
+		case s.mgr.lifeGen(id) != run.gen || s.stopInFlight(id):
+			fail = failAt(http.StatusConflict, "install", ErrCodeShutdown, id+" was shut down while installing: "+err.Error())
+		case isRefused:
+			fail = failAt(http.StatusUnprocessableEntity, "install", refused.Code, cmpOr(refused.Reason, cmpOr(refused.Output, err.Error())))
+		default:
+			fail = failAt(http.StatusBadGateway, "install", "", err.Error())
 		}
 		return
 	}

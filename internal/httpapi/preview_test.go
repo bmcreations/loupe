@@ -1364,6 +1364,160 @@ func TestPreviewShutdownDuringTheBoot(t *testing.T) {
 	})
 }
 
+// holdInstall makes Install signal entered, wait for release and then fail as
+// apksim's install did when a shutdown killed it (starts 3 and 5 of the
+// shutdown-live check), whatever its context.
+func holdInstall(f *previewFake) (entered, release chan struct{}) {
+	entered, release = make(chan struct{}), make(chan struct{})
+	f.set(func(f *previewFake) {
+		f.onInstall = func(context.Context) error {
+			close(entered)
+			select {
+			case <-release:
+			case <-time.After(3 * time.Second):
+			}
+			return &target.InstallError{Code: "INSTALL_FAILED_INTERNAL_ERROR", Reason: "droidsim install exit -15"}
+		}
+	})
+	return entered, release
+}
+
+// TestPreviewShutdownDuringTheInstall shuts the target down through the
+// route while the run's Install waits, then lets Install fail as apksim's
+// does when its engine is killed. The run answers 409 shutdown at stage
+// install, with or without an engine of its own to stop first, and also
+// when the installer fails before the shutdown has returned. It takes no
+// step after it, and the shutdown's guard stays armed. The controls: an
+// engine that exits on its own still answers the package manager's code,
+// and a newer ticket or the client going away still names the failure.
+func TestPreviewShutdownDuringTheInstall(t *testing.T) {
+	shutdown := func(s *Server) *httptest.ResponseRecorder {
+		return doRecord(s, http.MethodPost, "/api/devices/shutdown?target="+previewID, nil)
+	}
+	installing := func(t *testing.T, entered chan struct{}) {
+		t.Helper()
+		select {
+		case <-entered:
+		case <-time.After(3 * time.Second):
+			t.Fatal("the run never installed")
+		}
+	}
+	for _, c := range []struct {
+		name string
+		pid  int
+		// stopping makes the installer fail while the shutdown's Stop waits.
+		stopping bool
+	}{
+		{"engine 0", 0, false},
+		{"engine 900", 900, false},
+		{"shutdown still stopping", 900, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			s, f := newPreviewServer(t, nil)
+			f.set(func(f *previewFake) { f.pid = c.pid })
+			entered, release := holdInstall(f)
+			ticket := startPreview(t, s, previewID).Ticket
+			done := make(chan *httptest.ResponseRecorder, 1)
+			go func() { done <- postPreview(s, ticket, "build-a", "") }()
+			installing(t, entered)
+			boots, stops, gen := f.boots.Load(), f.stops.Load(), s.mgr.lifeGen(previewID)
+			var shut, w *httptest.ResponseRecorder
+			if c.stopping {
+				f.lifeTarget.entered, f.lifeTarget.holdStop = make(chan struct{}), make(chan struct{})
+				shutDone := make(chan struct{})
+				go func() { shut = shutdown(s); close(shutDone) }()
+				<-f.lifeTarget.entered
+				close(release)
+				w = <-done
+				if !guardArmed(t, s) {
+					t.Error("the run lifted the guard while the shutdown was stopping")
+				}
+				close(f.lifeTarget.holdStop)
+				<-shutDone
+			} else {
+				shut = shutdown(s)
+				close(release)
+				w = <-done
+			}
+			if shut.Code != http.StatusOK || s.mgr.lifeGen(previewID) != gen+1 {
+				t.Fatalf("shutdown = %d %s, lifeGen %d after %d", shut.Code, shut.Body.String(), s.mgr.lifeGen(previewID), gen)
+			}
+			if fl := decodeFail(t, w); w.Code != http.StatusConflict || fl.Code != ErrCodeShutdown || fl.Stage != "install" {
+				t.Errorf("run = %d %s; want 409 shutdown at stage install", w.Code, w.Body.String())
+			}
+			if st := previewStatusOf(t, s, ""); st.State != "failed" || st.Stage != "install" || st.Code != ErrCodeShutdown {
+				t.Errorf("record = %+v; want failed at install with code shutdown", st)
+			}
+			if f.boots.Load() != boots || f.stops.Load() != stops+1 || f.installs.Load() != 1 || f.launches.Load() != 0 {
+				t.Errorf("boots %d (was %d) stops %d (was %d) installs %d launches %d; want only the shutdown's stop after the install",
+					f.boots.Load(), boots, f.stops.Load(), stops, f.installs.Load(), f.launches.Load())
+			}
+			if !guardArmed(t, s) {
+				t.Error("the run lifted the guard the shutdown armed")
+			}
+		})
+	}
+	t.Run("simulator exited alone", func(t *testing.T) {
+		s, f := newPreviewServer(t, nil)
+		entered, release := holdInstall(f)
+		done := make(chan *httptest.ResponseRecorder, 1)
+		go func() { done <- postPreview(s, startPreview(t, s, previewID).Ticket, "build-a", "") }()
+		installing(t, entered)
+		// The engine leaves with no shutdown: no run, so no boot sequence.
+		f.set(func(f *previewFake) { f.up, f.pid, f.seq = false, 0, 0 })
+		close(release)
+		w := <-done
+		if fl := decodeFail(t, w); w.Code != http.StatusUnprocessableEntity || fl.Code != "INSTALL_FAILED_INTERNAL_ERROR" || fl.Stage != "install" {
+			t.Errorf("run = %d %s; want 422 with the package manager's code", w.Code, w.Body.String())
+		}
+		if st := previewStatusOf(t, s, ""); st.State != "failed" || st.Stage != "install" || st.Code != "INSTALL_FAILED_INTERNAL_ERROR" {
+			t.Errorf("record = %+v; want failed at install with the package manager's code", st)
+		}
+	})
+	t.Run("newer ticket first", func(t *testing.T) {
+		s, f := newPreviewServer(t, nil)
+		entered, release := holdInstall(f)
+		done := make(chan *httptest.ResponseRecorder, 1)
+		go func() { done <- postPreview(s, startPreview(t, s, previewID).Ticket, "build-a", "") }()
+		installing(t, entered)
+		startPreview(t, s, previewID)
+		if shut := shutdown(s); shut.Code != http.StatusOK {
+			t.Fatalf("shutdown = %d %s", shut.Code, shut.Body.String())
+		}
+		close(release)
+		if w := <-done; decodeFail(t, w).Code != ErrCodeSuperseded || w.Code != http.StatusConflict {
+			t.Errorf("run = %d %s; want 409 superseded", w.Code, w.Body.String())
+		}
+	})
+	t.Run("client gone first", func(t *testing.T) {
+		s, f := newPreviewServer(t, nil)
+		entered, release := holdInstall(f)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		body, ct := previewBody("build-a")
+		r := httptest.NewRequest(http.MethodPost, "/api/preview?target="+previewID+"&package=com.example.app&ticket="+startPreview(t, s, previewID).Ticket, body).WithContext(ctx)
+		r.Header.Set("Content-Type", ct)
+		done := make(chan *httptest.ResponseRecorder, 1)
+		go func() {
+			w := httptest.NewRecorder()
+			s.Handler().ServeHTTP(w, r)
+			done <- w
+		}()
+		installing(t, entered)
+		cancel()
+		if shut := shutdown(s); shut.Code != http.StatusOK {
+			t.Fatalf("shutdown = %d %s", shut.Code, shut.Body.String())
+		}
+		close(release)
+		if w := <-done; decodeFail(t, w).Code != ErrCodeCanceled {
+			t.Errorf("run = %d %s; want canceled", w.Code, w.Body.String())
+		}
+		if st := previewStatusOf(t, s, ""); st.State != "failed" || st.Code != ErrCodeCanceled {
+			t.Errorf("record = %+v; want failed with code canceled", st)
+		}
+	})
+}
+
 // TestPreviewLeavesAShutdownsGuard starts the run while a shutdown is still
 // running. The run fails, and the guard that shutdown armed is still there.
 func TestPreviewLeavesAShutdownsGuard(t *testing.T) {
