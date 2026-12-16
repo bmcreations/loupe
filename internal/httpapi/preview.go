@@ -787,7 +787,13 @@ func (s *Server) previewPost(w http.ResponseWriter, r *http.Request) {
 	bcancel()
 	run.took.Boot = time.Since(at).Milliseconds()
 	if err != nil {
-		if fail = run.classify("boot", err); fail == nil {
+		fail = run.classify("boot", err)
+		switch {
+		case fail != nil:
+		// A shutdown that began during the boot is what ended it.
+		case s.mgr.lifeGen(id) != run.gen || s.stopInFlight(id):
+			fail = failAt(http.StatusConflict, "boot", ErrCodeShutdown, id+" was shut down while booting: "+err.Error())
+		default:
 			fail = failAt(http.StatusBadGateway, "boot", "", "booting: "+err.Error())
 		}
 		return

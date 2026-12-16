@@ -1292,6 +1292,78 @@ func TestPreviewAfterAPersonsShutdown(t *testing.T) {
 	}
 }
 
+// TestPreviewShutdownDuringTheBoot shuts the target down while the run's Boot
+// waits, then lets Boot fail as apksim's does when its engine is stopped. The
+// run answers 409 shutdown at stage boot, with or without an engine of its
+// own to stop first, and takes no step after it. A boot that fails with no
+// shutdown still answers 502 with no code.
+func TestPreviewShutdownDuringTheBoot(t *testing.T) {
+	for _, pid := range []int{0, 900} {
+		t.Run(fmt.Sprintf("engine %d", pid), func(t *testing.T) {
+			s, f := newPreviewServer(t, nil)
+			entered, shutDone := make(chan struct{}), make(chan struct{})
+			f.set(func(f *previewFake) {
+				f.pid = pid
+				f.onBoot = func(ctx context.Context) error {
+					// The engine is starting, so the shutdown route takes it.
+					f.mu.Lock()
+					f.up = true
+					f.mu.Unlock()
+					close(entered)
+					select {
+					case <-shutDone:
+						return errors.New("apksim " + previewID + ": stopped while booting")
+					case <-ctx.Done():
+						return ctx.Err()
+					case <-time.After(3 * time.Second):
+						return errors.New("the shutdown never came")
+					}
+				}
+			})
+			ticket := startPreview(t, s, previewID).Ticket
+			done := make(chan *httptest.ResponseRecorder, 1)
+			go func() { done <- postPreview(s, ticket, "build-a", "") }()
+			select {
+			case <-entered:
+			case <-time.After(3 * time.Second):
+				t.Fatal("the run never booted")
+			}
+			gen := s.mgr.lifeGen(previewID)
+			shut := doRecord(s, http.MethodPost, "/api/devices/shutdown?target="+previewID, nil)
+			close(shutDone)
+			w := <-done
+			if shut.Code != http.StatusOK || s.mgr.lifeGen(previewID) != gen+1 {
+				t.Fatalf("shutdown = %d %s, lifeGen %d after %d", shut.Code, shut.Body.String(), s.mgr.lifeGen(previewID), gen)
+			}
+			if fl := decodeFail(t, w); w.Code != http.StatusConflict || fl.Code != ErrCodeShutdown || fl.Stage != "boot" {
+				t.Errorf("run = %d %s; want 409 shutdown at stage boot", w.Code, w.Body.String())
+			}
+			if st := previewStatusOf(t, s, ""); st.State != "failed" || st.Stage != "boot" || st.Code != ErrCodeShutdown {
+				t.Errorf("record = %+v; want failed at boot with code shutdown", st)
+			}
+			if f.boots.Load() != 1 || f.installs.Load() != 0 || f.launches.Load() != 0 {
+				t.Errorf("boots %d installs %d launches %d; want the one boot and nothing after", f.boots.Load(), f.installs.Load(), f.launches.Load())
+			}
+			if !guardArmed(t, s) {
+				t.Error("the run lifted the guard the shutdown armed")
+			}
+		})
+	}
+	t.Run("boot error alone", func(t *testing.T) {
+		s, f := newPreviewServer(t, nil)
+		f.set(func(f *previewFake) {
+			f.onBoot = func(context.Context) error { return errors.New("the system image is still downloading") }
+		})
+		w := postPreview(s, startPreview(t, s, previewID).Ticket, "build-a", "")
+		if fl := decodeFail(t, w); w.Code != http.StatusBadGateway || fl.Code != "" || fl.Stage != "boot" {
+			t.Errorf("run = %d %s; want 502 at stage boot with no code", w.Code, w.Body.String())
+		}
+		if st := previewStatusOf(t, s, ""); st.State != "failed" || st.Stage != "boot" || st.Code != "" {
+			t.Errorf("record = %+v; want failed at boot with no code", st)
+		}
+	})
+}
+
 // TestPreviewLeavesAShutdownsGuard starts the run while a shutdown is still
 // running. The run fails, and the guard that shutdown armed is still there.
 func TestPreviewLeavesAShutdownsGuard(t *testing.T) {
