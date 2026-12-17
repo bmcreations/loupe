@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/hero.svg" alt="loupe: your Android devices, emulators and iOS simulators, live in any browser, shared with your agents" width="100%">
+  <img src="assets/hero.svg" alt="Loupe. Give your coding agent a fleet of phones. Watch live in your browser. Tap to take over." width="100%">
 </p>
 
 <p align="center">
@@ -11,13 +11,16 @@
   <img src="https://img.shields.io/badge/license-Apache%202.0-blue?style=flat-square" alt="Apache 2.0 license">
 </p>
 
-<p align="center">
-  <b>The device on your desk, in your hand.</b><br>
-  Stream Android devices, emulators and iOS simulators from your Mac to any browser at 60 fps, with live touch.<br>
-  Agents drive it through a CLI, MCP or HTTP. In the browser you see each tap coming, and your touch takes over.
-</p>
+## The mobile device layer for AI agents
 
----
+Loupe lets your coding agent test Android and iOS apps in parallel on real
+devices, emulators and simulators. It runs on your Mac. Your agent can
+install builds, tap buttons by name, read the UI tree and check for crashes
+through [MCP](docs/mcp.md), the [CLI](docs/cli.md) or [HTTP](docs/agent-api.md).
+
+Open any device in your browser to see where the agent is about to tap.
+Touch the screen to take over, [flag a bug](docs/flags.md) for the agent
+or [share a device](docs/cli.md#share-one-device) with a teammate.
 
 ## Quick start
 
@@ -27,18 +30,26 @@ brew services start loupe
 open "http://localhost:18456/?token=$(cat ~/Library/Caches/loupe/token)"
 ```
 
-The picker lists every Android device on adb and every AVD you have
-installed, booted or not. Open one to stream it. iOS simulators need
-simcap, built with your own Xcode:
+The picker lists Android devices connected through adb and every installed
+Android Virtual Device (AVD). Open one to stream it. Loupe boots the AVD
+if needed.
+
+To [connect your agent](#drive-it-from-a-shell-or-an-agent), use `loupe mcp`
+as the server command in your MCP client. If you have two Android emulators,
+try this prompt.
+
+> Use Loupe to check both emulators in parallel. Open Settings on each,
+> find the Android version and send me the two screenshots.
+
+For iOS simulators, install simcap. It builds with your copy of Xcode.
 
 ```sh
 brew install --HEAD bmcreations/tap/simcap && brew services restart loupe
 ```
 
-Without a certificate the service answers on loopback only. To reach it from
-your phone, give it TLS:
-[docs/getting-started.md](docs/getting-started.md) walks through it with
-Tailscale, then pairing a phone and connecting an agent.
+For a physical iPhone or iPad, [sign simcap with your development team](docs/ios.md#sign-simcap-with-a-team).
+By default, only your Mac can reach the server. To open Loupe in your
+phone's browser, [set up TLS](docs/getting-started.md#3-open-it-on-your-phone).
 
 ## Work on the same device as your agent
 
