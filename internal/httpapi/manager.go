@@ -35,7 +35,9 @@ var idleGrace = 15 * time.Second
 
 // Manager owns the set of known targets and the sessions running against them.
 type Manager struct {
-	trace *trace.Writer
+	// onUnregister runs after UnregisterAs forgets a target (SetOnUnregister).
+	onUnregister func(id string)
+	trace        *trace.Writer
 
 	mu sync.Mutex
 	// opts is under mu because the settings API replaces it while sessions are
@@ -183,6 +185,13 @@ type Manager struct {
 	// a request or the idle check started it, so a second one answers 409
 	// rather than racing the first.
 	lifeBusy map[string]bool
+	// lifeGens counts each target's lifeBegin calls, so a preview can tell
+	// that a shutdown began and ended while it was not looking.
+	lifeGens map[string]uint64
+	// opening holds an apksim target's session open in flight, closed once
+	// it is published or failed. An apksim engine serves one video stream,
+	// and a second open closes the first one's encoder.
+	opening map[string]chan struct{}
 	// gone is when Unregister forgot each target. A listing or scan that began
 	// before then still names the device, and must not register it again.
 	gone map[string]time.Time
@@ -256,6 +265,8 @@ func NewManager(opts target.Options) *Manager {
 		adbStates:      make(map[string]string),
 		shutAt:         make(map[string]endedAt),
 		lifeBusy:       make(map[string]bool),
+		lifeGens:       make(map[string]uint64),
+		opening:        make(map[string]chan struct{}),
 		gone:           make(map[string]time.Time),
 		goneWhy:        make(map[string]string),
 		overlays:       newOverlayStore(),
@@ -1336,6 +1347,26 @@ func (m *Manager) Acquire(ctx context.Context, targetID string) (*session.Sessio
 	if isPeer {
 		adaptive = false
 	}
+	if !isPeer && strings.HasPrefix(targetID, apksim.Prefix) {
+		// Wait out an open already under way, then take what it published.
+		if ch, ok := m.opening[targetID]; ok {
+			m.mu.Unlock()
+			select {
+			case <-ch:
+				return m.Acquire(ctx, targetID)
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		ch := make(chan struct{})
+		m.opening[targetID] = ch
+		defer func() {
+			m.mu.Lock()
+			delete(m.opening, targetID)
+			m.mu.Unlock()
+			close(ch)
+		}()
+	}
 	m.mu.Unlock()
 	began := time.Now()
 
@@ -1710,13 +1741,22 @@ func (m *Manager) Shutdown() {
 // EndSession tells the viewers of one target's session why it is ending, then
 // closes it. The target stays registered. A target with no session is a no-op.
 //
-// For "shutDown" and "deleted" it arms the reopen guard and returns its token.
+// For "shutDown", "deleted" and "preview" (a new build is being installed)
+// it arms the reopen guard and returns its token.
 // The guard refuses every open until the caller reports the outcome:
 // FinishEnded when the device went down, which starts shutDownGrace, or
 // ClearEnded when it did not. Any other reason returns the zero time.
 func (m *Manager) EndSession(id, reason string) time.Time {
 	m.mu.Lock()
-	id = m.canonical(id)
+	end, armed := m.endSessionLocked(m.canonical(id), reason)
+	m.mu.Unlock()
+	end()
+	return armed
+}
+
+// endSessionLocked is EndSession's part under m.mu. The caller runs end
+// after unlocking.
+func (m *Manager) endSessionLocked(id, reason string) (end func(), armed time.Time) {
 	s, ok := m.sessions[id]
 	if ok {
 		delete(m.sessions, id)
@@ -1725,17 +1765,15 @@ func (m *Manager) EndSession(id, reason string) time.Time {
 		t.Stop()
 		delete(m.reapers, id)
 	}
-	var armed time.Time
-	if reason == "shutDown" || reason == "deleted" {
+	if reason == "shutDown" || reason == "deleted" || reason == "preview" {
 		armed = time.Now()
 		m.shutAt[id] = endedAt{armed: armed, at: armed, reason: reason, pending: true}
 	}
-	m.mu.Unlock()
-
-	if ok {
-		_ = s.End(reason)
-	}
-	return armed
+	return func() {
+		if ok {
+			_ = s.End(reason)
+		}
+	}, armed
 }
 
 // lifeBegin claims the target for one shutdown or delete, and reports false
@@ -1748,7 +1786,33 @@ func (m *Manager) lifeBegin(id string) bool {
 		return false
 	}
 	m.lifeBusy[id] = true
+	m.lifeGens[id]++
 	return true
+}
+
+// lifeGen is how many shutdowns and deletes of the target have begun.
+func (m *Manager) lifeGen(id string) uint64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.lifeGens[m.canonical(id)]
+}
+
+// endPreview is EndSession(id, "preview"), and also returns lifeGen. It
+// arms nothing and reports false while a shutdown or delete is running or
+// its guard is still pending, since that guard is not the preview's to
+// replace.
+func (m *Manager) endPreview(id string) (time.Time, uint64, bool) {
+	m.mu.Lock()
+	id = m.canonical(id)
+	if e, ok := m.shutAt[id]; m.lifeBusy[id] || ok && e.pending && e.reason != "preview" {
+		m.mu.Unlock()
+		return time.Time{}, 0, false
+	}
+	gen := m.lifeGens[id]
+	end, armed := m.endSessionLocked(id, "preview")
+	m.mu.Unlock()
+	end()
+	return armed, gen, true
 }
 
 // lifeInFlight reports whether a shutdown or delete of the target is running.
@@ -1841,6 +1905,20 @@ func (m *Manager) UnregisterAs(id, reason string) {
 	} else {
 		m.goneWhy[id] = reason
 	}
+	forget := m.onUnregister
+	m.mu.Unlock()
+	// Outside m.mu: the hook takes its own lock, and nothing may take one
+	// while holding the manager's.
+	if forget != nil {
+		forget(id)
+	}
+}
+
+// SetOnUnregister sets what runs after a target is forgotten, outside the
+// manager's lock. The server drops the target's preview state with it.
+func (m *Manager) SetOnUnregister(f func(id string)) {
+	m.mu.Lock()
+	m.onUnregister = f
 	m.mu.Unlock()
 }
 

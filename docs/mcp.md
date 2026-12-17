@@ -52,6 +52,7 @@ Any other MCP client takes the same command, `~/.local/bin/loupe mcp`, with
 `long_press`, `swipe`, `scroll`, `type_text`, `key`, `button`, `launch`, `terminate`,
 `app_pid`, `open_url`, `sequence`,
 `logcat`, `crashes`, `crash`, `install`, `uninstall`, `camera`, `pull`, `list_files`, `drop`, `push`, `boot`, `boot_status`,
+`preview_start`, `preview`, `preview_status`,
 `shutdown`, `clipboard`, `settings`, `presets`, `add_media`, `camera_sources`,
 `record_start`, `record_stop`, `record_save`, `recordings`, `record_frames`, `record_delete`,
 `claim`, `release`, `flags`, `flag`, `submit_feedback`, `list_extensions` and `call_extension`, plus
@@ -68,6 +69,14 @@ takes it, and `uninstall`, which takes `package`, are Android only. `boot` takes
 simulator's boot still running; it reads only and claims nothing. Once it says
 `up` on a simulator, `boot` again before driving it (see
 [ios.md](ios.md)).
+
+`preview_start`, `preview` and `preview_status` put a new build on an apksim
+simulator ([agent-api.md](agent-api.md#previews-on-apksim)). Call
+`preview_start` before the build starts; its first text is the ticket. After
+the build succeeds, pass that ticket and the APK paths to `preview`. It
+answers `ready`, or an error holding the whole failure body: stage, code and,
+at stage `ready`, the signals of the last sample. Both claim the target.
+`preview_status` reads the state and claims nothing.
 
 `launch` takes `with` as `/api/input` does
 ([agent-api.md](agent-api.md)): left out, it loads every launch extension

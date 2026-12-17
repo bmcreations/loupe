@@ -56,6 +56,13 @@ test('a view share reads its own device and nothing else', () => {
   assert.equal(shareAllows(view, 'GET', '/api/ui'), true, 'no target');
 });
 
+test('a guest may poll its own target\'s preview, and start none', () => {
+  assert.equal(shareAllows(view, 'GET', '/api/preview?target=sim:A&seq=0&wait=25s'), true);
+  assert.equal(shareAllows(view, 'GET', '/api/preview?target=sim:B'), false, 'another target');
+  assert.equal(shareAllows(view, 'POST', '/api/preview?target=sim:A'), false);
+  assert.equal(shareAllows(view, 'POST', '/api/preview/start?target=sim:A'), false);
+});
+
 test('a view share sends no input', () => {
   assert.equal(shareAllows(view, 'POST', '/api/input?target=sim:A'), false);
   assert.equal(shareAllows(view, 'POST', '/api/sequence?target=sim:A'), false);

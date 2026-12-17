@@ -335,7 +335,11 @@ const (
 // apksimLoadBound after, is a wait and not a failure. ringSeen says an earlier
 // answer in the same wait found this boot's ring: a ring that goes away after
 // that was removed with a stopped engine, which is gone and not a failure.
-func apksimJudge(h Health, p Profile, engineAt, now time.Time, ringSeen bool) (apksimVerdict, string) {
+// alive asks whether the engine still runs, once the load bound has passed
+// with no usable ring: an engine that exited first (an app that crashed at
+// launch) says nothing about the pack, so that is gone too. Nil counts as
+// running.
+func apksimJudge(h Health, p Profile, engineAt, now time.Time, ringSeen bool, alive func() bool) (apksimVerdict, string) {
 	switch h.State {
 	case "frames":
 		if apksimSizeMatches(p, h.Width, h.Height) {
@@ -352,6 +356,10 @@ func apksimJudge(h Health, p Profile, engineAt, now time.Time, ringSeen bool) (a
 		}
 		if engineAt.IsZero() || now.Before(engineAt.Add(apksimLoadBound)) {
 			return apksimWait, ""
+		}
+		// A bad directory is the host's, whatever the engine did.
+		if h.State != "bad_dir" && alive != nil && !alive() {
+			return apksimGone, "the engine exited before it made a ring (" + h.State + ")"
 		}
 		what, state := "no ring", h.State
 		if h.State != "no_ring" {
@@ -427,8 +435,9 @@ func sleepCtx(ctx context.Context, d time.Duration) {
 // because the runtime removed any earlier one first. It then waits for the
 // boot's first frame, however late, and checks its size. It reports whether
 // that frame came and has the profile's size; a failure turns video off for
-// the pack, and so does a failure another check recorded meanwhile.
-func (v *Video) loadCheck(ctx context.Context, dir, packDir string, p Profile, engineAt time.Time) bool {
+// the pack, and so does a failure another check recorded meanwhile. alive is
+// apksimJudge's: whether the engine still runs.
+func (v *Video) loadCheck(ctx context.Context, dir, packDir string, p Profile, engineAt time.Time, alive func() bool) bool {
 	enc, _, _ := v.paths()
 	if enc == "" {
 		return false
@@ -445,7 +454,7 @@ func (v *Video) loadCheck(ctx context.Context, dir, packDir string, p Profile, e
 			log.Printf("apksim: load check on %s: %v", dir, err)
 			return false
 		}
-		verdict, why := apksimJudge(h, p, engineAt, time.Now(), ringSeen)
+		verdict, why := apksimJudge(h, p, engineAt, time.Now(), ringSeen, alive)
 		switch verdict {
 		case apksimFail:
 			v.MarkNoVideo(packDir, why)
@@ -634,6 +643,9 @@ type StreamConfig struct {
 	// up yet. The load bound counts from then. Nil counts as up when Open is
 	// called.
 	EngineUp func() time.Time
+	// EngineAlive reports whether the engine still runs, asked only when the
+	// load bound passes with no ring. Nil counts as running.
+	EngineAlive func() bool
 	// BeforeStart runs once the ring holds a frame, before the stream helper
 	// starts, for the real-frame check. Nil skips it.
 	BeforeStart func(context.Context)
@@ -874,7 +886,7 @@ func (w *apksimFrameWait) step(ctx context.Context) (bool, error) {
 		return false, err
 	}
 	engineAt := w.engineUp()
-	verdict, why := apksimJudge(h, cfg.Profile, engineAt, time.Now(), w.ringSeen)
+	verdict, why := apksimJudge(h, cfg.Profile, engineAt, time.Now(), w.ringSeen, cfg.EngineAlive)
 	switch verdict {
 	case apksimFrame:
 		return true, nil

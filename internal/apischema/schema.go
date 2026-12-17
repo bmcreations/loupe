@@ -127,6 +127,13 @@ var endpoints = []endpoint{
 	{"POST /api/install 422", dirResponse, httpapi.InstallResponse{}},
 	{"DELETE /api/install 200", dirResponse, httpapi.UninstallResponse{}},
 	{"DELETE /api/install 422", dirResponse, httpapi.UninstallResponse{}},
+	{"POST /api/preview/start 200", dirResponse, httpapi.PreviewStartResponse{}},
+	{"POST /api/preview 200", dirResponse, httpapi.PreviewReady{}},
+	// A preview that did not reach ready answers PreviewFailed with the
+	// failing stage's status: 400, 409, 413, 422, 502 or 504. The refusals
+	// before the ticket is checked are a plain ErrorResponse.
+	{"POST /api/preview failed", dirResponse, httpapi.PreviewFailed{}},
+	{"GET /api/preview 200", dirResponse, httpapi.PreviewStatus{}},
 	{"POST /api/media 200", dirResponse, httpapi.MediaResponse{}},
 	{"POST /api/drop 200", dirResponse, httpapi.DropResponse{}},
 	{"POST /api/push 200", dirResponse, httpapi.PushResponse{}},

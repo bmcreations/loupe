@@ -250,6 +250,24 @@ func TestApksimOpenNoRingAfterEngineUpIsBounded(t *testing.T) {
 	}
 }
 
+// An engine that crashed before it made a ring says nothing about the pack:
+// the open ends as not running and video stays on for the next engine.
+func TestApksimOpenNoRingAfterEngineExitedIsNotRunning(t *testing.T) {
+	_, v, cfg := newApksimVideoTest(t)
+	shortLoadBound(t)
+	t.Setenv("LOUPE_APKSIM_FAKE_HEALTH", "no_ring")
+	cfg.EngineAlive = func() bool { return false }
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_, err := v.OpenStream(ctx, cfg, target.Options{})
+	if !errors.Is(err, ErrNotRunning) {
+		t.Fatalf("Open = %v, want ErrNotRunning for an engine that exited", err)
+	}
+	if why := v.NoVideo(cfg.PackDir); why != "" {
+		t.Errorf("an engine that exited turned video off: %q", why)
+	}
+}
+
 func TestApksimOpenNoRingBeforeEngineUpWaits(t *testing.T) {
 	_, v, cfg := newApksimVideoTest(t)
 	shortLoadBound(t)
@@ -558,24 +576,36 @@ func TestApksimLoadCheck(t *testing.T) {
 		health  string
 		noVideo string // a substring, "" for video still on
 		frame   bool   // loadCheck reports a first frame of the right size
+		dead    bool   // the engine no longer runs when the bound passes
 	}{
-		{"frames:1080x2400", "", true},
-		{"frames:1080x1920", "1080x1920", false},
+		{"frames:1080x2400", "", true, false},
+		{"frames:1080x1920", "1080x1920", false, false},
 		// An empty ring is a pass for the load check; the size check still
 		// waits for the first frame, however late it comes.
-		{"no_frames", "", false},
-		{"no_frames,no_frames,frames:1080x2400", "", true},
-		{"no_frames,no_frames,frames:1080x1920", "1080x1920", false},
-		{"producer_gone", "", false},
-		{"no_ring,no_ring,frames:1080x2400", "", true},
-		{"no_ring", "no ring", false},
-		{"bad_dir", "not 0700", false},
+		{"no_frames", "", false, false},
+		{"no_frames,no_frames,frames:1080x2400", "", true, false},
+		{"no_frames,no_frames,frames:1080x1920", "1080x1920", false, false},
+		{"producer_gone", "", false, false},
+		{"no_ring,no_ring,frames:1080x2400", "", true, false},
+		{"no_ring", "no ring", false, false},
+		{"bad_dir", "not 0700", false, false},
 		// A ring that goes away after it was seen means the engine stopped;
 		// that is the run's business, not the pack's.
-		{"no_frames,no_ring", "", false},
-		{"no_frames,bad_ring", "", false},
+		{"no_frames,no_ring", "", false, false},
+		{"no_frames,bad_ring", "", false, false},
+		// An engine that exited before it made a ring, as an app that
+		// crashes at launch takes its engine down, says nothing about the
+		// pack: video stays on for the next engine. A bad directory is the
+		// host's either way.
+		{"no_ring", "", false, true},
+		{"bad_ring", "", false, true},
+		{"bad_dir", "not 0700", false, true},
 	} {
-		t.Run(tc.health, func(t *testing.T) {
+		name := tc.health
+		if tc.dead {
+			name += "/dead"
+		}
+		t.Run(name, func(t *testing.T) {
 			_, v, _ := newApksimVideoTest(t)
 			if err := v.CheckFiles(context.Background()); err != nil {
 				t.Fatal(err)
@@ -583,7 +613,7 @@ func TestApksimLoadCheck(t *testing.T) {
 			t.Setenv("LOUPE_APKSIM_FAKE_HEALTH", tc.health)
 			ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
 			defer cancel()
-			frame := v.loadCheck(ctx, t.TempDir(), "/pack", p, time.Now())
+			frame := v.loadCheck(ctx, t.TempDir(), "/pack", p, time.Now(), func() bool { return !tc.dead })
 			got := v.NoVideo("/pack")
 			if tc.noVideo == "" && got != "" || tc.noVideo != "" && !strings.Contains(got, tc.noVideo) {
 				t.Errorf("NoVideo = %q, want %q", got, tc.noVideo)

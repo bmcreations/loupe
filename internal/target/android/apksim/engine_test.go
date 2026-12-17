@@ -385,3 +385,45 @@ func TestApksimStopLeavesAnEngineItHasNotAdopted(t *testing.T) {
 	}
 	w.othersUntouched(t)
 }
+
+// An engine that exits on its own, as a Back or a crash ends one, left its
+// shm file behind until the server restarted (engines 24794, 492 and 46675 in
+// the preview verify). The next preview read removes it, and nothing else.
+func TestApksimEngineExitRemovesItsShm(t *testing.T) {
+	_, p, w, _ := bootedEngineWorld(t, "term")
+	pids, err := p.ownEngines()
+	if err != nil || len(pids) != 1 || pids[0] != w.own.pid {
+		t.Fatalf("ownEngines = %v, %v, want [%d]", pids, err, w.own.pid)
+	}
+	if _, err := os.Stat(w.ownShm); err != nil {
+		t.Fatalf("a running engine's shm file: %v", err)
+	}
+	_ = syscall.Kill(w.own.pid, syscall.SIGKILL)
+	w.own.waitExit(t, "phone's engine")
+	if pids, err := p.ownEngines(); err != nil || len(pids) != 0 {
+		t.Fatalf("ownEngines = %v, %v after the exit", pids, err)
+	}
+	if _, err := os.Stat(w.ownShm); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("%s: %v, want it removed", filepath.Base(w.ownShm), err)
+	}
+	w.othersUntouched(t)
+}
+
+// An engine that exits on its own and is followed by a stop, with no preview
+// read in between, still has its shm file removed by the stop.
+func TestApksimStopRemovesAListedEngineShm(t *testing.T) {
+	_, p, w, adbd := bootedEngineWorld(t, "term")
+	if pids, err := p.ownEngines(); err != nil || len(pids) != 1 {
+		t.Fatalf("ownEngines = %v, %v", pids, err)
+	}
+	_ = syscall.Kill(w.own.pid, syscall.SIGKILL)
+	w.own.waitExit(t, "phone's engine")
+	if err := p.Stop(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	apksimWaitGone(t, adbd, time.Second)
+	if _, err := os.Stat(w.ownShm); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("%s: %v, want it removed", filepath.Base(w.ownShm), err)
+	}
+	w.othersUntouched(t)
+}

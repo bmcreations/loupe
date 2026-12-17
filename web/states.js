@@ -118,6 +118,19 @@ export function shutDownState({ label, reason } = {}) {
       actions: [],
     };
   }
+  // A preview is installing a new build. The pane polls /api/preview and
+  // rejoins on its own once the build is ready, so there is nothing to start.
+  if (reason === 'preview') {
+    return {
+      key: 'updating',
+      trace: `${label} is updating`,
+      icon: 'progress',
+      title: `${label} is updating`,
+      body: 'A new build is being installed. It reopens when the app is ready.',
+      detail: '',
+      actions: [{ id: 'pick', label: 'Pick another device' }],
+    };
+  }
   const deleted = reason === 'deleted';
   return {
     key: 'shutDown',
@@ -129,6 +142,22 @@ export function shutDownState({ label, reason } = {}) {
     actions: deleted
       ? [{ id: 'pick', label: 'Pick another device', primary: true }]
       : [{ id: 'start', label: 'Start it', primary: true }, { id: 'pick', label: 'Pick another device' }],
+  };
+}
+
+// previewFailedState is a preview that ended without a ready build: the stage
+// it stopped at and the server's error, as text. Start it opens whatever the
+// simulator runs now.
+export function previewFailedState({ label, stage, code, error } = {}) {
+  const where = [stage, code].filter(Boolean).join(', ');
+  return {
+    key: 'shutDown',
+    trace: `${label}: preview failed${where ? ` (${where})` : ''}`,
+    icon: 'error',
+    title: 'The new build did not start',
+    body: error || `${label} did not reach a ready build.`,
+    detail: where ? `Stopped at ${where}` : '',
+    actions: [{ id: 'start', label: 'Start it', primary: true }, { id: 'pick', label: 'Pick another device' }],
   };
 }
 
@@ -462,6 +491,7 @@ const SHARE_ROUTES = {
   '/api/ui': { methods: ['GET', 'HEAD'], perm: 'view' },
   '/api/frame': { methods: ['GET', 'HEAD'], perm: 'view' },
   '/api/frame/asset': { methods: ['GET', 'HEAD'], perm: 'view' },
+  '/api/preview': { methods: ['GET', 'HEAD'], perm: 'view' },
   '/api/input': { methods: ['POST'], perm: 'control' },
   '/api/sequence': { methods: ['POST'], perm: 'control' },
   '/api/control/release': { methods: ['POST'], perm: 'control' },

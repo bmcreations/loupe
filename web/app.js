@@ -58,7 +58,7 @@ import { mount as mountPeek } from './peek.js';
 import { mount as mountZoom } from './zoom.js';
 import { collect as collectLayout, check as checkLayout } from './livecheck.js';
 import { connectionRows } from './connstats.js';
-import { mountOverlay, ask, connectingState, reconnectingState, unreachableState, cantStreamState, noDevicesState, unsupportedState, shutDownState, afterClose, afterResume, endedFromClose, shareFromAuth, shareAllows, shareBadge, shareBadgeShort, ownerShare, authRole, unsureState, shareDeadline } from './states.js';
+import { mountOverlay, ask, connectingState, reconnectingState, unreachableState, cantStreamState, noDevicesState, unsupportedState, shutDownState, previewFailedState, afterClose, afterResume, endedFromClose, shareFromAuth, shareAllows, shareBadge, shareBadgeShort, ownerShare, authRole, unsureState, shareDeadline } from './states.js';
 
 const isMac = /Mac|iPhone|iPad/.test(navigator.platform || '');
 
@@ -281,7 +281,7 @@ function createPaneFor(targetId, id) {
     lib: {
       connectTransport, ArrivalJitter, JitterBuffer, createRotator, closedExhausted, MSG_ROTATE,
       secondRtt, mountOverlay, reconnectingState, shutDownState, connectingState,
-      afterClose, afterResume, endedFromClose,
+      afterClose, afterResume, endedFromClose, previewFailedState,
       turnPoint, unturnPoint, unturnVector,
     },
     modules: {
@@ -369,6 +369,9 @@ function createPaneFor(targetId, id) {
     report,
     label: (t) => labelFor(t),
     openPicker: () => openPicker(),
+    // Whether this page's share was stopped or ran out, as explainFailure
+    // asks it. False on a page that is no share guest, and on a failed read.
+    shareEnded: async () => !!share && (shareOver || Date.now() >= share.notAfter || await shareGone()),
     onInit: (pp, info) => onPaneInit(pp, info),
     onShape: (pp) => { onPaneShape(pp); if (sync) sync.shape(pp); },
     // Input this pane just sent, which sync mirrors to the other panes.

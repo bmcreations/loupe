@@ -335,7 +335,8 @@ func TestSignInFlowTokenBudget(t *testing.T) {
 }
 
 // TestMCPMetadataTokenBudget guards against tools/list + instructions bloat.
-// Baseline before trimming was ~13,150 tokens across 46 tools.
+// Baseline before trimming was ~13,150 tokens across 46 tools. The three
+// preview tools added about 430.
 func TestMCPMetadataTokenBudget(t *testing.T) {
 	cs, stop := connect(t, &fakeLoupe{})
 	defer stop()
@@ -352,7 +353,7 @@ func TestMCPMetadataTokenBudget(t *testing.T) {
 	insTokens := ceilDiv4(ins)
 	total := toolsTokens + insTokens
 	t.Logf("MCP metadata: %d tools (%d tokens) + instructions (%d tokens) = %d tokens", len(res.Tools), toolsTokens, insTokens, total)
-	if total > 7650 {
-		t.Errorf("MCP metadata = %d tokens, want <= 7650", total)
+	if total > 8100 {
+		t.Errorf("MCP metadata = %d tokens, want <= 8100", total)
 	}
 }

@@ -56,6 +56,7 @@ Common refusals on routes that change a device:
 | `DELETE /api/camera/feed` | Blank Handset Camera's live feed and keep it as the AVD's camera |
 | `POST /api/camera/helper` | Handset registers its `loupe-camfeed` for the live feed (`DELETE` forgets it); loupe's own token as a Bearer only |
 | `POST /api/devices/boot`, `shutdown`, `reset`, `DELETE /api/devices` | Device lifecycle |
+| `POST /api/preview/start`, `POST`, `GET /api/preview` | Install a new build on an apksim simulator on a fresh engine and wait until it is drawn ([previews](#previews-on-apksim)) |
 | `GET`, `POST /api/android/cli` | Install the android CLI and adb on a Mac with no SDK, and read their versions ([targets](targets.md#without-an-sdk)) |
 | `POST /api/android/cli/upgrade` | Upgrade the installed android CLI and the SDK's platform-tools |
 | `GET`, `POST`, `DELETE /api/revyl`, `/api/revyl/account`, `GET /api/revyl/targets`, `GET /api/revyl/billing`, `POST /api/revyl/cli` | Revyl cloud devices on the user's account |
@@ -1214,6 +1215,179 @@ the last 500 lines by default, at most 20000 with `lines`. `since`, `tag` and
 Loupe `a9666ac7`; read a simulator's size from a screenshot or the app
 instead of `wm`. [Setting up apksim](targets.md#setting-up-apksim) covers the
 opt-in, the engine pack download and the video helpers.
+
+## Previews on apksim
+
+A preview puts a new build on an apksim simulator and answers once Loupe has
+seen the app drawn and answering in a fresh engine. Only `apksim:` targets
+take the three routes; any other target answers 501 `previewUnsupported`.
+
+| Route | Effect | Answer |
+|---|---|---|
+| `POST /api/preview/start?target=` | Call it when the build starts. Boots a stopped simulator in the background, as `boot` with `wait=0` does, and issues the target's newest ticket. | 200 `{"ticket","start","prewarm"}` |
+| `POST /api/preview?target=&ticket=` | Call it after the build succeeded, with the APKs as the body `/api/install` takes. | 200 `PreviewReady`; `PreviewFailed` with the failing stage's status |
+| `GET /api/preview?target=` | The target's preview state. Claims nothing. | 200 `PreviewStatus` |
+
+`prewarm` is `running` when the simulator is already up, `booting` when the
+call started a boot, and `skipped` while another preview is preparing. A
+target being shut down or deleted answers 409 `busy`. Both POSTs are
+arbitrated like `launch`, so `humanHeld`, `claimedBy` and `handsOff` answer
+409 before anything changes. Over HTTP neither POST takes a claim; claim the
+target first. The `preview_start` and `preview` MCP tools claim it for you.
+
+Loupe never runs or fetches a build. The caller knows when its build
+succeeded and posts the APKs then:
+
+```sh
+ticket=$(loupe preview-start apksim:demo) &&
+./gradlew :app:assembleDebug &&
+loupe preview apksim:demo app/build/outputs/apk/debug/app-debug.apk --ticket "$ticket"
+```
+
+### Tickets
+
+Each target numbers its start calls, and only the newest ticket may change
+the simulator. A start call cancels every older preview still in flight, even
+if its own build later fails. A POST whose ticket was overtaken answers 409
+`superseded`, before its body is read when it can, however many starts ago it
+was issued: the ticket carries its start number, signed. An overtaken preview that
+had already stopped the old build leaves the record `failed` with code
+`superseded`, and the simulator has no verified build until a newer POST
+reaches `ready`. A `ready` build stays `ready` under a newer ticket until that
+ticket's POST begins its restart.
+
+A ticket stands for a build's start only if it is taken before the build
+begins. A caller that builds first and takes a ticket afterwards outranks
+builds that started later. Nothing enforces the order.
+
+Without `ticket` the POST answers 400 `ticketRequired`. A ticket from another
+target, from before a server restart or never issued answers 409
+`ticketUnknown`; take a new one.
+
+### `POST /api/preview`
+
+The body is what `/api/install` takes: one APK, or a multipart base and its
+splits. An `.aab` answers 400. `allowTest=1` and `downgrade=1` work as they
+do there. The package is read from every part with aapt2, and all parts must
+name the same one; `package=` must match it. Only without aapt2 does
+`package=` stand in for the read.
+
+| Param | Effect |
+|---|---|
+| `ticket=` | Required: the ticket from the start call. |
+| `expect=` | 1 to 256 bytes of text the view tree must hold before the build counts as ready. Anything else is 400 `expectInvalid`. |
+| `readyMs=` | How long the app gets to become ready after launch. Default 10000, at most 120000. |
+
+A POST stages the upload and reads its SHA-256 and package. When the
+target's `ready` build has the same hash on the same run of the simulator and
+one full sample still passes, it answers `reused: true` and touches nothing.
+Otherwise it stops the old engine, boots a fresh one, installs, launches and
+samples until the build is ready. Viewers' sessions end with reason
+`preview`; see [targets.md](targets.md#previews).
+
+Before every step that changes the simulator, and again before it writes
+`ready`, the run checks that its ticket is still the newest, that the caller
+may still act, and that nobody else stopped or restarted the simulator. A
+failed check ends the run there. A run never reports `ready` after a failure
+at any step.
+
+`PreviewReady` has `state: "ready"`, `readiness` (`auto`, or `text` when
+this call sent `expect`), `sha256`, `package`, `start`, `reused`, `restarted`,
+`samples` and `tookMs` per stage. `PreviewFailed` has `state: "failed"`, the
+`stage` it stopped at (`ticket`, `stage`, `reuse`, `stop`, `boot`, `install`,
+`launch`, `ready`), `code`, `error`, `start` and `latestStart`, and at stage
+`ready` the `signals` of the last sample.
+
+`restarted` is true when this run's engine replaces an earlier one: an engine
+the run stopped, or the engine the last record named that has since exited.
+After Back exits the app, its engine exits with it, `GET` answers
+`unconfirmed`, and a POST of the same hash boots a fresh engine and answers
+`restarted: true, reused: false`. It is false when no engine ran before, such
+as the first build on a simulator the start call booted, and after a failed
+run, whose record names no engine.
+
+| Status | `code` | Meaning |
+|---|---|---|
+| 409 | `claimedBy`, `handsOff`, `humanHeld` | The target is held, as on the other driving routes. The engine is left alone. A share guest gets 403 instead. |
+| 409 | `superseded` | A newer start call was made. |
+| 409 | `shutdown` | Someone else stopped, restarted or deleted the simulator mid-run. |
+| 409 | `canceled` | The request was canceled. |
+| 409 | `stale` | An install or launch through `/api/install` or `/api/input` ran on the target during the run, from the engine stop on, or was still running when the run reached it. |
+| 400, 413, 422 | empty | At stage `stage`: the body is no APK set (an `.aab` included), is over the size limit, or names no readable package. A truncated APK answers 422. |
+| 422 | the package manager's | The install was refused, as on `/api/install`. |
+| 502 | empty, or the launch's | Reading the process table, stopping the old engine, booting, installing or launching failed. |
+| 502 | `engineExited` | The engine went away while the simulator stayed up. |
+| 502 | `crashed` | `AndroidRuntime` logged a `FATAL EXCEPTION`. |
+| 504 | `notReady` | The deadline passed without the rule holding. |
+| 504 | `expectMissing` | The rest of the rule held for the last 250 ms, but not the expected text. |
+
+A crash does not always answer `crashed`. In the verify run, a build that
+threw in its launch activity's `onCreate` ended as 504 `notReady` after
+11.8 s, and a build that blocked its main thread before it drew anything
+answered 502 `engineExited` after 5.8 s.
+
+### How readiness is decided
+
+Loupe samples every 25 ms. A sample passes when all of these hold:
+
+1. The engine accepts commands, and exactly one engine process is running, the
+   same one since the first sample.
+2. `windows` and `dump-views` both answer.
+3. A window of the installed package is shown and has finished at least one
+   draw (`drawsFinished` above 0). Only a window whose activity belongs to the
+   package counts.
+4. The view tree holds at least one shown node.
+5. With `expect`, the tree's text, description or value holds it.
+
+Samples that pass for 250 ms with none failing in between make the build
+`ready`, if that is by the deadline. The 250 ms count from when the first
+passing sample's reads completed, so a slow read is not part of the hold. The log buffer is read for a fatal line about once a second until the
+first pass, even while the engine or tree reads fail, and again as the hold
+completes. The build is `ready` only once that last read succeeds; while it
+fails, the hold goes on to the next sample. Loupe sends the app no input and
+adds nothing to the APK.
+
+`ready` with `readiness: "auto"` says the new build's own window drew in an
+engine that has run only that app, and the engine kept answering for 250 ms.
+It does not prove:
+
+- **Which screen.** An app that draws its own loading, sign-in or error
+  screen is `ready` on it. In the verify run, an app that answers on its
+  loading screen was `ready` 252 ms in, still on that screen. A caller that
+  needs a given screen sends `expect` with text that is on that screen and
+  nowhere earlier.
+- **That the main thread is free.** Whether `windows` or `dump-views` wait on
+  the app's main thread is not known. If they do not, a build that draws once
+  and then blocks passes. In the verify run, a build that blocked its main
+  thread after its first draw was `ready` in 268 ms, was then killed
+  by an ANR, and `GET` answered `unconfirmed`.
+- **A crash the engine hides.** A crash that leaves the engine up with its
+  last window and no fatal line passes.
+
+### `GET /api/preview`
+
+`state` is `none`, `preparing`, `ready`, `failed`, `stale` or `unconfirmed`,
+with `sha256`, `package`, `readiness`, `start`, `latestStart` and `seq`. The
+record's `readiness` stays `text` across a reuse without `expect`. A
+failed record keeps its `stage`, `code` and `error`. `sha256=` adds `match`.
+`HEAD` is the same read with no body; only `POST` prepares.
+
+A `ready` record is checked live on each call: one tree read and a test that
+the engine pid is alive, not a full sample. A dead pid or an empty tree reads
+`unconfirmed`, and `expect=` must also be in that tree. So does a tree read
+that overlapped an install or launch through another route. The record itself
+is not changed by what the check finds.
+
+A record goes `stale` when the simulator stops (`staleBy: "shutdown"`, idle
+stops included), when `/api/install` installs on it outside a preview
+(`"install"`), or when a different package is launched (`"launch"`). An app
+installed straight to the simulator's adb serial, from Gradle's install task
+or Android Studio, is not seen: the record says `ready` for the old hash until
+the next stop. Records live in memory, so a server restart reads `none`, even
+while the engine still runs the prepared build.
+
+`seq` counts changes to the target's record and tickets. With `seq=<n>` and
+`wait=` (at most 30s), the call holds until `seq` moves past `n`.
 
 ## Revyl cloud devices
 

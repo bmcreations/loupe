@@ -968,7 +968,10 @@ func (s *Server) handleInput(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 		var out launchOutcome
+		// Another app in front of a prepared build makes it stale.
+		end := s.previews.outside(t.ID())
 		out, err = s.launchApp(base, t, req, launchExts, timeout)
+		end("launch", req.Package, err == nil)
 		if out.Result != nil {
 			launchPID = out.Result.PID
 		}
@@ -1934,7 +1937,10 @@ func (s *Server) handleInstall(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	opts := target.InstallOptions{AllowTest: r.URL.Query().Get("allowTest") == "1", Downgrade: downgrade}
+	// An install outside the preview leaves its prepared build stale.
+	end := s.previews.outside(t.ID())
 	res, err := inst.Install(ctx, apks, opts)
+	end("install", "", err == nil)
 	resp := InstallResponse{Target: t.ID(), Bytes: body.n, TookMs: time.Since(began).Milliseconds(), Splits: splits}
 	rec := map[string]any{
 		"kind": "agent", "target": t.ID(), "action": "install",
@@ -2261,7 +2267,9 @@ func (s *Server) launchInstalled(r *http.Request, t target.Target, pkg, pkgErr s
 	}
 	// The launch POST /api/input runs with no with: every launch extension
 	// that can serve it, the rest skipped.
+	end := s.previews.outside(t.ID())
 	res, err := s.launchApp(r.Context(), t, InputRequest{Action: "launch", Package: pkg}, nil, timeout)
+	end("launch", pkg, err == nil)
 	extra := launchTrace(pkg, "", res.Result, began)
 	launchWithTrace(extra, res.With)
 	s.traceInputWith(r, t.ID(), "launch", c, err, extra)

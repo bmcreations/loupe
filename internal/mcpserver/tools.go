@@ -61,6 +61,9 @@ var toolRoutes = []toolRoute{
 	{"push", http.MethodPost, "/api/push"},
 	{"boot", http.MethodPost, "/api/devices/boot"},
 	{"boot_status", http.MethodGet, "/api/devices/boot"},
+	{"preview_start", http.MethodPost, "/api/preview/start"},
+	{"preview", http.MethodPost, "/api/preview"},
+	{"preview_status", http.MethodGet, "/api/preview"},
 	{"apply_preset", http.MethodPost, "/api/presets/apply"},
 	{"claim", http.MethodPost, "/api/claims"},
 	{"release", http.MethodDelete, "/api/claims"},
@@ -687,6 +690,7 @@ func addTools(s *mcp.Server, c *Client) {
 	addRecordTools(s, c)
 	addSnapshotTools(s, c)
 	addDeviceTools(s, c)
+	addPreviewTools(s, c)
 	addPullTool(s, c)
 	addListFilesTool(s, c)
 }

@@ -410,7 +410,17 @@ func (s *Server) lifeBegin(id string) bool { return s.mgr.lifeBegin(id) }
 // lifeInFlight reports whether a shutdown or delete of the target is running,
 // through this server or, as its stop reservation says, through another on
 // the machine.
+//
+// A preview that is preparing a new build counts too, so start=1 and a boot
+// leave the reopen guard it armed. A person's shutdown or delete does not
+// read this: it reserves the target through lifeBegin.
 func (s *Server) lifeInFlight(id string) bool {
+	return s.stopInFlight(id) || s.previews.preparing(id)
+}
+
+// stopInFlight is lifeInFlight without the preview: a shutdown or delete
+// through this server or another.
+func (s *Server) stopInFlight(id string) bool {
 	return s.mgr.lifeInFlight(id) || (s.claims != nil && s.claims.isStopping(id))
 }
 
@@ -568,7 +578,7 @@ func (s *Server) handleDeviceBoot(w http.ResponseWriter, r *http.Request) {
 		refuse(http.StatusUnprocessableEntity, ErrorResponse{Error: notSupportedReason(ti, id, "boot"), Code: ErrCodeNotSupported})
 		return
 	case s.lifeInFlight(id):
-		refuse(http.StatusConflict, ErrorResponse{Error: fmt.Sprintf("%s is being shut down or deleted", id), Code: ErrCodeBusy})
+		refuse(http.StatusConflict, ErrorResponse{Error: fmt.Sprintf("%s is being shut down, deleted or updated to a new build", id), Code: ErrCodeBusy})
 		return
 	}
 	if !s.arbitrate(w, r, id, "boot", c) {
@@ -644,6 +654,15 @@ func (s *Server) handleDeviceBoot(w http.ResponseWriter, r *http.Request) {
 // already running starts nothing more. unhold ends the caller's claim hold
 // when the boot does.
 func (s *Server) bootInBackground(w http.ResponseWriter, r *http.Request, id, platform string, st target.Starter, c inputCaller, began time.Time, unhold func()) {
+	s.bootDetached(r, id, platform, st, c, began, unhold)
+	s.writeBootStarted(w, r, id, platform, st)
+}
+
+// bootDetached starts st's boot on its own goroutine, bounded by
+// bootWaitMax, unless one for id is already running. unhold ends the
+// caller's claim hold when the boot does. /api/preview/start's prewarm uses
+// it too.
+func (s *Server) bootDetached(r *http.Request, id, platform string, st target.Starter, c inputCaller, began time.Time, unhold func()) {
 	if _, running := s.bgBoots.LoadOrStore(id, true); running {
 		unhold()
 	} else {
@@ -668,6 +687,11 @@ func (s *Server) bootInBackground(w http.ResponseWriter, r *http.Request, id, pl
 			})
 		}()
 	}
+}
+
+// writeBootStarted answers a boot left running in the background: 202 with
+// its status.
+func (s *Server) writeBootStarted(w http.ResponseWriter, r *http.Request, id, platform string, st target.Starter) {
 	if br, ok := st.(target.BootReporter); ok {
 		bs := br.BootStatus(r.Context())
 		// The goroutine may not have reached simctl yet, but the boot has

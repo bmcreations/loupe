@@ -98,6 +98,7 @@ function harness({ transportName = 'websocket' } = {}) {
     afterClose: states.afterClose,
     afterResume: states.afterResume,
     endedFromClose: states.endedFromClose,
+    previewFailedState: states.previewFailedState,
     turnPoint, unturnPoint, unturnVector,
   };
 
@@ -745,6 +746,122 @@ await test('source latency: with a sibling /api/input and the source /api/ui bot
   canvas.dispatch('pointerup', { pointerId: 1, clientX: 30, clientY: 20, pressure: 1 });
   assert.equal(touchesSent(conn), before + 3, 'up sent in the same task');
 });
+
+// previewFetch answers /api/preview with each answer in turn: an object is
+// the JSON body, an Error a failed request, and past the end the request
+// stays open.
+function previewFetch(answers, seen) {
+  return (url) => {
+    seen.push(url);
+    const a = answers.shift();
+    if (a === undefined) return new Promise(() => {});
+    if (a instanceof Error) return Promise.reject(a);
+    return Promise.resolve({ ok: true, json: async () => a });
+  };
+}
+
+await test('a preview end waits for ready, then rejoins without start', async () => {
+  const h = harness();
+  const seen = [];
+  const pane = h.make('p1', 'apksim:demo', { mdeps: { fetch: previewFetch([{ state: 'preparing', seq: 3 }, { state: 'ready', seq: 4, start: 2 }], seen) } });
+  await live(h, pane);
+  const calls = h.calls.length;
+  h.calls[0].opts.onClose({ code: 3, reason: 'preview' });
+  assert.equal(pane.overlay.state(), 'updating');
+  assert.equal(h.calls.length, calls, 'no connect while preparing');
+  await tick(5);
+  assert.deepEqual(seen, [
+    '/api/preview?target=apksim%3Ademo&seq=0&wait=25s',
+    '/api/preview?target=apksim%3Ademo&seq=3&wait=25s',
+  ]);
+  assert.equal(h.calls.length, calls + 1, 'rejoined once');
+  assert.equal(h.calls.at(-1).opts.start, false, 'no start=1');
+  assert.equal(pane.ended, null);
+});
+
+await test('a superseded preview keeps waiting; a failed one says why', async () => {
+  const h = harness();
+  const seen = [];
+  const answers = [
+    { state: 'failed', code: 'superseded', seq: 2 },
+    { state: 'failed', stage: 'ready', code: 'crashed', error: 'the app crashed', seq: 3 },
+  ];
+  const pane = h.make('p1', 'apksim:demo', { mdeps: { fetch: previewFetch(answers, seen) } });
+  await live(h, pane);
+  const calls = h.calls.length;
+  h.calls[0].opts.onClose({ code: 3, reason: 'preview' });
+  await tick(5);
+  assert.equal(seen.length, 2, 'polled past superseded');
+  assert.equal(pane.overlay.state(), 'shutDown');
+  assert.equal(pane.ended, 'previewFailed');
+  assert.deepEqual(h.reports.filter((r) => r.event === 'preview-failed').map((r) => r.code), ['crashed']);
+  assert.equal(h.calls.length, calls, 'no rejoin onto a failed build');
+});
+
+await test('a poll that fails, or 150 s without ready, shows the shut-down screen', async () => {
+  for (const answers of [[new Error('offline')], [{ state: 'preparing', seq: 1 }]]) {
+    const h = harness();
+    const seen = [];
+    const pane = h.make('p1', 'apksim:demo', { mdeps: { fetch: previewFetch(answers, seen) } });
+    await live(h, pane);
+    const calls = h.calls.length;
+    h.calls[0].opts.onClose({ code: 3, reason: 'preview' });
+    h.setNow(150001);
+    await tick(5);
+    assert.equal(seen.length, 1);
+    assert.equal(pane.overlay.state(), 'shutDown');
+    assert.equal(pane.ended, 'shutDown');
+    assert.equal(h.calls.length, calls, 'no connect');
+  }
+});
+
+await test('a share that ends during an update stops the wait', async () => {
+  const h = harness();
+  let answer;
+  const pane = h.make('p1', 'apksim:demo', { mdeps: { fetch: () => new Promise((r) => { answer = r; }) } });
+  await live(h, pane);
+  const calls = h.calls.length;
+  h.calls[0].opts.onClose({ code: 3, reason: 'preview' });
+  pane.endWith('shareEnded');
+  assert.equal(pane.ended, 'shareEnded');
+  answer({ ok: true, json: async () => ({ state: 'ready', seq: 5 }) });
+  await tick(5);
+  assert.equal(h.calls.length, calls, 'a late ready does not rejoin an ended share');
+  assert.equal(pane.ended, 'shareEnded');
+});
+
+await test('a guest whose share ended mid-wait sees share ended, not Start', async () => {
+  const answers = {
+    revoked: () => Promise.resolve({ ok: false, status: 401, json: async () => ({}) }),
+    'cut short': () => Promise.resolve({ ok: true, json: async () => { throw new SyntaxError('Unexpected end of JSON input'); } }),
+    offline: () => Promise.reject(new Error('offline')),
+  };
+  for (const [name, fetch] of Object.entries(answers)) {
+    const h = harness();
+    const pane = h.make('p1', 'apksim:demo', { hooks: { shareEnded: async () => true }, mdeps: { fetch } });
+    await live(h, pane);
+    const calls = h.calls.length;
+    h.calls[0].opts.onClose({ code: 3, reason: 'preview' });
+    await tick(5);
+    assert.equal(pane.ended, 'shareEnded', name);
+    assert.equal(pane.overlay.state(), 'shutDown', name);
+    assert.equal(h.calls.length, calls, `${name}: no rejoin`);
+    assert.equal(h.reports.filter((r) => r.event === 'preview-gave-up').length, 0, name);
+  }
+});
+
+await test('a failed poll on a standing share still shows the shut-down screen', async () => {
+  for (const shareEnded of [async () => false, async () => { throw new Error('offline'); }]) {
+    const h = harness();
+    const pane = h.make('p1', 'apksim:demo', { hooks: { shareEnded }, mdeps: { fetch: () => Promise.reject(new Error('offline')) } });
+    await live(h, pane);
+    h.calls[0].opts.onClose({ code: 3, reason: 'preview' });
+    await tick(5);
+    assert.equal(pane.ended, 'shutDown');
+    assert.equal(h.reports.filter((r) => r.event === 'preview-gave-up').length, 1);
+  }
+});
+
 
 if (failures) {
   console.log(`\n${failures} failed`);

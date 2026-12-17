@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/bmcreations/loupe/internal/target/android"
+	"github.com/bmcreations/loupe/internal/target/android/apksim"
 
 	"github.com/bmcreations/loupe/internal/target"
 )
@@ -633,6 +634,58 @@ func (g *gatedTarget) Open(ctx context.Context, opts target.Options) (target.Str
 	close(g.opening)
 	<-g.release
 	return g.describingTarget.Open(ctx, opts)
+}
+
+// firstGatedTarget holds its first Open until release and counts every
+// Open.
+type firstGatedTarget struct {
+	describingTarget
+	opens   atomic.Int32
+	opening chan struct{}
+	release chan struct{}
+}
+
+func (g *firstGatedTarget) Open(ctx context.Context, opts target.Options) (target.Stream, error) {
+	if g.opens.Add(1) == 1 {
+		close(g.opening)
+		<-g.release
+	}
+	return g.describingTarget.Open(ctx, opts)
+}
+
+// An apksim engine serves one video stream: a second open closes the first
+// one's encoder. Two viewers that arrive together share one open.
+func TestSimultaneousAPKSimAcquiresOpenOnce(t *testing.T) {
+	m := NewManager(target.Options{})
+	id := apksim.Prefix + "dup"
+	g := &firstGatedTarget{describingTarget: describingTarget{id: id}, opening: make(chan struct{}), release: make(chan struct{})}
+	m.Register(g)
+	t.Cleanup(m.Shutdown)
+	type got struct {
+		s   any
+		err error
+	}
+	results := make(chan got, 2)
+	acquire := func() {
+		s, err := m.Acquire(context.Background(), id)
+		results <- got{s, err}
+	}
+	go acquire()
+	<-g.opening
+	go acquire()
+	// Give the second Acquire time to reach Open, if it is going to.
+	deadline := time.Now().Add(200 * time.Millisecond)
+	for time.Now().Before(deadline) && g.opens.Load() < 2 {
+		time.Sleep(5 * time.Millisecond)
+	}
+	close(g.release)
+	a, b := <-results, <-results
+	if a.err != nil || b.err != nil || a.s != b.s {
+		t.Errorf("sessions %p %p, errors %v %v", a.s, b.s, a.err, b.err)
+	}
+	if n := g.opens.Load(); n != 1 {
+		t.Errorf("opened %d times, want 1", n)
+	}
 }
 
 func TestUnregisterDuringAcquireLeavesNoSession(t *testing.T) {

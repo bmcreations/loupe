@@ -72,6 +72,9 @@ type Server struct {
 	t3cache  t3Cache
 	// feedback holds agents' reports on loupe itself (feedback.go).
 	feedback feedbackStore
+	// previews holds each apksim target's preview tickets and its prepared
+	// build (preview.go).
+	previews previewStore
 
 	// version is what /api/version reports (version.go).
 	version string
@@ -217,6 +220,7 @@ func NewServer(mgr *Manager, web fs.FS, tracer *trace.Writer) *Server {
 	mgr.SetTrace(tracer)
 	mgr.useClaims(s.claims)
 	mgr.SetHandsOff(s.claims.isHandsOff)
+	mgr.SetOnUnregister(s.previews.drop)
 	s.build, s.indexHTML, s.js = stampIndex(web)
 	return s
 }
@@ -324,6 +328,8 @@ var routes = []route{
 	{"/api/record", []string{http.MethodGet, http.MethodPost}, (*Server).handleRecord, ""},
 	{"/api/record/", []string{http.MethodGet, http.MethodPost, http.MethodDelete}, (*Server).handleRecordItem, ""},
 	{"/api/install", []string{http.MethodPost, http.MethodDelete}, (*Server).handleInstall, ""},
+	{"/api/preview", []string{http.MethodGet, http.MethodPost}, (*Server).handlePreview, ""},
+	{"/api/preview/start", []string{http.MethodPost}, (*Server).handlePreviewStart, "POST only"},
 	{"/api/media", []string{http.MethodPost}, (*Server).handleMedia, ""},
 	{"/api/drop", []string{http.MethodPost}, (*Server).handleDrop, ""},
 	{"/api/push", []string{http.MethodPost}, (*Server).handlePush, ""},
