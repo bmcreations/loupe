@@ -25,7 +25,23 @@ started from Android Studio is the same target as one this server booted.
 - `-avd <name>` boots that AVD at startup.
 - The emulator binary comes from the SDK: `-android-sdk`, `ANDROID_HOME`,
   `ANDROID_SDK_ROOT`, then `~/Library/Android/sdk`.
-- A boot picks a free even console port in 5554-5584.
+- A boot picks a free even console port in 5554-5584, for an AVD or an apksim
+  simulator. A pair (console port, adb port one above) is taken while this
+  loupe holds it, while another loupe on the Mac holds its lock file in
+  `/tmp/loupe-ports-<uid>/`, while either port does not refuse a connection,
+  or while adb lists its serial in any state but `offline`. adb keeps an
+  `offline` row for a while after an emulator exits, so a pair it lists
+  `offline` with nothing listening is free. A pair whose lock file cannot be
+  taken, because the directory is a symlink, belongs to another user or is
+  open to other users, is skipped. A connection attempt that times out or
+  fails another way, such as with no file descriptors left, does not count as
+  refused, and once such attempts have taken a second in one search the
+  pairs left are skipped without one.
+- With no pair free, `POST /api/devices/boot` answers 502 `no free emulator
+  console port between 5554 and 5584`, followed by how many pairs this loupe holds, how
+  many are in use on the host and how many adb lists, the adb error when
+  the listing failed, the lock error when a pair had no lock file, and how
+  many pairs did not answer the listening check.
 - The emulator runs in its own session, so restarting the server leaves it
   running and the next process attaches by name. Only the picker's Shut Down or
   Delete stops one.
@@ -384,6 +400,17 @@ The picker offers Delete while it is stopped and Shut Down and Delete while it
 runs; it has no saved state to reset or save. Loupe shuts one down after the
 `emulatorShutdown` setting's idle time, counted the same way as an emulator's,
 and never pauses one.
+
+A Shut Down, or a Shut Down during a boot, returns once the process table
+shows the simulator's adbd and engine gone, including an adbd the launcher
+forked as it was told to stop, and then frees its port pair. If the table
+cannot be read, or an adbd survives SIGKILL, the Shut Down fails and loupe
+keeps the pair until a later Shut Down, Boot or Delete of the same simulator
+reads the table and finds no adbd on it. A later Shut Down that finds the
+simulator's adbd still on that pair stops it and its engine, and fails if
+another adbd of the same simulator runs on a different pair. Adopting a
+running simulator fails, and signals nothing, when its pair's lock file cannot
+be taken.
 
 Rows list while the `apksim` setting is on and the installed `android` CLI
 has the `apksim` command (`apksimSupported`). A CLI install or upgrade that
