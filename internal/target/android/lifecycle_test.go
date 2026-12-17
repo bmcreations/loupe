@@ -36,7 +36,15 @@ func TestMain(m *testing.M) {
 	defaultForceKillPid = guard(defaultForceKillPid, "SIGKILL")
 	killPid, forceKillPid = defaultKillPid, defaultForceKillPid
 	listProcesses = func(context.Context) ([]process, error) { return nil, nil }
-	os.Exit(m.Run())
+	// Port lock files go to a directory of this run, off a running loupe's.
+	lockDir, err := os.MkdirTemp("", "loupe-ports-test-")
+	if err != nil {
+		panic(err)
+	}
+	ports.lockDir = lockDir
+	code := m.Run()
+	os.RemoveAll(lockDir)
+	os.Exit(code)
 }
 
 func TestDeleteAVDRemovesThePathDirectoryAndTheIni(t *testing.T) {

@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -803,5 +804,326 @@ func TestApksimControlFailureStopsTheEngine(t *testing.T) {
 	apksimWaitGone(t, rec.PID, 3*time.Second)
 	if !strings.Contains(p.Status().LastError, "control connection is down") {
 		t.Errorf("LastError = %q", p.Status().LastError)
+	}
+}
+
+// childPid is the pid of the adbd the forkadbd launcher forked, 0 before.
+func (e *apksimTestEnv) childPid() int {
+	pid, _ := strconv.Atoi(strings.TrimSpace(e.f.read("child.pid")))
+	return pid
+}
+
+// R7. adb lists the serial of the run before offline for a moment after a
+// stop, with nothing listening. A boot right after takes the same pair.
+func TestApksimRestartTakesThePairAdbStillListsOffline(t *testing.T) {
+	e := newApksimTestEnv(t, "listen")
+	t.Setenv("LOUPE_APKSIM_FAKE_BIND", "1")
+	port := e.realPorts(t)
+	serial := "emulator-" + strconv.Itoa(port)
+	p := e.rt.Process("phone")
+	if err := p.Boot(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	killOnCleanup(t, e.f.cliRecord(t).PID)
+	if err := p.Stop(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	e.adbLists(t, serial+"\toffline")
+	if err := p.Boot(context.Background()); err != nil {
+		t.Fatalf("Boot after Stop = %v", err)
+	}
+	killOnCleanup(t, e.f.cliRecord(t).PID)
+	if got := p.OwnedSerial(); got != serial {
+		t.Errorf("OwnedSerial = %q, want %q", got, serial)
+	}
+	if err := p.Stop(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// R8. A stop that lands while the launcher forks adbd: the launcher exits on
+// SIGTERM, and the adbd it forked as the signal came missed it. The stop
+// returns only once that adbd is gone and its port refuses, and the next
+// boot still reads the process table.
+func TestApksimStopDuringBootReapsALateAdbd(t *testing.T) {
+	for _, when := range []string{"before", "after"} {
+		t.Run("child binds "+when+" the launcher exits", func(t *testing.T) {
+			e := newApksimTestEnv(t, "forkadbd")
+			t.Setenv("LOUPE_APKSIM_FAKE_CHILD", when)
+			port := e.realPorts(t)
+			var tableFails atomic.Bool
+			apksimProcesses = func(context.Context) ([]process, error) {
+				if tableFails.Load() {
+					return nil, errors.New("ps failed")
+				}
+				pid := e.childPid()
+				if pid == 0 || syscall.Kill(pid, 0) != nil {
+					return nil, nil
+				}
+				args := []string{filepath.Join(e.f.bin, "apksim"), "adbd", "--instance", InstanceName("phone"), "--port", strconv.Itoa(port + 1)}
+				return []process{{pid: pid, args: args}}, nil
+			}
+			p := e.rt.Process("phone")
+			booted := make(chan error, 1)
+			go func() { booted <- p.Boot(context.Background()) }()
+			killOnCleanup(t, e.f.cliRecord(t).PID)
+			apksimWaitFor(t, func() bool { return e.f.read("term.armed") != "" })
+
+			if err := p.Stop(context.Background()); err != nil {
+				t.Fatalf("Stop = %v", err)
+			}
+			if err := <-booted; err == nil {
+				t.Error("Boot = nil after a Stop during it")
+			}
+			child := e.childPid()
+			if child == 0 {
+				t.Fatal("the launcher forked no adbd")
+			}
+			killOnCleanup(t, child)
+			if syscall.Kill(child, 0) == nil {
+				t.Errorf("adbd %d still runs after Stop returned", child)
+			}
+			if apksimAdbdAnswers(port + 1) {
+				t.Errorf("adb port %d still accepts after Stop", port+1)
+			}
+			if android.PortReserved(port) {
+				t.Errorf("port %d still reserved after Stop", port)
+			}
+
+			tableFails.Store(true)
+			if err := p.Boot(context.Background()); err == nil || !strings.Contains(err.Error(), "read the process table") {
+				t.Errorf("Boot after an interrupted boot = %v; want it to read the process table", err)
+			}
+		})
+	}
+}
+
+// R8, with a process table that fails while the run tears down: that reap
+// cannot see the adbd the launcher forked, so the pair stays withheld and the
+// interrupted Boot says why. The Stop reads the table once the run is gone,
+// finds this simulator's adbd on the withheld pair and stops it. It never
+// returns nil with that adbd still running.
+func TestApksimStopReapsALateAdbdATransientTableFailureHid(t *testing.T) {
+	for _, when := range []string{"before", "after"} {
+		t.Run("child binds "+when+" the launcher exits", func(t *testing.T) {
+			e := newApksimTestEnv(t, "forkadbd")
+			t.Setenv("LOUPE_APKSIM_FAKE_CHILD", when)
+			port := e.realPorts(t)
+			p := e.rt.Process("phone")
+			var tableFails atomic.Bool
+			apksimProcesses = func(context.Context) ([]process, error) {
+				if tableFails.Load() && p.current() != nil {
+					return nil, errors.New("ps failed")
+				}
+				pid := e.childPid()
+				if pid == 0 || syscall.Kill(pid, 0) != nil {
+					return nil, nil
+				}
+				args := []string{filepath.Join(e.f.bin, "apksim"), "adbd", "--instance", InstanceName("phone"), "--port", strconv.Itoa(port + 1)}
+				return []process{{pid: pid, args: args}}, nil
+			}
+			booted := make(chan error, 1)
+			go func() { booted <- p.Boot(context.Background()) }()
+			killOnCleanup(t, e.f.cliRecord(t).PID)
+			apksimWaitFor(t, func() bool { return e.f.read("term.armed") != "" })
+
+			tableFails.Store(true)
+			stopErr := p.Stop(context.Background())
+			if err := <-booted; err == nil || !strings.Contains(err.Error(), "read the process table") {
+				t.Errorf("Boot = %v; want the failed reap in it", err)
+			}
+			child := e.childPid()
+			if child == 0 {
+				t.Fatal("the launcher forked no adbd")
+			}
+			killOnCleanup(t, child)
+			if syscall.Kill(child, 0) == nil {
+				t.Errorf("adbd %d still runs after Stop = %v", child, stopErr)
+			} else if stopErr != nil {
+				t.Errorf("Stop = %v after it stopped adbd %d", stopErr, child)
+			}
+			if android.PortReserved(port) {
+				t.Errorf("port %d still reserved after Stop", port)
+			}
+		})
+	}
+}
+
+// A boot after this loupe stopped the simulator and saw its adbd gone skips
+// the process table. The first boot after start reads it, and so does the
+// boot after a run that exited by itself.
+func TestApksimBootAfterACleanStopSkipsTheProcessTable(t *testing.T) {
+	e := newApksimTestEnv(t, "listen")
+	t.Setenv("LOUPE_APKSIM_FAKE_BIND", "1")
+	e.realPorts(t)
+	var reads atomic.Int32
+	apksimProcesses = func(context.Context) ([]process, error) {
+		reads.Add(1)
+		return nil, nil
+	}
+	p := e.rt.Process("phone")
+	if err := p.Boot(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	killOnCleanup(t, e.f.cliRecord(t).PID)
+	if reads.Load() == 0 {
+		t.Error("the first boot did not read the process table")
+	}
+	if err := p.Stop(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	n := reads.Load()
+	if err := p.Boot(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	pid := e.f.cliRecord(t).PID
+	killOnCleanup(t, pid)
+	if got := reads.Load(); got != n {
+		t.Errorf("the boot after a clean stop read the process table %d times", got-n)
+	}
+
+	_ = syscall.Kill(-pid, syscall.SIGKILL)
+	apksimWaitFor(t, func() bool { return p.Status().State == "stopped" })
+	n = reads.Load()
+	if err := p.Boot(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	killOnCleanup(t, e.f.cliRecord(t).PID)
+	if reads.Load() == n {
+		t.Error("the boot after a run that exited by itself did not read the process table")
+	}
+}
+
+// A control socket that is back after a clean stop means something runs the
+// simulator again, another loupe perhaps, so the boot reads the process table
+// and leaves the socket alone.
+func TestApksimBootAfterACleanStopLooksWhenTheSocketIsBack(t *testing.T) {
+	e := newApksimTestEnv(t, "listen")
+	t.Setenv("LOUPE_APKSIM_FAKE_BIND", "1")
+	e.realPorts(t)
+	var tableFails atomic.Bool
+	apksimProcesses = func(context.Context) ([]process, error) {
+		if tableFails.Load() {
+			return nil, errors.New("ps failed")
+		}
+		return nil, nil
+	}
+	p := e.rt.Process("phone")
+	if err := p.Boot(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	killOnCleanup(t, e.f.cliRecord(t).PID)
+	if err := p.Stop(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	sock := e.store.ControlSocket("phone")
+	if _, err := os.Lstat(sock); err == nil {
+		t.Error("the clean stop left its control socket")
+		_ = os.Remove(sock)
+	}
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	tableFails.Store(true)
+	if err := p.Boot(context.Background()); err == nil || !strings.Contains(err.Error(), "read the process table") {
+		t.Errorf("Boot with a live socket after a clean stop = %v; want it to read the process table", err)
+	}
+	if _, err := os.Lstat(sock); err != nil {
+		t.Errorf("the live socket is gone: %v", err)
+	}
+}
+
+// A stop that cannot read the process table cannot show the adbd gone, so
+// the pair stays reserved. The next Stop that reads the table and finds no
+// adbd on it gives it back.
+func TestApksimStopWithoutTheProcessTableKeepsThePair(t *testing.T) {
+	e := newApksimTestEnv(t, "listen")
+	t.Setenv("LOUPE_APKSIM_FAKE_BIND", "1")
+	port := e.realPorts(t)
+	var tableFails atomic.Bool
+	apksimProcesses = func(context.Context) ([]process, error) {
+		if tableFails.Load() {
+			return nil, errors.New("ps failed")
+		}
+		return nil, nil
+	}
+	p := e.rt.Process("phone")
+	if err := p.Boot(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	killOnCleanup(t, e.f.cliRecord(t).PID)
+	tableFails.Store(true)
+	if err := p.Stop(context.Background()); err == nil || !strings.Contains(err.Error(), "stays reserved") {
+		t.Errorf("Stop without the process table = %v; want the pair kept", err)
+	}
+	if !android.PortReserved(port) {
+		t.Fatalf("port %d released with its adbd not shown gone", port)
+	}
+	tableFails.Store(false)
+	if err := p.Stop(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if android.PortReserved(port) {
+		t.Errorf("port %d still reserved after the table showed no adbd", port)
+	}
+}
+
+// A boot whose CLI exits before listening gives its pair back even when
+// something else took the adb port meanwhile: the next reservation sees that
+// listener for itself.
+func TestApksimFailedBootGivesBackAPairSomethingElseHolds(t *testing.T) {
+	e := newApksimTestEnv(t, "exit")
+	port := e.realPorts(t)
+	apksimReservePort = func(ctx context.Context, adb android.ADB) (int, error) {
+		p, err := android.ReservePort(ctx, adb)
+		if err == nil {
+			ln, lerr := net.Listen("tcp", "127.0.0.1:"+strconv.Itoa(p+1))
+			if lerr != nil {
+				t.Fatal(lerr)
+			}
+			t.Cleanup(func() { ln.Close() })
+		}
+		return p, err
+	}
+	p := e.rt.Process("phone")
+	if err := p.Boot(context.Background()); err == nil {
+		t.Fatal("Boot = nil with a CLI that exits")
+	}
+	if android.PortReserved(port) {
+		t.Errorf("port %d stranded by a failed boot", port)
+	}
+}
+
+// A clean stop older than apksimCleanStopFresh no longer skips the process
+// table: another loupe may have booted the simulator since.
+func TestApksimBootLongAfterACleanStopReadsTheProcessTable(t *testing.T) {
+	e := newApksimTestEnv(t, "listen")
+	t.Setenv("LOUPE_APKSIM_FAKE_BIND", "1")
+	e.realPorts(t)
+	old := apksimCleanStopFresh
+	apksimCleanStopFresh = 0
+	t.Cleanup(func() { apksimCleanStopFresh = old })
+	var reads atomic.Int32
+	apksimProcesses = func(context.Context) ([]process, error) {
+		reads.Add(1)
+		return nil, nil
+	}
+	p := e.rt.Process("phone")
+	if err := p.Boot(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	killOnCleanup(t, e.f.cliRecord(t).PID)
+	if err := p.Stop(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	n := reads.Load()
+	if err := p.Boot(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	killOnCleanup(t, e.f.cliRecord(t).PID)
+	if reads.Load() == n {
+		t.Error("the boot after an expired clean stop did not read the process table")
 	}
 }

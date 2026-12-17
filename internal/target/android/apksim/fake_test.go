@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/bmcreations/loupe/internal/target"
+	"github.com/bmcreations/loupe/internal/target/android"
 )
 
 // The fakes are this test binary, run through a script named for what it
@@ -35,7 +36,10 @@ import (
 //
 //	LOUPE_APKSIM_FAKE_DIR      where fakes write their logs
 //	LOUPE_APKSIM_FAKE_CLI      listen | wrongport | exit | stubborn | silent |
-//	                           stalled | gated | nofirstapp
+//	                           stalled | gated | nofirstapp | forkadbd
+//	LOUPE_APKSIM_FAKE_BIND     set: the CLI accepts on its --port as it prints
+//	                           its listening line
+//	LOUPE_APKSIM_FAKE_CHILD    before | after: when forkadbd's child binds
 //	LOUPE_APKSIM_FAKE_SOCK     the control socket the engine serves
 //	LOUPE_APKSIM_FAKE_HEALTH   comma list of health replies, one per call, the
 //	                           last repeated: frames:WxH, no_frames, no_ring,
@@ -69,8 +73,72 @@ func TestApksimFakeProcess(t *testing.T) {
 		os.Exit(fakeApksimCLI(args))
 	case "enc":
 		os.Exit(fakeApksimEnc(args))
+	case "adbd":
+		os.Exit(fakeLateAdbd(args))
 	}
 	os.Exit(99)
+}
+
+// fakeBind accepts on adb port port, as adbd does from its listening line.
+func fakeBind(port int) {
+	ln, err := net.Listen("tcp", "127.0.0.1:"+strconv.Itoa(port))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "bind %d: %v\n", port, err)
+		os.Exit(5)
+	}
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			c.Close()
+		}
+	}()
+}
+
+// fakeForkOnTerm is the launcher that forks adbd as SIGTERM arrives: the
+// child misses the signal sent to the group and outlives the launcher. With
+// LOUPE_APKSIM_FAKE_CHILD=before the child binds before the launcher exits,
+// otherwise after. The child's pid goes to child.pid.
+func fakeForkOnTerm(port int) int {
+	term := make(chan os.Signal, 1)
+	signal.Notify(term, syscall.SIGTERM)
+	fakeLog("term.armed", "")
+	<-term
+	exe, err := os.Executable()
+	if err != nil {
+		return 6
+	}
+	child := exec.Command(exe, "-test.run=^TestApksimFakeProcess$", "--", "--port", strconv.Itoa(port))
+	child.Env = append(os.Environ(), "LOUPE_APKSIM_FAKE_ROLE=adbd")
+	if err := child.Start(); err != nil {
+		return 7
+	}
+	fakeLog("child.pid", strconv.Itoa(child.Process.Pid))
+	if os.Getenv("LOUPE_APKSIM_FAKE_CHILD") == "before" {
+		bound := filepath.Join(os.Getenv("LOUPE_APKSIM_FAKE_DIR"), "child.bound")
+		for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+			if _, err := os.Stat(bound); err == nil {
+				break
+			}
+		}
+	}
+	return 0
+}
+
+// fakeLateAdbd is the adbd fakeForkOnTerm forks. After the launcher has
+// exited it waits a moment before it binds.
+func fakeLateAdbd(args []string) int {
+	port, _ := strconv.Atoi(flagValue(args, "--port"))
+	if os.Getenv("LOUPE_APKSIM_FAKE_CHILD") != "before" {
+		time.Sleep(150 * time.Millisecond)
+	}
+	fakeBind(port)
+	fakeLog("child.bound", "")
+	for {
+		time.Sleep(time.Hour)
+	}
 }
 
 func fakeLog(name, line string) {
@@ -102,6 +170,9 @@ func fakeApksimCLI(args []string) int {
 	fakeLog("cli.json", string(rec))
 	port, _ := strconv.Atoi(flagValue(args, "--port"))
 	listening := func(p int, serial string) {
+		if os.Getenv("LOUPE_APKSIM_FAKE_BIND") != "" {
+			fakeBind(p)
+		}
 		fmt.Printf("starting engine\nDROIDSIM-ADBD listening port=%d serial=%s\n", p, serial)
 	}
 	serial := "emulator-" + strconv.Itoa(port-1)
@@ -146,6 +217,8 @@ func fakeApksimCLI(args []string) int {
 			time.Sleep(10 * time.Millisecond)
 		}
 		fakeServe()
+	case "forkadbd":
+		return fakeForkOnTerm(port)
 	}
 	for {
 		time.Sleep(time.Hour)
@@ -560,4 +633,60 @@ func flagValue(args []string, flag string) string {
 		}
 	}
 	return ""
+}
+
+// TestMain keeps the port allocator of every test here off adb's range and
+// off the lock files of a loupe running on this Mac.
+func TestMain(m *testing.M) {
+	dir, err := os.MkdirTemp("", "loupe-apksim-ports-")
+	if err != nil {
+		panic(err)
+	}
+	restore := android.FakePorts(6400, 6430, dir)
+	code := m.Run()
+	restore()
+	os.RemoveAll(dir)
+	os.Exit(code)
+}
+
+// realPorts makes boots in this test take their port from the real allocator,
+// on a one-pair range at which nothing accepts, and returns its console port.
+// adb lists what the file "devices" in the fake directory says, one
+// "serial\tstate" row a line.
+func (e *apksimTestEnv) realPorts(t *testing.T) int {
+	t.Helper()
+	port := 0
+	for p := 6440; p < 7000 && port == 0; p += 2 {
+		if !apksimAdbdAnswers(p) && !apksimAdbdAnswers(p+1) {
+			port = p
+		}
+	}
+	if port == 0 {
+		t.Skip("no free pair between 6440 and 7000")
+	}
+	restore := android.FakePorts(port, port, filepath.Join(t.TempDir(), "locks"))
+	apksimReservePort = android.ReservePort // newApksimTestEnv puts the fake back
+	adb := filepath.Join(e.f.bin, "adb")
+	script := fmt.Sprintf("#!/bin/sh\nprintf 'List of devices attached\\n'\ncat '%s' 2>/dev/null\nexit 0\n", filepath.Join(e.f.dir, "devices"))
+	if err := os.WriteFile(adb, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	e.rt.cfg.ADB = android.ADB{Path: adb}
+	t.Cleanup(func() {
+		android.ReleasePort(port)
+		restore()
+	})
+	return port
+}
+
+// adbLists sets what the fake adb lists.
+func (e *apksimTestEnv) adbLists(t *testing.T, rows ...string) {
+	t.Helper()
+	body := ""
+	for _, r := range rows {
+		body += r + "\n"
+	}
+	if err := os.WriteFile(filepath.Join(e.f.dir, "devices"), []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
 }

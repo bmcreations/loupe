@@ -6,6 +6,7 @@ import (
 	"context"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"syscall"
@@ -168,5 +169,58 @@ func TestApksimStopDoesNotSignalAReusedPid(t *testing.T) {
 	}
 	if st := p.Status(); st.State == "running" {
 		t.Errorf("Status after the adopted adbd left = %+v", st)
+	}
+}
+
+// A lock directory loupe cannot use fails the adoption with the lock error:
+// the pair is not reserved and the engine is not signalled.
+func TestApksimAdoptFailsWhenThePairCannotBeLocked(t *testing.T) {
+	e := newApksimTestEnv(t, "listen")
+	tab := &psTable{}
+	useTable(t, tab)
+	bad := filepath.Join(t.TempDir(), "locks")
+	if err := os.WriteFile(bad, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(android.FakePorts(6400, 6430, bad))
+	t.Cleanup(func() { android.ReleasePort(6166) })
+	pid, dead := adoptableEngine(t, e, "6167")
+	tab.set(process{pid: pid, args: []string{"/usr/bin/android", "apksim", "--", "adbd", "--instance", "loupe-phone", "--port", "6167"}})
+	p := e.rt.Process("phone")
+	ok, err := p.Adopt(context.Background())
+	if ok || err == nil || !strings.Contains(err.Error(), "console port 6166") || !strings.Contains(err.Error(), "is not a directory") {
+		t.Fatalf("Adopt = %v, %v; want the lock error for console port 6166", ok, err)
+	}
+	if android.PortReserved(6166) {
+		t.Error("port 6166 reserved after a failed adoption")
+	}
+	if isDead(dead) {
+		t.Error("the failed adoption signalled the engine")
+	}
+	if st := p.Status(); st.State == "running" {
+		t.Errorf("Status after a failed adoption = %+v", st)
+	}
+}
+
+// With this simulator's adbd on a withheld pair and another on a pair loupe
+// does not hold, Stop cannot tell whose engine is whose: it fails and
+// signals neither adbd.
+func TestApksimStopLeavesAWithheldAdbdBesideAnother(t *testing.T) {
+	e := newApksimTestEnv(t, "listen")
+	tab := &psTable{}
+	useTable(t, tab)
+	withheld, withheldDead := startSleeper(t)
+	other, otherDead := startSleeper(t)
+	adbd := func(pid int, port string) process {
+		return process{pid: pid, args: []string{"/usr/bin/android", "apksim", "--", "adbd", "--instance", "loupe-phone", "--port", port}}
+	}
+	tab.set(adbd(withheld, "6167"), adbd(other, "6169"))
+	p := e.rt.Process("phone")
+	p.withheld = map[int]bool{6166: true}
+	if err := p.Stop(context.Background()); err == nil || !strings.Contains(err.Error(), "stopping neither") {
+		t.Errorf("Stop = %v; want it to refuse", err)
+	}
+	if isDead(withheldDead) || isDead(otherDead) {
+		t.Error("Stop signalled an adbd it could not tell apart")
 	}
 }

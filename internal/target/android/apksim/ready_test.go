@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -620,4 +621,39 @@ func TestAPKSimBootThatAdoptsReplaysAdbsListing(t *testing.T) {
 	if err := a.Stop(context.Background()); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// R9. A boot onto the pair adb still lists offline from the run before waits
+// for the device listing of its own adbd: not the stale offline row, not the
+// row going away, not the offline row of the new adbd.
+func TestAPKSimBootOntoAStaleOfflinePairWaitsForDevice(t *testing.T) {
+	e := newApksimTestEnv(t, "gated")
+	port := e.realPorts(t)
+	serial := "emulator-" + strconv.Itoa(port)
+	e.adbLists(t, serial+"\toffline")
+	sim, err := e.store.Get("phone")
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := NewTarget(e.rt, sim)
+	_ = a.OwnedSerial()
+	booted := make(chan error, 1)
+	go func() { booted <- a.Boot(context.Background()) }()
+	killOnCleanup(t, e.f.cliRecord(t).PID)
+	apksimWaitFor(t, func() bool { return procSerial(a.proc) == serial })
+	a.SyncSerial(android.DeviceInfo{Serial: serial, State: "offline"}, true) // the old adbd's row
+	if err := os.WriteFile(e.f.dir+"/go", nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	apksimWaitFor(t, func() bool { return a.proc.Status().State == "running" })
+	notYet(t, booted, "while adb lists the old adbd offline")
+	a.SyncSerial(android.DeviceInfo{Serial: serial}, false)
+	notYet(t, booted, "while adb lists nothing")
+	a.SyncSerial(android.DeviceInfo{Serial: serial, State: "offline"}, true)
+	notYet(t, booted, "while adb lists the new adbd offline")
+	a.SyncSerial(android.DeviceInfo{Serial: serial, State: "device"}, true)
+	if err := bootResult(t, booted); err != nil {
+		t.Fatalf("Boot = %v", err)
+	}
+	_ = a.Stop(context.Background())
 }

@@ -32,6 +32,10 @@ var (
 	apksimFirstBootBound = 30 * time.Minute
 	// apksimStopGrace is how long Stop waits after SIGTERM before SIGKILL.
 	apksimStopGrace = 5 * time.Second
+	// apksimCleanStopFresh is how long after a clean stop the next boot
+	// skips the process table. Past it, another loupe may have booted this
+	// simulator meanwhile, so the boot looks.
+	apksimCleanStopFresh = time.Minute
 	// apksimAdoptPoll is how often an adopted engine, which is not loupe's
 	// child, is checked for exit.
 	apksimAdoptPoll = 500 * time.Millisecond
@@ -276,6 +280,15 @@ type Process struct {
 	listed     bool
 	stage      string
 	lastErr    string
+	// cleanStop is when a Stop of a run this loupe launched saw its adbd
+	// and engine gone and its adb port closed, or zero. The next boot within
+	// apksimCleanStopFresh takes it and skips the process table, unless a
+	// control socket has appeared since: there is nothing left to adopt.
+	cleanStop time.Time
+	// withheld holds the console ports of runs whose adbd could not be shown
+	// gone. Each stays reserved until a later read of the process table finds
+	// no adbd of this simulator on it, or an adoption takes it over.
+	withheld map[int]bool
 }
 
 var _ android.SerialOwner = (*Process)(nil)
@@ -507,9 +520,22 @@ func (p *Process) boot(ctx context.Context, adopted *bool) (err error) {
 	if cli == "" {
 		return errors.New("apksim: the android CLI was not found")
 	}
-	if ok, err := p.adoptLocked(ctx); ok || err != nil {
-		*adopted = ok
-		return err
+	p.mu.Lock()
+	stoppedAt := p.cleanStop
+	p.cleanStop = time.Time{}
+	fast := !stoppedAt.IsZero() && time.Since(stoppedAt) < apksimCleanStopFresh && len(p.withheld) == 0
+	p.mu.Unlock()
+	// A socket the clean stop removed and that is back means something runs
+	// this simulator again, so the boot looks for it in the table.
+	if fast {
+		_, err := os.Lstat(cfg.Store.ControlSocket(p.name))
+		fast = errors.Is(err, os.ErrNotExist)
+	}
+	if !fast {
+		if ok, err := p.adoptLocked(ctx); ok || err != nil {
+			*adopted = ok
+			return err
+		}
 	}
 	dir, err := cfg.Store.PrepareInstanceDir(p.name)
 	if err != nil {
@@ -616,20 +642,17 @@ func (p *Process) boot(ctx context.Context, adopted *bool) (err error) {
 	case m := <-listen:
 		if m[1] != strconv.Itoa(port+1) || m[2] != serial {
 			err := fmt.Errorf("apksim %s: adbd listens on port %s as %s, want port %d as %s", p.name, m[1], m[2], port+1, serial)
-			p.stopRun(run, err)
-			return err
+			return withStopErr(err, p.stopRun(run, err))
 		}
 	case <-run.done:
 		<-run.tornDown
 		return fmt.Errorf("apksim %s: exited before listening: %s", p.name, p.Status().LastError)
 	case <-ctx.Done():
 		err := context.Cause(ctx)
-		p.stopRun(run, err)
-		return err
+		return withStopErr(err, p.stopRun(run, err))
 	case <-timer.C:
 		err := fmt.Errorf("apksim %s: no listening line in %s%s", p.name, bound, tailSuffix(run.tail))
-		p.stopRun(run, err)
-		return err
+		return withStopErr(err, p.stopRun(run, err))
 	}
 
 	ctl := NewControl(cfg.Store.ControlSocket(p.name), func(err error) { p.fatal(run, err) })
@@ -755,17 +778,21 @@ func (p *Process) teardown(run *apksimRun, cause error) {
 			_ = ctl.Close()
 		}
 		// The run is still published here, so no boot of this simulator has
-		// started an engine that the reap could take for this run's.
+		// started an engine or an adbd that the reap could take for this run's.
+		run.stopMu.Lock()
+		termBy, stopped := run.reapBy, run.stopping && run.stopCause == nil
+		run.stopMu.Unlock()
 		if len(run.pids) > 0 {
-			run.stopMu.Lock()
-			termBy := run.reapBy
-			run.stopMu.Unlock()
 			if termBy.IsZero() { // adbd exited by itself
 				termBy = time.Now().Add(run.grace)
 			}
-			if err := p.reapEngine(termBy, run); err != nil {
-				run.reapErr = err
-				log.Printf("%v", err)
+			var pairs map[int]bool
+			if run.cmd != nil {
+				pairs = map[int]bool{run.port: true}
+			}
+			if err := p.reapEngine(termBy, run, pairs); err != nil {
+				run.reapErr = fmt.Errorf("%w; console port %d stays reserved until the process table shows its adbd gone", err, run.port)
+				log.Printf("%v", run.reapErr)
 			}
 		}
 		rctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -773,9 +800,29 @@ func (p *Process) teardown(run *apksimRun, cause error) {
 			log.Printf("apksim %s: %v", p.name, err)
 		}
 		cancel()
-		android.ReleasePort(run.port)
+		// A run that never started, or whose processes the table shows gone,
+		// gives its pair back even when something else answers on the adb
+		// port: the next reservation checks for that. One whose adbd may still
+		// run keeps it until a later read of the table shows that adbd gone.
+		clean := run.cmd != nil && listening && stopped && run.reapErr == nil && !apksimAdbdAnswers(run.port+1)
+		sock := p.rt.cfg.Store.ControlSocket(p.name)
+		if clean && !apksimEngineListens(sock) {
+			p.removeStaleSocket()
+		}
 		p.mu.Lock()
+		if run.reapErr != nil {
+			if p.withheld == nil {
+				p.withheld = map[int]bool{}
+			}
+			p.withheld[run.port] = true
+		} else {
+			android.ReleasePort(run.port)
+		}
 		if p.run == run {
+			p.cleanStop = time.Time{}
+			if clean {
+				p.cleanStop = time.Now()
+			}
 			p.run, p.serial, p.stage, p.adb, p.listed = nil, "", "", android.DeviceInfo{}, false
 			if cause != nil {
 				p.lastErr = cause.Error()
@@ -853,6 +900,27 @@ func (p *Process) adoptedPids(run *apksimRun) ([]int, error) {
 	return live, nil
 }
 
+// settleWithheld releases each withheld console port that no adbd of this
+// simulator serves in a fresh read of the process table. adbPorts holds the
+// adb ports those adbds listen on.
+func (p *Process) settleWithheld(adbPorts map[int]bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for port := range p.withheld {
+		if !adbPorts[port+1] {
+			android.ReleasePort(port)
+			delete(p.withheld, port)
+		}
+	}
+}
+
+// removeStaleSocket removes the control socket a run that is gone left.
+func (p *Process) removeStaleSocket() {
+	if err := os.Remove(p.rt.cfg.Store.ControlSocket(p.name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		log.Printf("apksim %s: remove stale socket: %v", p.name, err)
+	}
+}
+
 // stopRun sends adbd and the detached engine SIGTERM, then SIGKILL after the
 // run's grace, one grace for both, and returns once the run is cleaned up. It
 // returns the error of an engine that could not be stopped.
@@ -879,6 +947,15 @@ func (p *Process) stopRun(run *apksimRun, cause error) error {
 	return run.reapErr
 }
 
+// withStopErr adds to a failed boot's err the error of the stop it ran: an
+// adbd or engine that may still run.
+func withStopErr(err, stopErr error) error {
+	if stopErr == nil {
+		return err
+	}
+	return fmt.Errorf("%w; %w", err, stopErr)
+}
+
 // cancelBoot ends a Boot in progress with cause.
 func (p *Process) cancelBoot(cause error) {
 	p.mu.Lock()
@@ -890,9 +967,12 @@ func (p *Process) cancelBoot(cause error) {
 }
 
 // Stop stops the simulator if it runs, or is booting: SIGTERM, then SIGKILL after 5 s. The
-// helper and the engine it started end, the port is released and the ring
-// removed before it returns. With no run it stops an engine left running with
-// no adbd. It fails when an engine is still running at the end.
+// helper, any adbd it forked and the engine it started end, the ring is
+// removed, and the port is released, before it returns. With no run it stops
+// an engine left running with no adbd. It fails when an engine or adbd is
+// still running at the end, or the process table cannot be read; the port
+// then stays reserved until a later Stop, Boot or Delete reads the table and
+// finds no adbd on it.
 func (p *Process) Stop(ctx context.Context) error {
 	p.cancelBoot(fmt.Errorf("apksim %s: stopped while booting", p.name))
 	p.opMu.Lock()
@@ -965,6 +1045,7 @@ func (p *Process) adoptLocked(ctx context.Context) (bool, error) {
 			adbPorts[n] = true
 		}
 	}
+	p.settleWithheld(adbPorts)
 	sock := cfg.Store.ControlSocket(p.name)
 	if len(pids) == 0 {
 		// The engine outlives adbd unless something stops it, and with adbd
@@ -975,9 +1056,7 @@ func (p *Process) adoptLocked(ctx context.Context) (bool, error) {
 				return false, err
 			}
 		}
-		if err := os.Remove(sock); err != nil && !errors.Is(err, os.ErrNotExist) {
-			log.Printf("apksim %s: remove stale socket: %v", p.name, err)
-		}
+		p.removeStaleSocket()
 		return false, nil
 	}
 	if len(adbPorts) > 1 {
@@ -1026,6 +1105,11 @@ func (p *Process) adoptLocked(ctx context.Context) (bool, error) {
 		}
 	}
 
+	// Another loupe holding the pair's lock runs this engine itself; a lock
+	// file that cannot be taken fails the adoption too, before any signal.
+	if err := android.ClaimPort(port); err != nil {
+		return false, fmt.Errorf("apksim %s: engine %v is on console port %d: %w", p.name, pids, port, err)
+	}
 	runCtx, cancel := context.WithCancel(context.Background())
 	run := &apksimRun{
 		port: port, adopted: true, pids: pids, dir: dir, profile: profile, tail: &apksimTail{max: 4096},
@@ -1039,9 +1123,9 @@ func (p *Process) adoptLocked(ctx context.Context) (bool, error) {
 	// from here on: the run is published and watched before anything can
 	// send through it.
 	ctl := NewControl(sock, func(err error) { p.fatal(run, err) })
-	android.ClaimPort(port)
 	run.listening, run.ctl, run.packDir = true, ctl, cfg.PackDir()
 	p.mu.Lock()
+	delete(p.withheld, port) // the adopted run holds it now
 	p.run, p.serial, p.stage, p.adb, p.listed = run, "emulator-"+strconv.Itoa(port), "", android.DeviceInfo{}, false
 	p.mu.Unlock()
 	go p.watchAdopted(run)

@@ -2,6 +2,7 @@ package android
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -11,6 +12,7 @@ import (
 	"strconv"
 	"sync"
 	"sync/atomic"
+	"testing"
 	"time"
 
 	"github.com/bmcreations/loupe/internal/target"
@@ -506,50 +508,173 @@ const (
 	lastConsolePort  = 5584
 )
 
-// ports holds the console ports reserved by boots still in progress. Between
-// choosing a port and the emulator binding it, nothing on the machine shows it
-// as taken, so two AVDs opened at once would otherwise both choose the first
-// free one.
+// ports holds the console ports this loupe has taken: by boots still in
+// progress, by emulators it runs, and by engines it adopted. Between choosing
+// a port and the emulator binding it, nothing on the machine shows it as
+// taken, so two AVDs opened at once would otherwise both choose the first free
+// one. Each taken pair also holds a lock file, so another loupe on the host
+// skips it too; the kernel drops the lock when this process dies.
 var ports = struct {
 	sync.Mutex
 	reserved map[int]bool
-}{reserved: map[int]bool{}}
+	locks    map[int]*os.File
+	// first and last bound the ports handed out, and lockDir holds their
+	// lock files ("" for the default). Tests move all three.
+	first, last int
+	lockDir     string
+}{reserved: map[int]bool{}, locks: map[int]*os.File{}, first: firstConsolePort, last: lastConsolePort}
+
+// FakePorts makes ReservePort hand out console ports first..last and keep
+// its lock files in dir, until the returned func is called. Tests use it to
+// stay off adb's range and the lock files of a running loupe; outside a test
+// binary it panics.
+func FakePorts(first, last int, dir string) (restore func()) {
+	if !testing.Testing() {
+		panic("android: FakePorts called outside a test")
+	}
+	ports.Lock()
+	defer ports.Unlock()
+	oldFirst, oldLast, oldDir := ports.first, ports.last, ports.lockDir
+	ports.first, ports.last, ports.lockDir = first, last, dir
+	return func() {
+		ports.Lock()
+		defer ports.Unlock()
+		ports.first, ports.last, ports.lockDir = oldFirst, oldLast, oldDir
+	}
+}
+
+// adbHoldsSerial reports whether adb listing a serial in state keeps its
+// pair taken. An offline row is what adb keeps for a while after the emulator
+// or adbd behind it is gone, so it holds the pair only through the listening
+// check: offline with nothing listening is free.
+func adbHoldsSerial(state string) bool {
+	return state != "offline"
+}
 
 // ReservePort chooses a free console port: even, in adb's discovery range,
-// not a serial adb already lists, and with nothing listening on it or on the
-// adb port after it.
+// not taken by this loupe or locked by another, not a serial adb lists ready
+// or unauthorized, and with both it and the adb port after it refusing a
+// connection. A pair whose lock file cannot be taken is skipped: without the
+// lock, another loupe could choose it before the emulator binds it. A dial
+// that times out or fails another way shows nothing, so its pair is skipped
+// too, and once such dials have taken portProbeBudget the pairs left are not
+// probed. When none is free the error counts why each pair is taken. A ctx
+// that ends first ends the search with its cause, and nothing stays reserved.
 func ReservePort(ctx context.Context, adb ADB) (int, error) {
 	listed := map[string]bool{}
-	if devices, err := adb.Devices(ctx); err == nil {
+	devices, listErr := adb.Devices(ctx)
+	if ctx.Err() != nil {
+		return 0, context.Cause(ctx)
+	}
+	if listErr == nil {
 		for _, d := range devices {
-			listed[d.Serial] = true
+			if adbHoldsSerial(d.State) {
+				listed[d.Serial] = true
+			}
 		}
 	}
 	ports.Lock()
 	defer ports.Unlock()
-	for p := firstConsolePort; p <= lastConsolePort; p += 2 {
-		if ports.reserved[p] || listed["emulator-"+strconv.Itoa(p)] || listening(p) || listening(p+1) {
+	var mine, host, byAdb, unlocked, unsure int
+	var lockErr error
+	var unsureFor time.Duration
+	for p := ports.first; p <= ports.last; p += 2 {
+		if ctx.Err() != nil {
+			return 0, context.Cause(ctx)
+		}
+		if ports.reserved[p] {
+			mine++
+			continue
+		}
+		if listed["emulator-"+strconv.Itoa(p)] {
+			byAdb++
+			continue
+		}
+		lock, held, err := lockPort(ports.lockDir, p)
+		if err != nil {
+			unlocked++
+			lockErr = err
+			continue
+		}
+		if held {
+			host++
+			continue
+		}
+		st := portUnsure
+		if unsureFor < portProbeBudget {
+			start := time.Now()
+			if st = probePort(ctx, p); st == portFree {
+				st = probePort(ctx, p+1)
+			}
+			if st == portUnsure {
+				unsureFor += time.Since(start)
+			}
+		}
+		if st != portFree || ctx.Err() != nil {
+			if lock != nil {
+				lock.Close()
+			}
+			if ctx.Err() != nil {
+				return 0, context.Cause(ctx)
+			}
+			if st == portBusy {
+				host++
+			} else {
+				unsure++
+			}
 			continue
 		}
 		ports.reserved[p] = true
+		if lock != nil {
+			ports.locks[p] = lock
+		}
 		return p, nil
 	}
-	return 0, fmt.Errorf("no free emulator console port between %d and %d", firstConsolePort, lastConsolePort)
+	msg := fmt.Sprintf("no free emulator console port between %d and %d: %d reserved by this loupe, %d in use on the host, %d listed by adb",
+		ports.first, ports.last, mine, host, byAdb)
+	if listErr != nil {
+		msg += "; adb listing failed: " + listErr.Error()
+	}
+	if lockErr != nil {
+		msg += fmt.Sprintf("; %d without a lock file: %v", unlocked, lockErr)
+	}
+	if unsure > 0 {
+		msg += fmt.Sprintf("; %d did not answer the listening check", unsure)
+	}
+	return 0, errors.New(msg)
 }
 
-// ReleasePort frees a port ReservePort or ClaimPort took.
+// ReleasePort frees a port ReservePort or ClaimPort took, and drops its lock.
 func ReleasePort(p int) {
 	ports.Lock()
 	defer ports.Unlock()
 	delete(ports.reserved, p)
+	if lock := ports.locks[p]; lock != nil {
+		lock.Close()
+		delete(ports.locks, p)
+	}
 }
 
 // ClaimPort marks console port p taken, so ReservePort does not hand it out
-// while an engine adopted from an earlier run holds it.
-func ClaimPort(p int) {
+// while an engine adopted from an earlier run holds it, and takes its lock.
+// It fails, and takes nothing, when another loupe holds the lock or the lock
+// file cannot be taken.
+func ClaimPort(p int) error {
 	ports.Lock()
 	defer ports.Unlock()
+	if ports.locks[p] == nil {
+		lock, held, err := lockPort(ports.lockDir, p)
+		switch {
+		case held:
+			return errors.New("another loupe holds its lock")
+		case err != nil:
+			return fmt.Errorf("lock: %w", err)
+		case lock != nil:
+			ports.locks[p] = lock
+		}
+	}
 	ports.reserved[p] = true
+	return nil
 }
 
 // PortReserved reports whether console port p is taken by ReservePort or
@@ -560,11 +685,33 @@ func PortReserved(p int) bool {
 	return ports.reserved[p]
 }
 
-func listening(port int) bool {
-	c, err := net.DialTimeout("tcp", "127.0.0.1:"+strconv.Itoa(port), 200*time.Millisecond)
-	if err != nil {
-		return false
+// portProbeBudget bounds the time ReservePort spends on dials that neither
+// connect nor are refused; past it the pairs left count as not answering.
+var portProbeBudget = time.Second
+
+// dialPort connects to port on the loopback. Tests replace it.
+var dialPort = func(ctx context.Context, port int) (net.Conn, error) {
+	d := net.Dialer{Timeout: 200 * time.Millisecond}
+	return d.DialContext(ctx, "tcp", "127.0.0.1:"+strconv.Itoa(port))
+}
+
+type portState int
+
+const (
+	portFree   portState = iota // the connection was refused
+	portBusy                    // something accepted it
+	portUnsure                  // the dial timed out or failed another way
+)
+
+func probePort(ctx context.Context, port int) portState {
+	c, err := dialPort(ctx, port)
+	switch {
+	case err == nil:
+		c.Close()
+		return portBusy
+	case connRefused(err):
+		return portFree
+	default:
+		return portUnsure
 	}
-	c.Close()
-	return true
 }
