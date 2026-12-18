@@ -105,22 +105,19 @@ func TestSaveStateLeavesNoStartMarker(t *testing.T) {
 	}
 }
 
-// A cold boot that saves a fresh loupe-warm has replaced the chosen state,
-// so the marker describing it goes too.
-func TestColdBootSaveClearsTheStartMarker(t *testing.T) {
+// A cold boot no longer saves loupe-warm automatically, so it leaves any
+// existing startMarker untouched and does not invoke adb emu avd snapshot save.
+func TestColdBootDoesNotAutoSaveWarmSnapshot(t *testing.T) {
 	f := newPauseFake(t, false)
 	e, dir := savingEmulator(t, f, false)
 	if err := os.WriteFile(filepath.Join(dir, startMarker), []byte(time.Now().UTC().Format(time.RFC3339)), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if e.StartSavedAt().IsZero() {
-		t.Fatal("marker written but StartSavedAt is zero")
+	e.keepWarm(context.Background(), "emulator-5554", "", "", time.Now(), false)
+	if calls := f.calls(t); count(calls, "save") != 0 {
+		t.Fatalf("calls %v, want no automatic save on cold boot", calls)
 	}
-	e.keepWarm(context.Background(), "emulator-5554", "", "", time.Now())
-	if calls := f.calls(t); count(calls, "save") != 1 {
-		t.Fatalf("calls %v, want the cold boot's save", calls)
-	}
-	if at := e.StartSavedAt(); !at.IsZero() {
-		t.Errorf("StartSavedAt after a cold-boot save = %v, want zero", at)
+	if at := e.StartSavedAt(); at.IsZero() {
+		t.Errorf("StartSavedAt was unexpectedly cleared on a cold boot with no save")
 	}
 }

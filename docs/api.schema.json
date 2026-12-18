@@ -636,6 +636,9 @@
         "emulatorShutdownSec": {
           "type": "integer"
         },
+        "emulatorSlim": {
+          "type": "boolean"
+        },
         "emulatorWindow": {
           "type": "boolean"
         },

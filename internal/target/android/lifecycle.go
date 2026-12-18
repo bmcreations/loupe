@@ -295,23 +295,34 @@ func (e *Emulator) ResetState(ctx context.Context) error {
 	if err := e.clearStartMarker(); err != nil {
 		return fmt.Errorf("reset %s: %w", e.cfg.AVD, err)
 	}
+	if err := e.clearSlimMarker(); err != nil {
+		return fmt.Errorf("reset %s: %w", e.cfg.AVD, err)
+	}
 	return nil
 }
 
 // wipeMarker in an AVD's directory says its next boot wipes its data.
 const wipeMarker = "loupe-wipe"
 
-// bootFrom says what a boot of the AVD in dir starts from: loupe-warm when it
-// is there, nothing for a cold boot, and a wipe after a reset, which never
-// loads a snapshot.
-func bootFrom(dir string) (snapshot string, wipe bool) {
+// bootFrom says what a boot of the AVD in dir starts from: a wipe after a
+// reset, loupe-warm when someone saved a start state (loupe-start) or
+// emulatorKeepState is on, and a cold boot otherwise.
+func bootFrom(dir string, keepState bool) (snapshot string, wipe bool) {
 	if wipePending(dir) {
 		return "", true
 	}
-	if hasSnapshot(dir, WarmSnapshot) {
+	if (keepState || hasStartMarker(dir)) && hasSnapshot(dir, WarmSnapshot) {
 		return WarmSnapshot, false
 	}
 	return "", false
+}
+
+func hasStartMarker(dir string) bool {
+	if dir == "" {
+		return false
+	}
+	_, err := os.Stat(filepath.Join(dir, startMarker))
+	return err == nil
 }
 
 func wipePending(dir string) bool {

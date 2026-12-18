@@ -52,8 +52,12 @@ type EmulatorConfig struct {
 	// re-registering the target. Nil means headless.
 	Window func() bool
 	// KeepState reports whether a shutdown should first save the emulator's
-	// state into loupe-warm. Read at each shutdown. Nil means never.
+	// state into loupe-warm. Read at each boot and shutdown. Nil means never.
 	KeepState func() bool
+	// Slim reports whether a boot should use slim mode (2048 MB RAM cap,
+	// headless binary, trimmed host subsystems, and disabled guest bloat).
+	// Read at each boot. Nil means off.
+	Slim func() bool
 }
 
 func (c EmulatorConfig) withDefaults() EmulatorConfig {
@@ -297,13 +301,20 @@ func (e *Emulator) ensureBooted(ctx context.Context) (*Device, error) {
 		log.Printf("emulator %s: set target=%s (was API 0)", e.cfg.AVD, fixed)
 	}
 
-	snapshot, wipe := bootFrom(e.cfg.Dir)
+	keepState := e.cfg.KeepState != nil && e.cfg.KeepState()
+	slim := e.cfg.Slim != nil && e.cfg.Slim()
+	snapshot, wipe := bootFrom(e.cfg.Dir, keepState)
 	window := e.cfg.Window != nil && e.cfg.Window()
-	args := emulatorArgs(e.cfg.AVD, port, e.cfg.GPU, snapshot, window)
+	args := emulatorArgs(e.cfg.AVD, port, e.cfg.GPU, snapshot, window, slim)
 	if wipe {
 		args = append(args, "-wipe-data")
 	}
-	args = append(args, emulatorCameraArgs(e.cfg.AVD, e.cfg.EmulatorPath)...)
+	camArgs := emulatorCameraArgs(e.cfg.AVD, e.cfg.EmulatorPath)
+	if len(camArgs) > 0 {
+		args = append(args, camArgs...)
+	} else if slim {
+		args = append(args, "-camera-back", "none", "-camera-front", "none")
+	}
 	cmd := exec.Command(e.cfg.EmulatorPath, args...)
 	// The emulator's output is the only place it says whether the snapshot
 	// loaded. A file, not a pipe: the emulator outlives this process, and a
@@ -350,29 +361,25 @@ func (e *Emulator) ensureBooted(ctx context.Context) (*Device, error) {
 		// it for certain, and the next one tries again.
 		_ = os.Remove(filepath.Join(e.cfg.Dir, wipeMarker))
 	}
-	e.keepWarm(ctx, in.Info().Serial, snapshot, logPath, started)
+	e.keepWarm(ctx, in.Info().Serial, snapshot, logPath, started, slim)
 	return in, nil
 }
 
-// keepWarm saves WarmSnapshot after a boot that did not load it, and traces
-// how the boot went either way. It runs before anything is streamed: a
-// snapshot taken with a scrcpy server in the guest would restore that server
-// with its socket gone. The save pauses the device for about 2s, which lands
-// on the cold boot that is already slow, never on a warm one. A failed save
-// leaves the boot as it was; the next one is cold and tries again.
-func (e *Emulator) keepWarm(ctx context.Context, serial, snapshot, logPath string, started time.Time) {
+// keepWarm applies or reverts guest package slimming after a boot and traces
+// how the boot went. It no longer saves loupe-warm automatically: SaveWarm
+// (Save & Shut Down) and SaveState (emulatorKeepState) handle snapshots when
+// explicitly requested.
+func (e *Emulator) keepWarm(ctx context.Context, serial, snapshot, logPath string, started time.Time, slim bool) {
 	rec := map[string]any{
 		"kind":   "emulator",
 		"action": "boot",
 		"avd":    e.cfg.AVD,
 		"serial": serial,
 		"tookMs": time.Since(started).Milliseconds(),
+		"slim":   slim,
 	}
 	loaded := false
 	if snapshot != "" {
-		// With no log to read, a requested snapshot is taken to have loaded,
-		// so a missing cache dir costs a cold boot rather than a save on
-		// every boot.
 		loaded = true
 		if logPath != "" {
 			if b, err := os.ReadFile(logPath); err == nil {
@@ -380,25 +387,21 @@ func (e *Emulator) keepWarm(ctx context.Context, serial, snapshot, logPath strin
 			}
 		}
 	}
-	switch {
-	case loaded:
+	if loaded {
 		rec["snapshot"] = "loaded"
-	case e.cfg.Dir == "":
+	} else {
 		rec["snapshot"] = "cold"
-	default:
-		t0 := time.Now()
-		if err := e.adb.SaveSnapshot(ctx, serial, WarmSnapshot); err != nil {
-			rec["snapshot"] = "saveFailed"
-			rec["error"] = err.Error()
-		} else {
-			rec["snapshot"] = "saved"
-			// The state someone saved on purpose is gone with the old
-			// loupe-warm.
-			if err := e.clearStartMarker(); err != nil {
-				rec["markerError"] = err.Error()
-			}
+	}
+	if e.cfg.Dir != "" {
+		slimCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		changed, err := applySlimPackages(slimCtx, e.adb, serial, e.cfg.Dir, slim)
+		cancel()
+		if changed > 0 {
+			rec["slimPackagesChanged"] = changed
 		}
-		rec["saveMs"] = time.Since(t0).Milliseconds()
+		if err != nil {
+			rec["slimError"] = err.Error()
+		}
 	}
 	if e.cfg.Trace != nil {
 		e.cfg.Trace(rec)

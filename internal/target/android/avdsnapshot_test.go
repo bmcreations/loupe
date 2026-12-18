@@ -8,13 +8,14 @@ import (
 )
 
 func TestEmulatorArgsLoadTheWarmSnapshotOnlyWhenThereIsOne(t *testing.T) {
-	cold := emulatorArgs("api34", 5556, "host", "", true)
+	cold := emulatorArgs("api34", 5556, "host", "", true, false)
 	want := []string{"-avd", "api34", "-port", "5556", "-gpu", "host",
+		"-no-snapshot-load",
 		"-no-snapshot-save", "-no-boot-anim", "-netdelay", "none", "-netspeed", "full"}
 	if !reflect.DeepEqual(cold, want) {
 		t.Errorf("cold:\n got %q\nwant %q", cold, want)
 	}
-	warm := emulatorArgs("api34", 5556, "host", WarmSnapshot, true)
+	warm := emulatorArgs("api34", 5556, "host", WarmSnapshot, true, false)
 	want = []string{"-avd", "api34", "-port", "5556", "-gpu", "host",
 		"-snapshot", "loupe-warm",
 		"-no-snapshot-save", "-no-boot-anim", "-netdelay", "none", "-netspeed", "full"}
@@ -24,12 +25,33 @@ func TestEmulatorArgsLoadTheWarmSnapshotOnlyWhenThereIsOne(t *testing.T) {
 }
 
 func TestEmulatorArgsHideTheWindowWithoutOne(t *testing.T) {
-	got := emulatorArgs("api34", 5556, "host", WarmSnapshot, false)
+	got := emulatorArgs("api34", 5556, "host", WarmSnapshot, false, false)
 	want := []string{"-avd", "api34", "-port", "5556", "-gpu", "host",
 		"-snapshot", "loupe-warm", "-qt-hide-window", "-no-audio",
 		"-no-snapshot-save", "-no-boot-anim", "-netdelay", "none", "-netspeed", "full"}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("headless:\n got %q\nwant %q", got, want)
+	}
+}
+
+func TestEmulatorArgsSlimMode(t *testing.T) {
+	got := emulatorArgs("api37", 5556, "host", "", false, true)
+	want := append([]string{
+		"-avd", "api37", "-port", "5556", "-gpu", "host",
+		"-no-snapshot-load", "-no-window", "-no-skin", "-no-audio",
+		"-no-snapshot-save", "-no-boot-anim", "-netdelay", "none", "-netspeed", "full",
+	}, emuSlimHostArgs...)
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("slim headless:\n got %q\nwant %q", got, want)
+	}
+	windowed := emulatorArgs("api37", 5556, "host", "", true, true)
+	wantWin := append([]string{
+		"-avd", "api37", "-port", "5556", "-gpu", "host",
+		"-no-snapshot-load",
+		"-no-snapshot-save", "-no-boot-anim", "-netdelay", "none", "-netspeed", "full",
+	}, emuSlimHostArgs...)
+	if !reflect.DeepEqual(windowed, wantWin) {
+		t.Errorf("slim windowed:\n got %q\nwant %q", windowed, wantWin)
 	}
 }
 

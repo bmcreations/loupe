@@ -141,11 +141,14 @@ listed in [targets.md](docs/targets.md#apksim-simulators) and
 
 - **Android phones over adb.** One plugged in later appears in the picker;
   one unplugged stays listed as missing, with the reason.
-- **Every installed AVD**, booted or not. Opening one boots it from a warm
-  snapshot. An idle emulator is paused after 5 minutes and shut down after
-  30. Save & Shut Down keeps what you installed for every later boot, Reset
-  returns one to a clean state, and New device creates an AVD from
-  the system images you have.
+- **Every installed AVD**, booted or not. Opening one cold-boots cleanly
+  (skipping automatic snapshots to avoid faulting full guest RAM); `-emulator-slim`
+  caps guest RAM at 2048 MB, runs headless (`-no-window`), trims unused host
+  subsystems, and disables non-essential consumer apps while keeping Play
+  Services, Chrome, WebView, and 60 fps streaming intact. An idle emulator is
+  paused after 5 minutes and shut down after 30. Save & Shut Down keeps what
+  you installed for every later boot, Reset returns one to a clean state, and
+  New device creates an AVD from the system images you have.
 - **Android simulators (apksim)**, off by default. Each runs one Android 17
   app natively on the Mac, with no emulator. See
   [Android simulators](#android-simulators-apksim-opt-in).
