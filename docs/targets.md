@@ -64,26 +64,22 @@ stops one itself.
 
 ### Opening a shut-down AVD
 
-A shut-down AVD opens from `loupe-warm`, a snapshot loupe saves on the first
-boot, so a later open takes seconds instead of a cold boot. On a quiet Mac a
-warm open measured 2.2-2.5s to connect and 3.3-3.8s to the first frame; a cold
-first boot took about 22s. Under heavy load a warm open took up to 8.5s.
-
-You see the Home Screen with the current clock, not the app you left.
-
-By default every boot from the snapshot discards what the last session
-changed: files written to `/sdcard/Download` are gone, and an `/api/install`
-lasts only while that emulator process runs. The snapshot costs 1.7-2GB in
-each AVD directory loupe has cold-booted.
+By default a shut-down AVD cold-boots with `-no-snapshot-load` and saves no
+automatic snapshot. Automatic post-boot snapshot saves fault every page of
+guest RAM (adding ~2.8 GB of dirty footprint on a 4 GB AVD), and loading the
+snapshot back faults the entire `ram.bin` because `OnDemandSnapshotLoad` hangs
+on Apple Silicon HVF. On a Pixel 9 API 37 AVD (Apple M5 Pro), skipping
+automatic `loupe-warm` cut footprint from 5.58 GB to 2.76 GB while cold-booting
+in 5.9 s (versus 4.2 s warm) and streaming at 60 fps.
 
 To keep an install, or anything else set up by hand, for every later boot,
 use Save & Shut Down in the picker (`POST /api/devices/shutdown?save=1`). It
 ends the stream, saves the state over `loupe-warm` and shuts the AVD down;
-the next open starts there, and each later boot still discards what its own
-session changed. The save writes the 1.7-2GB snapshot again and pauses the VM
-for 1-2s. The picker row then reads "Start state saved <date>", from
+the next open loads `loupe-warm` and starts there, and each later boot still
+discards what its own session changed. The save writes the snapshot and pauses
+the VM for 1-2 s. The picker row then reads "Start state saved <date>", from
 `startSavedAt` in the listing. A save that fails, or a stream that has not let
-go within 3s, leaves the AVD running and unsaved; the stream has already
+go within 3 s, leaves the AVD running and unsaved; the stream has already
 ended by then, so reopen it to keep watching. Reset goes back to the
 system image's own data and removes the saved start state.
 
@@ -91,6 +87,24 @@ system image's own data and removes the saved start state.
 over `loupe-warm` before a shutdown, the idle one and the picker's Shut Down,
 so the next open resumes where the last left off. Delete never saves. A failed
 save is traced and the shutdown goes on.
+
+### Slim emulator boots
+
+`-emulator-slim` (config `emulatorSlim`, off by default) boots AVDs with a
+2048 MB guest RAM cap (`-lowram -memory 2048`, honoring `config.ini`'s 2G so
+Emulator 37+ does not silently double it to 4096 MB), `-no-window` and
+`-no-skin` when hidden, trimmed host subsystems (`-no-location-ui`,
+`-no-metrics`, `-no-sim`, `-no-passive-gps`, `-camera-back none`,
+`-camera-front none` when no camera is staged, and unused emulator features
+disabled), and non-essential background consumer apps disabled in the guest.
+Play Services (`gms`), Play Store (`vending`), WebView, Chrome, Dialer, Files,
+Launcher, Gboard, Settings, 4 CPU cores, `-gpu host`, and native display
+resolution stay untouched.
+
+Packages loupe itself disables are recorded in `loupe-slim.txt` inside the AVD
+directory. Turning `emulatorSlim` off re-enables only those packages on the
+next boot and removes the marker. Reset removes the marker along with the AVD's
+data.
 
 ### Idle pause and shutdown
 

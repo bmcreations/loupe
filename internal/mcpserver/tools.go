@@ -624,7 +624,7 @@ func addTools(s *mcp.Server, c *Client) {
 
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "boot",
-		Description: "Boot an AVD or iOS simulator (returns immediately if up or wait=0; poll boot_status on timeout, then boot again before driving). Holds claim while booting.",
+		Description: "Boot an AVD or iOS simulator (immediate if up or wait=0; poll boot_status on timeout, then boot again before driving). Honors emulatorSlim/simulatorSlim. Holds claim while booting.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in bootIn) (*mcp.CallToolResult, any, error) {
 		q := url.Values{"target": {in.Target}}
 		if in.Wait != "" {

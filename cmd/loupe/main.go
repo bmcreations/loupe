@@ -273,6 +273,7 @@ func main() {
 		emuPauseSec   = flag.Int("emulator-pause", def.EmulatorPauseSec, "seconds a headless emulator goes unused before it is paused; 0 never pauses")
 		emuShutSec    = flag.Int("emulator-shutdown", def.EmulatorShutdownSec, "seconds a headless emulator goes unused before it is shut down; 0 never shuts one down")
 		emuKeepFlag   = flag.Bool("emulator-keep-state", def.EmulatorKeepState, "save an emulator's state into its snapshot before shutting it down, so the next boot resumes it")
+		emuSlimFlag   = flag.Bool("emulator-slim", def.EmulatorSlim, "boot AVDs with a 2048 MB RAM cap, headless binary, trimmed host subsystems, and non-essential guest apps disabled")
 		simSlimFlag   = flag.Bool("simulator-slim", def.SimulatorSlim, "boot simulators with background daemons disabled, which frees most of their memory")
 		simPauseSec   = flag.Int("simulator-pause", def.SimulatorPauseSec, "seconds a simulator this server booted slim goes unused before it is frozen; 0 never freezes")
 		simShutSec    = flag.Int("simulator-shutdown", def.SimulatorShutdownSec, "seconds a simulator this server booted slim goes unused before it is shut down; 0 never shuts one down")
@@ -336,6 +337,9 @@ func main() {
 	if !pinned["emulatorWindow"] {
 		*emuWindowFlag = cfg.EmulatorWindow
 	}
+	if !pinned["emulatorSlim"] {
+		*emuSlimFlag = cfg.EmulatorSlim
+	}
 	if !pinned["emulatorKeepState"] {
 		*emuKeepFlag = cfg.EmulatorKeepState
 	}
@@ -369,6 +373,8 @@ func main() {
 	// Read at each boot, so a PUT reaches the next AVD this server starts.
 	var emuWindow atomic.Bool
 	emuWindow.Store(*emuWindowFlag)
+	var emuSlim atomic.Bool
+	emuSlim.Store(*emuSlimFlag)
 	// Read at each shutdown, so a PUT reaches emulators already running.
 	var emuKeep atomic.Bool
 	emuKeep.Store(*emuKeepFlag)
@@ -529,6 +535,7 @@ func main() {
 					Trace:        tracer.Record,
 					Window:       emuWindow.Load,
 					KeepState:    emuKeep.Load,
+					Slim:         emuSlim.Load,
 				}, jar, scrcpyVersion)
 				if !mgr.RegisterScanned(e, scannedAt) {
 					continue
@@ -560,6 +567,7 @@ func main() {
 					Trace:     tracer.Record,
 					Window:    emuWindow.Load,
 					KeepState: emuKeep.Load,
+					Slim:      emuSlim.Load,
 				}, jar, scrcpyVersion)
 				mgr.Register(e)
 				registered++
@@ -702,6 +710,7 @@ func main() {
 		HumanHoldMs:          *humanHoldMs,
 		AdaptiveBitRate:      *adaptive,
 		EmulatorWindow:       *emuWindowFlag,
+		EmulatorSlim:         *emuSlimFlag,
 		EmulatorPauseSec:     *emuPauseSec,
 		EmulatorShutdownSec:  *emuShutSec,
 		EmulatorKeepState:    *emuKeepFlag,
@@ -898,6 +907,7 @@ func main() {
 		mgr.SetHumanHold(time.Duration(c.HumanHoldMs) * time.Millisecond)
 		mgr.SetAdaptiveBitRate(c.AdaptiveBitRate)
 		emuWindow.Store(c.EmulatorWindow)
+		emuSlim.Store(c.EmulatorSlim)
 		emuKeep.Store(c.EmulatorKeepState)
 		mgr.SetSimulatorSlim(c.SimulatorSlim)
 		api.SetAPKSim(c.APKSim)

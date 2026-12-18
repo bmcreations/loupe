@@ -198,6 +198,7 @@ func TestApplyClassesAreWhatTheServerCanActuallyDo(t *testing.T) {
 		"tlsCert":             AppliesRestart,
 		"tlsKey":              AppliesRestart,
 		"tracePath":           AppliesRestart,
+		"emulatorSlim":        AppliesNextBoot,
 		"simulatorSlim":       AppliesNow,
 		"sharedClipboard":     AppliesNow,
 		"apksim":              AppliesNow,

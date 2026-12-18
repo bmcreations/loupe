@@ -467,14 +467,14 @@ func TestResetStopsRemovesTheWarmSnapshotAndWipesTheNextBoot(t *testing.T) {
 	if _, err := os.Stat(warm); !os.IsNotExist(err) {
 		t.Errorf("loupe-warm still there: %v", err)
 	}
-	if snap, wipe := bootFrom(dir); snap != "" || !wipe {
+	if snap, wipe := bootFrom(dir, true); snap != "" || !wipe {
 		t.Errorf("bootFrom after a reset = %q, %v; want a wipe, since a cold boot alone keeps the disk as the last session left it", snap, wipe)
 	}
 }
 
-func TestBootFromPrefersTheWarmSnapshotUntilAResetAsksForAWipe(t *testing.T) {
+func TestBootFromLoadsWarmSnapshotOnlyWhenSavedOrKeepState(t *testing.T) {
 	dir := t.TempDir()
-	if snap, wipe := bootFrom(dir); snap != "" || wipe {
+	if snap, wipe := bootFrom(dir, false); snap != "" || wipe {
 		t.Errorf("empty dir: %q, %v; want a plain cold boot", snap, wipe)
 	}
 	warm := filepath.Join(dir, "snapshots", WarmSnapshot)
@@ -486,13 +486,25 @@ func TestBootFromPrefersTheWarmSnapshotUntilAResetAsksForAWipe(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if snap, wipe := bootFrom(dir); snap != WarmSnapshot || wipe {
-		t.Errorf("with loupe-warm: %q, %v; want loupe-warm", snap, wipe)
+	// A stale loupe-warm with no startMarker and keepState off is skipped.
+	if snap, wipe := bootFrom(dir, false); snap != "" || wipe {
+		t.Errorf("stale loupe-warm without marker or keepState: %q, %v; want cold boot", snap, wipe)
+	}
+	// With keepState on, loupe-warm loads.
+	if snap, wipe := bootFrom(dir, true); snap != WarmSnapshot || wipe {
+		t.Errorf("with keepState on: %q, %v; want loupe-warm", snap, wipe)
+	}
+	// With startMarker (Save & Shut Down), loupe-warm loads even with keepState off.
+	if err := os.WriteFile(filepath.Join(dir, startMarker), []byte("2026-12-18T00:00:00Z"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if snap, wipe := bootFrom(dir, false); snap != WarmSnapshot || wipe {
+		t.Errorf("with startMarker: %q, %v; want loupe-warm", snap, wipe)
 	}
 	if err := os.WriteFile(filepath.Join(dir, wipeMarker), nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if snap, wipe := bootFrom(dir); snap != "" || !wipe {
+	if snap, wipe := bootFrom(dir, true); snap != "" || !wipe {
 		t.Errorf("with a wipe pending: %q, %v; want a wipe and no snapshot", snap, wipe)
 	}
 }
