@@ -3,6 +3,7 @@ package ios
 import (
 	"bytes"
 	"encoding/binary"
+	"slices"
 	"testing"
 	"time"
 
@@ -103,10 +104,8 @@ func TestSimcapArgsRemoteQuality(t *testing.T) {
 		}
 		return "", false
 	}
-	has := func(args []string, name string) bool {
-		_, ok := value(args, name)
-		return ok
-	}
+	// has is presence, not value: a trailing flag with no argument is present.
+	has := func(args []string, name string) bool { return slices.Contains(args, name) }
 
 	args := simcapArgs("UDID", opts, simcapTracks{remote: true})
 	if q, ok := value(args, "-remote-quality"); !ok || q != "80" {
