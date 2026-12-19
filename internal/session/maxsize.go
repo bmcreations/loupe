@@ -101,21 +101,31 @@ func ladderRungs(maxSize int) []int {
 	return rungs
 }
 
-// sizeUpScale is how much more the next rung up would cost a stream encoding
-// at cur, in pixels: the square of the edge ratio, since the rungs share one
-// aspect. It is 1 at the top rung.
-func sizeUpScale(maxSize, cur int) float64 {
+// nextRungUp is the rung above cur in the ladder for maxSize, 0 at the top or
+// when cur is not known.
+func nextRungUp(maxSize, cur int) int {
 	if cur <= 0 {
-		return 1
+		return 0
 	}
 	rungs := ladderRungs(maxSize)
 	for i := len(rungs) - 1; i >= 0; i-- {
 		if rungs[i] > cur {
-			up := float64(rungs[i]) / float64(cur)
-			return up * up
+			return rungs[i]
 		}
 	}
-	return 1
+	return 0
+}
+
+// sizeUpScale is how much more the next rung up would cost a stream encoding
+// at cur, in pixels: the square of the edge ratio, since the rungs share one
+// aspect. It is 1 at the top rung.
+func sizeUpScale(maxSize, cur int) float64 {
+	up := nextRungUp(maxSize, cur)
+	if up == 0 {
+		return 1
+	}
+	ratio := float64(up) / float64(cur)
+	return ratio * ratio
 }
 
 func abs(n int) int {

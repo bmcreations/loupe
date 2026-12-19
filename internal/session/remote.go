@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"math"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -55,6 +56,17 @@ const (
 	// just fit would cost a second rebuild when the next cut arrived.
 	remoteSizeUpHold   = 5 * time.Second
 	remoteSizeDownHold = time.Second
+	// A step up that a congestion cut, or a step back down, follows within
+	// remoteSizeRegret was one the link could not carry. Its rung is held off
+	// for remoteSizeRegretHold, and for twice as long after each repeat up to
+	// remoteSizeHoldMax, so a link that cannot carry native is driven into it
+	// about once in two minutes, not every 20 seconds. Staying at the rung for
+	// remoteSizeStable forgives the earlier mistakes. These are the remote
+	// counterpart of android's remoteRaiseRegret.
+	remoteSizeRegret     = 30 * time.Second
+	remoteSizeRegretHold = time.Minute
+	remoteSizeHoldMax    = 2 * time.Minute
+	remoteSizeStable     = 2 * time.Minute
 	// remoteProbeEvery is how often a target is asked again for its native
 	// size after a failed ask, and remoteProbeTimeout how long one ask waits.
 	remoteProbeEvery   = 5 * time.Second
@@ -121,6 +133,12 @@ type remoteTrack struct {
 	native       int
 	sentSize     int
 	sizeAt       time.Time
+	// upAt and upTo are the last step up of the size not yet judged (zero upAt
+	// when none), and holds the rungs held off after one was cut, by the edge a
+	// step up goes to. See judgeStepUp.
+	upAt  time.Time
+	upTo  int
+	holds map[int]sizeHold
 
 	lastKeyAsk atomic.Int64 // unix nanos of the last fan-out keyframe ask
 
@@ -134,6 +152,53 @@ type remoteTrack struct {
 	reason         string // last cap decision, or the last change within the second
 	reasonChanged  bool
 	gateOpen       atomic.Bool
+}
+
+// sizeHold is a rung held off until a time; span is how long the last hold was.
+type sizeHold struct {
+	span  time.Duration
+	until time.Time
+}
+
+// judgeStepUp holds off a rung whose step up the link could not carry: a
+// congestion cut, or a step back down, within remoteSizeRegret of the step. The
+// hold doubles with each repeat. A rung the encoder stays at for
+// remoteSizeStable is forgiven.
+func (r *remoteTrack) judgeStepUp(now time.Time) {
+	if r.upAt.IsZero() {
+		return
+	}
+	age := now.Sub(r.upAt)
+	switch {
+	case age < remoteSizeRegret && (r.rate.lastDec.After(r.upAt) || r.sentSize < r.upTo):
+		span := remoteSizeRegretHold
+		if h, ok := r.holds[r.upTo]; ok {
+			span = min(h.span*2, remoteSizeHoldMax)
+		}
+		if r.holds == nil {
+			r.holds = make(map[int]sizeHold)
+		}
+		r.holds[r.upTo] = sizeHold{span: span, until: now.Add(span)}
+		r.upAt = time.Time{}
+	case r.sentSize < r.upTo:
+		r.upAt = time.Time{}
+	case age >= remoteSizeStable:
+		delete(r.holds, r.upTo)
+		r.upAt = time.Time{}
+	}
+}
+
+// stepUpBlocked reports whether the encoder may not step up to edge now: the
+// rung is held off after a step up the link could not carry, or the link's
+// recorded ceiling would not pick it.
+func (r *remoteTrack) stepUpBlocked(now time.Time, edge, top, fps int, aspect float64) bool {
+	if h, ok := r.holds[edge]; ok && now.Before(h.until) {
+		return true
+	}
+	if c := r.rate.ceiling; !math.IsInf(c, 1) {
+		return sizeForBitRate(int(c), r.rate.hi, top, fps, aspect, r.sentSize) < edge
+	}
+	return false
 }
 
 // RemoteSecond is one second of the remote track, for the trace.
@@ -398,9 +463,14 @@ func (s *Session) remoteRateTick(now time.Time, r *remoteTrack, rs target.Remote
 	// default, and its opening keyframe is made before its first ack can say
 	// otherwise. So the encoder goes back to the start cap and size now,
 	// whatever the last viewer's link carried, without waiting out a size hold.
-	rewind := !any && r.adapted
+	// A stepped stream (adb) is not rewound: its rung table sets size and rate
+	// together, and a rate sent in the linger would launch a new session with
+	// nobody to watch it.
+	_, stepped := rs.(target.SteppedRemoteStream)
+	rewind := !any && r.adapted && !stepped
 	if !any {
 		r.rate.Reset()
+		r.holds, r.upAt = nil, time.Time{}
 	}
 	if rewind {
 		r.sizeAt = time.Time{}
@@ -429,7 +499,7 @@ func (s *Session) remoteRateTick(now time.Time, r *remoteTrack, rs target.Remote
 		sized = s.remoteSizeTick(now, r, rs, bps)
 	}
 	if len(vs) > 0 {
-		r.adapted = true
+		r.adapted = !stepped
 	} else if rewind && sized && r.sentCap == bps {
 		r.adapted = false
 	}
@@ -487,13 +557,21 @@ func (s *Session) remoteSizeTick(now time.Time, r *remoteTrack, rs target.Remote
 		// told from asking for it, and is left to open up to native.
 		top = min(top, r.cfgSize)
 	}
-	// The cap is judged against the next rung's pixels while the encoder is
-	// below it; see remoteRate.SetUpScale.
-	defer func() { r.rate.SetUpScale(sizeUpScale(top, r.sentSize)) }()
 	fps := r.fps
 	if fps <= 0 {
 		fps = target.DefaultMaxFPS
 	}
+	aspect := float64(short) / float64(long)
+	// The cap is judged against the next rung's pixels while the encoder is
+	// below it, unless that step up is held off: see remoteRate.SetUpScale.
+	defer func() {
+		scale := sizeUpScale(top, r.sentSize)
+		if up := nextRungUp(top, r.sentSize); up > 0 && r.stepUpBlocked(now, up, top, fps, aspect) {
+			scale = 1
+		}
+		r.rate.SetUpScale(scale)
+	}()
+	r.judgeStepUp(now)
 	cur := r.sentSize
 	if cur <= 0 {
 		cur = top
@@ -501,7 +579,7 @@ func (s *Session) remoteSizeTick(now time.Time, r *remoteTrack, rs target.Remote
 	// full is the cap's ceiling: at it the stream holds its top rung whatever
 	// the ladder's bits-a-pixel says, as the main track does at its opening
 	// rate.
-	edge := sizeForBitRate(bps, r.rate.hi, top, fps, float64(short)/float64(long), cur)
+	edge := sizeForBitRate(bps, r.rate.hi, top, fps, aspect, cur)
 	if edge <= 0 || edge == r.sentSize {
 		return true
 	}
@@ -513,9 +591,15 @@ func (s *Session) remoteSizeTick(now time.Time, r *remoteTrack, rs target.Remote
 		if now.Sub(r.sizeAt) < hold {
 			return false
 		}
+		if edge > r.sentSize && r.stepUpBlocked(now, edge, top, fps, aspect) {
+			return false
+		}
 	}
 	if err := rs.RemoteMaxSize(edge); err != nil {
 		return false
+	}
+	if edge > r.sentSize && r.sentSize > 0 {
+		r.upAt, r.upTo = now, edge
 	}
 	r.sentSize, r.sizeAt = edge, now
 	return true
@@ -571,6 +655,7 @@ func (s *Session) remoteGateTick(now time.Time, dt time.Duration) {
 	if r.gateStream != rs {
 		r.gateStream, r.sentOpen, r.sentCap = rs, false, DefaultRemoteCapBps
 		r.native, r.sentSize, r.sizeAt = 0, 0, time.Time{}
+		r.holds, r.upAt, r.adapted = nil, time.Time{}, false
 		r.probe, r.probeAt = new(nativeProbe), time.Time{}
 		s.streamMu.Lock()
 		r.cfgSize, r.fps = s.opts.MaxSize, s.opts.MaxFPS

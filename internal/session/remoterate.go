@@ -181,25 +181,30 @@ func (r *remoteRate) Reset() {
 // output to use the 12-19 Mbps caps that the ladder's step up to 2622 needs,
 // which normal UI never makes, so the cap would stall at about 2.5 Mbps and
 // the stream would never leave 1080. While the encoder is below the cap's
-// half, it therefore judges its output and the link's delivery at what the next
-// rung would make of the same content (x scale). It must not do this while the
-// encoder is pressing the cap: then delivery below half of it is the 14:11
-// overshoot, a link that cannot carry what is made, and it blocks as before. A
-// wrong guess is corrected by the usual congestion cut and the size's step back
-// down.
+// half, it therefore judges its demand at what the next rung would make of the
+// same content (x scale).
+//
+// Only the demand is scaled. The link's delivery is not: it has carried what
+// the encoder makes now, which says nothing about the larger rung's output,
+// and crediting it x scale let any link carrying 1.7 Mbps raise the cap to
+// 20 Mbps. It must still keep up with what is made, or an under-delivering
+// link (the 14:11 overshoot) could raise. Whether the larger rung fits the
+// link is for the size ladder to find out, with a hold after a step up that
+// is cut (remoteTrack.judgeStepUp) and the ceiling this records.
 func (r *remoteRate) SetUpScale(scale float64) { r.upScale = max(scale, 1) }
 
 // raisable reports whether content and link support raising a cap of cap bps:
 // the encoder fills at least half of it and the link carries at least half.
-// idle is true when even the next size rung's output would not.
+// Below that, the demand at the next rung's size stands in for the encoder's,
+// and the link need only keep up with what the encoder makes. idle is true
+// when even the next size rung's output would not fill half the cap.
 func (r *remoteRate) raisable(delivered, cap float64) (ok, idle bool) {
 	need := cap * 0.5
 	if r.prodBps >= need {
 		return delivered >= need, false
 	}
-	scale := max(r.upScale, 1)
-	idle = r.prodBps*scale < need
-	return !idle && delivered*scale >= need, idle
+	idle = r.prodBps*max(r.upScale, 1) < need
+	return !idle && delivered >= r.prodBps*0.9, idle
 }
 
 // Cap is the current cap in bits per second.
@@ -247,6 +252,13 @@ func (r *remoteRate) Tick(now time.Time, vs []rateViewer, producedTotal uint64) 
 		return now.Sub(t)
 	}
 
+	// Paths change: forget a capacity that has not been confirmed lately. Also
+	// while the cap is not being raised, since the size ladder reads it too
+	// (remoteTrack.stepUpBlocked).
+	if since(r.ceilingAt) >= remoteRateForget {
+		r.ceiling = math.Inf(1)
+	}
+
 	// Congestion always cuts, as voxl's RateCtl does; the delivered rate
 	// sets the ceiling only when the link was being pushed. Holding instead
 	// when the encoder was not filling the cap (8f3b7b27) left the 14:11 app
@@ -257,9 +269,12 @@ func (r *remoteRate) Tick(now time.Time, vs []rateViewer, producedTotal uint64) 
 	case congested && since(r.lastDec) >= remoteRateCutEvery:
 		t := cap * 0.85
 		// Delivery says something about capacity only when the link was
-		// being pushed: congestion from one big frame on an idle screen
-		// would otherwise pin the ceiling at a few kbps.
-		if w.DeliveredBps > 0 && w.DeliveredBps >= cap*0.5 {
+		// being pushed, by a cap it half filled or by an encoder making
+		// more than arrived: congestion from one big frame on an idle
+		// screen would otherwise pin the ceiling at a few kbps. The
+		// second is a step up to a size the link cannot carry, which
+		// leaves delivery under half of the cap.
+		if w.DeliveredBps > 0 && (w.DeliveredBps >= cap*0.5 || r.prodBps > w.DeliveredBps*1.2) {
 			r.ceiling, r.ceilingAt = w.DeliveredBps, now
 			if d := w.DeliveredBps * 0.85; d < t {
 				t = d
@@ -287,10 +302,6 @@ func (r *remoteRate) Tick(now time.Time, vs []rateViewer, producedTotal uint64) 
 			return r.cap, rateSlowStart
 		}
 	case since(r.lastDec) >= time.Second:
-		// Paths change: forget a capacity that has not been confirmed lately.
-		if since(r.ceilingAt) >= remoteRateForget {
-			r.ceiling = math.Inf(1)
-		}
 		// Recover quickly to just under the known capacity, then probe past
 		// it gently so a busy link is not driven into the queue every
 		// couple of seconds.
