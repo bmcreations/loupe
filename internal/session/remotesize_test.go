@@ -133,18 +133,46 @@ func TestRemoteSizeTickSteps(t *testing.T) {
 	}
 }
 
-// A stream opened at a configured size is capped by it, whatever the link.
+// A size other than the default was asked for on purpose and bounds the remote
+// ladder in both directions: under the target's native size it is the top rung,
+// and over the ladder's 1080 it is reached, but never past what the target has.
+// The target answers in each case, so it is the configured size doing the
+// bounding. 1080 itself cannot be told from the default and leaves native open
+// (TestRemoteSizeTickUsesTheTargetsNativeSize).
 func TestRemoteSizeTickHonoursConfiguredSize(t *testing.T) {
-	fr := &sizedRemote{fakeRemote: newFakeRemote()}
-	s := sizeSession(t, fr, target.Options{MaxFPS: 60, MaxSize: 1080})
-	s.remoteSizeTick(time.Now(), s.remote, fr, remoteCapMax)
-	if got := fr.sent(); !slices.Equal(got, []int{1080}) {
-		t.Fatalf("sizes %v at the ceiling with MaxSize 1080, want [1080]", got)
+	cases := []struct {
+		name         string
+		maxSize      int
+		w, h         int // the target's native size
+		want         []int
+		wantAtTheCap int // the last size once the cap has reached the ceiling
+	}{
+		{"below the default", 720, nativeW, nativeH, []int{720}, 720},
+		// The first pick, before the probe answers, is the configured size.
+		{"below the default on a small target", 720, 400, 640, []int{720, 640}, 640},
+		{"above the default", 1440, nativeW, nativeH, []int{1080, 1440}, 1440},
+		{"above the default on a smaller target", 2000, 640, 1280, []int{1080, 1280}, 1280},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			fr := &sizedRemote{fakeRemote: newFakeRemote()}
+			s := sizeSession(t, fr, target.Options{MaxFPS: 60, MaxSize: c.maxSize})
+			s.target = sizerTarget{w: c.w, h: c.h}
+			now := time.Now()
+			s.remoteSizeTick(now, s.remote, fr, remoteCapStart)
+			waitFor(t, "the native size probe", func() bool { return s.remote.probe.edge.Load() == int64(max(c.w, c.h)) })
+			s.remoteSizeTick(now.Add(remoteSizeUpHold), s.remote, fr, remoteCapMax)
+			got := fr.sent()
+			if !slices.Equal(got, c.want) {
+				t.Fatalf("sizes %v with MaxSize %d on a %dx%d target, want %v", got, c.maxSize, c.w, c.h, c.want)
+			}
+			if last := got[len(got)-1]; last != c.wantAtTheCap {
+				t.Fatalf("size %d at the ceiling, want %d", last, c.wantAtTheCap)
+			}
+		})
 	}
 }
 
-// The native edge is the largest the main track has been: it steps down on a
-// slow link, and the remote ladder must still reach native when it recovers.
 // A simulator opens its main track at the configured 1080, so the remote
 // ladder's top rung is the size the target reports, not the one it opened at.
 func TestRemoteSizeTickUsesTheTargetsNativeSize(t *testing.T) {
@@ -164,20 +192,6 @@ func TestRemoteSizeTickUsesTheTargetsNativeSize(t *testing.T) {
 	s.remoteSizeTick(now.Add(remoteSizeUpHold), r, fr, remoteCapMax)
 	if got := fr.sent(); !slices.Equal(got, []int{1080, nativeH}) {
 		t.Fatalf("sizes %v at the ceiling, want native %d", got, nativeH)
-	}
-}
-
-// A size below 1080 was asked for on purpose, and bounds the remote too.
-func TestRemoteSizeTickKeepsASmallerConfiguredSize(t *testing.T) {
-	fr := &sizedRemote{fakeRemote: newFakeRemote()}
-	s := sizeSession(t, fr, target.Options{MaxFPS: 60, MaxSize: 720})
-	s.target = sizerTarget{w: nativeW, h: nativeH}
-	now := time.Now()
-	s.remoteSizeTick(now, s.remote, fr, remoteCapStart)
-	waitFor(t, "the native size probe", func() bool { return s.remote.probe.edge.Load() == nativeH })
-	s.remoteSizeTick(now.Add(remoteSizeUpHold), s.remote, fr, remoteCapMax)
-	if got := fr.sent(); !slices.Equal(got, []int{720}) {
-		t.Fatalf("sizes %v with MaxSize 720, want [720]", got)
 	}
 }
 
@@ -201,6 +215,8 @@ func TestRemoteSizeTickProbeFailureFallsBack(t *testing.T) {
 	waitFor(t, "the native size probe", func() bool { return s.remote.probe.edge.Load() == nativeH })
 }
 
+// The native edge is the largest the main track has been: it steps down on a
+// slow link, and the remote ladder must still reach native when it recovers.
 func TestRemoteSizeTickRemembersNative(t *testing.T) {
 	fr := &sizedRemote{fakeRemote: newFakeRemote()}
 	s := sizeSession(t, fr, target.Options{MaxFPS: 60})
@@ -238,5 +254,173 @@ func TestRemoteSizeResetsWithTheStream(t *testing.T) {
 	s.remoteSizeTick(now.Add(20*time.Millisecond), s.remote, second, remoteCapStart)
 	if got := second.sent(); !slices.Equal(got, []int{1080}) {
 		t.Fatalf("new stream sizes %v, want [1080]", got)
+	}
+}
+
+// capRemote records the caps sent to the remote encoder.
+type capRemote struct {
+	*sizedRemote
+	cmu  sync.Mutex
+	caps []int
+}
+
+func (f *capRemote) RemoteCap(bps int) error {
+	f.cmu.Lock()
+	f.caps = append(f.caps, bps)
+	f.cmu.Unlock()
+	return f.sizedRemote.RemoteCap(bps)
+}
+
+func (f *capRemote) sentCaps() []int {
+	f.cmu.Lock()
+	defer f.cmu.Unlock()
+	return slices.Clone(f.caps)
+}
+
+// When the last remote viewer leaves, the encoder goes back to the start cap
+// and size at once, so the next viewer's opening keyframe is not made at the
+// native size and 20 Mbps its predecessor's link carried.
+func TestRemoteRewindsWhenTheLastViewerLeaves(t *testing.T) {
+	fr := &capRemote{sizedRemote: &sizedRemote{fakeRemote: newFakeRemote()}}
+	s := sizeSession(t, fr, target.Options{MaxFPS: 60})
+	s.target = sizerTarget{w: nativeW, h: nativeH}
+	id, _ := s.AddViewerWith(ViewerOptions{Acks: true})
+	s.mu.RLock()
+	v := s.viewers[id]
+	s.mu.RUnlock()
+
+	now := time.Now()
+	seq := uint64(0)
+	step := func(d time.Duration) {
+		now = now.Add(d)
+		seq++
+		v.flow.Sent(seq, 1000, now)
+		v.flow.Ack(seq, now.Add(10*time.Millisecond))
+		s.remoteGateTick(now, d)
+	}
+	step(100 * time.Millisecond)
+	waitFor(t, "the native size probe", func() bool { return s.remote.probe.edge.Load() == nativeH })
+	// The link has carried the encoder to the ceiling and the ladder to native.
+	s.remote.rate.cap, s.remote.rate.slowStart = remoteCapMax, false
+	step(remoteSizeUpHold)
+	if caps, sizes := fr.sentCaps(), fr.sent(); caps[len(caps)-1] != remoteCapMax || sizes[len(sizes)-1] != nativeH {
+		t.Fatalf("caps %v sizes %v, want the ceiling and native before the viewer leaves", caps, sizes)
+	}
+
+	s.RemoveViewer(id)
+	// No size hold applies: the encoder was just set to native.
+	now = now.Add(10 * time.Millisecond)
+	s.remoteGateTick(now, 10*time.Millisecond)
+	caps, sizes := fr.sentCaps(), fr.sent()
+	if caps[len(caps)-1] != remoteCapStart {
+		t.Errorf("caps %v after the last viewer left, want the start cap %d", caps, remoteCapStart)
+	}
+	if sizes[len(sizes)-1] != sizeRungs[0] {
+		t.Errorf("sizes %v after the last viewer left, want %d", sizes, sizeRungs[0])
+	}
+	if got := s.remote.capBps.Load(); got != remoteCapStart {
+		t.Errorf("traced cap %d, want %d", got, remoteCapStart)
+	}
+
+	// It is done once: an empty track sends nothing more.
+	nc, ns := len(fr.sentCaps()), len(fr.sent())
+	for i := 0; i < 5; i++ {
+		now = now.Add(10 * time.Millisecond)
+		s.remoteGateTick(now, 10*time.Millisecond)
+	}
+	if len(fr.sentCaps()) != nc || len(fr.sent()) != ns {
+		t.Errorf("empty track kept sending: caps %v sizes %v", fr.sentCaps(), fr.sent())
+	}
+}
+
+// A probe ends when its session does, rather than waiting out its timeout on a
+// helper that is gone.
+func TestNativeProbeEndsWithTheSession(t *testing.T) {
+	entered := make(chan struct{})
+	tgt := blockingSizer{entered: entered}
+	done := make(chan struct{})
+	var p nativeProbe
+	p.ask(tgt, done)
+	<-entered
+	if !p.busy.Load() {
+		t.Fatal("the ask finished before the session ended")
+	}
+	start := time.Now()
+	close(done)
+	waitFor(t, "the ask to end", func() bool { return !p.busy.Load() })
+	if d := time.Since(start); d >= remoteProbeTimeout/2 {
+		t.Fatalf("ask took %v to end after the session closed", d)
+	}
+	if got := p.edge.Load(); got != 0 {
+		t.Fatalf("probe edge %d from a cancelled ask", got)
+	}
+}
+
+// blockingSizer waits for its context to end, as a helper that never answers.
+type blockingSizer struct {
+	target.Target
+	entered chan struct{}
+}
+
+func (b blockingSizer) ScreenSize(ctx context.Context) (int, int, error) {
+	close(b.entered)
+	<-ctx.Done()
+	return 0, 0, ctx.Err()
+}
+
+// ladderRun drives rate control and the remote size ladder together against a
+// clean link, with an encoder whose output follows the content: what a screen
+// makes at 1080 scaled by the pixels of the size it is encoded at, up to the
+// cap. It is the controller's own inputs, as remoteRateTick and remoteSizeTick
+// give them, without the session around them.
+func ladderRun(content1080 float64, d time.Duration, useScale bool) (size, cap int) {
+	const fps = 60
+	r := newRemoteRate()
+	now := time.Unix(1000, 0)
+	var bytes uint64
+	cur, changedAt := sizeRungs[0], now
+	for end := now.Add(d); now.Before(end); {
+		now = now.Add(100 * time.Millisecond)
+		px := float64(cur) / float64(sizeRungs[0])
+		prod := min(content1080*px*px, float64(r.Cap()))
+		bytes += uint64(prod / 8 / 10)
+		if useScale {
+			r.SetUpScale(sizeUpScale(nativeH, cur))
+		}
+		c, _ := r.Tick(now, []rateViewer{{QueueMs: 2, OldestMs: 40, BaseMs: 40, DeliveredBps: prod}}, bytes)
+		if edge := sizeForBitRate(c, r.hi, nativeH, fps, phoneAspect, cur); edge != cur {
+			hold := remoteSizeDownHold
+			if edge > cur {
+				hold = remoteSizeUpHold
+			}
+			if now.Sub(changedAt) >= hold {
+				cur, changedAt = edge, now
+			}
+		}
+	}
+	return cur, r.Cap()
+}
+
+// The ladder's step to native needs a cap near 20 Mbps, and rate control raises
+// the cap only while the encoder fills half of it. At 497x1080 a screen making
+// 2 Mbps, a modest scroll, cannot fill 9.5 Mbps, so the cap stalled near
+// 2.5 Mbps and native was out of reach on any link. Judged at the next rung's
+// pixels, it climbs.
+func TestRemoteLadderReachesNativeOnACleanLink(t *testing.T) {
+	if size, cap := ladderRun(2_000_000, 60*time.Second, false); size == nativeH {
+		t.Fatalf("native reached without the size scale (cap %d): the stall this guards is gone", cap)
+	}
+	size, cap := ladderRun(2_000_000, 60*time.Second, true)
+	if size != nativeH || cap != remoteCapMax {
+		t.Fatalf("a 2 Mbps screen on a clean link ends at %d with cap %d, want native %d at %d", size, cap, nativeH, remoteCapMax)
+	}
+}
+
+// A still screen says nothing about the path, whatever the next rung would make
+// of it: the cap and the size stay at the start.
+func TestRemoteLadderStaysPutOnAnIdleScreen(t *testing.T) {
+	size, cap := ladderRun(50_000, 60*time.Second, true)
+	if size != sizeRungs[0] || cap != remoteCapStart {
+		t.Fatalf("an idle screen ends at %d with cap %d, want %d at %d", size, cap, sizeRungs[0], remoteCapStart)
 	}
 }

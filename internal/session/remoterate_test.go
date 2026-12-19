@@ -380,3 +380,24 @@ func TestRemoteRateSetRange(t *testing.T) {
 		t.Fatalf("cap %d over the ceiling", r.Cap())
 	}
 }
+
+// The size scale applies while the encoder is below half the cap. While it is
+// pressing the cap, the link carrying under half of it is the 14:11 overshoot
+// and still blocks a raise, however large the next rung is.
+func TestRemoteRateSizeScaleDoesNotRaiseOnAnUnderdeliveringLink(t *testing.T) {
+	x := newRateRun()
+	x.r.cap, x.r.slowStart = 4_000_000, false
+	x.r.SetUpScale(5.9)
+	stuck := rateViewer{QueueMs: 20, OldestMs: 60, BaseMs: 56, DeliveredBps: 1_500_000}
+	caps, _ := x.run(5*time.Second, stuck, 3_500_000)
+	if m := maxInt(caps); m > 4_000_000 {
+		t.Errorf("raised to %d with 1.5 of 4 Mbps delivered while the encoder pressed the cap", m)
+	}
+	// The same link below the cap is a screen with room to grow: it raises.
+	y := newRateRun()
+	y.r.SetUpScale(5.9)
+	caps, _ = y.run(2*time.Second, rateViewer{QueueMs: 2, OldestMs: 40, BaseMs: 40, DeliveredBps: 1_500_000}, 1_500_000)
+	if m := maxInt(caps); m <= remoteCapStart {
+		t.Errorf("cap stayed at %d with 1.5 Mbps made and a rung of 5.9x pixels ahead", m)
+	}
+}

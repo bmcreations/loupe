@@ -36,6 +36,11 @@ type remoteRate struct {
 	ceiling   float64
 	ceilingAt time.Time
 
+	// upScale is how many times more pixels the next rung up of the size
+	// ladder has than the one the encoder runs at (sizeUpScale), 1 when there
+	// is none. See SetUpScale.
+	upScale float64
+
 	// produced rate, measured over windows of at least remoteRateWindow.
 	prodBytes uint64
 	prodAt    time.Time
@@ -168,6 +173,35 @@ func (r *remoteRate) Reset() {
 	*r = remoteRate{lo: r.lo, start: r.start, hi: r.hi, cap: r.start, slowStart: true, ceiling: math.Inf(1)}
 }
 
+// SetUpScale tells the controller how many times more pixels the encoder's
+// next size rung has than the size it runs at now.
+//
+// "The content uses the cap" is judged at the encoder's current size, and a
+// small size cannot fill a large cap: at 497x1080 a phone needs 6-9 Mbps of
+// output to use the 12-19 Mbps caps that the ladder's step up to 2622 needs,
+// which normal UI never makes, so the cap would stall at about 2.5 Mbps and
+// the stream would never leave 1080. While the encoder is below the cap's
+// half, it therefore judges its output and the link's delivery at what the next
+// rung would make of the same content (x scale). It must not do this while the
+// encoder is pressing the cap: then delivery below half of it is the 14:11
+// overshoot, a link that cannot carry what is made, and it blocks as before. A
+// wrong guess is corrected by the usual congestion cut and the size's step back
+// down.
+func (r *remoteRate) SetUpScale(scale float64) { r.upScale = max(scale, 1) }
+
+// raisable reports whether content and link support raising a cap of cap bps:
+// the encoder fills at least half of it and the link carries at least half.
+// idle is true when even the next size rung's output would not.
+func (r *remoteRate) raisable(delivered, cap float64) (ok, idle bool) {
+	need := cap * 0.5
+	if r.prodBps >= need {
+		return delivered >= need, false
+	}
+	scale := max(r.upScale, 1)
+	idle = r.prodBps*scale < need
+	return !idle && delivered*scale >= need, idle
+}
+
 // Cap is the current cap in bits per second.
 func (r *remoteRate) Cap() int { return r.cap }
 
@@ -204,6 +238,7 @@ func (r *remoteRate) Tick(now time.Time, vs []rateViewer, producedTotal uint64) 
 	congested := w.congested()
 	clear := w.QueueMs <= remoteQueueClear
 	cap := float64(r.cap)
+	canRaise, idle := r.raisable(w.DeliveredBps, cap)
 
 	since := func(t time.Time) time.Duration {
 		if t.IsZero() {
@@ -236,12 +271,12 @@ func (r *remoteRate) Tick(now time.Time, vs []rateViewer, producedTotal uint64) 
 		return r.cap, rateCongested
 	case congested:
 		return r.cap, rateHold
-	case !clear || !r.haveProd || r.prodBps < cap*0.5 || w.DeliveredBps < cap*0.5:
+	case !clear || !r.haveProd || !canRaise:
 		// Raise only while the content uses the cap and the link carries at
 		// least half of it, as voxl does: an idle screen says nothing about
 		// the path, and raising on what the encoder made rather than what
 		// arrived took the 14:11 app run to 8 Mbps on a ~2 Mbps link.
-		if r.haveProd && r.prodBps < cap*0.5 {
+		if r.haveProd && idle {
 			return r.cap, rateIdle
 		}
 		return r.cap, rateHold
