@@ -15,7 +15,7 @@ import (
 //
 // Differences from voxl: the start is remoteCapStart, not 8 Mbps; the
 // congestion thresholds are wider for cellular jitter (see below); the bounds
-// are 0.5 and 8 Mbps; "the content uses the cap" is the remote encoder's own
+// are 2 and 20 Mbps; "the content uses the cap" is the remote encoder's own
 // output rate rather than the best delivered rate, because the gate holds the
 // encoder while the link is full and a held encoder would otherwise read as an
 // idle screen forever.
@@ -58,11 +58,17 @@ const (
 	// there marked congested; voxl's default floor (min-kbps) is 2 Mbps and it
 	// carried 1-2.6 Mbps on the same link.
 	remoteCapMin = 2_000_000
-	remoteCapMax = 8_000_000
+	// remoteCapMax was 8 Mbps, which held a phone at 1080 but is 0.04 bits a
+	// pixel at an iPhone 17's native 1206x2622 and 60 fps, too few to keep
+	// text sharp in motion. At 20 Mbps the remote size ladder (remoteSizeTick)
+	// reaches native on a LAN or a fast Tailscale path. The delay-based
+	// controller still cuts to the delivery rate when acks show queueing, so a
+	// link below it never sees the ceiling.
+	remoteCapMax = 20_000_000
 	// remoteCapStart is where a new remote viewer starts. The 12:09 cellular
 	// run carried 1.3-1.7 Mbps; starting at 4 Mbps queued 270 ms of frames on
-	// every join before the first cut. Slow start reaches the ceiling on a
-	// clean link in about a second.
+	// every join before the first cut. Slow start reaches the 8 Mbps this was
+	// sized for in about a second, and the 20 Mbps ceiling in about 1.5.
 	remoteCapStart = 2_500_000
 
 	remoteRateEval      = 100 * time.Millisecond

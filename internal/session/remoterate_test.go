@@ -209,16 +209,20 @@ func TestRemoteRateIdleScreenDoesNotRaise(t *testing.T) {
 func TestRemoteRateCleanLinkRampsUp(t *testing.T) {
 	x := newRateRun()
 	clean := rateViewer{QueueMs: 2, OldestMs: 40, BaseMs: 40, DeliveredBps: 6_000_000}
-	// Content fills whatever the cap is.
+	// Content fills whatever the cap is, and a clean link carries it: the
+	// controller raises only while delivery is at least half the cap.
 	for i := 0; i < 100; i++ {
-		x.run(100*time.Millisecond, clean, float64(x.r.Cap()))
+		v := clean
+		v.DeliveredBps = float64(x.r.Cap())
+		x.run(100*time.Millisecond, v, float64(x.r.Cap()))
 	}
 	if got := x.r.Cap(); got != remoteCapMax {
 		t.Fatalf("clean busy link: cap %d, want %d", got, remoteCapMax)
 	}
 
-	// Congestion at 3 Mbps delivery sets a ceiling and cuts.
-	x.run(300*time.Millisecond, rateViewer{QueueMs: 100, OldestMs: 300, BaseMs: 40, DeliveredBps: 5_000_000}, 8_000_000)
+	// Congestion while delivering 12 Mbps, over half the cap, sets that as
+	// the ceiling and cuts to 85% of it.
+	x.run(300*time.Millisecond, rateViewer{QueueMs: 100, OldestMs: 300, BaseMs: 40, DeliveredBps: 12_000_000}, 20_000_000)
 	cut := x.r.Cap()
 	if cut >= remoteCapMax {
 		t.Fatalf("no cut: %d", cut)
@@ -231,7 +235,7 @@ func TestRemoteRateCleanLinkRampsUp(t *testing.T) {
 	if !sawRecover || x.r.Cap() <= cut {
 		t.Errorf("cap did not recover: %d -> %d", cut, x.r.Cap())
 	}
-	if x.r.Cap() < int(5_000_000*0.9) {
+	if x.r.Cap() < int(12_000_000*0.9) {
 		t.Errorf("cap %d below 90%% of the ceiling", x.r.Cap())
 	}
 }

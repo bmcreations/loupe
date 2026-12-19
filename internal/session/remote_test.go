@@ -298,14 +298,17 @@ func TestGateSendsOnlyOnChange(t *testing.T) {
 	step()
 	v.flow.Ack(1, now)
 	step()
-	waitOps(t, fr, "key", "open", "cap")
+	// The first size goes out with it: a new encoder's size is not known, so
+	// the ladder's pick is sent once, and with the cap at the 2.5 Mbps start
+	// it is below native.
+	waitOps(t, fr, "key", "open", "cap", "size")
 
 	// A frame in flight for 2 s (base 400 ms from the first ack) is stuck:
 	// written off, keyframe, no hold.
 	s.remote.lastKeyAsk.Store(0) // the join's ask is inside remoteKeyInterval
 	v.flow.Sent(2, 1000, now.Add(-2*time.Second))
 	step()
-	waitOps(t, fr, "key", "open", "cap", "key")
+	waitOps(t, fr, "key", "open", "cap", "size", "key")
 	if b := v.flow.Snapshot(now).Backlog; b != 0 {
 		t.Fatalf("backlog = %d after the write-off, want 0", b)
 	}
@@ -315,7 +318,7 @@ func TestGateSendsOnlyOnChange(t *testing.T) {
 
 	s.RemoveViewer(id)
 	step()
-	waitOps(t, fr, "key", "open", "cap", "key", "hold")
+	waitOps(t, fr, "key", "open", "cap", "size", "key", "hold")
 }
 
 // A relaunched stream's encoder starts held, so the gate sends its state again.
