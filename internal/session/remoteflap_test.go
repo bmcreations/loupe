@@ -1,6 +1,8 @@
 package session
 
 import (
+	"math"
+	"slices"
 	"testing"
 	"time"
 
@@ -143,8 +145,8 @@ func TestRemoteLadderDoesNotFlapOnAConstrainedLink(t *testing.T) {
 			}
 		}
 		// Each failed attempt may write the viewer off a few times before the cap
-		// comes down; none are written off between attempts.
-		if n := len(st.nativeUps); st.stuck > 4*n {
+		// comes down; at most two are written off per attempt.
+		if n := len(st.nativeUps); st.stuck > 2*n {
 			t.Errorf("link %.0f Mbps: viewer written off %d times in %d native attempts", link/1e6, st.stuck, n)
 		}
 		// The 900p/1080p baseline is not left again and again: at most one dip
@@ -152,5 +154,52 @@ func TestRemoteLadderDoesNotFlapOnAConstrainedLink(t *testing.T) {
 		if n := len(st.nativeUps); st.under1080 > n {
 			t.Errorf("link %.0f Mbps: %d steps below 1080 in %d native attempts", link/1e6, st.under1080, n)
 		}
+	}
+}
+
+// The link's recorded ceiling keeps the ladder off a rung the ceiling would
+// not pick, and lets it go once the ceiling is forgotten.
+func TestRemoteSizeStepUpIsBoundedByTheLinkCeiling(t *testing.T) {
+	fr := &sizedRemote{fakeRemote: newFakeRemote()}
+	s := sizeSession(t, fr, target.Options{MaxFPS: 60})
+	now := time.Now()
+	s.remoteSizeTick(now, s.remote, fr, remoteCapStart)
+	s.remote.rate.ceiling = 4_000_000
+	s.remoteSizeTick(now.Add(remoteSizeUpHold), s.remote, fr, remoteCapMax)
+	if got := fr.sent(); !slices.Equal(got, []int{1080}) {
+		t.Fatalf("sizes %v with a 4 Mbps ceiling, want native held off", got)
+	}
+	s.remote.rate.ceiling = math.Inf(1)
+	s.remoteSizeTick(now.Add(2*remoteSizeUpHold), s.remote, fr, remoteCapMax)
+	if got := fr.sent(); !slices.Equal(got, []int{1080, nativeH}) {
+		t.Fatalf("sizes %v after the ceiling was forgotten, want native", got)
+	}
+}
+
+// A held-off rung stays held through a viewer that has gone quiet (written off
+// by the gate): only the last viewer leaving, or a new stream, clears it.
+func TestRemoteSizeHoldSurvivesAQuietViewer(t *testing.T) {
+	fr := &sizedRemote{fakeRemote: newFakeRemote()}
+	s := sizeSession(t, fr, target.Options{MaxFPS: 60})
+	id, _ := s.AddViewerWith(ViewerOptions{Acks: true})
+	now := time.Now()
+	s.remoteSizeTick(now, s.remote, fr, remoteCapStart)
+	s.remote.holds = map[int]sizeHold{nativeH: {span: remoteSizeRegretHold, until: now.Add(remoteSizeRegretHold)}}
+	for i := 0; i < 10; i++ { // longer than remoteSilence with no ack at all
+		now = now.Add(time.Second)
+		s.remoteGateTick(now, time.Second)
+	}
+	if _, ok := s.remote.holds[nativeH]; !ok {
+		t.Fatalf("hold cleared while the viewer was only quiet")
+	}
+	s.remoteSizeTick(now.Add(remoteSizeUpHold), s.remote, fr, remoteCapMax)
+	if got := fr.sent(); !slices.Equal(got, []int{1080}) {
+		t.Fatalf("sizes %v inside the hold, want native held off", got)
+	}
+	s.RemoveViewer(id)
+	now = now.Add(time.Second)
+	s.remoteGateTick(now, time.Second)
+	if len(s.remote.holds) != 0 {
+		t.Errorf("holds %v after the last viewer left, want none", s.remote.holds)
 	}
 }

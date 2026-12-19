@@ -401,3 +401,26 @@ func TestRemoteRateSizeScaleDoesNotRaiseOnAnUnderdeliveringLink(t *testing.T) {
 		t.Errorf("cap stayed at %d with 1.5 Mbps made and a rung of 5.9x pixels ahead", m)
 	}
 }
+
+// A rung's pixel scale raises the cap for a screen with room to grow only
+// when the link carries what the encoder already makes. A link delivering 1.0
+// of the 2.5 Mbps made, at a 6 Mbps cap with a rung of 5.9x pixels ahead, is
+// the 2 Mbps link the scale must not drive to 20 Mbps.
+func TestRemoteRateSizeScaleNeedsDeliveryToCoverProduction(t *testing.T) {
+	x := newRateRun()
+	x.r.cap, x.r.slowStart = 6_000_000, false
+	x.r.SetUpScale(5.9)
+	short := rateViewer{QueueMs: 2, OldestMs: 40, BaseMs: 40, DeliveredBps: 1_000_000}
+	caps, _ := x.run(10*time.Second, short, 2_500_000)
+	if m := maxInt(caps); m > 6_000_000 {
+		t.Errorf("raised to %d with 1.0 of the 2.5 Mbps made delivered", m)
+	}
+	// The same screen with the link carrying all of it does raise.
+	y := newRateRun()
+	y.r.cap, y.r.slowStart = 6_000_000, false
+	y.r.SetUpScale(5.9)
+	caps, _ = y.run(10*time.Second, rateViewer{QueueMs: 2, OldestMs: 40, BaseMs: 40, DeliveredBps: 2_500_000}, 2_500_000)
+	if m := maxInt(caps); m <= 6_000_000 {
+		t.Errorf("cap stayed at %d with all 2.5 Mbps delivered and a rung of 5.9x pixels ahead", m)
+	}
+}
