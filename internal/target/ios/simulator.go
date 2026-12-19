@@ -589,10 +589,19 @@ type simcapTracks struct {
 	passthrough bool
 	// remote is the gated second H.264 encode on fd 4 (`-remote`).
 	remote bool
+	// remoteQuality is the remote encode's quality target, 1-100, sent as
+	// `-remote-quality`; zero means simRemoteQuality. Read only with remote.
+	remoteQuality int
 }
 
-func openSimcapTracks(ctx context.Context, bin, udid, name string, opts target.Options, tracks simcapTracks, extra ...string) (*simStream, error) {
-	passthrough := tracks.passthrough
+// simRemoteQuality is the -remote-quality simcap is started with: the remote
+// encoder's quality ceiling, 1 to 100 (simcap's default is 60). The data-rate
+// cap rate control sets is what holds the track to a slow link; the quality
+// target only decides how much of a fast one it uses.
+const simRemoteQuality = 80
+
+// simcapArgs is simcap's argv for a stream: the udid first, then the flags.
+func simcapArgs(udid string, opts target.Options, tracks simcapTracks, extra ...string) []string {
 	args := []string{udid}
 	if opts.BitRate > 0 {
 		args = append(args, "-bitrate", fmt.Sprint(opts.BitRate))
@@ -613,12 +622,23 @@ func openSimcapTracks(ctx context.Context, bin, udid, name string, opts target.O
 		keyint = simKeyframeIntervalSec
 	}
 	args = append(args, "-keyint", fmt.Sprint(keyint))
-	if passthrough {
+	if tracks.passthrough {
 		args = append(args, "-hevc")
 	}
 	if tracks.remote {
 		args = append(args, "-remote")
+		quality := tracks.remoteQuality
+		if quality <= 0 {
+			quality = simRemoteQuality
+		}
+		args = append(args, "-remote-quality", fmt.Sprint(quality))
 	}
+	return args
+}
+
+func openSimcapTracks(ctx context.Context, bin, udid, name string, opts target.Options, tracks simcapTracks, extra ...string) (*simStream, error) {
+	passthrough := tracks.passthrough
+	args := simcapArgs(udid, opts, tracks, extra...)
 	// Not CommandContext: ctx is the open request's, and the stream outlives
 	// it. Close ends simcap by closing its stdin.
 	cmd := exec.Command(bin, args...)
