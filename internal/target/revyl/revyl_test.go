@@ -391,3 +391,35 @@ func TestRevylTargetOpensWHEPAndMapsTouches(t *testing.T) {
 		t.Fatalf("Scroll = %v, want ErrNoControl", err)
 	}
 }
+
+// Stop counts as done only when the CLI says so: stopped, or a stop
+// requested while the device winds down. Anything else is an error, so the
+// caller keeps the session and retries rather than forgetting one that
+// may still bill. A vendor error is redacted like a failed command's.
+func TestStopNeedsAnAffirmativeAnswer(t *testing.T) {
+	ctx := t.Context()
+	for _, c := range []struct {
+		name, out, want string
+	}{
+		{"stopped", `{"stopped":true}`, ""},
+		{"stop requested", `{"stopped":false,"stop_requested":true}`, ""},
+		{"no output", ``, "revyl device stop: unrecognized response"},
+		{"malformed", `Stopping device...`, "revyl device stop: unrecognized response"},
+		{"both false", `{"stopped":false,"stop_requested":false}`, "revyl device stop: not confirmed"},
+		{"vendor error", `{"stopped":false,"error":"worker https://w-1.revyl.test/s/abc?token=secret unreachable"}`, "revyl device stop: worker <url> unreachable"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newFakeRevyl(t)
+			if err := os.WriteFile(filepath.Join(f.dir, "device-stop.json"), []byte(c.out), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			err := f.cli.Stop(ctx, testSession)
+			switch {
+			case c.want == "" && err != nil:
+				t.Fatalf("Stop = %v, want nil", err)
+			case c.want != "" && (err == nil || err.Error() != c.want):
+				t.Fatalf("Stop = %v, want %q", err, c.want)
+			}
+		})
+	}
+}

@@ -27,11 +27,16 @@ const (
 	// (revyl.com), reached through the user's own revyl CLI and account. Its
 	// video comes over WHEP and its input as CLI gestures; nothing about it is
 	// local, so it has no adb serial and no simctl UDID. Package revyl holds
-	// the target.
+	// the target. Kept for backwards compatibility; new custom cloud targets
+	// use KindCloud.
 	KindRevyl Kind = "revyl"
 	// KindAPKSim is an apksim simulator: Android 17 run by Google's apksim
 	// engine as a host process, with no VM. Its id is apksim:<name>.
 	KindAPKSim Kind = "apksim"
+	// KindCloud is a cloud Android emulator or iOS simulator streamed through
+	// a custom provider transport rather than local adb or simcap. The
+	// owning provider is carried on TargetInfo.Cloud.
+	KindCloud Kind = "cloud"
 )
 
 // AcceptsInput reports whether a stream of this kind can take touch and key

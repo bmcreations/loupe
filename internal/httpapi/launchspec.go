@@ -385,9 +385,10 @@ func (s *Server) launchApp(ctx context.Context, t target.Target, req InputReques
 		}
 		skips = append(skips, more...)
 	}
-	if s.remote.Holds(t.ID()) {
-		// Firebase's adb proxy serves reverse from a daemon apps may not
-		// connect to: see docs/extensions.md, "Reverse on Firebase devices".
+	if s.remote.Holds(t.ID()) || (s.cloud != nil && s.cloud.NeedsReverseRelay(t.ID())) {
+		// Firebase's (and any other cloud adb proxy's) reverse daemon may
+		// run in a domain apps cannot connect to: see docs/extensions.md,
+		// "Reverse on Firebase devices".
 		for i := range specs {
 			specs[i].Relay = specs[i].Reverse != ""
 		}

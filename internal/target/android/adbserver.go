@@ -107,7 +107,19 @@ func serverPort() int {
 // adb process is still listening on the server port, signals it: a server
 // that resets every connection resets `kill-server`'s too. Only a process
 // named adb is signalled. It returns the pid it had to signal, or 0.
+//
+// It does nothing, and returns ErrExternalADBBridge, while a bridge
+// registered with RegisterExternalADBBridge is active. It also does nothing
+// when the port's listener is not adb: kill-server would go to that
+// process, which may be a bridge to an adb server elsewhere.
 func (a ADB) RestartServer(ctx context.Context) (int, error) {
+	if name := ActiveExternalADBBridge(); name != "" {
+		return 0, fmt.Errorf("%w: %s; left alone", ErrExternalADBBridge, name)
+	}
+	if pid, comm := serverListener(ctx, serverPort()); pid != 0 && comm != "adb" {
+		return 0, fmt.Errorf("port %d is held by %s (pid %d), not adb; left alone", serverPort(), comm, pid)
+	}
+
 	kctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	_ = exec.CommandContext(kctx, a.bin(), "kill-server").Run()
 	cancel()
@@ -137,8 +149,10 @@ func (a ADB) RestartServer(ctx context.Context) (int, error) {
 }
 
 // serverListener names the process listening on the adb server port, or
-// returns 0 if nothing is.
-func serverListener(ctx context.Context, port int) (int, string) {
+// returns 0 if nothing is. Tests replace it.
+var serverListener = lsofListener
+
+func lsofListener(ctx context.Context, port int) (int, string) {
 	lctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	out, err := exec.CommandContext(lctx, "lsof", "-nP", "-iTCP:"+strconv.Itoa(port), "-sTCP:LISTEN", "-Fpc").Output()
