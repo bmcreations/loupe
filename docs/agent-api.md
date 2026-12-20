@@ -31,7 +31,8 @@ Common refusals on routes that change a device:
 | 409 | `claimLapsed` | The caller's own claim ran out (no call for 10 minutes) and nobody has claimed since. Claim again. |
 | 409 | `handsOff` | The target is marked off limits. No retry time. |
 | 409 | `interrupted` | A person sent an interrupt flag the agent has not read ([flags.md](flags.md)). |
-| 503 | `claimLockBusy` | `POST` or `DELETE /api/claims`, or the holder's boot: another loupe server on the Mac held the claims lock for 5 seconds. Nothing changed. Has a `Retry-After` header. Retry. |
+| 503 | `claimLockBusy` | `POST` or `DELETE /api/claims`, the holder's boot, or a shutdown, reset or delete: another loupe server on the Mac held the claims lock for 5 seconds. Nothing changed. Has a `Retry-After` header. Retry. |
+| 503 | none | A tree read (`/api/ui`, `match`, `expect`, `scroll`) on a simulator found no app in front for 3 seconds: an app is still launching or SpringBoard is restarting. `Retry-After: 2`. Retry. |
 
 ## Routes
 
@@ -41,6 +42,7 @@ Common refusals on routes that change a device:
 | `GET /api/screenshot` | One PNG |
 | `POST /api/input` | Tap, swipe, text, keys, buttons, launch, open URL, wait |
 | `GET /api/app` | The foreground app, or a named app's process ID |
+| `GET /api/apps` | The apps installed on an apksim simulator |
 | `PUT`, `GET /api/app-file` | Write or read one file in a physical iPhone app's data container |
 | `GET /api/files` | Read a file or folder off the device: what `adb pull` reads on Android plus a debuggable app's private data, an app container on iOS. `list=1` lists one level of an Android folder as JSON |
 | `POST /api/sequence` | Several input steps in one request |
@@ -52,7 +54,9 @@ Common refusals on routes that change a device:
 | `POST`, `DELETE /api/camera` | Feed the back camera an image, or an AVD one of the Mac's cameras |
 | `GET /api/camera/sources` | The Mac cameras an AVD can use as its back camera |
 | `DELETE /api/camera/feed` | Blank Handset Camera's live feed and keep it as the AVD's camera |
+| `POST /api/camera/helper` | Handset registers its `loupe-camfeed` for the live feed (`DELETE` forgets it); loupe's own token as a Bearer only |
 | `POST /api/devices/boot`, `shutdown`, `reset`, `DELETE /api/devices` | Device lifecycle |
+| `POST /api/preview/start`, `POST`, `GET /api/preview` | Install a new build on an apksim simulator on a fresh engine and wait until it is drawn ([previews](#previews-on-apksim)) |
 | `GET`, `POST /api/android/cli` | Install the android CLI and adb on a Mac with no SDK, and read their versions ([targets](targets.md#without-an-sdk)) |
 | `POST /api/android/cli/upgrade` | Upgrade the installed android CLI and the SDK's platform-tools |
 | `GET`, `POST`, `DELETE /api/revyl`, `/api/revyl/account`, `GET /api/revyl/targets`, `GET /api/revyl/billing`, `POST /api/revyl/cli` | Revyl cloud devices on the user's account (legacy routes; also exposed under `/api/cloud/revyl/*`) |
@@ -66,7 +70,7 @@ Common refusals on routes that change a device:
 | `GET`, `POST`, `DELETE /api/record` and `/api/record/{id}` | Screen recording to MP4 ([recording.md](recording.md)) |
 | `GET /api/handoff` | Link that moves a session to another browser |
 | `GET /api/lan` | Addresses on the local network, and the key to check there |
-| `GET /api/version` | The running server's version |
+| `GET /api/version` | The server's version, API protocol and capabilities |
 | `GET /api/agents` | How loupe draws an agent: the name its cursor shows and its colour |
 | `GET`, `POST /api/feedback` | An agent's report on loupe itself |
 | `DELETE /api/flags` | Delete one flag by `?id=`, or every flag on a `?target=` |
@@ -76,6 +80,7 @@ Common refusals on routes that change a device:
 | `GET`, `POST`, `DELETE /api/claims` | Claims |
 | `GET`, `POST`, `DELETE /api/transactions` | Say what an agent is in the middle of on a target, and wait for it to change ([transactions](#agent-transactions)) |
 | `POST /api/devices/handsoff` | Hands-off marker |
+| `GET`, `POST /api/shares`, `DELETE /api/shares/{id}`, `POST /api/shares/{id}/codes` | One-device shares, master token only ([shares](#shares-and-scoped-sessions)) |
 | `POST /api/control/release` | A viewer hands the target back before its hold runs out |
 
 ## Read the screen
@@ -186,6 +191,7 @@ pulses where it last acted for 20 seconds more, then fades.
 | `id` | Resource id on Android, accessibility identifier on iOS. A bare Android name (`send`) matches any package's `:id/send`. On a simulator, a Flutter id on a `Semantics` around a button needs more than `identifier` (see below). |
 | `text` | The node's text, or the label of a node that has no text (see below). On a simulator a button's label is its `text`. |
 | `desc` | The content description. |
+| `textOnly` | `true` matches `text` against node text only, never a `desc`. Without `text` it does nothing. |
 | `contains` | `true` makes `text` and `desc` case-insensitive substring matches. Otherwise they match exactly. |
 
 A node has to satisfy every field given. Flutter and React Native put a
@@ -196,7 +202,8 @@ reports the same label as `text`. So when no node a tap can reach has matching
 always wins, with or without `contains`: a TextView reading "Search" is picked
 over an icon whose `desc` is "Search", and a node with text "Archive" and
 `desc` "Delete" never matches `text=Delete`. `desc` stays a match on `desc`
-alone.
+alone. `"textOnly":true` turns the fallback off, in `match`, `find` and
+`expect`: `text` then finds a node's text or nothing.
 
 A Flutter id can match on Android and not on an iOS simulator.
 `Semantics(identifier: 'send', child: IconButton(...))` gives Android a `View`
@@ -215,7 +222,15 @@ more than once:
   `text` would have appeared on a later one. Several found that way don't end
   it: it keeps looking, as it does for no match, because the screen on its
   way out can carry the label on icons. If the time runs out first, it answers
-  409 `ambiguous` with them, as a single look does.
+  409 `ambiguous` with them, as a single look does. A `wait` also keeps
+  looking past one such node while the last input was a tap, less than 1
+  second ago, on a point inside that node: it is the icon just tapped, on the
+  screen being left. It answers with the node once the second is up, or when
+  its `waitMs` runs out, so a control that only ever carries its label in
+  `desc` still answers. This does not apply to a `tap`, which would wait up
+  to a second on every repeated tap, or to a node found by its `text`. An icon
+  on a screen that stays more than a second, or one the tap did not touch,
+  still ends the wait: pass `textOnly` or an `id` there.
 - A scroll `find` falls back only to nodes centred in the list it scrolls.
   Until the row scrolls into view no node has its `text`, and a toolbar icon
   carrying the label as its `desc` would otherwise stop the scroll before the
@@ -270,8 +285,9 @@ node holds the point when the point is inside its bounds, right and bottom
 edges excluded. Nodes with no area and nodes a simulator marks `occluded`
 never hold it.
 
-`expect` takes the `match` fields above (`id`, `text`, `desc`, `contains`,
-with the `text` to `desc` fallback applied to the nodes on that path) and
+`expect` takes the `match` fields above (`id`, `text`, `textOnly`, `desc`,
+`contains`, with the `text` to `desc` fallback applied to the nodes on that
+path unless `textOnly` is set) and
 `waitMs`, but no `index`, since it names the node under the point rather than
 picking one of several.
 
@@ -326,7 +342,10 @@ as no movement.
 `{"action":"wait","match":{"text":"Inbox"}}` dumps until the node appears and
 answers with it, for 10 seconds unless the match sets `waitMs`. It is not
 arbitrated and not logged, so a held target does not refuse it. In a sequence
-it holds the next step until a screen has loaded.
+it holds the next step until a screen has loaded. After a tap, a wait for
+`text` does not pass on the `desc` of the icon just tapped. The hold lasts until
+one second after the tap or long press, or until `waitMs` expires, whichever
+comes first (see Tap by selector). `"textOnly":true` waits for node text alone.
 
 #### Long press
 
@@ -470,7 +489,7 @@ sees them. `"relaunched": true` says a running process was stopped.
 | Status | Meaning |
 |---|---|
 | 400 | `args` or `env` on Android, an arg or env key that fails its check, or `args` or `env` with names in `with`. Checked before arbitration. |
-| 501 | The target cannot launch with them, such as a peer's. |
+| 501 | The target cannot launch with them. |
 
 The trace record adds `args` (the count), `envKeys`, `relaunch` and
 `relaunched`, never an arg or an env value.
@@ -582,6 +601,12 @@ The foreground app on an Android target: package, resumed activity, and best
 effort `versionName`, `versionCode`, `pid` and `apkPath`. A simulator answers
 501 here.
 
+An apksim simulator answers with `package` and `activity` only, from the
+engine's shown window or else the last launch Loupe sent. Running with no app
+started (no engine yet), it answers 200 `{"package":"","activity":""}`.
+Stopped, it answers 502, as a stopped emulator does. The read does not count
+as use, so polling it does not hold off the idle stop.
+
 `?package=<name>` asks for one app's process ID instead, in front or not:
 
 ```
@@ -601,6 +626,23 @@ It is a read and needs no claim.
 | 409 | `appNotRunning` | The app has no process, including when it isn't installed. Launching it changes the answer. |
 | 501 | | The target cannot look one up: a physical iPhone, Revyl, synthetic, or a target on another Mac. |
 | 502 | | The lookup itself failed. |
+
+### `GET /api/apps?target=<id>`
+
+The apps installed on an apksim simulator, sorted by package, read from its
+sandbox's `data/system/packages.json`, so it answers with the simulator
+stopped too. The framework package `android` is left out. `launchable` is
+true when the app has a MAIN activity, which a launch with only `package`
+starts. It is a read and needs no claim.
+
+```
+GET /api/apps?target=apksim:phone
+
+{"apps":[{"package":"run.handset.porchlight","label":"Porchlight","versionName":"1.0","versionCode":1,"launchable":true}]}
+```
+
+With nothing installed, `apps` is `[]`. Other targets answer 501; 502 means
+the list could not be read.
 
 ### `PUT /api/app-file?target=<id>&package=<bundle>&path=<path>`, `GET` the same
 
@@ -641,7 +683,8 @@ Macrobenchmark traces without `adb pull`. It never writes to the device. A
 file comes back as its bytes (`application/octet-stream`, with
 `Content-Length`). A folder comes back as a tar (`application/x-tar`) of the
 folders and regular files in it, each named under the folder's own name.
-Symlinks, hard links and anything else are left out. `X-Loupe-Path` names
+Symlinks, hard links and anything else are left out, except that a hard
+link in an app's data folder comes through as a file. `X-Loupe-Path` names
 the path that was read, after links are resolved.
 
 Where a pull may read depends on the target:
@@ -657,7 +700,13 @@ Where a pull may read depends on the target:
   app's `databases` folder rather than one `.db` file to get its `-wal` and
   `-shm` files with it. The path is resolved on the device with
   `readlink -f`, and the resolved path is what is read. A folder's files the
-  shell user can't read are missing from the tar. A read through `run-as`
+  shell user can't read are missing from the tar. An app's data folder is
+  read one file at a time, each checked once it is open, at roughly 10 ms
+  a file: an entry the app can't read, one swapped or removed during the
+  pull, and one with a newline in its name are left out. A file that
+  changes size while it is read is cut or padded with zeros to the size it
+  had when it was opened. An entry dated before 1970 or after the year
+  9999 is pulled with the date 1970-01-01. A read through `run-as`
   must resolve inside that app's data folder: a symlink in `files/` that
   points at `/sdcard` or another app's data answers 403, even where the
   shell user could read the target by its own path, or the app can't
@@ -691,7 +740,7 @@ the allowed set is refused before anything reaches the device. Unlike the other 
 marked hands off or claimed by another agent, since it reaches into the
 device's storage, not only its screen. A person at the phone doesn't hold it
 off. The trace records `pull` with the package, path, bytes, entries left out
-and time.
+(`skipped`) and time.
 
 #### Listing a folder: `list=1`
 
@@ -847,6 +896,7 @@ anything reaches the device. It is recorded in the event trace as
 | 404 | `code: "notInstalled"`. |
 | 409 | Claimed by another agent, hands off, or held by a person. |
 | 422 | The package manager refused (a device-policy app, say). `code` is the `DELETE_FAILED_*` reason. |
+| 501 | The target is an apksim simulator, which has no uninstall. |
 
 ### `POST /api/media?target=<id>`
 
@@ -894,7 +944,7 @@ devices, `emulator-` serials and synthetic answer 501. Not arbitrated.
 | 404 | `hostCamera` names a camera the emulator does not list. |
 | 413 | Over 32 MiB. |
 | 501 | `hostCamera` on anything but an AVD. |
-| 503 | Handset Camera's live feed is set up but unreachable: not installed on the Mac, its helper is missing, or another feeder on the Mac holds it. |
+| 503 | Handset Camera's live feed is set up but unreachable: not installed on the Mac, no helper (Handset has not registered one, see `POST /api/camera/helper`), or another feeder on the Mac holds it. |
 
 `applies` says when an app sees the image:
 
@@ -930,6 +980,57 @@ and stays staged, so the next frame posted plays with no restart. The feed is
 the Mac's, so every AVD on Handset Camera goes blank. Answers 200 `{target,
 ok, applies: "live", live: true, hostCamera}`; 409 when the AVD is not on
 Handset Camera; 501 on other targets.
+
+### `POST /api/camera/helper`, `DELETE /api/camera/helper`
+
+Handset Camera's live feed runs through `loupe-camfeed`, a helper that stays
+in Handset.app. A loupe outside Handset has no helper beside it, so Handset
+posts where its copy is each time it connects:
+
+```json
+{"path": "/Applications/Handset.app/Contents/Helpers/loupe-camfeed"}
+```
+
+loupe takes the path only when it is an absolute path to a regular executable
+file named `loupe-camfeed`, not a symlink, and `codesign` finds it signed with
+the identifier `dev.bmcreations.loupe.camfeed` by Handset's team
+(`2X56L589EV`), both fixed in loupe. It checks the signature again before each
+start of the helper, on the copy that start picked, even when Handset
+registered another copy while the start was under way. While the registered file is gone, the lookup skips it.
+A registered file that fails the check before a start is dropped: the frame
+that started it is already accepted, and the next one goes on down the lookup
+below, answering 503 with no helper when nothing else is found. Handset
+registers again on its next connect.
+
+`DELETE` forgets the helper, so no later start runs it. A helper already
+running is not stopped: it exits once no frame has reached it for a minute,
+and while a still is held (`POST /api/camera?hold=1`) that wait starts only
+when the feed is stopped (`DELETE /api/camera/feed`, or unstaging the camera).
+
+Both methods take loupe's own token as `Authorization: Bearer` and no other
+credential: not a paired session, the `loupe_token` or `loupe_session`
+cookie, `?token=`, or a share. The helper is a program loupe runs, so the
+route asks for what only the user's own processes can read from loupe's
+token file. A loupe run with `-no-auth` has no token, so it refuses both
+methods. A caller reads loupe's token file and sends its contents as the
+header.
+
+The registration is held in memory, so a restarted loupe has none until
+Handset posts again.
+
+Both answer 200 `{ok, path}` (`path` absent after `DELETE`). Not tied to a
+target and not arbitrated.
+
+The helper is looked up in this order: `$LOUPE_CAMFEED`, the registered
+helper, the file beside the loupe binary, then `.build/loupe-camfeed` in the
+working directory.
+
+| Status | Meaning |
+|---|---|
+| 400 | No `path`, or the path is not a `loupe-camfeed` file as above. |
+| 401 | No credential the API takes. |
+| 403 | A credential other than loupe's own token as a Bearer, or a loupe run with `-no-auth`. Nothing is registered or forgotten. |
+| 422 | The file's signature does not carry the identifier and team, or this is not a Mac. |
 
 ### `GET /api/camera/sources?target=<id>`
 
@@ -998,17 +1099,18 @@ This is a sketch and has not been exercised in an app.
 
 ## Device lifecycle
 
-These routes take an `avd:` or `sim:` target that is available and not
-`creating`. Anything else (a `device`, `iosDevice`, `revyl`, `synthetic`,
+These routes take an `avd:`, `sim:` or `apksim:` target that is available and not
+`creating`. An `apksim:` simulator has no saved state, so `save=1` and reset
+are 422 on it, and a shutdown is accepted while it boots. Anything else (a `device`, `iosDevice`, `revyl`, `synthetic`,
 `sim-new:` or bare `emulator-NNNN` row, or an unknown id) is 422 `notSupported` with the
 reason. They are arbitrated like `launch`, so `humanHeld`, `claimedBy` and
 `handsOff` apply.
 
 | Route | Effect | Answer |
 |---|---|---|
-| `POST /api/devices/boot?target=[&wait=]` | Boots without opening a stream. A running target answers 200 at once. `wait` is how long to hold the request: a duration (`90s`, `10m`) or seconds, default 4 minutes, at most 15 minutes. `wait=0` starts the boot in the background and answers at once. | 200 `TargetInfo` once up; 202 `BootStatus` for `wait=0`; 504 when `wait` ran out first |
-| `GET /api/devices/boot?target=avd:<name>` | How an AVD's boot is going, without waking or arbitrating anything. | 200 `BootStatus` |
-| `POST /api/devices/shutdown?target=[&save=1]` | Stops the target. Refused if it is already `bootsOnOpen`, unless an emulator process for the AVD is still booting; stopping a boot that never came up saves no snapshot. `save=1` (an AVD only) first saves its state over `loupe-warm`, even with `emulatorKeepState` off, so every later boot starts from it, and the listing then carries `startSavedAt`. With `save=1`, a stream that has not let go is 409 `busy`, a failed save is 502 and the AVD stays up, and a simulator or an AVD still booting is 422 `notSupported`. | 200 `TargetInfo` |
+| `POST /api/devices/boot?target=[&wait=]` | Boots without opening a stream. A running target answers 200 at once. `wait` is how long to hold the request: a duration (`90s`, `10m`) or seconds, default 4 minutes, at most 15 minutes. `wait=0` starts the boot in the background and answers at once. A simulator whose earlier boot outran its `wait` is not running yet, though simctl may list it `Booted`: the boot waits for it again. On a simulator the 504 names the simctl state and the time waited. | 200 `TargetInfo` once up; 202 `BootStatus` for `wait=0`; 504 when `wait` ran out first |
+| `GET /api/devices/boot?target=avd:<name>` or `sim:<udid>` | How a boot is going, without waking or arbitrating anything. It is for watching: on a simulator, start driving on the 200 from `POST`, not on `up` here, because loupe's own setup after a boot (the input helper, the Device Hub check) runs inside `POST`. | 200 `BootStatus` |
+| `POST /api/devices/shutdown?target=[&save=1]` | Stops the target. Refused if it is already `bootsOnOpen`, unless an emulator process for the AVD is still booting; a simulator is refused until the listing reads it `Booted`, which can come before its boot has finished, so `POST /api/devices/boot` again and wait for its 200 first; stopping a boot that never came up saves no snapshot. `save=1` (an AVD only) first saves its state over `loupe-warm`, even with `emulatorKeepState` off, so every later boot starts from it, and the listing then carries `startSavedAt`. With `save=1`, a stream that has not let go is 409 `busy`, a failed save is 502 and the AVD stays up, and a simulator or an AVD still booting is 422 `notSupported`. | 200 `TargetInfo` |
 | `DELETE /api/devices?target=` | Stops it if running, then deletes it. | 204 |
 | `POST /api/devices/reset?target=avd:<name>` | Stops the AVD without saving, discards `loupe-warm` and any saved start state, and wipes its data on the next boot. Works on a stopped AVD. A simulator is 422 `notSupported`. | 200 `TargetInfo` |
 
@@ -1016,19 +1118,37 @@ Other errors:
 
 | Status | `code` | Meaning |
 |---|---|---|
-| 409 | `busy` | A shutdown or delete of that target is already running. |
+| 409 | `busy` | A shutdown or delete of that target is already running, through this or another loupe server on the Mac, or a claim on the target was made and released again while this one began. Try again. |
 | 409 | `recording` | A recording is in progress (response has its `id`). It is never ended as a side effect. |
 | 400 | | `wait` is not a duration or is out of range. |
 | 502 | | The boot, stop or delete failed. |
 | 504 | | The boot outran `wait`; the emulator is still tracked (see below). |
 
-`BootStatus` has `state` (`up`, `booting`, `stopped`), `processAlive` and `pid`
-(an emulator process for that AVD, whoever started it), `serial`, `adbState`
-(adb's word, such as `offline`, or `absent`), `bootCompleted`
+`BootStatus` has `target` (the id asked about), `state` (`up`, `booting`,
+`stopped`), and `elapsedMs`. For an AVD it also has `avd`, `processAlive` and
+`pid` (an emulator process for that AVD, whoever started it), `serial`,
+`adbState` (adb's word, such as `offline`; `absent` when adb answered without
+listing the serial; left out when adb did not answer), `unreadyForSec` (how
+long this process has been alive with adb listing it as not ready, present
+once that passes 2 minutes and only while adb still lists it so), `bootCompleted`
 (`sys.boot_completed`, read only while adb says `device` and the VM is not
-paused), `elapsedMs` and `logPath`, the file the emulator's stdout and stderr go
-to (`~/Library/Caches/loupe/emulator-<name>.log`). A target that is not an AVD
-answers 422 `notSupported`.
+paused) and `logPath`, the file the emulator's stdout and stderr go to
+(`~/Library/Caches/loupe/emulator-<name>.log`). For a simulator it has
+`simState` (simctl's word: `Shutdown`, `Booting`, `Booted`, `Shutting Down`),
+`processAlive` (simctl says `Booting` or `Booted`), `bootCompleted` (`state`
+is `up`) and `paused` (frozen; see below); it has no `avd`, `pid`, `serial`, `adbState` or `logPath`. A
+simulator is `up` once simctl lists it `Booted` and `simctl bootstatus`
+returns within 1s, `booting` while it is `Booting`, `Booted` without that, or a
+boot loupe started is in flight, and `stopped` otherwise. A frozen simulator
+reads `up` with `paused: true`, without running `bootstatus` or thawing it. `elapsedMs` counts
+from the boot loupe started, while it is `booting`. A target that is neither
+an AVD nor a simulator answers 422 `notSupported`.
+
+An attached AVD is `up` while its process is alive and adb lists its serial as
+`device`. It also reads `up` while loupe has the VM paused, and when adb gives
+no listing at all, since the attachment is then all there is to go on. Once
+adb lists the serial as `offline`, or answers without listing it, the state is
+`booting` even though the target is still attached.
 
 A boot that runs past `wait` (or past the emulator's own 3-minute budget when
 no `wait` bounds it) does not kill the emulator. loupe keeps tracking the
@@ -1053,6 +1173,222 @@ Viewers get `MsgEnded` before the session closes. An AVD booted this way is
 paused and shut down by the idle clock like any other. With
 `emulatorKeepState` on, shutdown saves the AVD's state first. A boot lifts the
 reopen guard that a shutdown set, as `start=1` does.
+
+### apksim limitations
+
+An `apksim:` row in `GET /api/targets` carries `profile`, the device profile
+it was created with, and `limitations`, fixed codes an agent can read before
+it claims one. Both are omitted on every other kind.
+
+| Code | Meaning |
+|---|---|
+| `android17Only` | Android 17, API 37, and no other version |
+| `noPlayServices` | No Google Play services |
+| `noCamera` | No camera |
+| `noWindowBlur` | Window blur is not drawn |
+| `noUIAutomator` | The view tree comes from `dump-views`, not uiautomator |
+| `singleApp` | One app at a time |
+| `fakedServices` | System services are simulated |
+| `noVideo` | Present only while a capability check has failed; screenshots and input still work |
+
+A call an apksim simulator cannot make answers 501: long press, pinch,
+rotate, terminate, open URL, clipboard, a key with modifiers, and uninstall.
+
+A launch runs `am start -n <package>/<activity>`, so the result names the
+component and carries no pid. With no `activity`, Loupe takes the app's MAIN
+LAUNCHER activity, else its first MAIN one, from the simulator's
+`packages.json`: 404 `notInstalled` when the package is not listed, 422
+`noLaunchActivity` when it has no MAIN activity. It goes through adb while the
+simulator's engine is not running, and over the engine's control connection
+once it is. It answers 501, with the reason in `error`, when making it could
+start a second engine for the simulator;
+[targets.md](targets.md#calls-that-differ-on-apksim) lists the cases.
+
+`GET /api/logcat` on an apksim simulator is a dump of the engine's log buffer:
+the last 500 lines by default, at most 20000 with `lines`. `since`, `tag` and
+`text` apply on the host. `follow`, `pid`, `package`, `foreground` and
+`format=ndjson` answer 422 `notSupported`, not 501.
+
+`wm size` and `wm density` report 1080 × 2400 at 420 dpi on all six profiles
+(Android CLI `1.1.17205650`). The app-visible window, the screenshots and
+`densityDpi` matched each profile's size and density in
+[targets.md](targets.md#apksim-simulators) for all six, measured through
+Loupe `a9666ac7`; read a simulator's size from a screenshot or the app
+instead of `wm`. [Setting up apksim](targets.md#setting-up-apksim) covers the
+opt-in, the engine pack download and the video helpers.
+
+## Previews on apksim
+
+A preview puts a new build on an apksim simulator and answers once Loupe has
+seen the app drawn and answering in a fresh engine. Only `apksim:` targets
+take the three routes; any other target answers 501 `previewUnsupported`.
+
+| Route | Effect | Answer |
+|---|---|---|
+| `POST /api/preview/start?target=` | Call it when the build starts. Boots a stopped simulator in the background, as `boot` with `wait=0` does, and issues the target's newest ticket. | 200 `{"ticket","start","prewarm"}` |
+| `POST /api/preview?target=&ticket=` | Call it after the build succeeded, with the APKs as the body `/api/install` takes. | 200 `PreviewReady`; `PreviewFailed` with the failing stage's status |
+| `GET /api/preview?target=` | The target's preview state. Claims nothing. | 200 `PreviewStatus` |
+
+`prewarm` is `running` when the simulator is already up, `booting` when the
+call started a boot, and `skipped` while another preview is preparing. A
+target being shut down or deleted answers 409 `busy`. Both POSTs are
+arbitrated like `launch`, so `humanHeld`, `claimedBy` and `handsOff` answer
+409 before anything changes. Over HTTP neither POST takes a claim; claim the
+target first. The `preview_start` and `preview` MCP tools claim it for you.
+
+Loupe never runs or fetches a build. The caller knows when its build
+succeeded and posts the APKs then:
+
+```sh
+ticket=$(loupe preview-start apksim:demo) &&
+./gradlew :app:assembleDebug &&
+loupe preview apksim:demo app/build/outputs/apk/debug/app-debug.apk --ticket "$ticket"
+```
+
+### Tickets
+
+Each target numbers its start calls, and only the newest ticket may change
+the simulator. A start call cancels every older preview still in flight, even
+if its own build later fails. A POST whose ticket was overtaken answers 409
+`superseded`, before its body is read when it can, however many starts ago it
+was issued: the ticket carries its start number, signed. An overtaken preview that
+had already stopped the old build leaves the record `failed` with code
+`superseded`, and the simulator has no verified build until a newer POST
+reaches `ready`. A `ready` build stays `ready` under a newer ticket until that
+ticket's POST begins its restart.
+
+A ticket stands for a build's start only if it is taken before the build
+begins. A caller that builds first and takes a ticket afterwards outranks
+builds that started later. Nothing enforces the order.
+
+Without `ticket` the POST answers 400 `ticketRequired`. A ticket from another
+target, from before a server restart or never issued answers 409
+`ticketUnknown`; take a new one.
+
+### `POST /api/preview`
+
+The body is what `/api/install` takes: one APK, or a multipart base and its
+splits. An `.aab` answers 400. `allowTest=1` and `downgrade=1` work as they
+do there. The package is read from every part with aapt2, and all parts must
+name the same one; `package=` must match it. Only without aapt2 does
+`package=` stand in for the read.
+
+| Param | Effect |
+|---|---|
+| `ticket=` | Required: the ticket from the start call. |
+| `expect=` | 1 to 256 bytes of text the view tree must hold before the build counts as ready. Anything else is 400 `expectInvalid`. |
+| `readyMs=` | How long the app gets to become ready after launch. Default 10000, at most 120000. |
+
+A POST stages the upload and reads its SHA-256 and package. When the
+target's `ready` build has the same hash on the same run of the simulator and
+one full sample still passes, it answers `reused: true` and touches nothing.
+Otherwise it stops the old engine, boots a fresh one, installs, launches and
+samples until the build is ready. Viewers' sessions end with reason
+`preview`; see [targets.md](targets.md#previews).
+
+Before every step that changes the simulator, and again before it writes
+`ready`, the run checks that its ticket is still the newest, that the caller
+may still act, and that nobody else stopped or restarted the simulator. A
+failed check ends the run there. A run never reports `ready` after a failure
+at any step.
+
+`PreviewReady` has `state: "ready"`, `readiness` (`auto`, or `text` when
+this call sent `expect`), `sha256`, `package`, `start`, `reused`, `restarted`,
+`samples` and `tookMs` per stage. `PreviewFailed` has `state: "failed"`, the
+`stage` it stopped at (`ticket`, `stage`, `reuse`, `stop`, `boot`, `install`,
+`launch`, `ready`), `code`, `error`, `start` and `latestStart`, and at stage
+`ready` the `signals` of the last sample.
+
+`restarted` is true when this run's engine replaces an earlier one: an engine
+the run stopped, or the engine the last record named that has since exited.
+After Back exits the app, its engine exits with it, `GET` answers
+`unconfirmed`, and a POST of the same hash boots a fresh engine and answers
+`restarted: true, reused: false`. It is false when no engine ran before, such
+as the first build on a simulator the start call booted, and after a failed
+run, whose record names no engine.
+
+| Status | `code` | Meaning |
+|---|---|---|
+| 409 | `claimedBy`, `handsOff`, `humanHeld` | The target is held, as on the other driving routes. The engine is left alone. A share guest gets 403 instead. |
+| 409 | `superseded` | A newer start call was made. |
+| 409 | `shutdown` | Someone else stopped, restarted or deleted the simulator mid-run. |
+| 409 | `canceled` | The request was canceled. |
+| 409 | `stale` | An install or launch through `/api/install` or `/api/input` ran on the target during the run, from the engine stop on, or was still running when the run reached it. |
+| 400, 413, 422 | empty | At stage `stage`: the body is no APK set (an `.aab` included), is over the size limit, or names no readable package. A truncated APK answers 422. |
+| 422 | the package manager's | The install was refused, as on `/api/install`. |
+| 502 | empty, or the launch's | Reading the process table, stopping the old engine, booting, installing or launching failed. |
+| 502 | `engineExited` | The engine went away while the simulator stayed up. |
+| 502 | `crashed` | `AndroidRuntime` logged a `FATAL EXCEPTION`. |
+| 504 | `notReady` | The deadline passed without the rule holding. |
+| 504 | `expectMissing` | The rest of the rule held for the last 250 ms, but not the expected text. |
+
+A crash does not always answer `crashed`. In the verify run, a build that
+threw in its launch activity's `onCreate` ended as 504 `notReady` after
+11.8 s, and a build that blocked its main thread before it drew anything
+answered 502 `engineExited` after 5.8 s.
+
+### How readiness is decided
+
+Loupe samples every 25 ms. A sample passes when all of these hold:
+
+1. The engine accepts commands, and exactly one engine process is running, the
+   same one since the first sample.
+2. `windows` and `dump-views` both answer.
+3. A window of the installed package is shown and has finished at least one
+   draw (`drawsFinished` above 0). Only a window whose activity belongs to the
+   package counts.
+4. The view tree holds at least one shown node.
+5. With `expect`, the tree's text, description or value holds it.
+
+Samples that pass for 250 ms with none failing in between make the build
+`ready`, if that is by the deadline. The 250 ms count from when the first
+passing sample's reads completed, so a slow read is not part of the hold. The log buffer is read for a fatal line about once a second until the
+first pass, even while the engine or tree reads fail, and again as the hold
+completes. The build is `ready` only once that last read succeeds; while it
+fails, the hold goes on to the next sample. Loupe sends the app no input and
+adds nothing to the APK.
+
+`ready` with `readiness: "auto"` says the new build's own window drew in an
+engine that has run only that app, and the engine kept answering for 250 ms.
+It does not prove:
+
+- **Which screen.** An app that draws its own loading, sign-in or error
+  screen is `ready` on it. In the verify run, an app that answers on its
+  loading screen was `ready` 252 ms in, still on that screen. A caller that
+  needs a given screen sends `expect` with text that is on that screen and
+  nowhere earlier.
+- **That the main thread is free.** Whether `windows` or `dump-views` wait on
+  the app's main thread is not known. If they do not, a build that draws once
+  and then blocks passes. In the verify run, a build that blocked its main
+  thread after its first draw was `ready` in 268 ms, was then killed
+  by an ANR, and `GET` answered `unconfirmed`.
+- **A crash the engine hides.** A crash that leaves the engine up with its
+  last window and no fatal line passes.
+
+### `GET /api/preview`
+
+`state` is `none`, `preparing`, `ready`, `failed`, `stale` or `unconfirmed`,
+with `sha256`, `package`, `readiness`, `start`, `latestStart` and `seq`. The
+record's `readiness` stays `text` across a reuse without `expect`. A
+failed record keeps its `stage`, `code` and `error`. `sha256=` adds `match`.
+`HEAD` is the same read with no body; only `POST` prepares.
+
+A `ready` record is checked live on each call: one tree read and a test that
+the engine pid is alive, not a full sample. A dead pid or an empty tree reads
+`unconfirmed`, and `expect=` must also be in that tree. So does a tree read
+that overlapped an install or launch through another route. The record itself
+is not changed by what the check finds.
+
+A record goes `stale` when the simulator stops (`staleBy: "shutdown"`, idle
+stops included), when `/api/install` installs on it outside a preview
+(`"install"`), or when a different package is launched (`"launch"`). An app
+installed straight to the simulator's adb serial, from Gradle's install task
+or Android Studio, is not seen: the record says `ready` for the old hash until
+the next stop. Records live in memory, so a server restart reads `none`, even
+while the engine still runs the prepared build.
+
+`seq` counts changes to the target's record and tickets. With `seq=<n>` and
+`wait=` (at most 30s), the call holds until `seq` moves past `n`.
 
 ## Revyl cloud devices
 
@@ -1225,7 +1561,10 @@ Returns the device log as plain text.
 | `tag` | Only entries with this tag. Exact, ignoring case. See the table below for what a tag is on each target. |
 | `text` | Only entries whose message holds this text on any of its lines, ignoring case. The header (time, pid, tag) is not searched. |
 | `follow=1` | Keeps the response open and flushes each read. |
-| `format=ndjson` | Simulators only. One JSON object per entry (`application/x-ndjson`). |
+| `format=ndjson` | iOS simulators only. One JSON object per entry (`application/x-ndjson`). |
+
+An apksim simulator takes only `lines`, `since`, `tag` and `text`, and answers
+a dump; see [apksim limitations](#apksim-limitations).
 
 The pid used and the package, when there is one, come back in `X-Loupe-Pid`
 and `X-Loupe-Package`. A package with no process is 409. A follow fixes the pid
@@ -1305,6 +1644,7 @@ Per platform:
 | Android | `logcat -v threadtime` | `format=ndjson` is 422. |
 | iOS simulator | Unified log at Default and Info, with errors and faults. `package` is a bundle ID. | No Debug lines. `since` with `follow` is 422 `notSupported`. |
 | Physical iPhone | The device's syslog relay, over USB or Wi-Fi | Text only. `format=ndjson`, `since`, `package` and `foreground` are 422 `notSupported`. A dump waits for the backlog to go quiet, up to 3 seconds. An unlisted phone is 502. |
+| apksim simulator | The engine's log buffer, dumped over its control connection | Dump only; see [apksim limitations](#apksim-limitations). |
 | Synthetic | | 501 |
 
 A shut-down AVD answers 502 "open it in the viewer to boot it".
@@ -1618,10 +1958,35 @@ without TLS, or has no private address.
 
 ### `GET /api/version`
 
-Returns `{"version"}`: what `loupe version` prints, the release tag or `dev`
-for a plain `go build`. A supervisor that ships loupe beside itself compares it
-with the binary it bundles, to tell an old server still running after an update
-from the new one.
+What this server speaks, for a client deciding whether it can use the loupe
+that answers on its port, whoever installed it:
+
+```json
+{"version": "0.12.0", "protocol": 1, "minProtocol": 1,
+ "capabilities": ["apksim", "camfeed", "claims", "ext-pages", "extensions",
+                  "launch-inject", "managed-extensions", "overlays", "snapshots"],
+ "distribution": "app"}
+```
+
+- `version` is what `loupe version` prints: a release tag, a `git describe`
+  string, or `dev` for a plain `go build`. It is for display only. Do not
+  order or compare it.
+- `protocol` is an integer that goes up only when an existing route changes
+  in a way an old client cannot follow. `minProtocol` is the oldest client
+  protocol the server still serves. A client that speaks protocol `p` proceeds
+  when `minProtocol <= p <= protocol`. It is unrelated to the session wire
+  protocol in [protocol.md](protocol.md).
+- `capabilities` is sorted, one name per feature a client may need to switch
+  on. A name arrives with its feature and is never reused. The list is the
+  same for every run of one build; whether a feature is usable right now is
+  the feature's own route's answer.
+- `distribution` is `app` (Loupe.app), `brew` (the Homebrew service) or `dev`
+  (a checkout's `loupe-supervisor.sh`), from the `LOUPE_DISTRIBUTION`
+  environment variable its launcher sets. It is absent when the launcher set
+  none, or a value other than those three.
+
+A server older than this contract returns only `version`. Read it as protocol
+0 with no capabilities.
 
 ### `GET /api/agents[?agent=<id>...]`
 
@@ -1861,6 +2226,35 @@ agent sessions off one device. It is a lease:
 | `DELETE /api/claims?target=` | Releases it. Someone else's needs `?force=1`, which is what the picker's Release sends. Works on a target that is no longer listed; `DELETE /api/devices` releases the device's claim itself. |
 | `GET /api/claims` | Lists claims. |
 
+A new claim on a target that is being shut down, reset or deleted through any
+loupe server on the Mac answers 409 `code: "busy"`, with or without `wait`, and
+holds nothing: claim it again once that has ended. This covers
+`POST /api/devices/shutdown`, `POST /api/devices/reset`, `DELETE /api/devices`,
+the idle shutdown and the stop of an emulator stuck offline (see
+`docs/targets.md`), for as long as each runs. The server doing the stop writes
+it to `claims.json` before it stops anything, so every server refuses the same
+claims, and refuses to open a new stream of the device. The holder renewing
+its own claim is answered as usual. Agents already waiting in line keep their
+place and are granted the claim when the stop ends; a delete answers 404 to
+every agent waiting on the device, whichever server it is waiting through.
+
+A stop does not start on a target someone else holds. A shutdown, reset or
+delete from an agent that does not hold the claim answers 409 `claimedBy`,
+whichever server the claim was made through, and the idle shutdown and the
+offline stop leave a claimed emulator or simulator running. When the claims lock is busy
+before the stop starts, a shutdown, reset or delete answers 503 `claimLockBusy`
+with nothing changed, and the automatic stops wait for their next check. A
+shutdown, reset or delete that takes more than 60 seconds to end the device's
+sessions answers 409 `busy` with the device left running (viewers have already
+been disconnected), since another server may have claimed it in the meantime;
+one that ends them in time renews the reservation to a fresh 60 seconds. If the
+claims lock is busy at that renewal, the stop still goes on when at least 50
+seconds remain on the saved reservation, and otherwise answers 503
+`claimLockBusy` with the device left running; a failed write to `claims.json`
+with less than 50 seconds saved answers 409 `busy` the same way. A server that
+dies during a stop leaves the target refused for at most 60 seconds, and other
+servers drop the entry sooner once that server's process has exited.
+
 A claim as any of these show it, and as `/api/targets` and a `claimedBy` 409
 show it, carries `idleMs` and `leaseExpiresAt`: the earliest the lease lapses
 if the holder makes no further call. While a boot holds the claim, `idleMs`
@@ -1879,6 +2273,22 @@ the holder's last call to loupe, so a longer raw-adb job should keep calling
 (`GET /api/claims` renews nothing; any `?target=` call does). A boot the
 holder is waiting on holds the claim until it ends (see Device lifecycle).
 `/api/targets` reports `paused: true` on a paused emulator.
+
+`/api/targets` gives an AVD whose process has run for 2 minutes with adb
+listing it `offline`, `authorizing` or `unauthorized` a `reason` that says to
+shut it down; the row stays available, and an attached one keeps Shut Down.
+A detached one is listed like a shut-down AVD, so only the direct
+`POST /api/devices/shutdown` stops it. A `lastError` on a row clears when a
+boot or shutdown of that AVD succeeds and when the device list shows it attach or
+stop; a boot canceled by its caller records none.
+
+A claim keeps a simulator awake the same way when `simulatorPauseSec` or
+`simulatorShutdownSec` is set: the freeze and the idle shutdown skip a
+claimed simulator, and taking a claim thaws a frozen one. Raw `simctl` or
+Xcode against a frozen simulator hangs, so claim it first. `/api/targets`
+reports `paused: true` on a frozen simulator, and a call whose thaw fails
+answers 502 `simulator did not thaw`. See
+[ios.md](ios.md#idle-freeze-and-shutdown).
 
 While a claim lasts, any other agent's input on the target answers 409
 `code: "claimedBy"` with the holder in `claim`, before anything reaches the
@@ -1911,13 +2321,14 @@ until the 10-minute lease runs out from the holder's last saved call. Claims
 are kept out of `handsoff.json`, which holds only what the person marked.
 
 A server changes `claims.json` with a lock beside it (`claims.json.lock`)
-held. A claim, a release or the holder's boot waits up to 5 seconds for
-another server to let go, which only a server stopped mid-change makes it do,
-and then answers 503 `code: "claimLockBusy"` with nothing changed, so two
-servers never give one device to two agents. While it waits, that server's
-other claim checks, input refusals and `GET /api/claims` among them, wait
-with it. Reads on other servers do not wait for the lock, and a renewal that
-cannot get it at once is saved on a later call. When the cache directory
+held. A claim, a release, the holder's boot, a shutdown, a reset or a delete
+waits up to 5 seconds for another server to let go, which only a server
+stopped mid-change makes it do, and then answers 503 `code: "claimLockBusy"`
+with nothing changed, so two servers never give one device to two agents.
+While it waits, that server's other claim checks, input refusals and
+`GET /api/claims` among them, wait with it. Reads on other servers do not
+wait for the lock, and a renewal that cannot get it at once is saved on a
+later call. When the cache directory
 cannot be written, claims still work, kept in that server's memory as they
 were before claims were shared, and other servers do not see them.
 
@@ -1955,7 +2366,8 @@ same session takes the first one's place, and the first answers 409
 | 200, the claim | The target was free, or the holder's claim ended. |
 | 409 `claimedBy` | The wait ran out, or a newer wait from the session replaced it. `claim` is the holder, with `claim.waiters`. |
 | 409 `handsOff` | The target is marked hands off, before or during the wait. |
-| 404 | The device was deleted or shut down during the wait. |
+| 409 `busy` | The target was being shut down or deleted, through this or another loupe server, when the wait began. Claim again once that has ended. Nothing is held. |
+| 404 | The device was deleted during the wait (through this or another loupe server). A shutdown keeps the line, and the claim is granted once it ends. |
 | 503, `Retry-After` | The server is shutting down. Wait again once it is back. |
 | 400 | No session, a bad `wait`, or a target on another loupe server: claim that through its own server. |
 
@@ -1980,7 +2392,11 @@ as if nobody held the target ([flags.md](flags.md)).
 agent, a claim's holder included. Input answers 409 `code: "handsOff"` with no
 retry time. The mark is saved to `handsoff.json` beside the config file and
 survives a restart. Unlike a claim it is that server's own: another loupe
-server on the Mac does not see it.
+server on the Mac does not see it. On a simulator, marking it also counts as
+a use on every server before the route answers, so no server freezes it or
+shuts it down for idleness after the 200. A freeze or idle shutdown already
+under way finishes first, and `warning` says so when the simulator froze
+before the mark. The route never thaws a frozen simulator.
 
 The shutdown, delete, uninstall and install `?launch=1` routes go through the same check
 as `/api/input`. `GET /api/files` is refused on hands off and on another
@@ -2118,10 +2534,110 @@ and a request that arrives while one runs waits for it. A route waits on
 simctl at most 3s in all, that listing and its own together, and stops
 waiting when its request ends.
 
+## Shares and scoped sessions
+
+A share gives a holder of its code or agent token one target, for view or
+control, until a deadline. `loupe share` ([cli.md](cli.md#share-one-device))
+and the MCP `share` tool call these routes. All of them need the master
+token; any other caller, scoped or not, gets 403 `only the master token can
+share a device`.
+
+| Route | Purpose |
+|---|---|
+| `POST /api/shares` | Start a share |
+| `GET /api/shares` | List shares |
+| `DELETE /api/shares/{id}` | Revoke a share and everything under it |
+| `POST /api/shares/{id}/codes` | Mint another one-use browser code for a live share |
+
+**`POST /api/shares`** takes `{"target", "perm", "ttlSeconds", "label",
+"agent", "hold"}`. `perm` is `control` (default) or `view`. `ttlSeconds` of 0 means
+3600; the most is 86400. `agent: true` also mints an agent token. It answers
+201 `{"id", "target", "perm", "notAfter", "label", "codeId", "code",
+"agentSession", "agentToken"}`; `code` and `agentToken` are shown once.
+A bad `perm` or `ttlSeconds` is 400, an unknown target 404, and a target on
+a peer server 400.
+
+**`hold: true`** ties the share to this request. The answer is 201
+`application/x-ndjson` with `Cache-Control: no-store`, and stays open. Its
+first line is the share object above. After that the server writes
+`{"event":"alive"}` every 2 seconds, and a last line
+`{"event":"ended","why":"revoke"}` or `"why":"deadline"` when the share ends
+under the connection. The share lives exactly as long as that request: when
+it ends for any reason (the client closes it or dies, the server shuts down,
+a write fails, the share ends), the server revokes the share as
+`DELETE /api/shares/{id}` does, and signs its sessions out even if saving the
+revoke fails (the next start revokes it on disk). A new hold while the server
+is shutting down is 503. A server restart cannot carry the connection over:
+at startup the server revokes every held share, and the caller shares again.
+`loupe share` and the MCP `share` tool always set `hold`; they read the
+first line, treat 10 seconds without a line as a lost server, and give up on
+a first line that takes more than 15 seconds.
+
+Without `hold`, the share is a plain record with no owner connection. It
+ends at its deadline or a revoke and survives a server restart.
+
+**`GET /api/shares`** answers rows of `{"id", "label", "target", "perm",
+"createdAt", "notAfter", "revokedAt", "live", "sessions", "pendingCodes"}`.
+
+**`DELETE /api/shares/{id}`** answers `{"revoked": [ids]}` and 404 for an
+unknown id. Revoking closes the share's open streams with the ended reason
+`shareEnded` ([protocol.md](protocol.md#share-ended)) and releases its claims.
+**`POST /api/shares/{id}/codes`** answers 201 `{"id", "code",
+"expiresAt"}`, or 404 `share has ended`. The CLI has no command for it.
+
+A share's deadline is absolute: neither its cookie nor its sessions slide
+past it. Redeeming a share's code through `POST /api/pair` always gives a
+`browser` session, and works only while the share is live.
+
+### What a scoped session may call
+
+A scoped caller is a share's browser session or agent token. `GET
+/api/auth` answers it with a `scope` of `{"target", "perm", "notAfter",
+"share"}`. A request outside the table below answers 403 `{"error":
+"outside this share's scope"}`.
+
+| Needs | Routes |
+|---|---|
+| nothing | `GET /healthz`, `/api/version`, `/api/auth`; `POST /api/pair` |
+| `view` | `GET /api/targets`, `/ws`, `/wt`, `/api/screenshot`, `/api/ui`, `/api/frame`, `/api/frame/asset` |
+| `control` | `POST /api/input`, `/api/sequence`, `/api/control/release`; `GET`, `POST`, `DELETE /api/claims` |
+
+The viewer's static files are also served. The public tunnel carries a
+narrower set than the server accepts: `/wt` is not reachable through it.
+
+- **Target.** A route that takes `?target=` has a missing or empty one filled
+  with the share's target. Any other value is 403. `/api/targets` lists only
+  the share's target, and `/api/claims` only claims on it.
+- **Session.** `X-Loupe-Session` is set to the share id whatever the caller
+  sends, so claims and the trace carry it. `X-Loupe-Agent` defaults to
+  `share`. A `POST /api/claims` body that names a `session` is accepted, and
+  the name is ignored: the claim is held as the share id.
+  `X-Loupe-Viewer` must belong to a viewer streaming through this share.
+- **Input actions.** `/api/input` and `/api/sequence` accept `tap`, `swipe`,
+  `text`, `key`, `button`, `pinch`, `longPress`, `rotate`, `scroll`, `wait`,
+  `move` and `hardwareKeyboard`. `launch`, `terminate`, `openURL` and
+  `reclaim` are refused. The `start` and `force` query parameters are
+  dropped, so a scoped caller cannot boot a device. A stream request on a
+  target whose open would boot it (one that is not running) is refused,
+  and the viewer reads it as "just shut down".
+- **Ending.** When a share ends, its requests that are still running are
+  cancelled: waits in line for a claim, `/api/sequence` steps in progress
+  and match waits stop, and the share can no longer take a claim. Its
+  claims are then released. A release the claims lock refuses (another
+  loupe server holds it) is retried at 1, 2, 4, 8, 16 and 30 seconds;
+  past that, a claim left over lapses on its own after the claim lease.
+- **Over the tunnel.** The share listener adds the `X-Loupe-Share` header.
+  With it, only a session of that share authenticates: the master token,
+  an ordinary session, or another share's session is 401, and the token
+  prompt is never served. A client must not send it.
+- **Streams.** A scoped viewer's stream carries input only with `control`,
+  and omits clipboard, event and overlay messages.
+
 ## See also
 
 - [mcp.md](mcp.md): `loupe mcp`, its tools, and pushing flags over channels.
 - [cli.md](cli.md): the same tools as shell commands.
 - [flags.md](flags.md): flags, watches and interrupts, and where they can be sent.
 - [security.md](security.md): pairing a device with its own session, and revoking it.
+- [Shares and scoped sessions](#shares-and-scoped-sessions): the routes that mint and revoke a share.
 - [recording.md](recording.md): recording a target to MP4.

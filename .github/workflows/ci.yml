@@ -24,9 +24,10 @@ jobs:
           node-version: 24
 
       # target.Synthetic runs ffmpeg, and the cmd/uiprobe tests that open a
-      # /wt session skip without it.
-      - name: Install ffmpeg
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+      # /wt session skip without it. mksh is Android's shell:
+      # TestDirWalkRealShell runs the app-data folder walker under it.
+      - name: Install ffmpeg and mksh
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg mksh
 
       # The private repo layers its own paths on top of this one and checks
       # that none of its strings reach the shared files.

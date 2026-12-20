@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -24,16 +25,17 @@ const statusProbe = 3 * time.Second
 func (e *Emulator) BootStatus(ctx context.Context) target.BootStatus {
 	ctx, cancel := context.WithTimeout(ctx, statusProbe)
 	defer cancel()
-	st := target.BootStatus{AVD: e.cfg.AVD, State: BootStateStopped, LogPath: e.bootLogPath()}
+	st := target.BootStatus{Target: e.ID(), AVD: e.cfg.AVD, State: BootStateStopped, LogPath: e.bootLogPath()}
 	if started := e.boot.started.Load(); started != 0 && e.boot.alive.Load() {
 		st.ElapsedMs = time.Since(time.Unix(0, started)).Milliseconds()
 	}
 	st.PID = int(e.boot.pid.Load())
 	st.ProcessAlive = e.boot.alive.Load()
+	argvPort := 0
 	if !st.ProcessAlive {
 		// Started by someone else, or by a previous server process.
-		if pid := runningAVDPid(ctx, e.cfg.AVD); pid != 0 {
-			st.PID, st.ProcessAlive = pid, true
+		if pid, port := runningAVDProc(ctx, e.cfg.AVD); pid != 0 {
+			st.PID, st.ProcessAlive, argvPort = pid, true, port
 		} else {
 			st.PID = 0
 		}
@@ -42,9 +44,25 @@ func (e *Emulator) BootStatus(ctx context.Context) target.BootStatus {
 	if st.Serial == "" {
 		st.Serial = e.BootingAs()
 	}
+	if st.Serial == "" && argvPort != 0 {
+		// A process this server did not start, or one a previous server
+		// process did, that adb lists as not ready: no attach ever named it,
+		// but its argv says which serial it is.
+		st.Serial = "emulator-" + strconv.Itoa(argvPort)
+	}
+	if st.Serial == "" && st.ProcessAlive && e.cfg.Port != 0 {
+		// Its argv names no port (the @avd spelling), but the AVD is
+		// configured with one, as the watchdog assumes.
+		st.Serial = "emulator-" + strconv.Itoa(e.cfg.Port)
+	}
+	// answered is whether adb gave a listing. One that failed says nothing
+	// about the serial, so ADBState stays empty: "absent" is adb's own word
+	// that the serial is not there.
+	answered := false
 	if st.Serial != "" {
-		st.ADBState = "absent"
 		if devices, err := e.adb.Devices(ctx); err == nil {
+			answered = true
+			st.ADBState = "absent"
 			for _, d := range devices {
 				if d.Serial == st.Serial {
 					st.ADBState = d.State
@@ -58,10 +76,23 @@ func (e *Emulator) BootStatus(ctx context.Context) target.BootStatus {
 	}
 	in := e.current()
 	switch {
-	case in != nil && in.Info().Ready() && st.ProcessAlive:
+	// Up needs adb to list the serial as ready now: an attached device keeps
+	// the DeviceInfo it was last synced with, which says ready after adb has
+	// moved the same serial to offline or dropped it. Two things stand in for
+	// adb's word. A listing that failed says nothing either way, so the
+	// attachment is believed, as it is when adb is down. And a VM loupe
+	// paused is up whatever adb lists it as: it answers adb with nothing
+	// until it is resumed.
+	case in != nil && in.Info().Ready() && st.ProcessAlive && (st.ADBState == "device" || !answered || e.Paused()):
 		st.State = BootStateUp
 	case st.ProcessAlive:
 		st.State = BootStateBooting
+		// The mark must be about this process in this state: a replacement
+		// under the same name, or one adb no longer lists as not ready, does
+		// not inherit how long the last one was stuck.
+		if d, pid, _ := e.UnreadyFor(time.Now()); d >= UnreadyNoteAfter && pid == st.PID && UnreadyADB(st.ADBState) {
+			st.UnreadyForSec = int(d.Seconds())
+		}
 	}
 	return st
 }

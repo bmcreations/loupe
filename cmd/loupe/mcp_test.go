@@ -46,6 +46,45 @@ func TestMCPSessionTakesLoupeSessionThenClaudeCodes(t *testing.T) {
 	}
 }
 
+func TestMCPURLDefaultsToLoupeURLThenLocalhost(t *testing.T) {
+	t.Setenv("LOUPE_URL", "")
+	if got := mcpURL(); got != "https://localhost:18456" {
+		t.Errorf("LOUPE_URL unset = %q, want the localhost default", got)
+	}
+	t.Setenv("LOUPE_URL", "https://loupe.test:1")
+	if got := mcpURL(); got != "https://loupe.test:1" {
+		t.Errorf("LOUPE_URL set = %q, want it used", got)
+	}
+}
+
+func TestMCPURLFlagOverridesLoupeURL(t *testing.T) {
+	t.Setenv("LOUPE_URL", "")
+	f, err := parseMCPFlags(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.addr != "https://localhost:18456" {
+		t.Errorf("unset -url = %q, want localhost default", f.addr)
+	}
+
+	t.Setenv("LOUPE_URL", "https://env.test:1")
+	f, err = parseMCPFlags(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.addr != "https://env.test:1" {
+		t.Errorf("LOUPE_URL -url = %q, want LOUPE_URL", f.addr)
+	}
+
+	f, err = parseMCPFlags([]string{"-url", "https://flag.test:2"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.addr != "https://flag.test:2" {
+		t.Errorf("explicit -url = %q, want the flag to win over LOUPE_URL", f.addr)
+	}
+}
+
 // An agent in a tmux pane that is respawned with -k, or in a terminal that
 // closes, takes loupe mcp down with a SIGHUP, often while it waits on flags.
 // Its claim has to go back then, not ten minutes later.

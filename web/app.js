@@ -58,13 +58,60 @@ import { mount as mountPeek } from './peek.js';
 import { mount as mountZoom } from './zoom.js';
 import { collect as collectLayout, check as checkLayout } from './livecheck.js';
 import { connectionRows } from './connstats.js';
-import { mountOverlay, ask, connectingState, reconnectingState, unreachableState, cantStreamState, noDevicesState, unsupportedState, shutDownState, afterClose, afterResume, endedFromClose } from './states.js';
+import { mountOverlay, ask, connectingState, reconnectingState, unreachableState, cantStreamState, noDevicesState, unsupportedState, shutDownState, previewFailedState, afterClose, afterResume, endedFromClose, shareFromAuth, shareAllows, shareBadge, shareBadgeShort, ownerShare, authRole, unsureState, shareDeadline } from './states.js';
 
 const isMac = /Mac|iPhone|iPad/.test(navigator.platform || '');
 
 // Reported in client stats so a stale cached client is obvious in the trace
 // rather than something to deduce from its behaviour.
 const CLIENT_BUILD = 'stream-count-1';
+
+// Who this page is for. index.html starts the /api/auth read before the
+// module loads and settles it within its own retries; the 25s ceiling here
+// only guards a head script that never set it up. A share session's answer
+// carries a scope, the owner's says "master". No answer is not the owner's
+// page: authRole locks it (unsure), as a lapsed share's page is locked.
+const authInfo = await Promise.race([
+  Promise.resolve(window.__loupeAuth || null).catch(() => null),
+  new Promise((resolve) => setTimeout(() => resolve(null), 25000)),
+]);
+const { role, share } = authRole(safeStorage(), authInfo);
+// share is set on a share guest's page: {target, perm, notAfter, id, by}.
+const isOwner = role === 'owner' && authInfo.method === 'master';
+// lapsed is a share guest's page reloaded after its share ended. It shows
+// the ended screen and sends nothing, as a page whose share ends while open.
+const lapsed = role === 'lapsed';
+// unsure is a page whose /api/auth answer never came or did not parse. It
+// shows a reload-only screen and sends nothing, keeping its chrome hidden.
+const unsure = role === 'unsure';
+// guest is any of these: a page whose chrome is trimmed to one shared device.
+const guest = !!share || lapsed || unsure;
+// shareOver is set once a share guest's deadline passes by this page's clock
+// (shareDeadline below): every pane ends and no pane reconnects.
+let shareOver = false;
+if (!unsure) document.documentElement.classList.remove('authWait');
+if (lapsed || unsure) {
+  document.documentElement.classList.add('shared', 'shareView');
+  window.__loupeLog = () => {};
+  window.fetch = () => Promise.resolve(new Response('{"error":"this share has ended"}',
+    { status: 403, headers: { 'Content-Type': 'application/json' } }));
+}
+if (share) {
+  document.documentElement.classList.add('shared');
+  if (share.perm !== 'control') document.documentElement.classList.add('shareView');
+  // The server allows a share only its own device's routes. Calls outside
+  // them would each come back 403, so they stop here instead and never
+  // reach the network or the host's log.
+  window.__loupeLog = () => {};
+  const realFetch = window.fetch.bind(window);
+  window.fetch = (input, init) => {
+    const url = typeof input === 'string' ? input : (input && input.url) || String(input);
+    const method = (init && init.method) || (input && typeof input === 'object' && input.method) || 'GET';
+    if (shareAllows(share, method, url)) return realFetch(input, init);
+    return Promise.resolve(new Response('{"error":"outside this share\'s scope"}',
+      { status: 403, headers: { 'Content-Type': 'application/json' } }));
+  };
+}
 
 // Report that the module reached evaluation. The boot probe in index.html logs
 // a 'load' event unconditionally, so a trace with 'boot' and 'load' but no
@@ -114,6 +161,7 @@ const el = {
   pillName: document.getElementById('pillName'),
   pillDot: document.getElementById('pillDot'),
   pillTag: document.getElementById('pillTag'),
+  pillShare: document.getElementById('pillShare'),
   drawer: document.getElementById('drawer'),
   newDevice: document.getElementById('newDevice'),
   connectHelp: document.getElementById('connectHelp'),
@@ -233,7 +281,7 @@ function createPaneFor(targetId, id) {
     lib: {
       connectTransport, ArrivalJitter, JitterBuffer, createRotator, closedExhausted, MSG_ROTATE,
       secondRtt, mountOverlay, reconnectingState, shutDownState, connectingState,
-      afterClose, afterResume, endedFromClose,
+      afterClose, afterResume, endedFromClose, previewFailedState,
       turnPoint, unturnPoint, unturnVector,
     },
     modules: {
@@ -312,12 +360,18 @@ function createPaneFor(targetId, id) {
     // PiP floats the focused pane's canvas only.
     pipActive: () => isFront() && !!(pip && pip.active()),
     // ?transport=ws forces the WebSocket path, for measuring the two against
-    // each other on the same link.
-    preferWebTransport: params.get('transport') !== 'ws',
+    // each other on the same link. A share always streams over the
+    // WebSocket: its listener relays HTTP, not QUIC.
+    preferWebTransport: !share && params.get('transport') !== 'ws',
+    // A view share never sends input; the server drops it anyway.
+    viewOnly: !!share && share.perm !== 'control',
     build: CLIENT_BUILD,
     report,
     label: (t) => labelFor(t),
     openPicker: () => openPicker(),
+    // Whether this page's share was stopped or ran out, as explainFailure
+    // asks it. False on a page that is no share guest, and on a failed read.
+    shareEnded: async () => !!share && (shareOver || Date.now() >= share.notAfter || await shareGone()),
     onInit: (pp, info) => onPaneInit(pp, info),
     onShape: (pp) => { onPaneShape(pp); if (sync) sync.shape(pp); },
     // Input this pane just sent, which sync mirrors to the other panes.
@@ -349,6 +403,9 @@ function createPaneFor(targetId, id) {
   // it wrong. The mask carries the punch hole, so it needs this as much.
   els.frameArt.addEventListener('load', fitScreen);
   els.frameMask.addEventListener('load', fitScreen);
+  // A pane made after the share ran out (a dock change reopens one) ends
+  // before it connects: ended blocks every connect until the person acts.
+  if (shareOver) p.endWith('shareEnded');
   return p;
 }
 
@@ -420,9 +477,20 @@ sync = mountSync({
 // Docked desktop opens every target the URL names, side by side; a phone
 // opens the first (syncDock reopens the rest on docking). Before the target
 // list arrives a pane may have no target: loadTargets picks one.
-const urlTargets = parseTargets(location.search);
+// A share opens its own device and nothing else, whatever the URL says.
+// A lapsed or unsure page opens no device: it has no session to open one with.
+const urlTargets = (lapsed || unsure) ? [] : share ? [share.target] : parseTargets(location.search);
 panes.open(urlTargets[0] || null);
 hiddenTargets = urlTargets.slice(1);
+// A share ends at its deadline whether or not the page is connected: its
+// stream may be down and /api/auth unreachable, so no one would tell it.
+// Every pane gets the ended screen and stops retrying.
+if (share) {
+  shareDeadline(share, () => {
+    shareOver = true;
+    for (const p of panes.list()) p.endWith('shareEnded');
+  });
+}
 
 // The page's overlay, for what no pane can show: unsupported, unreachable,
 // no devices. hideOverlay takes it down; each pane hides its own on its first
@@ -517,9 +585,16 @@ async function loadTargets() {
   }
 
   // A server that answered is one worth offering in Switch server later.
-  rememberServer(safeStorage(), location.origin);
+  // A share's listener is not a server the guest can switch to.
+  if (!share) rememberServer(safeStorage(), location.origin);
 
   if (list.length === 0) {
+    if (share) {
+      // The shared device is off. New device and the connect help are the
+      // owner's; a guest can only wait for it.
+      pageOverlay.show(guestState(noDevicesState({ canCreate: false })), { retry: loadTargets });
+      return;
+    }
     await canCreateReady;
     pageOverlay.show(noDevicesState({ canCreate }), { retry: loadTargets, newDevice: openNewDevice, connectHelp: openConnectHelp });
     return;
@@ -677,7 +752,7 @@ async function onPickerAction(id, action) {
     // offers shutting down in place of deleting while there is something
     // running to shut down (node 153:1025).
     const running = !!t && !t.bootsOnOpen;
-    const noun = id.startsWith('sim:') ? 'simulator' : 'emulator';
+    const noun = id.startsWith('sim:') || id.startsWith('apksim:') ? 'simulator' : 'emulator';
     const actions = [{ id: 'delete', label: 'Delete', destructive: true }];
     if (running) actions.push({ id: 'shutdown', label: 'Shut down' });
     const answer = await ask({
@@ -885,6 +960,8 @@ function openExtPage(p) {
 // extension that registers, or drops out, after the page loaded. A failed
 // fetch leaves the rows as they were.
 async function loadExtensionPages() {
+  // Extension pages are the owner's.
+  if (guest) return;
   let body;
   try {
     const res = await fetch('/api/extensions');
@@ -900,10 +977,17 @@ async function loadExtensionPages() {
 // answers 404 when it can create nothing, and says `profilesFallback` when
 // only the old android CLI is there. Asked once, since the tools do not come
 // and go while the server runs.
-const canCreateReady = fetch('/api/devices/options').then(async (res) => {
+const canCreateReady = guest ? Promise.resolve() : fetch('/api/devices/options').then(async (res) => {
   canCreate = canCreateFrom(res.status, await res.json().catch(() => null));
   drawer.setCanCreate(canCreate);
 }).catch(() => {});
+
+// guestState keeps only the actions a share guest can take on an overlay:
+// picking another device, making one or switching server are the owner's.
+function guestState(state) {
+  const keep = new Set(['retry', 'reload']);
+  return { ...state, actions: state.actions.filter((a) => keep.has(a.id)) };
+}
 
 // A scrim tap closes the sheet on top, not the picker under it; capture on
 // the scrim runs before the picker's own listener there.
@@ -915,8 +999,9 @@ el.scrim.addEventListener('click', (ev) => {
 }, true);
 
 el.pill.addEventListener('click', () => {
-  // Docked, the picker is pinned and the pill is only a label.
-  if (dockQuery.matches) return;
+  // Docked, the picker is pinned and the pill is only a label. A share has
+  // one device, so its pill is only a label too.
+  if (dockQuery.matches || guest) return;
   if (drawer.isOpen()) {
     drawer.close();
     return;
@@ -926,6 +1011,7 @@ el.pill.addEventListener('click', () => {
 
 // openPicker is the pill's open, and Can't stream's "Pick another device".
 async function openPicker() {
+  if (guest) return;
   // The drawer and the Tools sheet share one #scrim, and each owns it
   // independently -- open() shows it, close() hides it, with no notion of
   // the other. Opening one while the other is already open leaves two
@@ -953,12 +1039,96 @@ async function openPicker() {
   takeTargets(result.list);
 }
 
+// The pill's share line. A guest sees whose device it is, whether they can
+// drive it and when the share ends. The owner sees "Shared until 14:31 ·
+// Stop" while the focused device has a live share, and Stop revokes every
+// live share of that device (DELETE /api/shares/{id}), ending its guests'
+// streams. Only the master token can list shares: any other session gets
+// 403, and the line stays hidden.
+const shareText = el.pillShare && el.pillShare.querySelector('.shareText');
+const shareStop = el.pillShare && el.pillShare.querySelector('.shareStop');
+let ownerShown = null;
+// The device the last /api/shares read was for, so a repaint of the same
+// device does not ask again: the targets poll keeps it fresh.
+let ownerTarget = null;
+let ownerReading = false;
+if (share && el.pillShare) {
+  // Both forms are in the pill and the stylesheet shows one by width, so
+  // a screen reader reads whichever is on screen.
+  const long = document.createElement('span');
+  long.className = 'shareLong';
+  long.textContent = shareBadge(share);
+  const short = document.createElement('span');
+  short.className = 'shareShort';
+  short.textContent = shareBadgeShort(share);
+  shareText.replaceChildren(long, short);
+  el.pillShare.hidden = false;
+}
+
+function showOwnerShare(info) {
+  ownerShown = info;
+  if (!el.pillShare) return;
+  el.pillShare.hidden = !info;
+  el.pillShare.classList.toggle('owner', !!info);
+  shareStop.hidden = !info;
+  shareText.textContent = info ? info.text : '';
+}
+
+async function refreshOwnerShare() {
+  if (!isOwner || share || ownerReading) return;
+  const target = focused() && focused().targetId;
+  ownerTarget = target;
+  ownerReading = true;
+  let list;
+  try {
+    const res = await fetch('/api/shares', { cache: 'no-store' });
+    if (!res.ok) { showOwnerShare(null); return; }
+    list = await res.json();
+  } catch (_) {
+    return;
+  } finally {
+    ownerReading = false;
+  }
+  // The focused pane may have changed while the list was on its way: read
+  // again for the one in front now.
+  if (!focused() || focused().targetId !== target) { refreshOwnerShare(); return; }
+  showOwnerShare(ownerShare(list, target, Date.now()));
+}
+
+if (el.pillShare && isOwner && !share) {
+  el.pillShare.addEventListener('click', async (ev) => {
+    // The pill under it opens the picker; Stop is its own control.
+    ev.stopPropagation();
+    ev.preventDefault();
+    const info = ownerShown;
+    if (!info) return;
+    const answer = await ask({
+      title: 'Stop sharing this device?',
+      message: info.ids.length > 1
+        ? `This ends all ${info.ids.length} shares of it. Anyone watching is disconnected now.`
+        : 'Anyone watching it is disconnected now.',
+      actions: [{ id: 'stop', label: 'Stop sharing', destructive: true }],
+    });
+    if (answer !== 'stop') return;
+    const results = await Promise.all(info.ids.map((id) =>
+      fetch(`/api/shares/${encodeURIComponent(id)}`, { method: 'DELETE' })
+        .then((res) => res.ok || res.status === 404).catch(() => false)));
+    report({ event: 'share-stop', shares: info.ids.length, ok: results.filter(Boolean).length });
+    if (results.some((ok) => !ok)) showToast(el.toast, 'Some shares could not be stopped. Try again.');
+    refreshOwnerShare();
+  });
+  refreshOwnerShare();
+}
+
 // The server tracks adb live, so the list is polled to show a device that was
 // plugged in, or one that dropped off, without a reload. An open drawer is
 // only repainted when what it shows changed (sameShown), since a repaint
 // under a finger moves the row being reached for.
 async function pollTargets() {
-  if (document.hidden) return;
+  if (document.hidden || lapsed || unsure) return;
+  // An ended share has nothing left to poll for: its session is gone.
+  if (share && panes.list().every((p) => p.ended)) return;
+  if (isOwner) refreshOwnerShare();
   if (drawer.isOpen()) loadExtensionPages();
   const { current, result } = await fetchTargetsLatest();
   if (result.failed || !current) return;
@@ -996,12 +1166,21 @@ function takeTargets(list) {
 // already scheduled keeps running, so a device that comes back is picked up
 // without a tap.
 async function explainFailure(pane, targetId) {
+  // A share that was stopped, or ran out, while its stream was down never
+  // got the server's ended message. Its session is gone, so /api/auth no
+  // longer names it: say so and stop retrying.
+  if (share && (shareOver || Date.now() >= share.notAfter || await shareGone())) {
+    pane.endWith('shareEnded');
+    return;
+  }
   const { current, result } = await fetchTargetsLatest();
   // The server ended this target while the fetch ran: its overlay stays.
   if (pane.ended) return;
   if (result.failed) {
     if (pane.targetId === targetId && !pane.els.overlay.hidden) {
-      pane.overlay.show(unreachableState({ hostname: location.hostname }), { retry: () => pane.retryNow(), switchServer: openSwitchServer });
+      const state = unreachableState({ hostname: location.hostname });
+      if (share) pane.overlay.show(guestState(state), { retry: () => pane.retryNow() });
+      else pane.overlay.show(state, { retry: () => pane.retryNow(), switchServer: openSwitchServer });
     }
     return;
   }
@@ -1012,7 +1191,25 @@ async function explainFailure(pane, targetId) {
   if (!reason || pane.els.overlay.hidden || pane.targetId !== targetId) return;
   report({ event: 'connect-failed', pane: pane.id, target: targetId, reason });
   const t = list.find(x => x.id === targetId);
-  pane.overlay.show(cantStreamState({ label: t ? t.label : targetId, reason }), { pick: openPicker });
+  const state = cantStreamState({ label: t ? t.label : targetId, reason });
+  if (share) pane.overlay.show(guestState(state), {});
+  else pane.overlay.show(state, { pick: openPicker });
+}
+
+// shareGone asks /api/auth whether this page's share still stands. Only an
+// answer that names no share, or another one, counts: a failed read is a
+// network problem, and the stream's own retry covers it.
+async function shareGone() {
+  let auth;
+  try {
+    const res = await fetch('/api/auth', { cache: 'no-store', credentials: 'same-origin' });
+    if (!res.ok && res.status !== 401) return false;
+    auth = res.ok ? await res.json() : null;
+  } catch (_) {
+    return false;
+  }
+  const now = shareFromAuth(auth);
+  return !now || now.id !== share.id;
 }
 
 // routeControl takes the control messages the pane does not handle itself.
@@ -2089,6 +2286,18 @@ el.connDetail = sheetHandle.addLink('more', 'Connection', 'connection');
 // and its Take Over is the pill's action. Both start hidden.
 sheetHandle.hideSection('hardware');
 sheetHandle.hideSection('control');
+// A share guest's sheet keeps the viewer settings, the event log and the
+// connection page. App, Device, Stream and Camera act on the owner's
+// device and server through routes a share does not have; a view share
+// also has no Hardware buttons or Take over. showSection is wrapped so the
+// per-target refreshes below cannot bring them back.
+if (guest) {
+  const guestHidden = new Set(['app', 'device', 'stream', 'camera']);
+  if (!share || share.perm !== 'control') { guestHidden.add('hardware'); guestHidden.add('control'); }
+  const showSection = sheetHandle.showSection;
+  sheetHandle.showSection = (id) => { if (!guestHidden.has(id)) showSection(id); };
+  for (const id of guestHidden) sheetHandle.hideSection(id);
+}
 for (const k of HARDWARE_KEYS) {
   const b = document.createElement('button');
   b.type = 'button';
@@ -2148,6 +2357,8 @@ function refreshToolSections() {
 // The page body is the Gestures / Logcat switch; logcat is Android only.
 const logView = mountLogPage(logPage, { targetId: () => focused().targetId });
 function showLogOf(p) {
+  // The owner's share line follows the focused device.
+  if (isOwner && p.targetId !== ownerTarget) refreshOwnerShare();
   const t = lastTargets.find((x) => x.id === p.targetId);
   logView.setAndroid(!!t && t.os === 'android');
   logView.setList(p.els.logList);
@@ -2504,12 +2715,13 @@ zoomMode = mountZoom({
   onChange: (on) => { if (on) corners.closeMenu(); },
 });
 
-const corners = mountCorners(el.cornerNav, el.cornerMore, {
-  sendAndroidKey: pressAndroidKey,
-  pressIOSButton,
-  screenshot: takeScreenshot,
+// A share's More menu keeps what works on its one device for a guest:
+// screenshot, zoom, full screen, picture in picture and the touch marks.
+// Flag, record, the page link, peek, inspect, sync and the clipboard are the
+// owner's tools and call routes a share does not have; rotate turns the
+// device for everyone. The nav row follows control as on the owner's page.
+const ownerOnly = guest ? { rotate: false } : {
   rotate: rotateDevice,
-  zoom: { enter: () => zoomMode.enter() },
   link: {
     url: () => pageLink(location.origin, focused().targetId),
     write: (text) => navigator.clipboard.writeText(text),
@@ -2520,11 +2732,7 @@ const corners = mountCorners(el.cornerNav, el.cornerMore, {
     run: () => { zoomMode.exit(); focused().mods.inspect.run(); },
   },
   flag: { run: () => focused().mods.flag.run() },
-  // Called at click time, by which point immersive below is mounted.
-  fullScreen: () => immersive.set(true),
-  ...(pip ? { pip: { label: () => pip.label(), run: () => pip.toggle() } } : {}),
   peek,
-  keyboard,
   clipboard,
   // The menu's label follows the focused pane's recording: every pane's
   // record fans into recordListeners while it is in front, and a focus change
@@ -2534,7 +2742,6 @@ const corners = mountCorners(el.cornerNav, el.cornerMore, {
     toggle: () => focused().mods.record.toggle(),
     onChange: (fn) => recordListeners.push(fn),
   },
-  touches,
   // "Sync input" is offered only side by side; closing down to one pane
   // turns it off (sync.panesChanged).
   sync: {
@@ -2542,6 +2749,18 @@ const corners = mountCorners(el.cornerNav, el.cornerMore, {
     set: (v) => sync.setOn(v),
     available: () => panes.list().length >= 2,
   },
+};
+const corners = mountCorners(el.cornerNav, el.cornerMore, {
+  sendAndroidKey: pressAndroidKey,
+  pressIOSButton,
+  screenshot: takeScreenshot,
+  zoom: { enter: () => zoomMode.enter() },
+  // Called at click time, by which point immersive below is mounted.
+  fullScreen: () => immersive.set(true),
+  ...(pip ? { pip: { label: () => pip.label(), run: () => pip.toggle() } } : {}),
+  keyboard,
+  touches,
+  ...ownerOnly,
   toast: el.toast,
   report,
   closeOtherPanels: () => {
@@ -2779,4 +2998,6 @@ setTimeout(() => reportViewport('load'), 1000);
 window.addEventListener('orientationchange', () => setTimeout(() => reportViewport('turn'), 500));
 
 report({ event: 'module-end', build: CLIENT_BUILD });
-loadTargets();
+if (lapsed) pageOverlay.show(shutDownState({ reason: 'shareEnded' }), {});
+else if (unsure) pageOverlay.show(unsureState({ hostname: location.hostname }), { reload: () => location.reload() });
+else loadTargets();

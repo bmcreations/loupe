@@ -35,6 +35,7 @@ connection.
 | `internal/target/` | The target contract and the interfaces for what you do to one (input, app launch, UI tree, settings, device frames, clipboard, crashes, media), and the `Synthetic` target |
 | `internal/target/ios/` | iOS targets: `Simulator` over simcap and simctl, `Device` for a physical iPhone over devicectl and the XCUITest runner, and the simulator's camera (`loupecam/`) and open-URL helper (`simopen/`) |
 | `internal/target/android/` | Android targets: `Device` for a phone or emulator over adb, `Emulator`, AVD lifecycle and snapshots, and the adb side of every interface in `target` |
+| `internal/target/android/apksim/` | apksim simulators: `Target`, the `Runtime` that owns each simulator's engine `Process`, the `Store` of simulator files, the control connection and the video stream. Uses `android` for adb, ports and the process table. `target.KindAPKSim` stays in `target` |
 | `internal/cloud/` | Unified cloud device provider contract (`Provider`, optional capability interfaces), `Registry`, `0600` `CredStore`, crash-safe session store, and Camp 1 `ADBTunnelManager` |
 | `internal/target/revyl/` | Revyl cloud devices: the revyl CLI and REST clients, the target, and the WHEP receiver its video arrives on. `target.KindRevyl` stays in `target` |
 | `internal/target/firebase/` | Firebase Device Streaming: reading what `android device remote ...` prints, and the project and codename checks. Running the CLI and the reservations themselves are `httpapi.RemoteDevices` (`remote.go`) |
@@ -50,6 +51,7 @@ connection.
 | `internal/peer/`, `internal/dest/`, `internal/t3/` | Other servers this one knows about, flag destinations, T3 Code's CLI |
 | `internal/mcpserver/` | MCP server on stdio over the Agent API |
 | `internal/trace/`, `internal/tspath/` | NDJSON trace writer; how Tailscale carries a viewer (direct, peer relay, DERP) |
+| `internal/quicdial/` | The QUIC client dial every probe and the peer relay use: `quic.DialAddr` from an IPv4 socket when the server is IPv4 |
 | `internal/awake/` | Holds off the Mac's idle sleep while a viewer or agent is active |
 | `web/` | Browser client: vanilla ES modules, no build step. `app.js` is the only importer of client modules |
 | `testdata/client/` | JSON fixtures the `web/*.test.mjs` suites load |
@@ -126,7 +128,7 @@ someone shut down.
 
 ## Running it
 
-The server runs under launchd as `dev.bmcreations.loupe` through
+The server runs under launchd as `dev.bmcreations.loupe.dev` through
 `loupe-supervisor.sh`. It starts at login and comes back after a crash. The
 commands (`make agent-install`, `agent-status`, `agent-log`, `agent-uninstall`)
 are in [getting-started.md](getting-started.md#4-run-it-as-a-service).
@@ -206,8 +208,8 @@ Bearer` or the `loupe_session` cookie (`HttpOnly`, `SameSite=Strict`, `Secure`
 over TLS, 30-day `Max-Age`). The same Origin check applies. `GET /api/auth`
 reports which credential was accepted; `POST /api/pairings` allows only the
 master token or a `canPair` session; `POST /api/pair` and `GET /api/auth` are
-open. A session carries the master token's full authority, and scopes are not
-built. A browser paired this way cannot open `/wt` yet, so the web client still
+open. An ordinary session carries the master token's full authority; only a share's
+sessions are scoped ([security.md](security.md#sharing-one-device)). A browser paired this way cannot open `/wt` yet, so the web client still
 uses the master token. Routes are in [security.md](security.md).
 
 ### Configuration
@@ -370,8 +372,15 @@ Server-side records worth knowing:
 
 ## Known gaps
 
-- **Auth is one shared token with no scoping.** Everyone who has it can drive
-  every target, and the trace cannot tell two holders apart.
+- **Auth is one shared token, and only a share is scoped.** Everyone who has
+  the token or an ordinary paired session can drive every target, and the
+  trace cannot tell two such holders apart. A share
+  ([security.md](security.md#sharing-one-device)) limits one session to one
+  target and a permission. One made by `loupe share` or the MCP `share` tool
+  ends with the command that made it; one made by a bare `POST /api/shares`
+  ends at its deadline or a revoke. There is
+  no admin or per-extension scope, and a revoked ordinary session does not
+  yet close a stream it already opened.
 - **Arbitration is human against agent, and claims are agent against agent.**
   Two viewers both go through, and the last to touch holds the target. Claims
   and `X-Loupe-Viewer` are honest-name coordination, not enforcement.

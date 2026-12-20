@@ -61,6 +61,9 @@ var cliCommands = []cliCommand{
 	{"push", "push", []string{"target", "package", "payload"}},
 	{"boot", "boot", []string{"target"}},
 	{"boot-status", "boot_status", []string{"target"}},
+	{"preview-start", "preview_start", []string{"target"}},
+	{"preview", "preview", []string{"target", "paths..."}},
+	{"preview-status", "preview_status", []string{"target"}},
 	{"preset", "apply_preset", []string{"target", "name"}},
 	{"claim", "claim", []string{"target"}},
 	{"release", "release", []string{"target"}},
@@ -75,6 +78,7 @@ var cliCommands = []cliCommand{
 	{"record list", "recordings", []string{"id?"}},
 	{"record frames", "record_frames", []string{"id"}},
 	{"record delete", "record_delete", []string{"id"}},
+	{"snapshot", "snapshot", []string{"target", "action", "name?"}},
 	{"shutdown", "shutdown", []string{"target"}},
 	{"clipboard", "clipboard", []string{"target", "text?"}},
 	{"settings", "settings", []string{"target"}},
@@ -609,6 +613,7 @@ usage:
   loupe <command> [args]     drive a running server
   loupe mcp                  the same commands as an MCP server on stdio
   loupe pair | sessions      pair a device, list and revoke sessions
+  loupe share [target]       share one device through a temporary public link
   loupe ext add | remove     install or remove an extension loupe runs itself
 
 commands:

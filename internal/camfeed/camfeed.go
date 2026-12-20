@@ -32,8 +32,9 @@ const Name = "Handset Camera"
 // helperName is the helper's file name, installed next to the loupe binary.
 const helperName = "loupe-camfeed"
 
-// ErrNoHelper is a loupe with no loupe-camfeed beside it.
-var ErrNoHelper = errors.New("no " + helperName + " next to loupe: build it with make camfeed")
+// ErrNoHelper is a loupe with no loupe-camfeed: none registered by Handset,
+// none beside it and none in .build.
+var ErrNoHelper = errors.New("no " + helperName + ": open Handset so it registers its helper, or build one with make camfeed")
 
 // ErrNoCamera is a Mac without Handset Camera: Handset is not installed, or
 // macOS has not been allowed to load its camera extension.
@@ -67,13 +68,26 @@ const (
 // can shorten it.
 var idleTimeout = time.Minute
 
-// helperPath finds loupe-camfeed: $LOUPE_CAMFEED, then the file next to the
-// running loupe (Handset bundles both in Contents/Helpers), then a
-// checkout's .build, where `make camfeed` puts it. A var so a test can point
-// it at a fake.
-var helperPath = func() (string, error) {
+// helperChoice is the loupe-camfeed a feed would start, and whether it is
+// the one Handset registered, which is checked again before it runs.
+type helperChoice struct {
+	path       string
+	registered bool
+}
+
+// findHelper finds loupe-camfeed: $LOUPE_CAMFEED, then the helper Handset
+// registered (Register), then the file next to the running loupe (an older
+// Handset bundles both in Contents/Helpers), then a checkout's .build, where
+// `make camfeed` puts it. The path and whether it came from the registration
+// are read from one look at the registration, so a Handset registering again
+// mid-lookup cannot pair one helper's path with another's source. A var so a
+// test can point it at a fake.
+var findHelper = func() (helperChoice, error) {
 	if p := os.Getenv("LOUPE_CAMFEED"); p != "" {
-		return p, nil
+		return helperChoice{path: p}, nil
+	}
+	if p, ok := registeredHelper(); ok {
+		return helperChoice{path: p, registered: true}, nil
 	}
 	var candidates []string
 	if exe, err := os.Executable(); err == nil {
@@ -85,10 +99,10 @@ var helperPath = func() (string, error) {
 	candidates = append(candidates, filepath.Join(".build", helperName))
 	for _, p := range candidates {
 		if _, err := os.Stat(p); err == nil {
-			return p, nil
+			return helperChoice{path: p}, nil
 		}
 	}
-	return "", ErrNoHelper
+	return helperChoice{}, ErrNoHelper
 }
 
 // Feed is the one feed into Handset Camera. Every AVD booted on the camera
@@ -121,7 +135,7 @@ var Default = &Feed{}
 // written. It returns once the frame is queued. It fails when there is no
 // helper, or when the last helper found no Handset Camera a moment ago.
 func (f *Feed) Send(frame []byte) error {
-	if _, err := helperPath(); err != nil {
+	if _, err := findHelper(); err != nil {
 		return err
 	}
 	f.mu.Lock()
@@ -294,9 +308,17 @@ func (f *Feed) run() {
 // startHelper starts loupe-camfeed and waits for its first line: "ready", or
 // "missing" when the Mac has no Handset Camera.
 func startHelper() (*helper, error) {
-	path, err := helperPath()
+	choice, err := findHelper()
 	if err != nil {
 		return nil, err
+	}
+	path := choice.path
+	// Whatever the registration holds by now, a helper chosen because it was
+	// registered is checked before it runs.
+	if choice.registered {
+		if err := checkRegistered(path); err != nil {
+			return nil, err
+		}
 	}
 	cmd := exec.Command(path)
 	cmd.Env = append(os.Environ(), "LOUPE_CAMFEED_NAME="+CameraName())

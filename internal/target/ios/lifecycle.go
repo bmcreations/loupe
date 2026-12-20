@@ -3,21 +3,13 @@ package ios
 import (
 	"context"
 	"fmt"
-	"os/exec"
 	"strings"
-)
-
-var (
-	defaultSimctl = func(ctx context.Context, args ...string) ([]byte, error) {
-		return exec.CommandContext(ctx, "xcrun", append([]string{"simctl"}, args...)...).CombinedOutput()
-	}
-	simctl = defaultSimctl
 )
 
 // Stop shuts the simulator down. One already shut down is done.
 func (s *Simulator) Stop(ctx context.Context) error {
 	udid := s.UDID()
-	if out, err := simctl(ctx, "shutdown", udid); err != nil &&
+	if out, err := simctlOn(ctx, udid, "shutdown", udid); err != nil &&
 		!strings.Contains(string(out), "current state: Shutdown") {
 		return fmt.Errorf("simctl shutdown: %v: %s", err, strings.TrimSpace(string(out)))
 	}
@@ -25,6 +17,7 @@ func (s *Simulator) Stop(ctx context.Context) error {
 	// inputOnce, and reading it bare races that write. An unstarted input
 	// process closes as a no-op.
 	s.input().close()
+	Forget(ctx, udid)
 	s.setBooted(false)
 	info := s.Info()
 	info.State = "Shutdown"
@@ -32,13 +25,20 @@ func (s *Simulator) Stop(ctx context.Context) error {
 	return nil
 }
 
+// Drop stops the input helper of a simulator the manager no longer lists.
+// While freezes are on, the idle close keeps a helper open, so one left on a
+// dropped object would run for as long as the boot does.
+func (s *Simulator) Drop() { s.input().close() }
+
 // Delete shuts the simulator down and deletes it.
 func (s *Simulator) Delete(ctx context.Context) error {
 	if err := s.Stop(ctx); err != nil {
 		return err
 	}
-	if out, err := simctl(ctx, "delete", s.UDID()); err != nil {
+	if out, err := simctlOn(ctx, s.UDID(), "delete", s.UDID()); err != nil {
 		return fmt.Errorf("simctl delete: %v: %s", err, strings.TrimSpace(string(out)))
 	}
+	s.deleteAllSnapshots()
+	forgetDeleted(s.UDID())
 	return nil
 }

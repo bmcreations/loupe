@@ -3,6 +3,7 @@ package httpapi
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
@@ -24,6 +25,7 @@ import (
 	"github.com/bmcreations/loupe/internal/record"
 	"github.com/bmcreations/loupe/internal/session"
 	"github.com/bmcreations/loupe/internal/t3"
+	"github.com/bmcreations/loupe/internal/target/ios"
 	"github.com/bmcreations/loupe/internal/trace"
 	"github.com/bmcreations/loupe/internal/wsx"
 	"github.com/quic-go/webtransport-go"
@@ -71,9 +73,21 @@ type Server struct {
 	t3cache  t3Cache
 	// feedback holds agents' reports on loupe itself (feedback.go).
 	feedback feedbackStore
+	// previews holds each apksim target's preview tickets and its prepared
+	// build (preview.go).
+	previews previewStore
 
 	// version is what /api/version reports (version.go).
 	version string
+	// distribution is what /api/version reports as distribution: app, brew,
+	// dev, or empty (version.go).
+	distribution string
+
+	// serverID is a random per-process UUID emitted as X-Loupe-Server-ID on
+	// /api/targets, /api/version, and /api/config so POST /api/servers can
+	// reject self-peering while allowing two processes on one machine.
+	serverIDMu sync.Mutex
+	serverID   string
 
 	// handoffURL is the link /api/handoff builds on (handoff.go).
 	handoffURL string
@@ -96,6 +110,7 @@ type Server struct {
 	pairing *pairing.Store
 	// pairLimit throttles failed POST /api/pair attempts.
 	pairLimit *pairLimiter
+	approvals approvalInbox
 	// cookieSet is when each browser session's cookie was last sent, so its
 	// Max-Age is refreshed once a day rather than on every response.
 	cookieMu  sync.Mutex
@@ -112,6 +127,9 @@ type Server struct {
 	// android installs the android CLI and adb (androidtools.go), one install
 	// at a time shared with remote. Nil leaves /api/android/cli answering 404.
 	android *AndroidTools
+	// apksim lists, creates and turns off apksim simulators (apksimhost.go).
+	// Nil offers no apksim platform.
+	apksim *APKSimHost
 	// remote reserves Firebase remote devices through the same CLI
 	// (remote.go). Set even without the CLI, which is looked up per call:
 	// /api/remote/account then reports cliInstalled false and the routes
@@ -171,6 +189,9 @@ type Server struct {
 	// hostModel names this machine for GET /api/config (hostmodel.go). Nil
 	// leaves the field out.
 	hostModel func() string
+
+	// shares tracks scoped streams and share deadlines (share.go).
+	shares shareHub
 }
 
 // SetAAPT2 gives /api/install the aapt2 binary it reads package names with.
@@ -201,7 +222,9 @@ func NewServer(mgr *Manager, web fs.FS, tracer *trace.Writer) *Server {
 	s.exts = newExtensionRegistry()
 	s.flags = newFlagStore()
 	mgr.SetTrace(tracer)
-	mgr.SetClaimed(s.claims.held)
+	mgr.useClaims(s.claims)
+	mgr.SetHandsOff(s.claims.isHandsOff)
+	mgr.SetOnUnregister(s.previews.drop)
 	s.build, s.indexHTML, s.js = stampIndex(web)
 	return s
 }
@@ -309,12 +332,15 @@ var routes = []route{
 	{"/api/record", []string{http.MethodGet, http.MethodPost}, (*Server).handleRecord, ""},
 	{"/api/record/", []string{http.MethodGet, http.MethodPost, http.MethodDelete}, (*Server).handleRecordItem, ""},
 	{"/api/install", []string{http.MethodPost, http.MethodDelete}, (*Server).handleInstall, ""},
+	{"/api/preview", []string{http.MethodGet, http.MethodPost}, (*Server).handlePreview, ""},
+	{"/api/preview/start", []string{http.MethodPost}, (*Server).handlePreviewStart, "POST only"},
 	{"/api/media", []string{http.MethodPost}, (*Server).handleMedia, ""},
 	{"/api/drop", []string{http.MethodPost}, (*Server).handleDrop, ""},
 	{"/api/push", []string{http.MethodPost}, (*Server).handlePush, ""},
 	{"/api/camera", []string{http.MethodPost, http.MethodDelete}, (*Server).handleCamera, ""},
 	{"/api/camera/sources", []string{http.MethodGet}, (*Server).handleCameraSources, ""},
 	{"/api/camera/feed", []string{http.MethodDelete}, (*Server).handleCameraFeed, ""},
+	{"/api/camera/helper", []string{http.MethodPost, http.MethodDelete}, (*Server).handleCameraHelper, ""},
 	{"/api/logcat", []string{http.MethodGet}, (*Server).handleLogcat, ""},
 	{"/api/crashes", []string{http.MethodGet}, (*Server).handleCrashes, ""},
 	{"/api/crashes/", []string{http.MethodGet}, (*Server).handleCrash, ""},
@@ -330,6 +356,7 @@ var routes = []route{
 	{"/api/config", []string{http.MethodGet, http.MethodPut}, (*Server).handleConfig, ""},
 	{"/api/events", []string{http.MethodGet}, (*Server).handleEvents, "GET only"},
 	{"/api/app", []string{http.MethodGet}, (*Server).handleApp, ""},
+	{"/api/apps", []string{http.MethodGet}, (*Server).handleApps, ""},
 	{"/api/app-file", []string{http.MethodGet, http.MethodPut}, (*Server).handleAppFile, ""},
 	{"/api/files", []string{http.MethodGet}, (*Server).handleFiles, ""},
 	{"/api/settings", []string{http.MethodGet, http.MethodPut}, (*Server).handleSettings, ""},
@@ -368,6 +395,8 @@ var routes = []route{
 	{"/api/devices/shutdown", []string{http.MethodPost}, (*Server).handleDeviceShutdown, ""},
 	{"/api/devices/boot", []string{http.MethodGet, http.MethodPost}, (*Server).handleDeviceBoot, ""},
 	{"/api/devices/reset", []string{http.MethodPost}, (*Server).handleDeviceReset, ""},
+	{"/api/snapshots", []string{http.MethodGet, http.MethodPost}, (*Server).handleSnapshots, ""},
+	{"/api/snapshots/", []string{http.MethodPost, http.MethodDelete}, (*Server).handleSnapshotItem, ""},
 	{"/api/devices", []string{http.MethodPost, http.MethodDelete}, (*Server).handleDevices, ""},
 	{"/api/devices/handsoff", []string{http.MethodPost}, (*Server).handleHandsOff, ""},
 	{"/api/claims", []string{http.MethodGet, http.MethodPost, http.MethodDelete}, (*Server).handleClaims, ""},
@@ -377,9 +406,12 @@ var routes = []route{
 	{"/api/version", []string{http.MethodGet}, (*Server).handleVersion, ""},
 	{"/api/pair", []string{http.MethodPost}, (*Server).handlePair, ""},
 	{"/api/pairings", []string{http.MethodGet, http.MethodPost}, (*Server).handlePairings, ""},
+	{"/api/pairings/approval", []string{http.MethodGet, http.MethodPost}, (*Server).handleApproval, ""},
 	{"/api/pairings/", []string{http.MethodDelete}, (*Server).handlePairingItem, ""},
 	{"/api/sessions", []string{http.MethodGet, http.MethodDelete}, (*Server).handleSessions, ""},
 	{"/api/sessions/", []string{http.MethodDelete}, (*Server).handleSessionItem, ""},
+	{"/api/shares", []string{http.MethodGet, http.MethodPost}, (*Server).handleShares, ""},
+	{"/api/shares/", []string{http.MethodPost, http.MethodDelete}, (*Server).handleShareItem, ""},
 }
 
 // Route is one method+path pair Handler actually serves.
@@ -519,6 +551,16 @@ func (s *Server) handleTargets(w http.ResponseWriter, r *http.Request) {
 		rows = s.mgr.LocalTargets
 	}
 	targets := s.decorateCloud(s.revyl.decorate(s.remote.decorate(s.slot.withCreation(rows(r.Context())))))
+	// A share sees its one target and nothing else.
+	if sc := credOf(r).scope(); sc != nil {
+		kept := targets[:0:0]
+		for _, t := range targets {
+			if t.ID == sc.Target {
+				kept = append(kept, t)
+			}
+		}
+		targets = kept
+	}
 	s.claims.decorate(targets)
 	ids := make([]string, 0, len(targets))
 	for _, t := range targets {
@@ -532,6 +574,7 @@ func (s *Server) handleTargets(w http.ResponseWriter, r *http.Request) {
 		"kind": "http", "path": "/api/targets", "status": 200,
 		"targets": ids, "proto": r.Proto, "ua": r.UserAgent(),
 	})
+	w.Header().Set(HeaderServerID, s.ServerID())
 	writeJSON(w, http.StatusOK, targets)
 }
 
@@ -596,12 +639,19 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	}
 
 	attempt := map[string]any{"kind": "ws-attempt", "target": targetID, "ua": r.UserAgent()}
-	if s.explicitStart(r, targetID) {
+	start := s.explicitStart(r, targetID)
+	if start {
 		attempt["start"] = true
 	}
 	s.trace.Record(attempt)
 
-	sess, err := s.mgr.Acquire(r.Context(), targetID)
+	// A share's setup is tracked until its stream is registered, so a revoke
+	// or the deadline cancels an open still in progress.
+	cred := credOf(r)
+	setup, setupDone := s.scopedSetup(r.Context(), cred)
+	setup = s.withExplicitStartCtx(setup, start, cred, targetID)
+	sess, err := s.acquireFor(setup, cred, targetID)
+	setupDone()
 	if err != nil {
 		s.trace.Record(map[string]any{"kind": "ws-error", "stage": "acquire", "err": err.Error()})
 		if errors.Is(err, ErrJustShutDown) {
@@ -629,7 +679,7 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.recordPath("websocket", targetID, r.RemoteAddr)
-	s.serveViewerWith(targetID, sess, wsConn{c: conn}, session.ViewerOptions{Decodes: session.ParseDecode(r.URL.Query().Get("decode")), Local: isLoopbackAddr(r.RemoteAddr), Acks: r.URL.Query().Get("acks") == "1"})
+	s.serveViewerFor(credOf(r), targetID, sess, wsConn{c: conn}, session.ViewerOptions{Decodes: session.ParseDecode(r.URL.Query().Get("decode")), Local: isLoopbackAddr(r.RemoteAddr), Acks: r.URL.Query().Get("acks") == "1"})
 }
 
 // dispatch routes one decoded client message. Input errors are reported but
@@ -719,10 +769,31 @@ func setNoStore(w http.ResponseWriter) {
 	w.Header().Set("Expires", "0")
 }
 
+// ServerID returns this server instance's random UUID, generating one lazily
+// so servers constructed directly in tests also get a unique identity.
+func (s *Server) ServerID() string {
+	s.serverIDMu.Lock()
+	defer s.serverIDMu.Unlock()
+	if s.serverID == "" {
+		var b [16]byte
+		_, _ = rand.Read(b[:])
+		b[6] = (b[6] & 0x0f) | 0x40
+		b[8] = (b[8] & 0x3f) | 0x80
+		s.serverID = fmt.Sprintf("%08x-%04x-%04x-%04x-%012x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+	}
+	return s.serverID
+}
+
 // Build returns the content hash of the client assets.
 func (s *Server) Build() string { return s.build }
 
 func writeJSON(w http.ResponseWriter, status int, body any) {
+	// A simulator that would not thaw is the device failing, whatever status
+	// the handler picked for its own errors. Most handlers flatten the error
+	// with %v, so the text is all that survives to here.
+	if e, ok := body.(ErrorResponse); ok && status >= 400 && strings.Contains(e.Error, ios.ErrNotThawed.Error()) {
+		status = http.StatusBadGateway
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(body)

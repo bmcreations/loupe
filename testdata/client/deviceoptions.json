@@ -703,5 +703,171 @@
       ]
     },
     "profilesFallback": true
+  },
+  "withApksim": {
+    "platforms": [
+      {
+        "id": "android",
+        "label": "Android",
+        "os": [
+          {
+            "id": "system-images;android-36.1;google_apis_playstore;arm64-v8a",
+            "label": "Android 16",
+            "detail": "API 36.1 · Google Play"
+          },
+          {
+            "id": "system-images;android-34;google_apis_playstore;arm64-v8a",
+            "label": "Android 14",
+            "detail": "API 34 · Google Play"
+          }
+        ],
+        "devices": [
+          {
+            "id": "pixel_9",
+            "label": "Pixel 9",
+            "group": "phone",
+            "size": "6.2\" · 1080×2424"
+          },
+          {
+            "id": "pixel_fold",
+            "label": "Pixel Fold",
+            "group": "foldable",
+            "size": "7.6\" · 2208×1840"
+          },
+          {
+            "id": "pixel_tablet",
+            "label": "Pixel Tablet",
+            "group": "tablet",
+            "size": "10.9\" · 2560×1600"
+          }
+        ],
+        "pairs": {
+          "system-images;android-34;google_apis_playstore;arm64-v8a": [
+            "pixel_9",
+            "pixel_tablet"
+          ],
+          "system-images;android-36.1;google_apis_playstore;arm64-v8a": [
+            "pixel_9",
+            "pixel_fold",
+            "pixel_tablet"
+          ]
+        },
+        "nameRule": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
+      },
+      {
+        "id": "apksim",
+        "label": "Android Simulator (apksim)",
+        "os": [
+          {
+            "id": "37",
+            "label": "Android 17",
+            "detail": "API 37"
+          }
+        ],
+        "devices": [
+          {
+            "id": "phone",
+            "label": "Phone",
+            "group": "phone",
+            "size": "1080 × 2400"
+          },
+          {
+            "id": "phone-small",
+            "label": "Small Phone",
+            "group": "phone",
+            "size": "720 × 1280"
+          },
+          {
+            "id": "foldable",
+            "label": "Foldable",
+            "group": "foldable",
+            "size": "2208 × 1840"
+          },
+          {
+            "id": "tablet",
+            "label": "Tablet",
+            "group": "tablet",
+            "size": "2560 × 1600"
+          },
+          {
+            "id": "tv",
+            "label": "TV",
+            "group": "tv",
+            "size": "1920 × 1080"
+          },
+          {
+            "id": "wear",
+            "label": "Wear",
+            "group": "wear",
+            "size": "454 × 454"
+          }
+        ],
+        "nameRule": "^[A-Za-z0-9][A-Za-z0-9._-]{0,57}$"
+      }
+    ],
+    "existingNames": {
+      "android": [
+        "Phone_API_37"
+      ],
+      "ios": [],
+      "apksim": [
+        "phone_api_37"
+      ]
+    }
+  },
+  "apksimFallback": {
+    "platforms": [
+      {
+        "id": "apksim",
+        "label": "Android Simulator (apksim)",
+        "os": [
+          {
+            "id": "37",
+            "label": "Android 17",
+            "detail": "API 37"
+          }
+        ],
+        "devices": [
+          {
+            "id": "phone",
+            "label": "Phone",
+            "group": "phone",
+            "size": "1080 × 2400"
+          },
+          {
+            "id": "phone-small",
+            "label": "Small Phone",
+            "group": "phone",
+            "size": "720 × 1280"
+          },
+          {
+            "id": "foldable",
+            "label": "Foldable",
+            "group": "foldable",
+            "size": "2208 × 1840"
+          },
+          {
+            "id": "tablet",
+            "label": "Tablet",
+            "group": "tablet",
+            "size": "2560 × 1600"
+          },
+          {
+            "id": "tv",
+            "label": "TV",
+            "group": "tv",
+            "size": "1920 × 1080"
+          },
+          {
+            "id": "wear",
+            "label": "Wear",
+            "group": "wear",
+            "size": "454 × 454"
+          }
+        ],
+        "nameRule": "^[A-Za-z0-9][A-Za-z0-9._-]{0,57}$"
+      }
+    ],
+    "profilesFallback": true
   }
 }

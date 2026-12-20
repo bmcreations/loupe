@@ -23,7 +23,7 @@ func TestTrackDevicesReportsEveryListIncludingTheEmptyOne(t *testing.T) {
 	if len(got) != 2 {
 		t.Fatalf("got %d updates, want 2: %+v", len(got), got)
 	}
-	want := DeviceInfo{Serial: "emulator-5554", State: "device", Model: "sdk_gphone16k_arm64", Emulator: true, TransportID: "1"}
+	want := DeviceInfo{Serial: "emulator-5554", State: "device", Model: "sdk_gphone16k_arm64", Product: "sdk_gphone16k_arm64", Device: "emu64a16k", Emulator: true, TransportID: "1"}
 	if len(got[0]) != 1 || got[0][0] != want {
 		t.Errorf("first update = %+v, want [%+v]", got[0], want)
 	}

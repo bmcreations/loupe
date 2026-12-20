@@ -16,9 +16,14 @@ type Match struct {
 	// Text is the node's text. When no node a tap can reach has matching
 	// text, it is tried against the content-desc of nodes that have no text:
 	// Flutter and React Native put a control's label there on Android, where
-	// iOS reports it as text.
+	// iOS reports it as text. TextOnly turns that fallback off.
 	Text string `json:"text,omitempty"`
-	Desc string `json:"desc,omitempty"`
+	// TextOnly compares Text with node text only, never with a content-desc.
+	// It is how a wait tells the screen it is waiting for from an icon on the
+	// screen it left that carries the same label as its description. Without
+	// Text it does nothing.
+	TextOnly bool   `json:"textOnly,omitempty"`
+	Desc     string `json:"desc,omitempty"`
 	// Contains matches Text and Desc as case-insensitive substrings instead
 	// of exactly. ID always matches exactly.
 	Contains bool `json:"contains,omitempty"`
@@ -57,6 +62,9 @@ func (m Match) String() string {
 	if m.Desc != "" {
 		parts = append(parts, fmt.Sprintf("desc=%q", m.Desc))
 	}
+	if m.TextOnly {
+		parts = append(parts, "textOnly")
+	}
 	if m.Contains {
 		parts = append(parts, "contains")
 	}
@@ -90,7 +98,7 @@ func FindNodesVia(root *Node, m Match) (found []*Node, textInDesc bool) {
 	if root == nil || m.Empty() {
 		return nil, false
 	}
-	if found = m.find(root, false); len(found) > 0 || m.Text == "" {
+	if found = m.find(root, false); len(found) > 0 || m.Text == "" || m.TextOnly {
 		return found, false
 	}
 	found = m.find(root, true)
@@ -231,7 +239,7 @@ func (m Match) Reaches(root *Node, x, y int) (bool, *Node) {
 	}
 	at := path[len(path)-1]
 	below := path[1:]
-	if m.matchesAny(below, false) || (m.Text != "" && m.matchesAny(below, true)) {
+	if m.matchesAny(below, false) || (m.Text != "" && !m.TextOnly && m.matchesAny(below, true)) {
 		return true, at
 	}
 	return false, at

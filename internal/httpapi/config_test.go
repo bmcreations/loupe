@@ -319,6 +319,158 @@ func TestUnpinnedFieldReportsTheSameValueTwice(t *testing.T) {
 	t.Fatal("maxFps missing from the response")
 }
 
+// newPinnedStore builds a store the way main does: the file's configuration,
+// the flags that pin settings, and what the process started with.
+func newPinnedStore(t *testing.T, onDisk, inForce config.Config, pinned ...string) (*ConfigStore, *[]config.Config) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "config.json")
+	if err := config.Save(path, onDisk); err != nil {
+		t.Fatal(err)
+	}
+	pin := map[string]bool{}
+	for _, p := range pinned {
+		pin[p] = true
+	}
+	applied := []config.Config{}
+	st := NewConfigStore(path, onDisk, pin, inForce, func(c config.Config) { applied = append(applied, c) })
+	return st, &applied
+}
+
+// assertGetMatchesApplied fails when GET reports a value other than the one
+// the last PUT handed to the running server.
+func assertGetMatchesApplied(t *testing.T, st *ConfigStore, applied config.Config) {
+	t.Helper()
+	var got ConfigResponse
+	if err := json.Unmarshal(serveConfig(t, st, http.MethodGet, "").Body.Bytes(), &got); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	want := applied.Values()
+	for _, f := range got.Fields {
+		if f.Name == "feedbackRelay" {
+			continue // Value is the resolved relay state, not the setting.
+		}
+		if f.Value != want[f.Name] {
+			t.Errorf("GET %s value = %v, applied %v", f.Name, f.Value, want[f.Name])
+		}
+	}
+}
+
+// A PUT persists the file, but a flag pins its setting for the life of the
+// process: the running server must keep the flag's value, either way round.
+func TestConfigPutKeepsPinnedSettingInForce(t *testing.T) {
+	for _, flagValue := range []bool{true, false} {
+		t.Run(fmt.Sprintf("apksim=%v", flagValue), func(t *testing.T) {
+			onDisk := config.Default()
+			onDisk.APKSim = flagValue
+			st, applied := newPinnedStore(t, onDisk, onDisk, "apksim")
+
+			body := fmt.Sprintf(`{"apksim":%v,"maxFps":30}`, !flagValue)
+			rec, err := putConfig(t, st, body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var resp PutResponse
+			if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+				t.Fatalf("decode: %v", err)
+			}
+			if len(resp.Pinned) != 1 || resp.Pinned[0] != "apksim" {
+				t.Errorf("pinned = %v, want [apksim]", resp.Pinned)
+			}
+			for _, f := range resp.Fields {
+				if f.Name == "apksim" && (f.Value != flagValue || f.FileValue != !flagValue) {
+					t.Errorf("PUT apksim value = %v fileValue = %v, want %v/%v", f.Value, f.FileValue, flagValue, !flagValue)
+				}
+			}
+			if len(*applied) != 1 {
+				t.Fatalf("applied %d times, want 1", len(*applied))
+			}
+			got := (*applied)[0]
+			if got.APKSim != flagValue {
+				t.Errorf("applied APKSim = %v, want %v (the flag)", got.APKSim, flagValue)
+			}
+			if got.MaxFPS != 30 {
+				t.Errorf("applied MaxFPS = %d, want 30 (unpinned)", got.MaxFPS)
+			}
+			// The file still takes the write, so a later start without the
+			// flag uses it.
+			saved, _, err := config.Load(st.Path())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if saved.APKSim != !flagValue || saved.MaxFPS != 30 {
+				t.Errorf("saved apksim = %v maxFps = %d, want %v/30", saved.APKSim, saved.MaxFPS, !flagValue)
+			}
+			assertGetMatchesApplied(t, st, got)
+		})
+	}
+}
+
+// Saving one setting must not undo a flag on another: -emulator-pause 0 and
+// -emulator-shutdown 0 hold while the file keeps its defaults.
+func TestConfigPutLeavesOtherFlagOverridesAlone(t *testing.T) {
+	onDisk := config.Default()
+	inForce := onDisk
+	inForce.EmulatorPauseSec = 0
+	inForce.EmulatorShutdownSec = 0
+	st, applied := newPinnedStore(t, onDisk, inForce, "emulatorPauseSec", "emulatorShutdownSec")
+
+	if _, err := putConfig(t, st, `{"apksim":true}`); err != nil {
+		t.Fatal(err)
+	}
+	if len(*applied) != 1 {
+		t.Fatalf("applied %d times, want 1", len(*applied))
+	}
+	got := (*applied)[0]
+	if !got.APKSim {
+		t.Error("applied APKSim = false, want true (unpinned, just saved)")
+	}
+	if got.EmulatorPauseSec != 0 || got.EmulatorShutdownSec != 0 {
+		t.Errorf("applied pause = %d shutdown = %d, want 0/0 (the flags)", got.EmulatorPauseSec, got.EmulatorShutdownSec)
+	}
+	saved, _, err := config.Load(st.Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	def := config.Default()
+	if saved.EmulatorPauseSec != def.EmulatorPauseSec || saved.EmulatorShutdownSec != def.EmulatorShutdownSec || !saved.APKSim {
+		t.Errorf("saved pause = %d shutdown = %d apksim = %v, want %d/%d/true",
+			saved.EmulatorPauseSec, saved.EmulatorShutdownSec, saved.APKSim, def.EmulatorPauseSec, def.EmulatorShutdownSec)
+	}
+	assertGetMatchesApplied(t, st, got)
+}
+
+// Working out what is in force must not write the flag's value into the file's
+// copy: feedbackRelay is a pointer, so an overlay that shares it would.
+func TestConfigPinnedPointerSettingLeavesTheFileValue(t *testing.T) {
+	onDisk := config.Default()
+	onDisk.FeedbackRelay = boolPtr(false)
+	inForce := onDisk
+	inForce.FeedbackRelay = boolPtr(true)
+	st, _ := newPinnedStore(t, onDisk, inForce, "feedbackRelay")
+
+	serveConfig(t, st, http.MethodGet, "")
+	rec, err := putConfig(t, st, `{"maxFps":30}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var resp PutResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	for _, f := range resp.Fields {
+		if f.Name == "feedbackRelay" && f.FileValue != false {
+			t.Errorf("feedbackRelay fileValue = %v, want false", f.FileValue)
+		}
+	}
+	saved, _, err := config.Load(st.Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if saved.FeedbackRelay == nil || *saved.FeedbackRelay {
+		t.Errorf("saved feedbackRelay = %v, want false", saved.FeedbackRelay)
+	}
+}
+
 // The setting is useless unless it reaches the session that will report it to
 // the browser. Acquire opens outside the lock, so the value has to be read
 // before the unlock and applied before the session is published -- a viewer
@@ -394,5 +546,71 @@ func TestConfigGetReportsMirroredHost(t *testing.T) {
 	}
 	if got := get().HostPasteboard; got != "" {
 		t.Fatalf("hostPasteboard = %q with no mirror, want none", got)
+	}
+}
+
+// A flag-pinned simulator timer still takes part in the pair check: the file
+// may hold any value for it, but the server runs with the flag's, so a PUT
+// that makes the pair in force invalid is refused, and an accepted one never
+// applies the file's value over the flag's.
+func TestConfigPutChecksTheSimulatorPairInForce(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	inForce := config.Default()
+	inForce.SimulatorShutdownSec = 120
+	inForce.MaxFPS = 45
+	var applied []config.Config
+	st := NewConfigStore(path, config.Default(),
+		map[string]bool{"simulatorShutdownSec": true, "maxFps": true}, inForce,
+		func(c config.Config) { applied = append(applied, c) })
+
+	w := serveConfig(t, st, http.MethodPut, `{"simulatorPauseSec":300}`)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("pause 300 under a pinned shutdown of 120: status %d (%s), want 400", w.Code, w.Body.String())
+	}
+	if len(applied) != 0 {
+		t.Fatalf("a refused PUT applied %+v", applied)
+	}
+	if _, err := os.Stat(path); err == nil {
+		t.Fatal("a refused PUT wrote the file")
+	}
+
+	if _, err := putConfig(t, st, `{"simulatorPauseSec":60,"simulatorShutdownSec":0,"maxFps":30}`); err != nil {
+		t.Fatal(err)
+	}
+	if len(applied) != 1 {
+		t.Fatalf("applied %d times, want 1", len(applied))
+	}
+	// Both flags stay in force while the file records the requested values.
+	got := applied[0]
+	if got.SimulatorPauseSec != 60 || got.SimulatorShutdownSec != 120 || got.MaxFPS != 45 {
+		t.Errorf("applied pause %d shutdown %d maxFps %d, want 60, 120 (pinned) and 45 (pinned)",
+			got.SimulatorPauseSec, got.SimulatorShutdownSec, got.MaxFPS)
+	}
+	if cur := st.Current(); cur.SimulatorShutdownSec != 0 || cur.MaxFPS != 30 {
+		t.Errorf("file holds shutdown %d maxFps %d, want 0 and 30 as written", cur.SimulatorShutdownSec, cur.MaxFPS)
+	}
+}
+
+// A pinned pause is the other half of the pair: a PUT's shutdown is checked
+// against the flag's pause, and the pause applied is the flag's.
+func TestConfigPutChecksAShutdownAgainstAPinnedPause(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	inForce := config.Default()
+	inForce.SimulatorPauseSec = 600
+	var applied []config.Config
+	st := NewConfigStore(path, config.Default(), map[string]bool{"simulatorPauseSec": true}, inForce,
+		func(c config.Config) { applied = append(applied, c) })
+
+	if w := serveConfig(t, st, http.MethodPut, `{"simulatorShutdownSec":300}`); w.Code != http.StatusBadRequest {
+		t.Fatalf("shutdown 300 under a pinned pause of 600: status %d (%s), want 400", w.Code, w.Body.String())
+	}
+	if len(applied) != 0 {
+		t.Fatalf("a refused PUT applied %+v", applied)
+	}
+	if _, err := putConfig(t, st, `{"simulatorPauseSec":60,"simulatorShutdownSec":1200}`); err != nil {
+		t.Fatal(err)
+	}
+	if len(applied) != 1 || applied[0].SimulatorPauseSec != 600 || applied[0].SimulatorShutdownSec != 1200 {
+		t.Fatalf("applied %+v, want pause 600 (pinned) and shutdown 1200", applied)
 	}
 }

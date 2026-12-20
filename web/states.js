@@ -105,6 +105,32 @@ export function shutDownState({ label, reason } = {}) {
       actions: [{ id: 'reload', label: 'Reload', primary: true }],
     };
   }
+  // A share guest's stream whose share was stopped or ran out. Its
+  // credential is gone, so there is nothing to start and nowhere to pick.
+  if (reason === 'shareEnded') {
+    return {
+      key: 'shutDown',
+      trace: `${label}: share ended`,
+      icon: 'power',
+      title: 'This share has ended',
+      body: 'The person who shared this device stopped sharing it, or its time ran out.',
+      detail: '',
+      actions: [],
+    };
+  }
+  // A preview is installing a new build. The pane polls /api/preview and
+  // rejoins on its own once the build is ready, so there is nothing to start.
+  if (reason === 'preview') {
+    return {
+      key: 'updating',
+      trace: `${label} is updating`,
+      icon: 'progress',
+      title: `${label} is updating`,
+      body: 'A new build is being installed. It reopens when the app is ready.',
+      detail: '',
+      actions: [{ id: 'pick', label: 'Pick another device' }],
+    };
+  }
   const deleted = reason === 'deleted';
   return {
     key: 'shutDown',
@@ -116,6 +142,22 @@ export function shutDownState({ label, reason } = {}) {
     actions: deleted
       ? [{ id: 'pick', label: 'Pick another device', primary: true }]
       : [{ id: 'start', label: 'Start it', primary: true }, { id: 'pick', label: 'Pick another device' }],
+  };
+}
+
+// previewFailedState is a preview that ended without a ready build: the stage
+// it stopped at and the server's error, as text. Start it opens whatever the
+// simulator runs now.
+export function previewFailedState({ label, stage, code, error } = {}) {
+  const where = [stage, code].filter(Boolean).join(', ');
+  return {
+    key: 'shutDown',
+    trace: `${label}: preview failed${where ? ` (${where})` : ''}`,
+    icon: 'error',
+    title: 'The new build did not start',
+    body: error || `${label} did not reach a ready build.`,
+    detail: where ? `Stopped at ${where}` : '',
+    actions: [{ id: 'start', label: 'Start it', primary: true }, { id: 'pick', label: 'Pick another device' }],
   };
 }
 
@@ -298,4 +340,231 @@ export function ask({ title, message, actions }, doc = document) {
     doc.addEventListener('keydown', onKey, true);
     doc.body.append(wrap);
   });
+}
+
+// ---------------------------------------------------------------------------
+// Shares (`loupe share`). A guest's browser holds a session scoped to one
+// target, and GET /api/auth says so in `scope`. These read that scope, hold
+// the page's requests to it, and word the guest's badge and the owner's
+// "Shared until" pill. Here rather than in a module of their own so the page
+// needs no new entry in the server's clientModules list.
+// ---------------------------------------------------------------------------
+
+// shareFromAuth reads a share's scope off GET /api/auth, or null for a page
+// that is not a share guest's: the owner's, a paired device, no answer.
+// Anything but an explicit 'control' is view, so a garbled scope fails closed.
+// `by` is the sharer's name, shown only when the server sends one.
+export function shareFromAuth(auth) {
+  const s = auth && auth.scope;
+  if (!s || typeof s.target !== 'string' || !s.target) return null;
+  const notAfter = Date.parse(s.notAfter);
+  return {
+    target: s.target,
+    perm: s.perm === 'control' ? 'control' : 'view',
+    notAfter: Number.isFinite(notAfter) ? notAfter : 0,
+    id: typeof s.share === 'string' ? s.share : '',
+    by: typeof s.by === 'string' ? s.by : '',
+  };
+}
+
+// shareLapsed says whether this page is a share guest's whose share is gone:
+// reloaded after the owner stopped it or its time ran out. The server then
+// answers {"method":"none"}, the same as for a stranger, so the page notes
+// each share it is given and reads the note back. Any signed-in answer that
+// is not a share clears the note.
+const SHARE_SEEN = 'loupe.shareSeen';
+export function shareLapsed(storage, auth) {
+  try {
+    if (shareFromAuth(auth)) {
+      storage.setItem(SHARE_SEEN, '1');
+      return false;
+    }
+    if (!auth || auth.method !== 'none') {
+      if (auth && auth.method) storage.removeItem(SHARE_SEEN);
+      return false;
+    }
+    return storage.getItem(SHARE_SEEN) === '1';
+  } catch {
+    return false;
+  }
+}
+
+// authKnown says whether an /api/auth answer is complete enough to act on,
+// the same rule as index.html's head script, which retries anything else:
+// master or none with no scope, or session with no scope or a whole one
+// (target, perm view or control, a deadline that parses, the share's id).
+export function authKnown(auth) {
+  if (!auth || typeof auth !== 'object') return false;
+  const m = auth.method;
+  if (m !== 'master' && m !== 'session' && m !== 'none') return false;
+  const s = auth.scope;
+  if (s == null) return true;
+  if (m !== 'session' || typeof s !== 'object') return false;
+  return typeof s.target === 'string' && s.target !== '' &&
+    (s.perm === 'view' || s.perm === 'control') &&
+    typeof s.notAfter === 'string' && Number.isFinite(Date.parse(s.notAfter)) &&
+    typeof s.share === 'string' && s.share !== '';
+}
+
+// authRole decides whose page this is from the /api/auth answer, failing
+// closed. The owner page needs a complete answer (authKnown): a signed-in
+// method with no scope at all, or a signed-out "none" this browser has never
+// had a share on (an owner whose cookie lapsed, who gets the usual
+// unreachable screen).
+//   'share'  : a guest held to share.target
+//   'lapsed' : a guest whose share has ended
+//   'unsure' : no answer, or one authKnown refuses; the page is locked
+//   'owner'  : everything else
+export function authRole(storage, auth) {
+  if (!authKnown(auth)) return { role: 'unsure', share: null };
+  if (auth.scope != null) {
+    const share = shareFromAuth(auth);
+    if (!share) return { role: 'unsure', share: null };
+    shareLapsed(storage, auth);
+    return { role: 'share', share };
+  }
+  if (shareLapsed(storage, auth)) return { role: 'lapsed', share: null };
+  return { role: 'owner', share: null };
+}
+
+// unsureState is the locked page's screen when whose page it is could not
+// be read. Try again reloads, which asks again; nothing else is offered.
+export function unsureState({ hostname } = {}) {
+  return {
+    key: 'unsure',
+    trace: 'Cannot read the session',
+    icon: 'warning',
+    title: 'Can’t reach the server',
+    body: `${shortHost(hostname)} isn’t answering. Check your connection and try again.`,
+    detail: '',
+    actions: [{ id: 'reload', label: 'Try again', primary: true }],
+  };
+}
+
+// shareDeadline calls onEnd once, at the share's notAfter by the page's own
+// clock, connected or not. A share that runs out while its stream is down
+// gets no ended message, and /api/auth may be unreachable too, so the page
+// cannot wait to be told. The timer is re-armed in steps no longer than a
+// browser timer holds (2^31-1 ms, about 24.8 days); a deadline already past
+// fires on the next turn. Returns a function that cancels it.
+const MAX_TIMER_MS = 0x7fffffff;
+export function shareDeadline(share, onEnd, {
+  now = () => Date.now(),
+  setTimer = (fn, ms) => setTimeout(fn, ms),
+  clearTimer = (t) => clearTimeout(t),
+} = {}) {
+  const at = share && Number(share.notAfter);
+  if (!Number.isFinite(at) || at <= 0) return () => {};
+  let timer = null;
+  let done = false;
+  const arm = () => {
+    if (done) return;
+    const left = at - now();
+    if (left <= 0) {
+      done = true;
+      timer = null;
+      onEnd();
+      return;
+    }
+    timer = setTimer(arm, Math.min(left, MAX_TIMER_MS));
+  };
+  timer = setTimer(arm, Math.min(Math.max(0, at - now()), MAX_TIMER_MS));
+  return () => {
+    done = true;
+    if (timer != null) clearTimer(timer);
+    timer = null;
+  };
+}
+
+// SHARE_ROUTES mirrors scopedRoute in internal/httpapi/share.go: each route a
+// scoped session may use, the methods it may use it with, and the permission
+// it needs. The server enforces it; the page holds itself to it so a guest
+// never sends a request that can only be refused.
+const SHARE_ROUTES = {
+  '/healthz': { methods: ['GET', 'HEAD'], perm: '' },
+  '/api/version': { methods: ['GET', 'HEAD'], perm: '' },
+  '/api/auth': { methods: ['GET', 'HEAD'], perm: '' },
+  '/api/pair': { methods: ['POST'], perm: '' },
+  '/api/targets': { methods: ['GET', 'HEAD'], perm: 'view' },
+  '/ws': { methods: ['GET', 'HEAD'], perm: 'view' },
+  '/api/screenshot': { methods: ['GET', 'HEAD'], perm: 'view' },
+  '/api/ui': { methods: ['GET', 'HEAD'], perm: 'view' },
+  '/api/frame': { methods: ['GET', 'HEAD'], perm: 'view' },
+  '/api/frame/asset': { methods: ['GET', 'HEAD'], perm: 'view' },
+  '/api/preview': { methods: ['GET', 'HEAD'], perm: 'view' },
+  '/api/input': { methods: ['POST'], perm: 'control' },
+  '/api/sequence': { methods: ['POST'], perm: 'control' },
+  '/api/control/release': { methods: ['POST'], perm: 'control' },
+  '/api/claims': { methods: ['GET', 'HEAD', 'POST', 'DELETE'], perm: 'control' },
+};
+
+// shareAllows is whether a share guest's page may send this request. Routes
+// pinned to one target (scopedTargetRoute) must name the share's own, when
+// they name one. The static client is any other GET outside /api/. /wt is
+// left out on purpose: a guest streams over /ws (see app.js).
+export function shareAllows(share, method, url) {
+  if (!share) return true;
+  const m = String(method || 'GET').toUpperCase();
+  let path = '/';
+  let target = null;
+  try {
+    const u = new URL(url, 'http://share.invalid');
+    path = u.pathname;
+    target = u.searchParams.get('target');
+  } catch (_) {
+    return false;
+  }
+  const route = SHARE_ROUTES[path];
+  if (!route) {
+    return (m === 'GET' || m === 'HEAD') && !path.startsWith('/api/') && path !== '/ws' && path !== '/wt';
+  }
+  if (!route.methods.includes(m)) return false;
+  if (route.perm === 'control' && share.perm !== 'control') return false;
+  if (target !== null && route.perm && target !== share.target) return false;
+  return true;
+}
+
+// clockText is a deadline as the person reads a clock: 13:42, local time.
+export function clockText(ms) {
+  const d = new Date(ms);
+  if (!Number.isFinite(d.getTime())) return '';
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+}
+
+// shareBadge is the guest's line in the pill: who shared it, whether it is
+// view only, and when it ends. The server sends no sharer name today, so the
+// line says "Shared with you" until it does.
+export function shareBadge(share) {
+  if (!share) return '';
+  const parts = [share.by ? `Shared by ${share.by}` : 'Shared with you'];
+  if (share.perm !== 'control') parts.push('view only');
+  if (share.notAfter) parts.push(`ends ${clockText(share.notAfter)}`);
+  return parts.join(' · ');
+}
+
+// shareBadgeShort is the badge for a phone's pill, where the long one would
+// crowd out the device's name: who shared it goes, the deadline stays.
+export function shareBadgeShort(share) {
+  if (!share) return '';
+  const parts = [];
+  if (share.perm !== 'control') parts.push('view only');
+  if (share.notAfter) parts.push(`ends ${clockText(share.notAfter)}`);
+  const text = parts.join(' · ') || 'shared';
+  return text[0].toUpperCase() + text.slice(1);
+}
+
+// ownerShare is the owner's pill for one target, from GET /api/shares: the
+// live shares of that target, and the latest deadline among them. Stop ends
+// every one of them, so `ids` is all of them. Null when none is live.
+export function ownerShare(list, targetId, now = Date.now()) {
+  if (!Array.isArray(list) || !targetId) return null;
+  const live = list.filter((s) => s && s.live && s.target === targetId && typeof s.id === 'string' &&
+    !(Date.parse(s.notAfter) <= now));
+  if (live.length === 0) return null;
+  const until = Math.max(...live.map((s) => Date.parse(s.notAfter) || 0));
+  return {
+    ids: live.map((s) => s.id),
+    until,
+    text: until ? `Shared until ${clockText(until)}` : 'Shared',
+  };
 }

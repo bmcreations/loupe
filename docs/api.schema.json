@@ -6,6 +6,9 @@
     "DELETE /api/camera/feed 200": {
       "$ref": "#/$defs/httpapi.CameraResponse"
     },
+    "DELETE /api/camera/helper 200": {
+      "$ref": "#/$defs/httpapi.CameraHelperResponse"
+    },
     "DELETE /api/claims 409": {
       "$ref": "#/$defs/httpapi.ErrorResponse"
     },
@@ -78,6 +81,18 @@
     "DELETE /api/sessions/ 404": {
       "$ref": "#/$defs/httpapi.ErrorResponse"
     },
+    "DELETE /api/shares/ 200": {
+      "$ref": "#/$defs/httpapi.RevokeResponse"
+    },
+    "DELETE /api/shares/ 404": {
+      "$ref": "#/$defs/httpapi.ErrorResponse"
+    },
+    "DELETE /api/snapshots/ 404": {
+      "$ref": "#/$defs/httpapi.ErrorResponse"
+    },
+    "DELETE /api/snapshots/ 409": {
+      "$ref": "#/$defs/httpapi.ErrorResponse"
+    },
     "DELETE /api/transactions 200": {
       "$ref": "#/$defs/httpapi.Transaction"
     },
@@ -95,6 +110,9 @@
     },
     "GET /api/app ?package=": {
       "$ref": "#/$defs/httpapi.AppPIDResponse"
+    },
+    "GET /api/apps": {
+      "$ref": "#/$defs/httpapi.AppsResponse"
     },
     "GET /api/auth": {
       "$ref": "#/$defs/httpapi.AuthResponse"
@@ -192,8 +210,14 @@
       },
       "type": "array"
     },
+    "GET /api/pairings/approval": {
+      "$ref": "#/$defs/httpapi.ApprovalInfo"
+    },
     "GET /api/presets": {
       "$ref": "#/$defs/httpapi.PresetsResponse"
+    },
+    "GET /api/preview 200": {
+      "$ref": "#/$defs/httpapi.PreviewStatus"
     },
     "GET /api/record": {
       "items": {
@@ -249,6 +273,15 @@
     "GET /api/settings": {
       "$ref": "#/$defs/httpapi.SettingsResponse"
     },
+    "GET /api/shares": {
+      "items": {
+        "$ref": "#/$defs/httpapi.ShareInfo"
+      },
+      "type": "array"
+    },
+    "GET /api/snapshots": {
+      "$ref": "#/$defs/httpapi.SnapshotsResponse"
+    },
     "GET /api/targets": {
       "items": {
         "$ref": "#/$defs/httpapi.TargetInfo"
@@ -293,6 +326,12 @@
     },
     "POST /api/camera request": {
       "$ref": "#/$defs/httpapi.CameraHostRequest"
+    },
+    "POST /api/camera/helper 200": {
+      "$ref": "#/$defs/httpapi.CameraHelperResponse"
+    },
+    "POST /api/camera/helper request": {
+      "$ref": "#/$defs/httpapi.CameraHelperRequest"
     },
     "POST /api/claims 200": {
       "$ref": "#/$defs/httpapi.ClaimInfo"
@@ -471,11 +510,26 @@
     "POST /api/pairings request": {
       "$ref": "#/$defs/httpapi.PairingRequest"
     },
+    "POST /api/pairings/approval": {
+      "$ref": "#/$defs/httpapi.ApprovalEvent"
+    },
+    "POST /api/pairings/approval request": {
+      "$ref": "#/$defs/httpapi.ApprovalRequest"
+    },
     "POST /api/presets/apply": {
       "$ref": "#/$defs/httpapi.PresetApplyResponse"
     },
     "POST /api/presets/apply 409": {
       "$ref": "#/$defs/httpapi.SettingsConflictResponse"
+    },
+    "POST /api/preview 200": {
+      "$ref": "#/$defs/httpapi.PreviewReady"
+    },
+    "POST /api/preview failed": {
+      "$ref": "#/$defs/httpapi.PreviewFailed"
+    },
+    "POST /api/preview/start 200": {
+      "$ref": "#/$defs/httpapi.PreviewStartResponse"
     },
     "POST /api/push 200": {
       "$ref": "#/$defs/httpapi.PushResponse"
@@ -525,7 +579,16 @@
     "POST /api/servers 201": {
       "$ref": "#/$defs/httpapi.ServerInfo"
     },
+    "POST /api/servers 400": {
+      "$ref": "#/$defs/httpapi.ErrorResponse"
+    },
+    "POST /api/servers 401": {
+      "$ref": "#/$defs/httpapi.ErrorResponse"
+    },
     "POST /api/servers 409": {
+      "$ref": "#/$defs/httpapi.ErrorResponse"
+    },
+    "POST /api/servers 429": {
       "$ref": "#/$defs/httpapi.ErrorResponse"
     },
     "POST /api/servers 502": {
@@ -533,6 +596,48 @@
     },
     "POST /api/servers request": {
       "$ref": "#/$defs/httpapi.ServerAddRequest"
+    },
+    "POST /api/shares 201": {
+      "$ref": "#/$defs/httpapi.ShareResponse"
+    },
+    "POST /api/shares 201 hold": {
+      "$ref": "#/$defs/httpapi.ShareHoldEvent"
+    },
+    "POST /api/shares 400": {
+      "$ref": "#/$defs/httpapi.ErrorResponse"
+    },
+    "POST /api/shares 403": {
+      "$ref": "#/$defs/httpapi.ErrorResponse"
+    },
+    "POST /api/shares 404": {
+      "$ref": "#/$defs/httpapi.ErrorResponse"
+    },
+    "POST /api/shares request": {
+      "$ref": "#/$defs/httpapi.ShareRequest"
+    },
+    "POST /api/shares/ 201": {
+      "$ref": "#/$defs/httpapi.ShareCodeResponse"
+    },
+    "POST /api/shares/ 404": {
+      "$ref": "#/$defs/httpapi.ErrorResponse"
+    },
+    "POST /api/snapshots 201": {
+      "$ref": "#/$defs/httpapi.SnapshotSaveResponse"
+    },
+    "POST /api/snapshots 409": {
+      "$ref": "#/$defs/httpapi.ErrorResponse"
+    },
+    "POST /api/snapshots request": {
+      "$ref": "#/$defs/httpapi.SnapshotSaveRequest"
+    },
+    "POST /api/snapshots/ 200": {
+      "$ref": "#/$defs/httpapi.SnapshotLoadResponse"
+    },
+    "POST /api/snapshots/ 404": {
+      "$ref": "#/$defs/httpapi.ErrorResponse"
+    },
+    "POST /api/snapshots/ 409": {
+      "$ref": "#/$defs/httpapi.ErrorResponse"
     },
     "POST /api/transactions 200": {
       "$ref": "#/$defs/httpapi.Transaction"
@@ -558,8 +663,14 @@
         "addr": {
           "type": "string"
         },
+        "apksim": {
+          "type": "boolean"
+        },
         "bitRate": {
           "type": "integer"
+        },
+        "bonjour": {
+          "type": "boolean"
         },
         "emulatorKeepState": {
           "type": "boolean"
@@ -569,6 +680,9 @@
         },
         "emulatorShutdownSec": {
           "type": "integer"
+        },
+        "emulatorSlim": {
+          "type": "boolean"
         },
         "emulatorWindow": {
           "type": "boolean"
@@ -600,6 +714,12 @@
         },
         "sharedClipboard": {
           "type": "boolean"
+        },
+        "simulatorPauseSec": {
+          "type": "integer"
+        },
+        "simulatorShutdownSec": {
+          "type": "integer"
         },
         "simulatorSlim": {
           "type": "boolean"
@@ -1286,6 +1406,12 @@
         "adbVersion": {
           "type": "string"
         },
+        "apksimPackInstalled": {
+          "type": "boolean"
+        },
+        "apksimSupported": {
+          "type": "boolean"
+        },
         "canInstall": {
           "type": "boolean"
         },
@@ -1316,7 +1442,9 @@
         "canInstall",
         "canUpgrade",
         "installing",
-        "adbInstalled"
+        "adbInstalled",
+        "apksimSupported",
+        "apksimPackInstalled"
       ],
       "type": "object"
     },
@@ -1350,6 +1478,84 @@
       ],
       "type": "object"
     },
+    "httpapi.ApprovalEvent": {
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "digits": {
+          "type": "string"
+        },
+        "error": {
+          "type": "string"
+        },
+        "fingerprint": {
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "httpapi.ApprovalInfo": {
+      "properties": {
+        "address": {
+          "type": "string"
+        },
+        "digits": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "label",
+        "digits",
+        "address"
+      ],
+      "type": "object"
+    },
+    "httpapi.ApprovalRequest": {
+      "properties": {
+        "approve": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        },
+        "url": {
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "httpapi.AppsResponse": {
+      "properties": {
+        "apps": {
+          "items": {
+            "$ref": "#/$defs/target.InstalledApp"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "apps"
+      ],
+      "type": "object"
+    },
     "httpapi.AuthResponse": {
       "properties": {
         "canPair": {
@@ -1360,6 +1566,16 @@
         },
         "pairing": {
           "type": "boolean"
+        },
+        "scope": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/httpapi.ScopeInfo"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "session": {
           "anyOf": [
@@ -1376,6 +1592,31 @@
         "method",
         "pairing",
         "canPair"
+      ],
+      "type": "object"
+    },
+    "httpapi.CameraHelperRequest": {
+      "properties": {
+        "path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "type": "object"
+    },
+    "httpapi.CameraHelperResponse": {
+      "properties": {
+        "ok": {
+          "type": "boolean"
+        },
+        "path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "ok"
       ],
       "type": "object"
     },
@@ -1827,7 +2068,6 @@
         "label",
         "os",
         "devices",
-        "pairs",
         "nameRule"
       ],
       "type": "object"
@@ -6139,6 +6379,296 @@
       ],
       "type": "object"
     },
+    "httpapi.PreviewFailed": {
+      "properties": {
+        "active": {
+          "items": {
+            "$ref": "#/$defs/httpapi.FlagListener"
+          },
+          "type": "array"
+        },
+        "at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/target.Node"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "candidates": {
+          "items": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/target.Node"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "type": "array"
+        },
+        "claim": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/httpapi.ClaimInfo"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "code": {
+          "type": "string"
+        },
+        "error": {
+          "type": "string"
+        },
+        "fingerprint": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "latestStart": {
+          "type": "integer"
+        },
+        "listeners": {
+          "items": {
+            "$ref": "#/$defs/httpapi.FlagListener"
+          },
+          "type": "array"
+        },
+        "names": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "package": {
+          "type": "string"
+        },
+        "retryAfterMs": {
+          "type": "integer"
+        },
+        "sha256": {
+          "type": "string"
+        },
+        "signals": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/httpapi.PreviewSignals"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "stage": {
+          "type": "string"
+        },
+        "start": {
+          "type": "integer"
+        },
+        "state": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "error",
+        "state",
+        "stage",
+        "start",
+        "latestStart"
+      ],
+      "type": "object"
+    },
+    "httpapi.PreviewReady": {
+      "properties": {
+        "package": {
+          "type": "string"
+        },
+        "readiness": {
+          "type": "string"
+        },
+        "restarted": {
+          "type": "boolean"
+        },
+        "reused": {
+          "type": "boolean"
+        },
+        "samples": {
+          "type": "integer"
+        },
+        "sha256": {
+          "type": "string"
+        },
+        "start": {
+          "type": "integer"
+        },
+        "state": {
+          "type": "string"
+        },
+        "tookMs": {
+          "$ref": "#/$defs/httpapi.PreviewTook"
+        }
+      },
+      "required": [
+        "state",
+        "readiness",
+        "sha256",
+        "package",
+        "start",
+        "reused",
+        "restarted",
+        "samples",
+        "tookMs"
+      ],
+      "type": "object"
+    },
+    "httpapi.PreviewSignals": {
+      "properties": {
+        "answers": {
+          "type": "boolean"
+        },
+        "drawn": {
+          "type": "boolean"
+        },
+        "engine": {
+          "type": "boolean"
+        },
+        "fatal": {
+          "type": "boolean"
+        },
+        "text": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "tree": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "engine",
+        "answers",
+        "drawn",
+        "tree",
+        "fatal"
+      ],
+      "type": "object"
+    },
+    "httpapi.PreviewStartResponse": {
+      "properties": {
+        "prewarm": {
+          "type": "string"
+        },
+        "start": {
+          "type": "integer"
+        },
+        "ticket": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "ticket",
+        "start",
+        "prewarm"
+      ],
+      "type": "object"
+    },
+    "httpapi.PreviewStatus": {
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "error": {
+          "type": "string"
+        },
+        "latestStart": {
+          "type": "integer"
+        },
+        "match": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "package": {
+          "type": "string"
+        },
+        "readiness": {
+          "type": "string"
+        },
+        "seq": {
+          "type": "integer"
+        },
+        "sha256": {
+          "type": "string"
+        },
+        "stage": {
+          "type": "string"
+        },
+        "staleBy": {
+          "type": "string"
+        },
+        "start": {
+          "type": "integer"
+        },
+        "state": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "state",
+        "start",
+        "latestStart",
+        "seq"
+      ],
+      "type": "object"
+    },
+    "httpapi.PreviewTook": {
+      "properties": {
+        "boot": {
+          "type": "integer"
+        },
+        "install": {
+          "type": "integer"
+        },
+        "launch": {
+          "type": "integer"
+        },
+        "ready": {
+          "type": "integer"
+        },
+        "stop": {
+          "type": "integer"
+        },
+        "total": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "stop",
+        "boot",
+        "install",
+        "launch",
+        "ready",
+        "total"
+      ],
+      "type": "object"
+    },
     "httpapi.PushResponse": {
       "properties": {
         "bytes": {
@@ -6728,6 +7258,30 @@
       ],
       "type": "object"
     },
+    "httpapi.ScopeInfo": {
+      "properties": {
+        "notAfter": {
+          "format": "date-time",
+          "type": "string"
+        },
+        "perm": {
+          "type": "string"
+        },
+        "share": {
+          "type": "string"
+        },
+        "target": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "target",
+        "perm",
+        "notAfter",
+        "share"
+      ],
+      "type": "object"
+    },
     "httpapi.SequenceRequest": {
       "properties": {
         "steps": {
@@ -6790,7 +7344,13 @@
     },
     "httpapi.ServerAddRequest": {
       "properties": {
+        "code": {
+          "type": "string"
+        },
         "fingerprint": {
+          "type": "string"
+        },
+        "label": {
           "type": "string"
         },
         "name": {
@@ -6804,13 +7364,15 @@
         }
       },
       "required": [
-        "url",
-        "token"
+        "url"
       ],
       "type": "object"
     },
     "httpapi.ServerInfo": {
       "properties": {
+        "authFailed": {
+          "type": "boolean"
+        },
         "name": {
           "type": "string"
         },
@@ -6882,6 +7444,16 @@
             {
               "format": "date-time",
               "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "scope": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/httpapi.ScopeInfo"
             },
             {
               "type": "null"
@@ -6966,6 +7538,165 @@
       ],
       "type": "object"
     },
+    "httpapi.ShareCodeResponse": {
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "expiresAt": {
+          "format": "date-time",
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "code",
+        "expiresAt"
+      ],
+      "type": "object"
+    },
+    "httpapi.ShareHoldEvent": {
+      "properties": {
+        "event": {
+          "type": "string"
+        },
+        "why": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "event"
+      ],
+      "type": "object"
+    },
+    "httpapi.ShareInfo": {
+      "properties": {
+        "createdAt": {
+          "format": "date-time",
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        },
+        "live": {
+          "type": "boolean"
+        },
+        "notAfter": {
+          "format": "date-time",
+          "type": "string"
+        },
+        "pendingCodes": {
+          "type": "integer"
+        },
+        "perm": {
+          "type": "string"
+        },
+        "revokedAt": {
+          "anyOf": [
+            {
+              "format": "date-time",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "sessions": {
+          "items": {
+            "$ref": "#/$defs/httpapi.SessionInfo"
+          },
+          "type": "array"
+        },
+        "target": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "target",
+        "perm",
+        "createdAt",
+        "notAfter",
+        "live",
+        "sessions",
+        "pendingCodes"
+      ],
+      "type": "object"
+    },
+    "httpapi.ShareRequest": {
+      "properties": {
+        "agent": {
+          "type": "boolean"
+        },
+        "hold": {
+          "type": "boolean"
+        },
+        "label": {
+          "type": "string"
+        },
+        "perm": {
+          "type": "string"
+        },
+        "target": {
+          "type": "string"
+        },
+        "ttlSeconds": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "target"
+      ],
+      "type": "object"
+    },
+    "httpapi.ShareResponse": {
+      "properties": {
+        "agentSession": {
+          "type": "string"
+        },
+        "agentToken": {
+          "type": "string"
+        },
+        "code": {
+          "type": "string"
+        },
+        "codeId": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        },
+        "notAfter": {
+          "format": "date-time",
+          "type": "string"
+        },
+        "perm": {
+          "type": "string"
+        },
+        "target": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "target",
+        "perm",
+        "notAfter",
+        "codeId",
+        "code"
+      ],
+      "type": "object"
+    },
     "httpapi.SharedClipboardRequest": {
       "properties": {
         "at": {
@@ -6980,6 +7711,100 @@
       },
       "required": [
         "text"
+      ],
+      "type": "object"
+    },
+    "httpapi.SnapshotLoadResponse": {
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "streamReconnected": {
+          "type": "boolean"
+        },
+        "target": {
+          "type": "string"
+        },
+        "tookMs": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "target",
+        "name",
+        "tookMs"
+      ],
+      "type": "object"
+    },
+    "httpapi.SnapshotSaveRequest": {
+      "properties": {
+        "app": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
+    "httpapi.SnapshotSaveResponse": {
+      "properties": {
+        "evicted": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "snapshot": {
+          "$ref": "#/$defs/target.SnapshotInfo"
+        },
+        "streamReconnected": {
+          "type": "boolean"
+        },
+        "target": {
+          "type": "string"
+        },
+        "tookMs": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "target",
+        "snapshot",
+        "tookMs"
+      ],
+      "type": "object"
+    },
+    "httpapi.SnapshotsResponse": {
+      "properties": {
+        "kind": {
+          "type": "string"
+        },
+        "maxSnapshots": {
+          "type": "integer"
+        },
+        "snapshots": {
+          "items": {
+            "$ref": "#/$defs/target.SnapshotInfo"
+          },
+          "type": "array"
+        },
+        "target": {
+          "type": "string"
+        },
+        "totalBytes": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "target",
+        "kind",
+        "maxSnapshots",
+        "totalBytes",
+        "snapshots"
       ],
       "type": "object"
     },
@@ -7140,6 +7965,12 @@
         "lastError": {
           "type": "string"
         },
+        "limitations": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "os": {
           "type": "string"
         },
@@ -7148,6 +7979,9 @@
         },
         "paused": {
           "type": "boolean"
+        },
+        "profile": {
+          "type": "string"
         },
         "reason": {
           "type": "string"
@@ -7410,12 +8244,30 @@
     },
     "httpapi.VersionResponse": {
       "properties": {
+        "capabilities": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "distribution": {
+          "type": "string"
+        },
+        "minProtocol": {
+          "type": "integer"
+        },
+        "protocol": {
+          "type": "integer"
+        },
         "version": {
           "type": "string"
         }
       },
       "required": [
-        "version"
+        "version",
+        "protocol",
+        "minProtocol",
+        "capabilities"
       ],
       "type": "object"
     },
@@ -7775,8 +8627,14 @@
         "elapsedMs": {
           "type": "integer"
         },
+        "lastError": {
+          "type": "string"
+        },
         "logPath": {
           "type": "string"
+        },
+        "paused": {
+          "type": "boolean"
         },
         "pid": {
           "type": "integer"
@@ -7787,12 +8645,24 @@
         "serial": {
           "type": "string"
         },
+        "simState": {
+          "type": "string"
+        },
+        "stage": {
+          "type": "string"
+        },
         "state": {
           "type": "string"
+        },
+        "target": {
+          "type": "string"
+        },
+        "unreadyForSec": {
+          "type": "integer"
         }
       },
       "required": [
-        "avd",
+        "target",
         "state",
         "processAlive",
         "bootCompleted"
@@ -7948,6 +8818,30 @@
       ],
       "type": "object"
     },
+    "target.InstalledApp": {
+      "properties": {
+        "label": {
+          "type": "string"
+        },
+        "launchable": {
+          "type": "boolean"
+        },
+        "package": {
+          "type": "string"
+        },
+        "versionCode": {
+          "type": "integer"
+        },
+        "versionName": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "package",
+        "launchable"
+      ],
+      "type": "object"
+    },
     "target.LaunchedExtension": {
       "properties": {
         "attached": {},
@@ -7999,6 +8893,9 @@
         },
         "text": {
           "type": "string"
+        },
+        "textOnly": {
+          "type": "boolean"
         },
         "waitMs": {
           "type": "integer"
@@ -8176,6 +9073,33 @@
         "value",
         "supported",
         "applies"
+      ],
+      "type": "object"
+    },
+    "target.SnapshotInfo": {
+      "properties": {
+        "app": {
+          "type": "string"
+        },
+        "createdAt": {
+          "format": "date-time",
+          "type": "string"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "sizeBytes": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "name",
+        "kind",
+        "sizeBytes",
+        "createdAt"
       ],
       "type": "object"
     }

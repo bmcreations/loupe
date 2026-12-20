@@ -23,18 +23,18 @@ func (t *Device) CheckURL(u string) error { return target.CheckURL(u) }
 
 // openURLAndroid is OpenURL over a shellFunc, so it can be tested without
 // a device. u reaches the device's shell only after CheckURL and through
-// shellQuote.
+// ShellQuote.
 //
 // A URL nothing handles prints "Error: Activity not started, unable to
-// resolve Intent" and exits 1, which parseAm reads as ErrNoURLHandler.
-// parseAm gets u itself as the label, not RedactURL(u): RedactErr cuts
+// resolve Intent" and exits 1, which ParseAm reads as ErrNoURLHandler.
+// ParseAm gets u itself as the label, not RedactURL(u): RedactErr cuts
 // every copy of u afterwards, and a label already cut would be cut again,
 // since RedactURL(u) can contain u.
 func openURLAndroid(ctx context.Context, sh shellFunc, u string) (*target.LaunchResult, error) {
 	if err := target.CheckURL(u); err != nil {
 		return nil, err
 	}
-	out, err := sh(ctx, "am", "start", "-W", "-a", "android.intent.action.VIEW", "-d", shellQuote(u))
-	res, err := parseAm(u, out, err)
+	out, err := sh(ctx, "am", "start", "-W", "-a", "android.intent.action.VIEW", "-d", ShellQuote(u))
+	res, err := ParseAm(u, out, err)
 	return res, target.RedactErr(err, u)
 }

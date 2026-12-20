@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -198,7 +197,7 @@ func ReadSimTypeInfos(ctx context.Context, types []SimDeviceType) map[string]Sim
 
 // ListSimRuntimes runs `xcrun simctl list -j runtimes`.
 func ListSimRuntimes(ctx context.Context) ([]SimRuntime, error) {
-	out, err := exec.CommandContext(ctx, "xcrun", "simctl", "list", "-j", "runtimes").Output()
+	out, err := simctlList(ctx, "-j", "runtimes")
 	if err != nil {
 		return nil, fmt.Errorf("simctl list runtimes: %w", err)
 	}

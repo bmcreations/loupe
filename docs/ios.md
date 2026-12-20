@@ -34,7 +34,13 @@ and simcap has only been run against iPhones.
 - **Simulators are listed only when simcap is built.** Without it they would
   be in the picker and fail every open with "simcap is not built".
 - The list refreshes every 5s. A failed listing keeps the last one rather
-  than marking every simulator missing.
+  than marking every simulator missing. That holds at startup too: when the
+  first listing fails or hangs (each listing gives up after 5s), loupe still
+  polls, and the simulators appear once a listing works. The log gets one
+  warning when listing starts failing, one when the error changes, a
+  reminder at most once a minute, and one line when it recovers, with the
+  number of failed attempts. The warning carries the first line of simctl's
+  stderr.
 - **A simulator shut down outside loupe** (`simctl`, Device Hub, Simulator.app
   quitting) is picked up by that refresh. Its input helper is restarted the
   next time the simulator is booted or driven, so `ui` and input work again
@@ -53,10 +59,24 @@ and simcap has only been run against iPhones.
   apart from the 5s poll: a call or list that arrives while one runs waits for
   it. A call waits on simctl at most 3s in all, that listing and its own
   together, then answers 404; a hung simctl runs on in the background.
+- **A first boot** after `simctl create` or an OS update migrates data and can
+  outrun a boot's `wait`. The 504 then says the simulator is still booting,
+  with simctl's state and the time waited, and the boot goes on. `GET
+  /api/devices/boot?target=sim:<udid>` watches it (`state` `booting`, then
+  `up`). Before driving it, `POST /api/devices/boot` again: that waits for the
+  same boot, answers 200 once it has finished, and runs loupe's setup after a
+  boot (the input helper, the Device Hub check), which a caller that only polls
+  `GET` skips. Until then the simulator is not "already running", even once
+  simctl lists it `Booted`. Wait for that 200 before shutting it down too:
+  a shutdown about a second into a boot has left simulators unable to read
+  their accessibility tree on every later boot.
 - **Shut Down and Delete** in the picker stop a simulator and remove it. A
   stopped simulator refuses a reopen while the stop runs and for 10s after
   it. A deleted simulator is
-  dropped from the list at once, not left as a dimmed `missing` row.
+  dropped from the list at once, not left as a dimmed `missing` row. One
+  deleted outside loupe is dropped at the next refresh, and its freeze state
+  goes once its device directory is gone and no `launchd_sim` runs for it, so
+  a listing that misses a simulator for one refresh keeps its last use.
 
 ### What works
 
@@ -69,7 +89,7 @@ and simcap has only been run against iPhones.
 | Coordinates | `/api/input`, `/api/ui` and `/api/screenshot` use framebuffer pixels. Touches in the stream are scaled up for you. |
 | Two fingers | The stream turns a second finger into a two-point gesture, which zoomed a photo in Photos. `/api/input {"action":"pinch","x","y","scale"}` runs the same gesture, spreading over 30% to 60% of the screen's short side for a scale of 2. No rotation. |
 | Scroll | A wheel or trackpad scroll from a viewer drags one finger and lifts it when the deltas stop. A unit drags 14% of the screen's height. The finger lands only past about 20 points, so a nudge never taps. A trackpad's momentum carries it, so a flick ends without a second fling. At the edge it lifts and grips again where the scroll began. 3 units moved Settings' list 37% of the screen. |
-| `/api/ui` | The accessibility tree of the frontmost app, SpringBoard on the Home Screen. A node's `center` goes straight into `/api/input`. The label is `text`; a text field's contents or placeholder are `value`, which Android never sets. |
+| `/api/ui` | The accessibility tree of the frontmost app, SpringBoard on the Home Screen. A node's `center` goes straight into `/api/input`. The label is `text`; a text field's contents or placeholder are `value`, which Android never sets. Just after a launch, or while SpringBoard restarts, no app is in front: the read waits up to 3 seconds for one, then answers 503 with `Retry-After: 2`. If every read keeps answering 503 while the screen shows the Home Screen, the simulator's accessibility is broken and retrying does not help: delete the simulator and create a new one. Two simulators shut down about a second into a boot did this on every later boot. |
 | Bitrate | Adaptive bitrate changes the encoder in place, with no restart or keyframe wait (see Adaptive bitrate in `docs/architecture.md`). |
 | Keyboard | Opening the phone's keyboard from the viewer hides the simulator's on-screen keyboard, so it does not cover the lower half. |
 | Open URL | `https` links open in the app that claims them (below). |
@@ -161,6 +181,88 @@ not a smoothness one.
 - Each slim boot traces `{"kind":"simulator","action":"slim"}` with `wanted`
   and `honoured`. `honoured` is read back from the simulator and is the only
   evidence a slim boot took.
+
+### Idle freeze and shutdown
+
+A simulator nobody is using can be frozen, then shut down. Both ship off:
+
+| Setting | Default | Flag | Effect |
+| --- | --- | --- | --- |
+| `simulatorPauseSec` | 0 | `-simulator-pause` | Seconds unused before the simulator is frozen; 0 never freezes |
+| `simulatorShutdownSec` | 0 | `-simulator-shutdown` | Seconds unused before the simulator is shut down; 0 never |
+
+Each takes 0 or 60 to 86400. With both set, the shutdown must come after the
+pause. Both are in the config file and `/api/config`, and apply immediately.
+The design was tested at 300 and 1800.
+
+Freezing stops the simulator's `launchd_sim` and every process under it with
+SIGSTOP. In the spike behind this feature, a freeze took 209 ms at most and a
+thaw 176 ms, over trees of 73 to 96 processes.
+
+Only a simulator a loupe server booted slim (`simulatorSlim`) is frozen. One
+booted from Xcode or a terminal is left alone, and nothing is frozen while
+Simulator.app or Device Hub is open; either one starting thaws every frozen
+simulator. The Device Hub check also reads the flag in
+[Device Hub and buttons](#device-hub-and-buttons). loupe's own input helper
+raises that flag when it sends input through CoreDevice, and the flag stays up
+until the simulator shuts down. Once this server's helper has taken that
+route, the flag is not read, and Device Hub's process is what keeps such a
+simulator awake. After a server restart, a simulator with the flag up freezes
+only once that server has started its input helper for it. Any call through
+the helper does that: `/api/ui`, a tap, swipe, key, button, rotation or
+posture change, and the clipboard. A `launch`, `terminate` or screenshot runs
+through `simctl` and does not count. The idle check never starts the helper.
+
+A simulator counts as in use while it has a session (a viewer or a
+recording), a `/api/logcat?follow=1`, a live claim, or the hands-off mark, and
+for any call that reaches it. Every loupe server on the host shares the last
+use, so a simulator another server is driving is not frozen.
+
+- **Frozen** means nothing in the simulator runs. The next call that reaches
+  it, an open, or taking a claim thaws it first. `/api/targets` and
+  `GET /api/devices/boot` never thaw one: they report `paused: true`. A
+  thaw that fails answers 502 `simulator did not thaw` and the next call tries
+  again.
+- **Shut down** counts from the last use, so a frozen simulator keeps ageing
+  and is thawed only to be shut down.
+- Booting any simulator thaws every frozen one first, since a boot beside a
+  frozen simulator stalls. They stay awake for one `simulatorPauseSec`.
+- A server that exits thaws what it froze, and one that starts thaws what a
+  crashed server left frozen. One shut down outside loupe is thawed once
+  the listing shows it `Shutting Down`, so the shutdown can finish.
+- Every server on the host shares the freeze state in
+  `~/Library/Application Support/loupe/simfreeze`. It is not under
+  `~/Library/Caches`, which macOS may purge while a simulator is frozen.
+  A freeze marker that does not parse is thawed only when this state's boot
+  record names the stopped `launchd_sim`; otherwise the thaw answers 502 and
+  the marker stays.
+- Each freeze, thaw and idle shutdown is traced as `kind: "sim-pause"` with
+  `action` (`freeze`, `thaw`, `thaw-all`, `shutdown`), `tookMs` and `procs`.
+  A freeze or shutdown waits up to 5 s for a `simctl list` that covers the
+  simulator (`listingWaitMs`); one that outlasts the wait is traced as
+  `deferred` and left for the next pass.
+
+Only loupe thaws a frozen simulator. `xcrun simctl launch`, `install`,
+`spawn`, `io` and `openurl`, Xcode's Run and Test, and the Device Hub hang
+against one until a loupe call thaws it, and `simctl list` still shows it
+`Booted`. Such a hung call may leave CoreSimulatorService degraded for the
+whole host, so avoid them:
+
+- Claim the simulator first (`POST /api/claims`). Taking a claim thaws it and
+  a live claim keeps it awake. The lease lapses 10 minutes after the holder's
+  last call, so an `xcodebuild test` longer than that must keep calling loupe
+  (any `?target=` call), or the simulator freezes `simulatorPauseSec` later.
+- Check `paused: true` in `/api/targets`; any loupe call on the target thaws
+  it.
+- `simulatorPauseSec` 0 turns the freeze off.
+- Booting a simulator outside loupe while others are frozen can stall the
+  new one until loupe thaws the others, which it does when a listing first
+  shows the new simulator booting. Listings run every 5 s, but that is not a
+  bound on the stall: a listing that fails or hangs, or no loupe server
+  running, holds the thaw back. Boot through loupe, which thaws first.
+- A loupe build from before this feature, such as a spare server from an
+  older worktree, is an outside caller too: it neither records use nor thaws.
+  Do not run one against simulators while a newer server has the freeze on.
 
 ### Device Hub and buttons
 

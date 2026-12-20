@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -197,8 +198,10 @@ func TestApplyClassesAreWhatTheServerCanActuallyDo(t *testing.T) {
 		"tlsCert":             AppliesRestart,
 		"tlsKey":              AppliesRestart,
 		"tracePath":           AppliesRestart,
+		"emulatorSlim":        AppliesNextBoot,
 		"simulatorSlim":       AppliesNow,
 		"sharedClipboard":     AppliesNow,
+		"apksim":              AppliesNow,
 	}
 	for _, f := range Fields() {
 		if w, ok := want[f.Name]; ok && f.Applies != w {
@@ -212,6 +215,29 @@ func TestApplyClassesAreWhatTheServerCanActuallyDo(t *testing.T) {
 func TestSharedClipboardIsOffByDefault(t *testing.T) {
 	if Default().SharedClipboard {
 		t.Fatal("sharedClipboard is on by default")
+	}
+}
+
+// apksim is off until a person turns it on, is pinned by -apksim, and a file
+// from a build before it keeps it off.
+func TestAPKSimIsOffByDefaultAndPinnedByItsFlag(t *testing.T) {
+	if Default().APKSim {
+		t.Fatal("apksim is on by default")
+	}
+	if name, ok := FieldForFlag("apksim"); !ok || name != "apksim" {
+		t.Errorf("FieldForFlag(apksim) = %q, %v", name, ok)
+	}
+	p := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(p, []byte(`{"maxFps":30}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c, _, err := Load(p)
+	if err != nil || c.APKSim {
+		t.Fatalf("Load of a file without apksim = %+v, %v", c, err)
+	}
+	next, changed, err := Merge(c, []byte(`{"apksim":true}`))
+	if err != nil || !next.APKSim || !slices.Equal(changed, []string{"apksim"}) {
+		t.Fatalf("Merge apksim = %+v, %v, %v", next, changed, err)
 	}
 }
 
@@ -330,6 +356,54 @@ func TestHumanHoldMsIsValidated(t *testing.T) {
 		c.HumanHoldMs = tc.ms
 		if err := c.Validate(); (err == nil) != tc.want {
 			t.Errorf("HumanHoldMs %d: accepted=%v want %v (err=%v)", tc.ms, err == nil, tc.want, err)
+		}
+	}
+}
+
+func TestSimulatorPauseIsValidated(t *testing.T) {
+	for _, tc := range []struct {
+		pause, shut int
+		want        bool
+	}{
+		{0, 0, true},
+		{59, 0, false},
+		{60, 0, true},
+		{86_400, 0, true},
+		{86_401, 0, false},
+		{0, 59, false},
+		{0, 60, true},
+		{0, 86_400, true},
+		{0, 86_401, false},
+		{300, 1800, true},
+		{300, 300, false},
+		{1800, 300, false},
+	} {
+		c := Default()
+		c.SimulatorPauseSec, c.SimulatorShutdownSec = tc.pause, tc.shut
+		if err := c.Validate(); (err == nil) != tc.want {
+			t.Errorf("pause %d shutdown %d: accepted=%v want %v (err=%v)", tc.pause, tc.shut, err == nil, tc.want, err)
+		}
+	}
+}
+
+func TestSimulatorPauseShipsOff(t *testing.T) {
+	c := Default()
+	if c.SimulatorPauseSec != 0 || c.SimulatorShutdownSec != 0 {
+		t.Errorf("defaults pause %d shutdown %d, want 0 and 0", c.SimulatorPauseSec, c.SimulatorShutdownSec)
+	}
+}
+
+func TestSimulatorIdlePair(t *testing.T) {
+	for _, tc := range []struct {
+		pause, shut int
+		ok          bool
+	}{
+		{0, 0, true}, {300, 0, true}, {0, 120, true}, {300, 600, true},
+		{300, 120, false}, {300, 300, false}, {30, 0, false}, {0, 90_000, false},
+	} {
+		err := SimulatorIdle(tc.pause, tc.shut)
+		if (err == nil) != tc.ok {
+			t.Errorf("SimulatorIdle(%d, %d) = %v, want ok %v", tc.pause, tc.shut, err, tc.ok)
 		}
 	}
 }

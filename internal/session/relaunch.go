@@ -64,6 +64,11 @@ func (s *Session) Relaunch(bitRate int) error {
 	// returns, which is minutes before a relaunch would use it.
 	ctx, cancel := context.WithTimeout(context.Background(), relaunchTimeout)
 	defer cancel()
+	if s.runningOnly {
+		// The session was opened running-only: a target that stopped since
+		// refuses the relaunch rather than booting.
+		ctx = target.WithRunningOnly(ctx)
+	}
 	next, err := s.target.Open(ctx, opts)
 
 	s.streamMu.Lock()
@@ -86,6 +91,75 @@ func (s *Session) Relaunch(bitRate int) error {
 	// only after the swap is committed. That ordering is what lets pump tell a
 	// replaced stream from one that died: it re-reads the session's stream and
 	// finds a different one.
+	_ = prev.Close()
+
+	s.watchClipboard(next)
+	s.watchRelayed(next)
+	s.resync()
+	return nil
+}
+
+// ResetStream runs fn (e.g. a snapshot load that tears down scrcpy/simcap)
+// while holding pump's exit open, then opens a fresh stream from s.target and
+// swaps it in underneath the live session so viewers stay connected.
+//
+// If fn returns an error, no new stream is opened; if the old stream survived
+// fn, the session keeps running on it, otherwise pump exits cleanly.
+func (s *Session) ResetStream(ctx context.Context, fn func(context.Context) error) error {
+	s.streamMu.Lock()
+	if s.closing || s.ended {
+		s.streamMu.Unlock()
+		return errSessionOver
+	}
+	if s.relaunching {
+		s.streamMu.Unlock()
+		return errRelaunchInFlight
+	}
+	s.relaunching = true
+	swapDone := make(chan struct{})
+	s.swapping = swapDone
+	opts := s.opts
+	s.streamMu.Unlock()
+
+	finish := func() {
+		s.streamMu.Lock()
+		s.relaunching = false
+		s.swapping = nil
+		s.streamMu.Unlock()
+		close(swapDone)
+	}
+
+	if err := fn(ctx); err != nil {
+		finish()
+		return err
+	}
+
+	openCtx, cancel := context.WithTimeout(context.Background(), relaunchTimeout)
+	defer cancel()
+	if s.runningOnly {
+		openCtx = target.WithRunningOnly(openCtx)
+	}
+	next, err := s.target.Open(openCtx, opts)
+
+	s.streamMu.Lock()
+	s.relaunching = false
+	s.swapping = nil
+	if err != nil {
+		s.streamMu.Unlock()
+		close(swapDone)
+		return fmt.Errorf("reopen stream after reset: %w", err)
+	}
+	if s.closing || s.ended {
+		s.streamMu.Unlock()
+		close(swapDone)
+		_ = next.Close()
+		return errSessionOver
+	}
+	prev := s.stream
+	s.stream = next
+	s.streamMu.Unlock()
+	close(swapDone)
+
 	_ = prev.Close()
 
 	s.watchClipboard(next)

@@ -30,6 +30,9 @@ const (
 	// the target. Kept for backwards compatibility; new custom cloud targets
 	// use KindCloud.
 	KindRevyl Kind = "revyl"
+	// KindAPKSim is an apksim simulator: Android 17 run by Google's apksim
+	// engine as a host process, with no VM. Its id is apksim:<name>.
+	KindAPKSim Kind = "apksim"
 	// KindCloud is a cloud Android emulator or iOS simulator streamed through
 	// a custom provider transport rather than local adb or simcap. The
 	// owning provider is carried on TargetInfo.Cloud.

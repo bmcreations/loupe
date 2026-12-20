@@ -19,7 +19,7 @@ func buildADB(d android.DeviceInfo) target.Target {
 var (
 	acmeReady = android.DeviceInfo{Serial: "ACME00000000001", State: "device", Model: "Acme One"}
 	acmeAuth  = android.DeviceInfo{Serial: "ACME00000000001", State: "unauthorized"}
-	emulator  = android.DeviceInfo{Serial: "emulator-5554", State: "device", Model: "sdk_gphone16k_arm64", Emulator: true}
+	emulator  = android.DeviceInfo{Serial: "emulator-5554", State: "device", Model: "sdk_gphone16k_arm64", Emulator: true, Class: android.EmulatorOther}
 )
 
 func infoFor(t *testing.T, m *Manager, id string) TargetInfo {
@@ -205,9 +205,9 @@ func TestARunningAVDAnswersToItsSerial(t *testing.T) {
 	}
 }
 
-// Reading the name costs a getprop an emulator cannot answer until it is
-// ready, so it is listed by serial first. Once named, that entry has to go,
-// not linger as "missing" beside the AVD it was all along.
+// A serial listed as a device (an emulator that answered as neither an AVD
+// nor droidsim) can later turn out to be an AVD on the same port. Once named,
+// that entry has to go, not linger as "missing" beside the AVD.
 func TestASerialListedBeforeItsNameWasKnownIsRemoved(t *testing.T) {
 	m := NewManager(target.Options{})
 	m.Register(newAVD("pixel_10"))
@@ -305,7 +305,7 @@ func TestTheTargetListHasAFixedOrder(t *testing.T) {
 	m.SyncDevices([]android.DeviceInfo{
 		emulator,
 		acmeReady,
-		{Serial: "emulator-5556", State: "device", Emulator: true},
+		{Serial: "emulator-5556", State: "device", Emulator: true, Class: android.EmulatorOther},
 		{Serial: "AAAA", State: "device"},
 	}, buildADB)
 

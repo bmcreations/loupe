@@ -11,7 +11,7 @@ import (
 	"time"
 )
 
-// fakeHelper points helperPath at a script that prints answer and copies
+// fakeHelper points findHelper at a script that prints answer and copies
 // its stdin to the returned file.
 func fakeHelper(t *testing.T, answer string) string {
 	t.Helper()
@@ -22,13 +22,13 @@ func fakeHelper(t *testing.T, answer string) string {
 	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	old := helperPath
-	helperPath = func() (string, error) { return script, nil }
-	t.Cleanup(func() { helperPath = old })
+	old := findHelper
+	findHelper = func() (helperChoice, error) { return helperChoice{path: script}, nil }
+	t.Cleanup(func() { findHelper = old })
 	return out
 }
 
-// fakeHelperExit points helperPath at a script that prints answer, then exits
+// fakeHelperExit points findHelper at a script that prints answer, then exits
 // with code, as loupe-camfeed does when another process holds the camera.
 func fakeHelperExit(t *testing.T, answer string, code int) {
 	t.Helper()
@@ -38,9 +38,9 @@ func fakeHelperExit(t *testing.T, answer string, code int) {
 	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	old := helperPath
-	helperPath = func() (string, error) { return script, nil }
-	t.Cleanup(func() { helperPath = old })
+	old := findHelper
+	findHelper = func() (helperChoice, error) { return helperChoice{path: script}, nil }
+	t.Cleanup(func() { findHelper = old })
 }
 
 func framed(frames ...[]byte) []byte {
@@ -127,9 +127,9 @@ func TestStopWithNothingRunningStartsNoHelper(t *testing.T) {
 }
 
 func TestNoHelper(t *testing.T) {
-	old := helperPath
-	helperPath = func() (string, error) { return "", ErrNoHelper }
-	t.Cleanup(func() { helperPath = old })
+	old := findHelper
+	findHelper = func() (helperChoice, error) { return helperChoice{}, ErrNoHelper }
+	t.Cleanup(func() { findHelper = old })
 	if err := (&Feed{}).Send([]byte("x")); !errors.Is(err, ErrNoHelper) {
 		t.Errorf("Send = %v; want ErrNoHelper", err)
 	}

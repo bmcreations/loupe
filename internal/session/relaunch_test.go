@@ -57,6 +57,8 @@ type swapTarget struct {
 	err     error
 	opened  []target.Options
 	handles []*swapStream
+	// marked records, per Open, whether its context was running-only.
+	marked []bool
 }
 
 func (t *swapTarget) ID() string { return "swap" }
@@ -68,7 +70,7 @@ func (t *swapTarget) Kind() target.Kind {
 }
 func (t *swapTarget) Label() string { return "swap" }
 
-func (t *swapTarget) Open(_ context.Context, opts target.Options) (target.Stream, error) {
+func (t *swapTarget) Open(ctx context.Context, opts target.Options) (target.Stream, error) {
 	if t.gate != nil {
 		t.enterOnce.Do(func() {
 			if t.entered != nil {
@@ -84,6 +86,7 @@ func (t *swapTarget) Open(_ context.Context, opts target.Options) (target.Stream
 		return nil, t.err
 	}
 	t.opened = append(t.opened, opts)
+	t.marked = append(t.marked, target.RunningOnly(ctx))
 	s := t.queue[0]
 	t.queue = t.queue[1:]
 	t.handles = append(t.handles, s)

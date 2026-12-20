@@ -31,7 +31,7 @@ func ValidPackageName(s string) bool { return packageNameRE.MatchString(s) }
 //
 // No value from the request reaches the device's shell as text: the pid and
 // the time are formatted here as digits, and a package name goes to pidof
-// only after ValidPackageName and through shellQuote. adb 35 escapes each
+// only after ValidPackageName and through ShellQuote. adb 35 escapes each
 // exec-out argument itself and older clients do not, and digits read the
 // same either way. A tag or text filter is applied here to what logcat
 // prints, never passed to it.
@@ -57,7 +57,7 @@ func (t *Device) Logcat(ctx context.Context, q target.LogcatQuery) (*target.Logc
 	if err != nil {
 		return nil, err
 	}
-	rc = target.FilterLog(rc, target.NewLogFilter(q, parseThreadtime))
+	rc = target.FilterLog(rc, target.NewLogFilter(q, ParseThreadtime))
 	return &target.Logcat{PID: pid, Package: pkg, ReadCloser: rc}, nil
 }
 
@@ -130,7 +130,7 @@ func (t *Device) newestDump(ctx context.Context, q target.LogcatQuery, pid int) 
 			clip = newSinceClip(raw, q.Since)
 			log = clip
 		}
-		lines, err := target.LastLines(target.FilterLog(log, target.NewLogFilter(q, parseThreadtime)), q.Lines)
+		lines, err := target.LastLines(target.FilterLog(log, target.NewLogFilter(q, ParseThreadtime)), q.Lines)
 		if err != nil {
 			if i > 0 && ctx.Err() != nil {
 				return best, target.LogCutTime, nil
@@ -163,7 +163,7 @@ func (t *Device) sinceFiltered(ctx context.Context, q target.LogcatQuery, pid in
 	if err != nil {
 		return nil, err
 	}
-	lines, err := target.LastLines(target.FilterLog(rc, target.NewLogFilter(q, parseThreadtime)), q.Lines)
+	lines, err := target.LastLines(target.FilterLog(rc, target.NewLogFilter(q, ParseThreadtime)), q.Lines)
 	if err != nil {
 		return nil, err
 	}
@@ -183,7 +183,7 @@ func (t *Device) wholeFiltered(ctx context.Context, q target.LogcatQuery, pid in
 	if err != nil {
 		return nil, true, err
 	}
-	lines, err := target.LastLines(target.FilterLog(rc, target.NewLogFilter(q, parseThreadtime)), q.Lines)
+	lines, err := target.LastLines(target.FilterLog(rc, target.NewLogFilter(q, ParseThreadtime)), q.Lines)
 	if err != nil {
 		return nil, wctx.Err() == nil || ctx.Err() != nil, err
 	}
@@ -370,7 +370,7 @@ func (t *Device) logcatPID(ctx context.Context, q target.LogcatQuery) (int, stri
 // match; more than one line means the same name twice, and the first is
 // kept.
 func (t *Device) pidOf(ctx context.Context, pkg string) (int, error) {
-	out, err := t.adb.Shell(ctx, t.info.Serial, "pidof", shellQuote(pkg))
+	out, err := t.adb.Shell(ctx, t.info.Serial, "pidof", ShellQuote(pkg))
 	fields := strings.Fields(out)
 	if len(fields) == 0 {
 		// pidof exits 1 with nothing printed for a name with no process,
@@ -439,13 +439,13 @@ func (a ADB) ExecOutStream(ctx context.Context, serial string, args ...string) (
 	return target.StartStream(ctx, "adb exec-out "+strings.Join(args, " "), nil, a.bin(), full...)
 }
 
-// parseThreadtime reads a threadtime line,
+// ParseThreadtime reads a threadtime line,
 // "11-24 07:50:01.123  1234  1250 I ReactNativeJS: msg", for LogFilter.
 // logcat pads a short tag to eight columns before its colon. It prints every
 // line of a multi-line message with a header of its own, so no line
 // continues another, and a buffer marker ("--------- beginning of main")
 // has no tag.
-func parseThreadtime(line []byte) target.LogLine {
+func ParseThreadtime(line []byte) target.LogLine {
 	if len(line) < 19 || line[0] < '0' || line[0] > '9' || line[2] != '-' || line[5] != ' ' {
 		return target.LogLine{}
 	}

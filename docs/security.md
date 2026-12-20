@@ -38,13 +38,17 @@ the server.
 
 ## What it does not do
 
-- **There are no scopes.** The token and every paired session can do
-  everything, on every target. A session can be revoked on its own, but
-  while it is live it carries the master token's full authority.
+- **Scopes exist only for a share.** The master token and every ordinary
+  paired session can do everything, on every target. A session can be
+  revoked on its own, but while it is live it carries the master token's
+  full authority. The one scoped kind is a share ([Sharing one
+  device](#sharing-one-device)): one target, view or control, with a
+  deadline. There is no scope for a subset of targets, for extensions, or
+  for admin routes on an ordinary session.
 - **A link with no token does not grant access.** The GitHub preview action
   (`action/README.md`) posts `https://<server>/?target=<id>` without the
   token, so it opens only in a browser that already holds loupe's cookie.
-  Scoped share links don't exist yet.
+  A share link is different: it carries a one-use code, not the token.
 - **Extensions see no credentials.** loupe checks the token and then
   proxies `/api/ext/{name}/...` to the extension without the
   `Authorization` header, the `Cookie` header or `?token=`, so the
@@ -85,16 +89,25 @@ the server.
   release build's data answers 403, and a read through `run-as` that
   resolves outside the app's own data folder answers 403 too. Unlike
   `/api/app-file`, it is refused on a target marked hands off or claimed
-  by another agent. The folder check keeps a request from reaching outside;
-  it does not hold against the app itself. A file is opened once and the
+  by another agent. The folder check keeps a request from reaching outside,
+  and a pull holds it against the app too. A file is opened once and the
   opened file's path checked, so a symlink swapped in after the check reads
-  nothing. A folder pull's `tar` checks each entry and then opens it by
-  name, so something running as the app that swaps an entry for a symlink
-  at that moment can put a file from outside the folder in the archive.
-  Only a process running as the app can make that swap, and it can read
-  that file already. A listing holds no secret: the shell keeps names with
-  a newline in them away from `stat`, so each line `stat` prints is one
-  entry and a name cannot add a line. The app can still change its folder
+  nothing. A folder pull does the same for every entry: each file is opened
+  once and read only if the kernel's name for that open file is inside the
+  folder, and each subfolder is entered first and then checked by the
+  kernel's name for the shell's working folder. An entry swapped, moved or
+  deleted during the pull is left out, and counted in the trace's
+  `skipped` unless it was gone before the walker reached it. A process running as the app can still stall a pull by
+  swapping a file for a FIFO as it is opened, until the pull times out
+  after 10 minutes; a single-file read stalls the same way. A folder
+  outside app data is still pulled with `tar`, which checks each entry and
+  then opens it by name. That crosses no boundary: the shell user it runs
+  as can name any of those files itself. A listing checks the folder it
+  enters with `pwd -P`, not by the kernel's name, so a process running as
+  the app that swaps the folder twice at the right moments can have
+  another folder's names and sizes listed. A listing holds no secret: the
+  shell keeps names with a newline in them away from `stat`, so each line
+  `stat` prints is one entry and a name cannot add a line. The app can still change its folder
   while the listing runs. The shell reads the folder's names once and
   gives `stat` only names it found there, so an entry created after that
   is usually left out, and one removed before the shell's count is left
@@ -121,7 +134,9 @@ supervisor issues its certificate with `tailscale cert`. See
 ## What leaves the Mac
 
 Nothing, unless you set it up: a flag or report goes to a command, webhook
-or T3 thread only when `destinations.json` names one. The one route out to
+or T3 thread only when `destinations.json` names one. While `loupe share`
+runs, the shared device's screen and input go through Cloudflare's quick
+tunnel ([Sharing one device](#sharing-one-device)). The one route out to
 loupe's maintainer is the feedback relay. It is on when you installed loupe
 yourself and off when an app bundles it (`LOUPE_INSTALL_SOURCE`), and
 `LOUPE_FEEDBACK=0` or the `feedbackRelay` setting turns it off
@@ -155,7 +170,9 @@ can be signed out without re-keying every other. The master token, the
   orphaned code is the same 401. Failures are limited to 5 a minute per
   remote address, 429 past that. A `browser` exchange runs the Origin check.
 - `GET /api/auth` answers any caller with `{"method":
-  "master"|"session"|"none", "session", "pairing", "canPair"}`. A server
+  "master"|"session"|"none", "session", "pairing", "canPair"}`, plus
+  `"scope": {"target", "perm", "notAfter", "share"}` when the caller's
+  session belongs to a share. A server
   older than this answers 404, which is how a client tells them apart.
   `pairing` is false when `sessions.json` could not be read at startup;
   every pairing route then answers 404 and only the master token works.
@@ -170,8 +187,10 @@ can be signed out without re-keying every other. The master token, the
 
 **Revoking cascades.** A revoke also revokes every session paired through a
 code the revoked one minted, and so on down, and drops its pending codes. A
-code whose minter is no longer a live `canPair` session will not redeem. A
-revoke does not yet close a stream that is already open.
+code whose minter is no longer a live `canPair` session will not redeem. For
+an ordinary session, a revoke does not yet close a stream that is already
+open. For a share and its sessions it does ([Sharing one
+device](#sharing-one-device)).
 
 **Sessions slide.** One expires 30 days after its last use. Revoked rows stay
 7 days so `loupe sessions` can show them, then go.
@@ -195,5 +214,148 @@ loupe sessions revoke <id>                # one, and its descendants
 loupe sessions revoke -all
 ```
 
-Each takes `-url` (default `https://localhost:18456`) and `-token`.
+Each takes `-url` (default `https://localhost:18456`) and `-token`. The
+`loupe sessions` table has a SCOPE column (`all`, or `<perm> <target>` for a
+share's rows), and scoped rows show `ends <date time>` in the state column.
+
+## Sharing one device
+
+`loupe share` lets someone outside your network use one device from a
+browser, and optionally gives an agent access to the same device, without
+giving either the master token. See [cli.md](cli.md#share-one-device) for
+the commands and [mcp.md](mcp.md#scoped-tokens-and-the-share-tool) for the
+agent side. This section is what the feature does and does not guarantee.
+
+**What a share is.** Starting one creates a share row (`shr_…` id) with a
+single target, a permission (`control` by default, or `view` with
+`-view-only`) and a deadline (1 hour by default, 24 hours at most). Under it
+sit a one-use browser code and, unless `-no-agent`, a bearer agent token
+(`lsn_…`). The browser code and the agent token are shown once; loupe stores
+only hashes. Both are scoped to the share's target and permission, and the
+agent token is limited the same way as the browser session. A
+view-only share is view-only for both.
+
+**How the public link works.** `loupe share` starts `cloudflared` as a
+Cloudflare quick tunnel to a small listener in the `loupe share` process,
+not to loupe's own port. The link is `<public url>/share#code=<code>`. The
+page reads the code from the fragment, clears it, redeems it at
+`/api/pair` for a browser session whose cookie ends at the share's
+deadline, then opens the device. A code works once, so a second visitor, or
+the same one after the session is lost, gets "already used or has ended".
+Redeeming needs the share to be live.
+
+**What a scoped session can do.**
+
+- Reach only its own target. A request that names another target gets 403,
+  and one with no target is filled in with the share's.
+- With `view`: list its target, read the UI tree and screenshots, and watch
+  the stream (over `/ws`).
+- With `control`: also send input, sequences and `control/release`, and
+  claim and release the target. The input actions `launch`, `terminate`,
+  `openURL` and `reclaim` are refused; `start` and `force` are ignored.
+  The claim is held under the share's id.
+- Nothing else. Installs, files, settings, recording, extensions, logcat,
+  clipboard, pairing, session listing and `/api/shares` itself answer 403
+  `outside this share's scope`. The viewer stream withholds clipboard,
+  event and overlay messages.
+- Flags are not polled for a scoped agent.
+
+**What the web client shows.** A share page reads `/api/auth` before it
+starts anything (three tries, each cut off after 5 seconds) and trusts only
+a positive answer.
+
+- A scoped answer makes a guest page: the one device, no device picker,
+  server switching or extensions, and a badge saying who shared it and when
+  it ends. A `view` share has no input.
+- No answer, or a scope the page can't parse, makes the locked page: "Can't
+  reach the server" with a single Try again button, which reloads. The
+  owner's controls, the server switcher and startup telemetry stay off
+  until the page knows whose it is.
+- A share that ended while the page was open, or was ended before a reload,
+  shows the ended screen and sends nothing.
+- On the owner's own page, a pill reads "Shared until HH:MM" with Stop.
+  Stop asks for confirmation, then revokes every live share of the focused
+  device.
+
+**Revoking and ending.** `Ctrl-C` in the `loupe share` window,
+`loupe share stop [id]`, the owner's "Stop" in the web client and
+`DELETE /api/shares/{id}` all revoke the share and every session under it.
+The deadline does the same. Streams open at that moment get the ended
+reason `shareEnded` and close; the web client then shows an ended screen and
+does not reconnect. Requests of the share that are still running, such as
+waits for a claim and sequences, are cancelled, and its claims are
+released; a release the claims lock refuses is retried. A server that was
+down at the deadline releases them at its next start. A stream on a target
+that is not running is refused: a share never boots a device.
+
+**Held and unheld shares.** `loupe share` and the MCP `share` tool always
+create the share with `hold: true`: the server keeps the creating request
+open on a dedicated local connection and ties the share to it. When that
+connection ends for any reason, the server revokes the share the way
+`DELETE /api/shares/{id}` does, signing out its sessions and ending its
+streams, requests and claims. The reasons include `Ctrl-C`, the owner
+process dying (`kill -9` too), the server shutting down, and a failed write.
+So the link, code and agent token stop working when the command does, even if
+the revoke request in teardown stalls. A server restart cannot carry the
+connection over: at startup the server revokes every held share, and the
+only way back is to share again. If the server cannot save that revoke, the
+sessions are signed out anyway and the next start revokes the record on
+disk. A guest whose own connection drops can reconnect with the session it
+already redeemed, until the share ends.
+
+A share made by calling `POST /api/shares` without `hold` is a different
+record. Nothing ties it to a connection, so it ends at its deadline or on a
+revoke, and it survives a restart. Shares persist in `shares.json` next to
+`sessions.json`; an older binary that reads `sessions.json` alone ignores
+them rather than loading them unscoped.
+
+If `loupe share` cannot reach the server to revoke, it still leaves the
+public streams open for at most 1.5 seconds (a limit, not a delivery
+guarantee), then shuts the listener and the tunnel, so the link stops
+working from outside. The server revokes the held share when it sees the
+owner connection end. If loupe could not confirm that, it prints the
+recovery: `loupe sessions revoke <shr_id>` or `loupe share stop <shr_id>`
+(both are checked in `TestShareCLILifecycle/revoke` and
+`TestShareStopEndsTheRunningShare`). `loupe sessions` shows whether a share
+is still live.
+
+**What the tunnel listener does.** It answers only an exact list of routes
+(the ones above, the viewer's static files and `/share`) and returns 404
+for everything else, including `/wt`. It drops the master token from
+anything it forwards (`?token=`, the `loupe_token` cookie, any
+`Authorization` that is not an `lsn_` token), overwrites forwarding and
+client-address headers, and tells loupe which share the request belongs to,
+so the server accepts only that share's sessions on it. The master token
+over the tunnel is 401. Per visitor address it allows 600 requests a minute,
+10 pair attempts a minute and 8 open streams at once, and it caps request
+bodies at 4 MiB. These are guards against accidents and casual abuse, not
+measured capacity.
+
+**Limits.**
+
+- **The link is a bearer secret.** Whoever opens it first controls the
+  device until the deadline, a revoke or the end of the command that holds
+  the share. loupe does not ask who they are.
+  Send it over a channel you trust, and use `-view-only` when control isn't
+  needed.
+- **The tunnel is a third party.** Traffic, including the device video,
+  passes through Cloudflare's quick-tunnel service, which has no
+  availability guarantee. A quick tunnel's public URL changes each run.
+  `cloudflared` has to be installed.
+- **The `loupe share` process must stay up.** If it exits, the tunnel closes
+  and the share is revoked, and a hard kill (`kill -9`) does not change that:
+  the server revokes the held share when the owner connection drops. The
+  hazard that remains is `cloudflared`. It runs in its own process group and
+  loupe sets no parent-death signal, so a hard kill can leave it running,
+  with the public URL still pointing at the old listener's port, though the
+  share's access has ended. That port is free once the process is gone, so
+  another local process that takes it would be reachable through the old URL
+  until `cloudflared` is stopped. Check the process list after a hard kill.
+- **Only this Mac's targets.** A peer's target cannot be shared. `loupe
+  share` refuses a server URL that is not loopback.
+- **A shared device is a real device.** A person with `control` can open
+  anything the device shows: other apps, notifications, saved logins. loupe
+  scopes the API, not the screen.
+- **WebSocket only.** The tunnel listener does not carry `/wt`, and a share
+  page streams over `/ws`.
 

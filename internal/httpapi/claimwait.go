@@ -2,9 +2,14 @@ package httpapi
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"time"
 )
+
+// errSessionEnded refuses a claim to a session barSession barred: a share
+// that has ended.
+var errSessionEnded = errors.New("this share has ended")
 
 // Waiting in line for a claim.
 //
@@ -37,6 +42,11 @@ func (b *claimBook) wait(ctx context.Context, id, agent, session, link string, d
 	if b.closing {
 		b.mu.Unlock()
 		return nil, holder, waitClosing, nil
+	}
+	// The share may have ended between take and joining the line.
+	if b.barred[session] {
+		b.mu.Unlock()
+		return nil, nil, waitShareEnded, nil
 	}
 	q, place := b.enqueue(ctx, id, agent, session, link)
 	b.trace(map[string]any{"action": "claimWait", "target": id, "agent": agent, "session": session, "place": place, "waitMs": d.Milliseconds()})
@@ -106,22 +116,24 @@ func (b *claimBook) prune(id string) {
 
 // grantWaiters gives each free target with a waiter to the first in line
 // still waiting, and reports whether it granted any. A hands-off target goes
-// to nobody. Called with mu held and the files locked, from update.
+// to nobody, and one a server is stopping (reserveStop) to nobody until the
+// stop ends: its waiters keep their places. Called with mu held and the files
+// locked, from update.
 func (b *claimBook) grantWaiters() bool {
 	granted := false
 	for id := range b.queues {
 		b.prune(id)
-		if b.claims[id] != nil || b.handsOff[id] {
+		if b.claims[id] != nil || b.handsOff[id] || b.stoppingNow(id) {
 			continue
 		}
 		line := b.queues[id]
-		i := slices.IndexFunc(line, func(q *queued) bool { return q.gone.IsZero() && q.ctx.Err() == nil })
+		i := slices.IndexFunc(line, func(q *queued) bool { return q.gone.IsZero() && q.ctx.Err() == nil && !b.barred[q.session] })
 		if i < 0 {
 			continue
 		}
 		q := line[i]
 		now := b.now()
-		c := &claim{agent: q.agent, session: q.session, link: q.link, since: now, seen: now, via: b.self}
+		c := &claim{agent: q.agent, session: q.session, link: q.link, since: now, seen: now, via: b.self, gen: b.nextGrant()}
 		b.claims[id] = c
 		delete(b.lapsed, lapseKey{id, c.key()})
 		b.queues[id] = slices.Delete(line, i, i+1)
@@ -130,7 +142,9 @@ func (b *claimBook) grantWaiters() bool {
 		}
 		b.trace(map[string]any{"action": "claimGranted", "target": id, "agent": q.agent, "session": q.session, "waitedMs": now.Sub(q.since).Milliseconds(), "after": b.freed[id]})
 		delete(b.freed, id)
-		q.done <- waitEnd{got: b.info(id, c)}
+		got := b.info(id, c)
+		got.grant = claimGrant{fresh: true, since: c.since, gen: c.gen}
+		q.done <- waitEnd{got: got}
 		granted = true
 	}
 	return granted
@@ -147,6 +161,58 @@ func (b *claimBook) endWaits(id, reason string) {
 		}
 	}
 	delete(b.queues, id)
+}
+
+// endWaitsBefore ends every wait for id that started at or before at with
+// reason, leaving any newer wait in place. Called with mu held.
+func (b *claimBook) endWaitsBefore(id string, at time.Time, reason string) {
+	now := b.now()
+	line := slices.DeleteFunc(b.queues[id], func(q *queued) bool {
+		if q.since.After(at) {
+			return false
+		}
+		if q.gone.IsZero() {
+			q.done <- waitEnd{reason: reason}
+			q.gone = now
+			b.trace(map[string]any{"action": "claimWaitEnded", "target": id, "agent": q.agent, "session": q.session, "reason": reason, "waitedMs": now.Sub(q.since).Milliseconds()})
+		}
+		return true
+	})
+	if len(line) == 0 {
+		delete(b.queues, id)
+		return
+	}
+	b.queues[id] = line
+}
+
+// barSession bars session from every claim from now on, for a share that has
+// ended: its waits end with waitShareEnded and leave their lines outright,
+// with no grace, and take refuses it. Unlike release it needs no file lock,
+// so it holds even while another server keeps the lock.
+func (b *claimBook) barSession(session string) {
+	if b == nil || session == "" {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.barred[session] = true
+	for id, line := range b.queues {
+		line = slices.DeleteFunc(line, func(q *queued) bool {
+			if q.session != session {
+				return false
+			}
+			if q.gone.IsZero() {
+				q.done <- waitEnd{reason: waitShareEnded}
+				b.trace(map[string]any{"action": "claimWaitEnded", "target": id, "agent": q.agent, "session": q.session, "reason": waitShareEnded, "waitedMs": b.now().Sub(q.since).Milliseconds()})
+			}
+			return true
+		})
+		if len(line) == 0 {
+			delete(b.queues, id)
+		} else {
+			b.queues[id] = line
+		}
+	}
 }
 
 // EndClaimWaits ends every wait, for a server shutting down: http.Server's

@@ -7,10 +7,18 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/bmcreations/loupe/internal/peer"
 	"github.com/bmcreations/loupe/internal/target"
+)
+
+// Peer forwarding HTTP headers shared between hub and owner.
+const (
+	HeaderServerID = peer.HeaderServerID
+	HeaderPeerHop  = peer.HeaderPeerHop
 )
 
 // ServerInfo is a peer as GET /api/servers shows it. It never carries the
@@ -23,19 +31,25 @@ type ServerInfo struct {
 	Targets int    `json:"targets"`
 	// RTTMs is how long the last successful poll took.
 	RTTMs int64 `json:"rttMs"`
+	// AuthFailed is true when the last poll was rejected with 401
+	// Unauthorized (for example, a revoked peer session).
+	AuthFailed bool `json:"authFailed,omitempty"`
 	// Warning is set on the add response when the owner answered over HTTP
 	// but the QUIC probe could not confirm streaming works.
 	Warning string `json:"warning,omitempty"`
 }
 
 // ServerAddRequest is POST /api/servers' body. Name is optional and is
-// derived from the host when empty. Fingerprint repeats the one a 409
-// confirmFingerprint answer carried, once the person has checked it; the
+// derived from the host when empty. Provide either Token or Code, not both.
+// Label names this hub when pairing via Code. Fingerprint repeats the one a
+// 409 confirmFingerprint answer carried, once the person has checked it; the
 // peer's certificate is then pinned to it.
 type ServerAddRequest struct {
 	Name        string `json:"name,omitempty"`
 	URL         string `json:"url"`
-	Token       string `json:"token"`
+	Token       string `json:"token,omitempty"`
+	Code        string `json:"code,omitempty"`
+	Label       string `json:"label,omitempty"`
 	Fingerprint string `json:"fingerprint,omitempty"`
 }
 
@@ -47,6 +61,7 @@ const addServerTimeout = 15 * time.Second
 // step with it: every poll, add and remove re-merges.
 func (s *Server) SetPeers(reg *peer.Registry) {
 	s.peers = reg
+	reg.SetSelfID(s.ServerID())
 	reg.SetProbe(peer.ProbeProtocol)
 	s.mgr.SetPeerDialer(func(ctx context.Context, server, ownerID string, opts target.Options) (target.Stream, error) {
 		srv, ok := reg.Server(server)
@@ -104,7 +119,7 @@ func (s *Server) handleServers(w http.ResponseWriter, r *http.Request) {
 		infos := s.peers.List()
 		out := make([]ServerInfo, 0, len(infos))
 		for _, i := range infos {
-			out = append(out, ServerInfo{Name: i.Name, URL: i.URL, State: i.State, Targets: i.Targets, RTTMs: i.RTTMs})
+			out = append(out, ServerInfo{Name: i.Name, URL: i.URL, State: i.State, Targets: i.Targets, RTTMs: i.RTTMs, AuthFailed: i.AuthFailed})
 		}
 		writeJSON(w, http.StatusOK, out)
 	case http.MethodPost:
@@ -132,14 +147,21 @@ func (s *Server) addServer(w http.ResponseWriter, r *http.Request) {
 	defer r.Body.Close()
 	var req ServerAddRequest
 	if err := json.NewDecoder(io.LimitReader(r.Body, 16<<10)).Decode(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: "body must be {name?, url, token, fingerprint?}: " + err.Error()})
+		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: "body must be {name?, url, token|code, label?, fingerprint?}: " + err.Error()})
 		return
 	}
 	// Not r.Context(): a phone that drops the connection must not leave the
 	// pin half taken, and the timeout bounds it anyway.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), addServerTimeout)
 	defer cancel()
-	added, err := s.peers.Add(ctx, peer.Server{Name: req.Name, URL: req.URL, Token: req.Token, Pin: req.Fingerprint})
+	added, err := s.peers.Add(ctx, peer.Server{
+		Name:  req.Name,
+		URL:   req.URL,
+		Token: req.Token,
+		Code:  req.Code,
+		Label: req.Label,
+		Pin:   req.Fingerprint,
+	})
 	if err != nil {
 		writePeerError(w, err)
 		return
@@ -147,7 +169,7 @@ func (s *Server) addServer(w http.ResponseWriter, r *http.Request) {
 	info := ServerInfo{Name: added.Name, URL: added.URL, State: "up", Warning: added.Warning}
 	for _, i := range s.peers.List() {
 		if i.Name == added.Name {
-			info = ServerInfo{Name: i.Name, URL: i.URL, State: i.State, Targets: i.Targets, RTTMs: i.RTTMs, Warning: added.Warning}
+			info = ServerInfo{Name: i.Name, URL: i.URL, State: i.State, Targets: i.Targets, RTTMs: i.RTTMs, AuthFailed: i.AuthFailed, Warning: added.Warning}
 		}
 	}
 	writeJSON(w, http.StatusCreated, info)
@@ -175,6 +197,9 @@ func writePeerError(w http.ResponseWriter, err error) {
 	case errors.Is(err, peer.ErrServerDown):
 		writeJSON(w, http.StatusBadGateway, ErrorResponse{Error: err.Error(), Code: ErrCodeServerDown})
 	case errors.As(err, &status) && status.Status >= 400:
+		if status.RetryAfter != "" {
+			w.Header().Set("Retry-After", status.RetryAfter)
+		}
 		if json.Valid(status.Body) {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(status.Status)
@@ -191,7 +216,9 @@ func writePeerError(w http.ResponseWriter, err error) {
 const peerCallTimeout = 30 * time.Second
 
 // callPeer sends req to the named peer. The peer's own non-2xx answer is a
-// *target.PeerError; no answer is target.ErrPeerDown.
+// *target.PeerError (except 401, which maps to target.ErrPeerAuthFailed so a
+// hub client never treats a revoked peer session as its own logout); a pin
+// mismatch is target.ErrPeerCertChanged; no answer is target.ErrPeerDown.
 func callPeer(ctx context.Context, reg *peer.Registry, server string, req target.PeerRequest) (*target.PeerResponse, error) {
 	if _, ok := ctx.Deadline(); !ok {
 		var cancel context.CancelFunc
@@ -200,10 +227,16 @@ func callPeer(ctx context.Context, reg *peer.Registry, server string, req target
 	}
 	rep, err := reg.Call(ctx, server, req.Method, req.Path, req.Header, req.Body)
 	if err != nil {
+		if errors.Is(err, peer.ErrCertChanged) {
+			return nil, fmt.Errorf("%w: %w", target.ErrPeerCertChanged, err)
+		}
 		if errors.Is(err, peer.ErrServerDown) {
-			return nil, fmt.Errorf("%w: %v", target.ErrPeerDown, err)
+			return nil, fmt.Errorf("%w: %w", target.ErrPeerDown, err)
 		}
 		return nil, err
+	}
+	if rep.Status == http.StatusUnauthorized {
+		return nil, fmt.Errorf("%w: peer %s rejected credentials (session may have been revoked)", target.ErrPeerAuthFailed, server)
 	}
 	if rep.Status/100 != 2 {
 		return nil, &target.PeerError{Status: rep.Status, Body: rep.Body, RetryAfter: rep.RetryAfter, ContentType: rep.ContentType}
@@ -211,13 +244,45 @@ func callPeer(ctx context.Context, reg *peer.Registry, server string, req target
 	return &target.PeerResponse{Status: rep.Status, Body: rep.Body, ContentType: rep.ContentType}, nil
 }
 
+// writeInspectError answers a failed tree read, for every handler that reads
+// one. The device answered in both special cases: another automation client
+// holding it is the caller's to fix (409), and no app in front yet passes on
+// its own (503, retry in 2s). Anything else is the device failing (502).
+func writeInspectError(w http.ResponseWriter, err error) {
+	if writeOwnerError(w, err) {
+		return
+	}
+	status := http.StatusBadGateway
+	switch {
+	case errors.Is(err, target.ErrUIAutomationBusy):
+		status = http.StatusConflict
+	case errors.Is(err, target.ErrNoFrontmostApp):
+		status = http.StatusServiceUnavailable
+		w.Header().Set("Retry-After", "2")
+	}
+	writeJSON(w, status, ErrorResponse{Error: err.Error()})
+}
+
 // writeOwnerError answers a call to a peer target's owner that failed, and
 // reports whether it did. The owner's own refusal goes back verbatim, status
 // and body, so a caller sees its 409 claimedBy or humanHeld unchanged; no
 // answer at all is 502 serverDown. Callers check it before any other error.
 func writeOwnerError(w http.ResponseWriter, err error) bool {
+	if errors.Is(err, target.ErrPeerAuthFailed) {
+		msg := strings.TrimPrefix(err.Error(), target.ErrPeerAuthFailed.Error()+": ")
+		writeJSON(w, http.StatusBadGateway, ErrorResponse{Error: msg, Code: ErrCodePeerAuthFailed})
+		return true
+	}
+	if errors.Is(err, target.ErrPeerCertChanged) || errors.Is(err, peer.ErrCertChanged) {
+		writeJSON(w, http.StatusBadGateway, ErrorResponse{Error: err.Error(), Code: ErrCodeCertChanged})
+		return true
+	}
 	var pe *target.PeerError
 	if errors.As(err, &pe) {
+		if pe.Status == http.StatusUnauthorized {
+			writeJSON(w, http.StatusBadGateway, ErrorResponse{Error: "peer rejected credentials (session may have been revoked)", Code: ErrCodePeerAuthFailed})
+			return true
+		}
 		ct := pe.ContentType
 		if ct == "" {
 			ct = "application/json"
@@ -230,9 +295,104 @@ func writeOwnerError(w http.ResponseWriter, err error) bool {
 		_, _ = w.Write(pe.Body)
 		return true
 	}
-	if errors.Is(err, target.ErrPeerDown) {
+	if errors.Is(err, target.ErrPeerDown) || errors.Is(err, peer.ErrServerDown) {
 		writeJSON(w, http.StatusBadGateway, ErrorResponse{Error: err.Error(), Code: ErrCodeServerDown})
 		return true
 	}
 	return false
+}
+
+// peerForwardHeaders builds the X-Loupe-* caller headers for a forwarded HTTP
+// request to a peer. Empty agent/session headers are omitted.
+func peerForwardHeaders(as target.PeerAs) http.Header {
+	h := http.Header{}
+	if as.Viewer != 0 {
+		h.Set(HeaderViewer, strconv.FormatUint(as.Viewer, 10))
+		return h
+	}
+	if as.Agent != "" {
+		h.Set(HeaderAgent, as.Agent)
+	}
+	if as.Session != "" {
+		h.Set(HeaderSession, as.Session)
+	}
+	return h
+}
+
+// peerStream opens a streaming HTTP request to pt's owner via the peer
+// registry, mapping transport and pin errors to target.ErrPeer*.
+func (s *Server) peerStream(ctx context.Context, pt *target.PeerTarget, method, path string, header http.Header, body io.Reader, contentLength int64) (*http.Response, error) {
+	if s.peers == nil {
+		return nil, fmt.Errorf("%w: this server cannot reach %s", target.ErrPeerDown, pt.Server())
+	}
+	resp, err := s.peers.DoStream(ctx, pt.Server(), method, path, header, body, contentLength)
+	if err != nil {
+		if errors.Is(err, peer.ErrCertChanged) {
+			return nil, fmt.Errorf("%w: %w", target.ErrPeerCertChanged, err)
+		}
+		if errors.Is(err, peer.ErrServerDown) {
+			return nil, fmt.Errorf("%w: %w", target.ErrPeerDown, err)
+		}
+		return nil, err
+	}
+	return resp, nil
+}
+
+// writePeerStreamError writes a non-2xx streaming response from a peer's owner.
+// Owner 401 maps to 502 peerAuthFailed so hub clients are never logged out;
+// every other status passes through verbatim with owner IDs rewritten.
+func writePeerStreamError(w http.ResponseWriter, pt *target.PeerTarget, resp *http.Response) {
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	_ = resp.Body.Close()
+	if resp.StatusCode == http.StatusUnauthorized {
+		writeJSON(w, http.StatusBadGateway, ErrorResponse{
+			Error: fmt.Sprintf("peer %s rejected credentials (session may have been revoked)", pt.Server()),
+			Code:  ErrCodePeerAuthFailed,
+		})
+		return
+	}
+	ct := resp.Header.Get("Content-Type")
+	if ct == "" {
+		ct = "application/json"
+	}
+	w.Header().Set("Content-Type", ct)
+	if ra := resp.Header.Get("Retry-After"); ra != "" {
+		w.Header().Set("Retry-After", ra)
+	}
+	w.WriteHeader(resp.StatusCode)
+	_, _ = w.Write(pt.HubID(body))
+}
+
+// rewritePeerObjectID rewrites top-level "target" or "id" fields matching
+// pt.OwnerID() in a JSON object response to pt.ID(), setting "server" when
+// "id" matched (for TargetInfo responses). Anything else passes through.
+func rewritePeerObjectID(pt *target.PeerTarget, body []byte) []byte {
+	var m map[string]json.RawMessage
+	if json.Unmarshal(body, &m) != nil {
+		return body
+	}
+	changed := false
+	if raw, ok := m["target"]; ok {
+		var v string
+		if json.Unmarshal(raw, &v) == nil && v == pt.OwnerID() {
+			m["target"], _ = json.Marshal(pt.ID())
+			changed = true
+		}
+	}
+	if raw, ok := m["id"]; ok {
+		var v string
+		if json.Unmarshal(raw, &v) == nil && v == pt.OwnerID() {
+			m["id"], _ = json.Marshal(pt.ID())
+			m["server"], _ = json.Marshal(pt.Server())
+			changed = true
+		}
+	}
+	if !changed {
+		return body
+	}
+	out, err := json.Marshal(m)
+	if err != nil {
+		return body
+	}
+	return out
 }

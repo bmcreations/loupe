@@ -269,6 +269,27 @@ func TestWriteCloudErrorSanitizes(t *testing.T) {
 	}
 }
 
+func TestSharedTargetsExcludeOtherCloudPlaceholders(t *testing.T) {
+	f := newShareFixture(t)
+	reg := cloud.NewRegistry()
+	reg.Register(&stubCloudProvider{
+		meta: cloud.ProviderMeta{ID: "demo"},
+		decorations: []cloud.TargetDecoration{
+			{MatchTargetID: "dev", Info: cloud.Info{Provider: "demo", Key: "active"}},
+			{Placeholder: &cloud.PlaceholderRow{ID: "pending", State: cloud.StateStarting},
+				Info: cloud.Info{Provider: "demo", Key: "pending"}},
+		},
+	})
+	f.s.SetCloudRegistry(reg)
+	sh := f.create(t, `{"target":"dev","agent":true}`)
+	for _, path := range []string{"/api/targets", "/api/targets?local=1"} {
+		rows := decode[[]TargetInfo](t, pdo(f.h, call{method: http.MethodGet, path: path, auth: "Bearer " + sh.AgentToken}))
+		if len(rows) != 1 || rows[0].ID != "dev" || rows[0].Cloud == nil || rows[0].Cloud.Provider != "demo" {
+			t.Errorf("shared %s = %+v, want only dev with its cloud provider", path, rows)
+		}
+	}
+}
+
 func TestCloudRegistryAutoRegistersFirebaseAndRevyl(t *testing.T) {
 	mgr := NewManager(target.DefaultOptions())
 	s := NewServer(mgr, fstest.MapFS{}, nil)

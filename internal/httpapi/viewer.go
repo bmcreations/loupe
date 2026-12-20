@@ -7,6 +7,7 @@ import (
 	"math"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/bmcreations/loupe/internal/session"
@@ -474,7 +475,21 @@ func (s *Server) serveViewer(targetID string, sess *session.Session, conn Conn) 
 
 // serveViewerWith is serveViewer for a client that said what it decodes.
 func (s *Server) serveViewerWith(targetID string, sess *session.Session, conn Conn, opts session.ViewerOptions) {
+	s.serveViewerEnd(targetID, sess, conn, opts, nil)
+}
+
+// serveViewerEnd is serveViewerWith with a share's scope (share.go), nil for
+// an unscoped viewer. A scoped viewer ends when its share does, sends only
+// what its permission allows, and is sent no clipboard, gesture log or
+// overlay.
+func (s *Server) serveViewerEnd(targetID string, sess *session.Session, conn Conn, opts session.ViewerOptions, vs *viewerScope) {
 	viewerID, out := sess.AddViewerWith(opts)
+	// ended stays nil, and its select case idle, for an unscoped viewer.
+	var ended <-chan string
+	if vs != nil {
+		vs.conn.viewer.Store(viewerID)
+		ended = vs.conn.ended
+	}
 	defer s.awake.Hold()()
 	defer func() {
 		sess.RemoveViewer(viewerID)
@@ -637,6 +652,9 @@ func (s *Server) serveViewerWith(targetID string, sess *session.Session, conn Co
 				// transport's video path, which may strip framing that only
 				// applies to frames.
 				if msg.Control {
+					if vs != nil && !vs.admitsOut(msg.Data) {
+						continue
+					}
 					if err := conn.SendControl(msg.Data); err != nil {
 						stopErr = err
 						return
@@ -740,6 +758,24 @@ func (s *Server) serveViewerWith(targetID string, sess *session.Session, conn Co
 					return
 				}
 
+			case reason := <-ended:
+				// The share was revoked or reached its deadline. Say so and
+				// close; the client must not reconnect. shareConn.end closes
+				// the connection outright shareEndGrace later, should this
+				// write hang on a client that stopped reading.
+				if d, ok := conn.(interface{ SetEndDeadline(time.Time) }); ok {
+					d.SetEndDeadline(time.Now().Add(endFlushTimeout))
+				}
+				_ = conn.SendControl(session.EndedMessage(reason))
+				if c, ok := conn.(interface {
+					CloseWithReason(code uint32, msg string)
+				}); ok {
+					c.CloseWithReason(wtEnded, reason)
+				}
+				s.trace.Record(map[string]any{"kind": "share", "op": "stream-ended", "target": targetID,
+					"viewer": viewerID, "share": vs.conn.share, "reason": reason, "transport": conn.Name()})
+				return
+
 			case <-sess.Done():
 				// select picks at random among ready cases, so a control
 				// message queued just before the close (Session.End's
@@ -768,6 +804,9 @@ func (s *Server) serveViewerWith(targetID string, sess *session.Session, conn Co
 							return
 						}
 						if msg.Control {
+							if vs != nil && !vs.admitsOut(msg.Data) {
+								continue
+							}
 							if err := conn.SendControl(msg.Data); err != nil {
 								stopErr = err
 								return
@@ -788,7 +827,16 @@ func (s *Server) serveViewerWith(targetID string, sess *session.Session, conn Co
 	// pacer has no other rtt to steer on: at 12:08:28 on 4 November a tap
 	// on bmc-iphone read as a 406ms rtt from a viewer on the same Mac, the
 	// pacer shed, and the viewer waited two seconds for a keyframe.
+	var dropped atomic.Int64
 	input := newInputQueue(func(payload []byte) {
+		// A share's input is checked again right before it reaches the
+		// device: a touch queued behind a slow one is dropped once the
+		// share is revoked or past its deadline, and so is the rest of the
+		// queue close drains.
+		if vs != nil && !vs.live() {
+			dropped.Add(1)
+			return
+		}
 		if err := s.dispatch(conn, sess, viewerID, payload); err != nil {
 			fmt.Printf("[%s %s] dispatch: %v\n", conn.Name(), targetID, err)
 		}
@@ -803,6 +851,11 @@ func (s *Server) serveViewerWith(targetID string, sess *session.Session, conn Co
 		if len(payload) == 0 {
 			continue
 		}
+		// A share's viewer sends only what its permission allows; a view
+		// share's touches never reach the device.
+		if vs != nil && !vs.admitsIn(payload[0]) {
+			continue
+		}
 		if answeredInline(payload[0]) {
 			if err := s.dispatch(conn, sess, viewerID, payload); err != nil {
 				fmt.Printf("[%s %s] dispatch: %v\n", conn.Name(), targetID, err)
@@ -813,6 +866,10 @@ func (s *Server) serveViewerWith(targetID string, sess *session.Session, conn Co
 	}
 
 	input.close()
+	if n := dropped.Load(); n > 0 {
+		s.trace.Record(map[string]any{"kind": "share", "op": "input-dropped", "target": targetID,
+			"viewer": viewerID, "share": vs.conn.share, "messages": n, "transport": conn.Name()})
+	}
 	_ = conn.Close()
 	<-writeDone
 	if rec := stops.record(); rec != nil {

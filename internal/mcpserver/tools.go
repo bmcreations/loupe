@@ -61,6 +61,9 @@ var toolRoutes = []toolRoute{
 	{"push", http.MethodPost, "/api/push"},
 	{"boot", http.MethodPost, "/api/devices/boot"},
 	{"boot_status", http.MethodGet, "/api/devices/boot"},
+	{"preview_start", http.MethodPost, "/api/preview/start"},
+	{"preview", http.MethodPost, "/api/preview"},
+	{"preview_status", http.MethodGet, "/api/preview"},
 	{"apply_preset", http.MethodPost, "/api/presets/apply"},
 	{"claim", http.MethodPost, "/api/claims"},
 	{"release", http.MethodDelete, "/api/claims"},
@@ -75,6 +78,7 @@ var toolRoutes = []toolRoute{
 	{"recordings", http.MethodGet, "/api/record"},
 	{"record_frames", http.MethodGet, "/api/record/"},
 	{"record_delete", http.MethodDelete, "/api/record/"},
+	{"snapshot", http.MethodPost, "/api/snapshots"},
 	{"shutdown", http.MethodPost, "/api/devices/shutdown"},
 	{"clipboard", http.MethodPost, "/api/clipboard"},
 	{"settings", http.MethodPut, "/api/settings"},
@@ -108,11 +112,12 @@ type tapIn struct {
 	Targeted
 	X        *int          `json:"x,omitempty" jsonschema:"device pixels (omit when matching a node)"`
 	Y        *int          `json:"y,omitempty" jsonschema:"device pixels"`
-	Text     string        `json:"text,omitempty" jsonschema:"match node text (falls back to desc if no text matches)"`
-	ID       string        `json:"id,omitempty" jsonschema:"match resource-id or accessibility id (bare Android name matches any package)"`
+	Text     string        `json:"text,omitempty" jsonschema:"match node text; else desc (see textOnly)"`
+	TextOnly bool          `json:"textOnly,omitempty" jsonschema:"text: never fall back to desc"`
+	ID       string        `json:"id,omitempty" jsonschema:"match resource-id or accessibility id (bare Android name: any package)"`
 	Desc     string        `json:"desc,omitempty" jsonschema:"match content description"`
 	Contains bool          `json:"contains,omitempty" jsonschema:"case-insensitive substring match for text/desc"`
-	Index    *int          `json:"index,omitempty" jsonschema:"0-based match index when multiple nodes match"`
+	Index    *int          `json:"index,omitempty" jsonschema:"0-based index when several nodes match"`
 	WaitMs   int           `json:"waitMs,omitempty" jsonschema:"poll up to ms (max 20000) for node"`
 	Expect   *target.Match `json:"expect,omitempty" jsonschema:"with x,y: tap only if point hits this node (409 expectMismatch otherwise; waitMs up to 20000)"`
 }
@@ -120,7 +125,7 @@ type tapIn struct {
 func (in tapIn) request() httpapi.InputRequest {
 	if in.Text != "" || in.ID != "" || in.Desc != "" {
 		return httpapi.InputRequest{Action: "tap", Match: &target.Match{
-			ID: in.ID, Text: in.Text, Desc: in.Desc, Contains: in.Contains, Index: in.Index, WaitMs: in.WaitMs,
+			ID: in.ID, Text: in.Text, TextOnly: in.TextOnly, Desc: in.Desc, Contains: in.Contains, Index: in.Index, WaitMs: in.WaitMs,
 		}}
 	}
 	req := httpapi.InputRequest{Action: "tap", Expect: in.Expect}
@@ -619,7 +624,7 @@ func addTools(s *mcp.Server, c *Client) {
 
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "boot",
-		Description: "Boot an AVD or iOS simulator (returns immediately if up or wait=0; poll boot_status on timeout). Holds claim while booting.",
+		Description: "Boot an AVD or iOS simulator (immediate if up or wait=0; poll boot_status on timeout, then boot again before driving). Honors emulatorSlim/simulatorSlim. Holds claim while booting.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in bootIn) (*mcp.CallToolResult, any, error) {
 		q := url.Values{"target": {in.Target}}
 		if in.Wait != "" {
@@ -632,7 +637,7 @@ func addTools(s *mcp.Server, c *Client) {
 
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "boot_status",
-		Description: "Check AVD boot progress (state, processAlive, adb, boot_completed, log path). No claim.",
+		Description: "Check boot progress of an AVD (state, processAlive, adb, boot_completed, log path) or iOS simulator (state, simState). No claim.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in Targeted) (*mcp.CallToolResult, any, error) {
 		return jsonResult(c.getJSON(ctx, "/api/devices/boot", url.Values{"target": {in.Target}}))
 	})
@@ -683,7 +688,9 @@ func addTools(s *mcp.Server, c *Client) {
 
 	addExtensionTools(s, c)
 	addRecordTools(s, c)
+	addSnapshotTools(s, c)
 	addDeviceTools(s, c)
+	addPreviewTools(s, c)
 	addPullTool(s, c)
 	addListFilesTool(s, c)
 }

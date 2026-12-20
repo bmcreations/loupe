@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -46,7 +47,10 @@ var simLogWindows = []time.Duration{time.Minute, 10 * time.Minute, time.Hour}
 // simLogStart runs `log` inside the simulator. A var so tests can stand in
 // for simctl.
 var simLogStart = func(ctx context.Context, udid string, args []string) (io.ReadCloser, error) {
-	full := append([]string{"simctl", "spawn", udid, "log"}, args...)
+	full, err := simctlArgv(ctx, udid, append([]string{"spawn", udid, "log"}, args...)...)
+	if err != nil {
+		return nil, err
+	}
 	s, err := target.StartStream(ctx, "simctl spawn log "+args[0], func(cmd *exec.Cmd) {
 		// SIGTERM rather than the default SIGKILL, so simctl can pass the
 		// end on to the log process it started inside the simulator.
@@ -84,11 +88,14 @@ func (s *Simulator) Logcat(ctx context.Context, q target.LogcatQuery) (*target.L
 	}
 	out := &target.Logcat{PID: pid, Package: pkg}
 	if q.Follow {
+		// A follow keeps the simulator from freezing until it closes.
+		release := holdSim(s.UDID())
 		r, err := simLogStart(ctx, s.UDID(), simLogArgs(q, pid, 0))
 		if err != nil {
+			release()
 			return nil, err
 		}
-		out.ReadCloser = simLogReader(r, q)
+		out.ReadCloser = &releaseOnClose{ReadCloser: simLogReader(r, q), release: release}
 		return out, nil
 	}
 	b, cut, err := simLogTail(ctx, s.UDID(), q, pid)
@@ -136,7 +143,7 @@ func (s *Simulator) logProcess(ctx context.Context, q target.LogcatQuery) (int, 
 }
 
 func (s *Simulator) launchctlList(ctx context.Context) (string, error) {
-	out, err := exec.CommandContext(ctx, "xcrun", "simctl", "spawn", s.UDID(), "launchctl", "list").Output()
+	out, err := simctlCmd(ctx, s.UDID(), "spawn", s.UDID(), "launchctl", "list").Output()
 	if err != nil {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			// A killed process reports only "signal: killed".
@@ -520,4 +527,17 @@ func parseNDJSON(line []byte) target.LogLine {
 		l.Tags = []string{path.Base(e.SenderImagePath)}
 	}
 	return l
+}
+
+// releaseOnClose runs release once, when the stream closes.
+type releaseOnClose struct {
+	io.ReadCloser
+	once    sync.Once
+	release func()
+}
+
+func (r *releaseOnClose) Close() error {
+	err := r.ReadCloser.Close()
+	r.once.Do(r.release)
+	return err
 }

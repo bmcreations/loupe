@@ -2,7 +2,6 @@ package httpapi
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net/http"
 	"slices"
@@ -111,14 +110,7 @@ func (s *Server) handleScroll(w http.ResponseWriter, r *http.Request, t target.T
 	}
 	fail := func(err error) {
 		s.traceAgent(r, t.ID(), "scroll", err)
-		if writeOwnerError(w, err) {
-			return
-		}
-		status := http.StatusBadGateway
-		if errors.Is(err, target.ErrUIAutomationBusy) {
-			status = http.StatusConflict
-		}
-		writeJSON(w, status, ErrorResponse{Error: err.Error()})
+		writeInspectError(w, err)
 	}
 
 	ui, err := dump()

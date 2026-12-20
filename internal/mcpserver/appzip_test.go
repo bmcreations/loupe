@@ -178,6 +178,7 @@ func TestInstallRefusesAMismatchBeforeUploading(t *testing.T) {
 		{"app and a second path", "sim:X", []string{app, "b.ipa"}, false, "a .app is the whole install; got 2 paths"},
 		{"app on an AVD", "avd:P", []string{app}, false, `target "avd:P" is Android: pass APK(s) or an .aab`},
 		{"ipa on an AVD", "avd:P", []string{"a.ipa"}, false, `target "avd:P" is Android: pass APK(s) or an .aab, not a.ipa`},
+		{"ipa on an apksim simulator", "apksim:pixel", []string{"a.ipa"}, false, `target "apksim:pixel" is Android: pass APK(s) or an .aab, not a.ipa`},
 		{"apk on a simulator", "sim:X", []string{"a.apk"}, false, `target "sim:X" is iOS: pass one .app directory, .ipa or zipped .app, not a.apk`},
 		{"aab on an iPhone", "ios:X", []string{"a.aab"}, false, `target "ios:X" is iOS`},
 		{"apk on a peer's simulator", "mac2/sim:X", []string{"a.apk"}, false, `target "mac2/sim:X" is iOS`},

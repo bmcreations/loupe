@@ -63,7 +63,7 @@ func (s *Simulator) probeState(ctx context.Context) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, simProbeTimeout)
 	defer cancel()
 	udid := s.UDID()
-	out, err := simctl(ctx, "list", "-j", "devices", udid)
+	out, err := simctlListSeam(ctx, "-j", "devices", udid)
 	if err != nil {
 		return "", fmt.Errorf("simctl list: %v", err)
 	}
@@ -99,18 +99,18 @@ func (s *Simulator) probeAndApply(ctx context.Context) (string, uint64) {
 			s.emit(map[string]any{"kind": "simulator", "action": "probe", "target": s.ID(), "error": err.Error(), "tookMs": took})
 			return "", 0
 		}
-		if s.applyState(state, gen, took) {
+		if s.applyState(state, gen, began, took) {
 			return state, gen
 		}
 	}
 	return "", 0
 }
 
-// applyState folds a probed state, read when the listing count was gen, into
+// applyState folds a probed state, read from began when the listing count was gen, into
 // what this target believes, and reports false if a listing has landed since.
 // It writes down, never up: Booted from a probe changes nothing. The check and
 // the write share s.mu with Update, so a probe cannot overwrite a newer listing.
-func (s *Simulator) applyState(state string, gen uint64, tookMs int64) bool {
+func (s *Simulator) applyState(state string, gen uint64, began time.Time, tookMs int64) bool {
 	in := s.input() // before s.mu: the first call reads the UDID under it
 	s.mu.Lock()
 	if s.gen != gen {
@@ -129,11 +129,15 @@ func (s *Simulator) applyState(state string, gen uint64, tookMs int64) bool {
 		s.info.State = "Shutdown"
 	}
 	s.mu.Unlock()
+	s.boot.sawShutdown(state, began)
 	if demote {
 		s.hingeSent.reset()
 		// Async: a swipe in flight holds the helper's lock for seconds, and the
 		// shutdown is already known. A helper started after the demotion is spared.
 		in.closeBefore(stale)
+		// A listing after this one sees no edge, so the thaw starts here.
+		udid := s.UDID()
+		goBG(func() { Forget(context.Background(), udid) })
 		s.emit(map[string]any{
 			"kind": "simulator", "action": "probe", "target": s.ID(),
 			"from": "Booted", "to": state, "tookMs": tookMs,

@@ -42,11 +42,29 @@ func (s SimInfo) Booted() bool { return s.State == "Booted" }
 // been run against an iPhone and nothing else, and a watch or a TV has no
 // touch screen for the rest of the viewer to drive.
 func ListSimulators(ctx context.Context) ([]SimInfo, error) {
-	out, err := exec.CommandContext(ctx, "xcrun", "simctl", "list", "-j", "devices", "available").Output()
+	out, err := simctlList(ctx, "-j", "devices", "available")
 	if err != nil {
-		return nil, fmt.Errorf("simctl list: %w", err)
+		return nil, fmt.Errorf("simctl list: %w%s", err, exitStderr(err))
 	}
 	return parseSimctlList(out)
+}
+
+// exitStderr is ": " and the first line of a failed command's stderr, cut at
+// 200 bytes, or "" when there is none. Output's error alone reads "exit
+// status 1", which says nothing about why.
+func exitStderr(err error) string {
+	var ee *exec.ExitError
+	if !errors.As(err, &ee) {
+		return ""
+	}
+	line, _, _ := strings.Cut(strings.TrimSpace(string(ee.Stderr)), "\n")
+	if line = strings.TrimSpace(line); line == "" {
+		return ""
+	}
+	if len(line) > 200 {
+		line = line[:200]
+	}
+	return ": " + line
 }
 
 func parseSimctlList(raw []byte) ([]SimInfo, error) {
@@ -154,6 +172,17 @@ type Simulator struct {
 	// once do not both run simctl boot.
 	bootMu sync.Mutex
 	booted atomic.Bool
+	// boot tracks a boot this server started, for readers that must not wait
+	// on bootMu (bootstatus.go).
+	boot bootTrack
+	// slimWanted, slimRec and ownBoot are the slim check of a boot whose
+	// wait ran out, and whether this server's simctl boot started it, for
+	// the Boot that waits it out. bootRoot is the launchd_sim that boot
+	// started, 0 if none was found. Guarded by bootMu.
+	slimWanted []string
+	slimRec    map[string]any
+	ownBoot    bool
+	bootRoot   int
 
 	// slim reports, at each boot this target starts, whether the boot should
 	// be slim (simslim.go). trace receives what that boot did. Nil skips both.
@@ -243,10 +272,14 @@ func (s *Simulator) Info() SimInfo {
 
 // Update records a fresh listing, so the drawer's "Boots on open" follows a
 // simulator booted or shut down from Xcode.
-func (s *Simulator) Update(info SimInfo) {
+func (s *Simulator) Update(info SimInfo) { s.UpdateListed(info, time.Now()) }
+
+// UpdateListed is Update for a listing whose simctl call began at listedAt.
+func (s *Simulator) UpdateListed(info SimInfo, listedAt time.Time) {
 	in := s.input() // before s.mu: the first call reads the UDID under it
 	b := info.Booted()
 	s.mu.Lock()
+	prev := s.info.State
 	s.info = info
 	s.gen++
 	// The flag moves with the listing count, so a probe cannot apply between
@@ -257,8 +290,35 @@ func (s *Simulator) Update(info SimInfo) {
 		stale = in.invalidate()
 	}
 	s.mu.Unlock()
+	s.boot.sawShutdown(info.State, listedAt)
 	if was != b {
 		s.bootedChanged(b, in, stale)
+	}
+	s.outsideBootOrShutdown(prev, info.State, was, b, in)
+	if b {
+		runThawed(s.UDID())
+	}
+}
+
+// outsideBootOrShutdown keeps the freeze state right when someone other
+// than this server boots or shuts the simulator down. A boot beside a frozen
+// simulator stalls, so the first sign of one thaws every frozen simulator;
+// the input helper from before the boot cannot drive the new one. Entering
+// and leaving Shutting Down run Forget, to thaw a tree and then drop files.
+// Both run off the listing, which holds the manager's lock.
+func (s *Simulator) outsideBootOrShutdown(prev, state string, was, b bool, in *simInput) {
+	udid := s.UDID()
+	inFlight, _ := s.boot.snapshot()
+	switch {
+	case inFlight:
+	case (state == "Booting" && prev != "Booting") || (!was && b):
+		in.closeBefore(in.invalidate())
+		if AnyFrozen() {
+			goBG(func() { _, _ = ThawAll(context.Background(), "outside-boot") })
+		}
+	case was && !b, (state == "Shutting Down") != (prev == "Shutting Down"),
+		!b && state != "Booting" && Paused(udid): // a thaw that failed, again
+		goBG(func() { Forget(context.Background(), udid) })
 	}
 }
 
@@ -379,12 +439,29 @@ func (s *Simulator) Boot(ctx context.Context) error { return s.ensureBooted(ctx)
 func (s *Simulator) ensureBooted(ctx context.Context) error {
 	s.bootMu.Lock()
 	defer s.bootMu.Unlock()
+	udid := s.UDID()
+	// A frozen simulator is booted: thaw it, and the probe below finds it
+	// up and returns without a boot. The stamp comes first, so a server
+	// freezing during the probe sees the use.
+	defer holdOn(udid)()
+	if err := wake(ctx, udid); err != nil {
+		return err
+	}
 	// The cached flag is up to 5s old, so one probe decides (simstate.go).
 	state := s.liveState(ctx)
+	// A boot this server started and a caller's wait ran out on is not done
+	// because simctl lists it Booted: that comes before bootstatus returns.
+	unfinished := s.boot.unfinished()
 	// Read after the probe: a booted listing that landed during it is newer than
 	// a flag read before, and must not send a healthy simulator down the boot path.
-	if s.booted.Load() && (state == "Booted" || state == "") {
+	if !unfinished && s.booted.Load() && (state == "Booted" || state == "") {
 		return nil
+	}
+	// Everything past here waits on a boot or starts one. A caller that asked
+	// for a running simulator only is refused under bootMu, so a shutdown
+	// between its own check and this lock cannot become a boot.
+	if target.RunningOnly(ctx) {
+		return fmt.Errorf("%s: %w", s.Label(), target.ErrNotRunning)
 	}
 	if state == "Shutting Down" {
 		var err error
@@ -392,32 +469,66 @@ func (s *Simulator) ensureBooted(ctx context.Context) error {
 			return err
 		}
 	}
-	udid := s.UDID()
-	var wanted []string
-	var slimRec map[string]any
-	if state != "Booted" && state != "Booting" {
-		wanted, slimRec = s.prepareSlim()
+	began := time.Now()
+	s.boot.begin()
+	defer s.boot.end()
+	// A boot beside a frozen simulator stalls in CoreSimulator, whoever
+	// froze it, so every frozen simulator thaws first, and no server
+	// freezes one until the boot is up.
+	unboot, err := holdBoots(ctx)
+	if err != nil {
+		return s.bootFailed(ctx, began, fmt.Errorf("boot %s: %w", s.Label(), err))
+	}
+	defer unboot()
+	if _, err := ThawAll(ctx, "boot"); err != nil {
+		return s.bootFailed(ctx, began, fmt.Errorf("boot %s: %w", s.Label(), err))
+	}
+	// A failed probe during an unfinished boot leaves it to bootstatus -b,
+	// which boots it if needed.
+	if state != "Booted" && state != "Booting" && !(unfinished && state == "") {
+		s.slimWanted, s.slimRec = s.prepareSlim()
 		// "Unable to boot device in current state: Booted" is the listing being
 		// stale, not a failure; bootstatus below settles it either way.
-		if out, err := simctl(ctx, "boot", udid); err != nil &&
-			!strings.Contains(string(out), "current state: Booted") {
-			return fmt.Errorf("boot %s: %v: %s", s.Label(), err, strings.TrimSpace(string(out)))
+		out, err := simctlOn(ctx, udid, "boot", udid)
+		if err != nil && !strings.Contains(string(out), "current state: Booted") {
+			return s.bootFailed(ctx, began, fmt.Errorf("boot %s: %v: %s", s.Label(), err, strings.TrimSpace(string(out))))
 		}
+		s.ownBoot, s.bootRoot = err == nil, 0
+		if s.ownBoot {
+			// Read at once, so an outside shutdown and boot later in the wait
+			// or the read back leaves a different root than the one pinned.
+			s.bootRoot = liveRoot(ctx, udid)
+		}
+	} else if !unfinished {
+		s.slimWanted, s.slimRec, s.ownBoot, s.bootRoot = nil, nil, false, 0
 	}
 	// -b boots it if needed and returns once SpringBoard is up, which is
 	// when the framebuffer shows the home screen rather than a boot logo.
-	if out, err := simctl(ctx, "bootstatus", udid, "-b"); err != nil {
-		return fmt.Errorf("wait for %s to boot: %v: %s", s.Label(), err, strings.TrimSpace(string(out)))
+	if out, err := simctlOn(ctx, udid, "bootstatus", udid, "-b"); err != nil {
+		return s.bootFailed(ctx, began, fmt.Errorf("wait for %s to boot: %v: %s", s.Label(), err, strings.TrimSpace(string(out))))
 	}
-	s.bootedHere()
-	if slimRec != nil {
-		if len(wanted) > 0 {
-			n, err := slimHonoured(ctx, udid, wanted)
+	unboot()
+	s.boot.finish()
+	wanted, slimRec, own, pin := s.slimWanted, s.slimRec, s.ownBoot, s.bootRoot
+	s.slimWanted, s.slimRec, s.ownBoot, s.bootRoot = nil, nil, false, 0
+	// Only a boot this server ran, and that came up slim by the read back,
+	// may freeze or idle-stop later; the preference alone proves nothing.
+	slim := false
+	if len(wanted) > 0 {
+		n, err := slimReadback(ctx, udid, wanted)
+		slim = err == nil && n == len(wanted)
+		if slimRec != nil {
 			slimRec["honoured"] = n
 			if err != nil {
 				slimRec["error"] = err.Error()
 			}
 		}
+	}
+	if own {
+		recordBoot(ctx, udid, slim, pin)
+	}
+	s.bootedHere()
+	if slimRec != nil {
 		s.trace(slimRec)
 	}
 	s.reclaimAfterBoot(ctx)

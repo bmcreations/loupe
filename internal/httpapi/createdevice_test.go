@@ -95,6 +95,13 @@ func avdManagerStub(t *testing.T, script string) string {
 
 func devServer(t *testing.T, withAndroid, withIOS bool) *devEnv {
 	t.Helper()
+	return devServerWith(t, withAndroid, withIOS, nil)
+}
+
+// devServerWith is devServer with tweak applied to the config before
+// NewDeviceCreator runs, so a test can change the avdmanager it checks.
+func devServerWith(t *testing.T, withAndroid, withIOS bool, tweak func(*DeviceCreatorConfig)) *devEnv {
+	t.Helper()
 	home := t.TempDir()
 	tools := &fakeTools{home: home}
 	var mu sync.Mutex
@@ -114,6 +121,9 @@ func devServer(t *testing.T, withAndroid, withIOS bool) *devEnv {
 	}
 	if withIOS {
 		cfg.Simcap = "/simcap"
+	}
+	if tweak != nil {
+		tweak(&cfg)
 	}
 	c := NewDeviceCreator(cfg)
 	if c == nil {
@@ -248,7 +258,8 @@ exit 1`)
 	}
 	mgr := NewManager(target.Options{})
 	s := &Server{mgr: mgr}
-	if c := NewDeviceCreator(DeviceCreatorConfig{Manager: mgr, SDK: t.TempDir(), AVDManager: stub, AVDHome: home, RegisterAVDs: register}); c != nil {
+	noJava := func() []string { return nil }
+	if c := NewDeviceCreator(DeviceCreatorConfig{Manager: mgr, SDK: t.TempDir(), AVDManager: stub, AVDHome: home, RegisterAVDs: register, JavaHomes: noJava}); c != nil {
 		s.SetDeviceCreator(c)
 	}
 	avds := testAVDCreator(home, register)
@@ -270,6 +281,36 @@ exit 1`)
 	defer mu.Unlock()
 	if !slices.Contains(registered, "medium_phone") {
 		t.Errorf("registered %v, want medium_phone", registered)
+	}
+}
+
+// launchd starts loupe with no JAVA_HOME and the macOS java stub on PATH, so
+// avdmanager fails with the server's own environment on a Mac whose JDK is
+// Homebrew's, though it runs in Terminal. The stub runs only with that JDK as
+// JAVA_HOME: New device must find it, offer avdmanager's devices rather than
+// the CLI's profiles, and create with it.
+func TestAVDManagerRunsWithAJavaHomeFoundOffTheServersEnv(t *testing.T) {
+	t.Setenv("JAVA_HOME", "")
+	jdk := t.TempDir()
+	e := devServerWith(t, true, false, func(cfg *DeviceCreatorConfig) {
+		cfg.AVDManager = avdManagerStub(t, `[ "$JAVA_HOME" = "`+jdk+`" ] && exit 0
+echo "The operation couldn’t be completed. Unable to locate a Java Runtime." >&2
+exit 1`)
+		cfg.JavaHomes = func() []string { return []string{t.TempDir(), jdk} }
+	})
+	r := decodeOptions(t, e.s)
+	if r.ProfilesFallback || len(r.Platforms) == 0 || r.Platforms[0].ID != "android" {
+		t.Fatalf("profilesFallback = %v, platforms = %+v; want avdmanager's android platform", r.ProfilesFallback, r.Platforms)
+	}
+	if rec := do(e.s, http.MethodPost, "/api/devices", `{"platform":"android","os":"`+img36+`","device":"pixel_9","name":"J"}`); rec.Code != 202 {
+		t.Fatalf("create = %d %s", rec.Code, rec.Body)
+	}
+	waitFor(t, func() bool { return decodeOptions(t, e.s).Job.State == "done" })
+	e.tools.mu.Lock()
+	env := e.tools.envs[0]
+	e.tools.mu.Unlock()
+	if !slices.Contains(env, "JAVA_HOME="+jdk) || !slices.Contains(env, "ANDROID_AVD_HOME="+e.home) {
+		t.Errorf("create env = %v, want JAVA_HOME=%s and ANDROID_AVD_HOME", env, jdk)
 	}
 }
 

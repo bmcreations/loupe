@@ -27,8 +27,9 @@ type fakeSimUI struct {
 func stubSimUI(t *testing.T) *fakeSimUI {
 	t.Helper()
 	f := &fakeSimUI{contentSize: "large", appearance: "light", fail: map[string]int{}}
+	bg.Wait()
 	simctl = f.run
-	t.Cleanup(func() { simctl = defaultSimctl })
+	t.Cleanup(restoreSimctl)
 	return f
 }
 

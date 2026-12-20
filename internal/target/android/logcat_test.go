@@ -39,9 +39,9 @@ func TestParseThreadtime(t *testing.T) {
 		{"--------- beginning of main", nil, ""},
 		{"", nil, ""},
 	} {
-		got := parseThreadtime([]byte(c.line))
+		got := ParseThreadtime([]byte(c.line))
 		if !reflect.DeepEqual(got.Tags, c.tags) || string(got.Message) != c.msg || got.Continues {
-			t.Errorf("parseThreadtime(%q) = %q %q %v; want %q %q", c.line, got.Tags, got.Message, got.Continues, c.tags, c.msg)
+			t.Errorf("ParseThreadtime(%q) = %q %q %v; want %q %q", c.line, got.Tags, got.Message, got.Continues, c.tags, c.msg)
 		}
 	}
 }
@@ -76,7 +76,7 @@ func TestLogcatTagAndTextFilterOnTheHost(t *testing.T) {
 		lc.Close()
 		var msgs []string
 		for _, l := range strings.Split(strings.TrimSpace(string(body)), "\n") {
-			msgs = append(msgs, string(parseThreadtime([]byte(l)).Message))
+			msgs = append(msgs, string(ParseThreadtime([]byte(l)).Message))
 		}
 		if got := strings.Join(msgs, "|"); got != c.want {
 			t.Errorf("%+v: kept %q; want %q", c.q, got, c.want)

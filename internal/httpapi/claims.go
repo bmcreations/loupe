@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,11 +13,13 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"sort"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/bmcreations/loupe/internal/target"
+	"github.com/bmcreations/loupe/internal/target/ios"
 )
 
 // Claims and hands-off keep agents off each other's devices, and all of them
@@ -54,6 +57,10 @@ const claimLease = 10 * time.Minute
 // build or on a person still hears about it, and it is bounded so a holder
 // that never comes back leaves nothing behind.
 const claimLapsedFor = time.Hour
+
+// claimDropTTL is how long a deleted target's marker stays in claims.json so
+// waiters polling on other servers end with 404 instead of claiming it.
+const claimDropTTL = time.Minute
 
 // drivingShown matches the arbiter's agentShown: a target reads as driven for
 // this long after an agent's input went through.
@@ -100,6 +107,18 @@ type ClaimInfo struct {
 	// (POST /api/claims?wait=), first in line first. A claim taken through
 	// another server lists only the waiters on that one.
 	Waiters []WaitingInfo `json:"waiters,omitempty"`
+	// grant is the grant or renewal this info answers, set by take and by a
+	// wait's grant; see claimBook.rollback.
+	grant claimGrant
+}
+
+// claimGrant is one grant or renewal of a claim through this server. gen is
+// the claim's gen when it was made, so a later renewal on any server tells
+// it apart. fresh is set when it made the claim rather than renewing one.
+type claimGrant struct {
+	fresh bool
+	since time.Time
+	gen   uint64
 }
 
 // WaitingInfo is an agent refused because a person holds the target, from
@@ -151,7 +170,62 @@ type claim struct {
 	holdUntil time.Time
 	// via is the server the claim was last taken through; see savedClaim.Via.
 	via string
+	// gen changes, from claimBook.grants, each time the claim is granted or
+	// renewed: through this server, or through another as the file shows. A
+	// rollback ends the claim only while gen is still the one it granted.
+	gen uint64
 }
+
+// stopReserveWork is the longest a shutdown or delete runs once its sessions
+// have ended: deviceLifeTimeout, then the claims-lock wait of a delete's drop
+// (claimLockWait at its default).
+const stopReserveWork = deviceLifeTimeout + 5*time.Second
+
+// stopReserveTTL bounds a stop reservation: stopReserveWork, and slack for
+// ending the sessions before the timeout starts. Ending them has no bound of
+// its own, so deviceLife renews the reservation once they have ended
+// (stopHold.renew). A server that dies mid-stop holds the target no longer
+// than this past the reservation's last renewal.
+const stopReserveTTL = stopReserveWork + 10*time.Second
+
+// A stop reservation refused, for reserveStop and take, or lost before its
+// stop's work began, for stopHold.renew.
+var (
+	errTargetStopping = errors.New("target is being shut down or deleted")
+	errTargetClaimed  = errors.New("target is claimed")
+	errStopLost       = errors.New("stop reservation ran out before the stop began")
+)
+
+// stopRes is a stop reservation in memory; see savedStop.
+type stopRes struct {
+	until time.Time
+	// savedUntil is the until last written to or read from the file.
+	savedUntil time.Time
+	token      string
+	via        string
+	pid        int
+	// own is set on the reservations this book made. Only its own release or
+	// expiry removes one, and a file's contents never add or drop it, so a
+	// release that could not write the file is not read back from it, and a
+	// server that rewrote the file without stops does not end it.
+	own bool
+}
+
+// stopReserveOpts is who is stopping a target, for reserveStop.
+type stopReserveOpts struct {
+	// wait is how long to wait for another server's lock on the claims file.
+	wait time.Duration
+	// allowClaimed lets the stop through a claim: a person at a viewer or
+	// the picker may stop a target an agent holds.
+	allowClaimed bool
+	// callerKey is the agent stopping it (callerKey), whose own claim does
+	// not refuse it. Empty for an automatic stop, which any claim refuses.
+	callerKey string
+}
+
+// stopOpts is the reservation an automatic stop takes: any claim refuses it,
+// and it does not wait for the lock, since the next pass tries again.
+var stopOpts = stopReserveOpts{}
 
 // key is who holds the claim: the session when one was named, else the agent.
 func (c *claim) key() string { return callerKey(c.agent, c.session) }
@@ -227,6 +301,8 @@ const (
 	waitClosing  = "closing"  // the server is shutting down
 	waitTimeout  = "timeout"
 	waitHungUp   = "hungUp"
+	// waitShareEnded: the share the waiting session belongs to ended.
+	waitShareEnded = "shareEnded"
 )
 
 // lapseKey is a target and the callerKey that held it.
@@ -242,7 +318,9 @@ type refusalNote struct {
 // only while something streams, and an agent driving a device nobody is
 // watching is exactly the case this has to cover.
 type claimBook struct {
-	mu       sync.Mutex
+	mu sync.Mutex
+	// grants numbers the claims' gens. Guarded by mu.
+	grants   uint64
 	now      func() time.Time
 	record   func(map[string]any)
 	claims   map[string]*claim
@@ -254,6 +332,21 @@ type claimBook struct {
 	// holder claims it again or claimLapsedFor passes. Guarded by mu with
 	// claims.
 	lapsed map[lapseKey]time.Time
+	// dropped remembers when a target was deleted, for claimDropTTL, so
+	// waiters queued on other servers end with 404 instead of claiming it.
+	// Guarded by mu with claims.
+	dropped map[string]time.Time
+	// stopping holds the targets a server on this machine is shutting down,
+	// deleting or stopping on its own, by target. While one lasts no claim is
+	// granted on the target, except the holder's renewal. Guarded by mu with
+	// claims, and kept in the claims files like them.
+	stopping map[string]*stopRes
+	// pid is this process's, which a reservation records so another server
+	// can tell when the one that made it has died.
+	pid int
+	// pidAlive reports whether a process is still running. A field so tests
+	// can stand in a dead server.
+	pidAlive func(pid int) bool
 	// path is the hands-off file. Empty keeps it in memory only. It is apart
 	// from the claims files so it says only what the person marked, and
 	// nothing an agent did.
@@ -284,6 +377,10 @@ type claimBook struct {
 	// through this server does not call it. It must not block or call back
 	// into the book.
 	ended func(id string)
+	// barred holds the sessions whose share has ended. They are granted no
+	// claim and wait in no line, so a request that passed authentication
+	// before the end cannot take a claim after its share's were released.
+	barred map[string]bool
 }
 
 func newClaimBook(record func(map[string]any)) *claimBook {
@@ -297,6 +394,11 @@ func newClaimBook(record func(map[string]any)) *claimBook {
 		refused:  map[string]refusalNote{},
 		queues:   map[string][]*queued{},
 		freed:    map[string]string{},
+		stopping: map[string]*stopRes{},
+		dropped:  map[string]time.Time{},
+		pid:      os.Getpid(),
+		pidAlive: pidAlive,
+		barred:   map[string]bool{},
 	}
 }
 
@@ -422,7 +524,8 @@ func (b *claimBook) fold(f *claimFile, d claimData) {
 		}
 		c.agent, c.link, c.saved, c.holdUntil, c.via = sc.Agent, sc.Link, sc.Seen, sc.HoldUntil, sc.Via
 		if sc.Seen.After(c.seen) {
-			c.seen = sc.Seen
+			// The holder renewed it through another server.
+			c.seen, c.gen = sc.Seen, b.nextGrant()
 		}
 	}
 	for id := range b.claims {
@@ -449,6 +552,61 @@ func (b *claimBook) fold(f *claimFile, d claimData) {
 		}
 		b.lapsed[lapseKey{l.Target, key}] = l.At
 	}
+	// Other servers' reservations are what the file says. This book's own
+	// stay as memory has them while they last: an entry with its address and
+	// pid is one it made, and released if memory no longer has it. One of its
+	// own that ran out gives way to the file's: another server may have
+	// reserved the target since, and this book's late release or expiry
+	// must not write that reservation out of the file.
+	for id, s := range b.stopping {
+		if !s.own && b.fileFor(id) == f {
+			delete(b.stopping, id)
+		}
+	}
+	for _, ss := range d.Stops {
+		if ss.Target == "" || b.fileFor(ss.Target) != f || (ss.Via == b.self && ss.PID == b.pid) {
+			continue
+		}
+		if cur := b.stopping[ss.Target]; cur != nil && cur.own && b.stopLive(cur, now) {
+			continue
+		}
+		s := &stopRes{until: ss.Until, savedUntil: ss.Until, token: ss.Token, via: ss.Via, pid: ss.PID}
+		if b.stopLive(s, now) {
+			b.stopping[ss.Target] = s
+		}
+	}
+	for id, at := range b.dropped {
+		if b.fileFor(id) == f && now.Sub(at) >= claimDropTTL {
+			delete(b.dropped, id)
+		}
+	}
+	for _, sd := range d.Dropped {
+		if sd.Target == "" || b.fileFor(sd.Target) != f || now.Sub(sd.At) >= claimDropTTL {
+			continue
+		}
+		if b.dropped == nil {
+			b.dropped = map[string]time.Time{}
+		}
+		if sd.At.After(b.dropped[sd.Target]) {
+			b.dropped[sd.Target] = sd.At
+			b.endWaitsBefore(sd.Target, sd.At, waitDropped)
+		}
+	}
+}
+
+// stopLive reports whether a reservation still holds: before its until, and
+// made by a process still running. Called with mu held.
+func (b *claimBook) stopLive(s *stopRes, now time.Time) bool {
+	if s == nil || !now.Before(s.until) {
+		return false
+	}
+	return s.own || b.pidAlive == nil || b.pidAlive(s.pid)
+}
+
+// stoppingNow reports whether id has a live stop reservation. Called with mu
+// held.
+func (b *claimBook) stoppingNow(id string) bool {
+	return b.stopLive(b.stopping[id], b.now())
 }
 
 // sync folds in whatever another server changed in the files since this one
@@ -557,6 +715,18 @@ func (b *claimBook) expire() bool {
 		}
 		dropped = true
 	}
+	// A reservation past its until, or left by a server that died, ends here
+	// and is written out of the file.
+	for id, s := range b.stopping {
+		if b.stopLive(s, now) {
+			continue
+		}
+		delete(b.stopping, id)
+		b.trace(map[string]any{"action": "stopReserveExpired", "target": id, "via": s.via, "pid": s.pid, "own": s.own})
+		if b.fileFor(id) != nil {
+			dropped = true
+		}
+	}
 	return dropped
 }
 
@@ -581,8 +751,20 @@ func (b *claimBook) write() {
 				d.Lapsed = append(d.Lapsed, savedLapse{Target: k.target, Agent: agent, Session: session, At: at})
 			}
 		}
+		for id, s := range b.stopping {
+			if b.fileFor(id) == f && b.stopLive(s, now) {
+				d.Stops = append(d.Stops, savedStop{Target: id, Until: s.until, Token: s.token, Via: s.via, PID: s.pid})
+			}
+		}
+		for id, at := range b.dropped {
+			if b.fileFor(id) == f && now.Sub(at) < claimDropTTL {
+				d.Dropped = append(d.Dropped, savedDrop{Target: id, At: at})
+			}
+		}
 		slices.SortFunc(d.Claims, func(a, b savedClaim) int { return strings.Compare(a.Target, b.Target) })
 		slices.SortFunc(d.Lapsed, func(a, b savedLapse) int { return a.At.Compare(b.At) })
+		slices.SortFunc(d.Stops, func(a, b savedStop) int { return strings.Compare(a.Target, b.Target) })
+		slices.SortFunc(d.Dropped, func(a, b savedDrop) int { return strings.Compare(a.Target, b.Target) })
 		if err := f.write(d); err != nil {
 			b.trace(map[string]any{"action": "claimSaveFailed", "error": err.Error()})
 			continue
@@ -590,6 +772,11 @@ func (b *claimBook) write() {
 		for id, c := range b.claims {
 			if b.fileFor(id) == f {
 				c.saved = c.seen
+			}
+		}
+		for id, s := range b.stopping {
+			if b.fileFor(id) == f && b.stopLive(s, now) {
+				s.savedUntil = s.until
 			}
 		}
 	}
@@ -719,27 +906,42 @@ func (b *claimBook) trace(rec map[string]any) {
 // take claims id for the caller, or renews the caller's own claim and
 // replaces its link. It fails with the holder when someone else holds it, and
 // with errClaimLockBusy, granting nothing, when another server holds the lock
-// past claimLockWait.
+// past claimLockWait, and with errSessionEnded for a barred session. While a
+// server stops the target (reserveStop) it fails with errTargetStopping,
+// granting nothing; the holder's renewal still passes.
 func (b *claimBook) take(id, agent, session, link string) (got, holder *ClaimInfo, err error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.barred[session] {
+		return nil, nil, errSessionEnded
+	}
 	key := callerKey(agent, session)
+	stopping := false
 	err = b.update(claimLockWait, func() bool {
 		now := b.now()
-		if c := b.claims[id]; c != nil {
+		c := b.claims[id]
+		// The stop read the claims when it reserved the target, under this
+		// same lock, so a claim written now would stand on a target about to
+		// be stopped.
+		if b.stoppingNow(id) && (c == nil || c.key() != key) {
+			stopping = true
+			return false
+		}
+		if c != nil {
 			if c.key() != key {
 				holder = b.info(id, c)
 				return false
 			}
 			changed := c.agent != agent || (link != "" && link != c.link) || c.via != b.self
-			c.agent, c.seen, c.via = agent, now, b.self
+			c.agent, c.seen, c.via, c.gen = agent, now, b.self, b.nextGrant()
 			if link != "" {
 				c.link = link
 			}
 			got = b.info(id, c)
+			got.grant = claimGrant{since: c.since, gen: c.gen}
 			return changed || now.Sub(c.saved) >= claimSaveEvery
 		}
-		c := &claim{agent: agent, session: session, link: link, since: now, seen: now, via: b.self}
+		c = &claim{agent: agent, session: session, link: link, since: now, seen: now, via: b.self, gen: b.nextGrant()}
 		b.claims[id] = c
 		delete(b.lapsed, lapseKey{id, key})
 		// A caller whose wait ran out takes its place in line with it.
@@ -749,8 +951,12 @@ func (b *claimBook) take(id, agent, session, link string) (got, holder *ClaimInf
 		}
 		b.trace(map[string]any{"action": "claim", "target": id, "agent": agent, "session": session})
 		got = b.info(id, c)
+		got.grant = claimGrant{fresh: true, since: c.since, gen: c.gen}
 		return true
 	})
+	if err == nil && stopping {
+		err = errTargetStopping
+	}
 	return got, holder, err
 }
 
@@ -788,12 +994,254 @@ func (b *claimBook) release(id, agent, session string, force bool) (holder *Clai
 	return holder, gone, released, err
 }
 
+// rollback ends the claim got made, after the thaw behind it failed. It
+// ends it only while it is still that grant: got's holder and since, last
+// taken through this server, with no renewal and no hold since on any
+// server. A renewal in between was answered 200 and drives on the claim, so
+// the claim stays. A renewal (got.grant.fresh unset) ends nothing. It reports
+// whether the claim ended, and fails with errClaimLockBusy, ending nothing,
+// as release does.
+func (b *claimBook) rollback(id string, got *ClaimInfo) (ended bool, err error) {
+	g := got.grant
+	if !g.fresh {
+		return false, nil
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	key := callerKey(got.Agent, got.Session)
+	err = b.update(claimLockWait, func() bool {
+		c := b.claims[id]
+		if c == nil || c.key() != key || !c.since.Equal(g.since) || c.via != b.self || c.gen != g.gen ||
+			c.holds > 0 || b.now().Before(c.holdUntil) {
+			return false
+		}
+		delete(b.claims, id)
+		if d, ok := b.driving[id]; ok && d.agent == cmpOr(c.agent, "agent") {
+			delete(b.driving, id)
+		}
+		b.freed[id] = "release"
+		b.trace(map[string]any{"action": "claimRollback", "target": id, "agent": c.agent, "session": c.session})
+		ended = true
+		return true
+	})
+	return ended, err
+}
+
+// nextGrant returns a new claim gen. Called with mu held.
+func (b *claimBook) nextGrant() uint64 {
+	b.grants++
+	return b.grants
+}
+
+// reserveStop marks id as being stopped in the claims file, so no server on
+// the machine grants a claim on it until the returned release runs. It reads
+// the claims under the same lock take writes them under, so a claim and a
+// stop cannot both go through. It fails with errTargetStopping when another
+// stop holds id, with errTargetClaimed when a claim opts does not let
+// through holds it, and with errClaimLockBusy when another server holds the
+// lock past opts.wait. release is safe to call more than once; when it cannot
+// take the lock, the reservation ends in memory here and at its until on
+// other servers.
+func (b *claimBook) reserveStop(id string, opts stopReserveOpts) (release func(), err error) {
+	h, err := b.holdStop(id, opts)
+	if err != nil {
+		return func() {}, err
+	}
+	return h.release, nil
+}
+
+// stopHold is a stop reservation reserveStop or holdStop took.
+type stopHold struct {
+	b     *claimBook
+	id    string
+	token string
+	once  sync.Once
+}
+
+// holdStop is reserveStop, for a stop that may need to renew its
+// reservation before its work starts.
+func (b *claimBook) holdStop(id string, opts stopReserveOpts) (*stopHold, error) {
+	if b == nil {
+		return &stopHold{}, nil
+	}
+	token := newStopToken()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var refused error
+	err := b.update(opts.wait, func() bool {
+		if b.stoppingNow(id) {
+			refused = errTargetStopping
+			return false
+		}
+		if c := b.claims[id]; c != nil && !opts.allowClaimed && c.key() != opts.callerKey {
+			refused = errTargetClaimed
+			return false
+		}
+		b.stopping[id] = &stopRes{until: b.now().Add(stopReserveTTL), token: token, via: b.self, pid: b.pid, own: true}
+		return b.fileFor(id) != nil
+	})
+	if err == nil {
+		err = refused
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &stopHold{b: b, id: id, token: token}, nil
+}
+
+// release ends the reservation; see reserveStop.
+func (h *stopHold) release() {
+	h.once.Do(func() {
+		if h.b != nil {
+			h.b.unreserveStop(h.id, h.token)
+		}
+	})
+}
+
+// renew moves the reservation's until a full stopReserveTTL past now, for a
+// stop about to start work that could outlast what is left of it. It fails
+// with errStopLost when the reservation has already run out or been
+// released: a server may have claimed or stopped the target since, so the
+// stop must not go on. It fails with errClaimLockBusy when another server
+// holds the lock past claimLockWait, unless what is left still covers
+// stopReserveWork.
+func (h *stopHold) renew() error {
+	b := h.b
+	if b == nil {
+		return nil
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	mine := func() *stopRes {
+		if s := b.stopping[h.id]; s != nil && s.own && s.token == h.token && b.stopLive(s, b.now()) {
+			return s
+		}
+		return nil
+	}
+	lost := false
+	var prevUntil time.Time
+	err := b.update(claimLockWait, func() bool {
+		s := mine()
+		if s == nil {
+			lost = true
+			return false
+		}
+		prevUntil = s.until
+		s.until = b.now().Add(stopReserveTTL)
+		return b.fileFor(h.id) != nil
+	})
+	if errors.Is(err, errClaimLockBusy) {
+		if s := mine(); s != nil && s.savedUntil.Sub(b.now()) >= stopReserveWork {
+			return nil
+		}
+		return err
+	}
+	if err != nil {
+		return err
+	}
+	if lost {
+		return errStopLost
+	}
+	// If the reservation is backed by a shared file and was previously
+	// persisted there, a failed write during renewal leaves other servers
+	// seeing the older savedUntil. Fail closed when that cannot cover the
+	// stop's work, and restore memory's until so it does not outrun disk.
+	if b.fileFor(h.id) != nil {
+		if s := mine(); s != nil && !s.savedUntil.IsZero() && s.savedUntil.Sub(b.now()) < stopReserveWork {
+			s.until = prevUntil
+			return errStopLost
+		}
+	}
+	return nil
+}
+
+// unreserveStop ends the reservation token names on id, and hands the target
+// to the first waiter in line. A later reservation on id is left alone.
+func (b *claimBook) unreserveStop(id, token string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	mine := func() bool {
+		if s := b.stopping[id]; s != nil && s.own && s.token == token {
+			delete(b.stopping, id)
+			return true
+		}
+		return false
+	}
+	if err := b.update(claimLockWait, mine); err != nil {
+		// The file keeps the entry until its until; this server's next write
+		// drops it, since fold never reads back one of its own.
+		mine()
+	}
+}
+
+// newStopToken is a token no other reservation shares.
+func newStopToken() string { return rand.Text() }
+
+// isStopping reports whether a server on this machine is stopping id.
+func (b *claimBook) isStopping(id string) bool {
+	if b == nil {
+		return false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.view()
+	return b.stoppingNow(id)
+}
+
 // has reports whether id has a live claim.
 func (b *claimBook) has(id string) bool {
 	if b == nil {
 		return false
 	}
 	return b.held(id)
+}
+
+// heldBySession lists the targets whose claim session holds, so a share's
+// claims can be released when it ends.
+func (b *claimBook) heldBySession(session string) []string {
+	if b == nil || session == "" {
+		return nil
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.view()
+	var ids []string
+	for id, c := range b.claims {
+		if c.session == session {
+			ids = append(ids, id)
+		}
+	}
+	sort.Strings(ids)
+	return ids
+}
+
+// sessionsHereWithPrefix lists the distinct sessions starting with prefix
+// that hold a claim taken through this server, so a restart can release the
+// claims of shares that ended while it was down. A claim another server took
+// through the shared file is left to that server.
+func (b *claimBook) sessionsHereWithPrefix(prefix string) []string {
+	if b == nil || prefix == "" {
+		return nil
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.view()
+	set := map[string]bool{}
+	for id, c := range b.claims {
+		if !strings.HasPrefix(c.session, prefix) {
+			continue
+		}
+		if b.shared != nil && b.fileFor(id) == b.shared && c.via != b.self {
+			continue
+		}
+		set[c.session] = true
+	}
+	out := make([]string, 0, len(set))
+	for s := range set {
+		out = append(out, s)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // drop removes id's claim, whoever holds it, because the target is gone, and
@@ -809,9 +1257,13 @@ func (b *claimBook) drop(id, reason string) {
 	// even when the lock is busy and the claim stays.
 	b.endWaits(id, waitDropped)
 	_ = b.update(claimLockWait, func() bool {
+		if b.dropped == nil {
+			b.dropped = map[string]time.Time{}
+		}
+		b.dropped[id] = b.now()
 		c := b.claims[id]
 		if c == nil {
-			return false
+			return b.fileFor(id) != nil
 		}
 		delete(b.claims, id)
 		delete(b.freed, id)
@@ -843,7 +1295,7 @@ func (b *claimBook) seen(id, agent, session string) {
 	if c == nil || c.key() != key {
 		return
 	}
-	c.seen = b.now()
+	c.seen, c.gen = b.now(), b.nextGrant()
 	if c.seen.Sub(c.saved) >= claimSaveEvery {
 		_ = b.update(0, func() bool {
 			c := b.claims[id]
@@ -901,7 +1353,7 @@ func (b *claimBook) hold(id, agent, session string) (func(), error) {
 				if b.claims[id] != c {
 					return false
 				}
-				c.seen = b.now()
+				c.seen, c.gen = b.now(), b.nextGrant()
 				if c.holds == 0 {
 					c.holdUntil = time.Time{}
 				}
@@ -1044,12 +1496,25 @@ func (b *claimBook) list() []ClaimInfo {
 	return out
 }
 
+// isHandsOff reports whether the person marked id hands off.
+func (b *claimBook) isHandsOff(id string) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.handsOff[id]
+}
+
 // held reports whether id has a live claim. It does not renew it.
 func (b *claimBook) held(id string) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.view()
 	return b.claims[id] != nil
+}
+
+// heldBy reports whether agent and session hold id's claim now.
+func (b *claimBook) heldBy(id, agent, session string) bool {
+	a, sess, ok := b.holderOf(id)
+	return ok && callerKey(a, sess) == callerKey(agent, session)
 }
 
 // holderOf returns who holds id's claim, or ok false when nobody does.
@@ -1091,6 +1556,16 @@ func lockBusy(w http.ResponseWriter, err error) bool {
 			claimLockWait.String() + "; nothing changed, retry",
 		Code: ErrCodeClaimLockBusy,
 	})
+	return true
+}
+
+// shareGone answers a claim refused because the caller's share ended with
+// 401, as the next request on its credential is, and reports whether it did.
+func shareGone(w http.ResponseWriter, err error) bool {
+	if !errors.Is(err, errSessionEnded) {
+		return false
+	}
+	writeJSON(w, http.StatusUnauthorized, ErrorResponse{Error: "loupe: " + errSessionEnded.Error()})
 	return true
 }
 
@@ -1152,7 +1627,18 @@ type ClaimRequest struct {
 // holds, DELETE ?target= releases one.
 func (s *Server) handleClaims(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet {
-		writeJSON(w, http.StatusOK, s.claims.list())
+		list := s.claims.list()
+		// A share sees the claim on its own target only.
+		if sc := credOf(r).scope(); sc != nil {
+			kept := []ClaimInfo{}
+			for _, c := range list {
+				if c.Target == sc.Target {
+					kept = append(kept, c)
+				}
+			}
+			list = kept
+		}
+		writeJSON(w, http.StatusOK, list)
 		return
 	}
 	if r.Method == http.MethodDelete {
@@ -1201,7 +1687,9 @@ func (s *Server) handleClaims(w http.ResponseWriter, r *http.Request) {
 	if req.Agent != "" {
 		agent = agentName(req.Agent)
 	}
-	if req.Session != "" {
+	// A share's claim is held as the share (serveScoped), so the body may
+	// not name another session.
+	if req.Session != "" && credOf(r).scope() == nil {
 		session = agentName(req.Session)
 	}
 	if agent == "" && session == "" {
@@ -1219,7 +1707,11 @@ func (s *Server) handleClaims(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	got, holder, err := s.claims.take(id, agent, session, req.Link)
-	if lockBusy(w, err) {
+	if errors.Is(err, errTargetStopping) {
+		s.claimStopping(w, r, id, agent, session)
+		return
+	}
+	if lockBusy(w, err) || shareGone(w, err) {
 		return
 	}
 	if holder != nil {
@@ -1239,7 +1731,11 @@ func (s *Server) waitForClaim(w http.ResponseWriter, r *http.Request, id, agent,
 		return
 	}
 	got, holder, reason, err := s.claims.wait(r.Context(), id, agent, session, link, wait)
-	if lockBusy(w, err) {
+	if errors.Is(err, errTargetStopping) {
+		s.claimStopping(w, r, id, agent, session)
+		return
+	}
+	if lockBusy(w, err) || shareGone(w, err) {
 		return
 	}
 	if got != nil {
@@ -1249,6 +1745,8 @@ func (s *Server) waitForClaim(w http.ResponseWriter, r *http.Request, id, agent,
 	switch reason {
 	case waitHungUp:
 		return
+	case waitShareEnded:
+		shareGone(w, errSessionEnded)
 	case waitHandsOff:
 		s.trace.Record(map[string]any{"kind": "agent", "target": id, "action": "claim", "refused": ErrCodeHandsOff, "agent": agent, "session": session, "ua": r.UserAgent()})
 		writeJSON(w, http.StatusConflict, ErrorResponse{
@@ -1289,13 +1787,27 @@ func (s *Server) claimRefused(w http.ResponseWriter, r *http.Request, id, agent,
 	})
 }
 
-// claimTaken answers a claim taken or renewed with its 200.
+// claimTaken answers a claim taken or renewed with its 200, or with 502
+// when the simulator behind it stays frozen. A claim this call made then
+// ends, unless the caller renewed it since (claimBook.rollback); a renewed
+// one stays the caller's. A rollback that fails says so in the 502.
 func (s *Server) claimTaken(w http.ResponseWriter, r *http.Request, id string, got *ClaimInfo) {
 	// A claim keeps the emulator out of the idle pause (see pauseIdle), so one
 	// the clock paused before the claim is resumed now: raw `adb install` on
 	// a paused VM hangs. Best effort; the pause pass never starts on a claimed
 	// emulator, so a failed resume is not a claim failure.
 	s.mgr.WakeEmulator(r.Context(), id)
+	// The same for a frozen simulator, and its idle clock restarts: an
+	// agent's raw simctl call does not pass through loupe's thaw.
+	if err := s.mgr.WakeSimulator(r.Context(), id); err != nil {
+		msg := fmt.Sprintf("claim %s: %v", id, err)
+		if _, rerr := s.claims.rollback(id, got); rerr != nil {
+			msg += fmt.Sprintf("; the claim could not be ended, so it stands until you release it or it lapses: %v", rerr)
+			s.trace.Record(map[string]any{"kind": "agent", "target": id, "action": "claimRollback", "agent": got.Agent, "session": got.Session, "error": rerr.Error()})
+		}
+		writeJSON(w, http.StatusBadGateway, ErrorResponse{Error: msg})
+		return
+	}
 	// A claim that lapsed before this one left its settings to put back.
 	s.settleSettings(id)
 	if sess, ok := s.mgr.Session(id); ok {
@@ -1305,6 +1817,17 @@ func (s *Server) claimTaken(w http.ResponseWriter, r *http.Request, id string, g
 		}
 	}
 	writeJSON(w, http.StatusOK, got)
+}
+
+// claimStopping answers 409 busy to a claim refused because a server on
+// this machine is shutting down, deleting or stopping the target
+// (errTargetStopping). Nothing was granted.
+func (s *Server) claimStopping(w http.ResponseWriter, r *http.Request, id, agent, session string) {
+	s.trace.Record(map[string]any{"kind": "agent", "target": id, "action": "claim", "refused": ErrCodeBusy, "agent": agent, "session": session, "ua": r.UserAgent()})
+	writeJSON(w, http.StatusConflict, ErrorResponse{
+		Error: fmt.Sprintf("%s is being shut down or deleted; claim it again once that has ended", id),
+		Code:  ErrCodeBusy,
+	})
 }
 
 // releaseClaim is DELETE /api/claims for id. A target that is not listed
@@ -1362,6 +1885,17 @@ func (s *Server) handleHandsOff(w http.ResponseWriter, r *http.Request) {
 	resp := HandsOffResponse{Target: t.ID(), HandsOff: on == "1"}
 	if err := s.claims.setHandsOff(t.ID(), on == "1"); err != nil {
 		resp.Warning = "applied, but not saved, so a restart forgets it: " + err.Error()
+	}
+	// Other servers on the Mac cannot read this server's mark, so it goes
+	// into the shared idle clock before the answer, and a freeze or idle
+	// shutdown already deciding is waited out. Outside m.mu and b.mu, which
+	// a freeze takes under the simulator's lock.
+	if sim, ok := t.(*ios.Simulator); ok && on == "1" {
+		if err := sim.MarkHeld(r.Context()); err != nil {
+			resp.Warning = strings.TrimPrefix(resp.Warning+"; ", "; ") + "marked here, but a freeze or shutdown already under way could not be waited out: " + err.Error()
+		} else if sim.Paused() {
+			resp.Warning = strings.TrimPrefix(resp.Warning+"; ", "; ") + "marked, but it froze before the mark; the next use thaws it"
+		}
 	}
 	writeJSON(w, http.StatusOK, resp)
 }

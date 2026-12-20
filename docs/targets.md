@@ -25,7 +25,23 @@ started from Android Studio is the same target as one this server booted.
 - `-avd <name>` boots that AVD at startup.
 - The emulator binary comes from the SDK: `-android-sdk`, `ANDROID_HOME`,
   `ANDROID_SDK_ROOT`, then `~/Library/Android/sdk`.
-- A boot picks a free even console port in 5554-5584.
+- A boot picks a free even console port in 5554-5584, for an AVD or an apksim
+  simulator. A pair (console port, adb port one above) is taken while this
+  loupe holds it, while another loupe on the Mac holds its lock file in
+  `/tmp/loupe-ports-<uid>/`, while either port does not refuse a connection,
+  or while adb lists its serial in any state but `offline`. adb keeps an
+  `offline` row for a while after an emulator exits, so a pair it lists
+  `offline` with nothing listening is free. A pair whose lock file cannot be
+  taken, because the directory is a symlink, belongs to another user or is
+  open to other users, is skipped. A connection attempt that times out or
+  fails another way, such as with no file descriptors left, does not count as
+  refused, and once such attempts have taken a second in one search the
+  pairs left are skipped without one.
+- With no pair free, `POST /api/devices/boot` answers 502 `no free emulator
+  console port between 5554 and 5584`, followed by how many pairs this loupe holds, how
+  many are in use on the host and how many adb lists, the adb error when
+  the listing failed, the lock error when a pair had no lock file, and how
+  many pairs did not answer the listening check.
 - The emulator runs in its own session, so restarting the server leaves it
   running and the next process attaches by name. Only the picker's Shut Down or
   Delete stops one.
@@ -33,28 +49,37 @@ started from Android Studio is the same target as one this server booted.
   (`-emulator-window`) shows the window from the next boot. An emulator started
   from Android Studio keeps its window.
 
+An emulator whose process runs while adb lists it `offline` (or `authorizing`)
+is not attached by a device sync, so it usually has no target to open and
+nothing else times it. One that was attached while ready can stay attached
+with its last known info after adb moves the same serial to `offline` or
+stops listing it; boot status then reports it `booting`. An attached emulator
+reads `up` while adb lists its serial as `device`, while loupe has it paused,
+and when adb gives no listing at all. Boot status and its row say that an
+emulator is not ready once that has lasted 2 minutes, and a
+boot into it fails with "shut it down with `POST /api/devices/shutdown`, then
+boot it again" instead of "wait for it to finish booting", whether it is
+attached, still ours or neither. See "Unready emulators" below for when loupe
+stops one itself.
+
 ### Opening a shut-down AVD
 
-A shut-down AVD opens from `loupe-warm`, a snapshot loupe saves on the first
-boot, so a later open takes seconds instead of a cold boot. On a quiet Mac a
-warm open measured 2.2-2.5s to connect and 3.3-3.8s to the first frame; a cold
-first boot took about 22s. Under heavy load a warm open took up to 8.5s.
-
-You see the Home Screen with the current clock, not the app you left.
-
-By default every boot from the snapshot discards what the last session
-changed: files written to `/sdcard/Download` are gone, and an `/api/install`
-lasts only while that emulator process runs. The snapshot costs 1.7-2GB in
-each AVD directory loupe has cold-booted.
+By default a shut-down AVD cold-boots with `-no-snapshot-load` and saves no
+automatic snapshot. Automatic post-boot snapshot saves fault every page of
+guest RAM (adding ~2.8 GB of dirty footprint on a 4 GB AVD), and loading the
+snapshot back faults the entire `ram.bin` because `OnDemandSnapshotLoad` hangs
+on Apple Silicon HVF. On a Pixel 9 API 37 AVD (Apple M5 Pro), skipping
+automatic `loupe-warm` cut footprint from 5.58 GB to 2.76 GB while cold-booting
+in 5.9 s (versus 4.2 s warm) and streaming at 60 fps.
 
 To keep an install, or anything else set up by hand, for every later boot,
 use Save & Shut Down in the picker (`POST /api/devices/shutdown?save=1`). It
 ends the stream, saves the state over `loupe-warm` and shuts the AVD down;
-the next open starts there, and each later boot still discards what its own
-session changed. The save writes the 1.7-2GB snapshot again and pauses the VM
-for 1-2s. The picker row then reads "Start state saved <date>", from
+the next open loads `loupe-warm` and starts there, and each later boot still
+discards what its own session changed. The save writes the snapshot and pauses
+the VM for 1-2 s. The picker row then reads "Start state saved <date>", from
 `startSavedAt` in the listing. A save that fails, or a stream that has not let
-go within 3s, leaves the AVD running and unsaved; the stream has already
+go within 3 s, leaves the AVD running and unsaved; the stream has already
 ended by then, so reopen it to keep watching. Reset goes back to the
 system image's own data and removes the saved start state.
 
@@ -62,6 +87,24 @@ system image's own data and removes the saved start state.
 over `loupe-warm` before a shutdown, the idle one and the picker's Shut Down,
 so the next open resumes where the last left off. Delete never saves. A failed
 save is traced and the shutdown goes on.
+
+### Slim emulator boots
+
+`-emulator-slim` (config `emulatorSlim`, off by default) boots AVDs with a
+2048 MB guest RAM cap (`-lowram -memory 2048`, honoring `config.ini`'s 2G so
+Emulator 37+ does not silently double it to 4096 MB), `-no-window` and
+`-no-skin` when hidden, trimmed host subsystems (`-no-location-ui`,
+`-no-metrics`, `-no-sim`, `-no-passive-gps`, `-camera-back none`,
+`-camera-front none` when no camera is staged, and unused emulator features
+disabled), and non-essential background consumer apps disabled in the guest.
+Play Services (`gms`), Play Store (`vending`), WebView, Chrome, Dialer, Files,
+Launcher, Gboard, Settings, 4 CPU cores, `-gpu host`, and native display
+resolution stay untouched.
+
+Packages loupe itself disables are recorded in `loupe-slim.txt` inside the AVD
+directory. Turning `emulatorSlim` off re-enables only those packages on the
+next boot and removes the marker. Reset removes the marker along with the AVD's
+data.
 
 ### Idle pause and shutdown
 
@@ -88,12 +131,51 @@ that is paused. A claim lapses 10 minutes after its holder's last call.
 - **Shut down** counts from the last use, so a paused emulator keeps ageing and
   is shut down without a resume. The next open boots from `loupe-warm`, so
   whatever changed since the boot is gone unless `emulatorKeepState` is on.
-- A Shut Down from the picker during an idle shutdown answers 409 `busy`. An
+- A Shut Down from the picker during an idle shutdown answers 409 `busy`, and
+  so does a new claim (`POST /api/claims`) through any loupe server on the
+  Mac; claim again once it has ended. An
   open while the idle shutdown runs is refused instead of booting into it.
+- An attached emulator that adb lists as `offline`, `authorizing` or
+  `unauthorized` is neither paused nor shut down here, unless loupe had
+  already paused it. It is left to the stop described under "Unready
+  emulators", which saves nothing, so `emulatorKeepState` never writes a
+  wedged guest over `loupe-warm`.
 - Only loupe resumes a paused emulator. Android Studio's Run, `adb install` or
   `adb shell` from a terminal hangs on a paused emulator until a loupe call
   wakes it. Claim the emulator first (`POST /api/claims`) to keep it awake
   for that work; `emulatorPauseSec` 0 turns the pause off.
+
+### Unready emulators
+
+A wedged emulator is one whose process is alive while adb lists its serial as
+`offline`, `authorizing` or `unauthorized`. A boot that is working shows
+`device` once adb attaches; 2 minutes in the other states is treated as a hang.
+
+- After 2 minutes, `GET /api/devices/boot` carries `unreadyForSec` and the
+  AVD's row carries a `reason` that says to shut it down. The row stays
+  available and keeps its state. An attached one keeps the picker's Shut Down.
+  A detached one is listed like a shut-down AVD, so the picker offers Reset
+  and Delete, not Shut Down; `POST /api/devices/shutdown` for it is still
+  accepted, because its process is alive.
+- After 20 minutes (longer than a boot's `wait` can be, 15 minutes), loupe
+  shuts it down itself, the same way the idle shutdown does: only a headless
+  emulator, with no session, no live claim and no shutdown, delete or reset
+  already running. A windowed or claimed one is reported and left. Nothing is
+  saved first and nothing is reset; a wedged guest has no state worth keeping.
+  Before it stops one, loupe reads boot status again and goes on only for the
+  process it has been timing, still alive and still listed as not ready, and
+  then reads the claim and the session once more. A new claim made after
+  that, while the stop runs, answers 409 `busy`. The trace records the stop
+  as `offline-stop`.
+- `emulatorShutdownSec` 0 turns the stop off, and the report stays.
+- Nothing is judged before the first device sync, while adb is down, or under
+  `-no-adb`, for a serial adb does not list, or for a paused emulator. The
+  20 minutes are unbroken: the clock restarts on any pass that judges
+  nothing for one of those reasons, when adb lists the emulator ready, when
+  its process ends and when a different process takes its place.
+
+Simulators have their own freeze and shutdown, off by default: see
+[Idle freeze and shutdown](ios.md#idle-freeze-and-shutdown).
 
 ### Shut down, delete and reset
 
@@ -109,6 +191,20 @@ and Reset and Delete on a shut-down one (see `docs/agent-api.md`). Reset in
 the picker asks first.
 
 - Shutdown took about 1.6s with a viewer attached; delete about 1.8s.
+- A shutdown waits for the emulator process to end, and gives the console
+  kill 5s and each adb state check 2s of their own, so a hung adb cannot use
+  up the request. Every boot loupe starts has `-no-snapshot-save`, so one
+  still alive 10s after the console kill returned or was skipped is killed
+  with SIGKILL. The SIGKILL goes only to the qemu process the shutdown began
+  with, or to the qemu its launcher became (the launcher's own pid, or its
+  child): a qemu that started under the same AVD name since is left alone.
+  An emulator that saves on exit is never killed hard, and the request fails
+  when its time runs out. A frozen emulator can keep `adb emu kill` waiting
+  for its 5s budget before that 10s starts. When the process is already gone
+  the console is not asked at all, and the shutdown is a clean stop as soon
+  as adb drops the serial or fails to answer, and at the latest 3s after the
+  process was seen gone. A shutdown or a boot that works, or an AVD attaching
+  or stopping, clears the row's `lastError`.
 - After a Shut Down or Delete, a plain open of that target is refused for 10s,
   so the viewer's reconnect does not boot the emulator you just stopped. An
   explicit `start=1` open lifts that after a Shut Down. A deleted target is
@@ -126,7 +222,9 @@ installed. Nothing is downloaded.
 
 - `GET /api/devices/options` lists the platforms that can create, each with
   `os`, `devices` and `pairs` (which devices an OS takes). A platform with no
-  OS installed is listed with `os: []`.
+  OS installed is listed with `os: []` and no `pairs`. The `apksim` platform
+  has no `pairs`: every device takes its one OS (see
+  [apksim simulators](#apksim-simulators)).
 - `POST /api/devices {platform, os, device, name}` answers 202 with the row id:
   `avd:<name>`, or `sim-new:<name>` for a simulator, which has no UDID yet. The
   finished job reports `createdId` as `sim:<udid>`.
@@ -213,6 +311,16 @@ Firebase account.
   `step` (`cli`, then `platform-tools`), and `error` from the last install or
   upgrade. Both versions are left out when unknown, and while an install or
   upgrade runs.
+- `apksimSupported` is true when the installed CLI has the `apksim` command,
+  which it lists in `android --help` only when `ANDROID_CLI_APKSIM=1` is set.
+  It is asked once per file, like the versions: again when the file's size or
+  modification time changes, and not repeated for 30s after an answer that
+  never came. A CLI without the command answers false and is not asked again.
+  `apksimPackInstalled` is true when `~/.android/cli/packs/<cli version>/apksim/`
+  exists. The pack is a separate download of about 280 MB (about 590 MB on
+  disk), so it can be absent
+  with the command present. Both are false with no CLI. The `apksim` setting
+  decides whether anything is offered; it also needs `apksimSupported`.
 - `POST` installs whatever is missing in the background and answers 202, or
   200 when nothing is. A missing CLI that this server cannot install is 501.
 - The CLI comes from Homebrew's `android-cli` cask when brew is installed, else
@@ -295,6 +403,187 @@ stands, and a new one comes up on a new port. Two things follow:
 ### No devices
 
 With no targets at all, the picker shows New device and How to connect a phone.
+
+## apksim simulators
+
+An apksim simulator runs one Android 17 app natively on the Mac, with no
+emulator. Its row has the id `apksim:<name>`, kind `apksim` and transport
+`apksim`, and ranks with the emulators. `profile` is the profile it was
+created with, and `serial` is its `emulator-NNNN` adb serial while it runs.
+The picker offers Delete while it is stopped and Shut Down and Delete while it
+runs; it has no saved state to reset or save. Loupe shuts one down after the
+`emulatorShutdown` setting's idle time, counted the same way as an emulator's,
+and never pauses one.
+
+A Shut Down, or a Shut Down during a boot, returns once the process table
+shows the simulator's adbd and engine gone, including an adbd the launcher
+forked as it was told to stop, and then frees its port pair. If the table
+cannot be read, or an adbd survives SIGKILL, the Shut Down fails and loupe
+keeps the pair until a later Shut Down, Boot or Delete of the same simulator
+reads the table and finds no adbd on it. A later Shut Down that finds the
+simulator's adbd still on that pair stops it and its engine, and fails if
+another adbd of the same simulator runs on a different pair. Adopting a
+running simulator fails, and signals nothing, when its pair's lock file cannot
+be taken.
+
+Rows list while the `apksim` setting is on and the installed `android` CLI
+has the `apksim` command (`apksimSupported`). A CLI install or upgrade that
+adds the command lists them without a restart. Turning the setting off
+unlists every row at once, a claimed or booting one included, releases its
+claim, ends its viewers with `deleted`, and stops the simulators in the
+background; the files in `<config dir>/loupe/apksim/` and the sandboxes stay,
+and the rows come back when the setting is on again. A simulator a previous
+loupe started is adopted when the rows list.
+
+New device offers the platform `apksim`, labelled "Android Simulator
+(apksim)", with the one OS `37` (Android 17) and six devices: `phone`
+(1080 × 2400, 420 dpi), `phone-small` (720 × 1280, 320 dpi), `foldable`
+(2208 × 1840, 420 dpi), `tablet` (2560 × 1600, 320 dpi), `tv` (1920 × 1080,
+320 dpi) and `wear` (454 × 454, 320 dpi). A device
+whose profile file the installed pack lacks is left out.
+`existingNames.apksim` lists the simulators' names.
+
+- `POST /api/devices {"platform":"apksim","os":"37","device":"<id>","name":"<name>"}`
+  writes the simulator's file and answers 202 `{"id":"apksim:<name>"}` with
+  the row already listed and stopped. It does not take the create slot and
+  starts no job, so it never answers 409 `creating`.
+- Names match `^[A-Za-z0-9][A-Za-z0-9._-]{0,57}$` and collide only with other
+  apksim simulators, without regard to case: 409 `avdExists`.
+- An os other than `37`, a device not offered, or a name outside the rule
+  answers 400. With the setting off or the CLI lacking `apksim`, the platform
+  is not listed and a create answers 400 `unknown platform "apksim"`.
+- `DELETE /api/devices?target=apksim:<name>` stops it and removes its file and
+  sandbox.
+
+`limitations` lists what it cannot do, so an agent can pick another target
+before it claims one:
+
+| Code | Meaning |
+|---|---|
+| `android17Only` | Android 17, API 37, and no other version |
+| `noPlayServices` | No Google Play services |
+| `noCamera` | No camera |
+| `noWindowBlur` | Window blur is not drawn |
+| `noUIAutomator` | The view tree comes from `dump-views`, not uiautomator |
+| `singleApp` | One app at a time |
+| `fakedServices` | System services are simulated |
+| `noVideo` | Present only while a capability check has failed; screenshots and input still work |
+
+### Setting up apksim
+
+- **Opt-in.** The `apksim` setting is off by default. Turn it on with the
+  setting, which applies at once, or start loupe with `-apksim`.
+- **Supported CLI.** Support is read from the installed `android` CLI, not from
+  its version: loupe runs `ANDROID_CLI_APKSIM=1 android --help` and looks for
+  the `apksim` command (`apksimSupported` in `GET /api/android/cli`). It was
+  checked against CLI `1.1.17205650`.
+- **Engine pack.** The pack is a separate download of about 280 MB, about
+  590 MB on disk. The CLI fetches it the first time a simulator starts (stage `downloadingPack`), so
+  that first boot waits on the download, for up to 30 minutes. Later starts
+  reuse it, and `apksimPackInstalled` in `GET /api/android/cli` says whether
+  it is there.
+- **Video helpers.** The live stream needs two universal (`arm64` and `x86_64`)
+  helpers: `loupe-apksim-capture.dylib` and `loupe-apksim-enc`, a Swift H.264
+  encoder on VideoToolbox that needs no ffmpeg. macOS release tarballs and
+  Homebrew installs include both beside `loupe`. Source builds still run
+  `make apksim`. Loupe looks for them in `LOUPE_APKSIM_ENC` and
+  `LOUPE_APKSIM_CAPTURE`, then beside the loupe binary, then in
+  `~/Library/Application Support/loupe/bin/` (where Loupe.app links its
+  copies), then in `.build/`. Without them the row carries `noVideo`, and
+  screenshots, input and the other agent calls still work.
+
+### What was measured about profiles
+
+On Android CLI `1.1.17205650`, `wm size` and `wm density` report 1080 × 2400
+at 420 dpi for all six profiles, whatever the profile is. The app-visible
+window, the screenshots and `densityDpi` matched the sizes and densities
+listed under New device above for all six, measured through Loupe `a9666ac7`.
+So read a simulator's size from its screenshot or the app, not from `wm`.
+
+### Calls that differ on apksim
+
+- **Launch.** `POST /api/input` with `{"action":"launch"}` starts the app
+  with `am start -n <package>/<activity>`, so the result names the component
+  and has no pid. With only a package, Loupe reads the activity from the
+  sandbox's `data/system/packages.json` (the MAIN LAUNCHER activity, else the
+  first MAIN one), because `cmd package resolve-activity` does not work on
+  apksim.
+
+  The first launch after a boot goes through adb, which starts the engine.
+  While the engine runs, a launch goes over the engine's control connection.
+  adbd relays an adb launch to the engine over that same socket, which
+  serves one connection at a time and which Loupe holds: on Android CLI
+  `1.1.17205650` a second adb launch hung for 30 s and a second engine
+  started 45 s after it, so the picture and the input went to different
+  engines.
+
+  A launch answers 501, with the reason in `error`, when Loupe cannot make
+  it without risking a second engine: two engines already run for the
+  simulator, the engine does not accept on its control socket within 5 s, or
+  an earlier adb launch ended without `am`'s answer and no engine shows yet.
+  Shutting the simulator down and booting it again clears all three.
+- **Apps.** `GET /api/apps` lists the installed apps from the same
+  `packages.json`, running or stopped. `GET /api/app` names the shown
+  window's activity, and answers `{"package":"","activity":""}` while the
+  simulator runs with no app started.
+- **Logcat.** `GET /api/logcat` returns a dump of the engine's log buffer,
+  read over the engine's control connection: the last 500 lines by default,
+  at most 20000 with `lines`. `since`, `tag` and `text` filter on the host
+  side, and `text` is case-insensitive. `follow`, `pid`, `package`,
+  `foreground` and the `ndjson` format answer 422 `notSupported`. The dump
+  holds the app's own log lines, including those it logs at launch and on a
+  tap.
+- **Other 501s.** Long press, pinch, rotate, terminate, open URL, a modifier
+  key, the clipboard and uninstall answer 501; see
+  [apksim limitations](agent-api.md#apksim-limitations).
+- **Streams.** A viewer that opens a stopped simulator boots it. A simulator
+  with a stream or a call in flight is not shut down for being idle. This page
+  makes no frame-rate or latency claim for the stream.
+- **Shutdown.** Shutting down a simulator sends SIGTERM, then SIGKILL after a
+  5 s grace, and also ends the detached `apksim_engine` and removes its
+  shared-memory file and video ring; nothing is left to clean up by hand.
+  A shutdown of a stopped simulator answers 422. There is no pause.
+- **Turning the setting off.** While a simulator is claimed and running,
+  setting `apksim` to false removes its row and claim, ends its engine and
+  processes, and keeps its files, so turning the setting on again lists it
+  stopped.
+
+### Previews
+
+`POST /api/preview` installs a new build on a fresh engine and answers once it
+is drawn and answering ([agent-api.md](agent-api.md#previews-on-apksim)).
+Every build restarts the simulator, because apksim runs one app per engine and
+has no terminate. The first preview after a Loupe restart restarts it even for
+the same build, since the record of the last one lives in memory.
+
+When a ready build's app exits on its own, by Back, a crash or an ANR, its
+engine exits with it. The next preview boots a fresh engine even for the same
+build, and answers `restarted: true`. An engine a preview saw running that
+exits on its own leaves `droidsim-shm-<pid>-<n>` files. The next preview
+read of the process table, or the simulator's stop, removes them once no
+engine holds that pid.
+
+The restart ends every open stream with reason `preview`. A pane, the owner's
+or a share guest's, then reads "<label> is updating" and long-polls
+`GET /api/preview`, 25 s per request and 150 s in all:
+
+- On `ready` it reconnects on the same link, without `start=1`.
+- On `failed` it reads "The new build did not start" with the stage and code,
+  and offers **Start it** and **Pick another device**. A `failed` with code
+  `superseded` keeps it waiting, since a newer build is on its way.
+- When a poll fails or the 150 s pass, it shows the usual shut-down screen. A
+  share guest whose share was revoked or ran out gets the share-ended screen
+  instead, and does not reconnect.
+
+While a preview prepares, the reopen guard holds: `start=1` and
+`POST /api/devices/boot` do not open the stream onto a build that has not been
+verified, and the boot answers 409 `busy`. A shutdown or delete still goes
+ahead, and the preview then fails with code `shutdown`.
+
+A guest reads `GET /api/preview` for its share's own target and cannot call
+either POST. The preview creates no share, link or code and moves no
+deadline; a share that is revoked or expires during the update ends the
+guest's wait with the share-ended screen.
 
 ## Extensions on Firebase devices
 

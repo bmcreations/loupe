@@ -29,7 +29,7 @@ func TestShellQuoteNeutralisesDeviceShellMetacharacters(t *testing.T) {
 		"*",
 	}
 	for _, in := range cases {
-		out, err := exec.Command("sh", "-c", "printf %s "+shellQuote(in)).Output()
+		out, err := exec.Command("sh", "-c", "printf %s "+ShellQuote(in)).Output()
 		if err != nil {
 			t.Errorf("%q: sh rejected the quoted form: %v", in, err)
 			continue
@@ -43,8 +43,8 @@ func TestShellQuoteNeutralisesDeviceShellMetacharacters(t *testing.T) {
 func TestShellQuoteWrapsEvenPlainText(t *testing.T) {
 	// A bare word would also survive sh, but leaving it unquoted means the
 	// quoting rule depends on the content, and the next caller gets it wrong.
-	if got := shellQuote("plain"); !strings.HasPrefix(got, "'") || !strings.HasSuffix(got, "'") {
-		t.Errorf("shellQuote(plain) = %s, want it quoted unconditionally", got)
+	if got := ShellQuote("plain"); !strings.HasPrefix(got, "'") || !strings.HasSuffix(got, "'") {
+		t.Errorf("ShellQuote(plain) = %s, want it quoted unconditionally", got)
 	}
 }
 

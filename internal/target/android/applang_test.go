@@ -87,8 +87,8 @@ func TestAppLanguageWritesAndRestoresTheFrontApp(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []string{
-		shellQuote("com.example.app") + " --locales " + shellQuote("ar-XB"),
-		shellQuote("com.example.app") + " --locales " + shellQuote("fr-FR"),
+		ShellQuote("com.example.app") + " --locales " + ShellQuote("ar-XB"),
+		ShellQuote("com.example.app") + " --locales " + ShellQuote("fr-FR"),
 	}
 	if strings.Join(f.sets, "|") != strings.Join(want, "|") {
 		t.Fatalf("sets %q, want %q", f.sets, want)
@@ -97,7 +97,7 @@ func TestAppLanguageWritesAndRestoresTheFrontApp(t *testing.T) {
 	if err := field.write(ctx, f.sh, ""); err != nil {
 		t.Fatal(err)
 	}
-	if last := f.sets[len(f.sets)-1]; last != shellQuote("com.example.app") {
+	if last := f.sets[len(f.sets)-1]; last != ShellQuote("com.example.app") {
 		t.Fatalf("follow-system write was %q", last)
 	}
 }
@@ -119,7 +119,7 @@ func TestSetAppLanguageQuotesTheLocale(t *testing.T) {
 		}
 		_ = exec.Command("sh", "-c", got).Run()
 		if _, err := os.Stat(c.marker); err == nil {
-			t.Fatalf("setAppLanguage passed %q to the device shell unquoted (%s). shellQuote it, the way the other settings writes do", c.lang, got)
+			t.Fatalf("setAppLanguage passed %q to the device shell unquoted (%s). ShellQuote it, the way the other settings writes do", c.lang, got)
 		}
 	}
 }

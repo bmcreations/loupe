@@ -391,6 +391,45 @@ await atest('awaitListed retries the refresh until the id is listed, within boun
   assert.equal(await awaitListed({ poll: async () => { throw new Error('no'); }, isListed: () => true, stillHere: () => false, sleep: tick }), 'moved');
 });
 
+const AK = (o) => platformById(o, 'apksim');
+
+test('apksim offers its six profiles in Phone, Foldable, Tablet, TV, Wear order', () => {
+  const groups = devicesFor(AK(fx.withApksim), '37');
+  assert.deepEqual(groups.map((g) => g.group), ['phone', 'foldable', 'tablet', 'tv', 'wear']);
+  assert.deepEqual(groups.flatMap((g) => g.devices.map((d) => d.id)), ['phone', 'phone-small', 'foldable', 'tablet', 'tv', 'wear']);
+  assert.equal(defaultDevice(groups), 'phone');
+});
+
+test('an apksim name is prefilled Android style and moved off apksim names only', () => {
+  assert.equal(osVersion('apksim', AK(fx.withApksim).os[0]), '37');
+  // existingNames.apksim holds phone_api_37: the prefill moves off it without
+  // regard to case. The Android list's Phone_API_37 alone would not move it.
+  assert.equal(prefillName(fx.withApksim, 'apksim', '37', 'phone'), 'Phone_API_37_2');
+  assert.equal(prefillName(fx.withApksim, 'apksim', '37', 'phone-small'), 'Small_Phone_API_37');
+  const noApksim = { ...fx.withApksim, existingNames: { android: ['Phone_API_37'], ios: [] } };
+  assert.equal(prefillName(noApksim, 'apksim', '37', 'phone'), 'Phone_API_37');
+});
+
+test('an apksim name is checked against its own rule and its own list', () => {
+  assert.equal(validateName(fx.withApksim, 'apksim', 'PHONE_API_37'), 'A device named “PHONE_API_37” already exists');
+  assert.equal(validateName(fx.withApksim, 'apksim', 'x'.repeat(59)), 'Use letters, numbers, “.”, “_” and “-” only, up to 58');
+  assert.equal(validateName(fx.withApksim, 'apksim', 'x'.repeat(58)), '');
+  // An apksim name does not block an Android one, nor the other way round.
+  assert.equal(validateName(fx.withApksim, 'android', 'phone_api_37'), 'A device named “phone_api_37” already exists');
+  assert.equal(validateName({ ...fx.withApksim, existingNames: { apksim: ['pixel'] } }, 'android', 'pixel'), '');
+});
+
+test('an apksim create posts platform apksim', () => {
+  const sel = { platform: 'apksim', os: '37', device: 'tv', name: 'Living_Room' };
+  assert.deepEqual(submitModel(fx.withApksim, sel).body, { platform: 'apksim', os: '37', device: 'tv', name: 'Living_Room' });
+});
+
+test('apksim beside the android CLI fallback keeps the profile list for Android', () => {
+  const r = withLegacy(fx.apksimFallback);
+  assert.equal(r.kind, 'options');
+  assert.deepEqual(platformsOf(r.opts).map((p) => [p.id, !!p.legacy]), [['android', true], ['apksim', false]]);
+});
+
 if (failures) {
   console.log(`\n${failures} failed`);
   process.exit(1);

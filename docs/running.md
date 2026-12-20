@@ -15,12 +15,14 @@ the file beats the default.** The file is described under Configuration below.
 | `-addr` | `:8080` | Listen address. Without TLS only a loopback address is allowed |
 | `-config` | per-user dir | Settings file to read and write |
 | `-tls-cert` / `-tls-key` | | Serve HTTPS directly. Required for WebTransport, and for any address but loopback unless `-insecure-http` |
+| `-bonjour` | `true` | Advertise `_loupe._tcp` on `local.` on macOS when serving TLS on a non-loopback address (`config.json` `bonjour`) |
 | `-insecure-http` | `false` | Serve plain HTTP on an address other machines can reach |
 | `-token` | cache file | Shared token every request must present |
 | `-no-auth` | `false` | Serve with no token at all; anyone who can reach the port can drive any device |
 | `-trace` | | Write per-second JSON-lines metrics here |
 | `-t3-projects` | | Comma-separated T3 Code project paths a flag can be sent to (setting `t3Projects`, applies at once) |
 | `-feedback-relay` | unset | Send agents' `submit_feedback` reports to loupe's maintainer when `destinations.json` names no `feedback` entry (setting `feedbackRelay`, applies at once). Unset, `LOUPE_FEEDBACK=1`/`0` decides, then off when `LOUPE_INSTALL_SOURCE` names a bundling app, else on |
+| `-apksim` | off | Offer apksim devices, which run one Android app natively on this Mac with no emulator (setting `apksim`, applies at once). Nothing is offered until the installed `android` CLI has the `apksim` command (`apksimSupported` in `GET /api/android/cli`) |
 | `-max-size` | `1080` | Longest video edge. The biggest lever on both encode cost and bandwidth |
 | `-max-fps` | `60` | Capture rate cap |
 | `-bitrate` | `4000000` | Bits per second; a ceiling, not a fixed rate |
@@ -41,8 +43,11 @@ the file beats the default.** The file is described under Configuration below.
 | `-avd` | | AVD to boot at startup. Repeatable. Every installed AVD is listed either way |
 | `-gpu` | `host` | Emulator GPU mode. **Only `host` reaches 60fps** |
 | `-emulator-window` | `false` | Open the emulator's window when booting an AVD; off runs it headless with no audio |
+| `-emulator-slim` | `false` | Boot AVDs with a 2048 MB guest RAM cap (`-lowram -memory 2048`), `-no-window`, trimmed host subsystems, and non-essential guest apps disabled |
 | `-emulator-pause` | `300` | Seconds a headless emulator goes unused before it is paused; 0 never pauses |
-| `-emulator-shutdown` | `1800` | Seconds a headless emulator goes unused before it is shut down; 0 never shuts one down |
+| `-emulator-shutdown` | `1800` | Seconds a headless emulator goes unused before it is shut down; 0 never shuts one down, and also turns off the stop of an emulator stuck offline for 20 minutes (see `docs/targets.md`) |
+| `-simulator-pause` | `0` | Seconds a simulator loupe booted slim goes unused before it is frozen; 0 never freezes ([ios.md](ios.md#idle-freeze-and-shutdown)) |
+| `-simulator-shutdown` | `0` | Seconds a simulator loupe booted slim goes unused before it is shut down; 0 never shuts one down |
 | `-emulator-keep-state` | `false` | Save an emulator's state into its snapshot before shutting it down, so the next boot resumes it |
 | `-scrcpy-server` | embedded | Path to a jar to use instead of the embedded one |
 | `-scrcpy-version` | embedded | Version string for `-scrcpy-server`; must match that jar exactly |

@@ -40,7 +40,6 @@ import (
 	"io"
 	"io/fs"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -450,7 +449,7 @@ func writeAtomic(path string, b []byte) error {
 // disabled. The store is an undocumented CoreSimulator detail, so this read
 // back is the only evidence a slim boot took.
 func slimHonoured(ctx context.Context, udid string, wanted []string) (int, error) {
-	out, err := exec.CommandContext(ctx, "xcrun", "simctl", "spawn", udid, "launchctl", "print-disabled", "system").Output()
+	out, err := simctlCmd(ctx, udid, "spawn", udid, "launchctl", "print-disabled", "system").Output()
 	if err != nil {
 		return 0, fmt.Errorf("launchctl print-disabled: %w", err)
 	}
@@ -463,6 +462,9 @@ func slimHonoured(ctx context.Context, udid string, wanted []string) (int, error
 	}
 	return n, nil
 }
+
+// slimReadback is slimHonoured, a var so tests can answer the read back.
+var slimReadback = slimHonoured
 
 // parseDisabled reads launchctl print-disabled lines, `"label" => disabled`.
 func parseDisabled(out string) map[string]bool {

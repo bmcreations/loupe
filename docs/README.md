@@ -11,7 +11,7 @@ The top-level `README.md` says what loupe does. Start with
 | [running.md](running.md) | Every flag, the settings file, reading the stats overlay, tests and probes |
 | [targets.md](targets.md) | AVDs (boot, pause, idle shutdown, reset, New device), the Android phone keyboard, the clipboard, device frames |
 | [ios.md](ios.md) | iOS simulators through simcap, and physical iPhones and iPads |
-| [security.md](security.md) | What the token protects and what it doesn't, pairing a device, sessions and revoking them |
+| [security.md](security.md) | What the token protects and what it doesn't, pairing a device, sessions and revoking them, and sharing one device through a tunnel |
 | [cloud.md](cloud.md) | Cloud device providers: session limits, stops and forced drops, what a provider author hooks into, and per-provider notes |
 | [ci.md](ci.md) | loupe and a device on a GitHub-hosted runner: which device runs where, the limits, measured boot times |
 | [../action/README.md](../action/README.md) | The GitHub Action that installs a PR's APK and links the PR to the device |
@@ -21,9 +21,9 @@ The top-level `README.md` says what loupe does. Start with
 
 | Doc | What's in it |
 | --- | --- |
-| [agent-api.md](agent-api.md) | Every device route under `/api/*`, tap by text and `/api/sequence`, claims and the human hold |
-| [cli.md](cli.md) | `loupe <command>`: the MCP tools as shell commands, and how claims last between them |
-| [mcp.md](mcp.md) | `loupe mcp`, its tools, and pushing flags into Claude Code over channels |
+| [agent-api.md](agent-api.md) | Every device route under `/api/*`, tap by text and `/api/sequence`, claims and the human hold, the `/api/shares` routes and what a scoped session may call |
+| [cli.md](cli.md) | `loupe <command>`: the MCP tools as shell commands, `loupe share`, and how claims last between them |
+| [mcp.md](mcp.md) | `loupe mcp`, its tools, the `share` tool and scoped tokens, and pushing flags into Claude Code over channels |
 | [flags.md](flags.md) | A person flagging a screen or interrupting an agent, and where a flag can be sent |
 | [recording.md](recording.md) | Recording a target's encoder output to MP4 |
 | [api.schema.json](api.schema.json) | Request and response schema for the agent API |
@@ -57,5 +57,5 @@ The top-level `README.md` says what loupe does. Start with
 
 | Doc | What's in it |
 | --- | --- |
-| [roadmap.md](roadmap.md) | The open issues ranked into ready now, needs a decision and needs hardware, with size, dependencies and a first step |
+| [Open issues](https://github.com/bmcreations/loupe/issues) | Open bugs, enhancements and work ready to pick up |
 | [releasing.md](releasing.md) | Tagging a release, the Homebrew formula, and why simcap builds from source |

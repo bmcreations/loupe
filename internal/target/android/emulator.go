@@ -2,6 +2,7 @@ package android
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -11,6 +12,7 @@ import (
 	"strconv"
 	"sync"
 	"sync/atomic"
+	"testing"
 	"time"
 
 	"github.com/bmcreations/loupe/internal/target"
@@ -50,8 +52,12 @@ type EmulatorConfig struct {
 	// re-registering the target. Nil means headless.
 	Window func() bool
 	// KeepState reports whether a shutdown should first save the emulator's
-	// state into loupe-warm. Read at each shutdown. Nil means never.
+	// state into loupe-warm. Read at each boot and shutdown. Nil means never.
 	KeepState func() bool
+	// Slim reports whether a boot should use slim mode (2048 MB RAM cap,
+	// headless binary, trimmed host subsystems, and disabled guest bloat).
+	// Read at each boot. Nil means off.
+	Slim func() bool
 }
 
 func (c EmulatorConfig) withDefaults() EmulatorConfig {
@@ -110,6 +116,9 @@ type Emulator struct {
 
 	// pause is whether the VM is stopped for being idle. See emulatorpause.go.
 	pause pauseState
+	// unready is when adb first listed this AVD's live process as not ready.
+	// See unready.go.
+	unready unreadyState
 	// desc is the running device's last description, which Describe answers
 	// with while the emulator is paused and getprop would hang.
 	desc describeCache
@@ -224,6 +233,12 @@ func (e *Emulator) ensureBooted(ctx context.Context) (*Device, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
+	// An emulator that has sat unready past the limit is not waited on,
+	// whether it is attached from a cached listing, still ours, or neither.
+	if err := e.unreadyErr(ctx); err != nil {
+		return nil, err
+	}
+
 	if in := e.current(); in != nil && in.Info().Ready() {
 		// A paused emulator answers no getprop, so WaitForBoot and the scrcpy
 		// push after it would hang until something resumed it.
@@ -245,6 +260,13 @@ func (e *Emulator) ensureBooted(ctx context.Context) (*Device, error) {
 		return e.Attach(d), nil
 	}
 
+	// Everything past here waits on a boot or starts one. A caller that asked
+	// for a running target only is refused under e.mu, so a stop between its
+	// own check and this lock cannot become a boot.
+	if target.RunningOnly(ctx) {
+		return nil, fmt.Errorf("%s: %w", e.cfg.AVD, target.ErrNotRunning)
+	}
+
 	// Still booting from an earlier Open that ran out of budget. Starting a
 	// second emulator for the same AVD would be refused, so wait on this one.
 	if e.proc != nil && !closed(e.exited) {
@@ -262,11 +284,11 @@ func (e *Emulator) ensureBooted(ctx context.Context) (*Device, error) {
 
 	port := e.cfg.Port
 	if port == 0 {
-		p, err := reservePort(ctx, e.adb)
+		p, err := ReservePort(ctx, e.adb)
 		if err != nil {
 			return nil, err
 		}
-		defer releasePort(p)
+		defer ReleasePort(p)
 		port = p
 	}
 
@@ -279,13 +301,20 @@ func (e *Emulator) ensureBooted(ctx context.Context) (*Device, error) {
 		log.Printf("emulator %s: set target=%s (was API 0)", e.cfg.AVD, fixed)
 	}
 
-	snapshot, wipe := bootFrom(e.cfg.Dir)
+	keepState := e.cfg.KeepState != nil && e.cfg.KeepState()
+	slim := e.cfg.Slim != nil && e.cfg.Slim()
+	snapshot, wipe := bootFrom(e.cfg.Dir, keepState)
 	window := e.cfg.Window != nil && e.cfg.Window()
-	args := emulatorArgs(e.cfg.AVD, port, e.cfg.GPU, snapshot, window)
+	args := emulatorArgs(e.cfg.AVD, port, e.cfg.GPU, snapshot, window, slim)
 	if wipe {
 		args = append(args, "-wipe-data")
 	}
-	args = append(args, emulatorCameraArgs(e.cfg.AVD, e.cfg.EmulatorPath)...)
+	camArgs := emulatorCameraArgs(e.cfg.AVD, e.cfg.EmulatorPath)
+	if len(camArgs) > 0 {
+		args = append(args, camArgs...)
+	} else if slim {
+		args = append(args, "-camera-back", "none", "-camera-front", "none")
+	}
 	cmd := exec.Command(e.cfg.EmulatorPath, args...)
 	// The emulator's output is the only place it says whether the snapshot
 	// loaded. A file, not a pipe: the emulator outlives this process, and a
@@ -332,29 +361,25 @@ func (e *Emulator) ensureBooted(ctx context.Context) (*Device, error) {
 		// it for certain, and the next one tries again.
 		_ = os.Remove(filepath.Join(e.cfg.Dir, wipeMarker))
 	}
-	e.keepWarm(ctx, in.Info().Serial, snapshot, logPath, started)
+	e.keepWarm(ctx, in.Info().Serial, snapshot, logPath, started, slim)
 	return in, nil
 }
 
-// keepWarm saves WarmSnapshot after a boot that did not load it, and traces
-// how the boot went either way. It runs before anything is streamed: a
-// snapshot taken with a scrcpy server in the guest would restore that server
-// with its socket gone. The save pauses the device for about 2s, which lands
-// on the cold boot that is already slow, never on a warm one. A failed save
-// leaves the boot as it was; the next one is cold and tries again.
-func (e *Emulator) keepWarm(ctx context.Context, serial, snapshot, logPath string, started time.Time) {
+// keepWarm applies or reverts guest package slimming after a boot and traces
+// how the boot went. It no longer saves loupe-warm automatically: SaveWarm
+// (Save & Shut Down) and SaveState (emulatorKeepState) handle snapshots when
+// explicitly requested.
+func (e *Emulator) keepWarm(ctx context.Context, serial, snapshot, logPath string, started time.Time, slim bool) {
 	rec := map[string]any{
 		"kind":   "emulator",
 		"action": "boot",
 		"avd":    e.cfg.AVD,
 		"serial": serial,
 		"tookMs": time.Since(started).Milliseconds(),
+		"slim":   slim,
 	}
 	loaded := false
 	if snapshot != "" {
-		// With no log to read, a requested snapshot is taken to have loaded,
-		// so a missing cache dir costs a cold boot rather than a save on
-		// every boot.
 		loaded = true
 		if logPath != "" {
 			if b, err := os.ReadFile(logPath); err == nil {
@@ -362,25 +387,21 @@ func (e *Emulator) keepWarm(ctx context.Context, serial, snapshot, logPath strin
 			}
 		}
 	}
-	switch {
-	case loaded:
+	if loaded {
 		rec["snapshot"] = "loaded"
-	case e.cfg.Dir == "":
+	} else {
 		rec["snapshot"] = "cold"
-	default:
-		t0 := time.Now()
-		if err := e.adb.SaveSnapshot(ctx, serial, WarmSnapshot); err != nil {
-			rec["snapshot"] = "saveFailed"
-			rec["error"] = err.Error()
-		} else {
-			rec["snapshot"] = "saved"
-			// The state someone saved on purpose is gone with the old
-			// loupe-warm.
-			if err := e.clearStartMarker(); err != nil {
-				rec["markerError"] = err.Error()
-			}
+	}
+	if e.cfg.Dir != "" {
+		slimCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		changed, err := applySlimPackages(slimCtx, e.adb, serial, e.cfg.Dir, slim)
+		cancel()
+		if changed > 0 {
+			rec["slimPackagesChanged"] = changed
 		}
-		rec["saveMs"] = time.Since(t0).Milliseconds()
+		if err != nil {
+			rec["slimError"] = err.Error()
+		}
 	}
 	if e.cfg.Trace != nil {
 		e.cfg.Trace(rec)
@@ -490,48 +511,210 @@ const (
 	lastConsolePort  = 5584
 )
 
-// ports holds the console ports reserved by boots still in progress. Between
-// choosing a port and the emulator binding it, nothing on the machine shows it
-// as taken, so two AVDs opened at once would otherwise both choose the first
-// free one.
+// ports holds the console ports this loupe has taken: by boots still in
+// progress, by emulators it runs, and by engines it adopted. Between choosing
+// a port and the emulator binding it, nothing on the machine shows it as
+// taken, so two AVDs opened at once would otherwise both choose the first free
+// one. Each taken pair also holds a lock file, so another loupe on the host
+// skips it too; the kernel drops the lock when this process dies.
 var ports = struct {
 	sync.Mutex
 	reserved map[int]bool
-}{reserved: map[int]bool{}}
+	locks    map[int]*os.File
+	// first and last bound the ports handed out, and lockDir holds their
+	// lock files ("" for the default). Tests move all three.
+	first, last int
+	lockDir     string
+}{reserved: map[int]bool{}, locks: map[int]*os.File{}, first: firstConsolePort, last: lastConsolePort}
 
-// reservePort chooses a free console port: even, in adb's discovery range,
-// not a serial adb already lists, and with nothing listening on it or on the
-// adb port after it.
-func reservePort(ctx context.Context, adb ADB) (int, error) {
+// FakePorts makes ReservePort hand out console ports first..last and keep
+// its lock files in dir, until the returned func is called. Tests use it to
+// stay off adb's range and the lock files of a running loupe; outside a test
+// binary it panics.
+func FakePorts(first, last int, dir string) (restore func()) {
+	if !testing.Testing() {
+		panic("android: FakePorts called outside a test")
+	}
+	ports.Lock()
+	defer ports.Unlock()
+	oldFirst, oldLast, oldDir := ports.first, ports.last, ports.lockDir
+	ports.first, ports.last, ports.lockDir = first, last, dir
+	return func() {
+		ports.Lock()
+		defer ports.Unlock()
+		ports.first, ports.last, ports.lockDir = oldFirst, oldLast, oldDir
+	}
+}
+
+// adbHoldsSerial reports whether adb listing a serial in state keeps its
+// pair taken. An offline row is what adb keeps for a while after the emulator
+// or adbd behind it is gone, so it holds the pair only through the listening
+// check: offline with nothing listening is free.
+func adbHoldsSerial(state string) bool {
+	return state != "offline"
+}
+
+// ReservePort chooses a free console port: even, in adb's discovery range,
+// not taken by this loupe or locked by another, not a serial adb lists ready
+// or unauthorized, and with both it and the adb port after it refusing a
+// connection. A pair whose lock file cannot be taken is skipped: without the
+// lock, another loupe could choose it before the emulator binds it. A dial
+// that times out or fails another way shows nothing, so its pair is skipped
+// too, and once such dials have taken portProbeBudget the pairs left are not
+// probed. When none is free the error counts why each pair is taken. A ctx
+// that ends first ends the search with its cause, and nothing stays reserved.
+func ReservePort(ctx context.Context, adb ADB) (int, error) {
 	listed := map[string]bool{}
-	if devices, err := adb.Devices(ctx); err == nil {
+	devices, listErr := adb.Devices(ctx)
+	if ctx.Err() != nil {
+		return 0, context.Cause(ctx)
+	}
+	if listErr == nil {
 		for _, d := range devices {
-			listed[d.Serial] = true
+			if adbHoldsSerial(d.State) {
+				listed[d.Serial] = true
+			}
 		}
 	}
 	ports.Lock()
 	defer ports.Unlock()
-	for p := firstConsolePort; p <= lastConsolePort; p += 2 {
-		if ports.reserved[p] || listed["emulator-"+strconv.Itoa(p)] || listening(p) || listening(p+1) {
+	var mine, host, byAdb, unlocked, unsure int
+	var lockErr error
+	var unsureFor time.Duration
+	for p := ports.first; p <= ports.last; p += 2 {
+		if ctx.Err() != nil {
+			return 0, context.Cause(ctx)
+		}
+		if ports.reserved[p] {
+			mine++
+			continue
+		}
+		if listed["emulator-"+strconv.Itoa(p)] {
+			byAdb++
+			continue
+		}
+		lock, held, err := lockPort(ports.lockDir, p)
+		if err != nil {
+			unlocked++
+			lockErr = err
+			continue
+		}
+		if held {
+			host++
+			continue
+		}
+		st := portUnsure
+		if unsureFor < portProbeBudget {
+			start := time.Now()
+			if st = probePort(ctx, p); st == portFree {
+				st = probePort(ctx, p+1)
+			}
+			if st == portUnsure {
+				unsureFor += time.Since(start)
+			}
+		}
+		if st != portFree || ctx.Err() != nil {
+			if lock != nil {
+				lock.Close()
+			}
+			if ctx.Err() != nil {
+				return 0, context.Cause(ctx)
+			}
+			if st == portBusy {
+				host++
+			} else {
+				unsure++
+			}
 			continue
 		}
 		ports.reserved[p] = true
+		if lock != nil {
+			ports.locks[p] = lock
+		}
 		return p, nil
 	}
-	return 0, fmt.Errorf("no free emulator console port between %d and %d", firstConsolePort, lastConsolePort)
+	msg := fmt.Sprintf("no free emulator console port between %d and %d: %d reserved by this loupe, %d in use on the host, %d listed by adb",
+		ports.first, ports.last, mine, host, byAdb)
+	if listErr != nil {
+		msg += "; adb listing failed: " + listErr.Error()
+	}
+	if lockErr != nil {
+		msg += fmt.Sprintf("; %d without a lock file: %v", unlocked, lockErr)
+	}
+	if unsure > 0 {
+		msg += fmt.Sprintf("; %d did not answer the listening check", unsure)
+	}
+	return 0, errors.New(msg)
 }
 
-func releasePort(p int) {
+// ReleasePort frees a port ReservePort or ClaimPort took, and drops its lock.
+func ReleasePort(p int) {
 	ports.Lock()
 	defer ports.Unlock()
 	delete(ports.reserved, p)
+	if lock := ports.locks[p]; lock != nil {
+		lock.Close()
+		delete(ports.locks, p)
+	}
 }
 
-func listening(port int) bool {
-	c, err := net.DialTimeout("tcp", "127.0.0.1:"+strconv.Itoa(port), 200*time.Millisecond)
-	if err != nil {
-		return false
+// ClaimPort marks console port p taken, so ReservePort does not hand it out
+// while an engine adopted from an earlier run holds it, and takes its lock.
+// It fails, and takes nothing, when another loupe holds the lock or the lock
+// file cannot be taken.
+func ClaimPort(p int) error {
+	ports.Lock()
+	defer ports.Unlock()
+	if ports.locks[p] == nil {
+		lock, held, err := lockPort(ports.lockDir, p)
+		switch {
+		case held:
+			return errors.New("another loupe holds its lock")
+		case err != nil:
+			return fmt.Errorf("lock: %w", err)
+		case lock != nil:
+			ports.locks[p] = lock
+		}
 	}
-	c.Close()
-	return true
+	ports.reserved[p] = true
+	return nil
+}
+
+// PortReserved reports whether console port p is taken by ReservePort or
+// ClaimPort.
+func PortReserved(p int) bool {
+	ports.Lock()
+	defer ports.Unlock()
+	return ports.reserved[p]
+}
+
+// portProbeBudget bounds the time ReservePort spends on dials that neither
+// connect nor are refused; past it the pairs left count as not answering.
+var portProbeBudget = time.Second
+
+// dialPort connects to port on the loopback. Tests replace it.
+var dialPort = func(ctx context.Context, port int) (net.Conn, error) {
+	d := net.Dialer{Timeout: 200 * time.Millisecond}
+	return d.DialContext(ctx, "tcp", "127.0.0.1:"+strconv.Itoa(port))
+}
+
+type portState int
+
+const (
+	portFree   portState = iota // the connection was refused
+	portBusy                    // something accepted it
+	portUnsure                  // the dial timed out or failed another way
+)
+
+func probePort(ctx context.Context, port int) portState {
+	c, err := dialPort(ctx, port)
+	switch {
+	case err == nil:
+		c.Close()
+		return portBusy
+	case connRefused(err):
+		return portFree
+	default:
+		return portUnsure
+	}
 }

@@ -31,8 +31,10 @@ import (
 	"github.com/bmcreations/loupe/internal/target/ios"
 
 	"github.com/bmcreations/loupe/internal/target/android"
+	"github.com/bmcreations/loupe/internal/target/android/apksim"
 
 	"github.com/bmcreations/loupe/internal/awake"
+	"github.com/bmcreations/loupe/internal/bonjour"
 	"github.com/bmcreations/loupe/internal/clipshare"
 	"github.com/bmcreations/loupe/internal/cloud"
 	"github.com/bmcreations/loupe/internal/config"
@@ -200,6 +202,11 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == "pair" {
 		os.Exit(runPair(os.Args[2:]))
 	}
+	// `loupe share` mints a share with the master token and holds a tunnel
+	// open to it until Ctrl-C; the token itself never leaves this process.
+	if len(os.Args) > 1 && os.Args[1] == "share" {
+		os.Exit(runShare(os.Args[2:]))
+	}
 	if len(os.Args) > 1 && os.Args[1] == "sessions" {
 		os.Exit(runSessions(os.Args[2:]))
 	}
@@ -267,14 +274,19 @@ func main() {
 		emuPauseSec   = flag.Int("emulator-pause", def.EmulatorPauseSec, "seconds a headless emulator goes unused before it is paused; 0 never pauses")
 		emuShutSec    = flag.Int("emulator-shutdown", def.EmulatorShutdownSec, "seconds a headless emulator goes unused before it is shut down; 0 never shuts one down")
 		emuKeepFlag   = flag.Bool("emulator-keep-state", def.EmulatorKeepState, "save an emulator's state into its snapshot before shutting it down, so the next boot resumes it")
+		emuSlimFlag   = flag.Bool("emulator-slim", def.EmulatorSlim, "boot AVDs with a 2048 MB RAM cap, headless binary, trimmed host subsystems, and non-essential guest apps disabled")
 		simSlimFlag   = flag.Bool("simulator-slim", def.SimulatorSlim, "boot simulators with background daemons disabled, which frees most of their memory")
+		simPauseSec   = flag.Int("simulator-pause", def.SimulatorPauseSec, "seconds a simulator this server booted slim goes unused before it is frozen; 0 never freezes")
+		simShutSec    = flag.Int("simulator-shutdown", def.SimulatorShutdownSec, "seconds a simulator this server booted slim goes unused before it is shut down; 0 never shuts one down")
 		shareClipFlag = flag.Bool("shared-clipboard", def.SharedClipboard, "share one clipboard across every open target and this Mac's pasteboard")
+		apksimFlag    = flag.Bool("apksim", def.APKSim, "offer apksim devices, which run one Android app natively on this Mac; needs an android CLI with the apksim command")
 		emuWindowFlag = flag.Bool("emulator-window", def.EmulatorWindow, "open the emulator's window when booting an AVD; off runs it headless with no audio")
 		tracePath     = flag.String("trace", "", "write a JSON-lines trace of per-second stream metrics to this file")
 		t3Projects    = flag.String("t3-projects", "", "comma-separated T3 Code project paths whose threads a flag can be sent to")
 		feedbackRelay = flag.Bool("feedback-relay", false, "send agents' loupe feedback reports to loupe's maintainer (default: on, or off when LOUPE_FEEDBACK=0 or another app bundles loupe)")
 		tlsCert       = flag.String("tls-cert", "", "TLS certificate; serve HTTPS directly instead of behind a proxy")
 		tlsKey        = flag.String("tls-key", "", "TLS private key, required with -tls-cert")
+		bonjourFlag   = flag.Bool("bonjour", def.Bonjour, "advertise _loupe._tcp on the local network when serving TLS on a non-loopback address")
 		insecureHTTP  = flag.Bool("insecure-http", false, "serve plain HTTP on an address other machines can reach; without it, plain HTTP is loopback only")
 		token         = flag.String("token", "", "shared token every request must present (default: read or create one in the cache dir)")
 		noAuth        = flag.Bool("no-auth", false, "serve with no token at all; anyone who can reach the port can drive any device")
@@ -326,6 +338,9 @@ func main() {
 	if !pinned["emulatorWindow"] {
 		*emuWindowFlag = cfg.EmulatorWindow
 	}
+	if !pinned["emulatorSlim"] {
+		*emuSlimFlag = cfg.EmulatorSlim
+	}
 	if !pinned["emulatorKeepState"] {
 		*emuKeepFlag = cfg.EmulatorKeepState
 	}
@@ -335,15 +350,32 @@ func main() {
 	if !pinned["sharedClipboard"] {
 		*shareClipFlag = cfg.SharedClipboard
 	}
+	if !pinned["apksim"] {
+		*apksimFlag = cfg.APKSim
+	}
 	if !pinned["emulatorPauseSec"] {
 		*emuPauseSec = cfg.EmulatorPauseSec
 	}
 	if !pinned["emulatorShutdownSec"] {
 		*emuShutSec = cfg.EmulatorShutdownSec
 	}
+	if !pinned["simulatorPauseSec"] {
+		*simPauseSec = cfg.SimulatorPauseSec
+	}
+	if !pinned["simulatorShutdownSec"] {
+		*simShutSec = cfg.SimulatorShutdownSec
+	}
+	// The file passed Validate on its own; a flag pins one timer of the pair
+	// and can break it, so check the pair this process will run with.
+	if err := config.SimulatorIdle(*simPauseSec, *simShutSec); err != nil {
+		fmt.Fprintf(os.Stderr, "loupe: -simulator-pause and -simulator-shutdown with %s: %v\n", cfgPath, err)
+		os.Exit(2)
+	}
 	// Read at each boot, so a PUT reaches the next AVD this server starts.
 	var emuWindow atomic.Bool
 	emuWindow.Store(*emuWindowFlag)
+	var emuSlim atomic.Bool
+	emuSlim.Store(*emuSlimFlag)
 	// Read at each shutdown, so a PUT reaches emulators already running.
 	var emuKeep atomic.Bool
 	emuKeep.Store(*emuKeepFlag)
@@ -352,6 +384,9 @@ func main() {
 	}
 	if !pinned["tlsKey"] {
 		*tlsKey = cfg.TLSKey
+	}
+	if !pinned["bonjour"] {
+		*bonjourFlag = cfg.Bonjour
 	}
 	if !pinned["tracePath"] {
 		*tracePath = cfg.TracePath
@@ -409,6 +444,8 @@ func main() {
 	mgr.SetEmulatorShutdown(time.Duration(*emuShutSec) * time.Second)
 	mgr.SetAdaptiveBitRate(*adaptive)
 	mgr.SetSimulatorSlim(*simSlimFlag)
+	mgr.SetSimulatorPause(time.Duration(*simPauseSec) * time.Second)
+	mgr.SetSimulatorShutdown(time.Duration(*simShutSec) * time.Second)
 	// Off until sharedClipboard is: the Mac's pasteboard can hold passwords.
 	share := clipshare.New()
 	share.SetEnabled(*shareClipFlag)
@@ -499,6 +536,7 @@ func main() {
 					Trace:        tracer.Record,
 					Window:       emuWindow.Load,
 					KeepState:    emuKeep.Load,
+					Slim:         emuSlim.Load,
 				}, jar, scrcpyVersion)
 				if !mgr.RegisterScanned(e, scannedAt) {
 					continue
@@ -530,6 +568,7 @@ func main() {
 					Trace:     tracer.Record,
 					Window:    emuWindow.Load,
 					KeepState: emuKeep.Load,
+					Slim:      emuSlim.Load,
 				}, jar, scrcpyVersion)
 				mgr.Register(e)
 				registered++
@@ -546,6 +585,9 @@ func main() {
 	// already own. Every device is registered, ready or not: one that is
 	// unauthorized is listed with the reason, which is how the user learns to
 	// accept the prompt.
+	// feed is adb's device sync, nil without adb. apksim adoption replays its
+	// last listing.
+	var feed *deviceSync
 	if needScrcpy && !skipADB {
 		build := func(d android.DeviceInfo) target.Target {
 			return android.NewDevice(adb, d, jar, scrcpyVersion)
@@ -556,32 +598,39 @@ func main() {
 		names := func(ctx context.Context, ds []android.DeviceInfo) []android.DeviceInfo {
 			return models.Resolve(ctx, avds.Resolve(ctx, ds))
 		}
+		feed = &deviceSync{names: names, forget: avds.Reset, apply: func(ds []android.DeviceInfo) int {
+			return mgr.SyncDevices(ds, build)
+		}}
 		devices, err := adb.Devices(ctx)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "warning: adb device discovery failed: %v\n", err)
 		}
-		devices = names(ctx, devices)
+		devices = feed.listed(ctx, devices)
 		for _, d := range devices {
 			switch {
 			case d.AVD != "":
 				fmt.Printf("target: %s (running avd:%s)\n", d.Serial, d.AVD)
+			case d.Emulator && d.Class == android.EmulatorDroidsim:
+				fmt.Printf("target: %s (droidsim instance, not listed as a device)\n", d.Serial)
+			case d.Emulator && d.Class == android.EmulatorPending:
+				fmt.Printf("target: %s (emulator not yet identified, adb state is %q; held until it is)\n", d.Serial, d.State)
 			case d.Emulator:
-				// An emulator whose AVD this scan did not find is still an adb
-				// device and streams fine, so register it rather than skipping.
+				// An emulator that is neither an AVD nor droidsim is still an adb
+				// device and streams fine, so register it.
 				fmt.Printf("target: %s (running emulator)\n", d.Label())
 			case !d.Ready():
 				fmt.Printf("target: %s (not ready, adb state is %q)\n", d.Serial, d.State)
 			default:
 				fmt.Printf("target: %s\n", d.Label())
 			}
-			if d.Ready() {
+			if d.Ready() && (!d.Emulator || d.AVD != "" || d.Class == android.EmulatorOther) {
 				registered++
 			}
 		}
-		mgr.SyncDevices(devices, build)
+		go feed.retryPending(ctx)
 		go func() {
 			defer close(watcherDone)
-			watchDevices(ctx, adb, names, mgr, build, tracer, adbKick)
+			watchDevices(ctx, adb, feed, mgr, tracer, adbKick)
 		}()
 	} else {
 		close(watcherDone)
@@ -590,30 +639,18 @@ func main() {
 	// Simulators are listed only when simcap is built. A simulator in the
 	// picker that fails every open with "simcap is not built" is a target
 	// the viewer can see and cannot watch, which is worse than its absence.
-	// simcapBin is set only once simctl lists simulators and simcap runs; a
-	// simulator created without both would never reach the picker.
+	// simcapBin is set once simcap runs, whether or not simctl's first
+	// listing worked: the poller retries it (simstart.go).
 	var simcapBin string
 	if !*noSimulators && runtime.GOOS == "darwin" {
-		if bin, err := filepath.Abs(*simcapPath); err != nil {
-			fmt.Fprintf(os.Stderr, "warning: simcap path: %v\n", err)
-		} else if _, err := os.Stat(bin); err != nil {
-			fmt.Printf("simulators: not listed, %s is not built (make simcap)\n", bin)
-		} else if err := ios.CheckSimcap(ctx, bin); err != nil {
-			fmt.Printf("simulators: not listed, %v (make simcap)\n", err)
-		} else if sims, err := ios.ListSimulators(ctx); err != nil {
-			fmt.Fprintf(os.Stderr, "warning: iOS simulator discovery failed: %v\n", err)
-		} else {
-			mgr.SyncSimulators(sims, bin)
-			for _, sim := range sims {
-				fmt.Printf("target: %s (%s, iOS %s, %s)\n", ios.SimulatorID(sim.UDID), sim.Name, sim.OSVersion, sim.State)
-			}
-			registered += len(sims)
-			simcapBin = bin
-			// A lookup of a sim: id not listed yet lists simctl once, so
-			// `simctl create` then `boot sim:<udid>` does not wait on the poll.
-			mgr.SetSimulatorRescan(func() { syncSimulators(ctx, mgr, bin, ios.ListSimulators) })
-			go watchSimulators(ctx, mgr, bin)
-		}
+		// A server killed with a simulator frozen left it stopped; thaw it
+		// before the first listing asks simctl about it.
+		ios.SetFreezeHooks(*addr, tracer.Record)
+		ios.SweepAtStart(ctx)
+		go mgr.WatchIdleSimulators(ctx)
+		var n int
+		simcapBin, n = startSimulators(ctx, mgr, *simcapPath, ios.CheckSimcap, ios.ListSimulators, newSimListLog())
+		registered += n
 	}
 
 	// The Mac's own pasteboard joins the shared clipboard whenever simcap is
@@ -664,30 +701,36 @@ func main() {
 	// the file: a flag pins its setting for the life of the process, so the
 	// two diverge the moment the API writes one that a flag already holds.
 	inForce := config.Config{
-		Addr:                *addr,
-		MaxSize:             *maxSize,
-		MaxFPS:              *maxFPS,
-		BitRate:             *bitrate,
-		VideoCodec:          *videoCodec,
-		KeyframeIntervalSec: *keyframeSecs,
-		MaxBufferMs:         *maxBufferMs,
-		HumanHoldMs:         *humanHoldMs,
-		AdaptiveBitRate:     *adaptive,
-		EmulatorWindow:      *emuWindowFlag,
-		EmulatorPauseSec:    *emuPauseSec,
-		EmulatorShutdownSec: *emuShutSec,
-		EmulatorKeepState:   *emuKeepFlag,
-		SimulatorSlim:       *simSlimFlag,
-		SharedClipboard:     *shareClipFlag,
-		TLSCert:             *tlsCert,
-		TLSKey:              *tlsKey,
-		TracePath:           *tracePath,
-		T3Projects:          *t3Projects,
-		FeedbackRelay:       relaySetting,
+		Addr:                 *addr,
+		MaxSize:              *maxSize,
+		MaxFPS:               *maxFPS,
+		BitRate:              *bitrate,
+		VideoCodec:           *videoCodec,
+		KeyframeIntervalSec:  *keyframeSecs,
+		MaxBufferMs:          *maxBufferMs,
+		HumanHoldMs:          *humanHoldMs,
+		AdaptiveBitRate:      *adaptive,
+		EmulatorWindow:       *emuWindowFlag,
+		EmulatorSlim:         *emuSlimFlag,
+		EmulatorPauseSec:     *emuPauseSec,
+		EmulatorShutdownSec:  *emuShutSec,
+		EmulatorKeepState:    *emuKeepFlag,
+		SimulatorSlim:        *simSlimFlag,
+		SimulatorPauseSec:    *simPauseSec,
+		SimulatorShutdownSec: *simShutSec,
+		SharedClipboard:      *shareClipFlag,
+		APKSim:               *apksimFlag,
+		TLSCert:              *tlsCert,
+		TLSKey:               *tlsKey,
+		Bonjour:              *bonjourFlag,
+		TracePath:            *tracePath,
+		T3Projects:           *t3Projects,
+		FeedbackRelay:        relaySetting,
 	}
 
 	api := httpapi.NewServer(mgr, web.FS, tracer)
 	api.SetVersion(loupeVersion())
+	api.SetDistribution(httpapi.DistributionFromEnv())
 	// Detected once, off the startup path; a GET /api/config that arrives
 	// first waits for this one run rather than starting its own.
 	hostModel := sync.OnceValue(func() string { return httpapi.DetectHostModel(context.Background()) })
@@ -767,9 +810,36 @@ func main() {
 		FindCLI:   findCLI, SDK: sdkRoot,
 		FindADB:      func() string { return android.FindADB(*adbPath) },
 		ADBInstalled: kickADB,
-		Trace:        tracer.Record,
+		// An install or upgrade can bring the apksim command: list the rows.
+		Changed: func() { go api.SyncAPKSim() },
+		Trace:   tracer.Record,
 	})
 	api.SetAndroidTools(androidTools)
+	// apksim simulators: rows while the setting is on and the CLI has the
+	// command. Turning the setting on lists them and adopts engines a
+	// previous loupe left running; the config apply func below passes every
+	// change on.
+	if apksimStore, err := apksim.DefaultStore(); err != nil {
+		fmt.Fprintf(os.Stderr, "warning: apksim off, no place for its files: %v\n", err)
+		androidTools.SetAPKSim(*apksimFlag)
+	} else {
+		apksimRT := apksim.NewRuntime(apksim.RuntimeConfig{
+			Store:   apksimStore,
+			Video:   apksim.NewVideo(),
+			CLI:     findCLI,
+			PackDir: androidTools.APKSimPackDir,
+			ADB:     adb,
+		})
+		apksimHost := httpapi.NewAPKSimHost(ctx, apksimRT, androidTools.APKSimOffered, androidTools.APKSimPackDir)
+		if feed != nil {
+			// An adopted engine's serial was dropped from adb's listings as a
+			// droidsim instance nothing owned; offer it to its row now.
+			apksimHost.OnAdopt(func() { feed.replay(ctx) })
+		}
+		api.SetAPKSimHost(apksimHost)
+		api.SetAPKSim(*apksimFlag)
+	}
+
 	cloudDir := filepath.Dir(cfgPath)
 	cloudReg := cloud.NewRegistry()
 	credStore, err := cloud.NewCredStore(filepath.Join(cloudDir, "cloud-credentials.json"))
@@ -850,11 +920,15 @@ func main() {
 		mgr.SetHumanHold(time.Duration(c.HumanHoldMs) * time.Millisecond)
 		mgr.SetAdaptiveBitRate(c.AdaptiveBitRate)
 		emuWindow.Store(c.EmulatorWindow)
+		emuSlim.Store(c.EmulatorSlim)
 		emuKeep.Store(c.EmulatorKeepState)
 		mgr.SetSimulatorSlim(c.SimulatorSlim)
+		api.SetAPKSim(c.APKSim)
 		share.SetEnabled(c.SharedClipboard)
 		mgr.SetEmulatorPause(time.Duration(c.EmulatorPauseSec) * time.Second)
 		mgr.SetEmulatorShutdown(time.Duration(c.EmulatorShutdownSec) * time.Second)
+		mgr.SetSimulatorPause(time.Duration(c.SimulatorPauseSec) * time.Second)
+		mgr.SetSimulatorShutdown(time.Duration(c.SimulatorShutdownSec) * time.Second)
 	}).WithFeedbackEnv(feedbackEnv))
 	fmt.Printf("config: %s\n", cfgPath)
 	fmt.Printf("feedback relay: %s\n", config.ResolveFeedbackRelay(relaySetting, feedbackEnv).Reason)
@@ -891,6 +965,9 @@ func main() {
 	// A claim wait can run for an hour, and Shutdown waits for running
 	// requests, so they end first, with a 503 that says to wait again.
 	srv.RegisterOnShutdown(api.EndClaimWaits)
+	// A held share's owner connection runs as long as the share does; ending
+	// it revokes the share, which a restart would do anyway.
+	srv.RegisterOnShutdown(api.EndShareHolds)
 
 	// WebTransport runs over HTTP/3, which is QUIC over UDP, so it needs its
 	// own listener on the same port number and a real certificate. It cannot
@@ -942,6 +1019,21 @@ func main() {
 		fmt.Fprintf(os.Stderr, "server: %v\n", err)
 		os.Exit(1)
 	}
+	var bonjourReg *bonjour.Registration
+	if bonjour.ShouldAdvertise(*bonjourFlag, useTLS, *addr) {
+		if tcpAddr, ok := ln.Addr().(*net.TCPAddr); ok && tcpAddr.Port > 0 {
+			reg, bErr := bonjour.Start(ctx, bonjour.Options{
+				Port:   tcpAddr.Port,
+				HostID: clipshare.HostID(ctx),
+				Trace:  tracer.Record,
+			})
+			if bErr != nil {
+				fmt.Fprintf(os.Stderr, "warning: bonjour disabled: %v\n", bErr)
+			} else {
+				bonjourReg = reg
+			}
+		}
+	}
 	if extMgr != nil {
 		extMgr.Start(ctx)
 	}
@@ -975,6 +1067,13 @@ func main() {
 	<-sig
 
 	fmt.Println("\nshutting down")
+	// A simulator this server froze would stay stopped once it exits, so
+	// thaw them before anything else on the way out.
+	if !*noSimulators && runtime.GOOS == "darwin" {
+		thawCtx, thawCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		ios.ThawMine(thawCtx)
+		thawCancel()
+	}
 	// Cloud devices bill until they stop, and launchd SIGKILLs loupe a few
 	// seconds after its SIGTERM, so their stops start first, alongside the
 	// HTTP shutdown, and finish before sessions close.
@@ -1001,6 +1100,9 @@ func main() {
 	}
 	<-billed
 	cancel()
+	if bonjourReg != nil {
+		bonjourReg.Stop()
+	}
 	mgr.Shutdown()
 	// Sessions closing end every recording as sessionEnded; this waits for
 	// each to finish its file and metadata.
@@ -1154,14 +1256,15 @@ func settle(fs *flag.FlagSet, path string) (string, config.Config, map[string]bo
 	return path, cfg, pinned, nil
 }
 
-// simulatorPoll is how often simctl is listed. There is no track-devices for
-// simctl; a listing costs about 0.24s with 19 simulators installed.
-const simulatorPoll = 5 * time.Second
+// simulatorPoll is how often simctl is listed, and how long one listing may
+// take. There is no track-devices for simctl; a listing costs about 0.24s
+// with 19 simulators installed. A variable so tests shorten it.
+var simulatorPoll = 5 * time.Second
 
 // watchSimulators keeps the simulators in the target list in step with
 // simctl, so one created, deleted, booted or shut down in Xcode shows up
 // without a restart.
-func watchSimulators(ctx context.Context, mgr *httpapi.Manager, simcap string) {
+func watchSimulators(ctx context.Context, mgr *httpapi.Manager, simcap string, list simLister, log *simListLog) {
 	tick := time.NewTicker(simulatorPoll)
 	defer tick.Stop()
 	for {
@@ -1170,7 +1273,7 @@ func watchSimulators(ctx context.Context, mgr *httpapi.Manager, simcap string) {
 			return
 		case <-tick.C:
 		}
-		syncSimulators(ctx, mgr, simcap, ios.ListSimulators)
+		_, _ = syncSimulators(ctx, mgr, simcap, list, log)
 	}
 }
 
@@ -1178,17 +1281,30 @@ func watchSimulators(ctx context.Context, mgr *httpapi.Manager, simcap string) {
 // for a lookup's rescan alike. listedAt is taken before simctl runs, so
 // SyncSimulatorsAt drops a listing older than one already applied and skips a
 // simulator unregistered while it ran.
-func syncSimulators(ctx context.Context, mgr *httpapi.Manager, simcap string, list func(context.Context) ([]ios.SimInfo, error)) {
+//
+// A failed listing goes to log, unless ctx itself ended (the server is
+// stopping), and returns its error.
+func syncSimulators(ctx context.Context, mgr *httpapi.Manager, simcap string, list simLister, log *simListLog) ([]ios.SimInfo, error) {
 	lctx, cancel := context.WithTimeout(ctx, simulatorPoll)
 	defer cancel()
 	listedAt := time.Now()
 	sims, err := list(lctx)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, err
+		}
+		if errors.Is(lctx.Err(), context.DeadlineExceeded) {
+			// simctl killed at the bound reads "signal: killed".
+			err = fmt.Errorf("timed out after %s", simulatorPoll)
+		}
+		log.failed(err)
 		// A failed listing is not every simulator deleted. Keep the last
 		// one rather than marking them all missing.
-		return
+		return nil, err
 	}
+	log.listed(len(sims))
 	mgr.SyncSimulatorsAt(listedAt, sims, simcap)
+	return sims, nil
 }
 
 // iosDevicePoll is how often devicectl is listed. Like simctl it has no
@@ -1230,8 +1346,10 @@ func watchIOSDevices(ctx context.Context, mgr *httpapi.Manager) {
 // connection, which is what target.ADBHealth is for: after a few failures in
 // a row adb targets are reported unavailable with the reason, and after a
 // few more the server is restarted. A receive on kick ends the wait between
-// tries early, for adb that has just been installed.
-func watchDevices(ctx context.Context, adb android.ADB, names func(context.Context, []android.DeviceInfo) []android.DeviceInfo, mgr *httpapi.Manager, build func(android.DeviceInfo) target.Target, tr *trace.Writer, kick <-chan struct{}) {
+// tries early, for adb that has just been installed. Each listing goes
+// through feed, which also tries emulator serials still pending again
+// between listings.
+func watchDevices(ctx context.Context, adb android.ADB, feed *deviceSync, mgr *httpapi.Manager, tr *trace.Writer, kick <-chan struct{}) {
 	health := android.NewADBHealth()
 	backoff := time.Second
 	for {
@@ -1245,8 +1363,9 @@ func watchDevices(ctx context.Context, adb android.ADB, names func(context.Conte
 					tr.Record(map[string]any{"kind": "adb", "state": "reachable"})
 				}
 			}
-			mgr.SyncDevices(names(ctx, ds), build)
+			feed.listed(ctx, ds)
 		})
+		feed.reset()
 		if ctx.Err() != nil {
 			return
 		}

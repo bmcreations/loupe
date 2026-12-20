@@ -1,9 +1,13 @@
 package httpapi
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -49,29 +53,24 @@ func crashQuery(r *http.Request, now time.Time) (target.CrashQuery, error) {
 	return q, nil
 }
 
-// crasher is the target's Crasher, or a 501 written to w.
-func (s *Server) crasher(w http.ResponseWriter, r *http.Request) (target.Target, target.Crasher, bool) {
+// handleCrashes lists the target's crash reports, newest first: the last
+// ?limit= of them (20 by default), or those since ?since=. A row is a
+// summary; /api/crashes/{id} is the report itself. Reads are not
+// arbitrated, and nothing of a report reaches the trace.
+func (s *Server) handleCrashes(w http.ResponseWriter, r *http.Request) {
 	t, ok := s.agentTarget(w, r)
 	if !ok {
-		return nil, nil, false
+		return
+	}
+	if pt, isPeer := t.(*target.PeerTarget); isPeer {
+		s.peerCrashes(w, r, pt)
+		return
 	}
 	c, ok := t.(target.Crasher)
 	if !ok {
 		writeJSON(w, http.StatusNotImplemented, ErrorResponse{
 			Error: fmt.Sprintf("target %q has no crash reports", t.ID()),
 		})
-		return nil, nil, false
-	}
-	return t, c, true
-}
-
-// handleCrashes lists the target's crash reports, newest first: the last
-// ?limit= of them (20 by default), or those since ?since=. A row is a
-// summary; /api/crashes/{id} is the report itself. Reads are not
-// arbitrated, and nothing of a report reaches the trace.
-func (s *Server) handleCrashes(w http.ResponseWriter, r *http.Request) {
-	t, c, ok := s.crasher(w, r)
-	if !ok {
 		return
 	}
 	q, err := crashQuery(r, time.Now())
@@ -109,8 +108,19 @@ func (s *Server) handleCrash(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: fmt.Sprintf("%q is not a crash id", id)})
 		return
 	}
-	t, c, ok := s.crasher(w, r)
+	t, ok := s.agentTarget(w, r)
 	if !ok {
+		return
+	}
+	if pt, isPeer := t.(*target.PeerTarget); isPeer {
+		s.peerCrash(w, r, pt, id)
+		return
+	}
+	c, ok := t.(target.Crasher)
+	if !ok {
+		writeJSON(w, http.StatusNotImplemented, ErrorResponse{
+			Error: fmt.Sprintf("target %q has no crash reports", t.ID()),
+		})
 		return
 	}
 	raw, err := c.Crash(r.Context(), id)
@@ -128,4 +138,86 @@ func (s *Server) handleCrash(w http.ResponseWriter, r *http.Request) {
 	h.Set("Cache-Control", "no-store")
 	h.Set("X-Content-Type-Options", "nosniff")
 	w.Write(raw)
+}
+
+func (s *Server) peerCrashes(w http.ResponseWriter, r *http.Request, pt *target.PeerTarget) {
+	q := r.URL.Query()
+	q.Del("target")
+	ctx, cancel := context.WithTimeout(s.peerReadCtx(r.Context(), r, pt), peerCallTimeout)
+	defer cancel()
+	start := time.Now()
+	status, out, retry, err := pt.Forward(ctx, http.MethodGet, "/api/crashes", q, nil)
+	if err != nil {
+		s.traceInputWith(r, pt.ID(), "crashes", inputCaller{}, err, map[string]any{"tookMs": time.Since(start).Milliseconds()})
+		if !writeOwnerError(w, err) {
+			writeJSON(w, http.StatusBadGateway, ErrorResponse{Error: err.Error()})
+		}
+		return
+	}
+	if status != http.StatusOK {
+		s.traceInputWith(r, pt.ID(), "crashes", inputCaller{}, fmt.Errorf("owner answered %d", status), map[string]any{"tookMs": time.Since(start).Milliseconds()})
+		if retry != "" {
+			w.Header().Set("Retry-After", retry)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		_, _ = w.Write(pt.HubID(out))
+		return
+	}
+	var list CrashList
+	if err := json.Unmarshal(out, &list); err != nil {
+		s.traceInputWith(r, pt.ID(), "crashes", inputCaller{}, err, map[string]any{"tookMs": time.Since(start).Milliseconds()})
+		writeJSON(w, http.StatusBadGateway, ErrorResponse{Error: fmt.Sprintf("peer %s answered /api/crashes with invalid JSON: %v", pt.Server(), err)})
+		return
+	}
+	list.Target = pt.ID()
+	if list.Crashes == nil {
+		list.Crashes = []target.CrashReport{}
+	}
+	fields := map[string]any{"count": len(list.Crashes), "tookMs": time.Since(start).Milliseconds()}
+	if list.Warning != "" {
+		fields["warning"] = list.Warning
+	}
+	s.traceInputWith(r, pt.ID(), "crashes", inputCaller{}, nil, fields)
+	writeJSON(w, http.StatusOK, list)
+}
+
+func (s *Server) peerCrash(w http.ResponseWriter, r *http.Request, pt *target.PeerTarget, crashID string) {
+	ctx, cancel := context.WithTimeout(r.Context(), peerCallTimeout)
+	defer cancel()
+	hdr := peerForwardHeaders(target.PeerAs{
+		Agent:   agentName(r.Header.Get(HeaderAgent)),
+		Session: agentName(r.Header.Get(HeaderSession)),
+	})
+	path := "/api/crashes/" + url.PathEscape(crashID) + "?target=" + url.QueryEscape(pt.OwnerID())
+	resp, err := s.peerStream(ctx, pt, http.MethodGet, path, hdr, nil, 0)
+	if err != nil {
+		s.traceAgent(r, pt.ID(), "crash", err)
+		if !writeOwnerError(w, err) {
+			writeJSON(w, http.StatusBadGateway, ErrorResponse{Error: err.Error()})
+		}
+		return
+	}
+	if resp.StatusCode != http.StatusOK {
+		s.traceAgent(r, pt.ID(), "crash", fmt.Errorf("owner answered %d", resp.StatusCode))
+		writePeerStreamError(w, pt, resp)
+		return
+	}
+	raw, rerr := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
+	_ = resp.Body.Close()
+	if rerr != nil {
+		s.traceAgent(r, pt.ID(), "crash", rerr)
+		writeJSON(w, http.StatusBadGateway, ErrorResponse{Error: rerr.Error(), Code: ErrCodeServerDown})
+		return
+	}
+	s.traceAgent(r, pt.ID(), "crash", nil)
+	h := w.Header()
+	ct := resp.Header.Get("Content-Type")
+	if ct == "" {
+		ct = "text/plain; charset=utf-8"
+	}
+	h.Set("Content-Type", ct)
+	h.Set("Cache-Control", "no-store")
+	h.Set("X-Content-Type-Options", "nosniff")
+	_, _ = w.Write(raw)
 }

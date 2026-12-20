@@ -17,12 +17,131 @@ function test(name, fn) {
 }
 const res = (status, body) => ({ ok: status >= 200 && status < 300, status, json: async () => { if (body === undefined) throw new Error('no body'); return body; } });
 
+test('validateServerForm supports pairing code mode and trims', () => {
+  const v = validateServerForm({ url: ' macbook.local:18456 ', mode: 'code', code: ' AB12-CD34 ', name: ' macbook ', label: ' Main Mac ' });
+  assert.deepEqual(v, { ok: true, value: { url: 'https://macbook.local:18456', code: 'AB12-CD34', name: 'macbook', label: 'Main Mac' } });
+  assert.equal(validateServerForm({ url: 'https://macbook.local:18456', mode: 'code', code: '  ' }).field, 'code');
+});
+test('pairing-code add flow: 409 confirmFingerprint then retry with fingerprint succeeds', async () => {
+  const fp = 'cd'.repeat(32);
+  const calls = [];
+  const fetchImpl = async (url, init) => {
+    const body = JSON.parse(init.body);
+    calls.push({ url, body });
+    if (!body.fingerprint) {
+      return res(409, { error: 'confirm its fingerprint', code: 'confirmFingerprint', fingerprint: fp });
+    }
+    return res(201, { name: 'macbook', url: body.url, state: 'up', targets: 2, rttMs: 3 });
+  };
+  const first = validateServerForm({ url: 'macbook.local:18456', mode: 'code', code: 'AB12-CD34' });
+  assert.equal(first.ok, true);
+  const r1 = await postServer(fetchImpl, first.value);
+  assert.equal(r1.ok, false);
+  assert.equal(r1.status, 409);
+  assert.equal(r1.fingerprint, fp);
+
+  const second = validateServerForm({ url: 'macbook.local:18456', mode: 'code', code: 'AB12-CD34', fingerprint: r1.fingerprint });
+  const r2 = await postServer(fetchImpl, second.value);
+  assert.equal(r2.ok, true);
+  assert.equal(r2.server.name, 'macbook');
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].body.token, undefined);
+  assert.equal(calls[1].body.code, 'AB12-CD34');
+  assert.equal(calls[1].body.fingerprint, fp);
+});
+test('postServer surfaces peer 401 message in pairing-code mode', async () => {
+  const r = await postServer(async () => res(401, { error: 'that code is not valid' }), { url: 'https://x', code: 'BAD123' });
+  assert.deepEqual(r, { ok: false, status: 401, message: 'that code is not valid' });
+});
+test('serverRowModel shows Auth failed when authFailed is true', () => {
+  const row = serverRowModel({ name: 'macbook', url: 'https://macbook.local:18456', state: 'down', authFailed: true, targets: 0 });
+  assert.equal(row.up, false);
+  assert.equal(row.detail, 'Auth failed · 0 devices');
+});
+test('mount defaults to pairing-code mode and toggles to token mode', () => {
+  const src = readFileSync(new URL('./servers.js', import.meta.url), 'utf8');
+  assert.match(src, /data-mode="code" aria-pressed="true"/);
+  assert.match(src, /data-mode="token" aria-pressed="false"/);
+});
 test('validateServerForm takes an https URL and a token, and trims', () => {
   const v = validateServerForm({ url: ' https://mac-mini.local:18456/ ', token: ' t ', name: ' mini ' });
   assert.deepEqual(v, { ok: true, value: { url: 'https://mac-mini.local:18456', token: 't', name: 'mini' } });
 });
 test('validateServerForm leaves name out when blank and assumes https for a bare host', () => {
   assert.deepEqual(validateServerForm({ url: 'mac-mini.local:18456', token: 't' }).value, { url: 'https://mac-mini.local:18456', token: 't' });
+});
+test('validateServerForm defaults omitted port to 18456 and preserves explicit ports including :443', () => {
+  // Omitted port defaults to 18456 for both pairing code and token modes.
+  assert.deepEqual(
+    validateServerForm({ url: 'macbook.local', mode: 'code', code: 'AB12-CD34' }).value,
+    { url: 'https://macbook.local:18456', code: 'AB12-CD34' },
+  );
+  assert.deepEqual(
+    validateServerForm({ url: 'https://macbook.local/', mode: 'code', code: 'AB12-CD34' }).value,
+    { url: 'https://macbook.local:18456', code: 'AB12-CD34' },
+  );
+  assert.deepEqual(
+    validateServerForm({ url: 'macbook.local', token: 't' }).value,
+    { url: 'https://macbook.local:18456', token: 't' },
+  );
+  assert.deepEqual(
+    validateServerForm({ url: 'https://macbook.local/foo:443', mode: 'token', token: 't' }).value,
+    { url: 'https://macbook.local:18456', token: 't' },
+  );
+  assert.deepEqual(
+    validateServerForm({ url: 'https://user:443@macbook.local', token: 't' }).value,
+    { url: 'https://macbook.local:18456', token: 't' },
+  );
+
+  // Explicit :443 is preserved even though URL.origin strips scheme-default ports.
+  assert.deepEqual(
+    validateServerForm({ url: 'macbook.local:443', mode: 'code', code: 'AB12-CD34' }).value,
+    { url: 'https://macbook.local:443', code: 'AB12-CD34' },
+  );
+  assert.deepEqual(
+    validateServerForm({ url: 'https://macbook.local:443/', mode: 'code', code: 'AB12-CD34' }).value,
+    { url: 'https://macbook.local:443', code: 'AB12-CD34' },
+  );
+  assert.deepEqual(
+    validateServerForm({ url: 'https://macbook.local:0443/path', token: 't' }).value,
+    { url: 'https://macbook.local:443', token: 't' },
+  );
+  assert.deepEqual(
+    validateServerForm({ url: 'macbook.local:443', mode: 'token', token: 't' }).value,
+    { url: 'https://macbook.local:443', token: 't' },
+  );
+
+  // Explicit non-default ports are preserved.
+  assert.deepEqual(
+    validateServerForm({ url: 'macbook.local:8443', mode: 'code', code: 'AB12-CD34' }).value,
+    { url: 'https://macbook.local:8443', code: 'AB12-CD34' },
+  );
+  assert.deepEqual(
+    validateServerForm({ url: 'https://macbook.local:9443/', token: 't' }).value,
+    { url: 'https://macbook.local:9443', token: 't' },
+  );
+
+  // IPv6 literals: omitted port -> 18456, explicit :443 and custom ports preserved.
+  assert.deepEqual(
+    validateServerForm({ url: '[::1]', mode: 'code', code: 'AB12-CD34' }).value,
+    { url: 'https://[::1]:18456', code: 'AB12-CD34' },
+  );
+  assert.deepEqual(
+    validateServerForm({ url: 'https://[2001:db8::1]/', token: 't' }).value,
+    { url: 'https://[2001:db8::1]:18456', token: 't' },
+  );
+  assert.deepEqual(
+    validateServerForm({ url: '[::1]:443', mode: 'code', code: 'AB12-CD34' }).value,
+    { url: 'https://[::1]:443', code: 'AB12-CD34' },
+  );
+  assert.deepEqual(
+    validateServerForm({ url: 'https://[2001:db8::1]:443/pair', token: 't' }).value,
+    { url: 'https://[2001:db8::1]:443', token: 't' },
+  );
+  assert.deepEqual(
+    validateServerForm({ url: '[2001:db8::1]:9443', token: 't' }).value,
+    { url: 'https://[2001:db8::1]:9443', token: 't' },
+  );
 });
 test('validateServerForm refuses http, a missing token, a missing URL and a slash in the name', () => {
   assert.equal(validateServerForm({ url: 'http://x.local', token: 't' }).field, 'url');

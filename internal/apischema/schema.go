@@ -80,11 +80,15 @@ var endpoints = []endpoint{
 	{"GET /api/servers", dirResponse, []httpapi.ServerInfo{}},
 	{"POST /api/servers request", dirRequest, httpapi.ServerAddRequest{}},
 	{"POST /api/servers 201", dirResponse, httpapi.ServerInfo{}},
+	{"POST /api/servers 400", dirResponse, httpapi.ErrorResponse{}},
+	{"POST /api/servers 401", dirResponse, httpapi.ErrorResponse{}},
 	{"POST /api/servers 409", dirResponse, httpapi.ErrorResponse{}},
+	{"POST /api/servers 429", dirResponse, httpapi.ErrorResponse{}},
 	{"POST /api/servers 502", dirResponse, httpapi.ErrorResponse{}},
 	{"DELETE /api/servers 404", dirResponse, httpapi.ErrorResponse{}},
 	{"GET /api/ui", dirResponse, httpapi.UIResponse{}},
 	{"GET /api/app", dirResponse, target.App{}},
+	{"GET /api/apps", dirResponse, httpapi.AppsResponse{}},
 	// ?package=<name> answers a named app's process ID instead.
 	{"GET /api/app ?package=", dirResponse, httpapi.AppPIDResponse{}},
 	{"PUT /api/app-file", dirResponse, httpapi.AppFileResponse{}},
@@ -124,6 +128,13 @@ var endpoints = []endpoint{
 	{"POST /api/install 422", dirResponse, httpapi.InstallResponse{}},
 	{"DELETE /api/install 200", dirResponse, httpapi.UninstallResponse{}},
 	{"DELETE /api/install 422", dirResponse, httpapi.UninstallResponse{}},
+	{"POST /api/preview/start 200", dirResponse, httpapi.PreviewStartResponse{}},
+	{"POST /api/preview 200", dirResponse, httpapi.PreviewReady{}},
+	// A preview that did not reach ready answers PreviewFailed with the
+	// failing stage's status: 400, 409, 413, 422, 502 or 504. The refusals
+	// before the ticket is checked are a plain ErrorResponse.
+	{"POST /api/preview failed", dirResponse, httpapi.PreviewFailed{}},
+	{"GET /api/preview 200", dirResponse, httpapi.PreviewStatus{}},
 	{"POST /api/media 200", dirResponse, httpapi.MediaResponse{}},
 	{"POST /api/drop 200", dirResponse, httpapi.DropResponse{}},
 	{"POST /api/push 200", dirResponse, httpapi.PushResponse{}},
@@ -132,6 +143,9 @@ var endpoints = []endpoint{
 	{"POST /api/camera 200", dirResponse, httpapi.CameraResponse{}},
 	{"DELETE /api/camera 200", dirResponse, httpapi.CameraResponse{}},
 	{"DELETE /api/camera/feed 200", dirResponse, httpapi.CameraResponse{}},
+	{"POST /api/camera/helper request", dirRequest, httpapi.CameraHelperRequest{}},
+	{"POST /api/camera/helper 200", dirResponse, httpapi.CameraHelperResponse{}},
+	{"DELETE /api/camera/helper 200", dirResponse, httpapi.CameraHelperResponse{}},
 	{"GET /api/clipboard", dirResponse, httpapi.ClipboardResponse{}},
 	{"POST /api/clipboard request", dirRequest, httpapi.ClipboardRequest{}},
 	{"POST /api/clipboard 200", dirResponse, httpapi.OKResponse{}},
@@ -250,6 +264,15 @@ var endpoints = []endpoint{
 	{"POST /api/devices/reset 200", dirResponse, httpapi.TargetInfo{}},
 	// 409 with code "recording", "busy" or "humanHeld", as for shutdown.
 	{"POST /api/devices/reset 409", dirResponse, httpapi.ErrorResponse{}},
+	{"GET /api/snapshots", dirResponse, httpapi.SnapshotsResponse{}},
+	{"POST /api/snapshots request", dirRequest, httpapi.SnapshotSaveRequest{}},
+	{"POST /api/snapshots 201", dirResponse, httpapi.SnapshotSaveResponse{}},
+	{"POST /api/snapshots 409", dirResponse, httpapi.ErrorResponse{}},
+	{"POST /api/snapshots/ 200", dirResponse, httpapi.SnapshotLoadResponse{}},
+	{"POST /api/snapshots/ 404", dirResponse, httpapi.ErrorResponse{}},
+	{"POST /api/snapshots/ 409", dirResponse, httpapi.ErrorResponse{}},
+	{"DELETE /api/snapshots/ 404", dirResponse, httpapi.ErrorResponse{}},
+	{"DELETE /api/snapshots/ 409", dirResponse, httpapi.ErrorResponse{}},
 	// 200 also when the target was already running.
 	{"POST /api/devices/boot 200", dirResponse, httpapi.TargetInfo{}},
 	// wait=0: the boot runs in the background and the answer is its status.
@@ -308,6 +331,9 @@ var endpoints = []endpoint{
 	{"POST /api/pairings 201", dirResponse, httpapi.PairingResponse{}},
 	// 403: the caller is a session without canPair.
 	{"POST /api/pairings 403", dirResponse, httpapi.ErrorResponse{}},
+	{"GET /api/pairings/approval", dirResponse, httpapi.ApprovalInfo{}},
+	{"POST /api/pairings/approval request", dirRequest, httpapi.ApprovalRequest{}},
+	{"POST /api/pairings/approval", dirResponse, httpapi.ApprovalEvent{}},
 	{"GET /api/pairings", dirResponse, []httpapi.PairingInfo{}},
 	{"DELETE /api/pairings/ 200", dirResponse, httpapi.OKResponse{}},
 	{"DELETE /api/pairings/ 404", dirResponse, httpapi.ErrorResponse{}},
@@ -324,6 +350,26 @@ var endpoints = []endpoint{
 	{"DELETE /api/sessions/ 404", dirResponse, httpapi.ErrorResponse{}},
 	// 403: a session revoking one it neither is nor paired.
 	{"DELETE /api/sessions/ 403", dirResponse, httpapi.ErrorResponse{}},
+	// Shares: master token only (403 for any other caller). The browser
+	// code and agent token in the 201 are returned once.
+	{"POST /api/shares request", dirRequest, httpapi.ShareRequest{}},
+	{"POST /api/shares 201", dirResponse, httpapi.ShareResponse{}},
+	// With hold, the 201 is NDJSON: the ShareResponse, then one of these
+	// every few seconds until the share ends. The share is revoked when the
+	// connection closes.
+	{"POST /api/shares 201 hold", dirResponse, httpapi.ShareHoldEvent{}},
+	// 400 for a bad perm, ttlSeconds or a peer's target; 404 for an unknown
+	// target.
+	{"POST /api/shares 400", dirResponse, httpapi.ErrorResponse{}},
+	{"POST /api/shares 403", dirResponse, httpapi.ErrorResponse{}},
+	{"POST /api/shares 404", dirResponse, httpapi.ErrorResponse{}},
+	{"GET /api/shares", dirResponse, []httpapi.ShareInfo{}},
+	// DELETE /api/shares/{id} revokes the share, its sessions and codes.
+	{"DELETE /api/shares/ 200", dirResponse, httpapi.RevokeResponse{}},
+	{"DELETE /api/shares/ 404", dirResponse, httpapi.ErrorResponse{}},
+	// POST /api/shares/{id}/codes mints another one-use browser code.
+	{"POST /api/shares/ 201", dirResponse, httpapi.ShareCodeResponse{}},
+	{"POST /api/shares/ 404", dirResponse, httpapi.ErrorResponse{}},
 	{"GET /api/overlays", dirResponse, httpapi.OverlaysResponse{}},
 	{"POST /api/overlays request", dirRequest, httpapi.OverlayRequest{}},
 	{"POST /api/overlays 200", dirResponse, httpapi.Overlay{}},

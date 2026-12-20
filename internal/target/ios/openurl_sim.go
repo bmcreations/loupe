@@ -134,7 +134,7 @@ func parseSimListApps(b []byte) ([]simApp, error) {
 // simListApps is the simulator's user-installed apps. A var so a test can
 // stand in for simctl.
 var simListApps = func(ctx context.Context, udid string) ([]simApp, error) {
-	list := exec.CommandContext(ctx, "xcrun", "simctl", "listapps", udid)
+	list := simctlCmd(ctx, udid, "listapps", udid)
 	raw, err := list.Output()
 	if err != nil {
 		return nil, fmt.Errorf("simctl listapps: %w", err)
@@ -234,7 +234,7 @@ var simopenRun = func(ctx context.Context, udid, u, bundle string) error {
 	if err != nil {
 		return err
 	}
-	out, err := exec.CommandContext(ctx, "xcrun", "simctl", "spawn", udid, helper, u, bundle).CombinedOutput()
+	out, err := simctlCmd(ctx, udid, "spawn", udid, helper, u, bundle).CombinedOutput()
 	if err != nil {
 		return target.RedactErr(fmt.Errorf("simopen: %w: %s", err, strings.TrimSpace(string(out))), u)
 	}

@@ -35,6 +35,18 @@ while read -r line; do
     size) echo "ok 1206 2622" ;;
     refuse*) echo "err refused" ;;
     die) exit 3 ;;
+    ui)
+      # ui-error, when present, is the reply to every ui. Otherwise the first
+      # N requests, N read from ui-refusals, find no app in front. The tree
+      # comes after ui-sleep seconds, when that file is present.
+      n=$(grep -c '^ui$' "` + logPath + `")
+      want=$(cat "` + dir + `/ui-refusals" 2>/dev/null || echo 0)
+      if [ -f "` + dir + `/ui-error" ]; then echo "err $(cat "` + dir + `/ui-error")"
+      elif [ "$n" -le "$want" ]; then echo "err no frontmost application"
+      else
+        if [ -f "` + dir + `/ui-sleep" ]; then sleep "$(cat "` + dir + `/ui-sleep")"; fi
+        echo 'ok {"role":"AXApplication","label":"Settings","frame":[0,0,402,874]}'
+      fi ;;
     *) echo ok ;;
   esac
 done

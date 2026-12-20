@@ -583,11 +583,13 @@ func (s *Server) handleWebTransport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_, protoErr := session.NegotiateProtocol(r.URL.Query().Get("proto"))
+	start := false
 	if protoErr != nil {
 		s.trace.Record(map[string]any{"kind": "wt-error", "stage": "protocol", "target": targetID, "err": protoErr.Error()})
 	} else {
 		attempt := map[string]any{"kind": "wt-attempt", "target": targetID, "ua": r.UserAgent()}
 		if s.explicitStart(r, targetID) {
+			start = true
 			attempt["start"] = true
 		}
 		s.trace.Record(attempt)
@@ -614,10 +616,18 @@ func (s *Server) handleWebTransport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// A share's setup -- the wait for the control stream and the acquire --
+	// is tracked until its stream is registered, so a revoke or the deadline
+	// cancels it rather than letting it finish first.
+	cred := credOf(r)
+	setup, setupDone := s.scopedSetup(r.Context(), cred)
+	defer setupDone()
+	setup = s.withExplicitStartCtx(setup, start, cred, targetID)
+
 	// The client opens the control stream immediately after connecting. Bound
 	// the wait so a client that connects and then does nothing cannot hold
 	// this handler open.
-	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(setup, 10*time.Second)
 	defer cancel()
 
 	// Which stream directions does this client actually get? Safari has been
@@ -631,6 +641,10 @@ func (s *Server) handleWebTransport(w http.ResponseWriter, r *http.Request) {
 	control, err := wtSess.AcceptStream(ctx)
 	if err != nil {
 		s.trace.Record(map[string]any{"kind": "wt-error", "stage": "control-stream", "err": err.Error()})
+		if setupEnded(setup) {
+			_ = wtSess.CloseWithError(webtransport.SessionErrorCode(wtEnded), session.EndedShareEnded)
+			return
+		}
 		_ = wtSess.CloseWithError(0, "no control stream")
 		return
 	}
@@ -638,7 +652,8 @@ func (s *Server) handleWebTransport(w http.ResponseWriter, r *http.Request) {
 	// A refusal now arrives as a closed session rather than a failed CONNECT.
 	// The client reads the reason from /api/targets either way (explainFailure),
 	// and it no longer retries the same refusal over WebSocket.
-	sess, err := s.mgr.Acquire(r.Context(), targetID)
+	sess, err := s.acquireFor(setup, credOf(r), targetID)
+	setupDone()
 	if err != nil {
 		s.trace.Record(map[string]any{"kind": "wt-error", "stage": "acquire", "err": err.Error()})
 		if errors.Is(err, ErrJustShutDown) {
@@ -663,7 +678,7 @@ func (s *Server) handleWebTransport(w http.ResponseWriter, r *http.Request) {
 	}
 	conn.lastSent.Store(time.Now().UnixNano())
 	conn.lastRecv.Store(time.Now().UnixNano())
-	s.serveViewerWith(targetID, sess, conn, session.ViewerOptions{Decodes: session.ParseDecode(r.URL.Query().Get("decode")), Local: isLoopbackAddr(r.RemoteAddr), Acks: r.URL.Query().Get("acks") == "1"})
+	s.serveViewerFor(credOf(r), targetID, sess, conn, session.ViewerOptions{Decodes: session.ParseDecode(r.URL.Query().Get("decode")), Local: isLoopbackAddr(r.RemoteAddr), Acks: r.URL.Query().Get("acks") == "1"})
 }
 
 // diagnoseStreams opens one stream of each direction and records how long each

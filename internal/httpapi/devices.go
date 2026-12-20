@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -19,6 +20,7 @@ import (
 	"github.com/bmcreations/loupe/internal/target/ios"
 
 	"github.com/bmcreations/loupe/internal/target/android"
+	"github.com/bmcreations/loupe/internal/target/android/apksim"
 
 	"github.com/bmcreations/loupe/internal/target"
 )
@@ -52,7 +54,8 @@ type DeviceOS struct {
 type DeviceModel struct {
 	ID    string `json:"id"`
 	Label string `json:"label"`
-	// Group is phone, foldable or tablet.
+	// Group is phone, foldable or tablet; an apksim profile can also be tv or
+	// wear.
 	Group string `json:"group"`
 	Size  string `json:"size,omitempty"`
 }
@@ -64,7 +67,10 @@ type DevicePlatform struct {
 	OS      []DeviceOS    `json:"os"`
 	Devices []DeviceModel `json:"devices"`
 	// Pairs maps an os id to the ids of the devices it can be created with.
-	Pairs    map[string][]string `json:"pairs"`
+	// It is left out for apksim, whose every device takes its one os, and
+	// for an Android or iOS platform with no os installed, which offers
+	// nothing to pair.
+	Pairs    map[string][]string `json:"pairs,omitempty"`
 	NameRule string              `json:"nameRule"`
 }
 
@@ -123,9 +129,14 @@ type DeviceCreatorConfig struct {
 	// names already registered, and names Unregister forgot after the scan
 	// began (Manager.RegisterScanned).
 	RegisterAVDs func(scannedAt time.Time, installed []android.AVD)
+	// JavaHomes are JDK homes to retry avdmanager with, as JAVA_HOME, when it
+	// does not run with the server's own environment. Nil means
+	// android.JavaHomes.
+	JavaHomes func() []string
 	// Simcap is the built simcap helper. iOS is offered when it is set, which
-	// the caller does only once simctl lists simulators and simcap runs: a new
-	// simulator would not reach the picker otherwise.
+	// the caller does once simcap runs, whether or not the first simctl
+	// listing worked: the listing is retried every poll, and a simulator
+	// created while it fails reaches the picker when it recovers.
 	Simcap string
 	Trace  func(map[string]any)
 }
@@ -135,6 +146,9 @@ type DeviceCreatorConfig struct {
 type DeviceCreator struct {
 	cfg  DeviceCreatorConfig
 	slot *createSlot
+	// javaEnv is the JAVA_HOME avdmanager ran with at startup, when the
+	// server's own environment had none that worked; every create gets it.
+	javaEnv []string
 
 	// Seams; tests replace them.
 	run      func(ctx context.Context, env []string, name string, args ...string) (stdout, stderr []byte, err error)
@@ -150,11 +164,14 @@ type DeviceCreator struct {
 // falls to the android CLI's profiles (profilesFallback) rather than offering
 // a create that fails every time.
 func NewDeviceCreator(cfg DeviceCreatorConfig) *DeviceCreator {
+	var javaEnv []string
 	if cfg.AVDManager != "" && cfg.RegisterAVDs != nil {
-		if why := avdManagerFailure(cfg.AVDManager, cfg.AVDHome); why != "" {
+		env, why := avdManagerJava(cfg)
+		if why != "" {
 			fmt.Fprintf(os.Stderr, "warning: New device is not using %s, which does not run: %s\n", cfg.AVDManager, why)
 			cfg.AVDManager = ""
 		}
+		javaEnv = env
 	}
 	androidOK := cfg.AVDManager != "" && cfg.RegisterAVDs != nil
 	if !androidOK && cfg.Simcap == "" {
@@ -164,9 +181,10 @@ func NewDeviceCreator(cfg DeviceCreatorConfig) *DeviceCreator {
 		cfg.AVDManager = ""
 	}
 	return &DeviceCreator{
-		cfg:  cfg,
-		slot: &createSlot{},
-		run:  runTool,
+		cfg:     cfg,
+		slot:    &createSlot{},
+		javaEnv: javaEnv,
+		run:     runTool,
 		images: func() []android.SystemImage {
 			return android.InstalledSystemImages(cfg.SDK)
 		},
@@ -199,9 +217,15 @@ func runTool(ctx context.Context, env []string, name string, args ...string) ([]
 	return out.Bytes(), errb.Bytes(), err
 }
 
-// avdManagerCheckTimeout bounds the startup run of avdmanager, which starts a
+// avdManagerCheckTimeout bounds one startup run of avdmanager, which starts a
 // JVM. One that does not finish in it is left out like one that fails.
-const avdManagerCheckTimeout = 20 * time.Second
+// avdManagerDiscoveryTimeout bounds all of them together: the server's own
+// environment and each JDK tried after it run before the HTTP listener
+// starts, so the number of JDKs found must not multiply the wait.
+var (
+	avdManagerCheckTimeout     = 20 * time.Second
+	avdManagerDiscoveryTimeout = 30 * time.Second
+)
 
 // avdManagerFailure is why avdmanager does not run, or "" when it does.
 // avdmanager is a script that starts Java: JAVA_HOME's, else `java` on PATH,
@@ -209,11 +233,12 @@ const avdManagerCheckTimeout = 20 * time.Second
 // Studio and no Java runtime, it is found and fails every create with "Unable
 // to locate a Java Runtime". Running it, with the env a create gets, is the
 // one check that agrees with the script; `list device -c` only lists the
-// device definitions.
-func avdManagerFailure(avdmanager, avdHome string) string {
-	ctx, cancel := context.WithTimeout(context.Background(), avdManagerCheckTimeout)
+// device definitions. ctx bounds it along with avdManagerCheckTimeout.
+func avdManagerFailure(ctx context.Context, avdmanager, avdHome string, javaEnv []string) string {
+	ctx, cancel := context.WithTimeout(ctx, avdManagerCheckTimeout)
 	defer cancel()
-	out, errOut, err := runTool(ctx, []string{"ANDROID_AVD_HOME=" + avdHome}, avdmanager, "list", "device", "-c")
+	env := append([]string{"ANDROID_AVD_HOME=" + avdHome}, javaEnv...)
+	out, errOut, err := runTool(ctx, env, avdmanager, "list", "device", "-c")
 	switch {
 	case err == nil:
 		return ""
@@ -226,10 +251,49 @@ func avdManagerFailure(avdmanager, avdHome string) string {
 	return err.Error()
 }
 
+// avdManagerJava runs avdmanager with the server's environment, then with
+// each of cfg.JavaHomes as JAVA_HOME, and returns the first env it runs with
+// (nil for the server's own). why is the first failure when none runs.
+// launchd starts loupe with no JAVA_HOME and the macOS java stub on PATH, so
+// on a Mac whose JDK is Homebrew's the server's own environment always fails.
+// A home already tried is skipped, the inherited JAVA_HOME included, since
+// the first run had it, and all runs share avdManagerDiscoveryTimeout.
+func avdManagerJava(cfg DeviceCreatorConfig) (env []string, why string) {
+	ctx, cancel := context.WithTimeout(context.Background(), avdManagerDiscoveryTimeout)
+	defer cancel()
+	why = avdManagerFailure(ctx, cfg.AVDManager, cfg.AVDHome, nil)
+	if why == "" {
+		return nil, ""
+	}
+	homes := cfg.JavaHomes
+	if homes == nil {
+		homes = android.JavaHomes
+	}
+	tried := map[string]bool{}
+	if h := os.Getenv("JAVA_HOME"); h != "" {
+		tried[filepath.Clean(h)] = true
+	}
+	for _, h := range homes() {
+		if h == "" || tried[filepath.Clean(h)] {
+			continue
+		}
+		tried[filepath.Clean(h)] = true
+		if ctx.Err() != nil {
+			fmt.Fprintf(os.Stderr, "warning: looking for a JDK avdmanager runs with took over %s; the rest are not tried\n", avdManagerDiscoveryTimeout)
+			break
+		}
+		env := []string{"JAVA_HOME=" + h}
+		if avdManagerFailure(ctx, cfg.AVDManager, cfg.AVDHome, env) == "" {
+			return env, ""
+		}
+	}
+	return nil, why
+}
+
 func (c *DeviceCreator) androidOffered() bool { return c.cfg.AVDManager != "" }
 func (c *DeviceCreator) iosOffered() bool     { return c.cfg.Simcap != "" }
 
-var groupOrder = map[string]int{target.GroupPhone: 0, target.GroupFoldable: 1, target.GroupTablet: 2}
+var groupOrder = map[string]int{target.GroupPhone: 0, target.GroupFoldable: 1, target.GroupTablet: 2, target.GroupTV: 3, target.GroupWear: 4}
 
 // androidPlatform lists the installed images and the devices each takes.
 //
@@ -381,7 +445,8 @@ func (s *Server) handleDeviceOptions(w http.ResponseWriter, r *http.Request) {
 	// Asked per request: an android CLI installed after startup turns the
 	// fallback on without a restart.
 	fallback := s.avds.available() && (s.devs == nil || !s.devs.androidOffered())
-	if s.devs == nil && !fallback {
+	apksim := s.apksimOffered()
+	if s.devs == nil && !fallback && !apksim {
 		writeJSON(w, http.StatusNotFound, ErrorResponse{Error: "creating devices needs avdmanager, the android CLI, or simctl with simcap built, and this server found none"})
 		return
 	}
@@ -398,6 +463,10 @@ func (s *Server) handleDeviceOptions(w http.ResponseWriter, r *http.Request) {
 		}
 		s.trace.Record(map[string]any{"kind": "agent", "action": "device-options", "platforms": len(resp.Platforms), "tookMs": time.Since(start).Milliseconds()})
 	}
+	if apksim {
+		resp.Platforms = append(resp.Platforms, s.apksim.platformOptions())
+		resp.ExistingNames[apksimPlatform] = s.apksim.names()
+	}
 	if job, ok := s.slot.last(); ok {
 		j := &DeviceJob{ID: job.id, Platform: job.platform, Name: job.name, State: stateCreating}
 		switch {
@@ -412,6 +481,21 @@ func (s *Server) handleDeviceOptions(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCreateDevice(w http.ResponseWriter, r *http.Request) {
+	// apksim needs no avdmanager or simctl, and creates at once: it writes
+	// one file, so it never takes the slot the other platforms share.
+	if s.apksim != nil {
+		body, err := io.ReadAll(io.LimitReader(r.Body, 4<<10))
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: `body must be {"platform", "os", "device", "name"}`})
+			return
+		}
+		var req CreateDeviceRequest
+		if json.Unmarshal(body, &req) == nil && req.Platform == apksimPlatform {
+			s.handleCreateAPKSim(w, req)
+			return
+		}
+		r.Body = io.NopCloser(bytes.NewReader(body))
+	}
 	c := s.devs
 	if c == nil {
 		writeJSON(w, http.StatusNotFound, ErrorResponse{Error: "creating devices needs avdmanager, or simctl with simcap built, and this server found neither"})
@@ -463,6 +547,44 @@ func (s *Server) handleCreateDevice(w http.ResponseWriter, r *http.Request) {
 	id, err := c.start(req)
 	if err != nil {
 		writeJSON(w, http.StatusConflict, ErrorResponse{Error: err.Error(), Code: ErrCodeCreating})
+		return
+	}
+	writeJSON(w, http.StatusAccepted, CreateDeviceResponse{ID: id})
+}
+
+// handleCreateAPKSim is POST /api/devices for platform apksim: it writes the
+// simulator's file and lists its row, stopped, before it answers 202.
+func (s *Server) handleCreateAPKSim(w http.ResponseWriter, req CreateDeviceRequest) {
+	bad := func(format string, args ...any) {
+		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: fmt.Sprintf(format, args...)})
+	}
+	if !s.apksimOffered() {
+		bad("unknown platform %q", req.Platform)
+		return
+	}
+	plat := s.apksim.platformOptions()
+	if !slices.ContainsFunc(plat.OS, func(o DeviceOS) bool { return o.ID == req.OS }) {
+		bad("unknown os %q; GET /api/devices/options lists them", req.OS)
+		return
+	}
+	if !slices.ContainsFunc(plat.Devices, func(d DeviceModel) bool { return d.ID == req.Device }) {
+		bad("unknown device %q; GET /api/devices/options lists them", req.Device)
+		return
+	}
+	if apksim.ValidName(req.Name) != nil {
+		bad("name must match %s", apksim.NameRule)
+		return
+	}
+	id, err := s.createAPKSim(req.Name, req.Device)
+	switch {
+	case errors.Is(err, apksim.ErrExists):
+		writeJSON(w, http.StatusConflict, ErrorResponse{Error: "a device named " + req.Name + " already exists", Code: ErrCodeAVDExists})
+		return
+	case errors.Is(err, errAPKSimOff):
+		bad("unknown platform %q", req.Platform)
+		return
+	case err != nil:
+		writeJSON(w, http.StatusInternalServerError, ErrorResponse{Error: err.Error()})
 		return
 	}
 	writeJSON(w, http.StatusAccepted, CreateDeviceResponse{ID: id})
@@ -568,7 +690,8 @@ func (c *DeviceCreator) createAVD(ctx context.Context, req CreateDeviceRequest, 
 	}
 	// avdmanager reads ANDROID_AVD_HOME, unlike the android CLI, so the AVD
 	// lands where loupe scans whatever the environment says.
-	out, errOut, err := c.run(ctx, []string{"ANDROID_AVD_HOME=" + c.cfg.AVDHome}, c.cfg.AVDManager, args...)
+	env := append([]string{"ANDROID_AVD_HOME=" + c.cfg.AVDHome}, c.javaEnv...)
+	out, errOut, err := c.run(ctx, env, c.cfg.AVDManager, args...)
 	dir := filepath.Join(c.cfg.AVDHome, req.Name+".avd")
 	_, statErr := os.Stat(filepath.Join(dir, "config.ini"))
 	if err != nil || statErr != nil {

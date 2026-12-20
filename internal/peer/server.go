@@ -24,6 +24,14 @@ type Server struct {
 	// the person confirmed when the server was added. It is empty when the certificate verified against the
 	// system roots, which needs no pin and survives a renewal.
 	Pin string `json:"pin,omitempty"`
+	// SessionID is the peer session id minted when this server was added via
+	// a pairing code, used for best-effort revocation on remove. Empty for
+	// token-added peers.
+	SessionID string `json:"sessionId,omitempty"`
+	// Code and Label are transient inputs to Registry.Add when pairing with a
+	// one-time code instead of a token; neither is persisted.
+	Code  string `json:"-"`
+	Label string `json:"-"`
 	// Warning is set by Registry.Add when the add-time QUIC probe could not
 	// tell whether the peer serves this server's protocol. It is not stored.
 	Warning string `json:"-"`

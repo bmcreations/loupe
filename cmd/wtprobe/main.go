@@ -41,6 +41,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bmcreations/loupe/internal/quicdial"
 	"github.com/bmcreations/loupe/internal/session"
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/webtransport-go"
@@ -176,7 +177,7 @@ func run(rawURL string, dur, connectBudget time.Duration, insecure bool, input f
 	// InitialPacketSize is pinned for the same reason the server pins it: over
 	// the tailnet a larger Initial is dropped outright and the handshake dies
 	// below HTTP, logging nothing at either end.
-	qconn, err := quic.DialAddr(ctx, u.Host,
+	qconn, err := quicdial.DialAddr(ctx, u.Host,
 		&tls.Config{InsecureSkipVerify: insecure, NextProtos: []string{"h3"}},
 		&quic.Config{EnableDatagrams: true, InitialPacketSize: 1200, EnableStreamResetPartialDelivery: true},
 	)

@@ -210,5 +210,5 @@ func RepairAVDTarget(dir string) (string, error) {
 	if !found {
 		lines = append(lines, "target="+want)
 	}
-	return want, writeFileAtomic(ini, []byte(strings.Join(lines, "\n")+"\n"))
+	return want, WriteFileAtomic(ini, []byte(strings.Join(lines, "\n")+"\n"))
 }

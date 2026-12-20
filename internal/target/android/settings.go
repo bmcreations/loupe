@@ -679,7 +679,7 @@ func readRestoreDarkMode(ctx context.Context, sh shellFunc) (func(ctx context.Co
 	}
 	raw := nightModeRaw(out)
 	return func(ctx context.Context, sh shellFunc) error {
-		_, err := sh(ctx, "cmd", "uimode", "night", shellQuote(raw))
+		_, err := sh(ctx, "cmd", "uimode", "night", ShellQuote(raw))
 		return err
 	}, nil
 }
@@ -727,7 +727,7 @@ func readRestoreFontScale(ctx context.Context, sh shellFunc) (func(ctx context.C
 			_, err := sh(ctx, "settings", "delete", "system", "font_scale")
 			return err
 		}
-		_, err := sh(ctx, "settings", "put", "system", "font_scale", shellQuote(raw))
+		_, err := sh(ctx, "settings", "put", "system", "font_scale", ShellQuote(raw))
 		return err
 	}, nil
 }
@@ -789,7 +789,7 @@ func readRestoreReduceMotion(ctx context.Context, sh shellFunc) (func(ctx contex
 				}
 				continue
 			}
-			if _, err := sh(ctx, "settings", "put", "global", key, shellQuote(raw)); err != nil {
+			if _, err := sh(ctx, "settings", "put", "global", key, ShellQuote(raw)); err != nil {
 				return fmt.Errorf("settings put global %s: %w", key, err)
 			}
 		}
@@ -831,13 +831,13 @@ func readRestoreLayoutBounds(ctx context.Context, sh shellFunc) (func(ctx contex
 	}
 	raw := strings.TrimSpace(out)
 	return func(ctx context.Context, sh shellFunc) error {
-		// shellQuote is unconditional, not just for metacharacters: an empty
+		// ShellQuote is unconditional, not just for metacharacters: an empty
 		// raw (the property was never set) needs to reach the device as an
 		// explicit empty argument, and adb shell drops an empty unquoted
 		// argument entirely when it concatenates argv into one command line,
 		// which would turn "setprop debug.layout ''" into "setprop
 		// debug.layout" -- a query, not the restore this closure exists for.
-		if _, err := sh(ctx, "setprop", "debug.layout", shellQuote(raw)); err != nil {
+		if _, err := sh(ctx, "setprop", "debug.layout", ShellQuote(raw)); err != nil {
 			return fmt.Errorf("setprop debug.layout: %w", err)
 		}
 		// SYSPROPS_TRANSACTION (0x5f535052, the ASCII bytes '_SPR' read as an
@@ -930,7 +930,7 @@ func readRestoreTalkBack(ctx context.Context, sh shellFunc) (func(ctx context.Co
 				return fmt.Errorf("settings delete secure enabled_accessibility_services: %w", err)
 			}
 		} else {
-			if _, err := sh(ctx, "settings", "put", "secure", "enabled_accessibility_services", shellQuote(rawList)); err != nil {
+			if _, err := sh(ctx, "settings", "put", "secure", "enabled_accessibility_services", ShellQuote(rawList)); err != nil {
 				return fmt.Errorf("settings put secure enabled_accessibility_services: %w", err)
 			}
 		}
@@ -941,7 +941,7 @@ func readRestoreTalkBack(ctx context.Context, sh shellFunc) (func(ctx context.Co
 			}
 			return nil
 		}
-		_, err := sh(ctx, "settings", "put", "secure", "accessibility_enabled", shellQuote(rawEnabled))
+		_, err := sh(ctx, "settings", "put", "secure", "accessibility_enabled", ShellQuote(rawEnabled))
 		if err != nil {
 			return fmt.Errorf("settings put secure accessibility_enabled: %w", err)
 		}
@@ -972,9 +972,9 @@ func writeTalkBack(ctx context.Context, sh shellFunc, value any) error {
 		// another accessibility service's component name -- itself
 		// arbitrary, since some other agent or the user could have put
 		// anything there -- and that string is about to reach adb shell.
-		// shellQuote is unconditional so a component containing a shell
+		// ShellQuote is unconditional so a component containing a shell
 		// metacharacter cannot turn a settings write into a second command.
-		_, err = sh(ctx, "settings", "put", "secure", "enabled_accessibility_services", shellQuote(next))
+		_, err = sh(ctx, "settings", "put", "secure", "enabled_accessibility_services", ShellQuote(next))
 	}
 	if err != nil {
 		return fmt.Errorf("settings put secure enabled_accessibility_services: %w", err)

@@ -14,14 +14,18 @@ import (
 	"time"
 )
 
-// WarmSnapshot is the quickboot snapshot this server saves once, after a cold
-// boot it started, and loads on every boot after that.
+// WarmSnapshot is the quickboot snapshot this server saves when someone asks
+// for Save & Shut Down (SaveWarm) or enables emulatorKeepState (SaveState),
+// and loads on later boots while that saved state is active.
 //
-// Not default_boot. The emulator writes that one on a graceful exit, which
-// -no-snapshot-save turns off and which never happens to an emulator nothing
-// shuts down, so loupe never had one to load: on api34_emoji_check it was an
-// 11-byte snapshot.pb and nothing else, and every open was a 12s cold boot.
-// A name of loupe's own is also left alone by Android Studio's quickboot.
+// Automatic post-boot snapshot saves are intentionally avoided: saving
+// loupe-warm faults every page of guest RAM (adding ~2.8 GB of dirty footprint
+// on a 4 GB AVD), and loading it back faults the entire ram.bin because
+// OnDemandSnapshotLoad hangs on Apple Silicon HVF. A cold boot takes ~5.9s vs
+// ~4.2s warm and cuts footprint in half.
+//
+// Not default_boot. A name of loupe's own is left alone by Android Studio's
+// quickboot.
 const WarmSnapshot = "loupe-warm"
 
 // hasSnapshot reports whether the AVD in dir holds a loadable snapshot by
@@ -41,21 +45,16 @@ func hasSnapshot(dir, name string) bool {
 }
 
 // emulatorArgs is the command line for booting avd on port. With a snapshot
-// it loads that one; -no-snapshot-save stays either way, so a session's
-// changes never overwrite the state every later boot starts from.
+// it loads that one; without one it passes -no-snapshot-load so stale
+// default_boot snapshots are not faulted in. -no-snapshot-save stays either
+// way, so a session's changes never overwrite the state every later boot starts
+// from.
 //
-// Without window the emulator runs with its window hidden and no audio. Loupe
-// watches it through scrcpy, which reads the guest display over adb, so the
-// window is a second renderer nobody looks at, and the stream never carries
-// audio (launch.go passes audio=false).
-//
-// Hidden, not -no-window. -no-window starts the qemu-system-<arch>-headless
-// binary, and under continuous swipes on a throwaway pixel_6 (android-36) it
-// streamed 22-44fps, pts p50 17-33ms, against 53-55fps and p50 16.7ms from
-// the windowed binary; Pixel_10 read 27fps headless. -qt-hide-window keeps
-// the windowed binary, which macOS lists as a UIElement, so it has no Dock
-// tile, and it loaded a loupe-warm saved by the headless one.
-func emulatorArgs(avd string, port int, gpu, snapshot string, window bool) []string {
+// Without window the emulator runs headless and with no audio. Standard boots
+// use -qt-hide-window; slim boots use -no-window (which saves ~170-200 MB of
+// Qt/UI memory and matched -qt-hide-window at 16.9 ms pts p50 on Emulator
+// 37.3.6) plus -no-skin, -lowram -memory 2048, and trimmed host subsystems.
+func emulatorArgs(avd string, port int, gpu, snapshot string, window, slim bool) []string {
 	args := []string{
 		"-avd", avd,
 		"-port", strconv.Itoa(port),
@@ -63,16 +62,26 @@ func emulatorArgs(avd string, port int, gpu, snapshot string, window bool) []str
 	}
 	if snapshot != "" {
 		args = append(args, "-snapshot", snapshot)
+	} else {
+		args = append(args, "-no-snapshot-load")
 	}
 	if !window {
-		args = append(args, "-qt-hide-window", "-no-audio")
+		if slim {
+			args = append(args, "-no-window", "-no-skin", "-no-audio")
+		} else {
+			args = append(args, "-qt-hide-window", "-no-audio")
+		}
 	}
-	return append(args,
+	args = append(args,
 		"-no-snapshot-save",
 		"-no-boot-anim",
 		"-netdelay", "none",
 		"-netspeed", "full",
 	)
+	if slim {
+		args = append(args, emuSlimHostArgs...)
+	}
+	return args
 }
 
 // emulatorLog is where an emulator this server starts writes its output, one
@@ -249,7 +258,7 @@ func (e *Emulator) saveWarm(ctx context.Context, strict bool) error {
 func (e *Emulator) awaitScrcpyExit(ctx context.Context, serial string) bool {
 	deadline := time.Now().Add(scrcpyGone)
 	for time.Now().Before(deadline) && ctx.Err() == nil {
-		out, err := e.adb.Shell(ctx, serial, "pgrep", "-f", shellQuote(scrcpyPattern(e.version)))
+		out, err := e.adb.Shell(ctx, serial, "pgrep", "-f", ShellQuote(scrcpyPattern(e.version)))
 		if err != nil || strings.TrimSpace(out) == "" {
 			return false
 		}

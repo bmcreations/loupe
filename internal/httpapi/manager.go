@@ -18,9 +18,11 @@ import (
 	"github.com/bmcreations/loupe/internal/target/ios"
 
 	"github.com/bmcreations/loupe/internal/target/android"
+	"github.com/bmcreations/loupe/internal/target/android/apksim"
 
 	"github.com/bmcreations/loupe/internal/clipshare"
 	"github.com/bmcreations/loupe/internal/cloud"
+	"github.com/bmcreations/loupe/internal/peer"
 	"github.com/bmcreations/loupe/internal/session"
 	"github.com/bmcreations/loupe/internal/target"
 	"github.com/bmcreations/loupe/internal/trace"
@@ -34,7 +36,9 @@ var idleGrace = 15 * time.Second
 
 // Manager owns the set of known targets and the sessions running against them.
 type Manager struct {
-	trace *trace.Writer
+	// onUnregister runs after UnregisterAs forgets a target (SetOnUnregister).
+	onUnregister func(id string)
+	trace        *trace.Writer
 
 	mu sync.Mutex
 	// opts is under mu because the settings API replaces it while sessions are
@@ -51,14 +55,29 @@ type Manager struct {
 	// claimed reports whether a target has a live claim. Nil means none do.
 	// A claimed emulator is never paused or shut down by the idle clock.
 	claimed func(id string) bool
+	// stopReserver reserves a target for a stop in the claims book every
+	// server on the machine reads, so no claim is granted on it until the
+	// returned release runs; see claimBook.reserveStop. Nil reserves nothing,
+	// for a Manager with no claims. Called without mu held: the book's lock
+	// comes after the Manager's, never before.
+	stopReserver func(id string) (release func(), err error)
+	// stopping reports whether a server on the machine, this one included,
+	// holds a stop reservation on a target (claimBook.isStopping). Acquire
+	// refuses to open one: another server's shutdown or delete arms no guard
+	// in this Manager's shutAt. Nil means none is. Called without mu held,
+	// since the book may wait on another server's claims lock.
+	stopping func(id string) bool
 	// rescanAVDs re-reads the AVD directory and registers any AVD not yet a
 	// target, so one made by avdmanager or Android Studio appears without a
 	// restart. Nil means no rescan. rescanAt throttles a lookup's rescan and
 	// listRescanAt a listing's, apart, so the picker's poll never spends a
 	// lookup's turn.
-	rescanAVDs   func()
-	rescanAt     time.Time
-	listRescanAt time.Time
+	rescanAVDs func()
+	// rescanAPKSims lists apksim simulators not yet rows and reports whether
+	// it added one, so a lookup finds one listed late. Nil means none.
+	rescanAPKSims func(id string) bool
+	rescanAt      time.Time
+	listRescanAt  time.Time
 	// avdScanDone is open while an AVD scan runs and closes when it ends, so
 	// a lookup or listing arriving meanwhile waits for it rather than
 	// answering without an AVD the scan is about to register. avdScanBy is
@@ -88,6 +107,12 @@ type Manager struct {
 	// emulatorShutdown is how long one goes unused before it is shut down,
 	// or 0 for never.
 	emulatorShutdown time.Duration
+	// simulatorPause and simulatorShutdown are the same for simulators a
+	// loupe server booted slim. See simpause.go.
+	simulatorPause, simulatorShutdown time.Duration
+	// handsOff reports whether the person marked a target hands off. Nil
+	// means none is. A hands-off simulator is never frozen or shut down.
+	handsOff func(id string) bool
 	// iosSimcap is the simcap physical iPhones stream through, or "".
 	iosSimcap string
 	// xcrunner is the built XCUITest runner phones below iOS 27 take
@@ -133,11 +158,20 @@ type Manager struct {
 	presence map[string]string
 	// missingAt is when each adb serial went missing, for the ones that are.
 	missingAt map[string]time.Time
+	// pendingSerials holds the emulator-* serials SyncDevices is keeping off
+	// the list until they are known not to be droidsim, so each is logged once
+	// on the way in and once on the way out.
+	pendingSerials map[string]bool
 	// lastErr is why the most recent Acquire of a target failed, cleared by
 	// the next one that succeeds. A browser cannot read the 502 that carries
 	// it: a WebSocket that fails before upgrading reports only that it closed,
 	// so the client asks for it here instead.
 	lastErr map[string]string
+	// adbStates is adb's word for each serial in the latest SyncDevices
+	// listing, replaced on each call, and adbSynced is when that was: zero
+	// until the first one. checkUnready reads both.
+	adbStates map[string]string
+	adbSynced time.Time
 	// adbDown is why adb is unreachable, or "" while it answers. While it is
 	// set, every adb device and every AVD without a live session is
 	// unavailable with that reason, rather than failing at the jar push or
@@ -152,6 +186,13 @@ type Manager struct {
 	// a request or the idle check started it, so a second one answers 409
 	// rather than racing the first.
 	lifeBusy map[string]bool
+	// lifeGens counts each target's lifeBegin calls, so a preview can tell
+	// that a shutdown began and ended while it was not looking.
+	lifeGens map[string]uint64
+	// opening holds an apksim target's session open in flight, closed once
+	// it is published or failed. An apksim engine serves one video stream,
+	// and a second open closes the first one's encoder.
+	opening map[string]chan struct{}
 	// gone is when Unregister forgot each target. A listing or scan that began
 	// before then still names the device, and must not register it again.
 	gone map[string]time.Time
@@ -214,18 +255,22 @@ func endedReason(err error) string {
 // NewManager builds an empty manager with the given default stream options.
 func NewManager(opts target.Options) *Manager {
 	return &Manager{
-		opts:      opts,
-		targets:   make(map[string]target.Target),
-		sessions:  make(map[string]*session.Session),
-		reapers:   make(map[string]*time.Timer),
-		presence:  make(map[string]string),
-		missingAt: make(map[string]time.Time),
-		lastErr:   make(map[string]string),
-		shutAt:    make(map[string]endedAt),
-		lifeBusy:  make(map[string]bool),
-		gone:      make(map[string]time.Time),
-		goneWhy:   make(map[string]string),
-		overlays:  newOverlayStore(),
+		opts:           opts,
+		targets:        make(map[string]target.Target),
+		sessions:       make(map[string]*session.Session),
+		reapers:        make(map[string]*time.Timer),
+		presence:       make(map[string]string),
+		missingAt:      make(map[string]time.Time),
+		pendingSerials: make(map[string]bool),
+		lastErr:        make(map[string]string),
+		adbStates:      make(map[string]string),
+		shutAt:         make(map[string]endedAt),
+		lifeBusy:       make(map[string]bool),
+		lifeGens:       make(map[string]uint64),
+		opening:        make(map[string]chan struct{}),
+		gone:           make(map[string]time.Time),
+		goneWhy:        make(map[string]string),
+		overlays:       newOverlayStore(),
 	}
 }
 
@@ -311,11 +356,26 @@ func (m *Manager) Register(t target.Target) {
 // once it has been missing for lostTunnelFor: see dropLostTunnels.
 //
 // An emulator is the exception. One whose AVD has a target -- devices carry
-// the name once target.AVDResolver has read it -- is that target running,
+// the name once android.AVDResolver has read it -- is that target running,
 // not a device of its own, so it is attached to the AVD rather than listed
 // twice. An AVD adb no longer lists has stopped, and is detached so the next
 // Open boots it again.
-func (m *Manager) SyncDevices(devices []android.DeviceInfo, build func(android.DeviceInfo) target.Target) {
+//
+// Every other emulator-* serial is listed only once it is known not to be a
+// droidsim instance (android.AVDResolver fills in Class). One that a target
+// of loupe's own started (android.SerialOwner) is handed to that target. Any
+// other droidsim serial is dropped, and one not yet known is held as pending:
+// no row at all, in any adb state, until it resolves. A device row already
+// registered for such a serial, from a different emulator on a reused port,
+// is removed. The count of serials held pending is returned, so the caller
+// knows to try them again.
+func (m *Manager) SyncDevices(devices []android.DeviceInfo, build func(android.DeviceInfo) target.Target) (pending int) {
+	var stale []*session.Session
+	defer func() {
+		for _, s := range stale {
+			_ = s.Close()
+		}
+	}()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -323,6 +383,8 @@ func (m *Manager) SyncDevices(devices []android.DeviceInfo, build func(android.D
 	// An emulator this server is booting shows up in adb before it can say
 	// which AVD it is, so its serial is claimed by the port it was given.
 	booting := map[string]*android.Emulator{}
+	// A simulator this server started knows its serial before adb lists it.
+	owners := map[string]android.SerialOwner{}
 	for _, t := range m.targets {
 		if e, ok := t.(*android.Emulator); ok {
 			avds[e.AVD()] = e
@@ -330,22 +392,45 @@ func (m *Manager) SyncDevices(devices []android.DeviceInfo, build func(android.D
 				booting[s] = e
 			}
 		}
+		if o, ok := t.(android.SerialOwner); ok {
+			if s := o.OwnedSerial(); s != "" {
+				owners[s] = o
+			}
+		}
 	}
 
 	running := map[string]bool{}
 	seen := map[string]bool{}
+	listed := map[string]bool{}
+	// Every serial's state is recorded first in the loop: one a simulator of
+	// loupe's owns, an attached AVD's that went offline and a pending one each
+	// end in `continue`, and checkUnready needs their states too.
+	m.adbStates = make(map[string]string, len(devices))
+	m.adbSynced = time.Now()
 	for _, d := range devices {
+		listed[d.Serial] = true
+		m.adbStates[d.Serial] = d.State
+		if o := owners[d.Serial]; o != nil {
+			m.dropSerialRow(d.Serial, &stale)
+			m.settlePending(d.Serial, "loupe's own simulator")
+			o.SyncSerial(d, true)
+			continue
+		}
 		e := avds[d.AVD]
 		if e == nil {
 			e = booting[d.Serial]
 		}
 		if e != nil {
+			m.settlePending(d.Serial, "avd:"+e.AVD())
 			running[e.AVD()] = true
 			if d.Ready() && d.AVD == e.AVD() {
 				was := e.Serial()
 				e.Attach(d)
 				if was != d.Serial {
 					m.traceAVD(e, "running", d.Serial)
+					// An error about the emulator that was there before
+					// is not about this one.
+					delete(m.lastErr, e.ID())
 				}
 			}
 			// A serial target from before its name was known.
@@ -355,6 +440,23 @@ func (m *Manager) SyncDevices(devices []android.DeviceInfo, build func(android.D
 				delete(m.missingAt, d.Serial)
 			}
 			continue
+		}
+		// A named AVD with no target of its own is listed as a device, as it
+		// always was; only an emulator nothing has named is held.
+		if d.Emulator && d.AVD == "" {
+			switch d.Class {
+			case android.EmulatorDroidsim:
+				m.dropSerialRow(d.Serial, &stale)
+				m.settlePending(d.Serial, "a droidsim instance loupe did not start; not listed")
+				continue
+			case android.EmulatorOther:
+				m.settlePending(d.Serial, "another device")
+			default:
+				m.dropSerialRow(d.Serial, &stale)
+				m.holdPending(d)
+				pending++
+				continue
+			}
 		}
 		// A remote device this server just released stays in adb's list
 		// until its tunnel closes; do not bring its row back.
@@ -381,8 +483,61 @@ func (m *Manager) SyncDevices(devices []android.DeviceInfo, build func(android.D
 		if !running[name] && e.Serial() != "" {
 			m.traceAVD(e, "stopped", e.Serial())
 			e.Detach()
+			delete(m.lastErr, e.ID())
 		}
 	}
+	for s, o := range owners {
+		if !listed[s] {
+			o.SyncSerial(android.DeviceInfo{Serial: s}, false)
+		}
+	}
+	for s := range m.pendingSerials {
+		if !listed[s] {
+			fmt.Printf("target: %s left adb while pending\n", s)
+			delete(m.pendingSerials, s)
+		}
+	}
+	return pending
+}
+
+// holdPending records an emulator serial nothing has classified yet, logging
+// it the first time. Called with mu held.
+func (m *Manager) holdPending(d android.DeviceInfo) {
+	if m.pendingSerials[d.Serial] {
+		return
+	}
+	m.pendingSerials[d.Serial] = true
+	fmt.Printf("target: %s pending (adb state %q): not yet known as an AVD, a droidsim instance or another device; not listed until it is\n", d.Serial, d.State)
+	m.trace.Record(map[string]any{"kind": "target-state", "target": d.Serial, "state": "pending", "adb": d.State})
+}
+
+// settlePending logs a pending serial resolving, once. Called with mu held.
+func (m *Manager) settlePending(serial, as string) {
+	if !m.pendingSerials[serial] {
+		return
+	}
+	delete(m.pendingSerials, serial)
+	fmt.Printf("target: %s resolved as %s\n", serial, as)
+	m.trace.Record(map[string]any{"kind": "target-state", "target": serial, "state": "resolved", "as": as})
+}
+
+// dropSerialRow removes the device row registered for serial, if there is
+// one, because the serial now belongs to something that is not that device:
+// an emulator on a reused port that is droidsim or not yet known. A viewer
+// still streaming it is ended once mu is released. Called with mu held.
+func (m *Manager) dropSerialRow(serial string, stale *[]*session.Session) {
+	cur, ok := m.targets[serial]
+	if !ok || !isADB(cur) {
+		return
+	}
+	delete(m.targets, serial)
+	delete(m.presence, serial)
+	delete(m.missingAt, serial)
+	if s, live := m.sessions[serial]; live {
+		delete(m.sessions, serial)
+		*stale = append(*stale, s)
+	}
+	fmt.Printf("target: %s no longer listed as a device: the serial now belongs to another emulator\n", serial)
 }
 
 // SyncSimulators brings the registered iOS simulators in line with a simctl
@@ -407,7 +562,9 @@ func (m *Manager) SyncSimulatorsAt(listedAt time.Time, sims []ios.SimInfo, simca
 	if listedAt.Before(m.simListedAt) {
 		return
 	}
+	first := m.simListedAt.IsZero()
 	m.simListedAt = listedAt
+	arrivedUp := false
 
 	seen := map[string]bool{}
 	for _, info := range sims {
@@ -423,13 +580,24 @@ func (m *Manager) SyncSimulatorsAt(listedAt time.Time, sims []ios.SimInfo, simca
 					"kind": "target-state", "target": id, "state": info.State, "was": was.State,
 				})
 			}
-			cur.Update(info)
+			cur.UpdateListed(info, listedAt)
 		} else {
 			sim := ios.NewSimulator(info, simcap)
 			sim.SetBootHooks(m.simSlim.Load, func(r map[string]any) { m.trace.Record(r) })
 			m.targets[id] = sim
+			// Booted outside loupe since the last listing: a boot beside a
+			// frozen simulator stalls, so thaw them. The first listing
+			// finds every simulator already up, and thaws nothing.
+			arrivedUp = arrivedUp || !first && (info.State == "Booting" || info.State == "Booted")
 		}
 		m.setPresence(id, "device")
+	}
+	if arrivedUp && ios.AnyFrozen() {
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), pauseBudget)
+			defer cancel()
+			ios.ThawAll(ctx, "outside-boot")
+		}()
 	}
 	for id, t := range m.targets {
 		if _, ok := t.(*ios.Simulator); !ok || seen[id] {
@@ -439,11 +607,31 @@ func (m *Manager) SyncSimulatorsAt(listedAt time.Time, sims []ios.SimInfo, simca
 			m.setPresence(id, "missing")
 			continue
 		}
+		// Deleted or gone without loupe, or a listing missed it. Nothing
+		// holds this object after the delete, so its input helper goes
+		// now; the freeze files go only once that is shown safe.
+		sim := t.(*ios.Simulator)
+		go func() {
+			sim.Drop()
+			ios.ForgetDeleted(context.Background(), sim.UDID(), listedAt)
+		}()
 		delete(m.targets, id)
 		delete(m.presence, id)
 		delete(m.lastErr, id)
 		delete(m.shutAt, id)
 		m.gone[id] = time.Now()
+	}
+	// Simulator.app and Device Hub may show any simulator, frozen ones
+	// included, so either one's start thaws them. The process table is read
+	// only while one is frozen.
+	if ios.AnyFrozen() {
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), pauseBudget)
+			defer cancel()
+			if app := ios.ViewerApp(ctx); app != "" {
+				ios.ThawAll(ctx, app)
+			}
+		}()
 	}
 }
 
@@ -634,6 +822,14 @@ func (m *Manager) setPresence(id, state string) {
 	})
 }
 
+// clearLastErr forgets why the last open of id failed, for when that is no
+// longer true: the target was shut down, booted, or changed state.
+func (m *Manager) clearLastErr(id string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.lastErr, id)
+}
+
 // SetADBDown records that adb has stopped answering, and why, or with "" that
 // it answers again. A target already streaming keeps its session: the scrcpy
 // server it runs has its own forwarded socket and does not need adb to go on.
@@ -719,6 +915,13 @@ type TargetInfo struct {
 	Kind   string `json:"kind"`
 	Label  string `json:"label"`
 	Active bool   `json:"active"`
+	// Profile is the device profile an apksim simulator was created with,
+	// such as phone or tablet. Omitted for every other kind.
+	Profile string `json:"profile,omitempty"`
+	// Limitations lists what an agent cannot do on this target, as fixed
+	// codes it can read before claiming it (an apksim simulator has no long
+	// press or pinch, for one). Omitted when there are none.
+	Limitations []string `json:"limitations,omitempty"`
 	// BootsOnOpen is true for a registered AVD that ensureBooted has never
 	// seen attached, so opening it will boot the emulator rather than join
 	// something already running. Omitted (rather than false) for every target
@@ -837,6 +1040,20 @@ func (m *Manager) targetRows(ctx context.Context, withPeers bool) []TargetInfo {
 		}
 		if e, ok := t.(*android.Emulator); ok {
 			info.Serial = e.Serial()
+			// Available stays true: the picker's Shut Down is how the
+			// person gets out of it. Not when adb itself is down, which is
+			// the better explanation.
+			if info.Reason == "" {
+				info.Reason = e.UnreadyNote(time.Now())
+			}
+		}
+		if a, ok := t.(*apksim.Target); ok {
+			info.Profile = a.Profile()
+			info.Limitations = a.Limitations()
+			info.Serial = a.Serial()
+			if info.LastError == "" {
+				info.LastError = a.LastError()
+			}
 		}
 		out = append(out, info)
 	}
@@ -889,6 +1106,10 @@ func (m *Manager) targetRows(ctx context.Context, withPeers bool) []TargetInfo {
 	for i := range out {
 		if e, ok := targets[out[i].ID].(*android.Emulator); ok && !out[i].BootsOnOpen {
 			out[i].Paused = e.Paused()
+		}
+		// One stat each: a listing must not wake a frozen simulator.
+		if sim, ok := targets[out[i].ID].(*ios.Simulator); ok {
+			out[i].Paused = sim.Paused()
 		}
 	}
 	// After the local rows and not sorted in with them: a peer's rows keep
@@ -970,6 +1191,21 @@ func (m *Manager) SetPeerRows(rows []TargetInfo) {
 	}
 }
 
+// UpdatePeerRow replaces one cached peer target row in place when a forwarded
+// lifecycle call (boot or shutdown) returns a fresh TargetInfo from the owner,
+// so reads and immediate follow-up actions do not see a stale BootsOnOpen or
+// state while the asynchronous peer poll catches up.
+func (m *Manager) UpdatePeerRow(row TargetInfo) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for i := range m.peerRows {
+		if m.peerRows[i].ID == row.ID {
+			m.peerRows[i] = row
+			return
+		}
+	}
+}
+
 // markHeadless sets Headless on each running AVD whose emulator has no
 // window. It reads the process table once, and only when an AVD is running.
 func (m *Manager) markHeadless(ctx context.Context, out []TargetInfo, targets map[string]target.Target) {
@@ -1013,7 +1249,7 @@ func kindRank(k string) int {
 		return 0
 	case target.KindIOSDevice:
 		return 1
-	case target.KindEmulator:
+	case target.KindEmulator, target.KindAPKSim:
 		return 2
 	case target.KindSimulator:
 		return 3
@@ -1049,6 +1285,23 @@ func (m *Manager) AllStats() []map[string]any {
 func (m *Manager) Acquire(ctx context.Context, targetID string) (*session.Session, error) {
 	m.mu.Lock()
 	targetID = m.canonical(targetID)
+	if stopping := m.stopping; stopping != nil {
+		if t, ok := m.targets[targetID]; ok {
+			label := t.Label()
+			m.mu.Unlock()
+			// A shutdown or delete through another server on the machine arms
+			// no guard here, only its reservation in the claims file. Refused
+			// before reusing a live session or cancelling its reaper, so no
+			// viewer or recording joins a stream about to go, nor boots the
+			// target under the stop. Asked with m.mu released: the book can
+			// wait on another server's claims lock.
+			if stopping(targetID) {
+				return nil, &refusedError{label, "shutDown"}
+			}
+			m.mu.Lock()
+			targetID = m.canonical(targetID)
+		}
+	}
 
 	// A pending teardown means a viewer left moments ago. Cancel it: this is
 	// the page-refresh case, and reusing the live session makes the reload
@@ -1101,6 +1354,26 @@ func (m *Manager) Acquire(ctx context.Context, targetID string) (*session.Sessio
 	if isPeer {
 		adaptive = false
 	}
+	if !isPeer && strings.HasPrefix(targetID, apksim.Prefix) {
+		// Wait out an open already under way, then take what it published.
+		if ch, ok := m.opening[targetID]; ok {
+			m.mu.Unlock()
+			select {
+			case <-ch:
+				return m.Acquire(ctx, targetID)
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		ch := make(chan struct{})
+		m.opening[targetID] = ch
+		defer func() {
+			m.mu.Lock()
+			delete(m.opening, targetID)
+			m.mu.Unlock()
+			close(ch)
+		}()
+	}
 	m.mu.Unlock()
 	began := time.Now()
 
@@ -1109,7 +1382,18 @@ func (m *Manager) Acquire(ctx context.Context, targetID string) (*session.Sessio
 	s, err := session.Open(ctx, targetID, t, opts)
 	m.mu.Lock()
 	if err != nil {
-		m.lastErr[targetID] = err.Error()
+		var ended *peer.StreamEndedError
+		if isPeer && errors.As(err, &ended) && (ended.Reason == "shutDown" || ended.Reason == "deleted") {
+			m.mu.Unlock()
+			return nil, &refusedError{t.Label(), ended.Reason}
+		}
+		// A caller that went away says nothing about the target. The test
+		// is the context, not err: a boot's error is flattened to text and
+		// no longer wraps context.Canceled. A boot that ran out of its
+		// budget (a deadline) is still recorded.
+		if !errors.Is(ctx.Err(), context.Canceled) {
+			m.lastErr[targetID] = err.Error()
+		}
 	} else {
 		delete(m.lastErr, targetID)
 	}
@@ -1464,13 +1748,22 @@ func (m *Manager) Shutdown() {
 // EndSession tells the viewers of one target's session why it is ending, then
 // closes it. The target stays registered. A target with no session is a no-op.
 //
-// For "shutDown" and "deleted" it arms the reopen guard and returns its token.
+// For "shutDown", "deleted" and "preview" (a new build is being installed)
+// it arms the reopen guard and returns its token.
 // The guard refuses every open until the caller reports the outcome:
 // FinishEnded when the device went down, which starts shutDownGrace, or
 // ClearEnded when it did not. Any other reason returns the zero time.
 func (m *Manager) EndSession(id, reason string) time.Time {
 	m.mu.Lock()
-	id = m.canonical(id)
+	end, armed := m.endSessionLocked(m.canonical(id), reason)
+	m.mu.Unlock()
+	end()
+	return armed
+}
+
+// endSessionLocked is EndSession's part under m.mu. The caller runs end
+// after unlocking.
+func (m *Manager) endSessionLocked(id, reason string) (end func(), armed time.Time) {
 	s, ok := m.sessions[id]
 	if ok {
 		delete(m.sessions, id)
@@ -1479,17 +1772,15 @@ func (m *Manager) EndSession(id, reason string) time.Time {
 		t.Stop()
 		delete(m.reapers, id)
 	}
-	var armed time.Time
-	if reason == "shutDown" || reason == "deleted" {
+	if reason == "shutDown" || reason == "deleted" || reason == "preview" {
 		armed = time.Now()
 		m.shutAt[id] = endedAt{armed: armed, at: armed, reason: reason, pending: true}
 	}
-	m.mu.Unlock()
-
-	if ok {
-		_ = s.End(reason)
-	}
-	return armed
+	return func() {
+		if ok {
+			_ = s.End(reason)
+		}
+	}, armed
 }
 
 // lifeBegin claims the target for one shutdown or delete, and reports false
@@ -1502,7 +1793,33 @@ func (m *Manager) lifeBegin(id string) bool {
 		return false
 	}
 	m.lifeBusy[id] = true
+	m.lifeGens[id]++
 	return true
+}
+
+// lifeGen is how many shutdowns and deletes of the target have begun.
+func (m *Manager) lifeGen(id string) uint64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.lifeGens[m.canonical(id)]
+}
+
+// endPreview is EndSession(id, "preview"), and also returns lifeGen. It
+// arms nothing and reports false while a shutdown or delete is running or
+// its guard is still pending, since that guard is not the preview's to
+// replace.
+func (m *Manager) endPreview(id string) (time.Time, uint64, bool) {
+	m.mu.Lock()
+	id = m.canonical(id)
+	if e, ok := m.shutAt[id]; m.lifeBusy[id] || ok && e.pending && e.reason != "preview" {
+		m.mu.Unlock()
+		return time.Time{}, 0, false
+	}
+	gen := m.lifeGens[id]
+	end, armed := m.endSessionLocked(id, "preview")
+	m.mu.Unlock()
+	end()
+	return armed, gen, true
 }
 
 // lifeInFlight reports whether a shutdown or delete of the target is running.
@@ -1595,6 +1912,20 @@ func (m *Manager) UnregisterAs(id, reason string) {
 	} else {
 		m.goneWhy[id] = reason
 	}
+	forget := m.onUnregister
+	m.mu.Unlock()
+	// Outside m.mu: the hook takes its own lock, and nothing may take one
+	// while holding the manager's.
+	if forget != nil {
+		forget(id)
+	}
+}
+
+// SetOnUnregister sets what runs after a target is forgotten, outside the
+// manager's lock. The server drops the target's preview state with it.
+func (m *Manager) SetOnUnregister(f func(id string)) {
+	m.mu.Lock()
+	m.onUnregister = f
 	m.mu.Unlock()
 }
 
@@ -1661,6 +1992,11 @@ func (m *Manager) TargetContext(ctx context.Context, id string) (target.Target, 
 		rescanned = m.RescanAVDs(id)
 	case strings.HasPrefix(id, "sim:"):
 		rescanned = m.RescanSimulators(ctx, id)
+	case strings.HasPrefix(id, apksim.Prefix):
+		m.mu.Lock()
+		f := m.rescanAPKSims
+		m.mu.Unlock()
+		rescanned = f != nil && f(id)
 	}
 	if !rescanned {
 		return nil, false
@@ -1684,6 +2020,27 @@ func (m *Manager) RegisteredTarget(id string) (target.Target, bool) {
 	defer m.mu.Unlock()
 	t, ok := m.targets[m.canonical(id)]
 	return t, ok
+}
+
+// SetAPKSimRescan sets the function a lookup of an unknown apksim: id calls
+// to list simulators that are not rows yet.
+func (m *Manager) SetAPKSimRescan(f func(id string) bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.rescanAPKSims = f
+}
+
+// APKSimIDs lists the registered apksim rows' ids.
+func (m *Manager) APKSimIDs() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []string
+	for id := range m.targets {
+		if strings.HasPrefix(id, apksim.Prefix) {
+			out = append(out, id)
+		}
+	}
+	return out
 }
 
 // avdRescanEvery bounds how often an unknown avd: id or a listing triggers a

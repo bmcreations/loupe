@@ -22,7 +22,7 @@ func (s *Simulator) OpenURL(ctx context.Context, u string) (*target.LaunchResult
 	if bundle, ok := s.openUniversalLink(ctx, u); ok {
 		return &target.LaunchResult{Activity: bundle}, nil
 	}
-	out, err := exec.CommandContext(ctx, "xcrun", "simctl", "openurl", s.UDID(), u).CombinedOutput()
+	out, err := simctlCmd(ctx, s.UDID(), "openurl", s.UDID(), u).CombinedOutput()
 	if err != nil {
 		if simOpenURLUnhandled(err) {
 			return nil, fmt.Errorf("%w: %s", target.ErrNoURLHandler, target.RedactURL(u))

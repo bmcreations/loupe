@@ -1,11 +1,14 @@
 BINARY := loupe
 GOFLAGS := -trimpath
 
-LABEL := dev.bmcreations.loupe
+# A checkout's agent label. dev.bmcreations.loupe is Loupe.app's.
+LABEL := dev.bmcreations.loupe.dev
 PLIST := $(HOME)/Library/LaunchAgents/$(LABEL).plist
+# Where a checkout's agent-install wrote its plist before the label moved.
+LEGACY_PLIST := $(HOME)/Library/LaunchAgents/dev.bmcreations.loupe.plist
 GUI   := gui/$(shell id -u)
 
-.PHONY: build composeagent a11ydump extrelay simcap camfeed xcrunner test vet windows-check fmt run synthetic clean dist \
+.PHONY: build composeagent a11ydump extrelay simcap camfeed apksim verify-apksim xcrunner test vet windows-check fmt run synthetic clean dist \
 	agent-install agent-uninstall agent-restart agent-status agent-log
 
 # A checkout can add its own targets in private.mk, which is not part of this
@@ -103,6 +106,48 @@ camfeed:
 	xcrun -sdk macosx swiftc -O -o .build/loupe-camfeed.new tools/camfeed/main.swift
 	mv -f .build/loupe-camfeed.new .build/loupe-camfeed
 
+# loupe-apksim-capture.dylib and loupe-apksim-enc stream an apksim instance
+# (tools/apksim). apksim_engine loads the dylib as its SDL2: it re-exports the
+# pack's libSDL2 and copies the engine's frames into shared memory, which the
+# helper encodes as H.264. APKSIM_OUT moves both (the tests build into a temp
+# dir). Both helpers support arm64 and x86_64.
+# SIGN_ID signs both with that identity and the hardened runtime;
+# without it they are signed ad hoc, which the engine
+# accepts because its entitlements disable library validation. Either way
+# each carries its own identifier.
+APKSIM_OUT ?= .build
+APKSIM_MIN := 13.0
+APKSIM_CFLAGS := -O2 -Wall -Wextra -mmacosx-version-min=$(APKSIM_MIN)
+APKSIM_SIGN = codesign --force --identifier $(1) $(if $(SIGN_ID),--options runtime --sign "$(SIGN_ID)",--sign -) $(2)
+
+apksim:
+	mkdir -p $(APKSIM_OUT)
+	xcrun clang -dynamiclib -arch arm64 -arch x86_64 $(APKSIM_CFLAGS) -fvisibility=hidden -install_name @rpath/loupe-apksim-capture.dylib \
+		-Wl,-reexport_library,tools/apksim/libSDL2.tbd tools/apksim/capture.c -o $(APKSIM_OUT)/loupe-apksim-capture.dylib.new
+	set -e; for arch in arm64 x86_64; do \
+		target=$$arch-apple-macosx$(APKSIM_MIN); \
+		xcrun clang -target $$target $(APKSIM_CFLAGS) -c tools/apksim/enc/ringread.c -o $(APKSIM_OUT)/ringread-$$arch.o; \
+		xcrun -sdk macosx swiftc -target $$target -O -import-objc-header tools/apksim/enc/ringread.h \
+			tools/apksim/enc/main.swift tools/apksim/enc/encoder.swift $(APKSIM_OUT)/ringread-$$arch.o \
+			-o $(APKSIM_OUT)/loupe-apksim-enc-$$arch; \
+		rm -f $(APKSIM_OUT)/ringread-$$arch.o; \
+	done
+	xcrun lipo -create $(APKSIM_OUT)/loupe-apksim-enc-arm64 $(APKSIM_OUT)/loupe-apksim-enc-x86_64 -o $(APKSIM_OUT)/loupe-apksim-enc.new
+	rm -f $(APKSIM_OUT)/loupe-apksim-enc-arm64 $(APKSIM_OUT)/loupe-apksim-enc-x86_64
+	$(call APKSIM_SIGN,dev.bmcreations.loupe.apksim-capture,$(APKSIM_OUT)/loupe-apksim-capture.dylib.new)
+	$(call APKSIM_SIGN,dev.bmcreations.loupe.apksim-enc,$(APKSIM_OUT)/loupe-apksim-enc.new)
+	mv -f $(APKSIM_OUT)/loupe-apksim-capture.dylib.new $(APKSIM_OUT)/loupe-apksim-capture.dylib
+	mv -f $(APKSIM_OUT)/loupe-apksim-enc.new $(APKSIM_OUT)/loupe-apksim-enc
+
+# Reject missing, thin or unsigned helpers before GoReleaser builds the archives.
+verify-apksim:
+	set -e; for helper in $(APKSIM_OUT)/loupe-apksim-enc $(APKSIM_OUT)/loupe-apksim-capture.dylib; do \
+		test -x "$$helper"; \
+		xcrun lipo "$$helper" -verify_arch arm64; \
+		xcrun lipo "$$helper" -verify_arch x86_64; \
+		codesign --verify --strict --all-architectures "$$helper"; \
+	done
+
 # The XCUITest runner that applies a physical iPhone's touches below iOS 27,
 # signed with TEAM, a development team ID from Xcode's Accounts. Built once
 # for any iPhone; the server installs and starts it with test-without-building.
@@ -164,7 +209,41 @@ clean:
 #
 # The agent runs from this checkout and finds simcap, simcap-bridge and the
 # XCUITest runner in its .build, which a fresh checkout or worktree lacks.
-agent-install: build
+#
+# A checkout's agent used to run as dev.bmcreations.loupe, the label Loupe.app
+# now owns. agent-install never unloads that label, because it may be
+# Loupe.app's. It stops when the label is running a checkout's
+# loupe-supervisor.sh, or when the plist under it would start one at the next
+# login.
+#
+# It also stops when another loupe (Loupe.app, a Homebrew service, another
+# agent) is listening on $(AGENT_PORT), and leaves that loupe running. A
+# listener that is $(LABEL)'s own job, or its child, is the agent being
+# replaced.
+#
+# Both checks run before the build: an old checkout supervisor watching this
+# ./loupe would restart onto a new build the moment it was written.
+AGENT_PORT := 18456
+agent-install:
+	@legacy=$$(launchctl print $(GUI)/dev.bmcreations.loupe 2>/dev/null | grep -o '[^ "]*loupe-supervisor\.sh' | head -n 1); \
+	if [ -n "$$legacy" ]; then \
+		echo "agent-install: dev.bmcreations.loupe, Loupe.app's label, is running a checkout's supervisor: $$legacy"; \
+		echo "agent-install does not unload that label. Stop that agent yourself, then delete $(LEGACY_PLIST) if it is still there."; \
+		exit 1; \
+	fi; \
+	if [ -f $(LEGACY_PLIST) ] && grep -q loupe-supervisor.sh $(LEGACY_PLIST); then \
+		echo "agent-install: $(LEGACY_PLIST) would start a checkout's loupe under Loupe.app's label at the next login."; \
+		echo "It is not loaded, so deleting that file stops nothing. Delete it, then run agent-install again."; \
+		exit 1; \
+	fi
+	@job=$$(launchctl print $(GUI)/$(LABEL) 2>/dev/null | awk '$$1 == "pid" && $$2 == "=" { print $$3; exit }'); \
+	for p in $$(lsof -nP -t -iTCP:$(AGENT_PORT) -sTCP:LISTEN 2>/dev/null | sort -u); do \
+		if [ -n "$$job" ] && { [ "$$p" = "$$job" ] || [ "$$(ps -o ppid= -p $$p 2>/dev/null | tr -d ' ')" = "$$job" ]; }; then continue; fi; \
+		echo "agent-install: port $(AGENT_PORT) is held by pid $$p ($$(ps -o comm= -p $$p 2>/dev/null)), not by $(LABEL)'s agent."; \
+		echo "agent-install leaves it running. Quit that loupe, then run agent-install again."; \
+		exit 1; \
+	done
+	@$(MAKE) --no-print-directory build
 	@mkdir -p $(HOME)/Library/LaunchAgents
 	@sed 's|__ROOT__|$(CURDIR)|g' launchd/$(LABEL).plist > $(PLIST)
 	@launchctl bootout $(GUI)/$(LABEL) 2>/dev/null || true
@@ -177,6 +256,7 @@ agent-install: build
 	@[ -e .build/simcap ] || echo "warning: no .build/simcap: no simulators or iPhones (make simcap)"
 	@[ -e .build/simcap-bridge ] || echo "warning: no .build/simcap-bridge: no ui on a cabled iPhone (make simcap)"
 	@[ -e .build/loupe-camfeed ] || echo "warning: no .build/loupe-camfeed: no live Handset Camera on emulators (make camfeed)"
+	@[ -e .build/loupe-apksim-enc ] || echo "warning: no .build/loupe-apksim-enc: no apksim streaming (make apksim)"
 	@[ -e .build/xcrunner ] || echo "warning: no .build/xcrunner: no touches on an iPhone below iOS 27 (make xcrunner TEAM=...)"
 
 agent-uninstall:

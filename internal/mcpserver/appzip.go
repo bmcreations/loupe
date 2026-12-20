@@ -23,12 +23,12 @@ var errAppTooBig = errors.New("app zip over the upload limit")
 // installBody picks the body for an install from its paths: a .app directory
 // zipped here, or every path (APKs, an .aab, an .ipa or a .zip) as multipart.
 // A path that cannot go to the target's platform is refused before anything
-// is read. Only avd:, sim: and ios: say what a target is: an adb serial has
+// is read. Only avd:, apksim:, sim: and ios: say what a target is: an adb serial has
 // no prefix and a revyl: target can be either, so those are left to the
 // server.
 func installBody(ctx context.Context, in installIn) ([]byte, string, error) {
 	local := in.Target[strings.LastIndex(in.Target, "/")+1:]
-	android := strings.HasPrefix(local, "avd:")
+	android := strings.HasPrefix(local, "avd:") || strings.HasPrefix(local, "apksim:")
 	iosTarget := strings.HasPrefix(local, "sim:") || strings.HasPrefix(local, "ios:")
 	notAndroid := func(p string) error {
 		return fmt.Errorf("target %q is Android: pass APK(s) or an .aab, not %s", in.Target, p)

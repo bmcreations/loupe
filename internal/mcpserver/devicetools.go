@@ -42,7 +42,7 @@ type mediaIn struct {
 func addDeviceTools(s *mcp.Server, c *Client) {
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "shutdown",
-		Description: "Stop a running AVD or iOS simulator. save (AVD) saves loupe-warm first. Refused (409 recording) while recording. Claims target.",
+		Description: "Stop a running AVD or iOS simulator. save (AVD) saves loupe-warm for later boots. Refused (409 recording) while recording. Claims target.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in shutdownIn) (*mcp.CallToolResult, any, error) {
 		q := url.Values{"target": {in.Target}}
 		if in.Save {

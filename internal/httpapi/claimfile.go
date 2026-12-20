@@ -32,6 +32,33 @@ type claimData struct {
 	// Lapsed is who held a target whose claim ran out, so the holder hears
 	// it lapsed whichever server it calls next.
 	Lapsed []savedLapse `json:"lapsed,omitempty"`
+	// Stops are the targets a server is stopping or deleting, so no server
+	// grants a claim on one until the stop ends.
+	Stops []savedStop `json:"stops,omitempty"`
+	// Dropped are targets recently deleted on a server, so waiters queued on
+	// other servers end with 404 instead of claiming a deleted device.
+	Dropped []savedDrop `json:"dropped,omitempty"`
+}
+
+// savedDrop is a recent target deletion as the file holds it.
+type savedDrop struct {
+	Target string    `json:"target"`
+	At     time.Time `json:"at"`
+}
+
+// savedStop is a stop reservation as the file holds it. A server that dies
+// mid-stop leaves it behind: it ends at Until, or as soon as another server
+// on the machine sees that PID is gone.
+type savedStop struct {
+	Target string    `json:"target"`
+	Until  time.Time `json:"until"`
+	// Token tells the reservation apart from a later one on the same target,
+	// so a release ends only its own.
+	Token string `json:"token"`
+	// Via is the listen address of the server stopping the target.
+	Via string `json:"via,omitempty"`
+	// PID is that server's process.
+	PID int `json:"pid,omitempty"`
 }
 
 // savedClaim is a claim as the file holds it.
