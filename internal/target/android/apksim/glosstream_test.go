@@ -135,31 +135,75 @@ func TestGlosStreamRejectsFallbackCodec(t *testing.T) {
 	}
 }
 
-func TestGlosStreamRequestKeyframeReconnects(t *testing.T) {
-	key := cat(glosSPS, glosPPS, glosIDR)
-	dial, reqs := fakeApksim(t, "ok stream h264\n", func(n int) [][]byte {
-		if n == 0 {
-			return [][]byte{glosWire(10, 20, 1, 1, key)}
+func TestGlosStreamRequestKeyframeSendsKey(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	got := make(chan string, 4)
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer c.Close()
+				br := bufio.NewReader(c)
+				line, _ := br.ReadString('\n')
+				got <- strings.TrimSpace(line)
+				if strings.HasPrefix(line, "maxfps") {
+					c.Write([]byte("maxfps 60\n"))
+					return
+				}
+				c.Write([]byte("ok stream h264\n"))
+				for {
+					l, err := br.ReadString('\n')
+					if err != nil {
+						return
+					}
+					got <- strings.TrimSpace(l)
+				}
+			}()
 		}
-		return [][]byte{glosWire(10, 20, 9, 1, key)}
-	})
-	s, err := OpenGlosStream(context.Background(), GlosStreamConfig{Dial: dial})
+	}()
+	dial := func(ctx context.Context) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "tcp", ln.Addr().String())
+	}
+	s, err := OpenGlosStream(context.Background(), GlosStreamConfig{Dial: dial, MaxFPS: 60})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	recv(t, s)
-	recv(t, s)
-	if err := s.RequestKeyframe(); err != nil {
-		t.Fatal(err)
+	want := []string{"stream 80 h264 8000 bars", "maxfps 60"}
+	for range want {
+		select {
+		case l := <-got:
+			if l != want[0] && l != want[1] {
+				t.Fatalf("unexpected %q", l)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("missing setup lines")
+		}
 	}
-	<-reqs
-	<-reqs // the second connection
-	if !recv(t, s).Config || !recv(t, s).Key {
-		t.Fatal("reconnect must start on a keyframe")
+	for i := 0; i < 3; i++ { // debounced to one
+		if err := s.RequestKeyframe(); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if s.Err() != nil {
-		t.Fatal(s.Err())
+	select {
+	case l := <-got:
+		if l != "key" {
+			t.Fatalf("got %q, want key", l)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("no key line")
+	}
+	select {
+	case l := <-got:
+		t.Fatalf("second request was not debounced: %q", l)
+	case <-time.After(200 * time.Millisecond):
 	}
 }
 

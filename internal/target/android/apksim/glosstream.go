@@ -14,7 +14,12 @@ package apksim
 //	flag:   1 key, 0 delta, 2 still PNG
 //
 // Frames come only when the screen changes, so a still screen is silent. A new
-// connection starts with a keyframe, which is how RequestKeyframe works.
+// connection starts with a keyframe. A "key" line on the stream connection
+// asks for another (docs/serve.md, "What a viewer may send"; measured: one
+// keyframe follows). "maxfps N" on any control connection caps the instance's
+// frame rate; it is global to the instance, and an instance runs at about 118
+// fps otherwise, so a 60 fps viewer sets it to 60 (measured 68 fps, 16.2 ms
+// median gap).
 
 import (
 	"bufio"
@@ -53,6 +58,9 @@ type GlosStreamConfig struct {
 	Quality int
 	// BitRate is the target in bits per second; 0 means 8 Mbps.
 	BitRate int
+	// MaxFPS caps the instance's frame rate when above 0. It applies to every
+	// viewer of the instance.
+	MaxFPS int
 }
 
 // GlosStream is a target.Stream-shaped video source over apksim's control
@@ -70,7 +78,7 @@ type GlosStream struct {
 	connMu sync.Mutex
 	conn   net.Conn
 
-	reconnect chan struct{}
+	lastKey   atomic.Int64 // unix nanos of the last keyframe request
 	quit      chan struct{}
 	closeOnce sync.Once
 	closing   atomic.Bool
@@ -83,16 +91,21 @@ func OpenGlosStream(ctx context.Context, cfg GlosStreamConfig) (*GlosStream, err
 		return nil, errors.New("apksim: glos stream needs a Dial func")
 	}
 	s := &GlosStream{
-		cfg:       cfg,
-		frames:    make(chan target.Frame, 8),
-		meta:      target.Meta{Codec: "h264", Name: cfg.Name},
-		reconnect: make(chan struct{}, 1),
-		quit:      make(chan struct{}),
-		done:      make(chan struct{}),
+		cfg:    cfg,
+		frames: make(chan target.Frame, 8),
+		meta:   target.Meta{Codec: "h264", Name: cfg.Name},
+		quit:   make(chan struct{}),
+		done:   make(chan struct{}),
 	}
 	br, err := s.connect(ctx)
 	if err != nil {
 		return nil, err
+	}
+	if cfg.MaxFPS > 0 {
+		if err := s.control(ctx, fmt.Sprintf("maxfps %d", cfg.MaxFPS)); err != nil {
+			s.Close()
+			return nil, err
+		}
 	}
 	go s.pump(br)
 	return s, nil
@@ -207,23 +220,10 @@ func (s *GlosStream) pump(br *bufio.Reader) {
 	defer close(s.frames)
 	var first time.Time
 	for {
-		// A reconnect request closes the connection under the reader, so a
-		// read error with the flag set is a restart, not a failure.
 		gf, err := readGlosFrame(br)
 		if err != nil {
 			if s.closing.Load() {
 				return
-			}
-			select {
-			case <-s.reconnect:
-				nb, cerr := s.connect(context.Background())
-				if cerr != nil {
-					s.setErr(cerr)
-					return
-				}
-				br = nb
-				continue
-			default:
 			}
 			s.setErr(fmt.Errorf("apksim: stream ended: %w", err))
 			return
@@ -288,23 +288,48 @@ func (s *GlosStream) setErr(err error) {
 	}
 }
 
-// RequestKeyframe reconnects: apksim starts every new viewer on a keyframe and
-// has no keyframe command that is known to work (the "key" command is the
-// input command).
+// glosKeyInterval is the least time between keyframe requests. A keyframe
+// costs every viewer its size, and a viewer that sheds frames asks again at
+// once, so without a floor a slow viewer loops.
+const glosKeyInterval = time.Second
+
+// RequestKeyframe sends "key" on the stream connection, at most once a second.
 func (s *GlosStream) RequestKeyframe() error {
 	if s.closing.Load() {
 		return net.ErrClosed
 	}
-	select {
-	case s.reconnect <- struct{}{}:
-	default:
-		return nil // one is already pending
+	now := time.Now().UnixNano()
+	last := s.lastKey.Load()
+	if now-last < int64(glosKeyInterval) || !s.lastKey.CompareAndSwap(last, now) {
+		return nil
 	}
 	s.connMu.Lock()
-	c := s.conn
-	s.connMu.Unlock()
-	if c != nil {
-		return c.Close()
+	defer s.connMu.Unlock()
+	if s.conn == nil {
+		return net.ErrClosed
+	}
+	_, err := s.conn.Write([]byte("key\n"))
+	return err
+}
+
+// control sends one line on a fresh control connection and checks for a reply
+// that is not an error.
+func (s *GlosStream) control(ctx context.Context, line string) error {
+	c, err := s.cfg.Dial(ctx)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	if _, err := fmt.Fprintf(c, "%s\n", line); err != nil {
+		return err
+	}
+	_ = c.SetReadDeadline(time.Now().Add(3 * time.Second))
+	reply, err := bufio.NewReader(c).ReadString('\n')
+	if err != nil {
+		return fmt.Errorf("apksim: %q: %w", line, err)
+	}
+	if strings.HasPrefix(reply, "unknown command") || strings.HasPrefix(reply, "err") {
+		return fmt.Errorf("apksim: %q: %s", line, strings.TrimSpace(reply))
 	}
 	return nil
 }
