@@ -202,6 +202,7 @@ func TestApplyClassesAreWhatTheServerCanActuallyDo(t *testing.T) {
 		"simulatorSlim":       AppliesNow,
 		"sharedClipboard":     AppliesNow,
 		"apksim":              AppliesNow,
+		"apksimGlos":          AppliesNow,
 	}
 	for _, f := range Fields() {
 		if w, ok := want[f.Name]; ok && f.Applies != w {

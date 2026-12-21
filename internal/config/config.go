@@ -89,6 +89,10 @@ type Config struct {
 	// installed CLI has the apksim command (GET /api/android/cli,
 	// apksimSupported).
 	APKSim bool `json:"apksim"`
+	// APKSimGlos lists aglose's apksim (https://apksim.dev): one row per
+	// .apk in apksim-apps/ beside the config file. Off by default, and a
+	// no-op until the apksim binary is installed.
+	APKSimGlos bool `json:"apksimGlos"`
 	// FeedbackRelay is nil until the person sets it; ResolveFeedbackRelay
 	// then decides from the environment. A false the file holds stays off,
 	// whoever wrote it: builds before this one saved false on first run.
@@ -179,6 +183,7 @@ func Fields() []Field {
 		{"tracePath", AppliesRestart, "Where to write the per-second NDJSON metrics trace. Empty disables it.", "trace"},
 		{"t3Projects", AppliesNow, "T3 Code projects a flag can be sent to, as comma-separated paths. The flag card lists each one's open threads and offers a new thread in it. Empty offers none.", "t3-projects"},
 		{"apksim", AppliesNow, "Offer apksim devices, which run one Android app natively on this Mac with no emulator. Off by default. Nothing is offered until the installed android CLI has the apksim command (apksimSupported in GET /api/android/cli), and its engine pack is a separate download of about 277 MB.", "apksim"},
+		{"apksimGlos", AppliesNow, "Offer aglose's apksim (apksim.dev) devices: one row per .apk in apksim-apps/ beside the config file, each run by the apksim binary with no emulator. Off by default, and nothing is offered until apksim is installed. Not the same program as the android CLI's apksim above.", "apksim-glos"},
 		{"feedbackRelay", AppliesNow, "Send agents' loupe feedback reports to loupe's maintainer, who gets them as issues and in Slack. A report carries its title, problem, repro, proposed fix, tool and loupe's version; never the device, screenshots or local paths. Unset, LOUPE_FEEDBACK=1 or 0 decides; then off when another app bundles loupe (LOUPE_INSTALL_SOURCE), else on. null clears it. A feedback entry in destinations.json takes precedence.", "feedback-relay"},
 	}
 }

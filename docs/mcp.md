@@ -48,7 +48,8 @@ Any other MCP client takes the same command, `~/.local/bin/loupe mcp`, with
 ## Tools
 
 `targets` (returns `/api/targets` as the server wrote it, so an apksim row's
-`profile` and `limitations` come through), `ui`, `screenshot` (returns an image, not JSON), `point`, `tap`,
+`profile` and `limitations` come through, and so does a `glos:` row's
+`limitations`; see [agent-api.md](agent-api.md#glos-targets-aglose-apksim)), `ui`, `screenshot` (returns an image, not JSON), `point`, `tap`,
 `long_press`, `swipe`, `scroll`, `type_text`, `key`, `button`, `launch`, `terminate`,
 `app_pid`, `open_url`, `sequence`,
 `logcat`, `crashes`, `crash`, `install`, `uninstall`, `camera`, `pull`, `list_files`, `drop`, `push`, `boot`, `boot_status`,

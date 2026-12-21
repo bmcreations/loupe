@@ -1217,6 +1217,34 @@ Loupe `a9666ac7`; read a simulator's size from a screenshot or the app
 instead of `wm`. [Setting up apksim](targets.md#setting-up-apksim) covers the
 opt-in, the engine pack download and the video helpers.
 
+### `glos:` targets (aglose apksim)
+
+A `glos:<name>` row is aglose's apksim, not Google's, and shares only the
+kind `apksim` with the rows above. An agent tells them apart by the id prefix.
+It appears only while the `apksimGlos` setting is on; see
+[targets.md](targets.md#apksim-aglose-apps) for turning it on and adding an APK.
+
+Its `limitations` are `singleApp`, `noInstall`, `noUninstall`, `noLogcat`,
+`singleTouch` and `noLiveResize`. Read them from `GET /api/targets` before
+claiming. Claim, boot (`POST /api/devices/boot`, or the first open) and
+shut down work as for any target; there is no delete.
+
+These work, with the same bodies as everywhere else: `/api/ui`,
+`/api/screenshot`, `/api/record` and the viewer stream, and `/api/input` with
+`tap` (by `match` or coordinates), `swipe`, `scroll`, `longPress`, `pinch`,
+`text`, `key` (a numeric keycode, with modifiers), `button` (`home`, `back`,
+`recents`), `rotate` and `openURL`. `rotate` takes `to` 0, 1 or 3; 2 answers
+502, and only `/api/input` offers it, not the CLI or MCP tools.
+
+The CLI commands that wrap those routes (`targets`, `boot`, `ui`, `tap`,
+`type`, `key`, `button`, `screenshot`, `open`, `release`, `shutdown`) were run
+against a `glos:` row; the MCP tools are the same code. `install`, `uninstall` and `logcat`
+answer 501, and so does `/api/apps`; the preview routes are for Google's
+`apksim:` simulators. To change the app, replace the APK in `apksim-apps/` and
+shut the row down so the next open launches the new file. A refused action
+comes back as a 502 with apksim's own sentence in `error`, for example
+`apksim: open: no activity in dev.apksim.composeapp handles https://...`.
+
 ## Previews on apksim
 
 A preview puts a new build on an apksim simulator and answers once Loupe has

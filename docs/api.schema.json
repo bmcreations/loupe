@@ -666,6 +666,9 @@
         "apksim": {
           "type": "boolean"
         },
+        "apksimGlos": {
+          "type": "boolean"
+        },
         "bitRate": {
           "type": "integer"
         },

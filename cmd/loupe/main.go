@@ -243,54 +243,55 @@ func main() {
 	tightenOutput(os.Stderr)
 	def := config.Default()
 	var (
-		configPath    = flag.String("config", "", "settings file to read and write (default: the per-user application support dir)")
-		addr          = flag.String("addr", def.Addr, "listen address")
-		adbPath       = flag.String("adb", "", "path to adb (default: adb on PATH)")
-		serverJar     = flag.String("scrcpy-server", "", "path to a scrcpy-server jar to use instead of the embedded one")
-		serverVersion = flag.String("scrcpy-version", "", "version string for -scrcpy-server; must match that jar exactly")
-		emulatorPath  = flag.String("emulator", "", "path to the emulator binary (default: the one in the Android SDK, then emulator on PATH)")
-		androidSDK    = flag.String("android-sdk", "", "Android SDK root (default: ANDROID_HOME, ANDROID_SDK_ROOT, then ~/Library/Android/sdk)")
-		avdManager    = flag.String("android-avdmanager", "", "path to avdmanager, which creates AVDs from installed system images (default: cmdline-tools/*/bin in the Android SDK)")
-		androidCLI    = flag.String("android-cli", "", "path to Google's android CLI, which creates AVDs from the picker (default: /usr/local/bin/android, then /opt/homebrew/bin/android)")
-		bundletool    = flag.String("bundletool", "", "path to bundletool, a script or bundletool-all.jar, which /api/install runs to turn an .aab into APKs (default: bundletool on PATH, then /opt/homebrew/bin, then /usr/local/bin)")
-		revylCLI      = flag.String("revyl-cli", "", "path to the revyl CLI, which starts Revyl cloud devices on your own account (default: ~/.revyl/bin/revyl, /opt/homebrew/bin, /usr/local/bin, then a copy an earlier loupe downloaded)")
-		gpu           = flag.String("gpu", "host", "emulator -gpu mode; only 'host' reaches 60fps")
-		synthetic     = flag.Bool("synthetic", false, "register a synthetic 60fps test pattern target")
-		syntheticIdle = flag.Bool("synthetic-fallback", true, "register the synthetic target when no device, emulator or simulator is found; Handset turns this off so a Mac with none shows none")
-		noADB         = flag.Bool("no-adb", false, "skip adb (Android) device discovery; see -no-simulators and -no-ios-devices")
-		noDevices     = flag.Bool("no-devices", false, "alias for -no-adb")
-		xcrunnerPath  = flag.String("xcrunner", ".build/xcrunner", "built XCUITest runner (make xcrunner TEAM=...); iPhones below iOS 27 take touches through it over a cable")
-		simcapPath    = flag.String("simcap", "", "path to the simcap helper (default: .build/simcap when it exists, then simcap on PATH); iOS simulators are listed only when it exists (make simcap)")
-		noSimulators  = flag.Bool("no-simulators", false, "skip iOS simulator discovery")
-		noIOSDevices  = flag.Bool("no-ios-devices", false, "skip physical iPhone and iPad discovery through devicectl")
-		maxSize       = flag.Int("max-size", def.MaxSize, "cap the longest edge of the video, in pixels")
-		maxFPS        = flag.Int("max-fps", def.MaxFPS, "cap the capture frame rate")
-		bitrate       = flag.Int("bitrate", def.BitRate, "video bitrate in bits per second; raise it on a LAN, lower it over a relay")
-		videoCodec    = flag.String("video-codec", def.VideoCodec, "device-side encoder: h264, h265 or av1; only h264 is known to decode in the browser")
-		keyframeSecs  = flag.Int("keyframe-interval", def.KeyframeIntervalSec, "seconds between keyframes; bounds how long any wait-for-keyframe stall can last; 0 is 1 on Android, 5 on a simulator")
-		maxBufferMs   = flag.Int("max-buffer", def.MaxBufferMs, "ceiling on the client's jitter buffer in ms; absorbs clumped arrivals at the cost of that much added tap latency")
-		humanHoldMs   = flag.Int("human-hold", def.HumanHoldMs, "ms a viewer's last input keeps agents' /api/input off the device")
-		adaptive      = flag.Bool("adaptive-bitrate", def.AdaptiveBitRate, "relaunch the encoder below -bitrate when the link cannot carry what it produces, and probe back up when it can")
-		emuPauseSec   = flag.Int("emulator-pause", def.EmulatorPauseSec, "seconds a headless emulator goes unused before it is paused; 0 never pauses")
-		emuShutSec    = flag.Int("emulator-shutdown", def.EmulatorShutdownSec, "seconds a headless emulator goes unused before it is shut down; 0 never shuts one down")
-		emuKeepFlag   = flag.Bool("emulator-keep-state", def.EmulatorKeepState, "save an emulator's state into its snapshot before shutting it down, so the next boot resumes it")
-		emuSlimFlag   = flag.Bool("emulator-slim", def.EmulatorSlim, "boot AVDs with a 2048 MB RAM cap, headless binary, trimmed host subsystems, and non-essential guest apps disabled")
-		simSlimFlag   = flag.Bool("simulator-slim", def.SimulatorSlim, "boot simulators with background daemons disabled, which frees most of their memory")
-		simPauseSec   = flag.Int("simulator-pause", def.SimulatorPauseSec, "seconds a simulator this server booted slim goes unused before it is frozen; 0 never freezes")
-		simShutSec    = flag.Int("simulator-shutdown", def.SimulatorShutdownSec, "seconds a simulator this server booted slim goes unused before it is shut down; 0 never shuts one down")
-		shareClipFlag = flag.Bool("shared-clipboard", def.SharedClipboard, "share one clipboard across every open target and this Mac's pasteboard")
-		apksimFlag    = flag.Bool("apksim", def.APKSim, "offer apksim devices, which run one Android app natively on this Mac; needs an android CLI with the apksim command")
-		emuWindowFlag = flag.Bool("emulator-window", def.EmulatorWindow, "open the emulator's window when booting an AVD; off runs it headless with no audio")
-		tracePath     = flag.String("trace", "", "write a JSON-lines trace of per-second stream metrics to this file")
-		t3Projects    = flag.String("t3-projects", "", "comma-separated T3 Code project paths whose threads a flag can be sent to")
-		feedbackRelay = flag.Bool("feedback-relay", false, "send agents' loupe feedback reports to loupe's maintainer (default: on, or off when LOUPE_FEEDBACK=0 or another app bundles loupe)")
-		tlsCert       = flag.String("tls-cert", "", "TLS certificate; serve HTTPS directly instead of behind a proxy")
-		tlsKey        = flag.String("tls-key", "", "TLS private key, required with -tls-cert")
-		bonjourFlag   = flag.Bool("bonjour", def.Bonjour, "advertise _loupe._tcp on the local network when serving TLS on a non-loopback address")
-		insecureHTTP  = flag.Bool("insecure-http", false, "serve plain HTTP on an address other machines can reach; without it, plain HTTP is loopback only")
-		token         = flag.String("token", "", "shared token every request must present (default: read or create one in the cache dir)")
-		noAuth        = flag.Bool("no-auth", false, "serve with no token at all; anyone who can reach the port can drive any device")
-		avds          avdList
+		configPath     = flag.String("config", "", "settings file to read and write (default: the per-user application support dir)")
+		addr           = flag.String("addr", def.Addr, "listen address")
+		adbPath        = flag.String("adb", "", "path to adb (default: adb on PATH)")
+		serverJar      = flag.String("scrcpy-server", "", "path to a scrcpy-server jar to use instead of the embedded one")
+		serverVersion  = flag.String("scrcpy-version", "", "version string for -scrcpy-server; must match that jar exactly")
+		emulatorPath   = flag.String("emulator", "", "path to the emulator binary (default: the one in the Android SDK, then emulator on PATH)")
+		androidSDK     = flag.String("android-sdk", "", "Android SDK root (default: ANDROID_HOME, ANDROID_SDK_ROOT, then ~/Library/Android/sdk)")
+		avdManager     = flag.String("android-avdmanager", "", "path to avdmanager, which creates AVDs from installed system images (default: cmdline-tools/*/bin in the Android SDK)")
+		androidCLI     = flag.String("android-cli", "", "path to Google's android CLI, which creates AVDs from the picker (default: /usr/local/bin/android, then /opt/homebrew/bin/android)")
+		bundletool     = flag.String("bundletool", "", "path to bundletool, a script or bundletool-all.jar, which /api/install runs to turn an .aab into APKs (default: bundletool on PATH, then /opt/homebrew/bin, then /usr/local/bin)")
+		revylCLI       = flag.String("revyl-cli", "", "path to the revyl CLI, which starts Revyl cloud devices on your own account (default: ~/.revyl/bin/revyl, /opt/homebrew/bin, /usr/local/bin, then a copy an earlier loupe downloaded)")
+		gpu            = flag.String("gpu", "host", "emulator -gpu mode; only 'host' reaches 60fps")
+		synthetic      = flag.Bool("synthetic", false, "register a synthetic 60fps test pattern target")
+		syntheticIdle  = flag.Bool("synthetic-fallback", true, "register the synthetic target when no device, emulator or simulator is found; Handset turns this off so a Mac with none shows none")
+		noADB          = flag.Bool("no-adb", false, "skip adb (Android) device discovery; see -no-simulators and -no-ios-devices")
+		noDevices      = flag.Bool("no-devices", false, "alias for -no-adb")
+		xcrunnerPath   = flag.String("xcrunner", ".build/xcrunner", "built XCUITest runner (make xcrunner TEAM=...); iPhones below iOS 27 take touches through it over a cable")
+		simcapPath     = flag.String("simcap", "", "path to the simcap helper (default: .build/simcap when it exists, then simcap on PATH); iOS simulators are listed only when it exists (make simcap)")
+		noSimulators   = flag.Bool("no-simulators", false, "skip iOS simulator discovery")
+		noIOSDevices   = flag.Bool("no-ios-devices", false, "skip physical iPhone and iPad discovery through devicectl")
+		maxSize        = flag.Int("max-size", def.MaxSize, "cap the longest edge of the video, in pixels")
+		maxFPS         = flag.Int("max-fps", def.MaxFPS, "cap the capture frame rate")
+		bitrate        = flag.Int("bitrate", def.BitRate, "video bitrate in bits per second; raise it on a LAN, lower it over a relay")
+		videoCodec     = flag.String("video-codec", def.VideoCodec, "device-side encoder: h264, h265 or av1; only h264 is known to decode in the browser")
+		keyframeSecs   = flag.Int("keyframe-interval", def.KeyframeIntervalSec, "seconds between keyframes; bounds how long any wait-for-keyframe stall can last; 0 is 1 on Android, 5 on a simulator")
+		maxBufferMs    = flag.Int("max-buffer", def.MaxBufferMs, "ceiling on the client's jitter buffer in ms; absorbs clumped arrivals at the cost of that much added tap latency")
+		humanHoldMs    = flag.Int("human-hold", def.HumanHoldMs, "ms a viewer's last input keeps agents' /api/input off the device")
+		adaptive       = flag.Bool("adaptive-bitrate", def.AdaptiveBitRate, "relaunch the encoder below -bitrate when the link cannot carry what it produces, and probe back up when it can")
+		emuPauseSec    = flag.Int("emulator-pause", def.EmulatorPauseSec, "seconds a headless emulator goes unused before it is paused; 0 never pauses")
+		emuShutSec     = flag.Int("emulator-shutdown", def.EmulatorShutdownSec, "seconds a headless emulator goes unused before it is shut down; 0 never shuts one down")
+		emuKeepFlag    = flag.Bool("emulator-keep-state", def.EmulatorKeepState, "save an emulator's state into its snapshot before shutting it down, so the next boot resumes it")
+		emuSlimFlag    = flag.Bool("emulator-slim", def.EmulatorSlim, "boot AVDs with a 2048 MB RAM cap, headless binary, trimmed host subsystems, and non-essential guest apps disabled")
+		simSlimFlag    = flag.Bool("simulator-slim", def.SimulatorSlim, "boot simulators with background daemons disabled, which frees most of their memory")
+		simPauseSec    = flag.Int("simulator-pause", def.SimulatorPauseSec, "seconds a simulator this server booted slim goes unused before it is frozen; 0 never freezes")
+		simShutSec     = flag.Int("simulator-shutdown", def.SimulatorShutdownSec, "seconds a simulator this server booted slim goes unused before it is shut down; 0 never shuts one down")
+		shareClipFlag  = flag.Bool("shared-clipboard", def.SharedClipboard, "share one clipboard across every open target and this Mac's pasteboard")
+		apksimGlosFlag = flag.Bool("apksim-glos", def.APKSimGlos, "offer aglose apksim (apksim.dev) devices: one row per .apk in apksim-apps/ beside the config file")
+		apksimFlag     = flag.Bool("apksim", def.APKSim, "offer apksim devices, which run one Android app natively on this Mac; needs an android CLI with the apksim command")
+		emuWindowFlag  = flag.Bool("emulator-window", def.EmulatorWindow, "open the emulator's window when booting an AVD; off runs it headless with no audio")
+		tracePath      = flag.String("trace", "", "write a JSON-lines trace of per-second stream metrics to this file")
+		t3Projects     = flag.String("t3-projects", "", "comma-separated T3 Code project paths whose threads a flag can be sent to")
+		feedbackRelay  = flag.Bool("feedback-relay", false, "send agents' loupe feedback reports to loupe's maintainer (default: on, or off when LOUPE_FEEDBACK=0 or another app bundles loupe)")
+		tlsCert        = flag.String("tls-cert", "", "TLS certificate; serve HTTPS directly instead of behind a proxy")
+		tlsKey         = flag.String("tls-key", "", "TLS private key, required with -tls-cert")
+		bonjourFlag    = flag.Bool("bonjour", def.Bonjour, "advertise _loupe._tcp on the local network when serving TLS on a non-loopback address")
+		insecureHTTP   = flag.Bool("insecure-http", false, "serve plain HTTP on an address other machines can reach; without it, plain HTTP is loopback only")
+		token          = flag.String("token", "", "shared token every request must present (default: read or create one in the cache dir)")
+		noAuth         = flag.Bool("no-auth", false, "serve with no token at all; anyone who can reach the port can drive any device")
+		avds           avdList
 	)
 	flag.Var(&avds, "avd", "AVD to boot at startup; repeatable. Every installed AVD is listed either way")
 	flag.Parse()
@@ -352,6 +353,9 @@ func main() {
 	}
 	if !pinned["apksim"] {
 		*apksimFlag = cfg.APKSim
+	}
+	if !pinned["apksimGlos"] {
+		*apksimGlosFlag = cfg.APKSimGlos
 	}
 	if !pinned["emulatorPauseSec"] {
 		*emuPauseSec = cfg.EmulatorPauseSec
@@ -720,6 +724,7 @@ func main() {
 		SimulatorShutdownSec: *simShutSec,
 		SharedClipboard:      *shareClipFlag,
 		APKSim:               *apksimFlag,
+		APKSimGlos:           *apksimGlosFlag,
 		TLSCert:              *tlsCert,
 		TLSKey:               *tlsKey,
 		Bonjour:              *bonjourFlag,
@@ -840,6 +845,13 @@ func main() {
 		api.SetAPKSim(*apksimFlag)
 	}
 
+	api.SetGlosHost(httpapi.NewGlosHost(filepath.Join(filepath.Dir(cfgPath), "apksim-apps")))
+	api.SetGlos(*apksimGlosFlag)
+	go func() {
+		<-ctx.Done()
+		api.StopGlos()
+	}()
+
 	cloudDir := filepath.Dir(cfgPath)
 	cloudReg := cloud.NewRegistry()
 	credStore, err := cloud.NewCredStore(filepath.Join(cloudDir, "cloud-credentials.json"))
@@ -924,6 +936,7 @@ func main() {
 		emuKeep.Store(c.EmulatorKeepState)
 		mgr.SetSimulatorSlim(c.SimulatorSlim)
 		api.SetAPKSim(c.APKSim)
+		api.SetGlos(c.APKSimGlos)
 		share.SetEnabled(c.SharedClipboard)
 		mgr.SetEmulatorPause(time.Duration(c.EmulatorPauseSec) * time.Second)
 		mgr.SetEmulatorShutdown(time.Duration(c.EmulatorShutdownSec) * time.Second)

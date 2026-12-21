@@ -28,7 +28,7 @@ const deviceLifeTimeout = 45 * time.Second
 // lifeManaged reports whether a target id (local or owner id) is a managed
 // virtual device that supports boot and shutdown.
 func lifeManaged(id string) bool {
-	return strings.HasPrefix(id, "avd:") || strings.HasPrefix(id, "sim:") || strings.HasPrefix(id, apksim.Prefix)
+	return strings.HasPrefix(id, "avd:") || strings.HasPrefix(id, "sim:") || strings.HasPrefix(id, apksim.Prefix) || strings.HasPrefix(id, apksim.GlosPrefix)
 }
 
 // deviceActions is which picker actions a target offers. The client's
@@ -49,6 +49,13 @@ func deviceActions(ti TargetInfo) []string {
 	}
 	if !lifeManaged(ti.ID) {
 		return nil
+	}
+	if strings.HasPrefix(ti.ID, apksim.GlosPrefix) {
+		// A row is an APK file loupe does not own, so there is no delete.
+		if ti.BootsOnOpen {
+			return nil
+		}
+		return []string{"shutdown"}
 	}
 	avd := strings.HasPrefix(ti.ID, "avd:")
 	if ti.BootsOnOpen {
@@ -315,7 +322,7 @@ func bootInProgress(ctx context.Context, t target.Target, ti TargetInfo) bool {
 		return false
 	case strings.HasPrefix(ti.ID, "avd:"):
 		return br.BootStatus(ctx).ProcessAlive
-	case strings.HasPrefix(ti.ID, apksim.Prefix):
+	case strings.HasPrefix(ti.ID, apksim.Prefix), strings.HasPrefix(ti.ID, apksim.GlosPrefix):
 		return br.BootStatus(ctx).State == "booting"
 	}
 	return false
