@@ -1057,6 +1057,9 @@ func (m *Manager) targetRows(ctx context.Context, withPeers bool) []TargetInfo {
 				info.LastError = a.LastError()
 			}
 		}
+		if g, ok := t.(*apksim.GlosTarget); ok {
+			info.Limitations = g.Limitations()
+		}
 		out = append(out, info)
 	}
 	slices.SortFunc(out, func(a, b TargetInfo) int {

@@ -120,8 +120,9 @@ echo '[{"action":"tap","match":{"text":"Email"}},{"action":"text","text":"a@b.co
 boot-status avd:Pixel_10` or `loupe boot-status sim:<udid>` reports on a boot
 still running.
 
-`preview-start`, `preview` and `preview-status` put a new build on an apksim
-simulator ([agent-api.md](agent-api.md#previews-on-apksim)). Take the ticket
+`preview-start`, `preview` and `preview-status` put a new build on a Google
+apksim simulator (`apksim:`, not the aglose `glos:` rows, which take no
+install or preview) ([agent-api.md](agent-api.md#previews-on-apksim)). Take the ticket
 before the build starts and post the APK only when the build succeeded:
 
 ```sh

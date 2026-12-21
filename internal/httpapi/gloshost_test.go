@@ -3,6 +3,7 @@ package httpapi
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/bmcreations/loupe/internal/target"
@@ -44,6 +45,11 @@ func TestGlosHostListsAPKsWhileOn(t *testing.T) {
 	got := glosRows(t, s)
 	if len(got) != 2 || !got["glos:a"] || !got["glos:b"] {
 		t.Fatalf("on: rows = %v, want glos:a and glos:b", got)
+	}
+	for _, ti := range s.mgr.Targets(t.Context()) {
+		if ti.ID == "glos:a" && !slices.Contains(ti.Limitations, "singleApp") {
+			t.Fatalf("glos:a limitations = %v, want singleApp", ti.Limitations)
+		}
 	}
 	s.SetGlos(false)
 	if got := glosRows(t, s); len(got) != 0 {
