@@ -1,8 +1,10 @@
 package session
 
 import (
+	"context"
 	"encoding/binary"
 	"fmt"
+	"math"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -47,7 +49,61 @@ const (
 	// remoteKeyInterval bounds how often the fan-out asks for a remote
 	// keyframe on its own account (a full viewer queue).
 	remoteKeyInterval = 500 * time.Millisecond
+	// remoteSizeUpHold and remoteSizeDownHold are the least time between two
+	// size changes of the remote encoder. Every change rebuilds the encoder
+	// and sends each viewer a keyframe at the new size. A step up waits
+	// longer than a step down: the cap has just recovered, and one that only
+	// just fit would cost a second rebuild when the next cut arrived.
+	remoteSizeUpHold   = 5 * time.Second
+	remoteSizeDownHold = time.Second
+	// A step up that a congestion cut, or a step back down, follows within
+	// remoteSizeRegret was one the link could not carry. Its rung is held off
+	// for remoteSizeRegretHold, and for twice as long after each repeat up to
+	// remoteSizeHoldMax, so a link that cannot carry native is driven into it
+	// about once in two minutes, not every 20 seconds. Staying at the rung for
+	// remoteSizeStable forgives the earlier mistakes. These are the remote
+	// counterpart of android's remoteRaiseRegret.
+	remoteSizeRegret     = 30 * time.Second
+	remoteSizeRegretHold = time.Minute
+	remoteSizeHoldMax    = 2 * time.Minute
+	remoteSizeStable     = 2 * time.Minute
+	// remoteProbeEvery is how often a target is asked again for its native
+	// size after a failed ask, and remoteProbeTimeout how long one ask waits.
+	remoteProbeEvery   = 5 * time.Second
+	remoteProbeTimeout = 3 * time.Second
 )
+
+// nativeProbe is the answer to one stream's ask for its target's native size.
+type nativeProbe struct {
+	edge atomic.Int64 // longest edge in pixels, 0 until known
+	busy atomic.Bool  // an ask is in flight
+}
+
+// ask starts one ask of t in the background, unless one is in flight or t
+// cannot say. The gate tick must not wait for it: simcap's answer is a round
+// trip to its input helper. The ask ends with remoteProbeTimeout or when done
+// closes, so a closed session does not leave one waiting on a helper.
+func (p *nativeProbe) ask(t target.Target, done <-chan struct{}) {
+	ss, ok := t.(target.ScreenSizer)
+	if !ok || !p.busy.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		defer p.busy.Store(false)
+		ctx, cancel := context.WithTimeout(context.Background(), remoteProbeTimeout)
+		defer cancel()
+		go func() {
+			select {
+			case <-done:
+				cancel()
+			case <-ctx.Done():
+			}
+		}()
+		if w, h, err := ss.ScreenSize(ctx); err == nil && w > 0 && h > 0 {
+			p.edge.Store(int64(max(w, h)))
+		}
+	}()
+}
 
 // remoteTrack is the remote track's state. Fields without a note are guarded
 // by Session.mu.
@@ -61,6 +117,28 @@ type remoteTrack struct {
 	sentOpen   bool
 	sentCap    int // the cap the encoder holds; a new encoder starts at the default
 	rate       *remoteRate
+	// adapted is set once rate control has moved the encoder for a viewer, and
+	// cleared once it is back at the start cap and size for the next one.
+	adapted bool
+	// size state, owned by the gate loop; see remoteSizeTick. cfgSize and
+	// fps are the stream's opening MaxSize and MaxFPS, read once per stream.
+	// probe is the target's native size, asked for at most every
+	// remoteProbeEvery until it answers; native is the longest edge the main
+	// track has been seen at, the top rung when the probe has not answered
+	// and cfgSize is 0. sentSize is the longest edge last sent to the
+	// encoder, 0 until one is, and sizeAt when.
+	cfgSize, fps int
+	probe        *nativeProbe
+	probeAt      time.Time
+	native       int
+	sentSize     int
+	sizeAt       time.Time
+	// upAt and upTo are the last step up of the size not yet judged (zero upAt
+	// when none), and holds the rungs held off after one was cut, by the edge a
+	// step up goes to. See judgeStepUp.
+	upAt  time.Time
+	upTo  int
+	holds map[int]sizeHold
 
 	lastKeyAsk atomic.Int64 // unix nanos of the last fan-out keyframe ask
 
@@ -74,6 +152,53 @@ type remoteTrack struct {
 	reason         string // last cap decision, or the last change within the second
 	reasonChanged  bool
 	gateOpen       atomic.Bool
+}
+
+// sizeHold is a rung held off until a time; span is how long the last hold was.
+type sizeHold struct {
+	span  time.Duration
+	until time.Time
+}
+
+// judgeStepUp holds off a rung whose step up the link could not carry: a
+// congestion cut, or a step back down, within remoteSizeRegret of the step. The
+// hold doubles with each repeat. A rung the encoder stays at for
+// remoteSizeStable is forgiven.
+func (r *remoteTrack) judgeStepUp(now time.Time) {
+	if r.upAt.IsZero() {
+		return
+	}
+	age := now.Sub(r.upAt)
+	switch {
+	case age < remoteSizeRegret && (r.rate.lastDec.After(r.upAt) || r.sentSize < r.upTo):
+		span := remoteSizeRegretHold
+		if h, ok := r.holds[r.upTo]; ok {
+			span = min(h.span*2, remoteSizeHoldMax)
+		}
+		if r.holds == nil {
+			r.holds = make(map[int]sizeHold)
+		}
+		r.holds[r.upTo] = sizeHold{span: span, until: now.Add(span)}
+		r.upAt = time.Time{}
+	case r.sentSize < r.upTo:
+		r.upAt = time.Time{}
+	case age >= remoteSizeStable:
+		delete(r.holds, r.upTo)
+		r.upAt = time.Time{}
+	}
+}
+
+// stepUpBlocked reports whether the encoder may not step up to edge now: the
+// rung is held off after a step up the link could not carry, or the link's
+// recorded ceiling would not pick it.
+func (r *remoteTrack) stepUpBlocked(now time.Time, edge, top, fps int, aspect float64) bool {
+	if h, ok := r.holds[edge]; ok && now.Before(h.until) {
+		return true
+	}
+	if c := r.rate.ceiling; !math.IsInf(c, 1) {
+		return sizeForBitRate(int(c), r.rate.hi, top, fps, aspect, r.sentSize) < edge
+	}
+	return false
 }
 
 // RemoteSecond is one second of the remote track, for the trace.
@@ -334,12 +459,24 @@ func (s *Session) remoteRateViewers(now time.Time) (vs []rateViewer, any bool) {
 // It never touches the main encoder or its adapter.
 func (s *Session) remoteRateTick(now time.Time, r *remoteTrack, rs target.RemoteStream) {
 	vs, any := s.remoteRateViewers(now)
+	// Nobody on the track after one that was: the next viewer starts from the
+	// default, and its opening keyframe is made before its first ack can say
+	// otherwise. So the encoder goes back to the start cap and size now,
+	// whatever the last viewer's link carried, without waiting out a size hold.
+	// A stepped stream (adb) is not rewound: its rung table sets size and rate
+	// together, and a rate sent in the linger would launch a new session with
+	// nobody to watch it.
+	_, stepped := rs.(target.SteppedRemoteStream)
+	rewind := !any && r.adapted && !stepped
 	if !any {
-		// Nobody on the track: the next viewer starts from the default.
 		r.rate.Reset()
+		r.holds, r.upAt = nil, time.Time{}
+	}
+	if rewind {
+		r.sizeAt = time.Time{}
 	}
 	bps, reason := r.rate.Tick(now, vs, r.bytes.Load())
-	if len(vs) == 0 {
+	if len(vs) == 0 && !rewind {
 		// No acking viewer to adapt to: leave the encoder where it is, and
 		// trace what it is actually using.
 		bps = r.sentCap
@@ -357,6 +494,115 @@ func (s *Session) remoteRateTick(now time.Time, r *remoteTrack, rs target.Remote
 			r.sentCap = bps
 		}
 	}
+	sized := true
+	if len(vs) > 0 || rewind {
+		sized = s.remoteSizeTick(now, r, rs, bps)
+	}
+	if len(vs) > 0 {
+		r.adapted = !stepped
+	} else if rewind && sized && r.sentCap == bps {
+		r.adapted = false
+	}
+}
+
+// remoteSizeTick moves the remote encoder's longest edge to the rung for the
+// cap rate control holds, with the ladder the main track uses (sizeForBitRate).
+// The top rung is the target's native size, so a clean link carries a
+// simulator at native resolution, above the 1080 the ladder otherwise stops
+// at, and a slow one steps down to 540. It needs simcap to take sizes above
+// its -maxsize flag, which the main track opens at.
+//
+// Every remote viewer shares this one encoder, so the cap it reads is the
+// worst viewer's (worstRateViewer), not an average: a phone on cellular holds
+// a browser on the LAN at the phone's size. It runs without an acking viewer
+// only once, to rewind an encoder the last viewer left adapted (see
+// remoteRateTick), so the next viewer's opening keyframe is at the start size.
+// A stepped stream (adb) is left alone: its rung table already sets size and
+// rate together.
+//
+// settled reports whether the stream is where this tick wants it: false while
+// a size hold or a failed RemoteMaxSize leaves it elsewhere, so the caller
+// retries the rewind on a later tick. Each tick also sets the rate
+// controller's size scale (sizeUpScale) so the cap can climb in step with the
+// next rung's pixels.
+func (s *Session) remoteSizeTick(now time.Time, r *remoteTrack, rs target.RemoteStream, bps int) (settled bool) {
+	if _, ok := rs.(target.SteppedRemoteStream); ok {
+		return true
+	}
+	s.mu.RLock()
+	w, h := s.init.CodedWidth, s.init.CodedHeight
+	s.mu.RUnlock()
+	if w <= 0 || h <= 0 || bps <= 0 {
+		return true
+	}
+	long, short := max(w, h), min(w, h)
+	// The main track is opened at the configured MaxSize, 1080 by default, so
+	// its size says nothing about the screen above it. Ask the target for its
+	// native size instead. Until it answers, or when it cannot, the top rung
+	// is what the main track opened at: the configured size, or for 0 the
+	// largest it has been seen at, since it steps down on a slow link.
+	r.native = max(r.native, long)
+	if r.probe.edge.Load() == 0 && now.Sub(r.probeAt) >= remoteProbeEvery {
+		r.probeAt = now
+		r.probe.ask(s.target, s.done)
+	}
+	top := int(r.probe.edge.Load())
+	if top <= 0 {
+		if top = r.cfgSize; top <= 0 {
+			top = r.native
+		}
+	} else if r.cfgSize > 0 && r.cfgSize != sizeRungs[0] {
+		// A size other than the default was asked for, below the ladder's top
+		// or above it, and bounds the remote too. The default, 1080, cannot be
+		// told from asking for it, and is left to open up to native.
+		top = min(top, r.cfgSize)
+	}
+	fps := r.fps
+	if fps <= 0 {
+		fps = target.DefaultMaxFPS
+	}
+	aspect := float64(short) / float64(long)
+	// The cap is judged against the next rung's pixels while the encoder is
+	// below it, unless that step up is held off: see remoteRate.SetUpScale.
+	defer func() {
+		scale := sizeUpScale(top, r.sentSize)
+		if up := nextRungUp(top, r.sentSize); up > 0 && r.stepUpBlocked(now, up, top, fps, aspect) {
+			scale = 1
+		}
+		r.rate.SetUpScale(scale)
+	}()
+	r.judgeStepUp(now)
+	cur := r.sentSize
+	if cur <= 0 {
+		cur = top
+	}
+	// full is the cap's ceiling: at it the stream holds its top rung whatever
+	// the ladder's bits-a-pixel says, as the main track does at its opening
+	// rate.
+	edge := sizeForBitRate(bps, r.rate.hi, top, fps, aspect, cur)
+	if edge <= 0 || edge == r.sentSize {
+		return true
+	}
+	if r.sentSize > 0 {
+		hold := remoteSizeDownHold
+		if edge > r.sentSize {
+			hold = remoteSizeUpHold
+		}
+		if now.Sub(r.sizeAt) < hold {
+			return false
+		}
+		if edge > r.sentSize && r.stepUpBlocked(now, edge, top, fps, aspect) {
+			return false
+		}
+	}
+	if err := rs.RemoteMaxSize(edge); err != nil {
+		return false
+	}
+	if edge > r.sentSize && r.sentSize > 0 {
+		r.upAt, r.upTo = now, edge
+	}
+	r.sentSize, r.sizeAt = edge, now
+	return true
 }
 
 // remoteViewers reads the gate's inputs from the remote-track viewers.
@@ -408,6 +654,12 @@ func (s *Session) remoteGateTick(now time.Time, dt time.Duration) {
 	// A new stream's encoder starts held.
 	if r.gateStream != rs {
 		r.gateStream, r.sentOpen, r.sentCap = rs, false, DefaultRemoteCapBps
+		r.native, r.sentSize, r.sizeAt = 0, 0, time.Time{}
+		r.holds, r.upAt, r.adapted = nil, time.Time{}, false
+		r.probe, r.probeAt = new(nativeProbe), time.Time{}
+		s.streamMu.Lock()
+		r.cfgSize, r.fps = s.opts.MaxSize, s.opts.MaxFPS
+		s.streamMu.Unlock()
 		lo, start, hi := remoteCapMin, remoteCapStart, remoteCapMax
 		if st, ok := rs.(target.SteppedRemoteStream); ok {
 			lo, start, hi = st.RemoteRateRange()

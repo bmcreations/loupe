@@ -3,6 +3,7 @@ package ios
 import (
 	"bytes"
 	"encoding/binary"
+	"slices"
 	"testing"
 	"time"
 
@@ -88,5 +89,44 @@ func TestRemoteTrackWanted(t *testing.T) {
 		if got := RemoteTrackWanted(c.caps); got != c.want {
 			t.Errorf("env %q caps %v: got %v", c.env, c.caps, got)
 		}
+	}
+}
+
+// simcap gets -remote-quality only with -remote, after it, at the default
+// unless the caller sets one.
+func TestSimcapArgsRemoteQuality(t *testing.T) {
+	opts := target.Options{MaxFPS: 60}
+	value := func(args []string, name string) (string, bool) {
+		for i, a := range args {
+			if a == name && i+1 < len(args) {
+				return args[i+1], true
+			}
+		}
+		return "", false
+	}
+	// has is presence, not value: a trailing flag with no argument is present.
+	has := func(args []string, name string) bool { return slices.Contains(args, name) }
+
+	args := simcapArgs("UDID", opts, simcapTracks{remote: true})
+	if q, ok := value(args, "-remote-quality"); !ok || q != "80" {
+		t.Fatalf("args %v: -remote-quality %q, want 80", args, q)
+	}
+	last := len(args) - 2
+	if args[last] != "-remote-quality" || args[last-1] != "-remote" {
+		t.Fatalf("args %v: want -remote then -remote-quality at the end", args)
+	}
+
+	args = simcapArgs("UDID", opts, simcapTracks{remote: true, remoteQuality: 65})
+	if q, _ := value(args, "-remote-quality"); q != "65" {
+		t.Fatalf("args %v: -remote-quality %q, want 65", args, q)
+	}
+
+	for _, tr := range []simcapTracks{{}, {passthrough: true}, {remoteQuality: 90}} {
+		if args := simcapArgs("UDID", opts, tr); has(args, "-remote-quality") || has(args, "-remote") {
+			t.Fatalf("args %v with %+v: no remote flags expected", args, tr)
+		}
+	}
+	if args := simcapArgs("UDID", opts, simcapTracks{}); args[0] != "UDID" {
+		t.Fatalf("args %v: udid must stay first", args)
 	}
 }

@@ -209,16 +209,20 @@ func TestRemoteRateIdleScreenDoesNotRaise(t *testing.T) {
 func TestRemoteRateCleanLinkRampsUp(t *testing.T) {
 	x := newRateRun()
 	clean := rateViewer{QueueMs: 2, OldestMs: 40, BaseMs: 40, DeliveredBps: 6_000_000}
-	// Content fills whatever the cap is.
+	// Content fills whatever the cap is, and a clean link carries it: the
+	// controller raises only while delivery is at least half the cap.
 	for i := 0; i < 100; i++ {
-		x.run(100*time.Millisecond, clean, float64(x.r.Cap()))
+		v := clean
+		v.DeliveredBps = float64(x.r.Cap())
+		x.run(100*time.Millisecond, v, float64(x.r.Cap()))
 	}
 	if got := x.r.Cap(); got != remoteCapMax {
 		t.Fatalf("clean busy link: cap %d, want %d", got, remoteCapMax)
 	}
 
-	// Congestion at 3 Mbps delivery sets a ceiling and cuts.
-	x.run(300*time.Millisecond, rateViewer{QueueMs: 100, OldestMs: 300, BaseMs: 40, DeliveredBps: 5_000_000}, 8_000_000)
+	// Congestion while delivering 12 Mbps, over half the cap, sets that as
+	// the ceiling and cuts to 85% of it.
+	x.run(300*time.Millisecond, rateViewer{QueueMs: 100, OldestMs: 300, BaseMs: 40, DeliveredBps: 12_000_000}, 20_000_000)
 	cut := x.r.Cap()
 	if cut >= remoteCapMax {
 		t.Fatalf("no cut: %d", cut)
@@ -231,7 +235,7 @@ func TestRemoteRateCleanLinkRampsUp(t *testing.T) {
 	if !sawRecover || x.r.Cap() <= cut {
 		t.Errorf("cap did not recover: %d -> %d", cut, x.r.Cap())
 	}
-	if x.r.Cap() < int(5_000_000*0.9) {
+	if x.r.Cap() < int(12_000_000*0.9) {
 		t.Errorf("cap %d below 90%% of the ceiling", x.r.Cap())
 	}
 }
@@ -374,5 +378,49 @@ func TestRemoteRateSetRange(t *testing.T) {
 	r.setCap(9_000_000)
 	if r.Cap() != 3_000_000 {
 		t.Fatalf("cap %d over the ceiling", r.Cap())
+	}
+}
+
+// The size scale applies while the encoder is below half the cap. While it is
+// pressing the cap, the link carrying under half of it is the 14:11 overshoot
+// and still blocks a raise, however large the next rung is.
+func TestRemoteRateSizeScaleDoesNotRaiseOnAnUnderdeliveringLink(t *testing.T) {
+	x := newRateRun()
+	x.r.cap, x.r.slowStart = 4_000_000, false
+	x.r.SetUpScale(5.9)
+	stuck := rateViewer{QueueMs: 20, OldestMs: 60, BaseMs: 56, DeliveredBps: 1_500_000}
+	caps, _ := x.run(5*time.Second, stuck, 3_500_000)
+	if m := maxInt(caps); m > 4_000_000 {
+		t.Errorf("raised to %d with 1.5 of 4 Mbps delivered while the encoder pressed the cap", m)
+	}
+	// The same link below the cap is a screen with room to grow: it raises.
+	y := newRateRun()
+	y.r.SetUpScale(5.9)
+	caps, _ = y.run(2*time.Second, rateViewer{QueueMs: 2, OldestMs: 40, BaseMs: 40, DeliveredBps: 1_500_000}, 1_500_000)
+	if m := maxInt(caps); m <= remoteCapStart {
+		t.Errorf("cap stayed at %d with 1.5 Mbps made and a rung of 5.9x pixels ahead", m)
+	}
+}
+
+// A rung's pixel scale raises the cap for a screen with room to grow only
+// when the link carries what the encoder already makes. A link delivering 1.0
+// of the 2.5 Mbps made, at a 6 Mbps cap with a rung of 5.9x pixels ahead, is
+// the 2 Mbps link the scale must not drive to 20 Mbps.
+func TestRemoteRateSizeScaleNeedsDeliveryToCoverProduction(t *testing.T) {
+	x := newRateRun()
+	x.r.cap, x.r.slowStart = 6_000_000, false
+	x.r.SetUpScale(5.9)
+	short := rateViewer{QueueMs: 2, OldestMs: 40, BaseMs: 40, DeliveredBps: 1_000_000}
+	caps, _ := x.run(10*time.Second, short, 2_500_000)
+	if m := maxInt(caps); m > 6_000_000 {
+		t.Errorf("raised to %d with 1.0 of the 2.5 Mbps made delivered", m)
+	}
+	// The same screen with the link carrying all of it does raise.
+	y := newRateRun()
+	y.r.cap, y.r.slowStart = 6_000_000, false
+	y.r.SetUpScale(5.9)
+	caps, _ = y.run(10*time.Second, rateViewer{QueueMs: 2, OldestMs: 40, BaseMs: 40, DeliveredBps: 2_500_000}, 2_500_000)
+	if m := maxInt(caps); m <= 6_000_000 {
+		t.Errorf("cap stayed at %d with all 2.5 Mbps delivered and a rung of 5.9x pixels ahead", m)
 	}
 }

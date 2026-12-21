@@ -53,12 +53,7 @@ func sizeForBitRate(bps, full, maxSize, fps int, aspect float64, cur int) int {
 	if full > 0 && bps >= full && maxSize > sizeRungs[0] {
 		return maxSize
 	}
-	rungs := []int{maxSize}
-	for _, r := range sizeRungs {
-		if r < maxSize {
-			rungs = append(rungs, r)
-		}
-	}
+	rungs := ladderRungs(maxSize)
 	fits := func(edge int, margin float64) bool {
 		pixels := aspect * float64(edge) * float64(edge)
 		return float64(bps)/(float64(fps)*pixels) >= targetBitsPerPixel*margin
@@ -93,6 +88,44 @@ func sizeForBitRate(bps, full, maxSize, fps int, aspect float64, cur int) int {
 		}
 	}
 	return cur
+}
+
+// ladderRungs is the ladder for a stream opened at maxSize, largest first.
+func ladderRungs(maxSize int) []int {
+	rungs := []int{maxSize}
+	for _, r := range sizeRungs {
+		if r < maxSize {
+			rungs = append(rungs, r)
+		}
+	}
+	return rungs
+}
+
+// nextRungUp is the rung above cur in the ladder for maxSize, 0 at the top or
+// when cur is not known.
+func nextRungUp(maxSize, cur int) int {
+	if cur <= 0 {
+		return 0
+	}
+	rungs := ladderRungs(maxSize)
+	for i := len(rungs) - 1; i >= 0; i-- {
+		if rungs[i] > cur {
+			return rungs[i]
+		}
+	}
+	return 0
+}
+
+// sizeUpScale is how much more the next rung up would cost a stream encoding
+// at cur, in pixels: the square of the edge ratio, since the rungs share one
+// aspect. It is 1 at the top rung.
+func sizeUpScale(maxSize, cur int) float64 {
+	up := nextRungUp(maxSize, cur)
+	if up == 0 {
+		return 1
+	}
+	ratio := float64(up) / float64(cur)
+	return ratio * ratio
 }
 
 func abs(n int) int {
