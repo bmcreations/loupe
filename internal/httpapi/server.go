@@ -130,6 +130,8 @@ type Server struct {
 	// apksim lists, creates and turns off apksim simulators (apksimhost.go).
 	// Nil offers no apksim platform.
 	apksim *APKSimHost
+	// glos lists aglose apksim rows (gloshost.go). Nil offers none.
+	glos *GlosHost
 	// remote reserves Firebase remote devices through the same CLI
 	// (remote.go). Set even without the CLI, which is looked up per call:
 	// /api/remote/account then reports cliInstalled false and the routes

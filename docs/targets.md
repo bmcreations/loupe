@@ -404,6 +404,47 @@ stands, and a new one comes up on a new port. Two things follow:
 
 With no targets at all, the picker shows New device and How to connect a phone.
 
+## apksim (aglose) apps
+
+Two programs are called apksim. Everything under "apksim simulators" below is
+Google's `android apksim`. The `apksimGlos` setting (`-apksim-glos`) is
+[aglose's apksim](https://apksim.dev) (from the `aglose/apksim` brew tap),
+which runs one APK headless on the Mac and takes input over a token-guarded
+control port. Loupe lists one row per `*.apk` in `<config dir>/apksim-apps/`,
+with the id `glos:<name>`, kind `apksim` and transport `apksim`. The setting is
+off by default and needs no `android` CLI.
+
+A row boots on first open (`apksim --headless --no-network --control auto`),
+streams H.264 capped at 60 fps, and stops on Shut Down or when loupe exits. It
+has no Delete, and no idle stop yet. Turning the setting off unlists the rows
+and stops the instances.
+
+Measured against the apksim test app: 61 fps with a worst frame gap of 30 ms
+while swiping, through `/ws` with `cmd/wsprobe`. A static screen sends nothing
+after its first keyframe; a single viewer that joined a static screen got one
+at once. A viewer's tap and scroll over `/wt` landed (`wtprobe -tap`, checked
+against `/api/ui`). A rotation with a viewer attached resent init at the new
+size and a keyframe, and `/api/record` wrote a valid H.264 MP4 (130 frames).
+
+Driven through `/api/input` and checked: tap by text and by coordinates,
+swipe, scroll, long press, pinch, text, keys (letters, digits, Enter, Delete,
+Tab, Escape, arrows, Home, End, Page Up and Down, Back, Home, App Switch, Menu,
+Ctrl with a letter), rotate to 0, 90 and 270, screenshots and `/api/ui`. Tap by
+id and a viewer's key and text input have only run against a fake control port.
+`openURL` answers 502 when the app has no handler for the URL; the success
+case is untested.
+
+| Code | Meaning |
+|---|---|
+| `singleApp` | One APK per instance |
+| `noInstall` | No install; the APK is the file in `apksim-apps/` |
+| `noUninstall` | No uninstall |
+| `noLogcat` | No logcat |
+| `singleTouch` | One pointer; a second finger is dropped |
+| `noLiveResize` | The stream size follows `size`, not a viewer's request |
+
+Rotate 180 answers 502, since apksim has no such rotation.
+
 ## apksim simulators
 
 An apksim simulator runs one Android 17 app natively on the Mac, with no

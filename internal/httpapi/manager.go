@@ -76,8 +76,10 @@ type Manager struct {
 	// rescanAPKSims lists apksim simulators not yet rows and reports whether
 	// it added one, so a lookup finds one listed late. Nil means none.
 	rescanAPKSims func(id string) bool
-	rescanAt      time.Time
-	listRescanAt  time.Time
+	// rescanGlos is the same for aglose apksim rows (gloshost.go).
+	rescanGlos   func(id string) bool
+	rescanAt     time.Time
+	listRescanAt time.Time
 	// avdScanDone is open while an AVD scan runs and closes when it ends, so
 	// a lookup or listing arriving meanwhile waits for it rather than
 	// answering without an AVD the scan is about to register. avdScanBy is
@@ -1997,6 +1999,11 @@ func (m *Manager) TargetContext(ctx context.Context, id string) (target.Target, 
 		f := m.rescanAPKSims
 		m.mu.Unlock()
 		rescanned = f != nil && f(id)
+	case strings.HasPrefix(id, apksim.GlosPrefix):
+		m.mu.Lock()
+		f := m.rescanGlos
+		m.mu.Unlock()
+		rescanned = f != nil && f(id)
 	}
 	if !rescanned {
 		return nil, false
@@ -2028,6 +2035,14 @@ func (m *Manager) SetAPKSimRescan(f func(id string) bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.rescanAPKSims = f
+}
+
+// SetGlosRescan sets the func an unknown glos: id calls to list APKs added
+// since the last scan.
+func (m *Manager) SetGlosRescan(f func(id string) bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.rescanGlos = f
 }
 
 // APKSimIDs lists the registered apksim rows' ids.
