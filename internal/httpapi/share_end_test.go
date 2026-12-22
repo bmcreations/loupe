@@ -248,13 +248,25 @@ func TestAMatchCutShortByItsShareEndingIsRefused(t *testing.T) {
 	}
 }
 
-// A claim granted just before its share ended is not reported as held: the
-// end releases it.
+// A claim granted just before its guest was signed out is not reported as
+// held, and is not left behind: revoking one guest's session leaves the
+// share, so nothing else releases it. One another guest of the share has
+// renewed since stays theirs.
 func TestAClaimGrantedAsItsShareEndsIsRefused(t *testing.T) {
+	t.Run("released", func(t *testing.T) { claimAsShareEnds(t, false) })
+	t.Run("renewed", func(t *testing.T) { claimAsShareEnds(t, true) })
+}
+
+func claimAsShareEnds(t *testing.T, renewed bool) {
 	f := newShareFixture(t)
 	got, _, err := f.s.claims.take("dev", "guest", "share", "")
 	if err != nil || got == nil {
 		t.Fatalf("take: %v %v", got, err)
+	}
+	if renewed {
+		if again, _, err := f.s.claims.take("dev", "guest", "share", ""); err != nil || again == nil {
+			t.Fatalf("renew: %v %v", again, err)
+		}
 	}
 	ctx, cancel := context.WithCancelCause(context.Background())
 	cancel(errSessionEnded)
@@ -262,6 +274,9 @@ func TestAClaimGrantedAsItsShareEndsIsRefused(t *testing.T) {
 	f.s.claimTaken(w, httptest.NewRequest(http.MethodPost, "/api/claims?target=dev", nil).WithContext(ctx), "dev", got)
 	if w.Code != http.StatusUnauthorized || !strings.Contains(w.Body.String(), errSessionEnded.Error()) {
 		t.Fatalf("got %d %q, want 401 share ended", w.Code, w.Body)
+	}
+	if held := f.s.claims.has("dev"); held != renewed {
+		t.Fatalf("claim held = %v after the 401, want %v", held, renewed)
 	}
 }
 

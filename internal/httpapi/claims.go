@@ -1788,7 +1788,8 @@ func (s *Server) claimRefused(w http.ResponseWriter, r *http.Request, id, agent,
 }
 
 // claimTaken answers a claim taken or renewed with its 200, or with 502
-// when the simulator behind it stays frozen. A claim this call made then
+// when the simulator behind it stays frozen, or 401 when the share guest
+// asking was signed out meanwhile. On either failure a claim this call made
 // ends, unless the caller renewed it since (claimBook.rollback); a renewed
 // one stays the caller's. A rollback that fails says so in the 502.
 func (s *Server) claimTaken(w http.ResponseWriter, r *http.Request, id string, got *ClaimInfo) {
@@ -1816,8 +1817,12 @@ func (s *Server) claimTaken(w http.ResponseWriter, r *http.Request, id string, g
 			got.RecentHumanInputMs = &ms
 		}
 	}
-	// A share that ended meanwhile takes this claim with it.
+	// The guest was signed out meanwhile. Its share may live on, so the claim
+	// this call made is ended here.
 	if setupEnded(r.Context()) {
+		if _, err := s.claims.rollback(id, got); err != nil {
+			s.trace.Record(map[string]any{"kind": "agent", "target": id, "action": "claimRollback", "agent": got.Agent, "session": got.Session, "error": err.Error()})
+		}
 		shareGone(w, errSessionEnded)
 		return
 	}
