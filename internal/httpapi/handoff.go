@@ -34,13 +34,15 @@ func (s *Server) SetHandoffURL(u string) { s.handoffURL = u }
 // link with a one-use code, whose session ends with the caller's, and any
 // other gets a link that signs nobody in.
 func (s *Server) handleHandoff(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	if s.handoffURL == "" {
 		writeJSON(w, http.StatusNotFound, ErrorResponse{Error: "this server has no address another device can open"})
 		return
 	}
 	u, err := url.Parse(s.handoffURL)
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, ErrorResponse{Error: "bad handoff URL: " + err.Error()})
+		// err quotes the whole URL, token included.
+		writeJSON(w, http.StatusInternalServerError, ErrorResponse{Error: "this server's address for other devices is not a valid URL; check -addr"})
 		return
 	}
 	q := u.Query()
@@ -60,7 +62,12 @@ func (s *Server) handleHandoff(w http.ResponseWriter, r *http.Request) {
 	var resp HandoffResponse
 	if c := credOf(r); c.method != credMaster {
 		q.Del("token")
-		if c.canPair() && s.pairing != nil {
+		// The mux sends HEAD here too, and nobody reads a link from that.
+		if c.canPair() && s.pairing != nil && r.Method == http.MethodGet {
+			if fromAnotherOrigin(r) {
+				writeJSON(w, http.StatusForbidden, ErrorResponse{Error: "a page on another origin can't ask for a sign-in link"})
+				return
+			}
 			code, raw, err := s.pairing.Mint(pairing.MintRequest{Target: q["target"], Label: "Handoff", Parent: c.parent()})
 			if errors.Is(err, pairing.ErrParentGone) {
 				writeJSON(w, http.StatusForbidden, ErrorResponse{Error: err.Error()})
@@ -77,6 +84,18 @@ func (s *Server) handleHandoff(w http.ResponseWriter, r *http.Request) {
 	}
 	u.RawQuery = q.Encode()
 	resp.URL = u.String()
-	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, resp)
+}
+
+// fromAnotherOrigin reports whether a browser says another origin's page sent
+// this request. A GET need not carry Origin, so sameOrigin lets one through
+// with the cookie; Sec-Fetch-Site is there on any request to an https server.
+// "none" is a person opening the URL, and clients that aren't browsers send
+// nothing.
+func fromAnotherOrigin(r *http.Request) bool {
+	switch r.Header.Get("Sec-Fetch-Site") {
+	case "", "none", "same-origin":
+		return false
+	}
+	return true
 }

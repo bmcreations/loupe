@@ -1974,10 +1974,12 @@ copies it or shows it as a QR code. What the link carries depends on the caller:
 | Caller | Link |
 | --- | --- |
 | The master token | `/?target=…&token=…`, with the token |
-| A session paired with `canPair` | `/pair?target=…#code=…`, with a one-use code good until `expiresAt`, which is also in the answer. The browser's session can't pair devices, and revoking the caller's session ends it too |
+| A session paired with `canPair` | `/pair?target=…#code=…`, with a one-use code good until `expiresAt`, which is also in the answer. A browser that redeems it gets a session that can't pair devices and ends when the caller's is revoked. One already signed in keeps its own session and leaves the code unused |
 | Any other session | `/?target=…`, with no credential. The browser has to be signed in already |
+| A share's session | 403 |
 
 Each call from a `canPair` session mints a code, so ask when the link is needed.
+A page on another origin can't mint one (403).
 A server with no address another device can open (no TLS certificate) answers
 404, and a fifth target is 400.
 

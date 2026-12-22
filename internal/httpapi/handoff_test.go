@@ -127,3 +127,45 @@ func TestHandoffRefusalMintsNothing(t *testing.T) {
 		t.Errorf("minted %+v", codes)
 	}
 }
+
+// url.Parse's error quotes the URL it was given, and that one has the token.
+func TestHandoffErrorHidesTheToken(t *testing.T) {
+	s, h := pairingServer(t)
+	s.SetHandoffURL("https://mac.example:https/?token=secret")
+	plain := pairBearer(t, h, mintCode(t, h, master, `{}`).Code)
+	rec := pdo(h, call{method: http.MethodGet, path: "/api/handoff", auth: "Bearer " + plain.Token})
+	if rec.Code != http.StatusInternalServerError || strings.Contains(rec.Body.String(), "secret") {
+		t.Errorf("a bad address = %d %s", rec.Code, rec.Body)
+	}
+	if rec.Header().Get("Cache-Control") != "no-store" {
+		t.Error("the refusal may be cached")
+	}
+}
+
+// Only a GET the caller could read mints a code.
+func TestHandoffMintsOnlyForAReader(t *testing.T) {
+	s, h := pairingServer(t)
+	s.SetHandoffURL("https://h:1/?token=secret")
+	pairer := pairBearer(t, h, mintCode(t, h, master, `{"canPair":true}`).Code)
+	for _, tc := range []struct {
+		method, site string
+		want, codes  int
+	}{
+		{http.MethodHead, "", http.StatusOK, 0},
+		{http.MethodGet, "same-site", http.StatusForbidden, 0},
+		{http.MethodGet, "cross-site", http.StatusForbidden, 0},
+		{http.MethodGet, "same-origin", http.StatusOK, 1},
+		{http.MethodGet, "none", http.StatusOK, 2},
+	} {
+		req := httptest.NewRequest(tc.method, "/api/handoff", nil)
+		req.Header.Set("Authorization", "Bearer "+pairer.Token)
+		if tc.site != "" {
+			req.Header.Set("Sec-Fetch-Site", tc.site)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if codes := len(s.pairing.Codes()); rec.Code != tc.want || codes != tc.codes {
+			t.Errorf("%s from %q = %d with %d codes, want %d with %d", tc.method, tc.site, rec.Code, codes, tc.want, tc.codes)
+		}
+	}
+}
