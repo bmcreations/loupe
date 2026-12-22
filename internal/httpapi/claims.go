@@ -1816,6 +1816,11 @@ func (s *Server) claimTaken(w http.ResponseWriter, r *http.Request, id string, g
 			got.RecentHumanInputMs = &ms
 		}
 	}
+	// A share that ended meanwhile takes this claim with it.
+	if setupEnded(r.Context()) {
+		shareGone(w, errSessionEnded)
+		return
+	}
 	writeJSON(w, http.StatusOK, got)
 }
 

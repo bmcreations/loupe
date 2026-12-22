@@ -665,6 +665,11 @@ func (s *Server) handleInput(w http.ResponseWriter, r *http.Request) {
 	if req.Expect != nil && !s.checkExpect(w, r, t, *req.Expect, req.X, req.Y) {
 		return
 	}
+	// A match hands back the node it last saw when its request is cancelled,
+	// which is neither a wait that passed nor leave to touch the device.
+	if (req.Match != nil || req.Expect != nil) && r.Context().Err() != nil {
+		return
+	}
 
 	// A wait touches nothing, so like the match it may have looked up it is
 	// answered before arbitration and never enters the event log.
@@ -1156,6 +1161,9 @@ func (s *Server) resolveMatch(w http.ResponseWriter, r *http.Request, t target.T
 	var settleBy, changed time.Time
 	var prevSig string
 	miss := func(err error, found []*target.Node) {
+		if r.Context().Err() != nil {
+			return // cut short, so not a miss
+		}
 		s.traceAgent(r, t.ID(), "match", err)
 		status, code := http.StatusNotFound, ErrCodeNoMatch
 		if errors.Is(err, target.ErrAmbiguousMatch) {

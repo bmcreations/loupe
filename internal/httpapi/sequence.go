@@ -116,7 +116,8 @@ func pointsFirst(action string) bool {
 }
 
 // runStep sends one step's body through handleInput with the sequence's own
-// query and headers, and returns what it answered.
+// query and headers, and returns what it answered: status 0 when the
+// request was cancelled and the step wrote nothing.
 func (s *Server) runStep(r *http.Request, body []byte) (int, json.RawMessage) {
 	sr := r.Clone(r.Context())
 	sr.Body = io.NopCloser(bytes.NewReader(body))

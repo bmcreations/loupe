@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -163,7 +164,6 @@ func TestARequestCutShortByItsShareEndingIsRefused(t *testing.T) {
 		{"claim wait", "/api/claims?wait=30s", ""},
 		{"input wait", "/api/input", `{"action":"wait","ms":20000}`},
 		{"sequence", "/api/sequence", `{"steps":[{"action":"wait","ms":20000},{"action":"tap","x":5,"y":5}]}`},
-		{"sequence ending in a wait", "/api/sequence", `{"steps":[{"action":"wait","ms":20000}]}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newShareFixture(t)
@@ -192,6 +192,76 @@ func TestARequestCutShortByItsShareEndingIsRefused(t *testing.T) {
 				t.Fatal("the request ran on after its share ended")
 			}
 		})
+	}
+}
+
+// endingTarget ends its share's requests as its screen is looked at, so the
+// step doing the looking is always the one cut short.
+type endingTarget struct {
+	matchTarget
+	end func()
+}
+
+func (f *endingTarget) Inspect(ctx context.Context) (*target.UI, error) {
+	f.end()
+	return f.matchTarget.Inspect(ctx)
+}
+
+// A match its share's end cuts short is not answered as found, and the
+// step it was for does not reach the device.
+func TestAMatchCutShortByItsShareEndingIsRefused(t *testing.T) {
+	const step = `{"action":%q,"match":{"text":"Back","waitMs":5000}}`
+	for _, tc := range []struct{ name, path, action, wrap, node string }{
+		{"held wait", "/api/input", "wait", "%s", "desc"},
+		{"wait that misses", "/api/input", "wait", "%s", "none"},
+		{"settling tap", "/api/input", "tap", "%s", "text"},
+		{"sequence ending in a held wait", "/api/sequence", "wait", `{"steps":[%s]}`, "desc"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newShareFixture(t)
+			ui := emptyScreen()
+			n := &target.Node{Bounds: [4]int{0, 0, 100, 100}, Center: [2]int{50, 50}, Clickable: true}
+			switch tc.node {
+			case "desc":
+				n.Desc = "Back"
+			case "text":
+				n.Text = "Back"
+			}
+			ui.Root.Children = []*target.Node{n}
+			et := &endingTarget{matchTarget: matchTarget{
+				fakeAgentTarget: fakeAgentTarget{id: "ending", screenW: 1080, screenH: 2400}, uis: []*target.UI{ui}}}
+			f.s.mgr.Register(et)
+			sh := f.create(t, `{"target":"ending","agent":true}`)
+			et.end = func() {
+				f.s.shares.cancelWhere(func(_, share string) bool { return share == sh.ID })
+			}
+			f.s.inputs.touchTap("ending", time.Now(), 50, 50)
+			body := fmt.Sprintf(tc.wrap, fmt.Sprintf(step, tc.action))
+			rec := pdo(f.h, call{method: http.MethodPost, path: tc.path, auth: "Bearer " + sh.AgentToken, body: body})
+			if rec.Code != http.StatusUnauthorized || !strings.Contains(rec.Body.String(), errSessionEnded.Error()) {
+				t.Errorf("got %d %q, want 401 share ended", rec.Code, rec.Body)
+			}
+			if len(et.taps) != 0 {
+				t.Errorf("taps = %v after the share ended, want none", et.taps)
+			}
+		})
+	}
+}
+
+// A claim granted just before its share ended is not reported as held: the
+// end releases it.
+func TestAClaimGrantedAsItsShareEndsIsRefused(t *testing.T) {
+	f := newShareFixture(t)
+	got, _, err := f.s.claims.take("dev", "guest", "share", "")
+	if err != nil || got == nil {
+		t.Fatalf("take: %v %v", got, err)
+	}
+	ctx, cancel := context.WithCancelCause(context.Background())
+	cancel(errSessionEnded)
+	w := httptest.NewRecorder()
+	f.s.claimTaken(w, httptest.NewRequest(http.MethodPost, "/api/claims?target=dev", nil).WithContext(ctx), "dev", got)
+	if w.Code != http.StatusUnauthorized || !strings.Contains(w.Body.String(), errSessionEnded.Error()) {
+		t.Fatalf("got %d %q, want 401 share ended", w.Code, w.Body)
 	}
 }
 

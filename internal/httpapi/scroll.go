@@ -150,6 +150,9 @@ func (s *Server) handleScroll(w http.ResponseWriter, r *http.Request, t target.T
 		s.runStep(r, []byte(fmt.Sprintf(`{"action":"move","x":%d,"y":%d}`, x1, y1)))
 		status, out := s.runStep(r, []byte(fmt.Sprintf(
 			`{"action":"swipe","x":%d,"y":%d,"x2":%d,"y2":%d,"ms":%d}`, x1, y1, x2, y2, ms)))
+		if status == 0 {
+			return
+		}
 		if status != http.StatusOK {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(status)
