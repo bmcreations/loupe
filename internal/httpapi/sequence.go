@@ -92,6 +92,9 @@ func (s *Server) handleSequence(w http.ResponseWriter, r *http.Request) {
 			s.runStep(r, []byte(fmt.Sprintf(`{"action":"move","x":%d,"y":%d}`, req.X, req.Y)))
 		}
 		status, out := s.runStep(r, raw.Steps[i])
+		if status == 0 {
+			return
+		}
 		resp.Steps = append(resp.Steps, SequenceStep{Status: status, Body: out})
 		if status != http.StatusOK {
 			failed := i
@@ -120,6 +123,9 @@ func (s *Server) runStep(r *http.Request, body []byte) (int, json.RawMessage) {
 	sr.ContentLength = int64(len(body))
 	rec := &stepRecorder{header: http.Header{}, code: http.StatusOK}
 	s.handleInput(rec, sr)
+	if !rec.wrote && r.Context().Err() != nil {
+		return 0, nil
+	}
 	out := bytes.TrimSpace(rec.body.Bytes())
 	if !json.Valid(out) {
 		// http.Error answers in plain text; wrap it so the step stays JSON.

@@ -154,6 +154,47 @@ func TestAShareEndingStopsARunningSequence(t *testing.T) {
 	}
 }
 
+// A request its share's end cut short answers 401. The handlers write
+// nothing once their context is cancelled, which net/http sends as an empty
+// 200: a claim granted, or a step that ran. The requests are cancelled here
+// without the share being barred, the gap a revoke has between the two.
+func TestARequestCutShortByItsShareEndingIsRefused(t *testing.T) {
+	for _, tc := range []struct{ name, path, body string }{
+		{"claim wait", "/api/claims?wait=30s", ""},
+		{"input wait", "/api/input", `{"action":"wait","ms":20000}`},
+		{"sequence", "/api/sequence", `{"steps":[{"action":"wait","ms":20000},{"action":"tap","x":5,"y":5}]}`},
+		{"sequence ending in a wait", "/api/sequence", `{"steps":[{"action":"wait","ms":20000}]}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newShareFixture(t)
+			claimWait := strings.HasPrefix(tc.path, "/api/claims")
+			if claimWait {
+				owner := map[string]string{HeaderAgent: "owner", HeaderSession: "owner"}
+				if rec := pdo(f.h, call{method: http.MethodPost, path: "/api/claims?target=dev", auth: master, header: owner}); rec.Code != http.StatusOK {
+					t.Fatalf("owner claim: %d %s", rec.Code, rec.Body)
+				}
+			}
+			sh := f.create(t, shareBody("revoke"))
+			done := make(chan *httptest.ResponseRecorder, 1)
+			go func() {
+				done <- pdo(f.h, call{method: http.MethodPost, path: tc.path, auth: "Bearer " + sh.AgentToken, body: tc.body})
+			}()
+			waitShare(t, func() bool {
+				return f.s.shares.running(sh.ID) == 1 && (!claimWait || queuedFor(f.s.claims, "dev", sh.ID))
+			})
+			f.s.shares.cancelWhere(func(_, share string) bool { return share == sh.ID })
+			select {
+			case rec := <-done:
+				if rec.Code != http.StatusUnauthorized || !strings.Contains(rec.Body.String(), errSessionEnded.Error()) {
+					t.Fatalf("got %d %q, want 401 share ended", rec.Code, rec.Body)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("the request ran on after its share ended")
+			}
+		})
+	}
+}
+
 // A release the claims lock refuses when a share ends is retried until it
 // goes through, and the share stays barred meanwhile.
 func TestAShareReleaseIsRetriedWhileTheLockIsBusy(t *testing.T) {

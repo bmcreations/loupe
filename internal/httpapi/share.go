@@ -194,11 +194,12 @@ func (s *Server) serveScoped(w http.ResponseWriter, r *http.Request, next http.H
 	// because the stream it opens outlives the request's context on the
 	// shared session; its shareConn ends it instead.
 	ctx := r.Context()
-	if r.URL.Path != "/ws" && r.URL.Path != "/wt" && c.session != nil {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithCancel(ctx)
-		defer cancel()
-		req := s.shares.track(c.session.ID, sc.Share, cancel)
+	tracked := r.URL.Path != "/ws" && r.URL.Path != "/wt" && c.session != nil
+	if tracked {
+		var cancel context.CancelCauseFunc
+		ctx, cancel = context.WithCancelCause(ctx)
+		defer cancel(nil)
+		req := s.shares.track(c.session.ID, sc.Share, func() { cancel(errSessionEnded) })
 		defer s.shares.untrack(req)
 		s.armShare(sc.Share, sc.NotAfter)
 		// Tracked first, then checked, so an end between the request's
@@ -242,7 +243,19 @@ func (s *Server) serveScoped(w http.ResponseWriter, r *http.Request, next http.H
 			return
 		}
 	}
-	next.ServeHTTP(w, r)
+	if !tracked {
+		// A stream takes over the connection, which a recorder would hide.
+		next.ServeHTTP(w, r)
+		return
+	}
+	rec := &statusRecorder{ResponseWriter: w}
+	next.ServeHTTP(rec, r)
+	// A handler whose context is cancelled returns without answering, since
+	// its client is normally gone. Here the client is still there, and would
+	// read the empty 200 net/http sends as a claim granted or a step run.
+	if rec.status == 0 && setupEnded(ctx) {
+		s.refuseBound(w, r, sc.Share, errSessionEnded.Error())
+	}
 }
 
 func (s *Server) outsideScope(w http.ResponseWriter, r *http.Request, sc *pairing.Scope) {
@@ -852,7 +865,7 @@ func (s *Server) scopedSetup(ctx context.Context, cred credential) (_ context.Co
 	return ctx, func() { s.shares.untrack(req) }
 }
 
-// setupEnded reports whether a scoped setup's share ended.
+// setupEnded reports whether the share of a scoped setup or request ended.
 func setupEnded(ctx context.Context) bool {
 	return errors.Is(context.Cause(ctx), errSessionEnded)
 }
