@@ -17,46 +17,39 @@ const PairPagePath = "/pair"
 // the address bar and history, trades it for a session cookie, and opens
 // loupe on the targets.
 //
-// With skipSignedIn, a browser that already has more than a share's session
-// keeps it: the code is left to expire. Otherwise a link from someone else
+// With keepSession, a browser that already has more than a share's session
+// keeps it, and the code is left to expire. Otherwise a link from someone else
 // who can mint codes would move this browser onto a session they named, and
 // each `loupe setup` would leave one more session behind.
 const codePageScript = `(function () {
   var targets = %s || new URLSearchParams(location.search).getAll("target");
-  var skipSignedIn = %t;
+  var keepSession = %t;
   var msg = document.getElementById("msg");
   var m = /(?:^#|&)code=([^&]+)/.exec(location.hash);
   history.replaceState(null, "", location.pathname);
   if (!m) { msg.textContent = "This link has no code. Ask for a new link."; return; }
-  function open() {
-    location.replace("/" + targets.map(function (t, i) { return (i ? "&" : "?") + "target=" + encodeURIComponent(t); }).join(""));
-  }
-  function redeem() {
-    return fetch("/api/pair", {
-      method: "POST",
-      credentials: "same-origin",
-      headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({code: decodeURIComponent(m[1]), kind: "browser"})
-    }).then(function (r) {
-      if (r.ok) { open(); return; }
-      msg.textContent = r.status === 429 ? "Too many tries. Wait a minute and open the link again."
-        : "This link was already used or has ended. Ask for a new link.";
-    });
-  }
-  var signedIn = skipSignedIn
-    ? fetch("/api/auth", {credentials: "same-origin"}).then(function (r) { return r.json(); })
-        .then(function (a) { return a.method !== "none" && !a.scope; })
-    : Promise.resolve(false);
-  signedIn.then(function (yes) { return yes ? open() : redeem(); })
-    .catch(function () { msg.textContent = "Could not reach loupe. Try again."; });
+  fetch("/api/pair", {
+    method: "POST",
+    credentials: "same-origin",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({code: decodeURIComponent(m[1]), kind: "browser", keepSession: keepSession})
+  }).then(function (r) {
+    if (r.ok) {
+      location.replace("/" + targets.map(function (t, i) { return (i ? "&" : "?") + "target=" + encodeURIComponent(t); }).join(""));
+      return;
+    }
+    msg.textContent = r.status === 429 ? "Too many tries. Wait a minute and open the link again."
+      : keepSession ? "This link was already used or has ended, or this browser is signed in to a share that is still open. Ask for a new link, or use another browser."
+      : "This link was already used or has ended. Ask for a new link.";
+  }).catch(function () { msg.textContent = "Could not reach loupe. Try again."; });
 })();`
 
 // ServeCodePage writes the page that redeems a link's code. targets nil takes
 // them from the link; opening is what it says meanwhile, plain text loupe
 // wrote.
-func ServeCodePage(w http.ResponseWriter, targets []string, skipSignedIn bool, opening string) {
+func ServeCodePage(w http.ResponseWriter, targets []string, keepSession bool, opening string) {
 	t, _ := json.Marshal(targets)
-	script := fmt.Sprintf(codePageScript, t, skipSignedIn)
+	script := fmt.Sprintf(codePageScript, t, keepSession)
 	sum := sha256.Sum256([]byte(script))
 	h := w.Header()
 	h.Set("Content-Type", "text/html; charset=utf-8")

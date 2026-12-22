@@ -3,7 +3,9 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -12,19 +14,26 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/bmcreations/loupe/internal/httpapi"
 )
 
 // setupRig is a fake Mac: a server, the programs on PATH, what they print,
 // and a record of what setup ran.
 type setupRig struct {
+	t       *testing.T
 	s       *setup
 	out     bytes.Buffer
 	ran     []string
 	android string // GET /api/android/cli
 	posted  int
-	options string // GET /api/devices/options
-	auth    string // the last Authorization header
-	noPair  bool   // a server from before /pair
+	options string           // GET /api/devices/options
+	auth    string           // the last Authorization header
+	noPair  bool             // a server from before /pair
+	noStore bool             // its session store did not load
+	pair    http.HandlerFunc // answers GET /pair instead
+	mint    http.HandlerFunc // answers POST /api/pairings instead
+	minted  int
 	path    map[string]bool
 	prints  map[string]string // a missing command fails
 	onRun   func(cmd string) error
@@ -52,13 +61,14 @@ const (
 func newSetupRig(t *testing.T, answers string) *setupRig {
 	t.Helper()
 	r := &setupRig{
+		t:       t,
 		android: androidOK, options: optionsIOS,
 		path:   map[string]bool{"brew": true, "claude": true, "simcap": true},
 		prints: map[string]string{brewList: brewStarted, pluginList: pluginOn, xcode: "Xcode 27"},
 	}
 	srv := httptest.NewServer(r)
 	t.Cleanup(srv.Close)
-	c, err := newTokenlessClient(srv.URL)
+	c, err := newSetupClient(srv.URL)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -99,12 +109,28 @@ func (r *setupRig) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	r.auth = req.Header.Get("Authorization")
 	switch req.URL.Path {
 	case "/api/auth":
-		io.WriteString(w, `{"method":"none","pairing":true,"canPair":false}`)
+		fmt.Fprintf(w, `{"method":"none","pairing":%t,"canPair":false}`, !r.noStore)
 	case "/pair":
-		if r.noPair {
+		if r.auth != "" {
+			r.t.Error("asked for /pair with the token")
+		}
+		if r.pair != nil {
+			r.pair(w, req)
+		} else if r.noPair {
 			w.WriteHeader(http.StatusUnauthorized)
 		}
 	case "/api/pairings":
+		r.minted++
+		var body httpapi.PairingRequest
+		if err := json.NewDecoder(req.Body).Decode(&body); err != nil || req.Method != http.MethodPost ||
+			r.auth != "Bearer tok" || !body.CanPair || body.Label != "loupe setup" || len(body.Target) != 0 {
+			r.t.Errorf("minted with %s %+v, authorized %t: %v", req.Method, body, r.auth == "Bearer tok", err)
+		}
+		if r.mint != nil {
+			r.mint(w, req)
+			return
+		}
+		w.WriteHeader(http.StatusCreated)
 		io.WriteString(w, `{"code":"K7QM-4XHT"}`)
 	case "/api/targets":
 		if r.auth != "Bearer tok" {
@@ -154,14 +180,62 @@ func TestSetupAllThereOnlyOpensTheBrowser(t *testing.T) {
 		"✓ Service", "✓ Android", "✓ iOS", "✓ Claude Code")
 }
 
+// Only a server that cannot take a code gets the token in the URL.
 func TestSetupOpensAnOlderServerWithTheToken(t *testing.T) {
+	for name, old := range map[string]func(*setupRig){
+		"no page":          func(r *setupRig) { r.noPair = true },
+		"no session store": func(r *setupRig) { r.noStore = true },
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newSetupRig(t, "\n")
+			old(r)
+			r.s.c.token = "tok"
+			r.s.browser()
+			r.want(t, 0, 0, []string{"open " + r.s.c.base.String() + "/?token=tok"})
+			if r.minted != 0 {
+				t.Error("minted a code it could not use")
+			}
+			if r.s.c.token != "tok" {
+				t.Error("the token was not put back")
+			}
+		})
+	}
+}
+
+func TestSetupOpensNothingWhenSigningInFails(t *testing.T) {
+	status := func(code int, body string) http.HandlerFunc {
+		return func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(code); io.WriteString(w, body) }
+	}
+	for name, breaks := range map[string]func(*setupRig){
+		"page 503":     func(r *setupRig) { r.pair = status(503, "") },
+		"mint 500":     func(r *setupRig) { r.mint = status(500, `{"error":"saving the code"}`) },
+		"mint garbage": func(r *setupRig) { r.mint = status(201, `{"co`) },
+		"mint empty":   func(r *setupRig) { r.mint = status(201, `{}`) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newSetupRig(t, "\n")
+			breaks(r)
+			r.s.c.token = "tok"
+			r.s.browser()
+			r.want(t, 0, 0, nil, "Could not sign your browser in")
+		})
+	}
+}
+
+// Go sends Authorization on to another port of the same host.
+func TestSetupFollowsNoRedirect(t *testing.T) {
+	reached := false
+	other := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { reached = true }))
+	defer other.Close()
 	r := newSetupRig(t, "\n")
-	r.noPair = true
+	r.mint = func(w http.ResponseWriter, req *http.Request) {
+		http.Redirect(w, req, other.URL+req.URL.Path, http.StatusTemporaryRedirect)
+	}
 	r.s.c.token = "tok"
 	r.s.browser()
-	r.want(t, 0, 0, []string{"open " + r.s.c.base.String() + "/?token=tok"})
-	if r.s.c.token != "tok" {
-		t.Error("the token was not put back")
+	r.want(t, 0, 0, nil, "Could not sign your browser in")
+	if reached {
+		t.Error("followed a redirect to another port")
 	}
 }
 

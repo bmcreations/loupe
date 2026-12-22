@@ -6218,6 +6218,9 @@
         "code": {
           "type": "string"
         },
+        "keepSession": {
+          "type": "boolean"
+        },
         "kind": {
           "type": "string"
         },
