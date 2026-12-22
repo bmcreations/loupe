@@ -85,18 +85,19 @@ brews:
       log_path var/"log/loupe.log"
       error_log_path var/"log/loupe.log"
     caveats: |
-      Keep it running in the background on this Mac:
+      Start it, check what Android and iOS need, connect Claude Code and
+      open it in your browser:
+        loupe setup
+      It asks before it installs or changes anything. To only start the
+      service:
         brew services start loupe
-      then open it with the token it writes on first start:
-        open "http://localhost:18456/?token=$(cat ~/Library/Caches/loupe/token)"
 
       The service answers on loopback only, in plain HTTP. A phone's browser
       needs HTTPS on an address it can reach: run loupe with -tls-cert,
       -tls-key and -addr :18456 instead (docs/getting-started.md).
 
-      Android needs adb and, for AVDs, the emulator from the Android SDK.
-      iOS simulators need simcap, built with your Xcode:
-        brew install --HEAD bmcreations/tap/simcap
+      Android emulators also need the emulator from the Android SDK, and iOS
+      simulators need Xcode.
 
       Drive a device from the shell with `loupe help`, or from an agent
       with `loupe mcp`.

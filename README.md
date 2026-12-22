@@ -30,24 +30,19 @@ with any agent that can use [MCP](docs/mcp.md), a [shell](docs/cli.md) or
 
 ```sh
 brew install bmcreations/tap/loupe
-brew services start loupe
-claude mcp add loupe -- loupe mcp     # or `loupe mcp` in any MCP client
+loupe setup
 ```
 
-Open the browser view. The link carries your access token:
+[`loupe setup`](docs/cli.md#check-an-install) starts Loupe in the background,
+looks for the Android tools, iOS simulator support and Claude Code, and offers
+to set up what's missing. It asks before each change. Then it opens Loupe in your
+browser, signed in.
 
-```sh
-open "http://localhost:18456/?token=$(cat ~/Library/Caches/loupe/token)"
-```
+The browser lists the Android devices connected through adb and every emulator
+and simulator you have installed. Open one to stream it, and Loupe boots it if
+needed. iOS simulators need Xcode.
 
-It lists the Android devices connected through adb and every emulator you have
-installed. Open one to stream it, and Loupe boots it if needed.
-
-**iOS simulators** need one more install, which builds with your copy of Xcode:
-
-```sh
-brew install --HEAD bmcreations/tap/simcap && brew services restart loupe
-```
+For another agent, register `loupe mcp` as an MCP server.
 
 Loupe also works with [physical iPhones and iPads](docs/ios.md#sign-simcap-with-a-team),
 and you can [open it on your phone](docs/getting-started.md#3-open-it-on-your-phone).
