@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -359,57 +360,73 @@ func TestRecordStartRefusesBadDurationBeforeStarting(t *testing.T) {
 	}
 }
 
-// A call cancelled while its start is still being answered, or during the
-// wait after it, stops the recording, so Ctrl-C on `loupe record start`
-// leaves nothing running that nobody holds the id of.
+// A call cancelled while its start is being answered, during the wait after
+// it, or while it is stopping still stops the recording, so Ctrl-C on
+// `loupe record start` leaves nothing running that nobody holds the id of.
+// It calls recordStart rather than the tool, so that cancel has reached the
+// call by the time it returns.
 func TestRecordStartCancelledStops(t *testing.T) {
-	for _, tc := range []struct {
-		name, duration string
-		inFlight       bool
-	}{
-		{"in flight", "", true},
-		{"in flight with a duration", "5m", true},
-		{"during the wait", "5m", false},
+	// dropped reports whether the client abandoned r on being cancelled.
+	dropped := func(r *http.Request) bool {
+		select {
+		case <-r.Context().Done():
+			return true
+		case <-time.After(100 * time.Millisecond):
+			return false
+		}
+	}
+	for _, tc := range []struct{ name, duration, cancelIn string }{
+		{"starting", "", "start"},
+		{"starting with a duration", "5m", "start"},
+		{"waiting", "5m", "wait"},
+		{"stopping", "10ms", "stop"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
-			stopped := make(chan struct{})
+			var stopped atomic.Bool
 			fake := &fakeLoupe{handle: func(w http.ResponseWriter, r *http.Request) bool {
 				switch r.URL.Path {
 				case "/api/record":
-					if tc.inFlight {
+					if tc.cancelIn == "start" {
 						cancel()
-						// Long enough for the cancel to reach the tool first.
-						select {
-						case <-r.Context().Done():
-						case <-time.After(100 * time.Millisecond):
+						if dropped(r) {
+							return true
 						}
 					}
 					w.WriteHeader(http.StatusCreated)
 					io.WriteString(w, `{"id":"r1"}`)
-					if !tc.inFlight {
+					if tc.cancelIn == "wait" {
 						time.AfterFunc(100*time.Millisecond, cancel)
 					}
 				case "/api/record/r1/stop":
+					if tc.cancelIn == "stop" {
+						cancel()
+						if dropped(r) {
+							return true
+						}
+					}
+					stopped.Store(true)
 					io.WriteString(w, `{"id":"r1","reason":"stopped"}`)
-					close(stopped)
 				default:
 					return false
 				}
 				return true
 			}}
-			cs, stop := connect(t, fake)
-			defer stop()
-			args := map[string]any{"target": "avd:P"}
-			if tc.duration != "" {
-				args["duration"] = tc.duration
+			ts := httptest.NewServer(fake)
+			defer ts.Close()
+			c, err := NewClient(ts.URL, "tok", "claude")
+			if err != nil {
+				t.Fatal(err)
 			}
-			cs.CallTool(ctx, &mcp.CallToolParams{Name: "record_start", Arguments: args})
-			select {
-			case <-stopped:
-			case <-time.After(5 * time.Second):
+			in := recordStartIn{Duration: tc.duration}
+			in.Target = "avd:P"
+			res := c.recordStart(ctx, in)
+			if !stopped.Load() {
 				t.Fatalf("not stopped; requests %v", fake.requests())
+			}
+			if !res.IsError {
+				t.Error("a cancelled call answered as if it finished")
 			}
 		})
 	}

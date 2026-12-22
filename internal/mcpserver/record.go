@@ -76,6 +76,11 @@ type recordFramesIn struct {
 // path when one is given.
 func (c *Client) stopRecording(ctx context.Context, id, path string) *mcp.CallToolResult {
 	b, err := c.postJSON(ctx, recordPath(id, "/stop"), nil, nil)
+	return c.stoppedResult(ctx, b, err, id, path)
+}
+
+// stoppedResult is stopRecording's answer once the stop has returned b, err.
+func (c *Client) stoppedResult(ctx context.Context, b json.RawMessage, err error, id, path string) *mcp.CallToolResult {
 	if err != nil || path == "" {
 		res, _, _ := jsonResult(b, err)
 		return res
@@ -101,8 +106,9 @@ func recordPath(id, suffix string) string {
 // startRecording is POST /api/record. Cancelling ctx does not drop the
 // request at once: the server may have started recording already, and only
 // its answer has the id to stop it by. It is dropped recordStartGrace later,
-// since a start can also be booting an emulator; the server then stops what
-// it started.
+// since a start can also be booting an emulator; the server then stops a
+// recording whose caller has gone by the time it starts. An answer already on
+// its way when the grace runs out is still lost.
 func (c *Client) startRecording(ctx context.Context, target string) (json.RawMessage, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -115,6 +121,49 @@ func (c *Client) startRecording(ctx context.Context, target string) (json.RawMes
 	return c.postJSON(rctx, "/api/record", url.Values{"target": {target}}, nil)
 }
 
+// recordStart is record_start: it starts a recording and, given a duration,
+// waits that long and stops it. A cancelled call stops it early, so no
+// recording runs on to the 10-minute cap with nobody holding its id.
+func (c *Client) recordStart(ctx context.Context, in recordStartIn) *mcp.CallToolResult {
+	var d time.Duration
+	if in.Duration != "" {
+		var err error
+		if d, err = parseRecordDuration(in.Duration); err != nil {
+			return errResult(err)
+		}
+	} else if in.Path != "" {
+		return errResult(fmt.Errorf("path: needs duration; without one, pass path to record_stop"))
+	}
+	b, err := c.startRecording(ctx, in.Target)
+	if err != nil || (d == 0 && ctx.Err() == nil) {
+		res, _, _ := jsonResult(b, err)
+		return res
+	}
+	var started struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(b, &started); err != nil || started.ID == "" {
+		return errResult(fmt.Errorf("record_start: no id in %s", b))
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+	case <-ctx.Done():
+	}
+	// Not on ctx: it may be cancelled already, or be while this is in flight.
+	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	b, err = c.postJSON(sctx, recordPath(started.ID, "/stop"), nil, nil)
+	if ctx.Err() == nil {
+		return c.stoppedResult(ctx, b, err, started.ID, in.Path)
+	}
+	if err != nil {
+		return errResult(fmt.Errorf("cancelled after starting %s, and stopping it failed: %w", started.ID, err))
+	}
+	return errResult(fmt.Errorf("cancelled after starting %s; it was stopped", started.ID))
+}
+
 // addRecordTools registers the /api/record tools. A recording is a read on
 // the server, not arbitrated, so none of them claims the target.
 func addRecordTools(s *mcp.Server, c *Client) {
@@ -122,42 +171,7 @@ func addRecordTools(s *mcp.Server, c *Client) {
 		Name:        "record_start",
 		Description: "Start recording screen to MP4 (max 10m/1 GiB; one per target, 409 if active; ends on rotation). Returns {id}, or stops and returns metadata (and saves to path) when duration is set. No claim.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in recordStartIn) (*mcp.CallToolResult, any, error) {
-		var d time.Duration
-		if in.Duration != "" {
-			var err error
-			if d, err = parseRecordDuration(in.Duration); err != nil {
-				return errResult(err), nil, nil
-			}
-		} else if in.Path != "" {
-			return errResult(fmt.Errorf("path: needs duration; without one, pass path to record_stop")), nil, nil
-		}
-		b, err := c.startRecording(ctx, in.Target)
-		if err != nil || (d == 0 && ctx.Err() == nil) {
-			return jsonResult(b, err)
-		}
-		var started struct {
-			ID string `json:"id"`
-		}
-		if err := json.Unmarshal(b, &started); err != nil || started.ID == "" {
-			return errResult(fmt.Errorf("record_start: no id in %s", b)), nil, nil
-		}
-		if ctx.Err() == nil {
-			t := time.NewTimer(d)
-			defer t.Stop()
-			select {
-			case <-t.C:
-				return c.stopRecording(ctx, started.ID, in.Path), nil, nil
-			case <-ctx.Done():
-			}
-		}
-		// Cancelled while starting or waiting: stop anyway, so no recording
-		// runs on to the 10-minute cap with nobody holding its id.
-		sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
-		defer cancel()
-		if _, err := c.postJSON(sctx, recordPath(started.ID, "/stop"), nil, nil); err != nil {
-			return errResult(fmt.Errorf("cancelled after starting %s, and stopping it failed: %w", started.ID, err)), nil, nil
-		}
-		return errResult(fmt.Errorf("cancelled after starting %s; it was stopped", started.ID)), nil, nil
+		return c.recordStart(ctx, in), nil, nil
 	})
 
 	mcp.AddTool(s, &mcp.Tool{
