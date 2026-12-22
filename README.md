@@ -18,6 +18,10 @@ Android and iOS devices to install the build on, tap through and check,
 several at once if you like. You watch in your browser, and touch the screen
 to take over.
 
+<p align="center">
+  <img src="assets/two-phones.gif" alt="Loupe in a browser with an iPhone simulator and an Android emulator side by side. The agent types and sends the same chat message on both. A person clicks Take over on the iPhone, its banner changes to claude is waiting for you, and the agent sends another message on Android." width="720">
+</p>
+
 It runs on your Mac, with real devices, emulators and simulators, and works
 with any agent that can use [MCP](docs/mcp.md), a [shell](docs/cli.md) or
 [HTTP](docs/agent-api.md).
