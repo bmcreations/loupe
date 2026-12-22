@@ -118,6 +118,11 @@ func (s *Server) handleRecord(w http.ResponseWriter, r *http.Request) {
 		"tookMs": time.Since(began).Milliseconds()}
 	s.inputCaller(r, id).annotate(rec)
 	s.trace.Record(rec)
+	if r.Context().Err() != nil {
+		// The caller left before learning the id, so nobody would stop it.
+		_, _ = s.recordings.Stop(meta.ID)
+		return
+	}
 	writeJSON(w, http.StatusCreated, RecordStartResponse{ID: meta.ID})
 }
 

@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -359,33 +360,104 @@ func TestRecordStartRefusesBadDurationBeforeStarting(t *testing.T) {
 	}
 }
 
-// A call cancelled during the wait still stops the recording, so Ctrl-C on
-// `loupe record start --duration` leaves nothing running.
-func TestRecordStartCancelledDuringWaitStops(t *testing.T) {
-	started := make(chan struct{})
-	stopped := make(chan struct{})
-	fake := &fakeLoupe{handle: func(w http.ResponseWriter, r *http.Request) bool {
-		switch r.URL.Path {
-		case "/api/record":
-			w.WriteHeader(http.StatusCreated)
-			io.WriteString(w, `{"id":"r1"}`)
-			close(started)
-		case "/api/record/r1/stop":
-			io.WriteString(w, `{"id":"r1","reason":"stopped"}`)
-			close(stopped)
-		default:
+// A call cancelled while its start is being answered, during the wait after
+// it, or while it is stopping still stops the recording, so Ctrl-C on
+// `loupe record start` leaves nothing running that nobody holds the id of.
+// It calls recordStart rather than the tool, so that cancel has reached the
+// call by the time it returns.
+func TestRecordStartCancelledStops(t *testing.T) {
+	// dropped reports whether the client abandoned r on being cancelled.
+	dropped := func(r *http.Request) bool {
+		select {
+		case <-r.Context().Done():
+			return true
+		case <-time.After(100 * time.Millisecond):
 			return false
+		}
+	}
+	for _, tc := range []struct{ name, duration, cancelIn string }{
+		{"starting", "", "start"},
+		{"starting with a duration", "5m", "start"},
+		{"waiting", "5m", "wait"},
+		{"stopping", "10ms", "stop"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			var stopped atomic.Bool
+			fake := &fakeLoupe{handle: func(w http.ResponseWriter, r *http.Request) bool {
+				switch r.URL.Path {
+				case "/api/record":
+					if tc.cancelIn == "start" {
+						cancel()
+						if dropped(r) {
+							return true
+						}
+					}
+					w.WriteHeader(http.StatusCreated)
+					io.WriteString(w, `{"id":"r1"}`)
+					if tc.cancelIn == "wait" {
+						time.AfterFunc(100*time.Millisecond, cancel)
+					}
+				case "/api/record/r1/stop":
+					if tc.cancelIn == "stop" {
+						cancel()
+						if dropped(r) {
+							return true
+						}
+					}
+					stopped.Store(true)
+					io.WriteString(w, `{"id":"r1","reason":"stopped"}`)
+				default:
+					return false
+				}
+				return true
+			}}
+			ts := httptest.NewServer(fake)
+			defer ts.Close()
+			c, err := NewClient(ts.URL, "tok", "claude")
+			if err != nil {
+				t.Fatal(err)
+			}
+			in := recordStartIn{Duration: tc.duration}
+			in.Target = "avd:P"
+			res := c.recordStart(ctx, in)
+			if !stopped.Load() {
+				t.Fatalf("not stopped; requests %v", fake.requests())
+			}
+			if !res.IsError {
+				t.Error("a cancelled call answered as if it finished")
+			}
+		})
+	}
+}
+
+// A start the server is slow to answer, as one booting an emulator is, is
+// given up on after recordStartGrace rather than holding a cancelled call.
+func TestRecordStartCancelledGivesUpOnASlowStart(t *testing.T) {
+	defer func(d time.Duration) { recordStartGrace = d }(recordStartGrace)
+	recordStartGrace = 50 * time.Millisecond
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	gone := make(chan struct{})
+	fake := &fakeLoupe{handle: func(w http.ResponseWriter, r *http.Request) bool {
+		if r.URL.Path != "/api/record" {
+			return false
+		}
+		cancel()
+		select {
+		case <-r.Context().Done():
+			close(gone)
+		case <-time.After(5 * time.Second):
 		}
 		return true
 	}}
 	cs, stop := connect(t, fake)
 	defer stop()
-	ctx, cancel := context.WithCancel(context.Background())
-	go func() { <-started; cancel() }()
-	cs.CallTool(ctx, &mcp.CallToolParams{Name: "record_start", Arguments: map[string]any{"target": "avd:P", "duration": "5m"}})
+	cs.CallTool(ctx, &mcp.CallToolParams{Name: "record_start", Arguments: map[string]any{"target": "avd:P"}})
 	select {
-	case <-stopped:
+	case <-gone:
 	case <-time.After(5 * time.Second):
-		t.Fatalf("not stopped; requests %v", fake.requests())
+		t.Fatal("the start request outlived its cancelled call")
 	}
 }

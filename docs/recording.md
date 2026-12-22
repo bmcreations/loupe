@@ -20,7 +20,7 @@ experience; the link and the phone do not affect it.
 
 | Route | Result |
 | --- | --- |
-| `POST /api/record?target=` | Starts one; 201 `{"id"}`. |
+| `POST /api/record?target=` | Starts one; 201 `{"id"}`. If the caller has disconnected by the time it starts, it is stopped. |
 | `GET /api/record` | Lists every recording, newest first, in progress or not. |
 | `GET /api/record/{id}` | One recording's metadata. |
 | `POST /api/record/{id}/stop` | 200 with the metadata once the file is closed, so the download can start straight after. Stopping one that has already ended answers its metadata again. |
