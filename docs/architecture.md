@@ -177,7 +177,7 @@ would invalidate the phone's bookmark each time.
 | A terminal | Full links with `?token=`, and a QR code of the link a phone can open (its host is the certificate's first DNS name) |
 | Not a terminal (launchd's `loupe-run.log`) | Links without `?token=`, no phone link, QR code or `Bearer` line, and where the token is stored instead |
 
-An authed `GET /api/handoff` returns the phone link. The run log and the trace
+`GET /api/handoff` with the master token returns the phone link. The run log and the trace
 are owner-only, and the trace records request queries with the token replaced
 by `REDACTED`.
 

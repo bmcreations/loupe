@@ -130,7 +130,7 @@ server once the port is free.
 
 Under launchd the run log never holds the token. Read it from
 `~/Library/Caches/loupe/token`, or fetch the phone link with
-`GET /api/handoff`. While anyone is watching, loupe keeps the Mac from
+that token from `GET /api/handoff`. While anyone is watching, loupe keeps the Mac from
 idle-sleeping ([Sleep](architecture.md#sleep)). Closing a MacBook's lid still
 sleeps it.
 

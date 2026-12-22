@@ -2883,6 +2883,17 @@
     },
     "httpapi.HandoffResponse": {
       "properties": {
+        "expiresAt": {
+          "anyOf": [
+            {
+              "format": "date-time",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "url": {
           "type": "string"
         }
