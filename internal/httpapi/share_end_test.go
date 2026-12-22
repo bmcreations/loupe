@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -151,6 +152,131 @@ func TestAShareEndingStopsARunningSequence(t *testing.T) {
 				t.Fatalf("running requests after the end = %d", n)
 			}
 		})
+	}
+}
+
+// A request its share's end cut short answers 401. The handlers write
+// nothing once their context is cancelled, which net/http sends as an empty
+// 200: a claim granted, or a step that ran. The requests are cancelled here
+// without the share being barred, the gap a revoke has between the two.
+func TestARequestCutShortByItsShareEndingIsRefused(t *testing.T) {
+	for _, tc := range []struct{ name, path, body string }{
+		{"claim wait", "/api/claims?wait=30s", ""},
+		{"input wait", "/api/input", `{"action":"wait","ms":20000}`},
+		{"sequence", "/api/sequence", `{"steps":[{"action":"wait","ms":20000},{"action":"tap","x":5,"y":5}]}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newShareFixture(t)
+			claimWait := strings.HasPrefix(tc.path, "/api/claims")
+			if claimWait {
+				owner := map[string]string{HeaderAgent: "owner", HeaderSession: "owner"}
+				if rec := pdo(f.h, call{method: http.MethodPost, path: "/api/claims?target=dev", auth: master, header: owner}); rec.Code != http.StatusOK {
+					t.Fatalf("owner claim: %d %s", rec.Code, rec.Body)
+				}
+			}
+			sh := f.create(t, shareBody("revoke"))
+			done := make(chan *httptest.ResponseRecorder, 1)
+			go func() {
+				done <- pdo(f.h, call{method: http.MethodPost, path: tc.path, auth: "Bearer " + sh.AgentToken, body: tc.body})
+			}()
+			waitShare(t, func() bool {
+				return f.s.shares.running(sh.ID) == 1 && (!claimWait || queuedFor(f.s.claims, "dev", sh.ID))
+			})
+			f.s.shares.cancelWhere(func(_, share string) bool { return share == sh.ID })
+			select {
+			case rec := <-done:
+				if rec.Code != http.StatusUnauthorized || !strings.Contains(rec.Body.String(), errSessionEnded.Error()) {
+					t.Fatalf("got %d %q, want 401 share ended", rec.Code, rec.Body)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("the request ran on after its share ended")
+			}
+		})
+	}
+}
+
+// endingTarget ends its share's requests as its screen is looked at, so the
+// step doing the looking is always the one cut short.
+type endingTarget struct {
+	matchTarget
+	end func()
+}
+
+func (f *endingTarget) Inspect(ctx context.Context) (*target.UI, error) {
+	f.end()
+	return f.matchTarget.Inspect(ctx)
+}
+
+// A match its share's end cuts short is not answered as found, and the
+// step it was for does not reach the device.
+func TestAMatchCutShortByItsShareEndingIsRefused(t *testing.T) {
+	const step = `{"action":%q,"match":{"text":"Back","waitMs":5000}}`
+	for _, tc := range []struct{ name, path, action, wrap, node string }{
+		{"held wait", "/api/input", "wait", "%s", "desc"},
+		{"wait that misses", "/api/input", "wait", "%s", "none"},
+		{"settling tap", "/api/input", "tap", "%s", "text"},
+		{"sequence ending in a held wait", "/api/sequence", "wait", `{"steps":[%s]}`, "desc"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newShareFixture(t)
+			ui := emptyScreen()
+			n := &target.Node{Bounds: [4]int{0, 0, 100, 100}, Center: [2]int{50, 50}, Clickable: true}
+			switch tc.node {
+			case "desc":
+				n.Desc = "Back"
+			case "text":
+				n.Text = "Back"
+			}
+			ui.Root.Children = []*target.Node{n}
+			et := &endingTarget{matchTarget: matchTarget{
+				fakeAgentTarget: fakeAgentTarget{id: "ending", screenW: 1080, screenH: 2400}, uis: []*target.UI{ui}}}
+			f.s.mgr.Register(et)
+			sh := f.create(t, `{"target":"ending","agent":true}`)
+			et.end = func() {
+				f.s.shares.cancelWhere(func(_, share string) bool { return share == sh.ID })
+			}
+			f.s.inputs.touchTap("ending", time.Now(), 50, 50)
+			body := fmt.Sprintf(tc.wrap, fmt.Sprintf(step, tc.action))
+			rec := pdo(f.h, call{method: http.MethodPost, path: tc.path, auth: "Bearer " + sh.AgentToken, body: body})
+			if rec.Code != http.StatusUnauthorized || !strings.Contains(rec.Body.String(), errSessionEnded.Error()) {
+				t.Errorf("got %d %q, want 401 share ended", rec.Code, rec.Body)
+			}
+			if len(et.taps) != 0 {
+				t.Errorf("taps = %v after the share ended, want none", et.taps)
+			}
+		})
+	}
+}
+
+// A claim granted just before its guest was signed out is not reported as
+// held, and is not left behind: revoking one guest's session leaves the
+// share, so nothing else releases it. One another guest of the share has
+// renewed since stays theirs.
+func TestAClaimGrantedAsItsShareEndsIsRefused(t *testing.T) {
+	t.Run("released", func(t *testing.T) { claimAsShareEnds(t, false) })
+	t.Run("renewed", func(t *testing.T) { claimAsShareEnds(t, true) })
+}
+
+func claimAsShareEnds(t *testing.T, renewed bool) {
+	f := newShareFixture(t)
+	got, _, err := f.s.claims.take("dev", "guest", "share", "")
+	if err != nil || got == nil {
+		t.Fatalf("take: %v %v", got, err)
+	}
+	if renewed {
+		if again, _, err := f.s.claims.take("dev", "guest", "share", ""); err != nil || again == nil {
+			t.Fatalf("renew: %v %v", again, err)
+		}
+	}
+	ctx, cancel := context.WithCancelCause(context.Background())
+	cancel(errSessionEnded)
+	w := httptest.NewRecorder()
+	f.s.claimTaken(w, httptest.NewRequest(http.MethodPost, "/api/claims?target=dev", nil).WithContext(ctx), "dev", got)
+	if w.Code != http.StatusUnauthorized || !strings.Contains(w.Body.String(), errSessionEnded.Error()) {
+		t.Fatalf("got %d %q, want 401 share ended", w.Code, w.Body)
+	}
+	if held := f.s.claims.has("dev"); held != renewed {
+		t.Fatalf("claim held = %v after the 401, want %v", held, renewed)
 	}
 }
 
