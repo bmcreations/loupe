@@ -136,6 +136,10 @@ func (c *adminClient) exchange(ctx context.Context, method, path string, body an
 	if err != nil {
 		if mcpserver.PlainHTTPAnswered(&base, err) {
 			c.mu.Lock()
+			if c.base.Port() == "" {
+				// The same listener, not whatever is on port 80.
+				c.base.Host = net.JoinHostPort(c.base.Hostname(), "443")
+			}
 			c.base.Scheme = "http"
 			c.mu.Unlock()
 			return c.exchange(ctx, method, path, body)
@@ -148,7 +152,10 @@ func (c *adminClient) exchange(ctx context.Context, method, path string, body an
 		c.certName = resp.TLS.PeerCertificates[0].DNSNames[0]
 		c.mu.Unlock()
 	}
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return 0, nil, fmt.Errorf("%s %s: reading the answer: %w", method, path, err)
+	}
 	return resp.StatusCode, raw, nil
 }
 

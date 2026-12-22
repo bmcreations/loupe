@@ -230,8 +230,12 @@ $ loupe setup
 
 Nothing is installed without a yes. Enter means yes for starting the service
 and connecting Claude Code, and no for everything else. When the checks are
-done it opens loupe in the browser, signed in. Running it again skips what is
-already there.
+done it opens loupe in the browser, signed in with a one-use code
+([security.md](security.md#pairing-and-sessions)); `loupe sessions` lists that
+session as `loupe setup`. A browser that was already signed in keeps the
+session it had. A server that supports pairing but has no `/pair` page, or one
+whose session store didn't load, gets the token in the URL instead. Running it again skips
+what is already there.
 
 `-check` changes nothing and opens nothing: it lists the rows and the command
 that would fix each one. So does running without a terminal. Both ways it exits

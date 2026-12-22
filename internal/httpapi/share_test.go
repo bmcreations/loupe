@@ -154,6 +154,8 @@ var shareAllowed = map[string]bool{
 	"POST /api/input": true, "POST /api/sequence": true, "POST /api/control/release": true,
 	"GET /api/claims": true, "POST /api/claims": true, "DELETE /api/claims": true,
 	"GET /api/preview": true,
+	// Static, like the client's files. A share's tunnel does not carry it.
+	"GET /pair": true,
 }
 
 var shareControlOnly = map[string]bool{
@@ -191,11 +193,11 @@ func TestShareAllowlistAgainstEveryRoute(t *testing.T) {
 				}
 			}
 		}
-		// The master token reaches every route, as before. /healthz is
-		// answered before any credential is read, for every caller.
+		// The master token reaches every route, as before. /healthz and
+		// /pair are answered before any credential is read, for every caller.
 		reached = credential{}
 		wantCred := credMaster
-		if rt.Path == "/healthz" {
+		if rt.Path == "/healthz" || rt.Path == PairPagePath {
 			wantCred = credNone
 		}
 		if rec := pdo(h, call{method: rt.Method, path: rt.Path, auth: master}); rec.Code != http.StatusTeapot || reached.method != wantCred {

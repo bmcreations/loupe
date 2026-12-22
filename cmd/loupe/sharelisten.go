@@ -2,9 +2,7 @@ package main
 
 import (
 	"context"
-	"crypto/sha256"
 	"crypto/tls"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -197,7 +195,7 @@ func (l *shareListener) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeShareError(w, http.StatusServiceUnavailable, "loupe: this share is starting")
 			return
 		}
-		serveSharePage(w, bind.target)
+		httpapi.ServeCodePage(w, []string{bind.target}, false, "Opening the shared device…")
 		return
 	}
 	if !l.shareRoute(r.Method, r.URL.Path) {
@@ -312,45 +310,6 @@ func writeShareError(w http.ResponseWriter, status int, msg string) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(httpapi.ErrorResponse{Error: msg})
-}
-
-// sharePageScript redeems the link's one-use code. The code rides in the
-// fragment, so it never reaches a log; the script reads it, clears it from
-// the address bar and history, trades it for the share's session cookie,
-// and opens the shared target.
-const sharePageScript = `(function () {
-  var target = %s;
-  var msg = document.getElementById("msg");
-  var m = /(?:^#|&)code=([^&]+)/.exec(location.hash);
-  history.replaceState(null, "", location.pathname);
-  if (!m) { msg.textContent = "This link has no code. Ask for a new link."; return; }
-  fetch("/api/pair", {
-    method: "POST",
-    credentials: "same-origin",
-    headers: {"Content-Type": "application/json"},
-    body: JSON.stringify({code: decodeURIComponent(m[1]), kind: "browser"})
-  }).then(function (r) {
-    if (r.ok) { location.replace("/?target=" + encodeURIComponent(target)); return; }
-    msg.textContent = r.status === 429 ? "Too many tries. Wait a minute and open the link again."
-      : "This link was already used or has ended. Ask for a new link.";
-  }, function () { msg.textContent = "Could not reach the device. Try again."; });
-})();`
-
-func serveSharePage(w http.ResponseWriter, target string) {
-	t, _ := json.Marshal(target)
-	script := fmt.Sprintf(sharePageScript, t)
-	sum := sha256.Sum256([]byte(script))
-	h := w.Header()
-	h.Set("Content-Type", "text/html; charset=utf-8")
-	h.Set("Cache-Control", "no-store")
-	h.Set("Content-Security-Policy", "default-src 'none'; script-src 'sha256-"+base64.StdEncoding.EncodeToString(sum[:])+
-		"'; connect-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
-	fmt.Fprintf(w, `<!DOCTYPE html>
-<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="referrer" content="no-referrer"><title>loupe</title>
-<style>body{font:16px -apple-system,system-ui,sans-serif;background:#111;color:#eee;display:flex;align-items:center;justify-content:center;height:100vh;margin:0}</style>
-</head><body><p id="msg">Opening the shared device…</p><script>%s</script></body></html>
-`, script)
 }
 
 // ipLimiter bounds what one visitor can ask for: requests per minute, a

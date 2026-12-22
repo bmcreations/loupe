@@ -66,6 +66,9 @@ page reads the code from the fragment, clears it, and redeems it at
 exist today. The page doesn't: `loupe share` has one, but it is served by the
 share process, not by the server.
 
+A browser that is already signed in keeps its session, so running `setup` again
+doesn't add one each time. A server without the page gets the token URL.
+
 This is the only server change in the spec. It touches sign-in, so it needs a
 security review and its own PR. `docs/security.md` says a paired browser cannot
 open `/wt` yet, so this browser would stream over WebSocket.

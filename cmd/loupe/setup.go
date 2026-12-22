@@ -67,7 +67,7 @@ func runSetup(args []string) int {
 		fmt.Fprintf(os.Stderr, "loupe setup: unexpected argument %q\n", fs.Arg(0))
 		return 2
 	}
-	c, err := newTokenlessClient(*addr)
+	c, err := newSetupClient(*addr)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "loupe setup:", err)
 		return 2
@@ -510,20 +510,97 @@ func (s *setup) claude() {
 	}
 }
 
-// browser opens loupe signed in, the way the quick start does.
-func (s *setup) browser() {
-	page := *s.c.base
-	page.Path = "/"
-	if s.c.token != "" {
-		page.RawQuery = url.Values{"token": {s.c.token}}.Encode()
+// newSetupClient follows no redirect: loupe's API sends none, and Go keeps the
+// Authorization header on one to another port of the same host.
+func newSetupClient(addr string) (*adminClient, error) {
+	c, err := newTokenlessClient(addr)
+	if err != nil {
+		return nil, err
 	}
+	c.http.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return c, nil
+}
+
+// signInURL is a page that opens loupe signed in: /pair with a one-use code,
+// so the master token stays out of the URL and off the opener's command line.
+// The session may mint codes, as the master token it stands in for can.
+//
+// Only a server that cannot take a code gets the token in the URL. Any other
+// failure is an error, so a passing fault never puts the token there.
+func (s *setup) signInURL() (string, error) {
+	if s.c.token == "" {
+		page := *s.c.base
+		page.Path = "/"
+		return page.String(), nil
+	}
+	ok, err := s.takesCode()
+	if err != nil {
+		return "", err
+	}
+	if !ok {
+		page := *s.c.base
+		page.Path, page.RawQuery = "/", url.Values{"token": {s.c.token}}.Encode()
+		return page.String(), nil
+	}
+	var code httpapi.PairingResponse
+	if err := s.c.do(http.MethodPost, "/api/pairings", httpapi.PairingRequest{Label: "loupe setup", CanPair: true}, &code); err != nil {
+		return "", err
+	}
+	if code.Code == "" {
+		return "", errors.New("the server sent no code")
+	}
+	page := *s.c.base
+	page.Path, page.Fragment = httpapi.PairPagePath, "code="+code.Code
+	return page.String(), nil
+}
+
+// takesCode is whether the server has /pair and a session store that loaded.
+// It asks without the token: an older server answers 401 to /pair then, and
+// could answer 404 or its own page to the token.
+func (s *setup) takesCode() (bool, error) {
+	tok := s.c.token
+	s.c.token = ""
+	defer func() { s.c.token = tok }()
+	// Every server with this route sends pairing, so an answer without it is
+	// a fault, not a no.
+	var auth struct {
+		Pairing *bool `json:"pairing"`
+	}
+	if err := s.c.do(http.MethodGet, "/api/auth", nil, &auth); err != nil {
+		return false, err
+	}
+	if auth.Pairing == nil {
+		return false, errors.New("the server did not say whether it takes codes")
+	}
+	if !*auth.Pairing {
+		return false, nil
+	}
+	status, _, err := s.c.exchange(context.Background(), http.MethodGet, httpapi.PairPagePath, nil)
+	switch {
+	case err != nil:
+		return false, err
+	case status == http.StatusOK:
+		return true, nil
+	case status == http.StatusUnauthorized, status == http.StatusNotFound:
+		return false, nil
+	}
+	return false, fmt.Errorf("GET %s: %d", httpapi.PairPagePath, status)
+}
+
+// browser opens loupe signed in.
+func (s *setup) browser() {
 	opener := "xdg-open"
 	if s.goos == "darwin" {
 		opener = "open"
 	}
+	page, err := s.signInURL()
+	if err != nil {
+		fmt.Fprintf(s.out, "Could not sign your browser in: %v. Run `loupe setup` again.\n", err)
+		return
+	}
 	fmt.Fprintln(s.out, "Opening loupe in your browser.")
-	if _, err := s.output(opener, page.String()); err != nil {
-		// Never print page: it holds the token.
+	if _, err := s.output(opener, page); err != nil {
+		// Never print the URL: it signs in whoever opens it.
 		fmt.Fprintf(s.out, "Could not open it. Open %s yourself; it asks for the token.\n", s.c.base)
 	}
 }
