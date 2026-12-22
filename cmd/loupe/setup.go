@@ -561,11 +561,18 @@ func (s *setup) takesCode() (bool, error) {
 	tok := s.c.token
 	s.c.token = ""
 	defer func() { s.c.token = tok }()
-	var auth httpapi.AuthResponse
+	// Every server with this route sends pairing, so an answer without it is
+	// a fault, not a no.
+	var auth struct {
+		Pairing *bool `json:"pairing"`
+	}
 	if err := s.c.do(http.MethodGet, "/api/auth", nil, &auth); err != nil {
 		return false, err
 	}
-	if !auth.Pairing {
+	if auth.Pairing == nil {
+		return false, errors.New("the server did not say whether it takes codes")
+	}
+	if !*auth.Pairing {
 		return false, nil
 	}
 	status, _, err := s.c.exchange(context.Background(), http.MethodGet, httpapi.PairPagePath, nil)

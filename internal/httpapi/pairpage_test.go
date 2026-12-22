@@ -136,6 +136,7 @@ func TestCodePageScript(t *testing.T) {
 		{"a share's own target wins", page([]string{"</script>x"}, false), "http://h/share?target=other#code=K7QM-4XHT", 204,
 			`[["clear","/share"],` + redeem("false") + `,["open","/?target=%3C%2Fscript%3Ex"]]`, ""},
 		{"no code", page(nil, true), "http://h/pair", 204, `[["clear","/pair"]]`, "no code"},
+		{"cut off", page(nil, true), "http://h/pair#code=K7QM-4XHT%", 204, `[["clear","/pair"]]`, "no code"},
 		{"spent", page(nil, true), "http://h/pair#code=K7QM-4XHT", 401, `[["clear","/pair"],` + redeem("true") + `]`, "signed in to a share"},
 		{"spent share", page([]string{"a"}, false), "http://h/share#code=K7QM-4XHT", 401, `[["clear","/share"],` + redeem("false") + `]`, "already used"},
 		{"limited", page(nil, true), "http://h/pair#code=K7QM-4XHT", 429, `[["clear","/pair"],` + redeem("true") + `]`, "Too many"},

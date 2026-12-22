@@ -31,6 +31,7 @@ type setupRig struct {
 	auth    string           // the last Authorization header
 	noPair  bool             // a server from before /pair
 	noStore bool             // its session store did not load
+	probe   http.HandlerFunc // answers a tokenless GET /api/auth instead
 	pair    http.HandlerFunc // answers GET /pair instead
 	mint    http.HandlerFunc // answers POST /api/pairings instead
 	minted  int
@@ -109,6 +110,10 @@ func (r *setupRig) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	r.auth = req.Header.Get("Authorization")
 	switch req.URL.Path {
 	case "/api/auth":
+		if r.probe != nil {
+			r.probe(w, req)
+			return
+		}
 		fmt.Fprintf(w, `{"method":"none","pairing":%t,"canPair":false}`, !r.noStore)
 	case "/pair":
 		if r.auth != "" {
@@ -207,6 +212,13 @@ func TestSetupOpensNothingWhenSigningInFails(t *testing.T) {
 		return func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(code); io.WriteString(w, body) }
 	}
 	for name, breaks := range map[string]func(*setupRig){
+		"probe cut off": func(r *setupRig) {
+			r.probe = func(w http.ResponseWriter, _ *http.Request) { w.Header().Set("Content-Length", "50") }
+		},
+		"probe empty":  func(r *setupRig) { r.probe = status(200, "") },
+		"probe 204":    func(r *setupRig) { r.probe = status(204, "") },
+		"probe null":   func(r *setupRig) { r.probe = status(200, "null") },
+		"probe silent": func(r *setupRig) { r.probe = status(200, `{"method":"none"}`) },
 		"page 503":     func(r *setupRig) { r.pair = status(503, "") },
 		"mint 500":     func(r *setupRig) { r.mint = status(500, `{"error":"saving the code"}`) },
 		"mint garbage": func(r *setupRig) { r.mint = status(201, `{"co`) },
@@ -238,6 +250,30 @@ func TestSetupFollowsNoRedirect(t *testing.T) {
 		t.Error("followed a redirect to another port")
 	}
 }
+
+// An https URL with no port means 443, and stays there when plain HTTP answers.
+func TestPlainHTTPKeepsThePort(t *testing.T) {
+	c, err := newSetupClient("https://localhost")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.http.Transport = roundTrip(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Scheme == "https" {
+			return nil, errors.New("http: server gave HTTP response to HTTPS client")
+		}
+		if req.URL.Host != "localhost:443" {
+			t.Errorf("went on to %s", req.URL.Host)
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+	})
+	if _, _, err := c.exchange(t.Context(), http.MethodGet, "/api/auth", nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
+type roundTrip func(*http.Request) (*http.Response, error)
+
+func (f roundTrip) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
 
 // Without a terminal nothing is installed, posted, connected or opened.
 func TestSetupCheckChangesNothing(t *testing.T) {

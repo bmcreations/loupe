@@ -163,11 +163,13 @@ can be signed out without re-keying every other. The master token, the
 - `GET /api/pairings` lists pending codes without the code itself;
   `DELETE /api/pairings/{id}` withdraws one. Same 403 rule.
 - `POST /api/pair {"code", "kind": "browser"|"bearer"|"peer", "label",
-  "keepSession"}` is the one write route that takes no credential. `browser` answers 204 and
-  sets `loupe_session`; `bearer` and `peer` answer 201
+  "keepSession"}` is the one write route that takes no credential. `browser`
+  answers 204 and sets `loupe_session`. With `keepSession`, a caller that
+  already has more than a share's session gets the 204 with no cookie, whatever
+  the code, and the code isn't spent. `bearer` and `peer` answer 201
   `{"id", "token", "expiresAt"}` with an `lsn_` token shown once. Dashes,
   spaces and case in the code are ignored. An unknown, expired, spent or
-  orphaned code is the same 401. Failures are limited to 5 a minute per
+  orphaned code is otherwise the same 401. Failures are limited to 5 a minute per
   remote address, 429 past that. A `browser` exchange runs the Origin check.
 - `GET /pair?target=<id>#code=<code>` is a page that redeems a `browser`
   code and opens loupe on the targets, if any. It takes no credential and

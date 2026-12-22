@@ -27,12 +27,14 @@ const codePageScript = `(function () {
   var msg = document.getElementById("msg");
   var m = /(?:^#|&)code=([^&]+)/.exec(location.hash);
   history.replaceState(null, "", location.pathname);
-  if (!m) { msg.textContent = "This link has no code. Ask for a new link."; return; }
+  var code = "";
+  try { code = m ? decodeURIComponent(m[1]) : ""; } catch (e) {}
+  if (!code) { msg.textContent = "This link has no code. Ask for a new link."; return; }
   fetch("/api/pair", {
     method: "POST",
     credentials: "same-origin",
     headers: {"Content-Type": "application/json"},
-    body: JSON.stringify({code: decodeURIComponent(m[1]), kind: "browser", keepSession: keepSession})
+    body: JSON.stringify({code: code, kind: "browser", keepSession: keepSession})
   }).then(function (r) {
     if (r.ok) {
       location.replace("/" + targets.map(function (t, i) { return (i ? "&" : "?") + "target=" + encodeURIComponent(t); }).join(""));
