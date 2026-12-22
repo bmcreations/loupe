@@ -11,107 +11,68 @@
   <img src="https://img.shields.io/badge/license-Apache%202.0-blue?style=flat-square" alt="Apache 2.0 license">
 </p>
 
-## The mobile device layer for AI agents
+## Give your coding agent a phone
 
-Loupe lets your coding agent test Android and iOS apps in parallel on real
-devices, emulators and simulators. It runs on your Mac. Your agent can
-install builds, tap buttons by name, read the UI tree and check for crashes
-through [MCP](docs/mcp.md), the [CLI](docs/cli.md) or [HTTP](docs/agent-api.md).
+A coding agent can change your app without ever seeing it run. Loupe gives it
+Android and iOS devices to install the build on, tap through and check,
+several at once if you like. You watch in your browser, and touch the screen
+to take over.
 
-Open any device in your browser to see where the agent is about to tap.
-Touch the screen to take over, [flag a bug](docs/flags.md) for the agent
-or [share a device](docs/cli.md#share-one-device) with a teammate.
+<p align="center">
+  <img src="assets/two-phones.gif" alt="Loupe in a browser with an iPhone simulator and an Android emulator side by side. The agent types and sends the same chat message on both. A person clicks Take over on the iPhone, its banner changes to claude is waiting for you, and the agent sends another message on Android." width="720">
+</p>
+
+It runs on your Mac, with real devices, emulators and simulators, and works
+with any agent that can use [MCP](docs/mcp.md), a [shell](docs/cli.md) or
+[HTTP](docs/agent-api.md).
 
 ## Quick start
 
 ```sh
 brew install bmcreations/tap/loupe
 brew services start loupe
+claude mcp add loupe -- loupe mcp     # or `loupe mcp` in any MCP client
+```
+
+Open the browser view. The link carries your access token:
+
+```sh
 open "http://localhost:18456/?token=$(cat ~/Library/Caches/loupe/token)"
 ```
 
-The picker lists Android devices connected through adb and every installed
-Android Virtual Device (AVD). Open one to stream it. Loupe boots the AVD
-if needed.
+It lists the Android devices connected through adb and every emulator you have
+installed. Open one to stream it, and Loupe boots it if needed.
 
-To [connect your agent](#drive-it-from-a-shell-or-an-agent), use `loupe mcp`
-as the server command in your MCP client. If you have two Android emulators,
-try this prompt.
-
-> Use Loupe to check both emulators in parallel. Open Settings on each,
-> find the Android version and send me the two screenshots.
-
-That's all you need for Android. Everything below is optional.
-
-For iOS simulators, install simcap. It builds with your copy of Xcode.
+**iOS simulators** need one more install, which builds with your copy of Xcode:
 
 ```sh
 brew install --HEAD bmcreations/tap/simcap && brew services restart loupe
 ```
 
-For a physical iPhone or iPad, [sign simcap with your development team](docs/ios.md#sign-simcap-with-a-team).
-By default, only your Mac can reach the server. To open Loupe in your
-phone's browser, [set up TLS](docs/getting-started.md#3-open-it-on-your-phone).
+Loupe also works with [physical iPhones and iPads](docs/ios.md#sign-simcap-with-a-team),
+and you can [open it on your phone](docs/getting-started.md#3-open-it-on-your-phone).
 
-## Work on the same device as your agent
+## Things to ask your agent
+
+> Fix this bug, then use Loupe to show me it working on Android and iOS.
+
+> Use Loupe to go through signup on a phone and a tablet at the same time.
+> Send me a screenshot of anything that looks wrong.
+
+> Use Loupe to reproduce this crash and send me the crash report.
+
+## Work on the same device
 
 <p align="center">
   <img src="assets/coop.svg" alt="Three views of the web client: the banner reads claude is driving with a Take over button while the agent's cursor sits on Sign in; a finger on the screen and the banner reads claude is waiting for you; a red box around part of the screen with the Flag for agent card open" width="100%">
 </p>
 
-Open a device in the browser while an agent drives it, and the web client
-shows who has control and where the agent is about to tap.
+You see the agent's cursor before it taps. Touch the screen and you're
+driving, while the agent waits for you. To report a problem, draw a box around
+it: the agent gets your [note, the screenshot and the UI tree](docs/flags.md).
 
-1. **The agent claims the device.** A second agent gets `claimedBy` and picks
-   another one.
-2. **In the browser, you see its cursor before it taps.** The banner reads
-   "claude is driving", and Take over gives you control. Between an agent's
-   calls the cursor stays where it last acted for 20 seconds, dimmed.
-3. **Touch the screen and you're driving.** The agent's input is refused with
-   `humanHeld` and a retry time, and the banner reads "claude is waiting for
-   you". Mark a device hands off to refuse agents entirely.
-4. **Box what's wrong and send it.** Flag for agent sends your note, the
-   screenshot and the UI tree. An interrupt stops the agent mid-task.
-
-The cursor, the banner and Take over are only in the browser. An agent
-working alone sees none of them: the CLI, MCP or HTTP just answers
-`claimedBy` or `humanHeld`. Claims and the human hold are in
-[docs/agent-api.md](docs/agent-api.md), flags and interrupts in
-[docs/flags.md](docs/flags.md).
-
-## Drive it from a shell or an agent
-
-<p align="center">
-  <img src="assets/cli.svg" alt="A terminal session: loupe targets lists devices, loupe ui finds the Sign in button's center, loupe tap taps it, and a second tap is refused with humanHeld while a person uses the device" width="100%">
-</p>
-
-Every command is also an MCP tool. Point Claude Code or any MCP client at
-`loupe mcp` and it gets the same commands, with the same claims:
-
-```sh
-claude mcp add loupe -- loupe mcp
-```
-
-Claude Code can install it as a plugin instead, the only form a headless
-session such as a T3 Code thread can receive flags through
-([mcp.md](docs/mcp.md#setup)):
-
-```sh
-claude plugin marketplace add bmcreations/loupe
-claude plugin install loupe@loupe
-```
-
-`tap` takes a node instead of a point: `loupe tap <target> --text "Sign in"`
-finds it in the accessibility tree and taps its center, and `--id` and
-`--desc` match the other fields. Two matches are refused with the candidates
-rather than guessed at. Coordinates still work, in device pixels, the ones
-`ui` reports in each node's `center`. `sequence` runs several steps in one
-call, and stops at the first that fails. Drive from the accessibility tree
-rather than from the video. `boot` starts a shut-down AVD or simulator, with
-`--wait` for how long to wait (`0` returns at once), and `boot-status` reports
-on an AVD boot still running.
-[docs/cli.md](docs/cli.md) covers the commands, [docs/mcp.md](docs/mcp.md)
-the tools, and [docs/agent-api.md](docs/agent-api.md) every HTTP route.
+Agents [claim a device](docs/agent-api.md) before they drive it, so two of them
+don't fight over one.
 
 ## apksim or an emulator?
 
@@ -128,10 +89,6 @@ covers turning it on, and
 can't do.
 
 ## What it does
-
-<p align="center">
-  <img src="assets/pipeline.svg" alt="Android phones, Android emulators and iOS simulators feed one loupe binary; it streams to a browser and serves scripts and agents" width="100%">
-</p>
 
 - **Streams devices to a browser:** Android phones, emulators and simulators,
   [iOS simulators, iPhones and iPads](docs/ios.md), and devices on
@@ -151,56 +108,21 @@ can't do.
 
 ## Security
 
-Anyone who can reach the port can drive every device on it, so every
-request needs the shared token or a paired session, and plain HTTP is
-refused on anything but loopback. The token and every ordinary session have
-full access. The one scoped credential is a share: `loupe share` gives one
-device to a browser link and an agent token, for a set time, and ends when
-the command does. [docs/security.md](docs/security.md) says what is
-protected and what isn't.
-
-## Build from source
-
-```sh
-git clone https://github.com/bmcreations/loupe && cd loupe
-make build
-./loupe -addr 127.0.0.1:8080 -synthetic -no-adb -no-simulators -no-ios-devices
-```
-
-Go is all it takes. The scrcpy-server jar is embedded and the web client has
-no build step, so there is no scrcpy to install and no npm. The test
-pattern needs ffmpeg; it should hold about 60 fps in the stats overlay
-before you plug in a device. [docs/running.md](docs/running.md) lists every
-flag.
+Only your Mac can reach Loupe by default, and every request needs a token.
+Anyone with that token can drive every device, so treat it like a password. To
+let someone in, [share one device](docs/cli.md#share-one-device) for a set time
+instead. [security.md](docs/security.md) covers what is protected and what isn't.
 
 ## Docs
 
-| Doc | For |
-| --- | --- |
-| [getting-started.md](docs/getting-started.md) | From an install to a phone, a service and an agent |
-| [cli.md](docs/cli.md) | `loupe <command>`, claims between commands |
-| [mcp.md](docs/mcp.md) | `loupe mcp` and pushing flags into Claude Code |
-| [agent-api.md](docs/agent-api.md) | Every `/api/*` route, claims and the human hold |
-| [targets.md](docs/targets.md) | AVDs, Android devices, the phone keyboard, the clipboard, device frames |
-| [ios.md](docs/ios.md) | iOS simulators and physical iPhones |
-| [running.md](docs/running.md) | Every flag, the settings file, the stats overlay, tests |
-| [security.md](docs/security.md) | The token, TLS, pairing and sessions |
+- [Getting started](docs/getting-started.md): building from source, your phone,
+  running as a service
+- [CLI](docs/cli.md), [MCP](docs/mcp.md) and [HTTP API](docs/agent-api.md)
+- [Android](docs/targets.md) and [iOS](docs/ios.md) devices
+- [Flags and settings](docs/running.md)
+- [Everything else](docs/README.md)
 
-[docs/README.md](docs/README.md) indexes the rest: architecture, the wire
-protocol, flags, recording, extensions and notes for working on the code.
+## License
 
-## Licensing
-
-loupe is Apache 2.0. It embeds and redistributes the scrcpy-server jar,
-which is also Apache 2.0; `third_party/scrcpy/LICENSE` and
-`THIRD_PARTY_NOTICES.md` carry that text and the upstream attribution.
-Section 6 grants no trademark rights: nothing here may imply this is scrcpy
-or that Genymobile endorses it.
-
-simcap, the iOS helper, is also Apache 2.0 and lives in its own repo,
-[bmcreations/simcap](https://github.com/bmcreations/simcap). It calls
-private frameworks from your own Xcode install; [docs/ios.md](docs/ios.md)
-says which, and what that means for an Xcode update.
-
-iPhone, iPad, Mac, macOS and Xcode are trademarks of Apple Inc. loupe is
-not affiliated with Apple.
+Apache 2.0. [Third-party notices](THIRD_PARTY_NOTICES.md) cover scrcpy-server,
+which Loupe bundles, and trademarks.
