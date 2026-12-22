@@ -73,7 +73,7 @@ func (s *Server) authed(next http.Handler) http.Handler {
 			next.ServeHTTP(w, withCred(r, credential{method: credMaster}))
 			return
 		}
-		if r.URL.Path == "/healthz" || isHomeScreenAsset(r.URL.Path) {
+		if r.URL.Path == "/healthz" || r.URL.Path == PairPagePath || isHomeScreenAsset(r.URL.Path) {
 			next.ServeHTTP(w, r)
 			return
 		}

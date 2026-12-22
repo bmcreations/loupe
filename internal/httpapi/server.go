@@ -405,6 +405,7 @@ var routes = []route{
 	{"/api/transactions", []string{http.MethodGet, http.MethodPost, http.MethodDelete}, (*Server).handleTransactions, ""},
 	{"/api/agents", []string{http.MethodGet}, (*Server).handleAgents, ""},
 	{"/api/auth", []string{http.MethodGet}, (*Server).handleAuth, ""},
+	{PairPagePath, []string{http.MethodGet}, (*Server).handlePairPage, ""},
 	{"/api/version", []string{http.MethodGet}, (*Server).handleVersion, ""},
 	{"/api/pair", []string{http.MethodPost}, (*Server).handlePair, ""},
 	{"/api/pairings", []string{http.MethodGet, http.MethodPost}, (*Server).handlePairings, ""},

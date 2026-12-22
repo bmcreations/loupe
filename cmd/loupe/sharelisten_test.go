@@ -180,7 +180,7 @@ func TestShareListenerRefusesEverythingOffItsList(t *testing.T) {
 		{"POST", "/api/install"}, {"GET", "/api/clipboard"}, {"POST", "/api/clipboard"},
 		{"POST", "/api/pairings"}, {"GET", "/api/pairings"}, {"POST", "/api/devices/boot"},
 		{"GET", "/api/shares"}, {"POST", "/api/shares"}, {"DELETE", "/api/shares/shr_ours"},
-		{"GET", "/api/sessions"}, {"DELETE", "/api/sessions/shr_ours"}, {"GET", "/wt"},
+		{"GET", "/api/sessions"}, {"DELETE", "/api/sessions/shr_ours"}, {"GET", "/wt"}, {"GET", "/pair"},
 		{"GET", "/api/logcat"}, {"GET", "/api/files"}, {"POST", "/api/record/start"},
 		{"GET", "/api/ext/x"}, {"GET", "/api/handoff"}, {"POST", "/api/ui"}, {"GET", "/api/input"},
 		{"GET", "/api/../api/install"}, {"GET", "/api/ui/"}, {"GET", "/secret.txt"}, {"GET", "/api/flags"},

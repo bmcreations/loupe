@@ -276,6 +276,10 @@ type PairRequest struct {
 	// cookie and a 204; the others get the token in the body.
 	Kind  string `json:"kind"`
 	Label string `json:"label,omitempty"`
+	// KeepSession, for a browser: one already signed in with more than a
+	// share's session keeps that, gets the same 204, and the code is not
+	// spent.
+	KeepSession bool `json:"keepSession,omitempty"`
 }
 
 // PairResponse is a bearer or peer session, returned once.
@@ -445,6 +449,12 @@ func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
 	}
 	ip := remoteHost(r)
 	c := credOf(r)
+	// Decided here, on the credential this request carries: a page that asked
+	// /api/auth first could be signed in between the two.
+	if req.Kind == pairing.KindBrowser && req.KeepSession && c.method != credNone && c.scope() == nil {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
 	// Through a share's listener only that share's codes redeem, and a
 	// share's session pairing again stays inside its share.
 	share := c.bound

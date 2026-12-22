@@ -611,6 +611,7 @@ and lets agents and scripts drive them.
 usage:
   loupe [flags]              run the server (loupe -h lists its flags)
   loupe <command> [args]     drive a running server
+  loupe setup                check the install and offer to fix what is missing
   loupe mcp                  the same commands as an MCP server on stdio
   loupe pair | sessions      pair a device, list and revoke sessions
   loupe share [target]       share one device through a temporary public link

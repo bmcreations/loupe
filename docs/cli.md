@@ -205,6 +205,44 @@ paired session's token, any other host, and every caller while it runs
 with `-no-auth`. Managed extensions in
 [extensions.md](extensions.md) has what loupe does with one.
 
+## Check an install
+
+`loupe setup` checks what a new install needs, on the Mac loupe runs on, and
+offers to fix what is missing. It is not an MCP tool.
+
+```
+$ loupe setup
+✓ Service       running on http://localhost:18456
+✓ Android       adb and the android CLI found
+✗ iOS           simcap is not installed
+                Restarting loupe ends any open stream.
+                Runs: brew install --HEAD bmcreations/tap/simcap
+                      brew services restart loupe
+                Install it now? [y/N]
+```
+
+| Row | Passes when | Offers |
+|---|---|---|
+| Service | loupe answers at `-url` and takes the token | `brew services start loupe`, when the formula is installed |
+| Android | the server finds `adb` | the server's own install of the android CLI and adb (`POST /api/android/cli`) |
+| iOS | the server runs simcap | simcap from Homebrew, when Xcode is installed, and a restart of loupe's Homebrew service |
+| Claude Code | the loupe plugin is enabled, or `claude mcp add` has a `loupe` entry | the plugin ([mcp.md](mcp.md#setup)) |
+
+Nothing is installed without a yes. Enter means yes for starting the service
+and connecting Claude Code, and no for everything else. When the checks are
+done it opens loupe in the browser, signed in with a one-use code
+([security.md](security.md#pairing-and-sessions)); `loupe sessions` lists that
+session as `loupe setup`. A browser that was already signed in keeps the
+session it had. A server that supports pairing but has no `/pair` page, or one
+whose session store didn't load, gets the token in the URL instead. Running it again skips
+what is already there.
+
+`-check` changes nothing and opens nothing: it lists the rows and the command
+that would fix each one. So does running without a terminal. Both ways it exits
+0 when the service answers and Android or iOS works, and 1 otherwise. Bad
+arguments exit 2, as does a `-url` that is not a loopback address. `-token` is
+the master token, as for `loupe pair`.
+
 ## Share one device
 
 `loupe share` gives a person a browser link to one device on this Mac, and

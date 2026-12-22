@@ -202,6 +202,10 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == "pair" {
 		os.Exit(runPair(os.Args[2:]))
 	}
+	// `loupe setup` checks a new install and offers to fix what is missing.
+	if len(os.Args) > 1 && os.Args[1] == "setup" {
+		os.Exit(runSetup(os.Args[2:]))
+	}
 	// `loupe share` mints a share with the master token and holds a tunnel
 	// open to it until Ctrl-C; the token itself never leaves this process.
 	if len(os.Args) > 1 && os.Args[1] == "share" {
