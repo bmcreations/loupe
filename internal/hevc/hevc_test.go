@@ -29,3 +29,15 @@ func TestCodecStringRejectsAPPS(t *testing.T) {
 		t.Fatal("a PPS read as an SPS")
 	}
 }
+
+func FuzzCodecString(f *testing.F) {
+	f.Add([]byte{0x42})       // an SPS type byte with the rest of the header cut off
+	f.Add([]byte{0x42, 0x01}) // a whole header and no body
+	f.Add([]byte{0x42, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x00, 0xb0, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x99, 0xa0})
+	f.Fuzz(func(t *testing.T, sps []byte) {
+		codec, err := CodecString(sps)
+		if (codec == "") != (err != nil) {
+			t.Fatalf("CodecString(% x) = %q, %v", sps, codec, err)
+		}
+	})
+}
