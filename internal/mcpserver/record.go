@@ -122,8 +122,9 @@ func (c *Client) startRecording(ctx context.Context, target string) (json.RawMes
 }
 
 // recordStart is record_start: it starts a recording and, given a duration,
-// waits that long and stops it. A cancelled call stops it early, so no
-// recording runs on to the 10-minute cap with nobody holding its id.
+// waits that long and stops it. A cancelled call stops it early rather than
+// leave it running to the 10-minute cap with nobody holding its id;
+// startRecording has the one case that can still slip through.
 func (c *Client) recordStart(ctx context.Context, in recordStartIn) *mcp.CallToolResult {
 	var d time.Duration
 	if in.Duration != "" {
