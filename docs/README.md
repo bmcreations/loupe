@@ -22,7 +22,7 @@ The top-level `README.md` says what loupe does. Start with
 | Doc | What's in it |
 | --- | --- |
 | [agent-api.md](agent-api.md) | Every device route under `/api/*`, tap by text and `/api/sequence`, claims and the human hold, the `/api/shares` routes and what a scoped session may call |
-| [cli.md](cli.md) | `loupe <command>`: the MCP tools as shell commands, `loupe share`, and how claims last between them |
+| [cli.md](cli.md) | `loupe <command>`: the MCP tools as shell commands, `loupe setup`, `loupe share`, and how claims last between them |
 | [mcp.md](mcp.md) | `loupe mcp`, its tools, the `share` tool and scoped tokens, and pushing flags into Claude Code over channels |
 | [flags.md](flags.md) | A person flagging a screen or interrupting an agent, and where a flag can be sent |
 | [recording.md](recording.md) | Recording a target's encoder output to MP4 |

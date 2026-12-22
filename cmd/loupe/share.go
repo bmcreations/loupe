@@ -6,7 +6,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -192,7 +191,7 @@ func startShare(ctx context.Context, opts shareOptions) (*runningShare, error) {
 	if err != nil {
 		return nil, err
 	}
-	if h := admin.base.Hostname(); h != "localhost" && (net.ParseIP(h) == nil || !net.ParseIP(h).IsLoopback()) {
+	if !admin.loopback() {
 		return nil, fmt.Errorf("server url %q: share from the Mac the server runs on", opts.Server)
 	}
 	var rows []httpapi.TargetInfo

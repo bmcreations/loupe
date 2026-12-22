@@ -43,15 +43,34 @@ func newAdminClient(rawURL, tokenFlag string) (*adminClient, error) {
 	if err != nil {
 		return nil, err
 	}
+	c, err := newTokenlessClient(rawURL)
+	if err != nil {
+		return nil, err
+	}
+	c.token = tok
+	return c, nil
+}
+
+// newTokenlessClient is newAdminClient before there is a token, for routes
+// that need none: a server that has never run has not written one.
+func newTokenlessClient(rawURL string) (*adminClient, error) {
 	u, err := url.Parse(strings.TrimRight(rawURL, "/"))
 	if err != nil || (u.Scheme != "https" && u.Scheme != "http") {
 		return nil, fmt.Errorf("server url %q: want https:// or http://", rawURL)
 	}
+	c := &adminClient{base: u}
 	tr := http.DefaultTransport.(*http.Transport).Clone()
-	if h := u.Hostname(); h == "localhost" || (net.ParseIP(h) != nil && net.ParseIP(h).IsLoopback()) {
+	if c.loopback() {
 		tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
 	}
-	return &adminClient{base: u, token: tok, http: &http.Client{Transport: tr, Timeout: 15 * time.Second}}, nil
+	c.http = &http.Client{Transport: tr, Timeout: 15 * time.Second}
+	return c, nil
+}
+
+// loopback reports whether the client's server is on this machine.
+func (c *adminClient) loopback() bool {
+	h := c.base.Hostname()
+	return h == "localhost" || (net.ParseIP(h) != nil && net.ParseIP(h).IsLoopback())
 }
 
 // do sends a request and decodes a 2xx JSON answer into out, which may be
@@ -110,7 +129,9 @@ func (c *adminClient) exchange(ctx context.Context, method, path string, body an
 		req.Header.Set("Content-Type", "application/json")
 	}
 	// /api/pair takes no credential; sending one anyway is harmless.
-	req.Header.Set("Authorization", "Bearer "+c.token)
+	if c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
+	}
 	resp, err := c.http.Do(req)
 	if err != nil {
 		if mcpserver.PlainHTTPAnswered(&base, err) {
