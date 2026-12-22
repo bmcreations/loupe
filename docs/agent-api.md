@@ -1968,10 +1968,18 @@ each other as peers settle without looping.
 ### `GET /api/handoff?target=<id>&target=<id>`
 
 Returns `{"url"}`: the web client's link for up to four targets, the first one
-focused, on the certificate's host and with the token. The Mac app's Continue
-in Browser opens it, copies it or shows it as a QR code. A server with no
-address another device can open (no TLS certificate) answers 404, and a fifth
-target is 400.
+focused, on the certificate's host. The Mac app's Continue in Browser opens it,
+copies it or shows it as a QR code. What the link carries depends on the caller:
+
+| Caller | Link |
+| --- | --- |
+| The master token | `/?target=…&token=…`, with the token |
+| A session paired with `canPair` | `/pair?target=…#code=…`, with a one-use code good until `expiresAt`, which is also in the answer. The browser's session can't pair devices, and revoking the caller's session ends it too |
+| Any other session | `/?target=…`, with no credential. The browser has to be signed in already |
+
+Each call from a `canPair` session mints a code, so ask when the link is needed.
+A server with no address another device can open (no TLS certificate) answers
+404, and a fifth target is 400.
 
 ### `GET /api/lan`
 

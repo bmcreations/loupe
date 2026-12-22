@@ -1,8 +1,12 @@
 package httpapi
 
 import (
+	"errors"
 	"net/http"
 	"net/url"
+	"time"
+
+	"github.com/bmcreations/loupe/internal/pairing"
 )
 
 // maxHandoffTargets matches the web client's pane grid.
@@ -11,6 +15,8 @@ const maxHandoffTargets = 4
 // HandoffResponse is GET /api/handoff's body.
 type HandoffResponse struct {
 	URL string `json:"url"`
+	// ExpiresAt is when the one-use code in URL ends, if it carries one.
+	ExpiresAt *time.Time `json:"expiresAt,omitempty"`
 }
 
 // SetHandoffURL sets the link another device can open: the startup banner's
@@ -21,8 +27,12 @@ func (s *Server) SetHandoffURL(u string) { s.handoffURL = u }
 // handleHandoff answers with the web client's link for the given targets,
 // so a native viewer can pass what it shows to a browser elsewhere: the
 // first target is the focused pane, as in the web's own URL (panes.js).
-// The link carries the token, which is fine: only a caller that already
-// holds it gets this far.
+//
+// The link signs its browser in with no more than the caller holds. The
+// master token gets it back in the link. A session never sees that token,
+// which would outlive its revocation: one that may pair devices gets a /pair
+// link with a one-use code, whose session ends with the caller's, and any
+// other gets a link that signs nobody in.
 func (s *Server) handleHandoff(w http.ResponseWriter, r *http.Request) {
 	if s.handoffURL == "" {
 		writeJSON(w, http.StatusNotFound, ErrorResponse{Error: "this server has no address another device can open"})
@@ -47,6 +57,26 @@ func (s *Server) handleHandoff(w http.ResponseWriter, r *http.Request) {
 		seen[t] = true
 		q.Add("target", t)
 	}
+	var resp HandoffResponse
+	if c := credOf(r); c.method != credMaster {
+		q.Del("token")
+		if c.canPair() && s.pairing != nil {
+			code, raw, err := s.pairing.Mint(pairing.MintRequest{Target: q["target"], Label: "Handoff", Parent: c.parent()})
+			if errors.Is(err, pairing.ErrParentGone) {
+				writeJSON(w, http.StatusForbidden, ErrorResponse{Error: err.Error()})
+				return
+			}
+			if err != nil {
+				writeJSON(w, http.StatusInternalServerError, ErrorResponse{Error: "saving the code: " + err.Error()})
+				return
+			}
+			s.trace.Record(map[string]any{"kind": "pairing", "op": "mint", "id": code.ID, "parent": code.Parent, "canPair": false, "targets": code.Target})
+			u.Path, u.Fragment = PairPagePath, "code="+raw
+			resp.ExpiresAt = &code.ExpiresAt
+		}
+	}
 	u.RawQuery = q.Encode()
-	writeJSON(w, http.StatusOK, HandoffResponse{URL: u.String()})
+	resp.URL = u.String()
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, resp)
 }
