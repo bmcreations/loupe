@@ -187,6 +187,21 @@ func (s *Server) handleFiles(w http.ResponseWriter, r *http.Request) {
 	} else {
 		n, err = io.Copy(lw, f.Body)
 	}
+	if err == nil && f.Dir {
+		// CopySafeTar stops at the tar's end marker, short of the stream's
+		// EOF. Close reports the command's exit only for a stream read to
+		// its end, so read on.
+		_, err = io.Copy(io.Discard, f.Body)
+	}
+	// A stream that ended whole can still have come from a command that
+	// failed, or from one the request's end killed, which a tar cut at a
+	// block boundary reads as a normal end.
+	if cerr := f.Body.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = ctx.Err()
+	}
 	if err == nil {
 		// An empty file writes nothing, so its headers go out here.
 		lw.begin()
