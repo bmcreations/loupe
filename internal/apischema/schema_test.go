@@ -488,6 +488,7 @@ var routeExemptions = map[string]string{
 	"/api/record/":        "an id-addressed subtree: an MP4, a JPEG, metadata or 204",
 	"/api/log":            "accepts client telemetry; writes no body worth pinning",
 	"/api/stats":          "internal polling endpoint, not a documented client integration point",
+	"/pair":               "an HTML page, not JSON",
 	"/healthz":            "a supervisor poll target (OKResponse's shape is still covered as a shared body), not a documented client integration point",
 	"/ws":                 "a WebSocket upgrade, not a JSON response",
 	"/wt":                 "a WebTransport upgrade, not a JSON response",

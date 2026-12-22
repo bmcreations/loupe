@@ -510,20 +510,46 @@ func (s *setup) claude() {
 	}
 }
 
-// browser opens loupe signed in, the way the quick start does.
-func (s *setup) browser() {
+// signInURL is a page that opens loupe signed in: /pair with a one-use code,
+// so the master token stays out of the URL and off the opener's command line.
+// The session may mint codes, as the master token it stands in for can.
+func (s *setup) signInURL() string {
 	page := *s.c.base
-	page.Path = "/"
-	if s.c.token != "" {
-		page.RawQuery = url.Values{"token": {s.c.token}}.Encode()
+	if s.c.token == "" {
+		page.Path = "/"
+		return page.String()
 	}
+	var code httpapi.PairingResponse
+	if s.hasPairPage() && s.c.do(http.MethodPost, "/api/pairings",
+		httpapi.PairingRequest{Label: "loupe setup", CanPair: true}, &code) == nil {
+		page.Path, page.Fragment = httpapi.PairPagePath, "code="+code.Code
+		return page.String()
+	}
+	// A server from before /pair, or one whose session store did not load,
+	// takes only the token.
+	page.Path, page.RawQuery = "/", url.Values{"token": {s.c.token}}.Encode()
+	return page.String()
+}
+
+// hasPairPage asks without the token: an older server answers 401 to that,
+// and could answer 404 or its own page to the token.
+func (s *setup) hasPairPage() bool {
+	tok := s.c.token
+	s.c.token = ""
+	defer func() { s.c.token = tok }()
+	status, _, err := s.c.exchange(context.Background(), http.MethodGet, httpapi.PairPagePath, nil)
+	return err == nil && status == http.StatusOK
+}
+
+// browser opens loupe signed in.
+func (s *setup) browser() {
 	opener := "xdg-open"
 	if s.goos == "darwin" {
 		opener = "open"
 	}
 	fmt.Fprintln(s.out, "Opening loupe in your browser.")
-	if _, err := s.output(opener, page.String()); err != nil {
-		// Never print page: it holds the token.
+	if _, err := s.output(opener, s.signInURL()); err != nil {
+		// Never print the URL: it signs in whoever opens it.
 		fmt.Fprintf(s.out, "Could not open it. Open %s yourself; it asks for the token.\n", s.c.base)
 	}
 }

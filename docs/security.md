@@ -124,8 +124,8 @@ the server.
   tampers with the `run-as` shell itself, through ptrace or
   `/proc/<pid>/mem`, is not defended against.
 - **A paired browser cannot open `/wt` yet.** The web client still builds
-  the WebTransport URL from the master token cookie. Pairing currently
-  serves native clients, bearer tokens and peer servers.
+  the WebTransport URL from the master token cookie, so a browser signed in
+  by a code streams over WebSocket.
 
 Run it over TLS on a network you control. A tailnet works well: the
 supervisor issues its certificate with `tailscale cert`. See
@@ -169,6 +169,12 @@ can be signed out without re-keying every other. The master token, the
   spaces and case in the code are ignored. An unknown, expired, spent or
   orphaned code is the same 401. Failures are limited to 5 a minute per
   remote address, 429 past that. A `browser` exchange runs the Origin check.
+- `GET /pair?target=<id>#code=<code>` is a page that redeems a `browser`
+  code and opens loupe on the targets, if any. It takes no credential and
+  holds nothing secret. The code stays in the fragment, which browsers don't
+  send, and the page clears it. A browser that is already signed in with more
+  than a share's session keeps that session and leaves the code to expire, so
+  a link can't move it onto someone else's. `loupe setup` opens this page.
 - `GET /api/auth` answers any caller with `{"method":
   "master"|"session"|"none", "session", "pairing", "canPair"}`, plus
   `"scope": {"target", "perm", "notAfter", "share"}` when the caller's

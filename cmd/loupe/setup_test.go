@@ -24,6 +24,7 @@ type setupRig struct {
 	posted  int
 	options string // GET /api/devices/options
 	auth    string // the last Authorization header
+	noPair  bool   // a server from before /pair
 	path    map[string]bool
 	prints  map[string]string // a missing command fails
 	onRun   func(cmd string) error
@@ -99,6 +100,12 @@ func (r *setupRig) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	switch req.URL.Path {
 	case "/api/auth":
 		io.WriteString(w, `{"method":"none","pairing":true,"canPair":false}`)
+	case "/pair":
+		if r.noPair {
+			w.WriteHeader(http.StatusUnauthorized)
+		}
+	case "/api/pairings":
+		io.WriteString(w, `{"code":"K7QM-4XHT"}`)
 	case "/api/targets":
 		if r.auth != "Bearer tok" {
 			w.WriteHeader(http.StatusUnauthorized)
@@ -133,7 +140,7 @@ func (r *setupRig) want(t *testing.T, code, wantCode int, ran []string, lines ..
 			t.Errorf("output lacks %q", l)
 		}
 	}
-	if strings.Contains(r.out.String(), "tok\n") || strings.Contains(r.out.String(), "token=") {
+	if strings.Contains(r.out.String(), "tok\n") || strings.Contains(r.out.String(), "token=") || strings.Contains(r.out.String(), "code=") {
 		t.Error("output holds the token")
 	}
 	if t.Failed() {
@@ -143,8 +150,19 @@ func (r *setupRig) want(t *testing.T, code, wantCode int, ran []string, lines ..
 
 func TestSetupAllThereOnlyOpensTheBrowser(t *testing.T) {
 	r := newSetupRig(t, "\n")
-	r.want(t, r.s.all(), 0, []string{"open " + r.s.c.base.String() + "/?token=tok"},
+	r.want(t, r.s.all(), 0, []string{"open " + r.s.c.base.String() + "/pair#code=K7QM-4XHT"},
 		"✓ Service", "✓ Android", "✓ iOS", "✓ Claude Code")
+}
+
+func TestSetupOpensAnOlderServerWithTheToken(t *testing.T) {
+	r := newSetupRig(t, "\n")
+	r.noPair = true
+	r.s.c.token = "tok"
+	r.s.browser()
+	r.want(t, 0, 0, []string{"open " + r.s.c.base.String() + "/?token=tok"})
+	if r.s.c.token != "tok" {
+		t.Error("the token was not put back")
+	}
 }
 
 // Without a terminal nothing is installed, posted, connected or opened.
@@ -186,7 +204,7 @@ func TestSetupInstallsWhatIsMissing(t *testing.T) {
 	r.want(t, code, 0, []string{
 		"brew install --HEAD bmcreations/tap/simcap", "brew services restart loupe",
 		"claude plugin marketplace add bmcreations/loupe", "claude plugin install loupe@loupe",
-		"open " + r.s.c.base.String() + "/?token=tok",
+		"open " + r.s.c.base.String() + "/pair#code=K7QM-4XHT",
 	}, "adb and the android CLI installed", "✓ iOS", "connected. Start a new session")
 }
 
@@ -202,7 +220,7 @@ func TestSetupDefaultAnswers(t *testing.T) {
 	}
 	r.want(t, code, 1, []string{
 		"claude plugin marketplace add bmcreations/loupe", "claude plugin install loupe@loupe",
-		"open " + r.s.c.base.String() + "/?token=tok",
+		"open " + r.s.c.base.String() + "/pair#code=K7QM-4XHT",
 	})
 }
 
