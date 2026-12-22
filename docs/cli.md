@@ -164,7 +164,7 @@ loupe record frames "$id" --from 2s --to 4s --fps 5 -o sheet.jpg
 
 To record for a fixed time in one command, pass `--duration`. It waits that
 long (at most 10m), stops, and prints what `record stop` prints; `--path`
-saves the MP4 too. Ctrl-C during the wait stops the recording.
+saves the MP4 too. Ctrl-C stops the recording.
 
 ```sh
 loupe record start avd:Pixel_10 --duration 10s --path ./out

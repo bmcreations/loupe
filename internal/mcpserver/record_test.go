@@ -359,33 +359,88 @@ func TestRecordStartRefusesBadDurationBeforeStarting(t *testing.T) {
 	}
 }
 
-// A call cancelled during the wait still stops the recording, so Ctrl-C on
-// `loupe record start --duration` leaves nothing running.
-func TestRecordStartCancelledDuringWaitStops(t *testing.T) {
-	started := make(chan struct{})
-	stopped := make(chan struct{})
+// A call cancelled while its start is still being answered, or during the
+// wait after it, stops the recording, so Ctrl-C on `loupe record start`
+// leaves nothing running that nobody holds the id of.
+func TestRecordStartCancelledStops(t *testing.T) {
+	for _, tc := range []struct {
+		name, duration string
+		inFlight       bool
+	}{
+		{"in flight", "", true},
+		{"in flight with a duration", "5m", true},
+		{"during the wait", "5m", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			stopped := make(chan struct{})
+			fake := &fakeLoupe{handle: func(w http.ResponseWriter, r *http.Request) bool {
+				switch r.URL.Path {
+				case "/api/record":
+					if tc.inFlight {
+						cancel()
+						// Long enough for the cancel to reach the tool first.
+						select {
+						case <-r.Context().Done():
+						case <-time.After(100 * time.Millisecond):
+						}
+					}
+					w.WriteHeader(http.StatusCreated)
+					io.WriteString(w, `{"id":"r1"}`)
+					if !tc.inFlight {
+						time.AfterFunc(100*time.Millisecond, cancel)
+					}
+				case "/api/record/r1/stop":
+					io.WriteString(w, `{"id":"r1","reason":"stopped"}`)
+					close(stopped)
+				default:
+					return false
+				}
+				return true
+			}}
+			cs, stop := connect(t, fake)
+			defer stop()
+			args := map[string]any{"target": "avd:P"}
+			if tc.duration != "" {
+				args["duration"] = tc.duration
+			}
+			cs.CallTool(ctx, &mcp.CallToolParams{Name: "record_start", Arguments: args})
+			select {
+			case <-stopped:
+			case <-time.After(5 * time.Second):
+				t.Fatalf("not stopped; requests %v", fake.requests())
+			}
+		})
+	}
+}
+
+// A start the server is slow to answer, as one booting an emulator is, is
+// given up on after recordStartGrace rather than holding a cancelled call.
+func TestRecordStartCancelledGivesUpOnASlowStart(t *testing.T) {
+	defer func(d time.Duration) { recordStartGrace = d }(recordStartGrace)
+	recordStartGrace = 50 * time.Millisecond
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	gone := make(chan struct{})
 	fake := &fakeLoupe{handle: func(w http.ResponseWriter, r *http.Request) bool {
-		switch r.URL.Path {
-		case "/api/record":
-			w.WriteHeader(http.StatusCreated)
-			io.WriteString(w, `{"id":"r1"}`)
-			close(started)
-		case "/api/record/r1/stop":
-			io.WriteString(w, `{"id":"r1","reason":"stopped"}`)
-			close(stopped)
-		default:
+		if r.URL.Path != "/api/record" {
 			return false
+		}
+		cancel()
+		select {
+		case <-r.Context().Done():
+			close(gone)
+		case <-time.After(5 * time.Second):
 		}
 		return true
 	}}
 	cs, stop := connect(t, fake)
 	defer stop()
-	ctx, cancel := context.WithCancel(context.Background())
-	go func() { <-started; cancel() }()
-	cs.CallTool(ctx, &mcp.CallToolParams{Name: "record_start", Arguments: map[string]any{"target": "avd:P", "duration": "5m"}})
+	cs.CallTool(ctx, &mcp.CallToolParams{Name: "record_start", Arguments: map[string]any{"target": "avd:P"}})
 	select {
-	case <-stopped:
+	case <-gone:
 	case <-time.After(5 * time.Second):
-		t.Fatalf("not stopped; requests %v", fake.requests())
+		t.Fatal("the start request outlived its cancelled call")
 	}
 }

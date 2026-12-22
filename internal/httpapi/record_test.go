@@ -466,3 +466,18 @@ func TestRecordTraceRecordsStartAndEnd(t *testing.T) {
 		t.Errorf("end record = %v", end)
 	}
 }
+
+// A caller gone before its start is answered never learns the id, so the
+// recording is stopped rather than left to run to the cap and refuse the
+// next start.
+func TestRecordStartWhoseCallerLeftIsStopped(t *testing.T) {
+	s, _, st := newRecordServer(t, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	r := httptest.NewRequest(http.MethodPost, "/api/record?target=rec", nil).WithContext(ctx)
+	s.handleRecord(httptest.NewRecorder(), r)
+	if m, busy := st.ActiveFor("rec"); busy {
+		t.Fatalf("still recording as %s", m.ID)
+	}
+	startRecording(t, s)
+}
