@@ -65,6 +65,9 @@ func CodecString(sps []byte) (string, error) {
 	if Type(sps) != NalSPS {
 		return "", fmt.Errorf("hevc: not an SPS (type %d)", Type(sps))
 	}
+	if len(sps) < 2 {
+		return "", fmt.Errorf("hevc: SPS too short (%d bytes)", len(sps))
+	}
 	// After the 2-byte NAL header: one byte of vps id, max sub layers and
 	// temporal nesting, then the general profile_tier_level's 12 bytes.
 	b := unescape(sps[2:])
