@@ -658,48 +658,26 @@ var iosButtons = []string{"appSwitcher", "home", "lock"}
 // Buttons implements target.ButtonPresser.
 func (t *IOSTarget) Buttons() []string { return iosButtons }
 
-// appSwitcherHold is how long the finger rests mid-screen before it lifts, in
-// milliseconds. iOS opens the switcher on a swipe up that pauses; lifting at
-// once is the home gesture instead.
-const appSwitcherHold = 600
+// appSwitcherGapMs is the pause between the two Home button presses that open
+// the iOS App Switcher, matching simcap's local simulator handler.
+const appSwitcherGapMs = 150
 
-// appSwitcherActions is the swipe-up-and-hold gesture for a screen pw x ph
-// points, as touch actions: from the bottom edge to 40% of the way up, then
-// a wait before lifting. The SDK has no switcher button (its buttons are
-// home, lock, side, applePay, softwareKeyboard and the volume keys), and a
-// simulator without a home button has no double-press either.
-func appSwitcherActions(pw, ph float64) []map[string]any {
-	x := round2(pw / 2)
-	y0 := round2(ph - 4)
-	y1 := round2(ph * 0.6)
-	acts := []map[string]any{{"type": "touchDown", "x": x, "y": y0}}
-	for i := 1; i <= swipeSteps; i++ {
-		f := float64(i) / swipeSteps
-		acts = append(acts,
-			map[string]any{"type": "wait", "durationMs": 40},
-			map[string]any{"type": "touchMove", "x": x, "y": round2(y0 + (y1-y0)*f)})
-	}
-	return append(acts,
-		map[string]any{"type": "wait", "durationMs": appSwitcherHold},
-		map[string]any{"type": "touchUp", "x": x, "y": y1})
-}
-
-// PressButton implements target.ButtonPresser: home and lock are the
-// hardware buttons, pressed and released; appSwitcher is a gesture.
+// PressButton implements target.ButtonPresser: home and lock are single
+// hardware button presses; appSwitcher presses home twice 150ms apart, which
+// opens the switcher on Face ID simulators without needing screen dimensions.
 func (t *IOSTarget) PressButton(ctx context.Context, name string) error {
 	var acts []map[string]any
 	switch name {
 	case "home", "lock":
 		acts = []map[string]any{{"type": "buttonDown", "button": name}, {"type": "buttonUp", "button": name}}
 	case "appSwitcher":
-		t.ensureNative(ctx)
-		t.mu.Lock()
-		pw, ph, ok := t.pointsLocked()
-		t.mu.Unlock()
-		if !ok {
-			return errors.New("limrun: iOS screen size not known yet")
+		acts = []map[string]any{
+			{"type": "buttonDown", "button": "home"},
+			{"type": "buttonUp", "button": "home"},
+			{"type": "wait", "durationMs": appSwitcherGapMs},
+			{"type": "buttonDown", "button": "home"},
+			{"type": "buttonUp", "button": "home"},
 		}
-		acts = appSwitcherActions(pw, ph)
 	default:
 		return fmt.Errorf("%w %q; want %s", target.ErrUnknownButton, name, strings.Join(iosButtons, ", "))
 	}

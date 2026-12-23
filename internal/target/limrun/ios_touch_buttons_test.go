@@ -98,13 +98,12 @@ func TestIOSTargetPressButtonWireShape(t *testing.T) {
 	}
 }
 
-// The SDK has no switcher button, so appSwitcher is a swipe up from the
-// bottom edge that rests mid-screen before lifting.
-func TestIOSTargetAppSwitcherIsSwipeUpAndHold(t *testing.T) {
+// appSwitcher presses the Home button twice 150ms apart, matching simcap on
+// local iOS simulators (and requiring no prior screen-size lookup).
+func TestIOSTargetAppSwitcherDoublePressesHome(t *testing.T) {
 	conn := newMockIOSConn()
 	conn.replyFn = sdkReplier(nil)
 	tgt := newTestIOSTarget(func(context.Context, string, string) (IOSConn, error) { return conn, nil })
-	tgt.ptWidth, tgt.ptHeight = 393, 852
 	if err := tgt.PressButton(context.Background(), "appSwitcher"); err != nil {
 		t.Fatal(err)
 	}
@@ -118,35 +117,15 @@ func TestIOSTargetAppSwitcherIsSwipeUpAndHold(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if len(acts) < 4 {
-		t.Fatalf("actions = %v", acts)
+	want := []map[string]any{
+		{"type": "buttonDown", "button": "home"},
+		{"type": "buttonUp", "button": "home"},
+		{"type": "wait", "durationMs": float64(appSwitcherGapMs)},
+		{"type": "buttonDown", "button": "home"},
+		{"type": "buttonUp", "button": "home"},
 	}
-	first, last := acts[0], acts[len(acts)-1]
-	if first["type"] != "touchDown" || first["x"] != 196.5 || first["y"] != 848.0 {
-		t.Fatalf("first = %v, want touchDown at the bottom edge, mid-width", first)
-	}
-	if last["type"] != "touchUp" || last["x"] != 196.5 || last["y"] != 511.2 {
-		t.Fatalf("last = %v, want touchUp at 60%% of the height", last)
-	}
-	if prev := acts[len(acts)-2]; prev["type"] != "wait" || prev["durationMs"] != float64(appSwitcherHold) {
-		t.Fatalf("before the lift = %v, want a %dms wait", prev, appSwitcherHold)
-	}
-	for _, a := range acts[1 : len(acts)-2] {
-		if a["type"] != "touchMove" && a["type"] != "wait" {
-			t.Fatalf("mid-gesture action %v, want touchMove or wait", a)
-		}
-	}
-}
-
-func TestIOSTargetAppSwitcherNeedsScreenSize(t *testing.T) {
-	conn := newMockIOSConn()
-	tgt := newTestIOSTarget(func(context.Context, string, string) (IOSConn, error) { return conn, nil })
-	err := tgt.PressButton(context.Background(), "appSwitcher")
-	if err == nil || errors.Is(err, target.ErrUnknownButton) {
-		t.Fatalf("err = %v, want a screen-size error", err)
-	}
-	if n := len(conn.writtenJSON(t)); n != 0 {
-		t.Fatalf("%d frames written with no known screen size", n)
+	if !reflect.DeepEqual(acts, want) {
+		t.Fatalf("actions = %v, want %v", acts, want)
 	}
 }
 
