@@ -113,7 +113,7 @@ func TestAndroidLeaseLifecycle(t *testing.T) {
 	t.Setenv(EnvAPIKey, testAPIKey)
 	cli := newFakeCLI(t, func(_ context.Context, _ string, _ []string, args ...string) ([]byte, []byte, error) {
 		switch strings.Join(args, " ") {
-		case "acquire --platform android --json --device pixel_10 --api-level 37":
+		case "acquire --platform android --json --timeout 185 --device pixel_10 --api-level 37":
 			return []byte(androidLease), nil, nil
 		case "release --lease lease-a --json":
 			return []byte("{}"), nil, nil
@@ -193,7 +193,7 @@ func TestAndroidFailedStartsRelease(t *testing.T) {
 				switch strings.Join(args, " ") {
 				case "status --json":
 					return []byte(androidStatus), nil, nil
-				case "acquire --platform android --json":
+				case "acquire --platform android --json --timeout 185":
 					return []byte(tc.reply), nil, nil
 				case "release --lease lease-a --json":
 					return nil, nil, nil
@@ -220,6 +220,9 @@ func TestAndroidFailedStartsRelease(t *testing.T) {
 			s, _ := sessionByKey(p, resp.Key)
 			if s.State != cloud.StateFailed || cli.count(isRelease) != 1 || disconnected.Load() != tc.wait {
 				t.Fatalf("session %+v; calls %v", s, cli.snapshot())
+			}
+			if tc.wait && !strings.Contains(s.Error, "state=offline") {
+				t.Fatalf("expected ADB state in timeout/cancel error, got %q", s.Error)
 			}
 		})
 	}
@@ -268,5 +271,20 @@ func TestRecoverStartingAndroidLease(t *testing.T) {
 	}
 	if _, ok := sessionByKey(p, row.Key); ok || disconnected.Load() != 1 || e.releases.Load() != 1 {
 		t.Fatalf("retry left lease=%t, disconnects=%d releases=%d", ok, disconnected.Load(), e.releases.Load())
+	}
+}
+
+func TestAndroidArgsTimeoutFitsAcquireBudget(t *testing.T) {
+	args := androidArgs(cloud.StartRequest{Platform: "android", Model: "pixel_10", OSVersion: "37"})
+	idx := slices.Index(args, "--timeout")
+	if idx < 0 || idx+1 >= len(args) {
+		t.Fatalf("missing --timeout in %v", args)
+	}
+	want := int((acquireTimeout - androidADBWait - 10*time.Second) / time.Second)
+	if args[idx+1] != "185" || want != 185 {
+		t.Fatalf("timeout = %q, want %d (args=%v)", args[idx+1], want, args)
+	}
+	if time.Duration(want)*time.Second+androidADBWait >= acquireTimeout {
+		t.Fatalf("CLI timeout (%ds) + ADB wait (%s) must be < acquireTimeout (%s)", want, androidADBWait, acquireTimeout)
 	}
 }

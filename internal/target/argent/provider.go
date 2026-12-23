@@ -1209,6 +1209,8 @@ func (p *Provider) tick(ctx context.Context) {
 		switch it.State {
 		case cloud.StateStopping:
 			if !p.stopping[it.Key] && it.Lease.LeaseID != "" && !now.Before(p.relAt[it.Key]) {
+				p.stopping[it.Key] = true
+				p.releasing.Add(1)
 				toRelease = append(toRelease, it.Key)
 			}
 		case cloud.StateActive:
@@ -1217,7 +1219,11 @@ func (p *Provider) tick(ctx context.Context) {
 				it.State = cloud.StateStopping
 				it.Reason = "expired"
 				_ = p.saveLocked()
-				toRelease = append(toRelease, it.Key)
+				if !p.stopping[it.Key] {
+					p.stopping[it.Key] = true
+					p.releasing.Add(1)
+					toRelease = append(toRelease, it.Key)
+				}
 			} else if due && it.principal != "" && now.Sub(it.ActiveAt) >= reconcileGrace {
 				candidates = append(candidates, *it)
 			}
@@ -1237,7 +1243,10 @@ func (p *Provider) tick(ctx context.Context) {
 	p.mu.Unlock()
 
 	for _, key := range toRelease {
-		go p.releaseItem(ctx, key)
+		go func(k string) {
+			defer p.releasing.Done()
+			_ = p.releaseClaimed(ctx, k)
+		}(key)
 	}
 	if keepalive {
 		go p.pingDaemon(ctx)

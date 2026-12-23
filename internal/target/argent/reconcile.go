@@ -66,7 +66,9 @@ func (p *Provider) reconcile(ctx context.Context, candidates []leaseItem) {
 		p.removeLocked(it.Key)
 		_ = p.saveLocked()
 		p.mu.Unlock()
-		p.detach(ctx, old.Platform, old.Target, tgt)
+		dctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		p.detach(dctx, old.Platform, old.Target, tgt)
+		cancel()
 		p.record(map[string]any{"op": "terminated", "key": old.Key, "leaseId": old.Lease.LeaseID, "reason": "terminated"})
 	}
 }

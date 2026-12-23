@@ -46,8 +46,15 @@ func resolveAndroid(req *cloud.StartRequest) error {
 	return nil
 }
 
+const androidADBWait = 45 * time.Second
+
+// androidArgs are the arguments for an Android lease. The CLI's own wait is
+// kept shorter than acquireTimeout minus androidADBWait so a slow acquire
+// finishes cleanly inside the CLI instead of being killed before it returns a
+// lease ID, while leaving room for the subsequent ADB presence wait.
 func androidArgs(req cloud.StartRequest) []string {
-	args := []string{"acquire", "--platform", "android", "--json"}
+	secs := int((acquireTimeout - androidADBWait - 10*time.Second) / time.Second)
+	args := []string{"acquire", "--platform", "android", "--json", "--timeout", strconv.Itoa(secs)}
 	if req.Model != "" {
 		args = append(args, "--device", req.Model)
 	}
@@ -99,14 +106,21 @@ func parseAndroidAcquire(raw []byte) (Lease, string, error) {
 
 // The CLI connects the tunnel itself. Only the ADB tracker registers a target.
 func (p *Provider) finishAndroid(ctx context.Context, key string, lease Lease, serial string) {
-	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, androidADBWait)
 	defer cancel()
 	t := time.NewTicker(250 * time.Millisecond)
 	defer t.Stop()
-	for p.presence(serial) != "device" {
+	for {
+		state := p.presence(serial)
+		if state == "device" {
+			break
+		}
 		select {
 		case <-ctx.Done():
-			p.releaseFailedStart(key, lease, "waiting for Argent ADB device: "+ctx.Err().Error())
+			if state == "" {
+				state = "absent"
+			}
+			p.releaseFailedStart(key, lease, fmt.Sprintf("waiting for Argent ADB device (state=%s): %v", state, ctx.Err()))
 			return
 		case <-t.C:
 		}
