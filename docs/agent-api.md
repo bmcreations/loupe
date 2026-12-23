@@ -533,7 +533,16 @@ Runs 1 to 50 `/api/input` bodies in order:
 One round trip replaces one model turn per step, and the cursor moves from step
 to step without a pause. Each step is validated, arbitrated, logged and traced
 as if sent alone, so a person who takes the device back stops the sequence at
-the next step. A coordinate `tap` or `swipe` is preceded by a `move`.
+the next action step. A coordinate `tap` or `swipe` is preceded by a `move`.
+
+A hold is checked once per step, just before the step acts. It does not
+interrupt a step already running, and it never undoes earlier ones: the steps
+before the refused one stay done, the refused step and the ones after it do
+not reach the device, and the response is that step's 409 `humanHeld` with
+`retryAfterMs`, `"failed"` set to its index and `steps` ending at it. The
+sequence is not queued or resumed; once the hold lapses, send the rest as a
+new sequence, starting from the failed step after reading the screen again.
+`wait` steps and a match's lookup only read, so a hold never refuses them.
 
 If every step answers 200, the response is `{"ok":true,"steps":[...]}`. The first
 step that answers anything else stops the rest. The response then carries that
