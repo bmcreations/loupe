@@ -17,6 +17,8 @@ func init() {
 			StatePath:  filepath.Join(d.Dir, "cloud-argent.json"),
 			Register:   d.Register,
 			Unregister: d.Unregister,
+			Presence:   d.Presence,
+			ADBBin:     d.ADBBin,
 			Trace:      d.Trace,
 		})
 		// A provider that came back with a warning still runs; the caller

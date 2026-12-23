@@ -1,13 +1,6 @@
-// Package argent implements the Camp 2 custom cloud device provider for
-// Software Mansion's Argent Cloud, driven through its `argent-cloud` CLI
-// (also installed as `sim-remote`). It exposes a leased remote iOS simulator
-// as a loupe target with screenshots, taps, swipes and simctl actions.
-//
-// An Argent target is control-only. The CLI streams video over MoQ, which loupe
-// has no client for, so Open answers ErrControlOnly and ControlOnly reports it.
-// It also has no text or key input and no accessibility dump: those surfaces
-// answer with a clear error instead of a guessed command. See docs in the repo for the contract
-// this package was written against (argent-cloud 1.8.0 --help).
+// Package argent drives Argent Cloud through argent-cloud (formerly sim-remote).
+// Android emulators use loupe's ADB video and input pipeline. iOS simulators
+// use a control-only Target because loupe cannot play the CLI's MoQ stream.
 package argent
 
 import (

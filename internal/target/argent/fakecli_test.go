@@ -298,19 +298,22 @@ func validateArgv(args []string) error {
 		if len(rest) != 0 {
 			return errors.New("unexpected argument after --version")
 		}
-	case "status":
+	case "status", "configs":
 		_, _, err := parseArgs(rest, argSpec{flags: map[string]bool{"--json": false}})
 		return err
 	case "login":
 		_, _, err := parseArgs(rest, argSpec{flags: map[string]bool{"--api-key": false}, maxPos: 1})
 		return err
 	case "acquire":
-		_, v, err := parseArgs(rest, argSpec{flags: map[string]bool{"--platform": true, "--timeout": true, "--no-wait": false, "--json": false}})
+		_, v, err := parseArgs(rest, argSpec{flags: map[string]bool{"--platform": true, "--device": true, "--api-level": true, "--timeout": true, "--no-wait": false, "--json": false}})
 		if err != nil {
 			return err
 		}
 		if p, ok := v["--platform"]; ok && p != "ios" && p != "android" {
 			return fmt.Errorf("invalid value '%s' for '--platform'", p)
+		}
+		if (v["--device"] != "" || v["--api-level"] != "") && v["--platform"] != "android" {
+			return errors.New("Android selector on iOS")
 		}
 		if s, ok := v["--timeout"]; ok {
 			if _, err := strconv.Atoi(s); err != nil {
@@ -491,6 +494,7 @@ func TestFakeCLIRejectsOldGrammar(t *testing.T) {
 		{"cloud", "simctl", "list", "devices", "available", "-j"},
 		{"auth", "status"},
 		{"acquire", "--platform", "ios", "--model", "iPhone 16"},
+		{"acquire", "--platform", "ios", "--device", "pixel_10"},
 		{"acquire", "--os-version", "18.2"},
 		{"acquire", "--udid", testUDID},
 		{"acquire", "--scope", "team"},
@@ -515,7 +519,9 @@ func TestFakeCLIRejectsOldGrammar(t *testing.T) {
 		{"status", "--json"},
 		{"login", "--api-key"},
 		acquireArgs(),
-		{"release", "--lease", "lease-1"},
+		{"configs", "--json"},
+		{"acquire", "--platform", "android", "--json", "--device", "pixel_10", "--api-level", "37"},
+		{"release", "--lease", "lease-1", "--json"},
 		{"keepalive"},
 		{"list", "--json"},
 		{"input", "tap", testUDID, "0.50000", "0.25000"},

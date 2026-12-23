@@ -18,14 +18,16 @@ import (
 	"github.com/bmcreations/loupe/internal/target"
 )
 
-// Lease describes one acquired Argent Cloud lease: an iOS machine and the
-// simulator on it that loupe drives.
+// Lease describes an Android emulator or a simulator on a leased iOS machine.
 type Lease struct {
-	LeaseID   string    `json:"leaseId"`
-	UDID      string    `json:"udid,omitempty"`
-	Model     string    `json:"model,omitempty"`
-	OSVersion string    `json:"osVersion,omitempty"`
-	ExpiresAt time.Time `json:"expiresAt,omitempty"`
+	LeaseID    string    `json:"leaseId"`
+	InstanceID string    `json:"instanceId,omitempty"`
+	Device     string    `json:"device,omitempty"`
+	Form       string    `json:"form,omitempty"`
+	UDID       string    `json:"udid,omitempty"`
+	Model      string    `json:"model,omitempty"`
+	OSVersion  string    `json:"osVersion,omitempty"`
+	ExpiresAt  time.Time `json:"expiresAt,omitempty"`
 }
 
 // Target is one leased Argent Cloud iOS simulator exposed as a loupe target.

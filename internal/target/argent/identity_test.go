@@ -137,7 +137,7 @@ func TestEnsureLoginReturnsTypedIdentityError(t *testing.T) {
 	e := newIDEnv(t, testAPIKey)
 	e.cli.daemon.loginAs(otherAPIKey)
 	p := e.provider()
-	if err := p.ensureLogin(context.Background()); !errors.Is(err, ErrDaemonIdentity) {
+	if _, err := p.ensureDaemonLogin(context.Background(), p.apiKey()); !errors.Is(err, ErrDaemonIdentity) {
 		t.Fatalf("ensureLogin = %v, want ErrDaemonIdentity", err)
 	}
 }
@@ -343,8 +343,9 @@ func TestNoStoredKeySkipsIdentityCheck(t *testing.T) {
 	e := newIDEnv(t, "")
 	e.cli.daemon.loginAs(otherAPIKey)
 	p := e.provider()
-	if err := p.ensureLogin(context.Background()); err != nil {
-		t.Fatalf("ensureLogin with no key = %v", err)
+	e.startActive(p)
+	if e.logins() != 0 {
+		t.Fatal("replaced CLI login")
 	}
 	if err := p.ensureReleaseIdentity(context.Background(), "lease-x", ""); err != nil {
 		t.Fatalf("ensureReleaseIdentity with no key or owner = %v", err)
@@ -391,7 +392,7 @@ func TestFailedLoginLeavesNoVouchingRecord(t *testing.T) {
 		return nil, nil, errors.New("unexpected: " + strings.Join(args, " "))
 	}
 	p := e.provider()
-	if err := p.ensureLogin(context.Background()); err == nil {
+	if _, err := p.ensureDaemonLogin(context.Background(), p.apiKey()); err == nil {
 		t.Fatal("ensureLogin succeeded although login failed")
 	}
 	if rec := p.loadLoginRecord(); rec.KeyID != "" {
@@ -399,7 +400,7 @@ func TestFailedLoginLeavesNoVouchingRecord(t *testing.T) {
 	}
 	// Someone logs in by hand as another account.
 	manual.Store(true)
-	if err := p.ensureLogin(context.Background()); !errors.Is(err, ErrDaemonIdentity) {
+	if _, err := p.ensureDaemonLogin(context.Background(), p.apiKey()); !errors.Is(err, ErrDaemonIdentity) {
 		t.Fatalf("ensureLogin after a manual login = %v, want ErrDaemonIdentity", err)
 	}
 }

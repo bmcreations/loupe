@@ -100,12 +100,11 @@ func (p *Provider) clearLoginRecord() {
 // daemonStatus is what `status --json` says about the daemon's login.
 type daemonStatus struct {
 	LoggedIn bool
-	// Principal is a hash of the reported identity, "" when none is reported.
-	Principal string
+	cliAuthInfo
 }
 
 // statusPrincipalKeys are the fields `status --json` may hold the identity in.
-// The shape is not documented and was not captured from a live account.
+// Prefer the stable account fields over the legacy spellings.
 var statusPrincipalKeys = []string{"principal", "email", "user_email", "user", "account", "login"}
 
 // readDaemonStatus runs `status --json`. Unlike checkCLIAuth it reports a
@@ -119,29 +118,36 @@ func (p *Provider) readDaemonStatus(ctx context.Context) (daemonStatus, error) {
 		return daemonStatus{}, cliError("status", stderr, err, p.apiKey())
 	}
 	var doc map[string]any
-	if err := json.Unmarshal(out, &doc); err != nil {
-		return daemonStatus{}, fmt.Errorf("argent status: unreadable output: %v", err)
+	if err := json.Unmarshal(out, &doc); err != nil || doc == nil {
+		return daemonStatus{}, errors.New("argent status: unreadable output")
 	}
-	_, loggedIn := parseStatusLogin(out)
-	st := daemonStatus{LoggedIn: loggedIn}
+	info, loggedIn := statusLogin(doc)
+	return daemonStatus{LoggedIn: loggedIn, cliAuthInfo: info}, nil
+}
+
+// A session renewal changes account.session_expires_at but not the login.
+func statusPrincipal(doc map[string]any) string {
+	if account, ok := doc["account"].(map[string]any); ok {
+		user, _ := account["user"].(string)
+		tenant, _ := account["tenant"].(string)
+		if user != "" {
+			return principalID(tenant + "\x00" + user)
+		}
+	}
 	for _, k := range statusPrincipalKeys {
 		switch v := doc[k].(type) {
 		case string:
 			if v != "" {
-				st.Principal = principalID(v)
+				return principalID(v)
 			}
 		case map[string]any:
 			if len(v) > 0 {
-				if b, err := json.Marshal(v); err == nil {
-					st.Principal = principalID(string(b))
-				}
+				b, _ := json.Marshal(v)
+				return principalID(string(b))
 			}
 		}
-		if st.Principal != "" {
-			break
-		}
 	}
-	return st, nil
+	return ""
 }
 
 // loginOnce signs the daemon in with key. The record is written first, so a
@@ -205,17 +211,6 @@ func (p *Provider) ensureDaemonLogin(ctx context.Context, key string) (daemonSta
 	return st, nil
 }
 
-// ensureLogin makes the daemon hold loupe's stored key's login before acquire.
-// With no stored key the CLI's own login is relied on, as Start already checked.
-func (p *Provider) ensureLogin(ctx context.Context) error {
-	key := p.apiKey()
-	if key == "" {
-		return nil
-	}
-	_, err := p.ensureDaemonLogin(ctx, key)
-	return err
-}
-
 // ensureReleaseIdentity checks, before `release --lease`, that the daemon's
 // login is the one that holds the lease. Loupe may have restarted since the
 // acquire, and the stored key may have changed since.
@@ -255,11 +250,11 @@ func (p *Provider) ensureReleaseIdentity(ctx context.Context, leaseID, owner str
 	if recordVouchesFor(rec, st, owner) {
 		return nil
 	}
-	listed, err := p.leaseListed(ctx, leaseID)
+	listed, err := p.listLeases(ctx)
 	if err != nil {
 		return fmt.Errorf("%w: cannot confirm the daemon holds lease %s: %v; %s", ErrDaemonIdentity, cloud.Sanitize(leaseID), err, daemonIdentityHint)
 	}
-	if !listed {
+	if !listed[leaseID] {
 		return fmt.Errorf("%w: lease %s is not listed for the daemon's login; restore the API key it was acquired with, or %s", ErrDaemonIdentity, cloud.Sanitize(leaseID), daemonIdentityHint)
 	}
 	return nil
@@ -281,38 +276,29 @@ func (p *Provider) ensureDaemonLoginForRelease(ctx context.Context, key string) 
 	return p.loginOnce(ctx, key)
 }
 
-// leaseListed reports whether `list --json` shows leaseID. The output shape is
-// not documented, so any string in the document equal to the ID counts.
-func (p *Provider) leaseListed(ctx context.Context, leaseID string) (bool, error) {
+// Only an explicit array of leases proves which IDs are held. An unknown
+// response must neither authorize a release nor end a billed session.
+func (p *Provider) listLeases(ctx context.Context) (map[string]bool, error) {
 	lctx, cancel := context.WithTimeout(ctx, callTimeout)
 	defer cancel()
 	out, stderr, err := p.execCLI(lctx, nil, "list", "--json")
 	if err != nil {
-		return false, cliError("list", stderr, err, p.apiKey())
+		return nil, cliError("list", stderr, err, p.apiKey())
 	}
-	var doc any
-	if err := json.Unmarshal(out, &doc); err != nil {
-		return false, fmt.Errorf("argent list: unreadable output: %v", err)
+	var doc struct {
+		Leases []struct {
+			ID string `json:"lease_id"`
+		} `json:"leases"`
 	}
-	return jsonHasString(doc, leaseID), nil
-}
-
-func jsonHasString(v any, want string) bool {
-	switch x := v.(type) {
-	case string:
-		return x == want
-	case []any:
-		for _, e := range x {
-			if jsonHasString(e, want) {
-				return true
-			}
+	if json.Unmarshal(out, &doc) != nil || doc.Leases == nil {
+		return nil, errors.New("argent list: invalid lease list")
+	}
+	listed := make(map[string]bool, len(doc.Leases))
+	for _, lease := range doc.Leases {
+		if !ValidLeaseID(lease.ID) {
+			return nil, errors.New("argent list: invalid lease ID")
 		}
-	case map[string]any:
-		for _, e := range x {
-			if jsonHasString(e, want) {
-				return true
-			}
-		}
+		listed[lease.ID] = true
 	}
-	return false
+	return listed, nil
 }

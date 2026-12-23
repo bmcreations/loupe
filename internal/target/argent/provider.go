@@ -1,6 +1,7 @@
 package argent
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -8,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -26,8 +28,7 @@ const (
 	// keepaliveEvery is how often loupe pings the CLI daemon while a lease is
 	// active, so the daemon's idle timeout does not release the machine.
 	keepaliveEvery = time.Minute
-	// anyModel is the one catalog entry: acquire takes no model, so the
-	// simulator is whatever the leased machine offers.
+	// iOS acquire takes whichever simulator the leased machine offers.
 	anyModel = "Any iOS simulator"
 )
 
@@ -38,14 +39,21 @@ type Config struct {
 	StatePath  string
 	Register   func(target.Target)
 	Unregister func(id, reason string)
+	Presence   func(string) string
+	ADBBin     string
 	Trace      func(map[string]any)
 
 	// Optional test hooks. When nil, production defaults are used.
-	RunCLI RunCLIFunc
-	Now    func() time.Time
+	DisconnectADB func(context.Context, string, string)
+	RunCLI        RunCLIFunc
+	Now           func() time.Time
 }
 
 type leaseItem struct {
+	Platform string `json:"platform"`
+	// The daemon login can change outside loupe. Only reconcile a listing
+	// against leases acquired under the same principal.
+	principal string
 	Key       string    `json:"key"`
 	Lease     Lease     `json:"lease"`
 	Target    string    `json:"target,omitempty"`
@@ -65,16 +73,19 @@ type leaseItem struct {
 }
 
 // Provider implements cloud.Provider and cloud.Authenticator for Software
-// Mansion's Argent Cloud remote iOS simulators.
+// Mansion's Argent Cloud emulators and simulators.
 type Provider struct {
-	findCLI    func() string
-	creds      *cloud.CredStore
-	statePath  string
-	register   func(target.Target)
-	unregister func(id, reason string)
-	trace      func(map[string]any)
-	runCLI     RunCLIFunc
-	now        func() time.Time
+	findCLI       func() string
+	creds         *cloud.CredStore
+	statePath     string
+	register      func(target.Target)
+	unregister    func(id, reason string)
+	presence      func(string) string
+	adbBin        string
+	disconnectADB func(context.Context, string, string)
+	trace         func(map[string]any)
+	runCLI        RunCLIFunc
+	now           func() time.Time
 
 	mu        sync.Mutex
 	items     []*leaseItem
@@ -84,6 +95,9 @@ type Provider struct {
 	releasing sync.WaitGroup
 	// lastKeepalive is when the watcher last pinged the CLI daemon.
 	lastKeepalive time.Time
+	reconcileAt   time.Time
+	reconciling   bool
+	reconciles    sync.WaitGroup
 	// relAt/relWait back off release retries for Stopping leases.
 	relAt   map[string]time.Time
 	relWait map[string]time.Duration
@@ -125,19 +139,28 @@ func NewProvider(cfg Config) (*Provider, error) {
 		nowFn = time.Now
 	}
 
+	if cfg.ADBBin == "" {
+		cfg.ADBBin = "adb"
+	}
+	if cfg.DisconnectADB == nil {
+		cfg.DisconnectADB = disconnectADB
+	}
 	p := &Provider{
-		findCLI:    findFn,
-		creds:      cfg.Creds,
-		statePath:  cfg.StatePath,
-		register:   cfg.Register,
-		unregister: cfg.Unregister,
-		trace:      cfg.Trace,
-		runCLI:     runFn,
-		now:        nowFn,
-		targets:    map[string]*Target{},
-		stopping:   map[string]bool{},
-		relAt:      map[string]time.Time{},
-		relWait:    map[string]time.Duration{},
+		presence:      cfg.Presence,
+		adbBin:        cfg.ADBBin,
+		disconnectADB: cfg.DisconnectADB,
+		findCLI:       findFn,
+		creds:         cfg.Creds,
+		statePath:     cfg.StatePath,
+		register:      cfg.Register,
+		unregister:    cfg.Unregister,
+		trace:         cfg.Trace,
+		runCLI:        runFn,
+		now:           nowFn,
+		targets:       map[string]*Target{},
+		stopping:      map[string]bool{},
+		relAt:         map[string]time.Time{},
+		relWait:       map[string]time.Duration{},
 	}
 	p.startCtx, p.cancelStarts = context.WithCancel(context.Background())
 	if err := p.load(); err != nil {
@@ -159,6 +182,9 @@ func (p *Provider) load() error {
 	for _, it := range saved {
 		if it == nil {
 			continue
+		}
+		if it.Platform == "" { // Pre-Android state.
+			it.Platform = "ios"
 		}
 		switch it.State {
 		case cloud.StateActive, cloud.StateStarting, cloud.StateStopping:
@@ -238,11 +264,12 @@ func (p *Provider) loginWithKey(ctx context.Context, key string) error {
 // Meta implements cloud.Provider.
 func (p *Provider) Meta() cloud.ProviderMeta {
 	return cloud.ProviderMeta{
-		ID:        ProviderID,
-		Label:     "Argent Cloud",
-		Kind:      cloud.KindCustom,
-		Platforms: []string{"ios"},
-		AuthModes: []cloud.AuthMode{cloud.AuthAPIKey, cloud.AuthCLI},
+		ID:         ProviderID,
+		Label:      "Argent Cloud",
+		Kind:       cloud.KindCustom,
+		Platforms:  []string{"android", "ios"},
+		ScopeLabel: "Platform",
+		AuthModes:  []cloud.AuthMode{cloud.AuthAPIKey, cloud.AuthCLI},
 	}
 }
 
@@ -261,37 +288,33 @@ func (p *Provider) Account(ctx context.Context) cloud.AccountStatus {
 		return acct
 	}
 
-	vctx, vcancel := context.WithTimeout(ctx, 5*time.Second)
-	if out, _, err := p.runCLI(vctx, bin, nil, "--version"); err == nil {
-		if v := strings.TrimSpace(string(out)); v != "" {
-			if idx := strings.IndexByte(v, '\n'); idx >= 0 {
-				v = strings.TrimSpace(v[:idx])
-			}
-			acct.CLIVersion = v
-		}
-	}
-	vcancel()
-
-	if !acct.SignedIn {
-		if cliAcct, ok := p.checkCLIAuth(ctx, bin); ok {
+	if info, ok := p.checkCLIAuth(ctx, bin); ok {
+		if !acct.SignedIn {
 			acct.SignedIn = true
 			acct.AuthMethod = "cli"
-			acct.Email = cliAcct.Email
-			acct.Org = cliAcct.Org
 		}
+		acct.Email = redactSecrets(info.Email, creds.APIKey)
+		acct.Org = redactSecrets(info.Org, creds.APIKey)
+		acct.Scopes = info.Platforms
+	}
+
+	vctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if out, _, err := p.runCLI(vctx, bin, nil, "--version"); err == nil {
+		v, _, _ := strings.Cut(strings.TrimSpace(string(out)), "\n")
+		acct.CLIVersion = redactSecrets(strings.TrimSpace(v), creds.APIKey)
 	}
 	return acct
 }
 
 type cliAuthInfo struct {
-	Email string
-	Org   string
+	Email     string
+	Org       string
+	Platforms []string
+	Principal string
 }
 
-// statusLoggedInKeys are the booleans `status --json` may use for the login
-// state; statusLoginKeys are the fields that hold an identity when it does
-// not. The shape of `status --json` is not documented, so both lists are
-// tolerant and unverified against a live account.
+// Older versions also report login state and identity at the top level.
 var (
 	statusLoggedInKeys = []string{"logged_in", "loggedIn", "authenticated", "signed_in", "signedIn"}
 	statusLoginKeys    = []string{"login", "user", "account", "email"}
@@ -303,9 +326,32 @@ var (
 func parseStatusLogin(out []byte) (cliAuthInfo, bool) {
 	var doc map[string]any
 	if err := json.Unmarshal(out, &doc); err != nil {
+		// Only accept an affirmative legacy status, never arbitrary CLI text.
+		line := strings.TrimSpace(string(out))
+		for _, prefix := range []string{"Logged in as ", "Signed in as "} {
+			if email, ok := strings.CutPrefix(line, prefix); ok && len(strings.Fields(email)) == 1 {
+				return cliAuthInfo{Email: email, Principal: principalID(email)}, true
+			}
+		}
 		return cliAuthInfo{}, false
 	}
-	info := cliAuthInfo{}
+	return statusLogin(doc)
+}
+
+func statusLogin(doc map[string]any) (cliAuthInfo, bool) {
+	info := cliAuthInfo{Principal: statusPrincipal(doc)}
+	if account, ok := doc["account"].(map[string]any); ok {
+		info.Email, _ = account["user"].(string)
+		info.Org, _ = account["tenant"].(string)
+	}
+	if platforms, ok := doc["platforms"].([]any); ok {
+		info.Platforms = []string{}
+		for _, v := range platforms {
+			if platform, ok := v.(string); ok && (platform == "android" || platform == "ios") && !slices.Contains(info.Platforms, platform) {
+				info.Platforms = append(info.Platforms, platform)
+			}
+		}
+	}
 	for _, k := range []string{"email", "user_email"} {
 		if v, ok := doc[k].(string); ok && v != "" {
 			info.Email = v
@@ -424,32 +470,6 @@ func (p *Provider) SignOut(ctx context.Context) (cloud.AccountStatus, error) {
 	return p.Account(ctx), nil
 }
 
-// Catalog implements cloud.Provider. argent-cloud has no catalog for iOS:
-// `configs` lists Android presets only, and an iOS lease is a machine whose
-// simulators are known only after acquire. The catalog is therefore one entry
-// that stands for "whatever the machine offers"; Start treats it as no
-// selector.
-func (p *Provider) Catalog(ctx context.Context, scope string) (cloud.Catalog, error) {
-	if scope != "" {
-		return cloud.Catalog{}, fmt.Errorf("%w: Argent Cloud has no scopes", cloud.ErrBadRequest)
-	}
-	bin := p.findCLI()
-	if bin == "" {
-		return cloud.Catalog{}, cloud.ErrNotInstalled
-	}
-	creds, _ := p.resolveCreds()
-	if creds.APIKey == "" {
-		if _, ok := p.checkCLIAuth(ctx, bin); !ok {
-			return cloud.Catalog{}, cloud.ErrNotSignedIn
-		}
-	}
-	m := cloud.CatalogModel{ID: "any", Model: anyModel, Platform: "ios", Form: "phone", Available: true}
-	return cloud.Catalog{
-		Platforms: map[string][]cloud.CatalogModel{"ios": {m}},
-		Models:    []cloud.CatalogModel{m},
-	}, nil
-}
-
 // Sessions implements cloud.Provider.
 func (p *Provider) Sessions(_ context.Context, _ bool) ([]cloud.Session, error) {
 	p.mu.Lock()
@@ -476,7 +496,7 @@ func (p *Provider) snapshotLocked() []cloud.Session {
 			Provider:  ProviderID,
 			SessionID: it.Lease.LeaseID,
 			Target:    it.Target,
-			Platform:  "ios",
+			Platform:  it.Platform,
 			Model:     model,
 			OSVersion: osVer,
 			State:     it.State,
@@ -485,7 +505,7 @@ func (p *Provider) snapshotLocked() []cloud.Session {
 			StopError: it.StopError,
 			StartedAt: it.StartedAt,
 		}
-		if s.State == cloud.StateActive && s.Reason == "" {
+		if it.Platform != "android" && s.State == cloud.StateActive && s.Reason == "" {
 			s.Reason = ControlOnlyReason
 		}
 		if !it.Lease.ExpiresAt.IsZero() {
@@ -502,36 +522,54 @@ func newKey() string {
 	return hex.EncodeToString(b[:])
 }
 
-// Start implements cloud.Provider, asynchronously acquiring a remote Argent Cloud
-// iOS simulator lease, waiting for it to boot, and registering the resulting
-// *Target.
+// Start admits a lease before launching the asynchronous acquire.
 func (p *Provider) Start(ctx context.Context, req cloud.StartRequest) (cloud.StartResponse, error) {
-	if req.Platform != "" && req.Platform != "ios" {
-		return cloud.StartResponse{}, fmt.Errorf("%w: Argent Cloud supports ios only, got %q", cloud.ErrBadRequest, req.Platform)
+	if req.Platform == "" {
+		req.Platform = req.Scope
 	}
-	if req.Model != "" && !ValidModel(req.Model) {
-		return cloud.StartResponse{}, fmt.Errorf("%w: invalid model", cloud.ErrBadRequest)
+	if req.Platform == "" {
+		req.Platform = "ios"
 	}
-	if req.OSVersion != "" && !ValidOSVersion(req.OSVersion) {
-		return cloud.StartResponse{}, fmt.Errorf("%w: invalid osVersion", cloud.ErrBadRequest)
+	if req.Scope != "" && req.Scope != req.Platform {
+		return cloud.StartResponse{}, fmt.Errorf("%w: scope must match platform", cloud.ErrBadRequest)
 	}
-	if req.DeviceID != "" && !ValidUDID(req.DeviceID) {
-		return cloud.StartResponse{}, fmt.Errorf("%w: invalid deviceId UDID", cloud.ErrBadRequest)
-	}
-	if req.Scope != "" {
-		return cloud.StartResponse{}, fmt.Errorf("%w: Argent Cloud has no scopes", cloud.ErrBadRequest)
-	}
-	if req.Model == anyModel {
-		req.Model = ""
+	switch req.Platform {
+	case "android":
+		if err := resolveAndroid(&req); err != nil {
+			return cloud.StartResponse{}, err
+		}
+		if p.presence == nil {
+			return cloud.StartResponse{}, fmt.Errorf("%w: ADB tracking unavailable", cloud.ErrUpstream)
+		}
+	case "ios":
+		if req.Model != "" && !ValidModel(req.Model) {
+			return cloud.StartResponse{}, fmt.Errorf("%w: invalid model", cloud.ErrBadRequest)
+		}
+		if req.OSVersion != "" && !ValidOSVersion(req.OSVersion) {
+			return cloud.StartResponse{}, fmt.Errorf("%w: invalid osVersion", cloud.ErrBadRequest)
+		}
+		if req.DeviceID == "any" {
+			req.DeviceID = ""
+		}
+		if req.DeviceID != "" && !ValidUDID(req.DeviceID) {
+			return cloud.StartResponse{}, fmt.Errorf("%w: invalid deviceId UDID", cloud.ErrBadRequest)
+		}
+		if req.Model == anyModel {
+			req.Model = ""
+		}
+	default:
+		return cloud.StartResponse{}, fmt.Errorf("%w: invalid Argent platform", cloud.ErrBadRequest)
 	}
 
 	bin := p.findCLI()
 	if bin == "" {
 		return cloud.StartResponse{}, cloud.ErrNotInstalled
 	}
-	creds, _ := p.resolveCreds()
-	if creds.APIKey == "" {
-		if _, ok := p.checkCLIAuth(ctx, bin); !ok {
+	var info cliAuthInfo
+	if p.apiKey() == "" {
+		var ok bool
+		info, ok = p.checkCLIAuth(ctx, bin)
+		if !ok {
 			return cloud.StartResponse{}, cloud.ErrNotSignedIn
 		}
 	}
@@ -562,6 +600,7 @@ func (p *Provider) Start(ctx context.Context, req cloud.StartRequest) (cloud.Sta
 	}
 	key := newKey()
 	it := &leaseItem{
+		Platform:  req.Platform,
 		Key:       key,
 		State:     cloud.StateStarting,
 		StartedAt: p.now().UTC(),
@@ -578,13 +617,11 @@ func (p *Provider) Start(ctx context.Context, req cloud.StartRequest) (cloud.Sta
 	p.mu.Unlock()
 
 	p.record(map[string]any{"op": "start", "key": key, "model": req.Model})
-	go p.runStart(key, req)
+	go p.runStart(key, req, info)
 	return cloud.StartResponse{Key: key}, nil
 }
 
-// The key names `acquire --json` is read with. The output shape is not
-// documented and was not captured from a live account, so each field accepts
-// the spellings seen elsewhere in the CLI; all of them live here.
+// Older iOS responses use several spellings of the lease fields.
 var (
 	acquireLeaseKeys   = []string{"lease_id", "leaseId", "lease", "session_id", "id"}
 	acquireUDIDKeys    = []string{"udid", "device_udid", "deviceUdid", "simulator_udid"}
@@ -690,7 +727,7 @@ func (p *Provider) selectSimulator(ctx context.Context, lease Lease, req cloud.S
 	return lease, nil
 }
 
-func (p *Provider) runStart(key string, req cloud.StartRequest) {
+func (p *Provider) runStart(key string, req cloud.StartRequest, info cliAuthInfo) {
 	defer p.starting.Done()
 
 	base := p.startCtx
@@ -700,17 +737,35 @@ func (p *Provider) runStart(key string, req cloud.StartRequest) {
 	ctx, cancel := context.WithTimeout(base, acquireTimeout)
 	defer cancel()
 
-	if err := p.ensureLogin(ctx); err != nil {
-		p.failStart(key, err.Error())
+	apiKey := p.apiKey()
+	if apiKey != "" {
+		st, err := p.ensureDaemonLogin(ctx, apiKey)
+		if err != nil {
+			p.failStart(key, err.Error())
+			return
+		}
+		info = st.cliAuthInfo
+	}
+	if info.Platforms != nil && !slices.Contains(info.Platforms, req.Platform) {
+		p.failStart(key, "Argent Cloud login does not offer "+req.Platform)
 		return
 	}
-	raw, stderr, err := p.execCLI(ctx, nil, acquireArgs()...)
-	if err != nil {
-		msg := cliError("acquire", stderr, err, p.apiKey()).Error()
-		p.failStart(key, msg)
-		return
+	args := acquireArgs()
+	if req.Platform == "android" {
+		args = androidArgs(req)
 	}
-	lease, err := parseAcquireOutput(raw)
+	raw, stderr, acquireErr := p.execCLI(ctx, nil, args...)
+	var lease Lease
+	var serial string
+	var err error
+	if req.Platform == "android" {
+		lease, serial, err = parseAndroidAcquire(raw)
+	} else {
+		lease, err = parseAcquireOutput(raw)
+	}
+	if acquireErr != nil {
+		err = cliError("acquire", stderr, acquireErr, apiKey)
+	}
 	if err != nil {
 		msg := redactSecrets(err.Error(), p.apiKey())
 		if lease.LeaseID == "" {
@@ -721,14 +776,16 @@ func (p *Provider) runStart(key string, req cloud.StartRequest) {
 		return
 	}
 
-	// Persist the acquired lease immediately so a crash during bootstatus still
+	// Persist the acquired lease immediately so a crash during startup still
 	// releases it on restart. A lease loupe could not record is released now.
 	p.mu.Lock()
 	closing := p.closing
 	var saveErr error
 	if it := p.findLocked(key); it != nil {
 		it.Lease = lease
-		it.OwnerKeyID = keyID(p.apiKey())
+		it.Target = serial
+		it.principal = info.Principal
+		it.OwnerKeyID = keyID(apiKey)
 		if closing {
 			it.State = cloud.StateStopping
 			it.Reason = "shutdown"
@@ -742,6 +799,11 @@ func (p *Provider) runStart(key string, req cloud.StartRequest) {
 	}
 	if closing {
 		_ = p.releaseItem(context.Background(), key)
+		return
+	}
+
+	if req.Platform == "android" {
+		p.finishAndroid(ctx, key, lease, serial)
 		return
 	}
 
@@ -836,18 +898,20 @@ func (p *Provider) failStart(key, msg string) {
 // Once released it shows as Failed with msg.
 func (p *Provider) releaseFailedStart(key string, lease Lease, msg string) {
 	p.mu.Lock()
-	if it := p.findLocked(key); it != nil {
-		if it.Lease.LeaseID == "" {
-			it.Lease = lease
-			it.OwnerKeyID = keyID(p.apiKey())
-		}
-		it.State = cloud.StateStopping
-		if it.Reason != "shutdown" {
-			it.Reason = "start-failed"
-		}
-		it.Error = msg
-		_ = p.saveLocked()
+	it := p.findLocked(key)
+	if it == nil || it.State != cloud.StateStarting {
+		// StopAll already claimed this lease and owns its release.
+		p.mu.Unlock()
+		return
 	}
+	if it.Lease.LeaseID == "" {
+		it.Lease = lease
+		it.OwnerKeyID = keyID(p.apiKey())
+	}
+	it.State = cloud.StateStopping
+	it.Reason = "start-failed"
+	it.Error = msg
+	_ = p.saveLocked()
 	p.mu.Unlock()
 	p.record(map[string]any{"op": "start-failed", "key": key, "err": msg})
 	_ = p.releaseItem(context.Background(), key)
@@ -997,16 +1061,13 @@ func (p *Provider) releaseClaimed(ctx context.Context, key string) error {
 	}
 	leaseID := it.Lease.LeaseID
 	owner := it.OwnerKeyID
-	targetID := it.Target
+	targetID, platform := it.Target, it.Platform
 	tgt := p.targets[key]
 	delete(p.targets, key)
 	p.mu.Unlock()
 
-	if tgt != nil {
-		tgt.markClosed()
-	}
-	if targetID != "" && p.unregister != nil {
-		p.unregister(targetID, "shutDown")
+	if platform != "android" {
+		p.detach(ctx, platform, targetID, tgt)
 	}
 
 	var relErr error
@@ -1018,8 +1079,13 @@ func (p *Provider) releaseClaimed(ctx context.Context, key string) error {
 			// another account's lease or fail on this one. Retried later.
 			relErr = err
 		} else {
+			if platform == "android" {
+				// A previous daemon login may have reused the local port.
+				// Verify ownership before disconnecting it.
+				p.detach(ctx, platform, targetID, nil)
+			}
 			cctx, cancel := context.WithTimeout(ctx, callTimeout)
-			_, stderr, err := p.execCLI(cctx, nil, "release", "--lease", leaseID)
+			_, stderr, err := p.execCLI(cctx, nil, "release", "--lease", leaseID, "--json")
 			cancel()
 			if err != nil {
 				relErr = cliError("release", stderr, err, p.apiKey())
@@ -1046,6 +1112,7 @@ func (p *Provider) releaseClaimed(ctx context.Context, key string) error {
 	cur.EndedAt = p.now().UTC()
 	if cur.Reason == "start-failed" {
 		cur.State = cloud.StateFailed
+		cur.Target = ""
 		cur.StopError = ""
 		p.pruneFailedLocked()
 	} else {
@@ -1081,16 +1148,28 @@ func (p *Provider) Decorations() []cloud.TargetDecoration {
 				})
 			}
 		case cloud.StateStarting:
-			label := controlOnlyLabel(it.ReqModel)
+			id := "argent-starting:" + it.Key
+			label, kind, version := controlOnlyLabel(it.ReqModel), string(target.KindCloud), it.ReqOS
+			if it.Platform == "android" {
+				kind = "emulator"
+				label = "Argent " + cmp.Or(it.Lease.Model, it.ReqModel, "Android")
+				version = cmp.Or(it.Lease.OSVersion, it.ReqOS)
+				if it.Target != "" {
+					// The HTTP decorator merges placeholders by ID when
+					// the tracker has already published the device.
+					id = it.Target
+					out = append(out, cloud.TargetDecoration{MatchTargetID: it.Target, Info: info})
+				}
+			}
 			out = append(out, cloud.TargetDecoration{
 				Placeholder: &cloud.PlaceholderRow{
-					ID:        "argent-starting:" + it.Key,
-					Kind:      string(target.KindCloud),
+					ID:        id,
+					Kind:      kind,
 					Label:     label,
 					State:     cloud.StateStarting,
 					Reason:    "Reserving…",
-					OS:        "ios",
-					OSVersion: it.ReqOS,
+					OS:        it.Platform,
+					OSVersion: version,
 				},
 				Info: info,
 			})
@@ -1124,6 +1203,8 @@ func (p *Provider) tick(ctx context.Context) {
 		p.mu.Unlock()
 		return
 	}
+	var candidates []leaseItem
+	due := !p.reconciling && now.Sub(p.reconcileAt) >= reconcileInterval
 	for _, it := range p.items {
 		switch it.State {
 		case cloud.StateStopping:
@@ -1137,6 +1218,8 @@ func (p *Provider) tick(ctx context.Context) {
 				it.Reason = "expired"
 				_ = p.saveLocked()
 				toRelease = append(toRelease, it.Key)
+			} else if due && it.principal != "" && now.Sub(it.ActiveAt) >= reconcileGrace {
+				candidates = append(candidates, *it)
 			}
 		}
 	}
@@ -1144,6 +1227,12 @@ func (p *Provider) tick(ctx context.Context) {
 		p.lastKeepalive = now
 	} else {
 		keepalive = false
+	}
+	if len(candidates) != 0 {
+		p.reconcileAt = now
+		p.reconciling = true
+		p.reconciles.Add(1)
+		go p.reconcile(ctx, candidates)
 	}
 	p.mu.Unlock()
 
@@ -1205,6 +1294,7 @@ func (p *Provider) StopAll(ctx context.Context) {
 		wg.Wait()
 		p.starting.Wait()
 		p.releasing.Wait()
+		p.reconciles.Wait()
 		close(done)
 	}()
 	select {

@@ -129,7 +129,7 @@ func TestAcquireWithBadFieldsReleasesLease(t *testing.T) {
 			return []byte(loggedIn), nil, nil
 		case isAcquire(args):
 			return []byte(`{"lease_id":"lease-bad-udid","udid":"not-a-udid; rm -rf /"}`), nil, nil
-		case slices.Equal(args, []string{"release", "--lease", "lease-bad-udid"}):
+		case slices.Equal(args, []string{"release", "--lease", "lease-bad-udid", "--json"}):
 			released.Store(true)
 			return []byte(`{}`), nil, nil
 		}

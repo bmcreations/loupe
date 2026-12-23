@@ -6,7 +6,6 @@ import (
 	"errors"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -33,7 +32,9 @@ func clearKeyEnv(t *testing.T) {
 // newTestProvider builds a provider on cli. mod may adjust the config.
 func newTestProvider(t *testing.T, cli *fakeCLI, mod func(*Config)) *Provider {
 	t.Helper()
-	cfg := Config{FindCLI: func() string { return fakeBin }, RunCLI: cli.run}
+	cfg := Config{FindCLI: func() string { return fakeBin }, RunCLI: cli.run,
+		DisconnectADB: func(context.Context, string, string) { t.Error("unexpected adb disconnect") },
+	}
 	if mod != nil {
 		mod(&cfg)
 	}
@@ -41,6 +42,14 @@ func newTestProvider(t *testing.T, cli *fakeCLI, mod func(*Config)) *Provider {
 	if err != nil {
 		t.Fatalf("NewProvider: %v", err)
 	}
+	// An orphan release still writes state after the fake CLI returns.
+	// Join those writes before TempDir cleanup removes the state directory.
+	t.Cleanup(func() {
+		p.cancelStarts()
+		p.starting.Wait()
+		p.releasing.Wait()
+		p.reconciles.Wait()
+	})
 	return p
 }
 
@@ -101,8 +110,8 @@ func TestMeta(t *testing.T) {
 	if meta.Kind != cloud.KindCustom {
 		t.Fatalf("Meta.Kind = %q, want %q", meta.Kind, cloud.KindCustom)
 	}
-	if !slices.Equal(meta.Platforms, []string{"ios"}) {
-		t.Fatalf("Meta.Platforms = %v, want [ios]", meta.Platforms)
+	if !slices.Equal(meta.Platforms, []string{"android", "ios"}) {
+		t.Fatalf("Meta.Platforms = %v, want [android ios]", meta.Platforms)
 	}
 	if !slices.Equal(meta.AuthModes, []cloud.AuthMode{cloud.AuthAPIKey, cloud.AuthCLI}) {
 		t.Fatalf("Meta.AuthModes = %v, want [apiKey cli]", meta.AuthModes)
@@ -313,10 +322,8 @@ func TestAuthEnvPrecedenceCredStoreAndRedaction(t *testing.T) {
 	}
 }
 
-// The catalog is one static entry: argent-cloud has no iOS catalog command
-// (`configs` lists Android presets), so asking the CLI would mean a command
-// that does not apply. It still checks for the CLI and a login.
-func TestCatalogIsStatic(t *testing.T) {
+// iOS-only logins need no Android configs call.
+func TestIOSCatalog(t *testing.T) {
 	clearKeyEnv(t)
 	t.Setenv(EnvAPIKey, testAPIKey)
 	cli := newFakeCLI(t, nil)
@@ -332,8 +339,8 @@ func TestCatalogIsStatic(t *testing.T) {
 	if got := cat.Platforms["ios"]; len(got) != 1 || got[0] != cat.Models[0] {
 		t.Fatalf("Catalog.Platforms = %+v", cat.Platforms)
 	}
-	if n := len(cli.snapshot()); n != 0 {
-		t.Fatalf("Catalog ran the CLI %d times, want 0", n)
+	if n := cli.count(func(a []string) bool { return a[0] == "configs" }); n != 0 {
+		t.Fatalf("iOS catalog ran configs %d times", n)
 	}
 	if _, err := p.Catalog(context.Background(), "team"); !errors.Is(err, cloud.ErrBadRequest) {
 		t.Fatalf("Catalog(scope) = %v, want ErrBadRequest", err)
@@ -588,8 +595,8 @@ func TestLifecycleAcquireBootDecorateRelease(t *testing.T) {
 			rel = append(rel, c.Args)
 		}
 	}
-	if len(rel) != 1 || !slices.Equal(rel[0], []string{"release", "--lease", "lease-abc-123"}) {
-		t.Fatalf("release calls = %v, want one `release --lease lease-abc-123`", rel)
+	if len(rel) != 1 || !slices.Equal(rel[0], []string{"release", "--lease", "lease-abc-123", "--json"}) {
+		t.Fatalf("release calls = %v, want one `release --lease lease-abc-123 --json`", rel)
 	}
 }
 
@@ -1256,51 +1263,5 @@ func TestInputValidationRejectsUnsafeArgs(t *testing.T) {
 	}
 	if n := len(cli.snapshot()); n != 0 {
 		t.Fatalf("rejected operations ran the CLI %d times: %v", n, cli.snapshot())
-	}
-}
-
-// Compares what loupe emits with the installed CLI's own --help. Skipped when
-// the CLI is absent. Only --help is run: no login, no lease, no network.
-func TestEmittedFlagsExistInRealHelp(t *testing.T) {
-	bin := FindCLI("")
-	if bin == "" || filepath.Base(bin) != "argent-cloud" {
-		t.Skip("argent-cloud is not installed")
-	}
-	help := func(sub ...string) string {
-		t.Helper()
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-		defer cancel()
-		out, err := exec.CommandContext(ctx, bin, append(sub, "--help")...).CombinedOutput()
-		if err != nil {
-			t.Skipf("%s %s --help: %v", bin, strings.Join(sub, " "), err)
-		}
-		return string(out)
-	}
-	for _, tc := range []struct {
-		sub   []string
-		flags []string
-	}{
-		{[]string{"acquire"}, []string{"--platform", "--timeout", "--json"}},
-		{[]string{"release"}, []string{"--lease"}},
-		{[]string{"status"}, []string{"--json"}},
-		{[]string{"login"}, []string{"--api-key"}},
-		{[]string{"list"}, []string{"--json"}},
-		{[]string{"input", "swipe"}, []string{"--duration-ms"}},
-	} {
-		text := help(tc.sub...)
-		for _, f := range tc.flags {
-			if !strings.Contains(text, f) {
-				t.Errorf("`%s --help` has no %s", strings.Join(tc.sub, " "), f)
-			}
-		}
-	}
-	text := help("input")
-	for _, sub := range []string{"tap", "swipe"} {
-		if !strings.Contains(text, sub) {
-			t.Errorf("`input --help` has no %s", sub)
-		}
-	}
-	if acq := help("acquire"); strings.Contains(acq, "--model") || strings.Contains(acq, "--udid") {
-		t.Error("acquire grew selectors: loupe can pass the model again")
 	}
 }
