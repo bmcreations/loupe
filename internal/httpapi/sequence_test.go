@@ -6,6 +6,9 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/bmcreations/loupe/internal/session"
 )
 
 func postSequence(s *Server, targetID, body string, hdr map[string]string) *httptest.ResponseRecorder {
@@ -85,5 +88,39 @@ func TestASequenceIsBounded(t *testing.T) {
 	steps := strings.Repeat(`{"action":"wait","ms":0},`, MaxSequenceSteps+1)
 	if rec := postSequence(s, "dev1", `{"steps":[`+strings.TrimSuffix(steps, ",")+`]}`, nil); rec.Code != http.StatusBadRequest {
 		t.Fatalf("too many: status = %d; want 400", rec.Code)
+	}
+}
+
+// A person who touches the device while a sequence runs stops it at the next
+// action step. The steps that already ran stay done, and the step the hold
+// refused is the failed one.
+func TestASequenceStopsAtTheStepAfterAPersonTakesTheDevice(t *testing.T) {
+	s, ft := matchServer(t, signInScreen())
+	sess, err := s.mgr.Acquire(t.Context(), "dev1")
+	if err != nil {
+		t.Fatalf("Acquire: %v", err)
+	}
+	t.Cleanup(func() { sess.Close() })
+	id, _ := sess.AddViewer()
+	go func() {
+		time.Sleep(100 * time.Millisecond)
+		_ = sess.ViewerTouch(id, session.TouchEvent{Action: 0, PointerID: 1})
+		_ = sess.ViewerTouch(id, session.TouchEvent{Action: 1, PointerID: 1})
+	}()
+	rec := postSequence(s, "dev1", `{"steps":[
+		{"action":"tap","x":10,"y":20},
+		{"action":"wait","ms":400},
+		{"action":"tap","x":30,"y":40},
+		{"action":"tap","x":50,"y":60}]}`, map[string]string{HeaderAgent: "claude"})
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("status = %d: %s; want the refused step's 409", rec.Code, rec.Body.String())
+	}
+	var resp SequenceResponse
+	_ = json.Unmarshal(rec.Body.Bytes(), &resp)
+	if resp.OK || resp.Failed == nil || *resp.Failed != 2 || resp.Code != ErrCodeHumanHeld || len(resp.Steps) != 3 {
+		t.Fatalf("response = %s; want failed at step 2 with humanHeld and three steps reported", rec.Body.String())
+	}
+	if len(ft.taps) != 1 || ft.taps[0] != [2]int{10, 20} {
+		t.Fatalf("taps = %v; want only the tap before the hold, none rolled back or run after it", ft.taps)
 	}
 }
