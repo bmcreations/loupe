@@ -23,12 +23,11 @@
 // kill-server through it, and Preflight refuses to start one while other
 // local adb devices are attached.
 //
-// Not verified against a live account: the `device add` output line, the
-// `device list --json` shape (devices[].serial, devices[].sessionArn), the
-// `bridge status --json` shape while a bridge runs (only {"running":false,
-// "devices":[]} is observed), the error wording of `device remove` and
-// `bridge stop` on a stopped bridge, whether one bridge serves several
-// sessions at once, and whether NO_VIDEO sessions work with the bridge.
+// Live-verified against AWS Device Farm (`us-west-2`, `devicefarm-connect`
+// v1.0.0) on Android `NO_VIDEO` sessions: `aws configure export-credentials`
+// bridges `aws login` (`login_session`) profiles, 3-segment session ARNs and
+// legacy `aatp` service ARNs are normalized, and `Connect` waits for loupe's
+// adb tracker to report the attached serial before returning.
 package awsdf
 
 import (
@@ -72,15 +71,16 @@ var (
 	// AWS CLI profile names: forbid leading '-' to prevent flag injection and
 	// forbid whitespace or shell metacharacters.
 	validProfileRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.@:-]{0,63}$`)
-	// AWS Device Farm project ARN:
+	// AWS Device Farm project ARN (AWS also returns its internal service name
+	// "aatp" on some Device Farm responses):
 	// arn:aws:devicefarm:us-west-2:123456789012:project:<id>
-	validProjectARNRE = regexp.MustCompile(`^arn:aws(?:-[a-z0-9-]+)?:devicefarm:[a-z]{2}(?:-[a-z0-9]+)+-[0-9]+:[0-9]{12}:project:[A-Za-z0-9_-]{1,128}$`)
+	validProjectARNRE = regexp.MustCompile(`^arn:aws(?:-[a-z0-9-]+)?:(?:devicefarm|aatp):[a-z]{2}(?:-[a-z0-9]+)+-[0-9]+:[0-9]{12}:project:[A-Za-z0-9_-]{1,128}$`)
 	// AWS Device Farm device ARN (public devices have an empty account field "::"):
 	// arn:aws:devicefarm:us-west-2::device:<id> or ...:<12-digit-account>:device:<id>
-	validDeviceARNRE = regexp.MustCompile(`^arn:aws(?:-[a-z0-9-]+)?:devicefarm:[a-z]{2}(?:-[a-z0-9]+)+-[0-9]+:(?:[0-9]{12})?:device:[A-Za-z0-9_-]{1,128}$`)
+	validDeviceARNRE = regexp.MustCompile(`^arn:aws(?:-[a-z0-9-]+)?:(?:devicefarm|aatp):[a-z]{2}(?:-[a-z0-9]+)+-[0-9]+:(?:[0-9]{12})?:device:[A-Za-z0-9_-]{1,128}$`)
 	// AWS Device Farm remote access session ARN:
-	// arn:aws:devicefarm:us-west-2:123456789012:session:<project-id>/<session-id>
-	validSessionARNRE = regexp.MustCompile(`^arn:aws(?:-[a-z0-9-]+)?:devicefarm:[a-z]{2}(?:-[a-z0-9]+)+-[0-9]+:[0-9]{12}:(?:session|remote-access-session):[A-Za-z0-9_-]{1,128}(?:/[A-Za-z0-9_-]{1,128})?$`)
+	// arn:aws:devicefarm:us-west-2:123456789012:session:<project-id>/<session-id>/<index>
+	validSessionARNRE = regexp.MustCompile(`^arn:aws(?:-[a-z0-9-]+)?:(?:devicefarm|aatp):[a-z]{2}(?:-[a-z0-9]+)+-[0-9]+:[0-9]{12}:(?:session|remote-access-session):[A-Za-z0-9_-]{1,128}(?:/[A-Za-z0-9_-]{1,128}){0,3}$`)
 
 	// An adb serial reaches `adb -s`, so it starts alphanumeric. Device Farm
 	// serials look like 12345DFDEVICE, never host:port (the bridge is not a
@@ -428,6 +428,47 @@ func (rc resolvedConfig) awsEnv() []string {
 	return nil
 }
 
+// connectEnv returns the child environment for devicefarm-connect. When the
+// AWS CLI can export resolved credentials (`aws configure export-credentials`),
+// those temporary credentials are injected directly so `devicefarm-connect`
+// works with newer auth flows such as `aws login` (`login_session`) whose
+// credential provider older Go AWS SDK builds do not implement. On any failure
+// (e.g. an older aws CLI), it falls back to rc.env().
+func (d *Driver) connectEnv(ctx context.Context, rc resolvedConfig) []string {
+	base := rc.env()
+	awsBin := d.findAWS(d.cfg.AWSCLI)
+	if awsBin == "" {
+		return base
+	}
+	ectx, cancel := context.WithTimeout(ctx, cleanupTimeout)
+	defer cancel()
+	args := rc.withProfile("configure", "export-credentials", "--format", "process")
+	stdout, _, err := d.run(ectx, awsBin, args, rc.awsEnv())
+	if err != nil {
+		return base
+	}
+	var exported struct {
+		AccessKeyID     string `json:"AccessKeyId"`
+		SecretAccessKey string `json:"SecretAccessKey"`
+		SessionToken    string `json:"SessionToken"`
+	}
+	if json.Unmarshal([]byte(stdout), &exported) != nil || exported.AccessKeyID == "" || exported.SecretAccessKey == "" {
+		return base
+	}
+	env := []string{
+		"AWS_REGION=" + rc.region,
+		"AWS_ACCESS_KEY_ID=" + exported.AccessKeyID,
+		"AWS_SECRET_ACCESS_KEY=" + exported.SecretAccessKey,
+	}
+	if exported.SessionToken != "" {
+		env = append(env, "AWS_SESSION_TOKEN="+exported.SessionToken)
+	}
+	// Strip profile variables so devicefarm-connect uses the exported env
+	// credentials instead of re-reading a profile with `login_session`.
+	env = append(env, profileEnvVars...)
+	return env
+}
+
 // Account reports CLI installation status, active AWS caller identity, and
 // available Device Farm project ARNs.
 func (d *Driver) Account(ctx context.Context) cloud.AccountStatus {
@@ -676,7 +717,7 @@ func (d *Driver) Catalog(ctx context.Context, scope string) (cloud.Catalog, erro
 			Platform:   "android",
 			OSVersion:  strings.TrimSpace(dev.OS),
 			Form:       strings.ToLower(strings.TrimSpace(dev.FormFactor)),
-			RealDevice: true,
+			RealDevice: !strings.Contains(strings.ToLower(modelName), "emulator"),
 			Available:  avail == "AVAILABLE" || avail == "HIGHLY_AVAILABLE",
 		})
 	}
@@ -782,11 +823,24 @@ func (d *Driver) guardLocalADB(ctx context.Context) error {
 		ErrLocalADBDevices, strings.Join(serials, ", "))
 }
 
+// canonicalDeviceFarmARN normalizes AWS's internal legacy service name
+// ("aatp") to "devicefarm" so ARNs returned by create/get/stop/device-list
+// compare equal and always pass devicefarm-connect's ARN check.
+func canonicalDeviceFarmARN(s string) string {
+	s = strings.TrimSpace(s)
+	parts := strings.SplitN(s, ":", 6)
+	if len(parts) == 6 && parts[0] == "arn" && parts[2] == "aatp" {
+		parts[2] = "devicefarm"
+		return strings.Join(parts, ":")
+	}
+	return s
+}
+
 // regionFromARN returns the region of a Device Farm ARN
-// (arn:<partition>:devicefarm:<region>:...), or "" when s has none.
+// (arn:<partition>:devicefarm|aatp:<region>:...), or "" when s has none.
 func regionFromARN(s string) string {
 	parts := strings.SplitN(strings.TrimSpace(s), ":", 6)
-	if len(parts) < 6 || parts[0] != "arn" || parts[2] != "devicefarm" || !ValidRegion(parts[3]) {
+	if len(parts) < 6 || parts[0] != "arn" || (parts[2] != "devicefarm" && parts[2] != "aatp") || !ValidRegion(parts[3]) {
 		return ""
 	}
 	return parts[3]
@@ -872,7 +926,7 @@ func (d *Driver) Reserve(ctx context.Context, req cloud.StartRequest) (cloud.Tun
 	if err := json.Unmarshal([]byte(stdout), &arnOnly); err != nil {
 		return cloud.TunnelReservation{}, fmt.Errorf("%w: AWS Device Farm returned an unreadable create response", cloud.ErrUpstream)
 	}
-	sessionARN := arnOnly.RemoteAccessSession.ARN
+	sessionARN := canonicalDeviceFarmARN(arnOnly.RemoteAccessSession.ARN)
 	if !ValidSessionARN(sessionARN) {
 		return cloud.TunnelReservation{}, fmt.Errorf("%w: AWS Device Farm returned an invalid session ARN", cloud.ErrUpstream)
 	}
@@ -897,6 +951,7 @@ func (d *Driver) Reserve(ctx context.Context, req cloud.StartRequest) (cloud.Tun
 		return created0, fmt.Errorf("%w: AWS Device Farm returned an unreadable create response", cloud.ErrUpstream)
 	}
 	sess := created.RemoteAccessSession
+	sess.ARN = sessionARN
 
 	for !strings.EqualFold(sess.Status, "RUNNING") {
 		if isTerminalSessionStatus(sess.Status) {
@@ -934,13 +989,12 @@ func (d *Driver) Reserve(ctx context.Context, req cloud.StartRequest) (cloud.Tun
 			d.bestEffortStop(awsBin, rc, sess.ARN)
 			return created0, fmt.Errorf("%w: AWS Device Farm returned an unreadable session status", cloud.ErrUpstream)
 		}
-		if polled.RemoteAccessSession.ARN != "" && polled.RemoteAccessSession.ARN != sess.ARN {
+		polledARN := canonicalDeviceFarmARN(polled.RemoteAccessSession.ARN)
+		if polledARN != "" && polledARN != sess.ARN {
 			d.bestEffortStop(awsBin, rc, sess.ARN)
 			return created0, fmt.Errorf("%w: AWS Device Farm returned a different session ARN", cloud.ErrUpstream)
 		}
-		if polled.RemoteAccessSession.ARN == "" {
-			polled.RemoteAccessSession.ARN = sess.ARN
-		}
+		polled.RemoteAccessSession.ARN = sess.ARN
 		sess = polled.RemoteAccessSession
 	}
 
@@ -1030,8 +1084,9 @@ func (d *Driver) Connect(ctx context.Context, res cloud.TunnelReservation) (clou
 	// add` can start one, so it never restarts the adb server under it.
 	d.markBridge(true)
 
+	connEnv := d.connectEnv(ctx, rc)
 	addCtx, cancel := context.WithTimeout(ctx, d.connectTimeout)
-	stdout, stderr, err := d.run(addCtx, dcBin, []string{"device", "add", "--session-arn", res.SessionID}, rc.env())
+	stdout, stderr, err := d.run(addCtx, dcBin, []string{"device", "add", "--session-arn", res.SessionID}, connEnv)
 	cancel()
 	if err != nil {
 		d.detachLocked(dcBin, rc, res.SessionID)
@@ -1046,8 +1101,13 @@ func (d *Driver) Connect(ctx context.Context, res cloud.TunnelReservation) (clou
 		return cloud.TunnelHandle{}, err
 	}
 
-	serial, err := d.waitForSerial(ctx, dcBin, rc, res.SessionID)
+	serial, err := d.waitForSerial(ctx, dcBin, connEnv, res.SessionID)
 	if err != nil {
+		d.detachLocked(dcBin, rc, res.SessionID)
+		return cloud.TunnelHandle{}, err
+	}
+
+	if err := d.waitForPresence(ctx, serial); err != nil {
 		d.detachLocked(dcBin, rc, res.SessionID)
 		return cloud.TunnelHandle{}, err
 	}
@@ -1168,8 +1228,9 @@ func parseDeviceList(out string) ([]attachedDevice, error) {
 // that names another session never matches; a sole device that names none is
 // taken as ours.
 func serialFor(devs []attachedDevice, sessionARN string) string {
+	want := canonicalDeviceFarmARN(sessionARN)
 	for _, dev := range devs {
-		if dev.SessionARN == sessionARN && ValidADBSerial(dev.Serial) {
+		if canonicalDeviceFarmARN(dev.SessionARN) == want && ValidADBSerial(dev.Serial) {
 			return dev.Serial
 		}
 	}
@@ -1185,12 +1246,12 @@ func ValidADBSerial(s string) bool { return validADBSerialRE.MatchString(s) }
 
 // waitForSerial polls `device list --json` until the session's device shows an
 // adb serial, the connect timeout passes, or ctx ends.
-func (d *Driver) waitForSerial(ctx context.Context, dcBin string, rc resolvedConfig, sessionARN string) (string, error) {
+func (d *Driver) waitForSerial(ctx context.Context, dcBin string, env []string, sessionARN string) (string, error) {
 	deadline := time.NewTimer(d.connectTimeout)
 	defer deadline.Stop()
 	lastProblem := "no device reported for the session"
 	for {
-		stdout, stderr, err := d.run(ctx, dcBin, []string{"device", "list", "--json"}, rc.env())
+		stdout, stderr, err := d.run(ctx, dcBin, []string{"device", "list", "--json"}, env)
 		switch {
 		case err != nil:
 			lastProblem = cliFailure(stdout, stderr, err)
@@ -1214,6 +1275,38 @@ func (d *Driver) waitForSerial(ctx context.Context, dcBin string, rc resolvedCon
 			timer.Stop()
 			return "", fmt.Errorf("%w: timed out waiting for the Device Farm device to appear in adb: %s", cloud.ErrUpstream, lastProblem)
 		case <-timer.C:
+		}
+	}
+}
+
+// waitForPresence waits for loupe's adb tracker to reconnect to the new
+// devicefarm-connect bridge and register serial as "device", so the target is
+// ready to open as soon as the session transitions to active.
+func (d *Driver) waitForPresence(ctx context.Context, serial string) error {
+	if d.cfg.Presence == nil {
+		return nil
+	}
+	if d.cfg.Presence(serial) == "device" {
+		return nil
+	}
+	deadline := time.NewTimer(d.connectTimeout)
+	defer deadline.Stop()
+	tick := time.NewTicker(200 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		state := d.cfg.Presence(serial)
+		if state == "device" {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-deadline.C:
+			if state == "" {
+				state = "absent"
+			}
+			return fmt.Errorf("%w: timed out waiting for loupe adb tracker to see %s (state=%s)", cloud.ErrUpstream, serial, state)
+		case <-tick.C:
 		}
 	}
 }

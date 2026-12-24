@@ -478,3 +478,101 @@ func TestNewADBListerUsesTheConfiguredAdb(t *testing.T) {
 		t.Fatalf("got %v, %v", got, err)
 	}
 }
+
+func TestConnectExportsCredentialsForAWSLogin(t *testing.T) {
+	var seenEnv []string
+	var sawExport bool
+	drv := NewDriver(Config{
+		AWSCLI:           "/fake/aws",
+		DeviceConnectCLI: "/fake/devicefarm-connect",
+		FindAWS:          func(string) string { return "/fake/aws" },
+		FindConnect:      func(string) string { return "/fake/devicefarm-connect" },
+		LocalADBDevices:  func(context.Context) ([]string, error) { return nil, nil },
+		RegisterBridge:   func(string, func() bool) func() { return func() {} },
+		Getenv:           func(string) string { return "" },
+		RunCLI: func(_ context.Context, bin string, args []string, env []string) (string, string, error) {
+			switch bin {
+			case "/fake/aws":
+				if strings.Join(args, " ") == "configure export-credentials --format process" {
+					sawExport = true
+					return `{"Version":1,"AccessKeyId":"ASIAFAKE","SecretAccessKey":"secret-fake","SessionToken":"tok-fake"}`, "", nil
+				}
+			case "/fake/devicefarm-connect":
+				switch args[0] + " " + args[1] {
+				case "device add":
+					seenEnv = append([]string(nil), env...)
+					return "devicefarm-connect listening on port 5037", "", nil
+				case "device list":
+					return `{"devices":[{"serial":"emulator-5554","sessionArn":"` + testSessionARN + `"}]}`, "", nil
+				case "device remove", "bridge stop":
+					return "", "", nil
+				}
+			}
+			return "", "", errors.New("unexpected call: " + bin + " " + strings.Join(args, " "))
+		},
+	})
+	h, err := drv.Connect(context.Background(), cloud.TunnelReservation{SessionID: testSessionARN})
+	if err != nil {
+		t.Fatalf("Connect = %v", err)
+	}
+	defer h.Close()
+	if !sawExport {
+		t.Fatal("expected aws configure export-credentials to run")
+	}
+	for _, want := range []string{"AWS_ACCESS_KEY_ID=ASIAFAKE", "AWS_SECRET_ACCESS_KEY=secret-fake", "AWS_SESSION_TOKEN=tok-fake", "AWS_PROFILE", "AWS_DEFAULT_PROFILE"} {
+		found := false
+		for _, e := range seenEnv {
+			if e == want {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("device add env %v missing %q", seenEnv, want)
+		}
+	}
+}
+
+func TestConnectWaitsForPresenceBeforeReturning(t *testing.T) {
+	var checks int
+	var mu sync.Mutex
+	f := &bridgeFake{}
+	drv := f.driver(func(c *Config) {
+		c.Presence = func(id string) string {
+			mu.Lock()
+			defer mu.Unlock()
+			checks++
+			if id == "12345DFDEVICE" && checks >= 3 {
+				return "device"
+			}
+			return "missing"
+		}
+	})
+	drv.connectTimeout = 2 * time.Second
+	h, err := drv.Connect(context.Background(), cloud.TunnelReservation{SessionID: testSessionARN})
+	if err != nil {
+		t.Fatalf("Connect = %v", err)
+	}
+	defer h.Close()
+	mu.Lock()
+	got := checks
+	mu.Unlock()
+	if got < 3 {
+		t.Fatalf("Presence checks = %d, want >= 3", got)
+	}
+}
+
+func TestCanonicalDeviceFarmARNAndSerialMatch(t *testing.T) {
+	aatp := "arn:aws:aatp:us-west-2:123456789012:session:proj-1/sess-1/00000"
+	want := "arn:aws:devicefarm:us-west-2:123456789012:session:proj-1/sess-1/00000"
+	if got := canonicalDeviceFarmARN(aatp); got != want {
+		t.Fatalf("canonicalDeviceFarmARN = %q, want %q", got, want)
+	}
+	if got := regionFromARN(aatp); got != "us-west-2" {
+		t.Fatalf("regionFromARN = %q, want us-west-2", got)
+	}
+	devs := []attachedDevice{{Serial: "emulator-5554", SessionARN: aatp}}
+	if got := serialFor(devs, want); got != "emulator-5554" {
+		t.Fatalf("serialFor = %q, want emulator-5554", got)
+	}
+}

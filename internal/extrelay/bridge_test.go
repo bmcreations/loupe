@@ -221,3 +221,67 @@ func TestStartFailures(t *testing.T) {
 		})
 	}
 }
+
+// StartStream passes the relay's accept-order stream id to dial so callers can
+// distinguish ordered sockets (such as scrcpy video then control) without a
+// race between dial goroutines.
+func TestStartStreamPassesStreamID(t *testing.T) {
+	f := newFakeRelay(t)
+	go f.send(t, frameReady, 0, "loupe-relay 1")
+	gotVideo := make(chan string, 1)
+	gotCtrl := make(chan string, 1)
+	b, err := StartStream(f.r, f.w, func(_ context.Context, id uint32) (net.Conn, error) {
+		a, c := net.Pipe()
+		switch id {
+		case 1:
+			go func() {
+				defer a.Close()
+				buf, _ := io.ReadAll(a)
+				gotVideo <- string(buf)
+			}()
+			return c, nil
+		case 2:
+			go func() {
+				defer a.Close()
+				buf, _ := io.ReadAll(a)
+				gotCtrl <- string(buf)
+			}()
+			return c, nil
+		default:
+			a.Close()
+			c.Close()
+			return nil, errors.New("unexpected id")
+		}
+	}, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+
+	f.send(t, frameOpen, 1, "")
+	f.send(t, frameOpen, 2, "")
+	f.send(t, frameOpen, 3, "")
+	f.send(t, frameData, 2, "ctrl")
+	f.send(t, frameData, 1, "vid")
+	f.send(t, frameClose, 1, "")
+	f.send(t, frameClose, 2, "")
+
+	if v := <-gotVideo; v != "vid" {
+		t.Fatalf("stream 1 got %q, want %q", v, "vid")
+	}
+	if c := <-gotCtrl; c != "ctrl" {
+		t.Fatalf("stream 2 got %q, want %q", c, "ctrl")
+	}
+	// Stream 3 must be reset.
+	deadline := time.After(5 * time.Second)
+	for {
+		select {
+		case fr := <-f.frames:
+			if fr.id == 3 && fr.typ == frameReset {
+				return
+			}
+		case <-deadline:
+			t.Fatal("expected RESET for unexpected stream id 3")
+		}
+	}
+}

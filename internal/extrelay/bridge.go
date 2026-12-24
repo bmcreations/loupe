@@ -55,7 +55,7 @@ const (
 type Bridge struct {
 	r    io.Reader
 	w    io.WriteCloser
-	dial func(context.Context) (net.Conn, error)
+	dial func(context.Context, uint32) (net.Conn, error)
 
 	wmu sync.Mutex // one frame at a time to the relay
 
@@ -84,6 +84,16 @@ type stream struct {
 // text run-as printed in place of starting it. The caller owns the process
 // and kills it when Start fails.
 func Start(r io.Reader, w io.WriteCloser, dial func(context.Context) (net.Conn, error), wait time.Duration) (*Bridge, error) {
+	return StartStream(r, w, func(ctx context.Context, _ uint32) (net.Conn, error) {
+		return dial(ctx)
+	}, wait)
+}
+
+// StartStream is like Start, except dial also receives the relay's monotonic
+// 1-based stream id assigned in accept order. Callers whose protocol attaches
+// meaning to connection order (such as scrcpy's video-then-control sockets)
+// use id to match each connection without racing across dial goroutines.
+func StartStream(r io.Reader, w io.WriteCloser, dial func(context.Context, uint32) (net.Conn, error), wait time.Duration) (*Bridge, error) {
 	type first struct {
 		typ     byte
 		payload []byte
@@ -233,7 +243,7 @@ func (b *Bridge) open(id uint32) {
 	b.mu.Unlock()
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), dialTimeout)
-		conn, err := b.dial(ctx)
+		conn, err := b.dial(ctx, id)
 		cancel()
 		if err != nil {
 			b.forget(id)
@@ -251,6 +261,8 @@ func (b *Bridge) open(id uint32) {
 				if p == nil {
 					if cw, ok := conn.(interface{ CloseWrite() error }); ok {
 						cw.CloseWrite()
+					} else {
+						conn.Close()
 					}
 					return
 				}

@@ -115,6 +115,8 @@ func TestValidation(t *testing.T) {
 
 	validSessions := []string{
 		testSessionARN,
+		"arn:aws:devicefarm:us-west-2:123456789012:session:proj-1/sess-1/00000",
+		"arn:aws:aatp:us-west-2:123456789012:session:proj-1/sess-1/00000",
 		"arn:aws:devicefarm:us-west-2:123456789012:remote-access-session:abc-123",
 	}
 	for _, s := range validSessions {
@@ -127,7 +129,7 @@ func TestValidation(t *testing.T) {
 		testProjectARN,
 		testDeviceARN,
 		"arn:aws:devicefarm:us-west-2:123456789012:session:../escape",
-		"arn:aws:devicefarm:us-west-2:123456789012:session:a/b/c",
+		"arn:aws:devicefarm:us-west-2:123456789012:session:a/b/c/d/e",
 		testSessionARN + " --flag",
 	}
 	for _, s := range invalidSessions {
