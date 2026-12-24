@@ -133,6 +133,12 @@ func TestCloudDepsCarryTheADBFlag(t *testing.T) {
 	}
 }
 
+func TestBrowserStackRequiresOptIn(t *testing.T) {
+	if !snapshotCloudFactories()["browserstack"].experimental {
+		t.Fatal("browserstack must be registered as experimental")
+	}
+}
+
 func TestExperimentalCloudProviders(t *testing.T) {
 	var built []string
 	factory := func(id string) cloudFactory {
