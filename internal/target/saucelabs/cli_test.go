@@ -130,7 +130,11 @@ func TestConnectAgainstRealGrammarCLI(t *testing.T) {
 		t.Fatal(err)
 	}
 	adb := &fakeADB{}
-	drv := signedInDriver(t, adb.config(Config{FindCLI: func(string) string { return script }}))
+	cfg := adb.config(Config{FindCLI: func(string) string { return script }})
+	// Keep the fallback beyond the test deadline. Fake adb would otherwise
+	// succeed even if the shell hadn't started and written the record yet.
+	cfg.StartTimeout = defaultStartTimeout
+	drv := signedInDriver(t, cfg)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
