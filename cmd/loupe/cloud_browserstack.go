@@ -8,7 +8,7 @@ import (
 )
 
 func init() {
-	addCloudProvider("browserstack", func(d cloudDeps) (cloud.Provider, error) {
+	addExperimentalCloudProvider("browserstack", func(d cloudDeps) (cloud.Provider, error) {
 		return browserstack.NewProvider(browserstack.Config{
 			Creds:     d.Creds,
 			StatePath: filepath.Join(d.Dir, "cloud-browserstack.json"),

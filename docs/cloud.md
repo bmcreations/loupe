@@ -83,10 +83,8 @@ with [`-experimental-cloud`](agent-api.md#cloud-device-providers).
   kill-server through it. `device remove` and `bridge stop` do not end the
   billed session; only `aws devicefarm stop-remote-access-session` does.
   Remote access is Android 9 and up, in us-west-2 only.
-- **BrowserStack** works only with a Custom Device Lab: dedicated or private
-  devices reached through the `browserstack` binary's `device-tunnel`
-  command. The public App Automate and Live device clouds are a different
-  product and this provider cannot reach them.
+- [BrowserStack Custom Device Lab](#browserstack-custom-device-lab) is
+  experimental and disabled by default.
 - **Limrun** and **Argent** are drafts and not ready to rely on. Limrun's iOS
   simulators do not handle rotation fully. Argent's targets register but have
   no live video: Argent streams over MoQ and loupe has no MoQ client, so its
@@ -103,3 +101,36 @@ with [`-experimental-cloud`](agent-api.md#cloud-device-providers).
   Both support `force=1`. The forced drop tries the release once, then drops
   the record, and the `warning` names the Limrun instance or Argent lease
   that may still be billing.
+
+### BrowserStack Custom Device Lab
+
+> **Experimental and disabled by default.** This provider hasn't been tested
+> against a live BrowserStack Enterprise organization.
+
+You need dedicated or private Android devices in a Custom Device Lab (CDL)
+and the `browserstack` CLI with `device-tunnel`. The public App Automate and
+Live device clouds aren't supported.
+
+Set `BROWSERSTACK_USERNAME` and `BROWSERSTACK_ACCESS_KEY` in the server
+environment. Start loupe with `loupe -experimental-cloud=browserstack` or
+use the environment variable below.
+
+```sh
+LOUPE_EXPERIMENTAL_CLOUD=browserstack loupe
+```
+
+In another terminal, check the account and catalog without starting a session.
+
+```sh
+loupe cloud probe browserstack
+```
+
+The live probe starts one session, checks a screenshot, the UI tree and
+Home button input, then releases the session. It may incur charges.
+
+```sh
+loupe cloud probe browserstack --live
+```
+
+Both commands print a redacted Markdown report you can paste into GitHub.
+If the probe can't confirm release, check the session in BrowserStack.

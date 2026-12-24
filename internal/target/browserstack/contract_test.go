@@ -115,6 +115,9 @@ func activeSessions(mgr *cloud.ADBTunnelManager) []cloud.Session {
 func TestMeta(t *testing.T) {
 	d := NewDriver(Config{Getenv: emptyEnv, FindCLI: func() string { return "" }})
 	m := d.Meta()
+	if !m.Experimental {
+		t.Fatal("BrowserStack should be experimental")
+	}
 	if m.ID != "browserstack" || m.Label != "BrowserStack" || m.Kind != cloud.KindADBTunnel {
 		t.Fatalf("Meta = %+v", m)
 	}

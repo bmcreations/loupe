@@ -265,11 +265,12 @@ func credEnv(creds cloud.Credentials) []string {
 // Meta describes the BrowserStack provider to clients.
 func (d *Driver) Meta() cloud.ProviderMeta {
 	return cloud.ProviderMeta{
-		ID:        ProviderID,
-		Label:     "BrowserStack",
-		Kind:      cloud.KindADBTunnel,
-		Platforms: []string{"android"},
-		AuthModes: []cloud.AuthMode{cloud.AuthAPIKey},
+		ID:           ProviderID,
+		Label:        "BrowserStack",
+		Experimental: true,
+		Kind:         cloud.KindADBTunnel,
+		Platforms:    []string{"android"},
+		AuthModes:    []cloud.AuthMode{cloud.AuthAPIKey},
 	}
 }
 

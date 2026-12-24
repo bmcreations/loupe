@@ -1583,7 +1583,8 @@ What differs per provider. Provider authors: see [cloud.md](cloud.md).
   `{"kind":"adb","action":"restart-skipped"}`. Without a registration it
   still skips the restart when `lsof` shows the port held by a process not
   named adb.
-- **BrowserStack** needs a Custom Device Lab (dedicated or private devices).
+- [BrowserStack Custom Device Lab](cloud.md#browserstack-custom-device-lab)
+  is experimental and disabled by default. It requires dedicated or private devices.
   The public App Automate and Live device clouds are not reachable.
 - **Limrun** and **Argent** are drafts. Argent devices have no live video, so
   their viewer does not open; Limrun's iOS simulators do not handle rotation
