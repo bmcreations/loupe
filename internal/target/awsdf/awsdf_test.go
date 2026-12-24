@@ -1782,6 +1782,12 @@ func TestRelease(t *testing.T) {
 		}
 		var dc []string
 		for _, c := range calls[1:] {
+			if c.bin == fakeAWSBin && contains(c.args, "export-credentials") {
+				if len(dc) != 0 {
+					t.Fatalf("export-credentials ran after devicefarm-connect calls %v", dc)
+				}
+				continue
+			}
 			if c.bin != fakeDCBin {
 				t.Fatalf("unexpected call %+v", c)
 			}

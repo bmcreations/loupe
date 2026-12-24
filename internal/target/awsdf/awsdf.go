@@ -80,7 +80,7 @@ var (
 	validDeviceARNRE = regexp.MustCompile(`^arn:aws(?:-[a-z0-9-]+)?:(?:devicefarm|aatp):[a-z]{2}(?:-[a-z0-9]+)+-[0-9]+:(?:[0-9]{12})?:device:[A-Za-z0-9_-]{1,128}$`)
 	// AWS Device Farm remote access session ARN:
 	// arn:aws:devicefarm:us-west-2:123456789012:session:<project-id>/<session-id>/<index>
-	validSessionARNRE = regexp.MustCompile(`^arn:aws(?:-[a-z0-9-]+)?:(?:devicefarm|aatp):[a-z]{2}(?:-[a-z0-9]+)+-[0-9]+:[0-9]{12}:(?:session|remote-access-session):[A-Za-z0-9_-]{1,128}(?:/[A-Za-z0-9_-]{1,128}){0,3}$`)
+	validSessionARNRE = regexp.MustCompile(`^arn:aws(?:-[a-z0-9-]+)?:(?:devicefarm|aatp):[a-z]{2}(?:-[a-z0-9]+)+-[0-9]+:[0-9]{12}:(?:session|remote-access-session):[A-Za-z0-9_-]{1,128}(?:/[A-Za-z0-9_-]{1,128}){0,2}$`)
 
 	// An adb serial reaches `adb -s`, so it starts alphanumeric. Device Farm
 	// serials look like 12345DFDEVICE, never host:port (the bridge is not a
@@ -136,6 +136,7 @@ type Config struct {
 
 	// Optional overrides for testing; nil uses real CLI discovery and execution.
 	RunCLI         RunFunc
+	RunSecretCLI   RunFunc
 	FindAWS        func(override string) string
 	FindConnect    func(override string) string
 	Getenv         func(string) string
@@ -154,6 +155,7 @@ type Driver struct {
 	cfg            Config
 	creds          *cloud.CredStore
 	run            RunFunc
+	runSecret      RunFunc
 	findAWS        func(override string) string
 	findConnect    func(override string) string
 	getenv         func(string) string
@@ -203,6 +205,7 @@ func NewDriver(cfg Config) *Driver {
 		cfg:            cfg,
 		creds:          cfg.Creds,
 		run:            cfg.RunCLI,
+		runSecret:      cfg.RunSecretCLI,
 		findAWS:        cfg.FindAWS,
 		findConnect:    cfg.FindConnect,
 		getenv:         cfg.Getenv,
@@ -211,6 +214,13 @@ func NewDriver(cfg Config) *Driver {
 	}
 	if d.run == nil {
 		d.run = defaultRunCLI
+	}
+	if d.runSecret == nil {
+		if cfg.RunCLI != nil {
+			d.runSecret = cfg.RunCLI
+		} else {
+			d.runSecret = defaultRunMemoryCLI
+		}
 	}
 	if d.findAWS == nil {
 		d.findAWS = FindAWSCLI
@@ -443,7 +453,7 @@ func (d *Driver) connectEnv(ctx context.Context, rc resolvedConfig) []string {
 	ectx, cancel := context.WithTimeout(ctx, cleanupTimeout)
 	defer cancel()
 	args := rc.withProfile("configure", "export-credentials", "--format", "process")
-	stdout, _, err := d.run(ectx, awsBin, args, rc.awsEnv())
+	stdout, _, err := d.runSecret(ectx, awsBin, args, rc.awsEnv())
 	if err != nil {
 		return base
 	}
@@ -462,6 +472,10 @@ func (d *Driver) connectEnv(ctx context.Context, rc resolvedConfig) []string {
 	}
 	if exported.SessionToken != "" {
 		env = append(env, "AWS_SESSION_TOKEN="+exported.SessionToken)
+	} else {
+		// Prevent an inherited session/security token from pairing with
+		// static exported keys.
+		env = append(env, "AWS_SESSION_TOKEN", "AWS_SECURITY_TOKEN")
 	}
 	// Strip profile variables so devicefarm-connect uses the exported env
 	// credentials instead of re-reading a profile with `login_session`.
@@ -559,9 +573,13 @@ func (d *Driver) listProjectARNs(ctx context.Context, awsBin string, rc resolved
 	var scopes []string
 	seen := map[string]bool{}
 	for _, p := range resp.Projects {
-		if ValidProjectARN(p.ARN) && !seen[p.ARN] {
-			seen[p.ARN] = true
-			scopes = append(scopes, p.ARN)
+		if !ValidProjectARN(p.ARN) {
+			continue
+		}
+		arn := canonicalDeviceFarmARN(p.ARN)
+		if !seen[arn] {
+			seen[arn] = true
+			scopes = append(scopes, arn)
 		}
 	}
 	return scopes
@@ -712,7 +730,7 @@ func (d *Driver) Catalog(ctx context.Context, scope string) (cloud.Catalog, erro
 		}
 		avail := strings.ToUpper(strings.TrimSpace(dev.Availability))
 		models = append(models, cloud.CatalogModel{
-			ID:         dev.ARN,
+			ID:         canonicalDeviceFarmARN(dev.ARN),
 			Model:      modelName,
 			Platform:   "android",
 			OSVersion:  strings.TrimSpace(dev.OS),
@@ -1369,6 +1387,7 @@ func (d *Driver) bridgeRunning(ctx context.Context, dcBin string, env []string) 
 func (d *Driver) detachLocked(dcBin string, rc resolvedConfig, sessionARN string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), localCleanupTimeout)
 	defer cancel()
+	connEnv := d.connectEnv(ctx, rc)
 
 	var firstErr error
 	note := func(op, stdout, stderr string, err error) {
@@ -1377,7 +1396,7 @@ func (d *Driver) detachLocked(dcBin string, rc resolvedConfig, sessionARN string
 		}
 	}
 
-	stdout, stderr, err := d.run(ctx, dcBin, []string{"device", "remove", "--session-arn", sessionARN}, rc.env())
+	stdout, stderr, err := d.run(ctx, dcBin, []string{"device", "remove", "--session-arn", sessionARN}, connEnv)
 	if err != nil {
 		if isNothingToDetach(stdout, stderr) && isBridgeDown(stdout, stderr) {
 			d.markBridge(false)
@@ -1388,7 +1407,7 @@ func (d *Driver) detachLocked(dcBin string, rc resolvedConfig, sessionARN string
 		if !isNothingToDetach(stdout, stderr) {
 			note("detach AWS Device Farm device", stdout, stderr, err)
 		}
-		running, serr := d.bridgeRunning(ctx, dcBin, rc.env())
+		running, serr := d.bridgeRunning(ctx, dcBin, connEnv)
 		if serr != nil {
 			if firstErr == nil {
 				firstErr = fmt.Errorf("%w: %v", cloud.ErrUpstream, serr)
@@ -1402,7 +1421,7 @@ func (d *Driver) detachLocked(dcBin string, rc resolvedConfig, sessionARN string
 	}
 
 	// The bridge is up. It is shared: stop it only once nothing is attached.
-	stdout, stderr, err = d.run(ctx, dcBin, []string{"device", "list", "--json"}, rc.env())
+	stdout, stderr, err = d.run(ctx, dcBin, []string{"device", "list", "--json"}, connEnv)
 	if err != nil {
 		note("list attached devices", stdout, stderr, err)
 		return firstErr
@@ -1415,7 +1434,7 @@ func (d *Driver) detachLocked(dcBin string, rc resolvedConfig, sessionARN string
 	if len(devs) > 0 {
 		return firstErr
 	}
-	stdout, stderr, err = d.run(ctx, dcBin, []string{"bridge", "stop"}, rc.env())
+	stdout, stderr, err = d.run(ctx, dcBin, []string{"bridge", "stop"}, connEnv)
 	if err != nil && !isNothingToDetach(stdout, stderr) {
 		note("stop devicefarm-connect bridge", stdout, stderr, err)
 		return firstErr

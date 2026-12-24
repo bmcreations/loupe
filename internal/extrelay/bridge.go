@@ -262,7 +262,9 @@ func (b *Bridge) open(id uint32) {
 					if cw, ok := conn.(interface{ CloseWrite() error }); ok {
 						cw.CloseWrite()
 					} else {
-						conn.Close()
+						// Without half-close support, drop the stream cleanly so
+						// toRelay stops without emitting a spurious RESET.
+						b.forget(id)
 					}
 					return
 				}

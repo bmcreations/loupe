@@ -1,6 +1,7 @@
 package awsdf
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"os"
@@ -121,6 +122,35 @@ func defaultRunCLI(ctx context.Context, bin string, args []string, extraEnv []st
 	cmd.Stderr = errF
 	runErr := cmd.Run()
 	return readCapped(outF), readCapped(errF), runErr
+}
+
+// defaultRunMemoryCLI runs bin with in-memory pipe buffers so sensitive output
+// (such as `aws configure export-credentials`) never touches disk. It is only
+// for short-lived commands that do not spawn long-running background daemons.
+func defaultRunMemoryCLI(ctx context.Context, bin string, args []string, extraEnv []string) (string, string, error) {
+	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd.Env = buildChildEnv(extraEnv)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &cappedWriter{buf: &stdout, limit: maxCLIOutput}
+	cmd.Stderr = &cappedWriter{buf: &stderr, limit: maxCLIOutput}
+	err := cmd.Run()
+	return stdout.String(), stderr.String(), err
+}
+
+type cappedWriter struct {
+	buf   *bytes.Buffer
+	limit int
+}
+
+func (w *cappedWriter) Write(p []byte) (int, error) {
+	if rem := w.limit - w.buf.Len(); rem > 0 {
+		if len(p) <= rem {
+			_, _ = w.buf.Write(p)
+		} else {
+			_, _ = w.buf.Write(p[:rem])
+		}
+	}
+	return len(p), nil
 }
 
 // buildChildEnv is the environment a CLI child runs with: loupe's base and

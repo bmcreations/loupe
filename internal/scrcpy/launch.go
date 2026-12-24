@@ -276,7 +276,7 @@ func Launch(ctx context.Context, cfg Config) (*Session, error) {
 		if !isUnsupportedSocketSpec(out) {
 			return nil, fmt.Errorf("adb forward: %w (%s)", err, strings.TrimSpace(out))
 		}
-		portOut, tcpErr := s.adb(ctx, "forward", "tcp:0", socketName)
+		portOut, tcpErr := s.adbStdout(ctx, "forward", "tcp:0", socketName)
 		if tcpErr != nil {
 			if !isUnsupportedSocketSpec(portOut) {
 				return nil, fmt.Errorf("adb forward: %w (%s); tcp:0 fallback: %v (%s)", err, strings.TrimSpace(out), tcpErr, strings.TrimSpace(portOut))
@@ -284,7 +284,7 @@ func Launch(ctx context.Context, cfg Config) (*Session, error) {
 			useRelay = true
 			s.localSock = ""
 		} else {
-			port := strings.TrimSpace(portOut)
+			port := lastNonEmptyLine(portOut)
 			if n, perr := strconv.Atoi(port); perr != nil || n <= 0 || n > 65535 {
 				return nil, fmt.Errorf("adb forward tcp:0: invalid port %q", port)
 			}
@@ -606,6 +606,31 @@ func (s *Session) adb(ctx context.Context, args ...string) (string, error) {
 	return string(out), err
 }
 
+// adbStdout returns stdout on success, or stderr+stdout on failure, so adb
+// daemon startup notices on stderr cannot corrupt structured output like the
+// port printed by `adb forward tcp:0`.
+func (s *Session) adbStdout(ctx context.Context, args ...string) (string, error) {
+	cmd := exec.CommandContext(ctx, s.cfg.ADBPath, s.adbArgs(args...)...)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		combined := strings.TrimSpace(stderr.String() + "\n" + string(out))
+		return combined, err
+	}
+	return string(out), nil
+}
+
+func lastNonEmptyLine(s string) string {
+	lines := strings.Split(s, "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		if l := strings.TrimSpace(lines[i]); l != "" {
+			return l
+		}
+	}
+	return ""
+}
+
 // dialVideo connects the video socket and consumes the dummy byte, retrying
 // both together.
 //
@@ -765,11 +790,12 @@ func (s *Session) startRelay(ctx context.Context, scid string) (videoCh, control
 	}
 
 	remotePath := "/data/local/tmp/loupe-relay-" + scid
-	if out, err := s.adb(ctx, "push", tmpPath, remotePath); err != nil {
-		return nil, nil, nil, fmt.Errorf("push loupe-relay: %w (%s)", err, strings.TrimSpace(out))
-	}
 	removeRemote := func() {
 		_, _ = s.adb(context.Background(), "shell", "rm", "-f", remotePath)
+	}
+	if out, err := s.adb(ctx, "push", tmpPath, remotePath); err != nil {
+		removeRemote()
+		return nil, nil, nil, fmt.Errorf("push loupe-relay: %w (%s)", err, strings.TrimSpace(out))
 	}
 	if out, err := s.adb(ctx, "shell", "chmod", "755", remotePath); err != nil {
 		removeRemote()
@@ -830,11 +856,20 @@ func (s *Session) startRelay(ctx context.Context, scid string) (videoCh, control
 		}
 	}
 
+	stopCancel := context.AfterFunc(ctx, func() {
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+	})
 	br, err := extrelay.StartStream(stdout, stdin, dial, 8*time.Second)
+	stopCancel()
 	if err != nil {
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
 		removeRemote()
+		if ctx.Err() != nil {
+			return nil, nil, nil, ctx.Err()
+		}
 		if msg := strings.TrimSpace(stderr.String()); msg != "" {
 			return nil, nil, nil, fmt.Errorf("%w: %s", err, msg)
 		}

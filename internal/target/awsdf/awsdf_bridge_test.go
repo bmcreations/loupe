@@ -576,3 +576,67 @@ func TestCanonicalDeviceFarmARNAndSerialMatch(t *testing.T) {
 		t.Fatalf("serialFor = %q, want emulator-5554", got)
 	}
 }
+
+func TestDetachUsesExportedCredentialsAndSecretRunner(t *testing.T) {
+	var secretCalls int
+	var envsByOp = map[string][]string{}
+	drv := NewDriver(Config{
+		FindAWS:         func(string) string { return "/fake/aws" },
+		FindConnect:     func(string) string { return "/fake/devicefarm-connect" },
+		LocalADBDevices: func(context.Context) ([]string, error) { return nil, nil },
+		RegisterBridge:  func(string, func() bool) func() { return func() {} },
+		Getenv:          func(string) string { return "" },
+		RunSecretCLI: func(_ context.Context, bin string, args []string, _ []string) (string, string, error) {
+			secretCalls++
+			if bin != "/fake/aws" || strings.Join(args, " ") != "configure export-credentials --format process" {
+				return "", "", errors.New("unexpected secret call: " + bin)
+			}
+			return `{"Version":1,"AccessKeyId":"AKIASTATIC","SecretAccessKey":"secret-static"}`, "", nil
+		},
+		RunCLI: func(_ context.Context, bin string, args []string, env []string) (string, string, error) {
+			if bin == "/fake/aws" {
+				t.Errorf("export-credentials must use RunSecretCLI, not RunCLI: %v", args)
+				return "", "", errors.New("unexpected aws call on RunCLI")
+			}
+			op := args[0] + " " + args[1]
+			envsByOp[op] = append([]string(nil), env...)
+			switch op {
+			case "device remove", "bridge stop":
+				return "", "", nil
+			case "device list":
+				return `{"devices":[]}`, "", nil
+			default:
+				return "", "", errors.New("unexpected call: " + op)
+			}
+		},
+	})
+
+	if err := drv.detachLocked("/fake/devicefarm-connect", resolvedConfig{region: DefaultRegion}, testSessionARN); err != nil {
+		t.Fatalf("detachLocked = %v", err)
+	}
+	if secretCalls != 1 {
+		t.Fatalf("RunSecretCLI calls = %d, want 1", secretCalls)
+	}
+	for _, op := range []string{"device remove", "device list", "bridge stop"} {
+		env := envsByOp[op]
+		for _, want := range []string{
+			"AWS_ACCESS_KEY_ID=AKIASTATIC",
+			"AWS_SECRET_ACCESS_KEY=secret-static",
+			"AWS_SESSION_TOKEN",
+			"AWS_SECURITY_TOKEN",
+			"AWS_PROFILE",
+			"AWS_DEFAULT_PROFILE",
+		} {
+			found := false
+			for _, e := range env {
+				if e == want {
+					found = true
+					break
+				}
+			}
+			if !found {
+				t.Fatalf("%s env %v missing %q", op, env, want)
+			}
+		}
+	}
+}
