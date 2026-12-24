@@ -12,12 +12,9 @@ import (
 	"maps"
 	"net/http"
 	"net/url"
-	"os"
-	"os/signal"
 	"regexp"
 	"slices"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/bmcreations/loupe/internal/cloud"
@@ -30,14 +27,15 @@ const cloudUsage = `usage: loupe cloud probe <provider> [--live] [--platform <p>
 
 Checks registration, account and catalog. Only --live starts a device and may
 incur charges. It checks the target, screenshot, UI and Home, then releases it.
-The default timeout is 3m. Cleanup has a separate 30s timeout.
+The default timeout is 5m. Cleanup can take up to 6m more, even after Ctrl-C.
 `
 
 var cloudProviderID = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`)
 
 type cloudProbe struct {
 	client                            *adminClient
-	out                               io.Writer
+	out, stderr                       io.Writer
+	cleanupTimeout                    time.Duration
 	provider, platform, device, scope string
 	live                              bool
 	secrets                           []string
@@ -53,7 +51,7 @@ func runCloud(args []string, out, stderr io.Writer) int {
 		fmt.Fprint(stderr, cloudUsage)
 		return 2
 	}
-	p := cloudProbe{provider: strings.ToLower(args[1]), out: out}
+	p := cloudProbe{provider: strings.ToLower(args[1]), out: out, stderr: stderr}
 	g := defaultCLIGlobals()
 	fs := flag.NewFlagSet("loupe cloud probe", flag.ContinueOnError)
 	// Flag errors can echo credentials and URLs.
@@ -64,7 +62,7 @@ func runCloud(args []string, out, stderr io.Writer) int {
 	fs.StringVar(&p.platform, "platform", "", "")
 	fs.StringVar(&p.device, "device", "", "")
 	fs.StringVar(&p.scope, "scope", "", "")
-	timeout := fs.Duration("timeout", 3*time.Minute, "")
+	timeout := fs.Duration("timeout", 5*time.Minute, "")
 	if err := fs.Parse(args[2:]); errors.Is(err, flag.ErrHelp) {
 		fmt.Fprint(out, cloudUsage)
 		return 0
@@ -81,8 +79,9 @@ func runCloud(args []string, out, stderr io.Writer) int {
 	client.http.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	defer client.http.CloseIdleConnections()
 	p.client = client
-	p.secrets = []string{client.token, p.scope, p.device}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	p.secrets = []string{client.token, p.device}
+	p.addScopes(p.scope)
+	ctx, stop := probeSignalContext(p.live)
 	defer stop()
 	ctx, cancel := context.WithTimeout(ctx, *timeout)
 	defer cancel()
@@ -96,20 +95,31 @@ func runCloud(args []string, out, stderr io.Writer) int {
 	return 0
 }
 
-// Only selected fields enter the report. Drop whole URLs, ARNs, email
-// addresses and account numbers before Sanitize clips the remaining text.
-var probePrivate = regexp.MustCompile(`(?i)(?:[a-z]+://|arn:|\?)\S+|\S+@\S+|[0-9]{12,}|[[:alnum:]_-]{32,}|\x60+|\b(?:account[-_ ]?id|signature|key|sig|credential|session[-_]?id)\s*[:=]\s*\S+`)
+// Argent uses public platform names as scopes. Other scopes can identify
+// a private project or lab.
+func (p *cloudProbe) addScopes(scopes ...string) {
+	for _, scope := range scopes {
+		if scope != "" && !strings.EqualFold(scope, "android") && !strings.EqualFold(scope, "ios") {
+			p.secrets = append(p.secrets, scope)
+		}
+	}
+}
+
+var probePrivate = regexp.MustCompile(`(?i)(?:[a-z]+://|arn:|\?)\S+|\S+@\S+|[0-9]{12,}|\b\d{4}-\d{4}-\d{4}\b|` +
+	`(?:AKIA|ASIA)[0-9A-Z]{16}|sk_[A-Za-z0-9_]+|[[:alnum:]_-]{32,}|/(?:Users|home)/[^/\s]+|C:\\Users\\[^\\\s]+|` +
+	`\x60+|\b(?:account[-_ ]?id|signature|key|sig|credential|session[-_]?id)\s*[:=]\s*\S+`)
 
 func (p *cloudProbe) clean(s string) string {
-	s = probePrivate.ReplaceAllString(s, "<redacted>")
-	s = cloud.Sanitize(s, p.secrets...)
-	// Sanitize skips secrets under four bytes. A scope or org can be shorter.
+	// An org can contain the account email. Redact the whole name before
+	// replacing substrings, including scopes too short for Sanitize.
+	slices.SortFunc(p.secrets, func(a, b string) int { return len(b) - len(a) })
 	for _, secret := range p.secrets {
-		if len(secret) > 0 && len(secret) < 4 {
+		if secret != "" {
 			s = strings.ReplaceAll(s, secret, "<redacted>")
 		}
 	}
-	return s
+	// Match whole tokens before Sanitize clips the diagnostic.
+	return cloud.Sanitize(probePrivate.ReplaceAllString(s, "<redacted>"), p.secrets...)
 }
 
 func probeIdentity(s string) string {
@@ -118,6 +128,8 @@ func probeIdentity(s string) string {
 	}
 	return ""
 }
+
+var errProbeRequest = errors.New("request failed (check the server URL and connection)")
 
 type probeHTTPError int
 
@@ -131,7 +143,7 @@ func (p *cloudProbe) request(ctx context.Context, method, path string, body, out
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		return errors.New("request failed (check the server URL and connection)")
+		return errProbeRequest
 	}
 	if method == "DELETE" && status == http.StatusNoContent {
 		return nil
@@ -168,9 +180,17 @@ func (p *cloudProbe) run(ctx context.Context) error {
 		return fmt.Errorf("account: %w", err)
 	}
 	p.secrets = append(p.secrets, a.Email, a.Org, a.LoginCode, a.LoginURL)
-	p.secrets = append(p.secrets, a.Scopes...)
+	p.addScopes(a.Scopes...)
+	// Both fields can contain arbitrary CLI stderr.
+	var upgrade, loginError string
+	if a.CLIUpgrade != "" {
+		upgrade = "upgrade required"
+	}
+	if a.LoginError != "" {
+		loginError = "present (run account check locally for details)"
+	}
 	fmt.Fprintf(p.out, "account: cliInstalled=%t cliVersion=%q signedIn=%t authMethod=%q region=%q\n", a.CLIInstalled, p.clean(a.CLIVersion), a.SignedIn, p.clean(a.AuthMethod), p.clean(a.Region))
-	fmt.Fprintf(p.out, "  email=%s org=%s scopes=%d cliUpgrade=%q loginError=%q\n", probeIdentity(a.Email), probeIdentity(a.Org), len(a.Scopes), p.clean(a.CLIUpgrade), p.clean(a.LoginError))
+	fmt.Fprintf(p.out, "  email=%s org=%s scopes=%d cliUpgrade=%q loginError=%q\n", probeIdentity(a.Email), probeIdentity(a.Org), len(a.Scopes), upgrade, loginError)
 	path := base + "/catalog"
 	if p.scope != "" {
 		path += "?scope=" + url.QueryEscape(p.scope)
@@ -234,7 +254,11 @@ func (p *cloudProbe) start(ctx context.Context, path string, req cloud.StartRequ
 		return fmt.Errorf("start: %w. Check the provider console for a running session.", err)
 	}
 	defer func() {
-		cleanup, done := context.WithTimeout(context.Background(), 30*time.Second)
+		timeout := p.cleanupTimeout
+		if timeout <= 0 {
+			timeout = 6 * time.Minute
+		}
+		cleanup, done := context.WithTimeout(context.Background(), timeout)
 		defer done()
 		if stopErr := p.release(cleanup, path, started.Key); stopErr != nil {
 			err = errors.Join(err, fmt.Errorf("release unconfirmed: %w. Check the provider console now, the session may still be billing.", stopErr))
@@ -258,50 +282,77 @@ func (p *cloudProbe) start(ctx context.Context, path string, req cloud.StartRequ
 					return errors.New("sessions: active without a target")
 				}
 				fmt.Fprintln(p.out, "sessions: active")
-				p.secrets = append(p.secrets, s.Key, s.SessionID, s.Target, s.Scope)
+				p.secrets = append(p.secrets, s.Key, s.SessionID, s.Target)
+				p.addScopes(s.Scope)
 				return p.checkTarget(ctx, s)
 			case cloud.StateFailed, cloud.StateEnded, cloud.StateStopping:
 				return fmt.Errorf("sessions: %s", s.State)
 			}
 		}
-		if err := probeWait(ctx); err != nil {
+		if err := probeWait(ctx, time.Second); err != nil {
 			return fmt.Errorf("sessions: %w", err)
 		}
 	}
 }
 
-func probeWait(ctx context.Context) error {
+func probeWait(ctx context.Context, delay time.Duration) error {
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
-	case <-time.After(time.Second):
+	case <-time.After(delay):
 		return nil
 	}
 }
 
 func (p *cloudProbe) release(ctx context.Context, path, key string) error {
-	// A provider can refuse a stop while the device is still starting.
 	// Never force-drop a record: the provider could still be charging for it.
+	waiting := false
+	notify := func() {
+		if !waiting && p.stderr != nil {
+			fmt.Fprintln(p.stderr, "waiting for session start to finish so it can be released...")
+			waiting = true
+		}
+	}
+	var lastErr error
+	delay := 100 * time.Millisecond
 	for {
 		var list httpapi.CloudSessionsResponse
 		err := p.request(ctx, "DELETE", path+"?key="+url.QueryEscape(key), struct{}{}, &list)
-		if err != nil && err != probeHTTPError(http.StatusConflict) && err != probeHTTPError(http.StatusNotFound) {
-			return err
+		if err == probeHTTPError(http.StatusConflict) {
+			notify()
 		}
-		if err != nil || list.Sessions == nil {
-			if err := p.request(ctx, "GET", path, nil, &list); err != nil {
+		if err == probeHTTPError(http.StatusConflict) || err == probeHTTPError(http.StatusNotFound) || (err == nil && list.Sessions == nil) {
+			err = p.request(ctx, "GET", path, nil, &list)
+		}
+		if err != nil {
+			if ctx.Err() != nil && lastErr != nil {
+				return lastErr
+			}
+			status, _ := err.(probeHTTPError)
+			if err != errProbeRequest && status/100 != 5 && status != http.StatusRequestTimeout && status != http.StatusTooManyRequests {
 				return err
 			}
+			lastErr = err
+		} else {
+			if list.Sessions == nil || list.Warning != "" {
+				return errors.New("no confirmation from server")
+			}
+			i := slices.IndexFunc(list.Sessions, func(s cloud.Session) bool { return s.Key == key })
+			if i < 0 || list.Sessions[i].State == cloud.StateEnded {
+				return nil
+			}
+			if list.Sessions[i].State == cloud.StateStarting {
+				notify()
+			}
+			lastErr = nil
 		}
-		if list.Sessions == nil || list.Warning != "" {
-			return errors.New("no confirmation from server")
-		}
-		if !slices.ContainsFunc(list.Sessions, func(s cloud.Session) bool { return s.Key == key && s.State != cloud.StateEnded }) {
-			return nil
-		}
-		if err := probeWait(ctx); err != nil {
+		if err := probeWait(ctx, delay); err != nil {
+			if lastErr != nil {
+				return lastErr
+			}
 			return err
 		}
+		delay = min(2*delay, 5*time.Second)
 	}
 }
 
@@ -324,7 +375,7 @@ func (p *cloudProbe) checkTarget(ctx context.Context, s cloud.Session) error {
 			row = rows[i]
 			break
 		}
-		if err := probeWait(ctx); err != nil {
+		if err := probeWait(ctx, time.Second); err != nil {
 			return fmt.Errorf("targets: session target missing: %w", err)
 		}
 	}

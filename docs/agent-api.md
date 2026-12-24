@@ -1505,8 +1505,11 @@ experiments report `"experimental": true` in `GET /api/cloud/providers`.
 catalog, then prints a redacted Markdown report. Use `--scope` for a project
 or lab. **Adding `--live` can incur charges.** It starts the first available
 device matching `--platform` and `--device` (ID or model), checks the target,
-screenshot, UI and Home button, then requests release. If the probe can't
-confirm release, check the provider console and stop any running session.
+screenshot, UI and Home button, then requests release. `--timeout` defaults
+to 5 minutes. Even after Ctrl-C or a timeout, the probe spends up to 6 more
+minutes trying to release the session. Some providers refuse release until
+startup finishes. If the probe can't confirm release, check the provider
+console and stop any running session.
 
 | Route | Effect | Answer |
 |---|---|---|
