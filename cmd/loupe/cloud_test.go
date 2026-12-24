@@ -139,6 +139,12 @@ func TestBrowserStackRequiresOptIn(t *testing.T) {
 	}
 }
 
+func TestSauceLabsRequiresOptIn(t *testing.T) {
+	if !snapshotCloudFactories()["saucelabs"].experimental {
+		t.Fatal("saucelabs must be registered as an experimental provider")
+	}
+}
+
 func TestExperimentalCloudProviders(t *testing.T) {
 	var built []string
 	factory := func(id string) cloudFactory {
