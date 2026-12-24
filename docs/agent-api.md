@@ -1574,7 +1574,8 @@ released.
 
 What differs per provider. Provider authors: see [cloud.md](cloud.md).
 
-- **Sauce Labs** holds one session at a time, whatever
+- [Sauce Labs Real Device Cloud](cloud.md#providers) is experimental and
+  disabled by default. It holds one session at a time, whatever
   `LOUPE_CLOUD_MAX_SESSIONS` says. The 409 gives the limit without naming the
   variable.
 - **AWS Device Farm**: `devicefarm-connect` stops the local adb server and

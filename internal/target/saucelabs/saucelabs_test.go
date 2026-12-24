@@ -67,6 +67,9 @@ func TestMeta(t *testing.T) {
 	if meta.ID != "saucelabs" {
 		t.Fatalf("Meta.ID = %q, want saucelabs", meta.ID)
 	}
+	if !meta.Experimental {
+		t.Fatal("Meta.Experimental = false, want true")
+	}
 	if meta.Label != "Sauce Labs" {
 		t.Fatalf("Meta.Label = %q, want Sauce Labs", meta.Label)
 	}

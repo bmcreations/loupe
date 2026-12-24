@@ -285,12 +285,13 @@ func NewProvider(cfg Config) (*cloud.ADBTunnelManager, error) {
 func (d *Driver) Meta() cloud.ProviderMeta {
 	regions := append([]string(nil), supportedRegions...)
 	return cloud.ProviderMeta{
-		ID:        ProviderID,
-		Label:     "Sauce Labs",
-		Kind:      cloud.KindADBTunnel,
-		Platforms: []string{"android"},
-		AuthModes: []cloud.AuthMode{cloud.AuthAPIKey},
-		Regions:   regions,
+		ID:           ProviderID,
+		Experimental: true,
+		Label:        "Sauce Labs",
+		Kind:         cloud.KindADBTunnel,
+		Platforms:    []string{"android"},
+		AuthModes:    []cloud.AuthMode{cloud.AuthAPIKey},
+		Regions:      regions,
 	}
 }
 

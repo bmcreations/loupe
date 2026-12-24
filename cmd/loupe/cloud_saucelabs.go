@@ -8,7 +8,7 @@ import (
 )
 
 func init() {
-	addCloudProvider(saucelabs.ProviderID, func(d cloudDeps) (cloud.Provider, error) {
+	addExperimentalCloudProvider(saucelabs.ProviderID, func(d cloudDeps) (cloud.Provider, error) {
 		p, err := saucelabs.NewProvider(saucelabs.Config{
 			Creds:     d.Creds,
 			StatePath: filepath.Join(d.Dir, "cloud-saucelabs.json"),

@@ -73,9 +73,38 @@ with [`-experimental-cloud`](agent-api.md#cloud-device-providers).
 
 ## Providers
 
-- **Sauce Labs** holds one session at a time. Its manager sets
-  `MaxSessions: 1`, so a second start answers 409 whatever
-  `LOUPE_CLOUD_MAX_SESSIONS` says.
+- **Sauce Labs Real Device Cloud (RDC)** is **experimental** and disabled by
+  default. It hasn't been verified against a live Sauce Labs Enterprise org.
+  It supports Android only. The `access-api-connect` tunnel uses a fixed port,
+  so a second session returns 409 regardless of `LOUPE_CLOUD_MAX_SESSIONS`.
+
+  Set `SAUCE_USERNAME` and `SAUCE_ACCESS_KEY` in the server environment (and
+  `SAUCE_REGION` if your org is not in `us-west-1`, e.g. `eu-central-1` or
+  `us-east-4`). Start loupe with `loupe -experimental-cloud=saucelabs` or run
+
+  ```sh
+  LOUPE_EXPERIMENTAL_CLOUD=saucelabs loupe
+  ```
+
+  In another terminal, check the account and device catalog without starting
+  a session.
+
+  ```sh
+  loupe cloud probe saucelabs
+  ```
+
+  **The live probe can incur charges.** With `access-api-connect` and adb
+  installed on the server, run
+
+  ```sh
+  loupe cloud probe saucelabs --live
+  ```
+
+  This starts one session, checks a screenshot, the UI tree and Home button
+  input, then requests release. If release is unconfirmed, check the Sauce
+  Labs console and stop any running session. Both probes print a redacted
+  Markdown report you can paste into GitHub.
+
 - **AWS Device Farm**: `devicefarm-connect device add` stops the local adb
   server and starts a bridge on 127.0.0.1:5037 in its place. loupe's adb then
   talks to the bridge. The provider should register that bridge with
