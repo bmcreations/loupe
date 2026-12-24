@@ -18,6 +18,7 @@ the file beats the default.** The file is described under Configuration below.
 | `-bonjour` | `true` | Advertise `_loupe._tcp` on `local.` on macOS when serving TLS on a non-loopback address (`config.json` `bonjour`) |
 | `-insecure-http` | `false` | Serve plain HTTP on an address other machines can reach |
 | `-token` | cache file | Shared token every request must present |
+| `-experimental-cloud` | `LOUPE_EXPERIMENTAL_CLOUD` or empty | Enable [experimental cloud providers](agent-api.md#cloud-device-providers) by comma-separated ID or `all`. Empty enables none. |
 | `-no-auth` | `false` | Serve with no token at all; anyone who can reach the port can drive any device |
 | `-trace` | | Write per-second JSON-lines metrics here |
 | `-t3-projects` | | Comma-separated T3 Code project paths a flag can be sent to (setting `t3Projects`, applies at once) |

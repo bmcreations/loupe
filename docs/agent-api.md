@@ -1496,6 +1496,21 @@ object (`provider`, `key`, `sessionId`, `expiresAt`, `canExtend`, `viewerUrl`,
 (Revyl keeps `"kind": "revyl"` for backwards compatibility), while ADB-tunneled
 providers keep their underlying Android `"device"` or `"emulator"` kind.
 
+Experimental providers are off by default. To enable one built into your
+server, start loupe with `-experimental-cloud=<provider>` or set
+`LOUPE_EXPERIMENTAL_CLOUD`. Both take comma-separated IDs or `all`. Enabled
+experiments report `"experimental": true` in `GET /api/cloud/providers`.
+
+`loupe cloud probe <provider>` checks registration, account status and the
+catalog, then prints a redacted Markdown report. Use `--scope` for a project
+or lab. **Adding `--live` can incur charges.** It starts the first available
+device matching `--platform` and `--device` (ID or model), checks the target,
+screenshot, UI and Home button, then requests release. `--timeout` defaults
+to 5 minutes. Even after Ctrl-C or a timeout, the probe spends up to 6 more
+minutes trying to release the session. Some providers refuse release until
+startup finishes. If the probe can't confirm release, check the provider
+console and stop any running session.
+
 | Route | Effect | Answer |
 |---|---|---|
 | `GET /api/cloud/providers` | Registered providers and their capabilities (`kind`, `platforms`, `authModes`, `canInstallCLI`, `supportsExtend`, `supportsBilling`, `supportsAdopt`, `scopeLabel`, `regions`). | 200 `{"providers":[ProviderMeta]}` |

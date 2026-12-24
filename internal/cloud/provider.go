@@ -53,6 +53,7 @@ const (
 // ProviderMeta advertises a registered provider and its capabilities to clients
 // (such as Handset) via GET /api/cloud/providers.
 type ProviderMeta struct {
+	Experimental    bool         `json:"experimental,omitempty"`
 	ID              string       `json:"id"`
 	Label           string       `json:"label"`
 	Kind            ProviderKind `json:"kind"`

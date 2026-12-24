@@ -10,16 +10,31 @@ import (
 // lifecycle hooks (Watch, StopAll, Decorations, NeedsReverseRelay).
 type Registry struct {
 	mu        sync.RWMutex
-	providers map[string]Provider
+	providers map[string]registration
+}
+
+type registration struct {
+	provider     Provider
+	experimental bool
 }
 
 // NewRegistry returns an empty provider registry.
 func NewRegistry() *Registry {
-	return &Registry{providers: map[string]Provider{}}
+	return &Registry{providers: map[string]registration{}}
 }
 
 // Register adds or replaces a provider under its Meta().ID.
 func (r *Registry) Register(p Provider) {
+	r.register(p, false)
+}
+
+// RegisterExperimental marks the provider in List without wrapping it, so
+// optional interfaces like Authenticator and Abandoner remain available.
+func (r *Registry) RegisterExperimental(p Provider) {
+	r.register(p, true)
+}
+
+func (r *Registry) register(p Provider, experimental bool) {
 	if r == nil || p == nil {
 		return
 	}
@@ -28,7 +43,7 @@ func (r *Registry) Register(p Provider) {
 		return
 	}
 	r.mu.Lock()
-	r.providers[id] = p
+	r.providers[id] = registration{p, experimental}
 	r.mu.Unlock()
 }
 
@@ -40,21 +55,34 @@ func (r *Registry) Get(id string) (Provider, bool) {
 	r.mu.RLock()
 	p, ok := r.providers[id]
 	r.mu.RUnlock()
-	return p, ok
+	return p.provider, ok
 }
 
 // List returns every registered provider's metadata, sorted by ID.
 func (r *Registry) List() []ProviderMeta {
-	all := r.All()
+	all := r.entries()
 	out := make([]ProviderMeta, 0, len(all))
 	for _, p := range all {
-		out = append(out, p.Meta())
+		meta := p.provider.Meta()
+		if p.experimental {
+			meta.Experimental = true
+		}
+		out = append(out, meta)
 	}
 	return out
 }
 
 // All returns every registered provider, sorted by ID.
 func (r *Registry) All() []Provider {
+	entries := r.entries()
+	out := make([]Provider, len(entries))
+	for i, e := range entries {
+		out[i] = e.provider
+	}
+	return out
+}
+
+func (r *Registry) entries() []registration {
 	if r == nil {
 		return nil
 	}
@@ -64,7 +92,7 @@ func (r *Registry) All() []Provider {
 		ids = append(ids, id)
 	}
 	sort.Strings(ids)
-	out := make([]Provider, 0, len(ids))
+	out := make([]registration, 0, len(ids))
 	for _, id := range ids {
 		out = append(out, r.providers[id])
 	}

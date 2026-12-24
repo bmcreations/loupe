@@ -110,6 +110,10 @@ func unsupported(status int, path string, raw []byte) bool {
 // exchange sends a request with the master token and answers the status and
 // up to 1 MiB of the body.
 func (c *adminClient) exchange(ctx context.Context, method, path string, body any) (int, []byte, error) {
+	return c.exchangeLimit(ctx, method, path, body, 1<<20)
+}
+
+func (c *adminClient) exchangeLimit(ctx context.Context, method, path string, body any, limit int64) (int, []byte, error) {
 	var rd io.Reader
 	if body != nil {
 		b, err := json.Marshal(body)
@@ -142,7 +146,7 @@ func (c *adminClient) exchange(ctx context.Context, method, path string, body an
 			}
 			c.base.Scheme = "http"
 			c.mu.Unlock()
-			return c.exchange(ctx, method, path, body)
+			return c.exchangeLimit(ctx, method, path, body, limit)
 		}
 		return 0, nil, err
 	}
@@ -152,7 +156,7 @@ func (c *adminClient) exchange(ctx context.Context, method, path string, body an
 		c.certName = resp.TLS.PeerCertificates[0].DNSNames[0]
 		c.mu.Unlock()
 	}
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, limit))
 	if err != nil {
 		return 0, nil, fmt.Errorf("%s %s: reading the answer: %w", method, path, err)
 	}
