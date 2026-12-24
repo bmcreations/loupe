@@ -4,9 +4,11 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"reflect"
 	"sort"
+	"strings"
 	"sync"
 
 	"github.com/bmcreations/loupe/internal/cloud"
@@ -50,9 +52,14 @@ func newCloudDeps(dir string, creds *cloud.CredStore, mgr *httpapi.Manager, trac
 // failure, is skipped.
 type cloudFactory func(cloudDeps) (cloud.Provider, error)
 
+type cloudRegistration struct {
+	build        cloudFactory
+	experimental bool
+}
+
 var (
 	cloudFactoriesMu sync.Mutex
-	cloudFactories   = map[string]cloudFactory{}
+	cloudFactories   = map[string]cloudRegistration{}
 )
 
 // addCloudProvider records a provider factory under name. Provider files
@@ -60,7 +67,16 @@ var (
 // touches no shared file. A second call with the same name panics: two files
 // claiming one name is a build mistake.
 func addCloudProvider(name string, fn func(cloudDeps) (cloud.Provider, error)) {
-	if name == "" || fn == nil {
+	recordCloudFactory(name, cloudRegistration{build: fn})
+}
+
+func addExperimentalCloudProvider(name string, fn func(cloudDeps) (cloud.Provider, error)) {
+	recordCloudFactory(name, cloudRegistration{build: fn, experimental: true})
+}
+
+func recordCloudFactory(name string, factory cloudRegistration) {
+	name = strings.ToLower(strings.TrimSpace(name))
+	if name == "" || factory.build == nil {
 		panic("addCloudProvider: empty name or nil factory")
 	}
 	cloudFactoriesMu.Lock()
@@ -68,36 +84,40 @@ func addCloudProvider(name string, fn func(cloudDeps) (cloud.Provider, error)) {
 	if _, dup := cloudFactories[name]; dup {
 		panic("addCloudProvider: duplicate provider " + name)
 	}
-	cloudFactories[name] = fn
+	cloudFactories[name] = factory
 }
 
-// registerCloudProviders builds every provider added with addCloudProvider,
+// registerCloudProviders builds enabled providers,
 // in name order, registers each one that came back non-nil (even with an
 // error), and starts its Watch loop. Firebase and Revyl are not in this set:
 // main wires them and runs their Watch loops itself.
-func registerCloudProviders(ctx context.Context, reg *cloud.Registry, deps cloudDeps) []cloud.Provider {
-	return registerCloudFactories(ctx, reg, deps, snapshotCloudFactories(), os.Stderr)
+func registerCloudProviders(ctx context.Context, reg *cloud.Registry, deps cloudDeps, experimental string) []cloud.Provider {
+	return registerCloudFactories(ctx, reg, deps, snapshotCloudFactories(), experimental, os.Stderr)
 }
 
-func snapshotCloudFactories() map[string]cloudFactory {
+func snapshotCloudFactories() map[string]cloudRegistration {
 	cloudFactoriesMu.Lock()
 	defer cloudFactoriesMu.Unlock()
-	out := make(map[string]cloudFactory, len(cloudFactories))
-	for k, v := range cloudFactories {
-		out[k] = v
-	}
-	return out
+	return maps.Clone(cloudFactories)
 }
 
-func registerCloudFactories(ctx context.Context, reg *cloud.Registry, deps cloudDeps, factories map[string]cloudFactory, logw io.Writer) []cloud.Provider {
+func registerCloudFactories(ctx context.Context, reg *cloud.Registry, deps cloudDeps, factories map[string]cloudRegistration, experimental string, logw io.Writer) []cloud.Provider {
+	enabled := make(map[string]bool)
+	for id := range strings.SplitSeq(experimental, ",") {
+		enabled[strings.ToLower(strings.TrimSpace(id))] = true
+	}
 	names := make([]string, 0, len(factories))
-	for name := range factories {
+	for name, f := range factories {
+		if f.experimental && !enabled["all"] && !enabled[name] {
+			continue
+		}
 		names = append(names, name)
 	}
 	sort.Strings(names)
 	var started []cloud.Provider
 	for _, name := range names {
-		p, err := factories[name](deps)
+		f := factories[name]
+		p, err := f.build(deps)
 		if nilProvider(p) {
 			p = nil
 		}
@@ -110,7 +130,11 @@ func registerCloudFactories(ctx context.Context, reg *cloud.Registry, deps cloud
 		if p == nil {
 			continue
 		}
-		reg.Register(p)
+		if f.experimental {
+			reg.RegisterExperimental(p)
+		} else {
+			reg.Register(p)
+		}
 		started = append(started, p)
 		go p.Watch(ctx)
 	}

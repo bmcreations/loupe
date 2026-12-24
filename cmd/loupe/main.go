@@ -211,6 +211,9 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == "share" {
 		os.Exit(runShare(os.Args[2:]))
 	}
+	if len(os.Args) > 1 && os.Args[1] == "cloud" {
+		os.Exit(runCloud(os.Args[2:], os.Stdout, os.Stderr))
+	}
 	if len(os.Args) > 1 && os.Args[1] == "sessions" {
 		os.Exit(runSessions(os.Args[2:]))
 	}
@@ -257,6 +260,7 @@ func main() {
 		avdManager     = flag.String("android-avdmanager", "", "path to avdmanager, which creates AVDs from installed system images (default: cmdline-tools/*/bin in the Android SDK)")
 		androidCLI     = flag.String("android-cli", "", "path to Google's android CLI, which creates AVDs from the picker (default: /usr/local/bin/android, then /opt/homebrew/bin/android)")
 		bundletool     = flag.String("bundletool", "", "path to bundletool, a script or bundletool-all.jar, which /api/install runs to turn an .aab into APKs (default: bundletool on PATH, then /opt/homebrew/bin, then /usr/local/bin)")
+		cloudOptIn     = flag.String("experimental-cloud", os.Getenv("LOUPE_EXPERIMENTAL_CLOUD"), "experimental cloud provider IDs, comma-separated, or all (LOUPE_EXPERIMENTAL_CLOUD)")
 		revylCLI       = flag.String("revyl-cli", "", "path to the revyl CLI, which starts Revyl cloud devices on your own account (default: ~/.revyl/bin/revyl, /opt/homebrew/bin, /usr/local/bin, then a copy an earlier loupe downloaded)")
 		gpu            = flag.String("gpu", "host", "emulator -gpu mode; only 'host' reaches 60fps")
 		synthetic      = flag.Bool("synthetic", false, "register a synthetic 60fps test pattern target")
@@ -866,7 +870,7 @@ func main() {
 	api.SetCloudRegistry(cloudReg)
 	// Providers that self-register from cmd/loupe/cloud_*.go (addCloudProvider).
 	// Firebase and Revyl are wired below and run their own Watch loops.
-	registerCloudProviders(ctx, cloudReg, newCloudDeps(cloudDir, credStore, mgr, tracer.Record, *adbPath))
+	registerCloudProviders(ctx, cloudReg, newCloudDeps(cloudDir, credStore, mgr, tracer.Record, *adbPath), *cloudOptIn)
 	// Firebase remote devices, reserved through the same CLI. Independent of
 	// where AVDs live. Whatever a previous run left reserved is released now.
 	// The CLI is looked up per call: one installed later needs no restart.

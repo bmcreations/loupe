@@ -1017,6 +1017,9 @@
         "canInstallCLI": {
           "type": "boolean"
         },
+        "experimental": {
+          "type": "boolean"
+        },
         "id": {
           "type": "string"
         },

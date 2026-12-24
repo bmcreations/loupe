@@ -41,6 +41,10 @@ A provider registers itself from `cmd/loupe` and receives `cloudDeps`: a
 state directory, the shared credential store, the manager hooks for adding
 and removing targets, the trace, and `ADBBin`.
 
+Register an unverified provider with `addExperimentalCloudProvider` in
+place of `addCloudProvider`. The server only calls its factory when enabled
+with [`-experimental-cloud`](agent-api.md#cloud-device-providers).
+
 - **`cloudDeps.ADBBin`** is the `-adb` flag as given, in the form
   `android.ADB.Path` takes; empty means adb on PATH. A provider that runs adb
   itself (to `adb connect` a tunnel, say) must use it, so it talks to the

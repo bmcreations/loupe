@@ -615,6 +615,7 @@ usage:
   loupe mcp                  the same commands as an MCP server on stdio
   loupe pair | sessions      pair a device, list and revoke sessions
   loupe share [target]       share one device through a temporary public link
+  loupe cloud probe <id>     check a cloud provider (--live starts a billed session)
   loupe ext add | remove     install or remove an extension loupe runs itself
 
 commands:
