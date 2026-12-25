@@ -1,6 +1,7 @@
 package android
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -364,7 +365,16 @@ func APKVersion(ctx context.Context, aapt2, apk string) (target.InstalledApp, er
 	out, err := exec.CommandContext(ctx, aapt2, "dump", "badging", apk).Output()
 	m := badgingRE.FindSubmatch(out)
 	if m == nil || !ValidPackageName(string(m[1])) {
-		return target.InstalledApp{}, fmt.Errorf("aapt2 dump badging: no package line (%v)", err)
+		// Only stdout is read as output. Stderr is for the message.
+		msg := "aapt2 dump badging: no package line"
+		if err != nil {
+			msg += ": " + err.Error()
+		}
+		var ee *exec.ExitError
+		if errors.As(err, &ee) && len(bytes.TrimSpace(ee.Stderr)) > 0 {
+			msg += ": " + target.LastLine(string(ee.Stderr))
+		}
+		return target.InstalledApp{}, errors.New(msg)
 	}
 	code, _ := strconv.Atoi(string(m[2]))
 	return target.InstalledApp{Package: string(m[1]), VersionCode: code, VersionName: string(m[3])}, nil

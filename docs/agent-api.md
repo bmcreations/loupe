@@ -625,13 +625,17 @@ GET /api/app?target=glos:<name>
 {"package":"com.example.app","activity":"com.example.app.MainActivity","versionName":"1.0","versionCode":1,"pid":4242}
 ```
 
-`pid` is the process running the app, which with apksim's warm standby is not
-the one Loupe started. There is no `apkPath`. `versionName` and `versionCode`
-are read from the APK with the Android SDK's `aapt2` when the row boots, so
-replacing the file in `apksim-apps/` changes nothing until the next boot. They
-are left out without `aapt2`, or if the file changed during the boot. With no
-activity resumed, or the row not running, it answers 502. Loupe never takes
-the package from the file name.
+`pid` is the process running the app, which apksim's `stats` names; with its
+warm standby that is not the one Loupe started. It is left out when apksim
+does not give one (older releases) or the process has just exited. There is no
+`apkPath`. `versionName` and `versionCode` are read from the APK with the
+Android SDK's `aapt2` when the row boots. Replacing the file in `apksim-apps/`
+changes nothing while that process runs, since it is what is running. If the
+app restarts its own process after the file was replaced, the new process runs
+the new file, so both are left out from then on. They are also left out
+without `aapt2`, or if the file changed during the boot. With no activity
+resumed, or the row not running, it answers 502. Loupe never takes the package
+from the file name.
 
 `?package=<name>` asks for one app's process ID instead, in front or not:
 
@@ -671,7 +675,9 @@ With nothing installed, `apps` is `[]`.
 
 A running `glos:` row answers with its one app: `package`, the `versionName`
 and `versionCode` read at boot as `/api/app` has them, and `launchable` false,
-since the row takes no `launch`. Stopped, `apps` is `[]`.
+since the row takes no `launch`. With no activity window, as when the app is in
+the background, `package` is the last one a window named, else the APK's own;
+a restart onto a replaced file drops both. Stopped, `apps` is `[]`.
 
 Other targets answer 501; 502 means the list could not be read.
 

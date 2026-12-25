@@ -612,10 +612,22 @@ type glosInstance struct {
 	tokenDir string
 	done     chan struct{}
 	query    *glosClient
-	// started is when the launcher was run.
-	started time.Time
 	// apk is what the APK declared at boot, zero when it was not read.
-	apk target.InstalledApp
+	// apkStat and apkPath are the file as it was then.
+	apk     target.InstalledApp
+	apkStat os.FileInfo
+	apkPath string
+
+	// mu guards what follows, which the app reads change.
+	mu sync.Mutex
+	// bootPID is the first process seen running the app, and lastPID the
+	// latest. restarted is set once a process other than the first ran a
+	// replaced file, and stays set.
+	bootPID, lastPID int
+	restarted        bool
+	// seen is the package the last activity window named, for as long as
+	// the process that showed it runs.
+	seen string
 }
 
 func (i *glosInstance) alive() bool {
@@ -654,7 +666,6 @@ func startGlosInstance(ctx context.Context, bin, apk string) (*glosInstance, err
 		return nil, err
 	}
 	cmd.Stdout, cmd.Stderr = pw, pw
-	started := time.Now()
 	if err := cmd.Start(); err != nil {
 		pr.Close()
 		pw.Close()
@@ -662,7 +673,7 @@ func startGlosInstance(ctx context.Context, bin, apk string) (*glosInstance, err
 		return nil, err
 	}
 	pw.Close()
-	inst := &glosInstance{cmd: cmd, token: token, tokenDir: dir, done: make(chan struct{}), started: started}
+	inst := &glosInstance{cmd: cmd, token: token, tokenDir: dir, done: make(chan struct{})}
 	ports := make(chan int, 1)
 	var tail glosTail
 	go func() {

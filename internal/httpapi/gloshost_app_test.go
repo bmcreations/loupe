@@ -14,8 +14,8 @@ import (
 	"github.com/bmcreations/loupe/internal/target"
 )
 
-// glosControlPort is a control port that answers `ui tree` with tree and
-// everything else with ok.
+// glosControlPort is a control port that answers `ui tree` with tree, `stats`
+// with this process's id as the app's, and everything else with ok.
 func glosControlPort(t *testing.T, tree string) int {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -34,8 +34,11 @@ func glosControlPort(t *testing.T, tree string) int {
 				sc := bufio.NewScanner(c)
 				for sc.Scan() {
 					reply := "ok"
-					if strings.TrimSpace(sc.Text()) == "ui tree" {
+					switch strings.TrimSpace(sc.Text()) {
+					case "ui tree":
 						reply = tree
+					case "stats":
+						reply = fmt.Sprintf("frames=3 pid=%d data=/home/u/Application Support/apksim", os.Getpid())
 					}
 					fmt.Fprintln(c, reply)
 				}
@@ -106,12 +109,10 @@ func TestGlosAppRoutes(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// The fake launcher is its own app process, so its pid is the one given.
-	code, body := get(s.handleApp, "/api/app", "&package=com.example.app")
-	var pid int
-	if _, err := fmt.Sscanf(body, `{"package":"com.example.app","pid":%d}`, &pid); code != http.StatusOK || err != nil || pid <= 0 {
-		t.Fatalf("GET /api/app?package= = %d %s", code, body)
-	}
+	// The control port names the app's process in `stats`.
+	pid := os.Getpid()
+	want(s.handleApp, "/api/app", "&package=com.example.app", http.StatusOK,
+		fmt.Sprintf(`{"package":"com.example.app","pid":%d}`, pid))
 	running := func() {
 		t.Helper()
 		want(s.handleApp, "/api/app", "", http.StatusOK, fmt.Sprintf(

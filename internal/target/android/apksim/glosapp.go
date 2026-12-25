@@ -1,19 +1,18 @@
 package apksim
 
-// What a glos row is running: its package and activity from the control port,
-// its process from apksim's state folder, and its versions from the APK as it
-// was when the instance booted. None of these reads boots an instance.
+// What a glos row is running: its package, activity and process from the
+// control port, and its versions from the APK as it was when the instance
+// booted. None of these reads boots an instance.
 
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
-	"runtime"
+	"regexp"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/bmcreations/loupe/internal/target"
@@ -37,14 +36,22 @@ func startGlosSnapshot(ctx context.Context, bin, apk, aapt2 string) (*glosInstan
 	if err != nil {
 		return nil, err
 	}
+	// The process that booted is the one a later restart is told from.
+	pctx, cancel := context.WithTimeout(ctx, glosAPKTimeout)
+	_, _ = inst.pid(pctx)
+	cancel()
 	if statErr != nil || readErr != nil {
 		return inst, nil
 	}
 	after, err := os.Stat(apk)
-	if err == nil && os.SameFile(before, after) && before.Size() == after.Size() && before.ModTime().Equal(after.ModTime()) {
-		inst.apk = declared
+	if err == nil && sameAPK(before, after) {
+		inst.apk, inst.apkStat, inst.apkPath = declared, before, apk
 	}
 	return inst, nil
+}
+
+func sameAPK(a, b os.FileInfo) bool {
+	return os.SameFile(a, b) && a.Size() == b.Size() && a.ModTime().Equal(b.ModTime())
 }
 
 // running returns the instance, without booting one.
@@ -62,6 +69,9 @@ func (g *GlosTarget) ForegroundApp(ctx context.Context) (*target.App, error) {
 	if err != nil {
 		return nil, err
 	}
+	// The process first: a restart seen after the window would leave the
+	// window of the old one.
+	pid, _ := inst.pid(ctx)
 	w, err := inst.appWindow(ctx)
 	if err != nil {
 		return nil, err
@@ -69,9 +79,10 @@ func (g *GlosTarget) ForegroundApp(ctx context.Context) (*target.App, error) {
 	if w == nil || !w.resumed {
 		return nil, fmt.Errorf("apksim %s: no resumed activity found", g.name)
 	}
-	app := &target.App{Package: w.pkg, Activity: w.activity, PID: inst.pid()}
-	if inst.apk.Package == w.pkg {
-		app.VersionName, app.VersionCode = inst.apk.VersionName, inst.apk.VersionCode
+	// A pid that could not be read stays out; the app is still reported.
+	app := &target.App{Package: w.pkg, Activity: w.activity, PID: pid}
+	if d := inst.declared(pid); d.Package == w.pkg {
+		app.VersionName, app.VersionCode = d.VersionName, d.VersionCode
 	}
 	return app, nil
 }
@@ -92,7 +103,11 @@ func (g *GlosTarget) AppPID(ctx context.Context, pkg string) (int, error) {
 	if running != pkg {
 		return 0, fmt.Errorf("%w: %s", target.ErrAppNotRunning, pkg)
 	}
-	return inst.pid(), nil
+	pid, err := inst.pid(ctx)
+	if errors.Is(err, errGlosGone) {
+		return 0, fmt.Errorf("%w: %s", target.ErrAppNotRunning, pkg)
+	}
+	return pid, err
 }
 
 // InstalledApps implements target.AppLister: the one app a running instance
@@ -109,8 +124,9 @@ func (g *GlosTarget) InstalledApps(ctx context.Context) ([]target.InstalledApp, 
 		return apps, err
 	}
 	app := target.InstalledApp{Package: pkg}
-	if inst.apk.Package == pkg {
-		app.VersionName, app.VersionCode = inst.apk.VersionName, inst.apk.VersionCode
+	pid, _ := inst.pid(ctx)
+	if d := inst.declared(pid); d.Package == pkg {
+		app.VersionName, app.VersionCode = d.VersionName, d.VersionCode
 	}
 	return append(apps, app), nil
 }
@@ -140,6 +156,13 @@ func (i *glosInstance) appWindow(ctx context.Context) (*glosWindow, error) {
 	}
 	var best *glosWindow
 	bestRank := -1
+	defer func() {
+		if best != nil {
+			i.mu.Lock()
+			i.seen = best.pkg
+			i.mu.Unlock()
+		}
+	}()
 	for _, w := range t.Windows {
 		pkg, activity, ok := strings.Cut(w.Title, "/")
 		if !ok || !android.ValidPackageName(pkg) || !android.ValidActivityName(activity) {
@@ -163,67 +186,90 @@ func (i *glosInstance) appWindow(ctx context.Context) (*glosWindow, error) {
 }
 
 // runningPackage is the package of the app the instance runs, in front or not.
-// With no activity window it is the APK's own, and "" when that was not read.
+// With no activity window it is the last one a window named, else the APK's
+// own as read at boot, and "" when neither is known. A restart that ran other
+// code takes both away.
 func (i *glosInstance) runningPackage(ctx context.Context) (string, error) {
+	pid, _ := i.pid(ctx)
 	w, err := i.appWindow(ctx)
 	if err != nil {
 		return "", err
 	}
-	if w == nil {
-		return i.apk.Package, nil
+	if w != nil {
+		return w.pkg, nil
 	}
-	return w.pkg, nil
+	i.mu.Lock()
+	seen := i.seen
+	i.mu.Unlock()
+	if seen != "" {
+		return seen, nil
+	}
+	return i.declared(pid).Package, nil
 }
 
-// pid is the process running the app. With a warm standby the launcher only
-// waits while another process runs the app, and that one's folder under
-// apksim's tmp names our control port. The launcher's pid stands in when no
-// folder does. It is looked up each time: an app that restarts its own process
-// gets a new one.
-func (i *glosInstance) pid() int {
-	launcher := i.cmd.Process.Pid
-	tmp := filepath.Join(apksimStateDir(), "tmp")
-	ents, err := os.ReadDir(tmp)
+// errGlosGone is the answer for an instance, or an app process, that has exited.
+var errGlosGone = errors.New("apksim: the process has exited")
+
+// glosStatsPID is the process id in apksim's `stats` reply. The reply holds a
+// path with spaces after it, so only the one token is read.
+var glosStatsPID = regexp.MustCompile(`(?:^|\s)pid=(\d+)(?:\s|$)`)
+
+// pid is the process running the app, which `stats` on the control connection
+// names: with a warm standby it is not the launcher Loupe started. It is asked
+// each time, since an app that restarts its own process gets a new one, and
+// the first answer, at boot, is the one a restart is told from. It is
+// errGlosGone when the instance or that process has exited, and any other
+// error when apksim did not say.
+func (i *glosInstance) pid(ctx context.Context) (int, error) {
+	if !i.alive() {
+		return 0, errGlosGone
+	}
+	r, err := i.query.do(ctx, "stats")
 	if err != nil {
-		return launcher
+		return 0, err
 	}
-	found := launcher
-	for _, e := range ents {
-		pid, err := strconv.Atoi(e.Name())
-		if err != nil || pid <= 0 {
-			continue
-		}
-		f := filepath.Join(tmp, e.Name(), "control.port")
-		// A killed instance leaves its folder behind, and a later one can
-		// be given the same port.
-		st, err := os.Stat(f)
-		if err != nil || st.ModTime().Before(i.started.Add(-time.Second)) {
-			continue
-		}
-		b, err := os.ReadFile(f)
-		if err != nil || strings.TrimSpace(string(b)) != strconv.Itoa(i.port) || syscall.Kill(pid, 0) != nil {
-			continue
-		}
-		if pid == launcher {
-			return launcher
-		}
-		found = pid
+	m := glosStatsPID.FindStringSubmatch(r)
+	if m == nil {
+		return 0, errors.New("apksim: stats named no process id")
 	}
-	return found
+	pid, _ := strconv.Atoi(m[1])
+	// The launcher can have gone while the reply was on its way.
+	if pid <= 0 || !i.alive() || !pidAlive(pid) {
+		return 0, errGlosGone
+	}
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	switch {
+	case i.bootPID == 0:
+		i.bootPID = pid
+	case pid != i.lastPID && !i.restarted:
+		// What the file was at boot decides whether the new process runs it.
+		// Only the change of process asks: a file replaced under a process
+		// that ran the boot file is not its code.
+		i.restarted = i.apkStat != nil && i.apkReplaced()
+	}
+	if pid != i.lastPID {
+		// A window seen in another process says nothing of this one.
+		i.seen = ""
+	}
+	i.lastPID = pid
+	return pid, nil
 }
 
-// apksimStateDir is where apksim's launcher keeps its state, by the launcher's
-// own rule for an installed release.
-func apksimStateDir() string {
-	if d := os.Getenv("APKSIM_HOME"); d != "" {
-		return d
+// declared is what the APK declared at boot, or nothing once the process
+// running the app is not the one that booted and the file is not the one it
+// read. pid is 0 when it could not be read, which counts as not the same.
+func (i *glosInstance) declared(pid int) target.InstalledApp {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	if i.restarted || (pid == 0 && i.apkStat != nil && i.apkReplaced()) {
+		return target.InstalledApp{}
 	}
-	home := os.Getenv("HOME")
-	if runtime.GOOS == "darwin" {
-		return filepath.Join(home, "Library", "Application Support", "apksim")
-	}
-	if d := os.Getenv("XDG_STATE_HOME"); d != "" {
-		return filepath.Join(d, "apksim")
-	}
-	return filepath.Join(home, ".local", "state", "apksim")
+	return i.apk
+}
+
+// apkReplaced reports whether the file is not the one read at boot.
+func (i *glosInstance) apkReplaced() bool {
+	now, err := os.Stat(i.apkPath)
+	return err != nil || !sameAPK(i.apkStat, now)
 }
