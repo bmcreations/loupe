@@ -48,9 +48,10 @@ var glosLimitations = []string{
 
 // GlosTarget is one APK as a target.
 type GlosTarget struct {
-	name string
-	apk  string
-	bin  string
+	name  string
+	apk   string
+	bin   string
+	aapt2 string
 
 	mu      sync.Mutex
 	inst    *glosInstance
@@ -59,9 +60,10 @@ type GlosTarget struct {
 	rot     int
 }
 
-// NewGlosTarget returns the target for apk. bin is the apksim binary.
-func NewGlosTarget(name, apk, bin string) *GlosTarget {
-	return &GlosTarget{name: name, apk: apk, bin: bin}
+// NewGlosTarget returns the target for apk. bin is the apksim binary. aapt2
+// reads the APK's versions at boot; "" leaves them out.
+func NewGlosTarget(name, apk, bin, aapt2 string) *GlosTarget {
+	return &GlosTarget{name: name, apk: apk, bin: bin, aapt2: aapt2}
 }
 
 // ID implements target.Target.
@@ -137,7 +139,7 @@ func (g *GlosTarget) Boot(ctx context.Context) error {
 	g.lastErr = ""
 	g.mu.Unlock()
 
-	inst, err := startGlosInstance(ctx, g.bin, g.apk)
+	inst, err := startGlosSnapshot(ctx, g.bin, g.apk, g.aapt2)
 
 	g.mu.Lock()
 	g.booting = nil
@@ -610,6 +612,10 @@ type glosInstance struct {
 	tokenDir string
 	done     chan struct{}
 	query    *glosClient
+	// started is when the launcher was run.
+	started time.Time
+	// apk is what the APK declared at boot, zero when it was not read.
+	apk target.InstalledApp
 }
 
 func (i *glosInstance) alive() bool {
@@ -648,6 +654,7 @@ func startGlosInstance(ctx context.Context, bin, apk string) (*glosInstance, err
 		return nil, err
 	}
 	cmd.Stdout, cmd.Stderr = pw, pw
+	started := time.Now()
 	if err := cmd.Start(); err != nil {
 		pr.Close()
 		pw.Close()
@@ -655,7 +662,7 @@ func startGlosInstance(ctx context.Context, bin, apk string) (*glosInstance, err
 		return nil, err
 	}
 	pw.Close()
-	inst := &glosInstance{cmd: cmd, token: token, tokenDir: dir, done: make(chan struct{})}
+	inst := &glosInstance{cmd: cmd, token: token, tokenDir: dir, done: make(chan struct{}), started: started}
 	ports := make(chan int, 1)
 	var tail glosTail
 	go func() {

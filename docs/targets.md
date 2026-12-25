@@ -445,6 +445,11 @@ case is untested.
 
 Rotate 180 answers 502, since apksim has no such rotation.
 
+`/api/app` and `/api/apps` name the app a running row has, with its
+`versionName` and `versionCode` as they were at boot. The versions need the
+Android SDK's `aapt2`. A stopped row names no app: see
+[`/api/app`](agent-api.md#get-apiapptargetid).
+
 ## apksim simulators
 
 An apksim simulator runs one Android 17 app natively on the Mac, with no

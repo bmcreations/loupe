@@ -42,7 +42,7 @@ Common refusals on routes that change a device:
 | `GET /api/screenshot` | One PNG |
 | `POST /api/input` | Tap, swipe, text, keys, buttons, launch, open URL, wait |
 | `GET /api/app` | The foreground app, or a named app's process ID |
-| `GET /api/apps` | The apps installed on an apksim simulator |
+| `GET /api/apps` | The apps installed on an apksim simulator, or the one a `glos:` row is running |
 | `PUT`, `GET /api/app-file` | Write or read one file in a physical iPhone app's data container |
 | `GET /api/files` | Read a file or folder off the device: what `adb pull` reads on Android plus a debuggable app's private data, an app container on iOS. `list=1` lists one level of an Android folder as JSON |
 | `POST /api/sequence` | Several input steps in one request |
@@ -616,6 +616,23 @@ started (no engine yet), it answers 200 `{"package":"","activity":""}`.
 Stopped, it answers 502, as a stopped emulator does. The read does not count
 as use, so polling it does not hold off the idle stop.
 
+A `glos:` row (aglose apksim, one APK each) answers with the app its instance
+runs, taking the package and activity from apksim's `ui tree`:
+
+```
+GET /api/app?target=glos:<name>
+
+{"package":"com.example.app","activity":"com.example.app.MainActivity","versionName":"1.0","versionCode":1,"pid":4242}
+```
+
+`pid` is the process running the app, which with apksim's warm standby is not
+the one Loupe started. There is no `apkPath`. `versionName` and `versionCode`
+are read from the APK with the Android SDK's `aapt2` when the row boots, so
+replacing the file in `apksim-apps/` changes nothing until the next boot. They
+are left out without `aapt2`, or if the file changed during the boot. With no
+activity resumed, or the row not running, it answers 502. Loupe never takes
+the package from the file name.
+
 `?package=<name>` asks for one app's process ID instead, in front or not:
 
 ```
@@ -650,8 +667,13 @@ GET /api/apps?target=apksim:phone
 {"apps":[{"package":"run.handset.porchlight","label":"Porchlight","versionName":"1.0","versionCode":1,"launchable":true}]}
 ```
 
-With nothing installed, `apps` is `[]`. Other targets answer 501; 502 means
-the list could not be read.
+With nothing installed, `apps` is `[]`.
+
+A running `glos:` row answers with its one app: `package`, the `versionName`
+and `versionCode` read at boot as `/api/app` has them, and `launchable` false,
+since the row takes no `launch`. Stopped, `apps` is `[]`.
+
+Other targets answer 501; 502 means the list could not be read.
 
 ### `PUT /api/app-file?target=<id>&package=<bundle>&path=<path>`, `GET` the same
 
@@ -1248,8 +1270,8 @@ These work, with the same bodies as everywhere else: `/api/ui`,
 The CLI commands that wrap those routes (`targets`, `boot`, `ui`, `tap`,
 `type`, `key`, `button`, `screenshot`, `open`, `release`, `shutdown`) were run
 against a `glos:` row; the MCP tools are the same code. `install`, `uninstall` and `logcat`
-answer 501, and so does `/api/apps`; the preview routes are for Google's
-`apksim:` simulators. To change the app, replace the APK in `apksim-apps/` and
+answer 501; the preview routes are for Google's `apksim:` simulators.
+[`/api/app` and `/api/apps`](#get-apiapptargetid) name the running app. To change the app, replace the APK in `apksim-apps/` and
 shut the row down so the next open launches the new file. A refused action
 comes back as a 502 with apksim's own sentence in `error`, for example
 `apksim: open: no activity in dev.apksim.composeapp handles https://...`.

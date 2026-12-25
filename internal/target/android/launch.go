@@ -351,6 +351,25 @@ func APKPackage(ctx context.Context, aapt2, apk string) (string, error) {
 	return name, nil
 }
 
+// badgingRE reads the first line of `aapt2 dump badging`.
+var badgingRE = regexp.MustCompile(`(?m)^package: name='([^']*)' versionCode='(\d*)' versionName='([^']*)'`)
+
+// APKVersion reads the package name and versions an APK declares, with `aapt2
+// dump badging`. aapt2 can exit non-zero after printing the package line, so
+// the line decides.
+func APKVersion(ctx context.Context, aapt2, apk string) (target.InstalledApp, error) {
+	if aapt2 == "" {
+		return target.InstalledApp{}, errors.New("aapt2 not found: no Android SDK build-tools")
+	}
+	out, err := exec.CommandContext(ctx, aapt2, "dump", "badging", apk).Output()
+	m := badgingRE.FindSubmatch(out)
+	if m == nil || !ValidPackageName(string(m[1])) {
+		return target.InstalledApp{}, fmt.Errorf("aapt2 dump badging: no package line (%v)", err)
+	}
+	code, _ := strconv.Atoi(string(m[2]))
+	return target.InstalledApp{Package: string(m[1]), VersionCode: code, VersionName: string(m[3])}, nil
+}
+
 // ParseAmStarting decides whether `am start` without -W started component.
 // Without -W am prints "Starting: Intent { cmp=<component> }" and no
 // Status line, so the Starting line has to name component, in either the
