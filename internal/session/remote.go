@@ -319,7 +319,12 @@ func (s *Session) remoteRateViewers(now time.Time) (vs []rateViewer, any bool) {
 		if v.track != trackRemote {
 			continue
 		}
+		// A paused viewer still counts here, so the rate learned about its
+		// link is kept for when it resumes.
 		any = true
+		if v.pause.on {
+			continue
+		}
 		f := v.flow.Snapshot(now)
 		g := gateViewer{Acking: f.Acking, LastAckAgo: f.LastAckAgo, SinceJoin: now.Sub(v.joined)}
 		if !f.Acking || g.silent() {
@@ -360,13 +365,14 @@ func (s *Session) remoteRateTick(now time.Time, r *remoteTrack, rs target.Remote
 }
 
 // remoteViewers reads the gate's inputs from the remote-track viewers.
-// A stuck viewer's in-flight frames are written off, and the second result
+// One whose video is paused is not among them, so the gate is held when no
+// other is left. A stuck viewer's in-flight frames are written off, and the second result
 // asks the caller for a keyframe.
 func (s *Session) remoteViewers(now time.Time) (out []gateViewer, stuck bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	for _, v := range s.viewers {
-		if v.track != trackRemote {
+		if v.track != trackRemote || v.pause.on {
 			continue
 		}
 		f := v.flow.Snapshot(now)

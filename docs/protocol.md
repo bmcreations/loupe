@@ -195,6 +195,7 @@ restates a number that file does not also define.
 | `0x13` | `MsgPing` | binary, see [Ping](#ping) |
 | `0x14` | `MsgClientStats` | JSON, opaque map, see [Client stats](#client-stats) |
 | `0x15` | `MsgHello` | empty body |
+| `0x1B` | `MsgPauseVideo` | 1 byte: `1` stops frames to this viewer, `0` starts them again, see [Pause video](#pause-video) |
 
 `MsgHello` exists because QUIC streams are lazy: opening one is a local
 operation, and the peer learns about it only when the first bytes arrive. A
@@ -283,6 +284,23 @@ by `healthInputFromClientReport` (`internal/httpapi/viewer.go`):
 `rttMs` (float64, the client's own measured round trip) and `decFps`
 (float64, decoded frames per second, truncated to an int as `Delivered`).
 Any other keys the client sends ride along unread.
+
+### Pause video
+
+A client that has nowhere to draw but still needs its connection sends
+`MsgPauseVideo` with `1`. Handset does so for the device the user just
+switched away from, which it keeps attached so that an approval raised there
+still reaches them. The server stops sending that viewer frames and parameter
+sets; init, stats, pongs, events and control state still arrive, and other
+viewers see no change. With every remote-track viewer paused the remote
+encoder is held.
+
+`0` resumes. The server resends init and the parameter sets, and the picture
+starts at a keyframe. A server that predates the message logs an unknown type
+and goes on sending frames, so a client also sends `MsgReplay` after the `0`;
+a server that handled the resume ignores it as a repeat. The pause belongs to
+one connection: a client that reconnects while it is hidden sends it again
+after init.
 
 ## Server -> client messages
 

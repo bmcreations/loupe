@@ -13,10 +13,11 @@ const inputQueueDepth = 256
 // nothing to gain by making them wait. Replay only queues messages to the
 // viewer's own channel and must not sit behind a slow touch. A frame ack is
 // the same as a ping in that its time is the measurement: read behind a slow
-// touch it would arrive late and read as queueing the link never had.
+// touch it would arrive late and read as queueing the link never had. A video
+// pause is handled in order with the replay a client sends after it.
 func answeredInline(msgType byte) bool {
 	switch msgType {
-	case session.MsgPing, session.MsgClientStats, session.MsgHello, session.MsgReplay, session.MsgFrameAck:
+	case session.MsgPing, session.MsgClientStats, session.MsgHello, session.MsgReplay, session.MsgFrameAck, session.MsgPauseVideo:
 		return true
 	}
 	return false

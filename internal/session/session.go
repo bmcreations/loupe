@@ -171,6 +171,8 @@ type viewer struct {
 	lastInit []byte
 	// lastReplay is when this viewer last asked for a replay.
 	lastReplay time.Time
+	// pause is whether the client asked for no frames. See ViewerPauseVideo.
+	pause videoPause
 
 	// joined is when this viewer attached, and sent is how many payload bytes
 	// have actually reached it. The bitrate controller reads both: a viewer
@@ -1935,11 +1937,12 @@ const replayInterval = 250 * time.Millisecond
 // viewer has no GOP cache, so it is latched to wait for a keyframe and one is
 // requested. It never touches another viewer and never blocks: a viewer whose
 // queue cannot hold the replay is left to resynchronize as it would after any
-// drop. A replay within replayInterval of the last is ignored.
+// drop. A replay within replayInterval of the last is ignored, and so is one
+// from a viewer whose video is paused, which gets its picture on resume.
 func (s *Session) ViewerReplay(id uint64) {
 	s.mu.Lock()
 	v, ok := s.viewers[id]
-	if !ok {
+	if !ok || v.pause.on {
 		s.mu.Unlock()
 		return
 	}
@@ -1988,7 +1991,10 @@ func (s *Session) ViewerReplay(id uint64) {
 	if remote {
 		go func() { _ = s.RequestRemoteKeyframe() }()
 	} else if !replayed {
-		s.askKeyframe()
+		// Delayed rather than dropped when another ask was just made: on a
+		// still screen the keyframe that one brought may be the last frame, and
+		// this viewer dropped it or was not listening yet.
+		s.askKeyframeSoon()
 	}
 }
 
@@ -2003,7 +2009,7 @@ func (s *Session) broadcast(msg OutMsg) {
 
 	s.mu.RLock()
 	for _, v := range s.viewers {
-		if v.track != msg.track {
+		if v.track != msg.track || v.pause.on {
 			continue
 		}
 		if msg.track == trackPassthrough && msg.seq <= v.replayedThrough {

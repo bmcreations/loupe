@@ -62,7 +62,7 @@ func TestEveryServerMessageTypeIsClassifiedForAShare(t *testing.T) {
 // client-to-server range: each is bookkeeping (always), input (control only),
 // or refused.
 func TestEveryClientMessageTypeIsClassifiedForAShare(t *testing.T) {
-	always := map[string]bool{"MsgPing": true, "MsgClientStats": true, "MsgHello": true, "MsgReplay": true, "MsgFrameAck": true}
+	always := map[string]bool{"MsgPing": true, "MsgClientStats": true, "MsgHello": true, "MsgReplay": true, "MsgFrameAck": true, "MsgPauseVideo": true}
 	input := map[string]bool{"MsgTouch": true, "MsgKey": true, "MsgScroll": true, "MsgText": true, "MsgTakeOver": true}
 
 	view, ctl := &viewerScope{}, &viewerScope{control: true}

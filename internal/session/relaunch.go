@@ -404,10 +404,14 @@ func (s *Session) intervalBytes(seen, seenOffered map[uint64]uint64, since time.
 		if !v.local {
 			continue
 		}
+		// Nor does one that asked for no frames.
+		if v.pause.on {
+			continue
+		}
 		// offered is loaded first: it is added before sent for the same
 		// frame, so this order never reads more sent than offered.
 		off := v.offered.Load()
-		cur[id] = reading{total: v.sent.Load(), offered: off, whole: !v.joined.After(since)}
+		cur[id] = reading{total: v.sent.Load(), offered: off, whole: !v.watchingSince().After(since)}
 	}
 	s.mu.RUnlock()
 
