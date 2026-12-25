@@ -157,6 +157,14 @@ const (
 	// receipt: the gap between the two is the client's own queue. 0x19 is not
 	// reused here because QUICStreamSlot holds it in the stream-id space.
 	MsgFrameAck byte = 0x1A
+	// MsgPauseVideo says whether the client has anywhere to draw: 1 type byte,
+	// then 1 to stop sending it frames or 0 to start again. Only frames stop;
+	// the viewer stays attached and everything else still reaches it. The
+	// resume includes what MsgReplay sends. A server that predates it logs the
+	// unknown type and goes on sending frames, so a client still sends
+	// MsgReplay after the resume, which this one ignores as a repeat. See
+	// Session.ViewerPauseVideo.
+	MsgPauseVideo byte = 0x1B
 )
 
 // The raw-QUIC transport, ALPN QUICALPN on the same UDP port as /wt, for a

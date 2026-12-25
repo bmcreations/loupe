@@ -47,6 +47,7 @@ func wireBytes() []struct {
 		{"msgTakeOver", MsgTakeOver},
 		{"msgReplay", MsgReplay},
 		{"msgFrameAck", MsgFrameAck},
+		{"msgPauseVideo", MsgPauseVideo},
 		{"flagKey", flagKey},
 		{"flagConfig", flagConfig},
 	}

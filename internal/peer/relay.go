@@ -488,6 +488,7 @@ func (s *relayStream) OwnerViewer() uint64 {
 	return s.viewer
 }
 
+// send sends the owner an input message, which needs control of its device.
 func (s *relayStream) send(b []byte) error {
 	s.mu.Lock()
 	ok := s.control
@@ -495,6 +496,10 @@ func (s *relayStream) send(b []byte) error {
 	if !ok {
 		return target.ErrNoControl
 	}
+	return s.write(b)
+}
+
+func (s *relayStream) write(b []byte) error {
 	s.wmu.Lock()
 	defer s.wmu.Unlock()
 	_ = s.ctl.SetWriteDeadline(time.Now().Add(opSendTimeout))
@@ -551,9 +556,13 @@ func (s *relayStream) Text(text string) error {
 
 func isRuneStart(b byte) bool { return b&0xC0 != 0x80 }
 
-// RequestKeyframe does nothing: the protocol has no message for it, and the
-// owner sends keyframes on its own interval.
-func (s *relayStream) RequestKeyframe() error { return nil }
+// RequestKeyframe asks the owner for the picture again. Its encoder makes no
+// keyframe of its own while the screen is still, so a hub viewer that joins or
+// resumes then has nothing to decode until one is asked for. It needs no
+// control, and an owner that predates MsgReplay ignores it.
+func (s *relayStream) RequestKeyframe() error {
+	return s.write([]byte{session.MsgReplay})
+}
 
 func (s *relayStream) Err() error {
 	s.mu.Lock()

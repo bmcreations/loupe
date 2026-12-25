@@ -959,7 +959,7 @@ func (v *viewerScope) live() bool {
 // Bookkeeping always; input only with control. Anything else is dropped.
 func (v *viewerScope) admitsIn(t byte) bool {
 	switch t {
-	case session.MsgPing, session.MsgClientStats, session.MsgHello, session.MsgReplay, session.MsgFrameAck:
+	case session.MsgPing, session.MsgClientStats, session.MsgHello, session.MsgReplay, session.MsgFrameAck, session.MsgPauseVideo:
 		return true
 	case session.MsgTouch, session.MsgKey, session.MsgScroll, session.MsgText, session.MsgTakeOver:
 		return v.control

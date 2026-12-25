@@ -745,6 +745,12 @@ func (s *Server) dispatch(conn Conn, sess *session.Session, viewerID uint64, pay
 			flow.Ack(binary.BigEndian.Uint64(body), time.Now())
 		}
 		return nil
+	case session.MsgPauseVideo:
+		if len(body) != 1 {
+			return fmt.Errorf("pause video: %d body bytes, want 1", len(body))
+		}
+		sess.ViewerPauseVideo(viewerID, body[0] != 0)
+		return nil
 	case session.MsgHello:
 		// Its only job was to exist. See MsgHello.
 		return nil

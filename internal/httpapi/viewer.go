@@ -332,15 +332,11 @@ type statsSource interface {
 // the passthrough track's frames, not the H.264 encoder's.
 type viewerCounters struct {
 	*session.Session
-	id          uint64
-	passthrough bool
+	id uint64
 }
 
 func (v viewerCounters) MediaCount() uint64 {
-	if v.passthrough {
-		return v.PassthroughMediaCount()
-	}
-	return v.Session.MediaCount()
+	return v.ViewerMediaCount(v.id)
 }
 
 func (v viewerCounters) OwnShedCount() uint64 {
@@ -539,7 +535,7 @@ func (s *Server) serveViewerEnd(targetID string, sess *session.Session, conn Con
 		healthTrack := newHealthTracker(time.Now(), time.Now)
 		// A passthrough viewer is judged against the passthrough track's
 		// frames, which are the ones it is sent.
-		counters := viewerCounters{Session: sess, id: viewerID, passthrough: sess.ViewerPassthrough(viewerID)}
+		counters := viewerCounters{Session: sess, id: viewerID}
 		// A remote-track viewer is paced by the server's remote gate, which
 		// holds the encoder until the viewer's acks say there is room. It never
 		// sheds a delta for age or pacing here: a frame it is sent is a frame
@@ -742,6 +738,9 @@ func (s *Server) serveViewerEnd(targetID string, sess *session.Session, conn Con
 					continue
 				}
 				rec["track"] = track
+				if sess.ViewerVideoPaused(viewerID) {
+					rec["videoPaused"] = true
+				}
 				s.trace.Record(rec)
 				if !checkPeerWindow() {
 					return
