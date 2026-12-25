@@ -7,6 +7,11 @@
 @interface LoupeMenu : UIControl
 @end
 
+// number reads a property that only some kinds of menu element have.
+static NSInteger number(UIMenuElement *e, NSString *key) {
+    return [e respondsToSelector:NSSelectorFromString(key)] ? [[e valueForKey:key] integerValue] : 0;
+}
+
 @implementation LoupeMenu {
     UIStackView *_rows;
     UIVisualEffectView *_panel;
@@ -46,9 +51,9 @@
             [self add:sub.children];
             continue;
         }
-        UIMenuElementAttributes attributes = sub ? 0 : [[e valueForKey:@"attributes"] unsignedIntegerValue];
+        UIMenuElementAttributes attributes = sub ? 0 : number(e, @"attributes");
         if (attributes & UIMenuElementAttributesHidden) continue;
-        BOOL on = !sub && [[e valueForKey:@"state"] integerValue] == UIMenuElementStateOn;
+        BOOL on = !sub && number(e, @"state") == UIMenuElementStateOn;
         UIButtonConfiguration *look = UIButtonConfiguration.plainButtonConfiguration;
         look.title = e.title;
         look.subtitle = e.subtitle;
@@ -62,7 +67,8 @@
             if (!menu) return;
             if (sub) return [menu show:sub];
             [menu close];
-            SEND(void, id, id)(e, sel_registerName("performWithSender:target:"), menu->_sender, nil);
+            SEL perform = sel_registerName("performWithSender:target:");
+            if ([e respondsToSelector:perform]) SEND(void, id, id)(e, perform, menu->_sender, nil);
         }]];
         row.enabled = !(attributes & UIMenuElementAttributesDisabled);
         if (on) row.accessibilityTraits |= UIAccessibilityTraitSelected;

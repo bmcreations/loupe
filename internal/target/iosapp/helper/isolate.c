@@ -2,13 +2,18 @@
 // in the library's constructor, before the app's own frameworks load any code.
 //
 // It guards against accidents: an app reaching real services or the user's
-// files. It is not a boundary against hostile code.
+// files. It is not a boundary against hostile code, so it is only for
+// builds you made from source. Reads are denied in the home folder, not allowed one by one:
+// the app can still read /Volumes, the shared user folder, /private/tmp and the user's
+// system temp and cache folders. An app with a __RESTRICT section never loads
+// this library, which is why Prepare refuses it.
 #include <limits.h>
 #include <arpa/inet.h>
 #include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <pwd.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -56,11 +61,25 @@ static void allowAncestors(const char *path) {
     }
 }
 
+// Copied once, as getenv is not safe while another thread changes the
+// environment. The first caller is a system library that loads before this one's
+// constructor runs, and it keeps the answer, so the constructor is too late.
+static char dataFolder[PATH_MAX];
+static void copyDataFolder(void) {
+    const char *data = getenv("LOUPE_IOSAPP_DATA");
+    if (data && strlcpy(dataFolder, data, sizeof dataFolder) >= sizeof dataFolder) *dataFolder = 0;
+}
+static char *movedHome(void) {
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, copyDataFolder);
+    return *dataFolder ? dataFolder : NULL;
+}
+
 // The system's temp and cache folders are per user, whatever TMPDIR says. Files
 // and preferences are saved through a temp one, so an app that cannot write
 // there cannot save at all.
 static size_t dataFolders(int name, char *out, size_t size) {
-    const char *data = getenv("LOUPE_IOSAPP_DATA");
+    const char *data = movedHome();
     const char *folder = name == _CS_DARWIN_USER_TEMP_DIR ? "tmp/" : name == _CS_DARWIN_USER_CACHE_DIR ? "Library/Caches/" : NULL;
     if (!data || !folder) return confstr(name, out, size);
     return (size_t)snprintf(out, size, "%s/%s", data, folder) + 1;
@@ -76,7 +95,7 @@ static char *saveFolder(void *user, const char *near, char *out, size_t size) {
 static struct passwd *moved(struct passwd *user) {
     // A copy: the system hands the same record to every caller, isolate too.
     static _Thread_local struct passwd copy;
-    char *data = getenv("LOUPE_IOSAPP_DATA");
+    char *data = movedHome();
     if (!user || !data || user->pw_uid != getuid()) return user;
     copy = *user;
     copy.pw_dir = data;
@@ -130,6 +149,7 @@ static void selfTest(const char *home) {
 }
 
 void isolate(const char *app, const char *data, const char *sock) {
+    if (!movedHome()) fail("data folder");
     // The home folder from the user record: HOME is already the data folder.
     struct passwd *user = getpwuid(getuid());
     if (!user) fail("home folder");
@@ -150,6 +170,9 @@ void isolate(const char *app, const char *data, const char *sock) {
     };
     for (size_t i = 0; i < sizeof services / sizeof *services; i++) add("(deny mach-lookup (global-name \"%s\"))", services[i]);
     add("(deny lsopen)"); // opening a link would start the user's browser
+
+    // A child would run without this library, and iOS lets an app start none.
+    add("(deny process-fork)(deny process-exec*)(deny signal)(allow signal (target self))");
 
     add("(deny file-write*)(allow file-write* (literal \"/dev/null\") (literal \"/dev/dtracehelper\") (literal \"/dev/tty\"))");
     add("(deny file-read* (subpath \"%s\"))", quote(home, q, sizeof q));

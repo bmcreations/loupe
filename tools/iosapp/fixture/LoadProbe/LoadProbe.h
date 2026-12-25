@@ -5,4 +5,7 @@ const char *LoadProbeResult(void);
 int ProbeTCP(const char *ipv4, int port);
 int ProbeWrite(const char *path);
 int ProbeUnixSocket(const char *path);
+// A child process and a signal, neither of which the app may use.
+int ProbeExec(const char *path);
+int ProbeSignal(int pid);
 const char *ProbeRealHome(void);

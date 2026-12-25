@@ -12,13 +12,14 @@ static _Atomic double streamScale = kScale, streamFPS = 60;
 void setStreamScale(double scale) { streamScale = MIN(MAX(scale, 1), kScale); }
 void setStreamMaxFPS(double fps) { streamFPS = MIN(MAX(fps, 1), 60); }
 
-static BOOL drawing;
+static _Thread_local BOOL drawing; // the app draws images on other threads too
 
 // UIKit hands over the window's picture as sRGB with an extended range.
 // CoreGraphics converts that to plain sRGB, which changes no 8-bit value and
 // takes nine tenths of a capture, so the picture gets the plain label first.
 static void drawPlain(CGContextRef c, CGRect rect, CGImageRef image) {
-    CFStringRef name = drawing && image ? CGColorSpaceCopyName(CGImageGetColorSpace(image)) : NULL;
+    CGColorSpaceRef given = drawing && image ? CGImageGetColorSpace(image) : NULL; // a mask has none
+    CFStringRef name = given ? CGColorSpaceCopyName(given) : NULL;
     CGImageRef plain = NULL;
     if (name && CFEqual(name, kCGColorSpaceExtendedSRGB)) {
         CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
@@ -78,6 +79,7 @@ static CVPixelBufferRef capture(CVPixelBufferPoolRef pool, double scale) {
     CGContextRef c = CGBitmapContextCreate(CVPixelBufferGetBaseAddress(buffer), CVPixelBufferGetWidth(buffer), height, 8,
                                            CVPixelBufferGetBytesPerRow(buffer), space, kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
     CGColorSpaceRelease(space);
+    CGContextClearRect(c, CGRectMake(0, 0, CVPixelBufferGetWidth(buffer), height)); // the pool reuses buffers
     CGContextTranslateCTM(c, 0, height);
     CGContextScaleCTM(c, scale, -scale);
     dispatch_sync(dispatch_get_main_queue(), ^{
@@ -225,8 +227,8 @@ void serveStream(int fd, FILE *in, int kbps) {
         OSStatus status = VTCompressionSessionEncodeFrameWithOutputHandler(encoder, frame, stamp, kCMTimeInvalid, (__bridge CFDictionaryRef)options, NULL,
             ^(OSStatus result, VTEncodeInfoFlags flags, CMSampleBufferRef sample) {
                 double took = CACurrentMediaTime() - encodeStart;
-                record(&encodeTime, took);
                 if (!result && sample) {
+                    record(&encodeTime, took);
                     CFArrayRef list = CMSampleBufferGetSampleAttachmentsArray(sample, false);
                     BOOL key = !list || !CFDictionaryContainsKey(CFArrayGetValueAtIndex(list, 0), kCMSampleAttachmentKey_NotSync);
                     NSData *unit = annexB(sample, key);

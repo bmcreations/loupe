@@ -169,9 +169,11 @@ __attribute__((constructor)) static void start(void) {
         _exit(77);
     }
     isolate(app, data, sock);
-    startControl(sock, token);
-    // Neither is the app's business.
+    // Neither is the app's business. Both go before any thread starts, as
+    // another one could be reading the environment.
+    token = strdup(token);
     unsetenv("LOUPE_IOSAPP_TOKEN");
     unsetenv("DYLD_INSERT_LIBRARIES");
     installHooks();
+    startControl(sock, token);
 }

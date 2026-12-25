@@ -36,6 +36,8 @@ enum Probes {
     static let service = "dev.bmcreations.loupe.headlessfixture.probe"
     static let home = String(cString: ProbeRealHome())
 
+    static let group = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: "group.dev.bmcreations.loupe.headlessfixture")
+
     static let all: [(String, () async -> String)] = [
         ("request", { await request(URL(string: "https://example.com/")!) }),
         ("localhost", { errnoText(ProbeTCP("127.0.0.1", 18456)) }),
@@ -52,7 +54,10 @@ enum Probes {
         ("writeHome", { errnoText(ProbeWrite(home + "/.loupe-fixture-probe")) }),
         ("writeTmp", { errnoText(ProbeWrite("/tmp/loupe-fixture-probe")) }),
         ("ownFiles", ownFiles),
-        ("group", { FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: "group.dev.bmcreations.loupe.headlessfixture")?.path ?? "nil" }),
+        ("group", { group?.path ?? "nil" }),
+        ("writeGroup", { attempt { try FileManager.default.createDirectory(at: group!, withIntermediateDirectories: true); return 0 } }),
+        ("exec", { errnoText(ProbeExec("/usr/bin/true")) }),
+        ("signal", { errnoText(ProbeSignal(getppid())) }),
         ("homeFolder", { NSHomeDirectory() }),
         ("tempFolder", { NSTemporaryDirectory() }),
     ]

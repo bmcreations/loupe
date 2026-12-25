@@ -23,6 +23,7 @@ struct Root: View {
         case "uikit": UIKitScreen().ignoresSafeArea()
         case "controls": ControlScreen()
         case "stepper": StepperScreen()
+        case "menu": DeferredMenuScreen().ignoresSafeArea()
         case "drag": DragScreen()
         case "anim": AnimScreen()
         case "colors": ColorScreen()

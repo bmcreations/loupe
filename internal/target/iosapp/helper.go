@@ -18,6 +18,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"time"
 )
 
 //go:embed helper
@@ -29,6 +30,10 @@ var (
 )
 
 var helperMu sync.Mutex
+
+// helperKept is how long a helper of another version stays after its last use:
+// another Loupe may be about to launch an app with it.
+const helperKept = 24 * time.Hour
 
 // CacheDir holds the built helper and each app's prepared copy.
 func CacheDir() (string, error) {
@@ -80,14 +85,23 @@ func Helper(ctx context.Context) (string, error) {
 		return "", err
 	}
 	dir := filepath.Join(cache, "helper-"+hex.EncodeToString(sum.Sum(nil)[:6]))
+	pruneHelpers(cache, dir)
 	out := filepath.Join(dir, "loupe-iosapp.dylib")
-	if _, err := os.Stat(out); err == nil {
-		return out, nil
+	// Catches a damaged file. Anyone who can write here could also sign it.
+	if exec.CommandContext(ctx, "codesign", "--verify", out).Run() == nil {
+		now := time.Now()
+		return out, os.Chtimes(dir, now, now)
 	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(cache, 0o755); err != nil {
 		return "", err
 	}
-	tmp := out + ".tmp"
+	// A folder of its own, as another Loupe may be building the same helper.
+	build, err := os.MkdirTemp(cache, "helper-build-")
+	if err != nil {
+		return "", err
+	}
+	defer os.RemoveAll(build)
+	tmp := filepath.Join(build, filepath.Base(out))
 	args := []string{"--sdk", "macosx", "clang", "-target", "arm64-apple-ios17.0-macabi", "-isysroot", root,
 		"-iframework", filepath.Join(root, "System/iOSSupport/System/Library/Frameworks"),
 		"-dynamiclib", "-fobjc-arc", "-fvisibility=hidden", "-O2", "-install_name", "@rpath/loupe-iosapp.dylib"}
@@ -96,7 +110,7 @@ func Helper(ctx context.Context) (string, error) {
 	}
 	args = append(args, "-o", tmp)
 	for name, b := range source {
-		path := filepath.Join(dir, name)
+		path := filepath.Join(build, name)
 		if err := os.WriteFile(path, b, 0o644); err != nil {
 			return "", err
 		}
@@ -110,5 +124,20 @@ func Helper(ctx context.Context) (string, error) {
 	if err := sign(ctx, tmp); err != nil {
 		return "", err
 	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", err
+	}
 	return out, os.Rename(tmp, out)
+}
+
+// pruneHelpers removes helpers no Loupe has used for a while, and builds that
+// were cut short, but not current, which another Loupe of this version may be
+// launching with. A running app has its helper loaded and does not need the file.
+func pruneHelpers(cache, current string) {
+	all, _ := filepath.Glob(filepath.Join(cache, "helper-*"))
+	for _, dir := range all {
+		if info, err := os.Stat(dir); err == nil && dir != current && time.Since(info.ModTime()) > helperKept {
+			os.RemoveAll(dir)
+		}
+	}
 }

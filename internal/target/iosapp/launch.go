@@ -14,12 +14,17 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/bmcreations/loupe/internal/target"
 )
 
-const startLimit = 60 * time.Second
+const (
+	startLimit = 60 * time.Second
+	logLimit   = 4 << 20
+	tailSize   = 64 << 10
+)
 
 // Exit codes of the helper; see helper/isolate.c.
 const exitIsolation = 78
@@ -66,6 +71,60 @@ const accessibilityOn = `<?xml version="1.0" encoding="UTF-8"?>
 </dict></plist>
 `
 
+// logFile holds an app's output. At logLimit it drops the older half, so an
+// app that logs without end cannot fill the disk and its last words stay.
+type logFile struct {
+	file *os.File
+	size int
+}
+
+func createLog(path string) (*logFile, error) {
+	f, err := os.Create(path)
+	return &logFile{file: f}, err
+}
+
+func (l *logFile) Write(b []byte) (int, error) {
+	if l.size+len(b) > logLimit {
+		kept := make([]byte, min(l.size, logLimit/2))
+		n, _ := l.file.ReadAt(kept, int64(l.size-len(kept)))
+		if err := l.file.Truncate(0); err != nil {
+			return 0, err
+		}
+		if _, err := l.file.WriteAt(kept[:n], 0); err != nil {
+			return 0, err
+		}
+		l.size = n
+	}
+	n, err := l.file.WriteAt(b, int64(l.size))
+	l.size += n
+	return n, err
+}
+
+func (l *logFile) Close() error { return l.file.Close() }
+
+func logTail(path string) string {
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	if info, err := f.Stat(); err == nil && info.Size() > tailSize {
+		_, _ = f.Seek(-tailSize, io.SeekEnd)
+	}
+	b, _ := io.ReadAll(io.LimitReader(f, tailSize))
+	return string(b)
+}
+
+// socketPath fails when the path does not fit a socket address, whose 104 bytes
+// include the end mark: the system would cut it short.
+func socketPath(dir, name string) (string, error) {
+	path := filepath.Join(dir, name)
+	if len(path) >= 104 {
+		return "", fmt.Errorf("The path of the app's control socket is too long: %s has %d bytes, and must have fewer than 104.", path, len(path))
+	}
+	return path, nil
+}
+
 // Launch starts the app and waits for its first window.
 func Launch(ctx context.Context, o Options) (*Instance, error) {
 	helper, err := Helper(ctx)
@@ -76,7 +135,6 @@ func Launch(ctx context.Context, o Options) (*Instance, error) {
 	if err != nil {
 		return nil, err
 	}
-	// Short, because a socket's path holds 104 bytes.
 	socks := filepath.Join(cache, "sock")
 	for _, dir := range []string{socks, filepath.Join(o.Data, "tmp"), filepath.Join(o.Data, "Library", "Preferences")} {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -102,18 +160,13 @@ func Launch(ctx context.Context, o Options) (*Instance, error) {
 	}
 	i := &Instance{
 		Log: filepath.Join(o.Data, "app.log"), done: make(chan struct{}),
-		sock: filepath.Join(socks, hex.EncodeToString(secret[:4])), token: hex.EncodeToString(secret[4:]),
+		token: hex.EncodeToString(secret[4:]),
 	}
-	log, err := os.Create(i.Log)
-	if err != nil {
+	if i.sock, err = socketPath(socks, hex.EncodeToString(secret[:4])); err != nil {
 		return nil, err
 	}
-	defer log.Close()
-
 	i.cmd = exec.Command(o.App.Executable, o.Args...)
 	i.cmd.Dir = o.Data
-	i.cmd.Stdout, i.cmd.Stderr = log, log
-	i.cmd.SysProcAttr = target.ProcGroupAttr()
 	// Not Loupe's own environment, which can hold the user's keys.
 	i.cmd.Env = append([]string{
 		"PATH=/usr/bin:/bin", "USER=" + os.Getenv("USER"), "LANG=" + os.Getenv("LANG"),
@@ -126,19 +179,36 @@ func Launch(ctx context.Context, o Options) (*Instance, error) {
 		"LOUPE_IOSAPP_SOCKET="+i.sock, "LOUPE_IOSAPP_TOKEN="+i.token,
 		"LOUPE_IOSAPP_APP="+o.App.App, "LOUPE_IOSAPP_DATA="+o.Data, "LOUPE_IOSAPP_NETWORK=blocked",
 	)...)
-	if err := i.cmd.Start(); err != nil {
+	if err := i.start(); err != nil {
 		return nil, err
 	}
-	go func() {
-		_ = i.cmd.Wait()
-		os.Remove(i.sock)
-		close(i.done)
-	}()
 	if err := i.waitReady(ctx); err != nil {
 		i.Close()
 		return nil, err
 	}
 	return i, nil
+}
+
+// start runs i.cmd in a process group of its own, with its output in i.Log.
+func (i *Instance) start() error {
+	log, err := createLog(i.Log)
+	if err != nil {
+		return err
+	}
+	i.cmd.Stdout, i.cmd.Stderr = log, log
+	i.cmd.SysProcAttr = target.ProcGroupAttr()
+	i.cmd.WaitDelay = time.Second // for a child that keeps the output open
+	if err := i.cmd.Start(); err != nil {
+		log.Close()
+		return err
+	}
+	go func() {
+		_ = i.cmd.Wait()
+		log.Close()
+		os.Remove(i.sock)
+		close(i.done)
+	}()
+	return nil
 }
 
 func (i *Instance) waitReady(ctx context.Context) error {
@@ -175,19 +245,22 @@ func (i *Instance) waitReady(ctx context.Context) error {
 
 // exitError says why an app that has exited did.
 func (i *Instance) exitError() error {
-	log, _ := os.ReadFile(i.Log)
 	if i.cmd.ProcessState.ExitCode() == exitIsolation {
-		_, check, _ := strings.Cut(string(log), "isolation check failed (")
+		_, check, _ := strings.Cut(logTail(i.Log), "isolation check failed (")
 		check, _, _ = strings.Cut(check, ")\n")
 		return fmt.Errorf("The isolation check failed (%s), so the app was stopped before it ran.", check)
 	}
 	return fmt.Errorf("the app stopped (%s). See the log: %s", i.cmd.ProcessState, i.Log)
 }
 
-// Close stops the app and waits until it is gone.
+// Close stops the app, with any process it started, and waits until it is gone.
 func (i *Instance) Close() {
-	_ = i.cmd.Process.Kill()
-	<-i.done
+	select {
+	case <-i.done: // its process id may be another's by now
+	default:
+		_ = target.SignalGroup(i.cmd.Process.Pid, syscall.SIGKILL)
+		<-i.done
+	}
 	if i.hold != nil {
 		i.hold.Close()
 	}

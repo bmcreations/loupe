@@ -20,6 +20,10 @@ import (
 var (
 	errSimulatorBuild = errors.New("This is a simulator build. Add the device build (Debug-iphoneos).")
 	errEncrypted      = errors.New("This build is encrypted, as App Store downloads are. Headless iOS runs only builds you made from source.")
+	// dyld ignores DYLD_INSERT_LIBRARIES for such an app, so it would run with no
+	// helper and no sandbox. A launcher of Loupe's own that applied the sandbox
+	// and then became the app would not depend on dyld for that.
+	errRestricted = errors.New("This app has a __RESTRICT section, which keeps Loupe's helper out, so Headless iOS cannot isolate it. Use a simulator.")
 )
 
 // Mach-O values debug/macho does not name.
@@ -40,6 +44,12 @@ const (
 // runs in the app, and an unsigned part of it would stop codesign.
 var droppedFolders = []string{"PlugIns", "Extensions", "Watch", "AppClips"}
 
+// droppedKeys offer the app to the rest of the Mac: LaunchServices records each
+// copy that runs, and would pick one to open the app's links and documents.
+var droppedKeys = []string{"CFBundleURLTypes", "CFBundleDocumentTypes", "NSUserActivityTypes"}
+
+const lsregister = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+
 // Prepared is an app's copy, ready to launch.
 type Prepared struct {
 	App        string // the copy
@@ -47,6 +57,12 @@ type Prepared struct {
 	BundleID   string
 	Retagged   int // binaries converted for the Mac
 	Extensions int // app extensions left out
+}
+
+// Remove deletes the copy and the Mac's record of it.
+func (p Prepared) Remove() error {
+	_ = exec.Command(lsregister, "-u", p.App).Run() // fails when it never ran
+	return os.RemoveAll(p.App)
 }
 
 // version is a Mach-O version: 16 bits, 8 bits, 8 bits.
@@ -69,31 +85,48 @@ func parseVersion(s string) version {
 }
 
 type binaryInfo struct {
-	platform  uint32
-	min, sdk  version
-	encrypted bool
-	libraries []string // that must load
+	platform   uint32
+	min, sdk   version
+	encrypted  bool
+	restricted bool
+	libraries  []string // that must load
 }
 
 // inspect reads path's arm64 code. ok is false for a file that is not Mach-O.
 func inspect(path string) (info binaryInfo, ok bool, err error) {
-	f, err := macho.Open(path)
-	if err != nil {
-		fat, fatErr := macho.OpenFat(path)
-		if fatErr != nil {
-			return info, false, nil
-		}
-		defer fat.Close()
-		for _, arch := range fat.Arches {
-			if arch.Cpu == macho.CpuArm64 {
-				f = arch.File
-			}
-		}
-		if f == nil {
-			return info, true, fmt.Errorf("%s has no arm64 code", filepath.Base(path))
-		}
-	} else {
+	if f, err := macho.Open(path); err == nil {
 		defer f.Close()
+		return inspectSlice(f), true, nil
+	}
+	fat, err := macho.OpenFat(path)
+	if err != nil {
+		return info, false, nil
+	}
+	defer fat.Close()
+	found, restricted, encrypted := false, false, false
+	for _, arch := range fat.Arches {
+		slice := inspectSlice(arch.File)
+		restricted = restricted || slice.restricted
+		if arch.Cpu != macho.CpuArm64 {
+			continue
+		}
+		encrypted = encrypted || slice.encrypted
+		// arm64e has the same Cpu, but plain arm64 is the slice retag converts.
+		// The top byte of SubCpu holds flags.
+		if !found || arch.SubCpu&0xffffff == 0 {
+			info, found = slice, true
+		}
+	}
+	if !found {
+		return info, true, fmt.Errorf("%s has no arm64 code", filepath.Base(path))
+	}
+	info.restricted, info.encrypted = restricted, encrypted
+	return info, true, nil
+}
+
+func inspectSlice(f *macho.File) (info binaryInfo) {
+	for _, s := range f.Sections {
+		info.restricted = info.restricted || s.Seg == "__RESTRICT" && s.Name == "__restrict"
 	}
 	for _, load := range f.Loads {
 		raw := load.Raw()
@@ -109,7 +142,7 @@ func inspect(path string) (info binaryInfo, ok bool, err error) {
 		case loadVersionMinIOS:
 			info.platform, info.min, info.sdk = platformIOS, version(word(2)), version(word(3))
 		case loadEncryption, loadEncryption64:
-			info.encrypted = word(4) != 0
+			info.encrypted = info.encrypted || word(4) != 0
 		case uint32(macho.LoadCmdDylib):
 			if at := int(word(2)); at < len(raw) {
 				name, _, _ := bytes.Cut(raw[at:], []byte{0})
@@ -117,7 +150,7 @@ func inspect(path string) (info binaryInfo, ok bool, err error) {
 			}
 		}
 	}
-	return info, true, nil
+	return info
 }
 
 // refuse says why a binary cannot run on a Mac at system, which is in iOS
@@ -128,6 +161,8 @@ func (b binaryInfo) refuse(system version, macOS string, exists func(string) boo
 		return errEncrypted
 	case b.platform == platformSimulator:
 		return errSimulatorBuild
+	case b.restricted:
+		return errRestricted
 	case b.platform != platformIOS && b.platform != platformCatalyst:
 		return errors.New("This is not an iOS build. Add the device build (Debug-iphoneos).")
 	case b.min > system:
@@ -154,15 +189,61 @@ func macOSFor(ios version) string {
 	return ios.String()
 }
 
+// realPath resolves the links in path, whose last parts need not exist yet.
+func realPath(path string) (string, error) {
+	real, err := filepath.EvalSymlinks(path)
+	if !errors.Is(err, fs.ErrNotExist) || path == filepath.Dir(path) {
+		return real, err
+	}
+	parent, err := realPath(filepath.Dir(path))
+	return filepath.Join(parent, filepath.Base(path)), err
+}
+
+// holds reports whether path is folder or in it. Both are real paths. It
+// compares files, not names, as names on a Mac ignore case.
+func holds(folder, path string) bool {
+	want, err := os.Stat(folder)
+	for err == nil {
+		if got, err := os.Stat(path); err == nil && os.SameFile(got, want) {
+			return true
+		}
+		if path == filepath.Dir(path) {
+			break
+		}
+		path = filepath.Dir(path)
+	}
+	return false
+}
+
 // Prepare makes dir/<App>.app from the device build at src: retagged for Mac
-// Catalyst and signed ad hoc. It never changes src.
+// Catalyst and signed ad hoc. It never changes src, and an earlier copy stays
+// as it was until the new one is complete.
 func Prepare(ctx context.Context, src, dir string) (Prepared, error) {
 	var p Prepared
 	if err := checkMac(); err != nil {
 		return p, err
 	}
-	if _, err := os.Stat(filepath.Join(src, "Info.plist")); err != nil {
+	// Regular, as editing a linked one would edit what it links to.
+	if info, err := os.Lstat(filepath.Join(src, "Info.plist")); err != nil || !info.Mode().IsRegular() {
 		return p, fmt.Errorf("No build at %s. Rebuild, or add the app again.", src)
+	}
+	src, err := filepath.Abs(src)
+	if err != nil {
+		return p, err
+	}
+	name := filepath.Base(src)
+	if src, err = realPath(src); err != nil {
+		return p, err
+	}
+	if dir, err = filepath.Abs(dir); err != nil {
+		return p, err
+	}
+	if dir, err = realPath(dir); err != nil {
+		return p, err
+	}
+	final := filepath.Join(dir, name)
+	if holds(src, final) || holds(final, src) {
+		return p, fmt.Errorf("The copy at %s would overlap the build at %s.", final, src)
 	}
 	if err := exec.CommandContext(ctx, "xcrun", "--find", "vtool").Run(); err != nil {
 		return p, errNoTools
@@ -172,14 +253,16 @@ func Prepare(ctx context.Context, src, dir string) (Prepared, error) {
 		return p, fmt.Errorf("could not read this Mac's version: %w", err)
 	}
 
-	p.App = filepath.Join(dir, filepath.Base(filepath.Clean(src)))
-	if err := os.RemoveAll(p.App); err != nil {
-		return p, err
-	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return p, err
 	}
-	if b, err := exec.CommandContext(ctx, "cp", "-Rc", filepath.Clean(src), p.App).CombinedOutput(); err != nil {
+	stage, err := os.MkdirTemp(dir, "stage-")
+	if err != nil {
+		return p, err
+	}
+	defer os.RemoveAll(stage)
+	p.App = filepath.Join(stage, name)
+	if b, err := exec.CommandContext(ctx, "cp", "-Rc", src, p.App).CombinedOutput(); err != nil {
 		return p, fmt.Errorf("could not copy the build: %s", bytes.TrimSpace(b))
 	}
 	for _, name := range droppedFolders[:2] {
@@ -230,7 +313,19 @@ func Prepare(ctx context.Context, src, dir string) (Prepared, error) {
 		}
 		*to = strings.TrimSpace(string(b))
 	}
-	p.Executable = filepath.Join(p.App, p.Executable)
+	program := p.Executable
+	p.Executable = filepath.Join(p.App, program)
+	if !slices.Contains(binaries, p.Executable) {
+		return p, fmt.Errorf("The app's Info.plist names %q, which is not a program in the app.", program)
+	}
+	for _, key := range droppedKeys {
+		if exec.CommandContext(ctx, "plutil", "-extract", key, "xml1", "-o", "/dev/null", plist).Run() != nil {
+			continue // not there
+		}
+		if b, err := exec.CommandContext(ctx, "plutil", "-remove", key, plist).CombinedOutput(); err != nil {
+			return p, fmt.Errorf("could not edit the copy's Info.plist: %s", bytes.TrimSpace(b))
+		}
+	}
 	// No Dock icon, from the first moment on.
 	if b, err := exec.CommandContext(ctx, "plutil", "-replace", "LSUIElement", "-bool", "YES", plist).CombinedOutput(); err != nil {
 		return p, fmt.Errorf("could not edit the copy's Info.plist: %s", bytes.TrimSpace(b))
@@ -248,6 +343,13 @@ func Prepare(ctx context.Context, src, dir string) (Prepared, error) {
 			return p, err
 		}
 	}
+	if err := os.RemoveAll(final); err != nil {
+		return p, err
+	}
+	if err := os.Rename(p.App, final); err != nil {
+		return p, err
+	}
+	p.App, p.Executable = final, filepath.Join(final, program)
 	return p, nil
 }
 

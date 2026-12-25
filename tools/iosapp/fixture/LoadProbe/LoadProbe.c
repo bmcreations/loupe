@@ -4,12 +4,15 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pwd.h>
+#include <signal.h>
+#include <spawn.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/select.h>
 #include <stdlib.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 static char result[64] = "not run";
@@ -62,6 +65,16 @@ int ProbeWrite(const char *path) {
     unlink(path);
     return 0;
 }
+
+int ProbeExec(const char *path) {
+    pid_t child;
+    int err = posix_spawn(&child, path, NULL, NULL, (char *[]){(char *)path, NULL}, NULL);
+    if (!err) waitpid(child, NULL, 0);
+    return err;
+}
+
+// Signal 0 only asks whether a signal would be allowed.
+int ProbeSignal(int pid) { return kill(pid, 0) ? errno : 0; }
 
 // A simulator app can reach the real home folder too, so the load-time probes
 // run only in a device build.

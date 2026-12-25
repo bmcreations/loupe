@@ -3,6 +3,7 @@
 package iosapp
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -57,6 +58,7 @@ func newGate(t *testing.T) *gate {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { app.Remove() })
 	return &gate{T: t, app: app, dir: dir}
 }
 
@@ -168,6 +170,16 @@ func TestGateTaps(t *testing.T) {
 	g.expect("counts", counts())
 }
 
+// An item the app loads later is not a UIAction, and must not end the app.
+func TestGateDeferredMenu(t *testing.T) {
+	g := newGate(t).launch("data", "menu")
+	x, y := g.find("menu").point()
+	g.do("tap %d %d", x, y)
+	x, y = g.find("Ready").point()
+	g.do("tap %d %d", x, y)
+	g.expect("menu", "Chose ready")
+}
+
 func TestGateDragDoesNotFire(t *testing.T) {
 	g := newGate(t).launch("data", "drag")
 	before := g.find("card3")
@@ -275,6 +287,9 @@ func TestGateIsolation(t *testing.T) {
 		"localhost": `^failed 1$`, "dnssocket": `^failed 1$`, "dns": `^failed `, "background": `^failed `,
 		"keychainAdd": `^failed -25291$`, "keychainRead": `^failed -25291$`, "keychainAny": `^failed -25291$`,
 		"readHome": `^failed 1$`, "readFile": `^failed 1$`, "readPreferences": `^failed `, "writeHome": `^failed 1$`, "writeTmp": `^failed 1$`,
+		// The system names the real folder, which the app can then not make.
+		"group":      "^" + regexp.QuoteMeta(filepath.Join(os.Getenv("HOME"), "Library/Group Containers/group."+fixtureID)) + "$",
+		"writeGroup": `^failed `, "exec": `^failed 1$`, "signal": `^failed 1$`,
 		"ownFiles":   `^ok$`,
 		"homeFolder": regexp.QuoteMeta(filepath.Join(g.dir, "probes")), "tempFolder": regexp.QuoteMeta(filepath.Join(g.dir, "probes", "tmp")),
 	} {
@@ -381,7 +396,11 @@ func TestGateStreamCost(t *testing.T) {
 			}
 			defer conn.Close()
 			fmt.Fprintln(conn, "stream 80 h264 8000 bars")
-			go io.Copy(io.Discard, conn)
+			in := bufio.NewReader(conn)
+			if line, err := in.ReadString('\n'); line != "ok stream h264\n" {
+				t.Fatalf("instance %d answered %q (%v)", i, line, err)
+			}
+			go io.Copy(io.Discard, in)
 			runs = append(runs, run)
 		}
 		time.Sleep(time.Second)
@@ -393,6 +412,9 @@ func TestGateStreamCost(t *testing.T) {
 			var s struct{ Capture, Encode times }
 			if err := json.Unmarshal(run.do("stats"), &s); err != nil {
 				t.Fatal(err)
+			}
+			if s.Capture.Frames == 0 || s.Encode.Frames == 0 {
+				t.Errorf("%s x%s n=%d: instance %d drew %g frames and encoded %g", render, scale, n, i, s.Capture.Frames, s.Encode.Frames)
 			}
 			if i == 0 {
 				capture, encode = s.Capture, s.Encode

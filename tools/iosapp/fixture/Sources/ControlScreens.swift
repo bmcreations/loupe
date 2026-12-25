@@ -41,6 +41,26 @@ struct StepperScreen: View {
     var body: some View { Stepper("Count \(count)", value: $count).padding() }
 }
 
+// A menu with an item the app loads only when the menu opens.
+struct DeferredMenuScreen: UIViewControllerRepresentable {
+    func updateUIViewController(_: UIViewController, context _: Context) {}
+    func makeUIViewController(context _: Context) -> UIViewController {
+        let button = UIButton(configuration: .filled())
+        button.configuration?.title = "Menu"
+        button.accessibilityIdentifier = "menu"
+        button.showsMenuAsPrimaryAction = true
+        button.menu = UIMenu(children: [
+            UIAction(title: "Ready") { [weak button] _ in button?.configuration?.title = "Chose ready" },
+            UIDeferredMenuElement { $0([UIAction(title: "Loaded") { _ in }]) },
+        ])
+        let controller = UIViewController()
+        controller.view.backgroundColor = .systemBackground
+        controller.view.addSubview(button)
+        button.frame = CGRect(x: 101, y: 300, width: 200, height: 50)
+        return controller
+    }
+}
+
 // Plain buttons in a scroll view: a drag that starts on one scrolls and does
 // not fire it.
 struct DragScreen: View {
