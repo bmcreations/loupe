@@ -8,7 +8,7 @@ PLIST := $(HOME)/Library/LaunchAgents/$(LABEL).plist
 LEGACY_PLIST := $(HOME)/Library/LaunchAgents/dev.bmcreations.loupe.plist
 GUI   := gui/$(shell id -u)
 
-.PHONY: build composeagent a11ydump extrelay simcap camfeed apksim verify-apksim xcrunner test vet windows-check fmt run synthetic clean dist \
+.PHONY: build composeagent a11ydump extrelay simcap camfeed apksim verify-apksim xcrunner test vet windows-check headless-ios-fixture headless-ios-gates fmt run synthetic clean dist \
 	agent-install agent-uninstall agent-restart agent-status agent-log
 
 # A checkout can add its own targets in private.mk, which is not part of this
@@ -174,6 +174,17 @@ vet:
 windows-check:
 	GOOS=windows GOARCH=amd64 go build ./...
 	GOOS=windows GOARCH=amd64 go vet ./...
+
+# The app the headless iOS gates run: an unsigned device build. Needs xcodegen.
+headless-ios-fixture:
+	cd tools/iosapp/fixture && xcodegen generate --quiet
+	xcodebuild build -project tools/iosapp/fixture/HeadlessFixture.xcodeproj -scheme HeadlessFixture \
+		-destination generic/platform=iOS -derivedDataPath .build/iosapp-dd CODE_SIGNING_ALLOWED=NO -quiet
+
+# Measures the gates against the fixture. LOUPE_IOSAPP_IDENTITY adds the signing one.
+headless-ios-gates: headless-ios-fixture
+	LOUPE_IOSAPP_FIXTURE=$(CURDIR)/.build/iosapp-dd/Build/Products/Debug-iphoneos/HeadlessFixture.app \
+		go test ./internal/target/iosapp -run Gate -count=1 -v
 
 fmt:
 	gofmt -w .
