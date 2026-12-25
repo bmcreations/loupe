@@ -159,8 +159,9 @@ type Server struct {
 	// agent has driven a device recently. Nil keeps nothing awake.
 	awake *awake.Keeper
 
-	// aapt2 reads an uploaded APK's package name. Empty when the SDK has no
-	// build-tools, which leaves ?package= as the only source.
+	// aapt2 reads an uploaded APK's package name, and a glos row's versions.
+	// Empty when the SDK has no build-tools, which leaves ?package= as the
+	// only source of a name.
 	aapt2 string
 	// bundletool finds the command that turns an uploaded .aab into APKs,
 	// on each such install. Nil means there is none.
@@ -196,8 +197,9 @@ type Server struct {
 	shares shareHub
 }
 
-// SetAAPT2 gives /api/install the aapt2 binary it reads package names with.
-// Empty leaves the name to ?package=.
+// SetAAPT2 gives /api/install the aapt2 binary it reads package names with,
+// and glos rows the one they read versions with. Empty leaves the name to
+// ?package= and the versions out. Call it before SetGlos.
 func (s *Server) SetAAPT2(path string) { s.aapt2 = path }
 
 // SetBundletool gives /api/install the lookup it runs when the upload is an

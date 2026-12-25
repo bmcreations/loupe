@@ -48,9 +48,10 @@ var glosLimitations = []string{
 
 // GlosTarget is one APK as a target.
 type GlosTarget struct {
-	name string
-	apk  string
-	bin  string
+	name  string
+	apk   string
+	bin   string
+	aapt2 string
 
 	mu      sync.Mutex
 	inst    *glosInstance
@@ -59,9 +60,10 @@ type GlosTarget struct {
 	rot     int
 }
 
-// NewGlosTarget returns the target for apk. bin is the apksim binary.
-func NewGlosTarget(name, apk, bin string) *GlosTarget {
-	return &GlosTarget{name: name, apk: apk, bin: bin}
+// NewGlosTarget returns the target for apk. bin is the apksim binary. aapt2
+// reads the APK's versions at boot; "" leaves them out.
+func NewGlosTarget(name, apk, bin, aapt2 string) *GlosTarget {
+	return &GlosTarget{name: name, apk: apk, bin: bin, aapt2: aapt2}
 }
 
 // ID implements target.Target.
@@ -137,7 +139,7 @@ func (g *GlosTarget) Boot(ctx context.Context) error {
 	g.lastErr = ""
 	g.mu.Unlock()
 
-	inst, err := startGlosInstance(ctx, g.bin, g.apk)
+	inst, err := startGlosSnapshot(ctx, g.bin, g.apk, g.aapt2)
 
 	g.mu.Lock()
 	g.booting = nil
@@ -610,6 +612,22 @@ type glosInstance struct {
 	tokenDir string
 	done     chan struct{}
 	query    *glosClient
+	// apk is what the APK declared at boot, zero when it was not read.
+	// apkStat and apkPath are the file as it was then.
+	apk     target.InstalledApp
+	apkStat os.FileInfo
+	apkPath string
+
+	// mu guards what follows, which the app reads change.
+	mu sync.Mutex
+	// bootPID is the first process seen running the app, and lastPID the
+	// latest. restarted is set once a process other than the first ran a
+	// replaced file, and stays set.
+	bootPID, lastPID int
+	restarted        bool
+	// seen is the package the last activity window named, for as long as
+	// the process that showed it runs.
+	seen string
 }
 
 func (i *glosInstance) alive() bool {
