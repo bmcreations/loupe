@@ -180,6 +180,12 @@ type Session struct {
 	// UserAgent and RemoteAddr are the redeeming request's, at pairing.
 	UserAgent  string `json:"userAgent,omitempty"`
 	RemoteAddr string `json:"remoteAddr,omitempty"`
+	// CodeID is the id of the code this session was redeemed with, so a
+	// client that minted the code can find the session it produced. It
+	// is the public id, never the code itself. Sessions that did not come
+	// from a redeemed code, and those paired before the field existed,
+	// leave it empty.
+	CodeID string `json:"codeId,omitempty"`
 	// Scope narrows the session to one target until a deadline. Nil keeps
 	// the master token's authority. Rows with a scope live in shares.json.
 	Scope *Scope `json:"scope,omitempty"`
@@ -437,6 +443,7 @@ func (s *Store) Redeem(code string, req RedeemRequest) (Session, string, Code, e
 		ExpiresAt:  now.Add(SessionTTL),
 		UserAgent:  req.UserAgent,
 		RemoteAddr: req.RemoteAddr,
+		CodeID:     c.ID,
 	}
 	if c.Scope != nil {
 		row.Scope = c.Scope.clone()

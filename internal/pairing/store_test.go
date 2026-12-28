@@ -1,6 +1,7 @@
 package pairing
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -207,6 +208,61 @@ func TestSessionsAndCodesSurviveARestart(t *testing.T) {
 	row, _ := redeem(t, s2, pending)
 	if row.Label != "phone" {
 		t.Errorf("label = %q, want the code's", row.Label)
+	}
+}
+
+func TestARedeemedSessionCarriesTheIDOfItsCode(t *testing.T) {
+	s, _ := openAt(t, "")
+	first, firstCode, err := s.Mint(MintRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, secondCode, err := s.Mint(MintRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Redeem out of order: attribution follows the code, not the sequence.
+	rowSecond, _ := redeem(t, s, secondCode)
+	rowFirst, _ := redeem(t, s, firstCode)
+	if rowFirst.CodeID != first.ID || rowSecond.CodeID != second.ID || first.ID == second.ID {
+		t.Errorf("codeIDs = %q, %q; want %q, %q", rowFirst.CodeID, rowSecond.CodeID, first.ID, second.ID)
+	}
+	for _, row := range []Session{rowFirst, rowSecond} {
+		if strings.Contains(row.CodeID, firstCode) || strings.Contains(row.CodeID, secondCode) {
+			t.Errorf("codeId %q holds a raw code", row.CodeID)
+		}
+	}
+}
+
+func TestTheCodeIDSurvivesARestartAndAnOldRowHasNone(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "sessions.json")
+	s, _ := openAt(t, path)
+	code, raw, err := s.Mint(MintRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, tok := redeem(t, s, raw)
+
+	s2, _ := openAt(t, path)
+	row, ok := s2.Authenticate(tok)
+	if !ok || row.CodeID != code.ID {
+		t.Errorf("after restart: ok=%v codeID=%q, want %q", ok, row.CodeID, code.ID)
+	}
+	if b, err := os.ReadFile(path); err != nil || !strings.Contains(string(b), `"codeId": "`+code.ID+`"`) {
+		t.Errorf("the file does not hold the codeId (err %v):\n%s", err, b)
+	}
+
+	// A row written before the field existed decodes with no code id and
+	// encodes without the key.
+	var old Session
+	if err := json.Unmarshal([]byte(`{"id":"s1","hash":"h","kind":"bearer","parent":"master"}`), &old); err != nil {
+		t.Fatal(err)
+	}
+	if old.CodeID != "" {
+		t.Errorf("old row codeID = %q, want empty", old.CodeID)
+	}
+	if b, _ := json.Marshal(old); strings.Contains(string(b), "codeId") {
+		t.Errorf("a row without a code id encoded %s", b)
 	}
 }
 

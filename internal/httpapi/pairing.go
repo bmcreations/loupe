@@ -303,6 +303,10 @@ type SessionInfo struct {
 	RevokedAt  *time.Time `json:"revokedAt,omitempty"`
 	UserAgent  string     `json:"userAgent,omitempty"`
 	RemoteAddr string     `json:"remoteAddr,omitempty"`
+	// CodeID is the id of the code the session was redeemed with, as
+	// returned by POST /api/pairings. Absent on sessions paired before the
+	// field existed and on rows that were not redeemed from a code.
+	CodeID string `json:"codeId,omitempty"`
 	// Current marks the caller's own session.
 	Current bool `json:"current,omitempty"`
 	// Scope is set on a share's sessions and on the share's own row (kind
@@ -315,7 +319,7 @@ func sessionInfo(row pairing.Session, current string) SessionInfo {
 		ID: row.ID, Kind: row.Kind, Label: row.Label, Parent: row.Parent,
 		CanPair: row.CanPair, Agent: row.Agent, CreatedAt: row.CreatedAt, LastUsedAt: row.LastUsedAt,
 		ExpiresAt: row.ExpiresAt, RevokedAt: row.RevokedAt, UserAgent: row.UserAgent,
-		RemoteAddr: row.RemoteAddr, Current: current != "" && row.ID == current,
+		RemoteAddr: row.RemoteAddr, CodeID: row.CodeID, Current: current != "" && row.ID == current,
 		Scope: scopeInfo(row.Scope),
 	}
 }

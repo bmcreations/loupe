@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bmcreations/loupe/internal/pairing"
 	"github.com/bmcreations/loupe/internal/target"
 	"github.com/bmcreations/loupe/internal/trace"
 )
@@ -102,6 +103,41 @@ func TestPairABearerSessionAndUseIt(t *testing.T) {
 	}
 	if rec := pdo(h, call{method: http.MethodGet, path: "/api/sessions", auth: "Bearer " + sess.Token}); rec.Code != http.StatusOK {
 		t.Errorf("a session's GET /api/sessions = %d", rec.Code)
+	}
+}
+
+func TestSessionsListTheIDOfTheCodeEachWasRedeemedWith(t *testing.T) {
+	_, h := pairingServer(t)
+	a := mintCode(t, h, master, `{}`)
+	b := mintCode(t, h, master, `{}`)
+	sessB := pairBearer(t, h, b.Code)
+	sessA := pairBearer(t, h, a.Code)
+
+	rec := pdo(h, call{method: http.MethodGet, path: "/api/sessions", auth: master})
+	body := rec.Body.String()
+	if strings.Contains(body, a.Code) || strings.Contains(body, b.Code) {
+		t.Error("GET /api/sessions returned a raw code")
+	}
+	var raw []map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &raw); err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]any{}
+	for _, r := range raw {
+		got[r["id"].(string)] = r["codeId"]
+	}
+	if got[sessA.ID] != a.ID || got[sessB.ID] != b.ID || a.ID == b.ID {
+		t.Errorf("codeIds = %v; want %s for %s and %s for %s", got, a.ID, sessA.ID, b.ID, sessB.ID)
+	}
+}
+
+func TestASessionInfoWithoutACodeIDOmitsTheKey(t *testing.T) {
+	b, err := json.Marshal(sessionInfo(pairing.Session{ID: "s1", Kind: pairing.KindBearer}, ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(b), "codeId") {
+		t.Errorf("SessionInfo without a code id encoded %s", b)
 	}
 }
 
