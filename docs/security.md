@@ -262,7 +262,7 @@ Redeeming needs the share to be live.
   the stream (over `/ws`).
 - With `control`: also send input, sequences and `control/release`, and
   claim and release the target. The input actions `launch`, `terminate`,
-  `openURL` and `reclaim` are refused; `start` and `force` are ignored.
+  `openURL`, `reclaim` and `answer` are refused; `start` and `force` are ignored.
   The claim is held under the share's id.
 - Nothing else. Installs, files, settings, recording, extensions, logcat,
   clipboard, pairing, session listing and `/api/shares` itself answer 403

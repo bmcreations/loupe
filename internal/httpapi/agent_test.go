@@ -1698,6 +1698,7 @@ func TestInputMissingRequiredFieldIs400(t *testing.T) {
 	full := map[string]any{
 		"x": 1, "y": 2, "x2": 3, "y2": 4,
 		"text": "hi", "keycode": 66, "button": "back",
+		"prompt": "p_1a2b3c4d", "choice": "allow",
 	}
 	for action, required := range InputRequiredFields {
 		for _, missing := range required {
@@ -1797,6 +1798,8 @@ func TestInputRequiredFieldsArePinnedPerAction(t *testing.T) {
 		{"text", "text", map[string]any{"text": "hi"}},
 		{"key", "keycode", map[string]any{"keycode": 66}},
 		{"button", "button", map[string]any{"button": "back"}},
+		{"answer", "prompt", map[string]any{"prompt": "p_1", "choice": "allow"}},
+		{"answer", "choice", map[string]any{"prompt": "p_1", "choice": "allow"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.action+"/"+tc.missing, func(t *testing.T) {
@@ -1962,6 +1965,7 @@ func TestEveryInputActionDispatches(t *testing.T) {
 		"hardwareKeyboard": `{"action":"hardwareKeyboard","on":true}`,
 		"launch":           `{"action":"launch","package":"com.example.app"}`,
 		"openURL":          `{"action":"openURL","url":"https://example.com/"}`,
+		"answer":           `{"action":"answer","prompt":"p_1","choice":"allow"}`,
 		"move":             `{"action":"move","x":1,"y":2}`,
 		"wait":             `{"action":"wait","ms":1}`,
 		"scroll":           `{"action":"scroll","direction":"down"}`,

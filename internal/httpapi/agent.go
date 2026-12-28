@@ -39,7 +39,7 @@ import (
 // requires it not fall through to the "unknown action" branch -- so an
 // action added to the switch and forgotten here fails a test rather than
 // silently shipping a schema an agent's generated client cannot see.
-var InputActions = []string{"tap", "swipe", "pinch", "longPress", "text", "key", "button", "rotate", "reclaim", "hardwareKeyboard", "launch", "terminate", "openURL", "move", "wait", "scroll"}
+var InputActions = []string{"tap", "swipe", "pinch", "longPress", "text", "key", "button", "rotate", "reclaim", "hardwareKeyboard", "launch", "terminate", "openURL", "answer", "move", "wait", "scroll"}
 
 // InputRequiredFields names the JSON fields handleInput requires present --
 // not merely non-zero, since x=0 and keycode=0 are both coordinates and
@@ -72,7 +72,10 @@ var InputRequiredFields = map[string][]string{
 	// A terminate names its app the way a launch does.
 	"terminate": {"package"},
 	"openURL":   {"url"},
-	"move":      {"x", "y"},
+	// An answer names the prompt it is for, so one that changed is not
+	// answered by mistake.
+	"answer": {"prompt", "choice"},
+	"move":   {"x", "y"},
 	// A wait with ms pauses that long; with a match instead it waits for
 	// the node to appear (InputMatchFields).
 	"wait": {"ms"},
@@ -125,6 +128,9 @@ type UIResponse struct {
 	Height   int            `json:"height"`
 	Rotation int            `json:"rotation"`
 	Nodes    []*target.Node `json:"nodes"`
+	// Prompt is the system permission prompt covering the app, absent when
+	// none is up. Physical devices do not report one.
+	Prompt *PromptInfo `json:"prompt,omitempty"`
 	// Composables and ComposeError are set only for ?compose=1. A compose
 	// failure never fails the request: the uiautomator tree still comes
 	// back, with ComposeError saying why it carries no names.
@@ -165,6 +171,7 @@ func (s *Server) handleUI(w http.ResponseWriter, r *http.Request) {
 
 	resp := UIResponse{
 		Target: t.ID(), Width: ui.Width, Height: ui.Height, Rotation: ui.Rotation,
+		Prompt: promptInfo(s.promptIn(ctx, t, ui)),
 	}
 	if r.URL.Query().Get("compose") == "1" {
 		// Before pruning: Prune copies nodes, so names set afterwards would
@@ -396,6 +403,12 @@ type InputRequest struct {
 	Find *target.Match `json:"find,omitempty"`
 	// Max bounds a scroll's swipes: 1 by default, 20 with until or find.
 	Max int `json:"max,omitempty"`
+	// Prompt is the answer action's permission prompt, by the id /api/ui or a
+	// promptBlocked 409 gave, and Choice is one of its choices. On a tap with a
+	// match or an expect it is the prompt the named button is on, and the tap
+	// is refused unless that prompt is up.
+	Prompt string `json:"prompt,omitempty"`
+	Choice string `json:"choice,omitempty"`
 }
 
 // InputResponse is POST /api/input's 200. Matched is the node a tap with a
@@ -418,6 +431,9 @@ type InputResponse struct {
 	// PID is a launch's app process ID on the target, absent where the
 	// target could not tell it.
 	PID int `json:"pid,omitempty"`
+	// Prompt is a different permission prompt that came up in place of the
+	// one an answer closed.
+	Prompt *PromptInfo `json:"prompt,omitempty"`
 }
 
 // validateInputRequest checks that body -- the raw request bytes, decoded
@@ -469,6 +485,9 @@ func validateInputRequest(body []byte, action string) error {
 		if present("match") {
 			return errors.New("a tap takes a match or an expect, not both: a match already taps the node it names")
 		}
+	}
+	if action == "tap" && present("prompt") && !present("match") && !present("expect") {
+		return errors.New("a tap takes a prompt only with a match or an expect that names one of its buttons")
 	}
 	for _, field := range required {
 		v, present := raw[field]
@@ -632,6 +651,13 @@ func (s *Server) handleInput(w http.ResponseWriter, r *http.Request) {
 			req.Ms = defaultLongPressMs
 		}
 	}
+	if req.Action == "answer" && !canAnswer(t) {
+		writeJSON(w, http.StatusNotImplemented, ErrorResponse{
+			Error: fmt.Sprintf("loupe cannot answer permission prompts on %q; it does on simulators and emulators", t.ID()),
+			Code:  ErrCodeNotSupported,
+		})
+		return
+	}
 	// openURL the same way, for the same reason.
 	if req.Action == "openURL" {
 		uo, ok := t.(target.URLOpener)
@@ -651,19 +677,29 @@ func (s *Server) handleInput(w http.ResponseWriter, r *http.Request) {
 	// node that is not on the screen is a 404 whoever holds the target,
 	// and reading the tree is never refused.
 	var matched *target.Node
+	// foundOn is the permission prompt that was up where the node was found.
+	var foundOn string
 	if req.Action == "wait" && req.Match != nil && req.Match.WaitMs == 0 {
 		req.Match.WaitMs = defaultWaitMs
 	}
 	if req.Match != nil {
-		n, ok := s.resolveMatch(w, r, t, *req.Match, req.Action != "wait")
+		n, on, ok := s.resolveMatch(w, r, t, *req.Match, req.Action)
 		if !ok {
 			return
 		}
+		foundOn = on
 		matched = n.Leaf()
 		req.X, req.Y = n.Center[0], n.Center[1]
 	}
-	if req.Expect != nil && !s.checkExpect(w, r, t, *req.Expect, req.X, req.Y) {
-		return
+	if req.Expect != nil {
+		on, ok := s.checkExpect(w, r, t, *req.Expect, req.X, req.Y)
+		if !ok {
+			return
+		}
+		foundOn = on
+	}
+	if req.Action == "tap" && req.Prompt != "" {
+		foundOn = req.Prompt
 	}
 	// A match hands back the node it last saw when its request is cancelled,
 	// which is neither a wait that passed nor leave to touch the device.
@@ -710,6 +746,11 @@ func (s *Server) handleInput(w http.ResponseWriter, r *http.Request) {
 			s.agentFailed(t.ID(), req.Action, c)
 		}
 	}()
+	promptDone, ok := s.promptGate(w, r, t, req, c, matched, foundOn)
+	if !ok {
+		return
+	}
+	defer promptDone()
 
 	timeout := agentTimeout
 	if req.Action == "launch" || req.Action == "openURL" {
@@ -764,6 +805,7 @@ func (s *Server) handleInput(w http.ResponseWriter, r *http.Request) {
 	var relaunched bool
 	// launchedWith is each extension's part in a launch, skips included.
 	var launchedWith []target.LaunchedExtension
+	var answer promptAnswer
 	switch req.Action {
 	case "tap", "swipe", "text", "key", "button":
 		// All five need an Actuator: tap/swipe/text/key run one of its
@@ -788,7 +830,11 @@ func (s *Server) handleInput(w http.ResponseWriter, r *http.Request) {
 			if matched != nil && c.viewer == 0 {
 				s.publishCursor(ctx, t, InputRequest{Action: "move", X: req.X, Y: req.Y}, c)
 			}
-			err = act.Tap(ctx, req.X, req.Y)
+			if pt, isPeer := t.(*target.PeerTarget); isPeer {
+				err = tapPeer(ctx, pt, req, foundOn)
+			} else {
+				err = act.Tap(ctx, req.X, req.Y)
+			}
 		case "swipe":
 			err = act.Swipe(ctx, req.X, req.Y, req.X2, req.Y2, req.Ms)
 		case "text":
@@ -1007,6 +1053,13 @@ func (s *Server) handleInput(w http.ResponseWriter, r *http.Request) {
 		// target and the name were checked above.
 		err = t.(target.Terminator).Terminate(ctx, req.Package)
 		extra = map[string]any{"package": req.Package}
+	case "answer":
+		if pt, isPeer := t.(*target.PeerTarget); isPeer {
+			answer, err = forwardAnswer(ctx, pt, body)
+		} else {
+			answer, err = s.answerPrompt(ctx, t, req.Prompt, req.Choice)
+		}
+		extra = map[string]any{"prompt": req.Prompt, "choice": req.Choice, "tapped": answer.tapped}
 	case "openURL":
 		// Held like launch, since it replaces what is on the screen. The
 		// URL was checked above, and every error the target returns names
@@ -1033,11 +1086,22 @@ func (s *Server) handleInput(w http.ResponseWriter, r *http.Request) {
 	// field in the event format to name its app, nor openURL its link, so
 	// each is traced only.
 	// A peer's owner publishes its own, which the relay brings here.
-	if req.Action != "hardwareKeyboard" && req.Action != "launch" && req.Action != "terminate" && req.Action != "openURL" && req.Action != "move" &&
+	// An answer is the tap it made, and nothing when it made none.
+	event := req
+	if answer.at != nil {
+		event = InputRequest{Action: "tap", X: answer.at[0], Y: answer.at[1]}
+	}
+	if event.Action != "answer" && req.Action != "hardwareKeyboard" && req.Action != "launch" && req.Action != "terminate" && req.Action != "openURL" && req.Action != "move" &&
 		!ownerPublishes(t, c, err) {
-		s.publishAgentEvent(ctx, t, req, c, err, redaction)
+		s.publishAgentEvent(ctx, t, event, c, err, redaction)
 	}
 	s.traceReclaim(r, t, began)
+	if answer.tapped {
+		// The button was touched even when what followed is an error.
+		acted = true
+		s.inputs.touch(t.ID(), time.Now())
+		s.agentActed(t.ID(), req.Action, c)
+	}
 
 	if err != nil {
 		safeErr := sanitizeActionErr(req, err, redaction)
@@ -1045,6 +1109,11 @@ func (s *Server) handleInput(w http.ResponseWriter, r *http.Request) {
 		// The owner's own refusal or silence comes before anything this
 		// server would say about the error.
 		if writeOwnerError(w, err) {
+			return
+		}
+		var aerr *answerError
+		if errors.As(err, &aerr) {
+			writeJSON(w, aerr.status, aerr.resp)
 			return
 		}
 		if code, status, ok := launchErrCode(err); ok {
@@ -1092,7 +1161,7 @@ func (s *Server) handleInput(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.traceInputWith(r, t.ID(), req.Action, c, nil, extra)
-	if launchOK {
+	if launchOK && !acted {
 		acted = true
 		switch {
 		case req.Action == "tap" || req.Action == "longPress":
@@ -1102,7 +1171,7 @@ func (s *Server) handleInput(w http.ResponseWriter, r *http.Request) {
 		}
 		s.agentActed(t.ID(), req.Action, c)
 	}
-	resp := InputResponse{OK: launchOK, Matched: matched, PID: launchPID, Relaunched: relaunched, With: launchedWith}
+	resp := InputResponse{OK: launchOK, Matched: matched, PID: launchPID, Relaunched: relaunched, With: launchedWith, Prompt: answer.next}
 	writeJSON(w, http.StatusOK, resp)
 }
 
@@ -1118,7 +1187,7 @@ const matchPollEvery = 50 * time.Millisecond
 // may hold the node with that text, as the screen on its way out gives way.
 // Once the time is up it answers as one look would.
 //
-// A wait that does not act (acts false) also looks again when its one hit
+// A wait, which does not act, also looks again when its one hit
 // came from a content-desc, holds the point the target was last tapped at,
 // and that tap is under tappedDescHold old: the icon just tapped is still on
 // the screen being left, and a label that lives in its description would
@@ -1127,29 +1196,33 @@ const matchPollEvery = 50 * time.Millisecond
 // label lives only in its description, tapped and still there, is answered
 // when the hold ends or the deadline arrives. The whole dump counts as a
 // miss, not just that node, so two such icons keep polling as they always
-// have. It writes the error response itself: 404 noMatch, 409 ambiguous with the candidates, or what
-// /api/ui would answer for the dump. When the match acts on the node and t
+// have. It writes the error response itself: 404 noMatch, 409 ambiguous with
+// the candidates, 409 promptBlocked when a permission prompt is what hid the
+// node of a match that acts, or what /api/ui would answer for the dump. When the match acts on the node and t
 // took input within settleAfter, or the node was missing from an earlier
 // dump, a found node is returned only once the tree has held still for
 // settleQuiet (settle.go). A wait whose node arrived late counts as input
 // instead, so the step after it is held the same way.
-func (s *Server) resolveMatch(w http.ResponseWriter, r *http.Request, t target.Target, m target.Match, acts bool) (*target.Node, bool) {
+// foundOn is the ID of the permission prompt up in the dump a node to act on
+// was found in, empty for none.
+func (s *Server) resolveMatch(w http.ResponseWriter, r *http.Request, t target.Target, m target.Match, action string) (node *target.Node, foundOn string, ok bool) {
+	acts := action != "wait"
 	if m.Empty() {
 		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: "match needs an id, text or desc"})
-		return nil, false
+		return nil, "", false
 	}
 	if m.WaitMs < 0 || m.WaitMs > target.MaxMatchWaitMs {
 		writeJSON(w, http.StatusBadRequest, ErrorResponse{
 			Error: fmt.Sprintf("match waitMs %d out of range [0,%d]", m.WaitMs, target.MaxMatchWaitMs),
 		})
-		return nil, false
+		return nil, "", false
 	}
 	insp, ok := t.(target.Inspector)
 	if !ok {
 		writeJSON(w, http.StatusNotImplemented, ErrorResponse{
 			Error: fmt.Sprintf("target %q has no view hierarchy to match in", t.ID()),
 		})
-		return nil, false
+		return nil, "", false
 	}
 	wait := time.Duration(m.WaitMs) * time.Millisecond
 	ctx, cancel := context.WithTimeout(r.Context(), agentTimeout+wait)
@@ -1160,23 +1233,33 @@ func (s *Server) resolveMatch(w http.ResponseWriter, r *http.Request, t target.T
 	polled := false
 	var settleBy, changed time.Time
 	var prevSig string
-	miss := func(err error, found []*target.Node) {
+	miss := func(ui *target.UI, err error, found []*target.Node) {
 		if r.Context().Err() != nil {
 			return // cut short, so not a miss
 		}
 		s.traceAgent(r, t.ID(), "match", err)
+		p := s.promptIn(ctx, t, ui)
 		status, code := http.StatusNotFound, ErrCodeNoMatch
 		if errors.Is(err, target.ErrAmbiguousMatch) {
 			status, code = http.StatusConflict, ErrCodeAmbiguous
+		} else if acts && s.missedBehindPrompt(w, r, t, action, p) {
+			return
 		}
-		writeJSON(w, status, ErrorResponse{Error: err.Error(), Code: code, Candidates: leaves(found)})
+		writeJSON(w, status, ErrorResponse{Error: err.Error(), Code: code, Candidates: leaves(found), Prompt: promptInfo(p)})
+	}
+	// Only a node about to be tapped needs to say which prompt it was on.
+	on := func(ui *target.UI) string {
+		if !acts {
+			return ""
+		}
+		return promptID(s.promptIn(ctx, t, ui))
 	}
 	for {
 		ui, err := insp.Inspect(ctx)
 		if err != nil {
 			s.traceAgent(r, t.ID(), "match", err)
 			writeInspectError(w, err)
-			return nil, false
+			return nil, "", false
 		}
 		n, found, inDesc, err := target.PickVia(ui.Root, m)
 		// A node seen while settling may drop out of one dump mid-animation,
@@ -1186,7 +1269,7 @@ func (s *Server) resolveMatch(w http.ResponseWriter, r *http.Request, t target.T
 			polled = true
 			select {
 			case <-ctx.Done():
-				return n, true
+				return n, on(ui), true
 			case <-time.After(matchPollEvery):
 			}
 			continue
@@ -1194,7 +1277,7 @@ func (s *Server) resolveMatch(w http.ResponseWriter, r *http.Request, t target.T
 		switch {
 		case err == nil && !gate && polled && !acts:
 			s.inputs.touch(t.ID(), time.Now())
-			return n, true
+			return n, on(ui), true
 		case err == nil && (gate || polled):
 			gate = true
 			sig, now := treeSignature(ui), time.Now()
@@ -1203,34 +1286,34 @@ func (s *Server) resolveMatch(w http.ResponseWriter, r *http.Request, t target.T
 				settleBy = now.Add(settleMax)
 				changed = now
 			case now.After(settleBy):
-				return n, true
+				return n, on(ui), true
 			case sig != prevSig:
 				changed = now
 			case now.Sub(changed) >= settleQuiet:
-				return n, true
+				return n, on(ui), true
 			}
 			prevSig = sig
 			select {
 			case <-ctx.Done():
-				return n, true
+				return n, on(ui), true
 			case <-time.After(matchPollEvery):
 			}
 			continue
 		case err == nil:
-			return n, true
+			return n, on(ui), true
 		case errors.Is(err, target.ErrAmbiguousMatch) && (!inDesc || last):
-			miss(err, found)
-			return nil, false
+			miss(ui, err, found)
+			return nil, "", false
 		}
 		if last {
-			miss(err, found)
-			return nil, false
+			miss(ui, err, found)
+			return nil, "", false
 		}
 		polled = true
 		select {
 		case <-ctx.Done():
-			miss(err, found)
-			return nil, false
+			miss(ui, err, found)
+			return nil, "", false
 		case <-time.After(matchPollEvery):
 		}
 	}
@@ -1249,30 +1332,31 @@ func (s *Server) heldUnderTap(targetID string, n *target.Node) bool {
 // within settleAfter it first waits, up to settleMax, for the tree to hold
 // still for settleQuiet, so a screen still animating away from the last
 // input is not the one judged. It writes the error response itself: 400 for
-// a bad expect, 409 ErrCodeExpectMismatch naming the node at the point, or
-// what /api/ui would answer for the dump. The screen can still change
-// between this look and the tap.
-func (s *Server) checkExpect(w http.ResponseWriter, r *http.Request, t target.Target, m target.Match, x, y int) bool {
+// a bad expect, 409 ErrCodeExpectMismatch naming the node at the point, 409
+// ErrCodePromptBlocked when a permission prompt covers the app, or
+// what /api/ui would answer for the dump. foundOn is as resolveMatch has it.
+// The screen can still change between this look and the tap.
+func (s *Server) checkExpect(w http.ResponseWriter, r *http.Request, t target.Target, m target.Match, x, y int) (foundOn string, ok bool) {
 	if m.Empty() {
 		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: "expect needs an id, text or desc"})
-		return false
+		return "", false
 	}
 	if m.Index != nil {
 		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: "expect takes no index: any node it names may hold the point"})
-		return false
+		return "", false
 	}
 	if m.WaitMs < 0 || m.WaitMs > target.MaxMatchWaitMs {
 		writeJSON(w, http.StatusBadRequest, ErrorResponse{
 			Error: fmt.Sprintf("expect waitMs %d out of range [0,%d]", m.WaitMs, target.MaxMatchWaitMs),
 		})
-		return false
+		return "", false
 	}
 	insp, ok := t.(target.Inspector)
 	if !ok {
 		writeJSON(w, http.StatusNotImplemented, ErrorResponse{
 			Error: fmt.Sprintf("target %q has no view hierarchy to check an expect in", t.ID()),
 		})
-		return false
+		return "", false
 	}
 	wait := time.Duration(m.WaitMs) * time.Millisecond
 	ctx, cancel := context.WithTimeout(r.Context(), agentTimeout+wait+settleMax)
@@ -1287,7 +1371,7 @@ func (s *Server) checkExpect(w http.ResponseWriter, r *http.Request, t target.Ta
 		if err != nil {
 			s.traceAgent(r, t.ID(), "expect", err)
 			writeInspectError(w, err)
-			return false
+			return "", false
 		}
 		now := time.Now()
 		if settling {
@@ -1308,11 +1392,14 @@ func (s *Server) checkExpect(w http.ResponseWriter, r *http.Request, t target.Ta
 			ok, at := m.Reaches(ui.Root, x, y)
 			if ok {
 				s.traceAgent(r, t.ID(), "expect", nil)
-				return true
+				return promptID(s.promptIn(ctx, t, ui)), true
 			}
 			if !now.Add(matchPollEvery).Before(deadline) {
 				err := fmt.Errorf("a tap at %d,%d reaches no node matching %s", x, y, m)
 				s.traceAgent(r, t.ID(), "expect", err)
+				if s.missedBehindPrompt(w, r, t, "tap", s.promptIn(ctx, t, ui)) {
+					return "", false
+				}
 				resp := ErrorResponse{Error: err.Error(), Code: ErrCodeExpectMismatch}
 				switch {
 				case at == nil:
@@ -1325,14 +1412,14 @@ func (s *Server) checkExpect(w http.ResponseWriter, r *http.Request, t target.Ta
 					resp.Error += fmt.Sprintf("; %s is there", describeNode(at))
 				}
 				writeJSON(w, http.StatusConflict, resp)
-				return false
+				return "", false
 			}
 		}
 		select {
 		case <-ctx.Done():
 			s.traceAgent(r, t.ID(), "expect", ctx.Err())
 			writeJSON(w, http.StatusGatewayTimeout, ErrorResponse{Error: "expect: " + ctx.Err().Error()})
-			return false
+			return "", false
 		case <-time.After(matchPollEvery):
 		}
 	}

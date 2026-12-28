@@ -37,8 +37,11 @@ type Server struct {
 	// inputs remembers when each target last took input, for the settle
 	// gate before a match tap (settle.go).
 	inputs lastInputs
-	web    fs.FS
-	trace  *trace.Writer
+	// prompts holds the permission prompt last seen on each target
+	// (prompt.go).
+	prompts promptBook
+	web     fs.FS
+	trace   *trace.Writer
 	// lifeViewers remembers which viewer last shut down or reset each
 	// target, so the boot that follows counts as that person (lifeviewer.go).
 	lifeViewers lifeViewers

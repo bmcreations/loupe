@@ -18,9 +18,9 @@ import (
 
 // scopedTools are the tools a share's token may use, and the permission each
 // needs. They mirror the server's share allowlist (httpapi scopedRoute and
-// scopedInputActions): launch, terminate and open_url post to /api/input too,
-// but the server refuses those actions for a share, so they are not listed.
-// Every other tool is removed from a scoped server.
+// scopedInputActions): launch, terminate, open_url and answer_prompt post to
+// /api/input too, but the server refuses those actions for a share, so they
+// are not listed. Every other tool is removed from a scoped server.
 var scopedTools = map[string]string{
 	"targets":    pairing.PermView,
 	"ui":         pairing.PermView,

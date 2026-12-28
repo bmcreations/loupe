@@ -45,6 +45,9 @@ type ErrorResponse struct {
 	// Names are the extensions loupe's index lists, behind a 404 from POST
 	// /api/extensions/managed for a name it doesn't.
 	Names []string `json:"names,omitempty"`
+	// Prompt is the permission prompt behind an ErrCodePromptBlocked 409, or
+	// one that was up when a wait or an ambiguous match gave up.
+	Prompt *PromptInfo `json:"prompt,omitempty"`
 }
 
 // ErrCodeHubHeld is POST /api/input's 409 when Device Hub holds an iOS
@@ -71,6 +74,17 @@ const ErrCodeAmbiguous = "ambiguous"
 // no node that holds its x and y: the screen is not the one the caller
 // planned the tap on. At names what is there instead; nothing was touched.
 const ErrCodeExpectMismatch = "expectMismatch"
+
+// ErrCodePromptBlocked is the 409 for an agent's input while a system
+// permission prompt covers the app. Prompt says what is asked and which
+// answers it offers; the answer action, or a tap whose match or expect names
+// one of its buttons, answers it. Nothing was touched, except when an answer
+// says that it tapped and the prompt is still up.
+const ErrCodePromptBlocked = "promptBlocked"
+
+// ErrCodePromptGone is the 409 for an answer, or a tap on a prompt's button,
+// when that prompt has gone and no other is up. Nothing was tapped.
+const ErrCodePromptGone = "promptGone"
 
 // ErrCodePhoneUnreachable is POST /api/input's 503 when a physical iPhone did
 // not accept the input: CoreDevice refused it before anything was sent, the

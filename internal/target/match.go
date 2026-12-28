@@ -238,11 +238,13 @@ func (m Match) Reaches(root *Node, x, y int) (bool, *Node) {
 		return false, nil
 	}
 	at := path[len(path)-1]
-	below := path[1:]
-	if m.matchesAny(below, false) || (m.Text != "" && !m.TextOnly && m.matchesAny(below, true)) {
-		return true, at
-	}
-	return false, at
+	return m.Names(path[1:]...), at
+}
+
+// Names reports whether m names any of ns, looking at each node alone. Text
+// falls back to content-desc as FindNodes does.
+func (m Match) Names(ns ...*Node) bool {
+	return m.matchesAny(ns, false) || (m.Text != "" && !m.TextOnly && m.matchesAny(ns, true))
 }
 
 func (m Match) matchesAny(ns []*Node, textInDesc bool) bool {

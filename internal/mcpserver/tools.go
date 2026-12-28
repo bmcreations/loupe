@@ -50,6 +50,7 @@ var toolRoutes = []toolRoute{
 	{"terminate", http.MethodPost, "/api/input"},
 	{"app_pid", http.MethodGet, "/api/app"},
 	{"open_url", http.MethodPost, "/api/input"},
+	{"answer_prompt", http.MethodPost, "/api/input"},
 	{"sequence", http.MethodPost, "/api/sequence"},
 	{"logcat", http.MethodGet, "/api/logcat"},
 	{"crashes", http.MethodGet, "/api/crashes"},
@@ -233,6 +234,12 @@ type terminateIn struct {
 	Package string `json:"package" jsonschema:"Android package or iOS simulator bundle ID"`
 }
 
+type answerPromptIn struct {
+	Targeted
+	Prompt string `json:"prompt" jsonschema:"prompt id (p_...)"`
+	Choice string `json:"choice" jsonschema:"one of its choices, e.g. allow"`
+}
+
 type urlIn struct {
 	Targeted
 	URL string `json:"url" jsonschema:"deep link, universal link, or https URL"`
@@ -413,6 +420,10 @@ func addTools(s *mcp.Server, c *Client) {
 	addInput(s, c, "open_url", "Open a URL on the device."+driving,
 		func(in urlIn) (string, httpapi.InputRequest) {
 			return in.Target, httpapi.InputRequest{Action: "openURL", URL: in.URL}
+		})
+	addInput(s, c, "answer_prompt", "Answer a system permission prompt (simulators and emulators). Returns the next prompt if one follows."+driving,
+		func(in answerPromptIn) (string, httpapi.InputRequest) {
+			return in.Target, httpapi.InputRequest{Action: "answer", Prompt: in.Prompt, Choice: in.Choice}
 		})
 
 	mcp.AddTool(s, &mcp.Tool{

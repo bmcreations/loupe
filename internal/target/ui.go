@@ -23,6 +23,9 @@ type UI struct {
 	Root     *Node `json:"root"`
 	// Scale is pixels per point on an iOS simulator, 0 elsewhere.
 	Scale float64 `json:"-"`
+	// Prompt is the permission prompt a peer's owner found in this tree. It is
+	// nil on a tree read here, where Prompter.PromptIn finds one.
+	Prompt *Prompt `json:"-"`
 }
 
 // Node is one view. Fields that are empty or false are omitted, because a

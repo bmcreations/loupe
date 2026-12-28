@@ -1,0 +1,76 @@
+{
+ "class": "Application",
+ "text": " ",
+ "bounds": [
+  0,
+  0,
+  1206,
+  2622
+ ],
+ "center": [
+  603,
+  1311
+ ],
+ "children": [
+  {
+   "class": "StaticText",
+   "text": "Darf „PromptSim“ auf deine Kontakte zugreifen?",
+   "bounds": [
+    213,
+    1291,
+    993,
+    1418
+   ],
+   "center": [
+    603,
+    1354
+   ]
+  },
+  {
+   "class": "StaticText",
+   "text": "Spike",
+   "bounds": [
+    213,
+    1441,
+    993,
+    1495
+   ],
+   "center": [
+    603,
+    1468
+   ]
+  },
+  {
+   "class": "Button",
+   "id": "kTCCServiceAddressBook-deny-button",
+   "text": "Nicht erlauben",
+   "bounds": [
+    171,
+    1556,
+    591,
+    1700
+   ],
+   "center": [
+    381,
+    1628
+   ],
+   "clickable": true
+  },
+  {
+   "class": "Button",
+   "id": "kTCCServiceAddressBook-learn-more-button",
+   "text": "Fortfahren",
+   "bounds": [
+    615,
+    1556,
+    1035,
+    1700
+   ],
+   "center": [
+    825,
+    1628
+   ],
+   "clickable": true
+  }
+ ]
+}

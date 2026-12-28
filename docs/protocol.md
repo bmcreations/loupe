@@ -481,7 +481,7 @@ Fixture: `testdata/protocol/event.hex`.
 | `text` | typed text, or the redaction marker -- see below |
 | `rotation` | quarter turns, for a `rotate` event; a pointer field because `0` (back to portrait) is a real value distinct from "no rotation" |
 | `scroll` | `[h, v]` delta, the same two-float shape as `from`/`to` but unbounded and signed -- not a `[0,1]` fraction |
-| `err` | for a `refused` event, the refusal's code (`humanHeld`, `claimedBy`, `handsOff`, `interrupted`). Otherwise the underlying action's error, when it failed. Set on an agent action (`publishAgentEvent`) and equally on a viewer's own key event that the device rejected (`Session.ViewerKey`); the event still publishes either way, so a failed input is visible on the event log rather than only in the HTTP response or (for a viewer) nowhere at all. |
+| `err` | for a `refused` event, the refusal's code (`humanHeld`, `claimedBy`, `handsOff`, `interrupted`, `promptBlocked`). Otherwise the underlying action's error, when it failed. Set on an agent action (`publishAgentEvent`) and equally on a viewer's own key event that the device rejected (`Session.ViewerKey`); the event still publishes either way, so a failed input is visible on the event log rather than only in the HTTP response or (for a viewer) nowhere at all. |
 
 Fields at their zero value are omitted (`omitempty`), which is why the tap
 fixture above carries only `seq`, `t`, `source`, `viewer`, `kind` and

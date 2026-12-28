@@ -189,6 +189,9 @@ func (e *APIError) Error() string {
 		}
 		b.WriteString(")")
 	}
+	if e.Body.Prompt != nil {
+		b.WriteString("\n" + compactPrompt(e.Body.Prompt))
+	}
 	return b.String()
 }
 

@@ -1,0 +1,202 @@
+{
+ "class": "FrameLayout",
+ "bounds": [
+  28,
+  812,
+  1052,
+  1643
+ ],
+ "center": [
+  540,
+  1227
+ ],
+ "children": [
+  {
+   "class": "FrameLayout",
+   "bounds": [
+    28,
+    812,
+    1052,
+    1643
+   ],
+   "center": [
+    540,
+    1227
+   ],
+   "children": [
+    {
+     "class": "FrameLayout",
+     "id": "android:id/content",
+     "bounds": [
+      28,
+      812,
+      1052,
+      1643
+     ],
+     "center": [
+      540,
+      1227
+     ],
+     "children": [
+      {
+       "class": "ScrollView",
+       "bounds": [
+        28,
+        812,
+        1052,
+        1643
+       ],
+       "center": [
+        540,
+        1227
+       ],
+       "children": [
+        {
+         "class": "LinearLayout",
+         "id": "com.android.permissioncontroller:id/grant_singleton",
+         "bounds": [
+          28,
+          812,
+          1052,
+          1643
+         ],
+         "center": [
+          540,
+          1227
+         ],
+         "clickable": true,
+         "children": [
+          {
+           "class": "LinearLayout",
+           "id": "com.android.permissioncontroller:id/grant_dialog",
+           "bounds": [
+            28,
+            812,
+            1052,
+            1643
+           ],
+           "center": [
+            540,
+            1227
+           ],
+           "clickable": true,
+           "children": [
+            {
+             "class": "LinearLayout",
+             "id": "com.android.permissioncontroller:id/content_container",
+             "bounds": [
+              70,
+              854,
+              1010,
+              1229
+             ],
+             "center": [
+              540,
+              1041
+             ],
+             "children": [
+              {
+               "class": "LinearLayout",
+               "bounds": [
+                133,
+                917,
+                947,
+                1166
+               ],
+               "center": [
+                540,
+                1041
+               ],
+               "children": [
+                {
+                 "class": "ImageView",
+                 "id": "com.android.permissioncontroller:id/permission_icon",
+                 "bounds": [
+                  498,
+                  917,
+                  582,
+                  1001
+                 ],
+                 "center": [
+                  540,
+                  959
+                 ]
+                },
+                {
+                 "class": "TextView",
+                 "id": "com.android.permissioncontroller:id/permission_message",
+                 "text": "Allow PromptDroid to access your contacts?",
+                 "bounds": [
+                  133,
+                  1033,
+                  947,
+                  1166
+                 ],
+                 "center": [
+                  540,
+                  1099
+                 ]
+                }
+               ]
+              }
+             ]
+            },
+            {
+             "class": "LinearLayout",
+             "bounds": [
+              70,
+              1229,
+              1010,
+              1601
+             ],
+             "center": [
+              540,
+              1415
+             ],
+             "children": [
+              {
+               "class": "Button",
+               "id": "com.android.permissioncontroller:id/permission_allow_button",
+               "text": "Allow",
+               "bounds": [
+                133,
+                1234,
+                947,
+                1381
+               ],
+               "center": [
+                540,
+                1307
+               ],
+               "clickable": true
+              },
+              {
+               "class": "Button",
+               "id": "com.android.permissioncontroller:id/permission_deny_button",
+               "text": "Don’t allow",
+               "bounds": [
+                133,
+                1391,
+                947,
+                1538
+               ],
+               "center": [
+                540,
+                1464
+               ],
+               "clickable": true
+              }
+             ]
+            }
+           ]
+          }
+         ]
+        }
+       ]
+      }
+     ]
+    }
+   ]
+  }
+ ]
+}

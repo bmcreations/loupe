@@ -58,6 +58,7 @@ const instructions = `loupe reads and drives Android and iOS devices. Driving to
 Minimize round trips:
 - Read screens with ui (interactive: true), not screenshot (use screenshot only for visual checks). Format: header "WxH [rot=N] [pkg=P]", then indented lines: Role "text" d="desc" ="value" #id @x,y flags (#id omits pkg:id/; @x,y is device pixels on interactive nodes). Copy text, desc or id verbatim into tap/match.
 - Batch predictable steps into one sequence call ending with a wait (match) or scroll (find) for the expected screen. sequence and scroll return the ending screen; do not call ui after them.
+- Input failing with "promptBlocked" means a system permission prompt covers the app (ui shows "prompt <id> ...: choices"): answer_prompt, then retry.
 - To verify something works, prove it once on the shortest path and stop.
 
 Video: use record_start + record_stop (with path) instead of adb/simctl recording; record_frames returns a contact sheet.

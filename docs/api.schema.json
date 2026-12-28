@@ -2162,6 +2162,16 @@
           },
           "type": "array"
         },
+        "prompt": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/httpapi.PromptInfo"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "retryAfterMs": {
           "type": "integer"
         }
@@ -2950,6 +2960,9 @@
               ],
               "type": "string"
             },
+            "choice": {
+              "type": "string"
+            },
             "direction": {
               "type": "string"
             },
@@ -3015,6 +3028,9 @@
               ]
             },
             "package": {
+              "type": "string"
+            },
+            "prompt": {
               "type": "string"
             },
             "relaunch": {
@@ -3102,6 +3118,9 @@
               ],
               "type": "string"
             },
+            "choice": {
+              "type": "string"
+            },
             "direction": {
               "type": "string"
             },
@@ -3167,6 +3186,9 @@
               ]
             },
             "package": {
+              "type": "string"
+            },
+            "prompt": {
               "type": "string"
             },
             "relaunch": {
@@ -3253,6 +3275,9 @@
               ],
               "type": "string"
             },
+            "choice": {
+              "type": "string"
+            },
             "direction": {
               "type": "string"
             },
@@ -3318,6 +3343,9 @@
               ]
             },
             "package": {
+              "type": "string"
+            },
+            "prompt": {
               "type": "string"
             },
             "relaunch": {
@@ -3407,6 +3435,9 @@
               ],
               "type": "string"
             },
+            "choice": {
+              "type": "string"
+            },
             "direction": {
               "type": "string"
             },
@@ -3472,6 +3503,9 @@
               ]
             },
             "package": {
+              "type": "string"
+            },
+            "prompt": {
               "type": "string"
             },
             "relaunch": {
@@ -3560,6 +3594,9 @@
               ],
               "type": "string"
             },
+            "choice": {
+              "type": "string"
+            },
             "direction": {
               "type": "string"
             },
@@ -3625,6 +3662,9 @@
               ]
             },
             "package": {
+              "type": "string"
+            },
+            "prompt": {
               "type": "string"
             },
             "relaunch": {
@@ -3712,6 +3752,9 @@
               ],
               "type": "string"
             },
+            "choice": {
+              "type": "string"
+            },
             "direction": {
               "type": "string"
             },
@@ -3777,6 +3820,9 @@
               ]
             },
             "package": {
+              "type": "string"
+            },
+            "prompt": {
               "type": "string"
             },
             "relaunch": {
@@ -3863,6 +3909,9 @@
               ],
               "type": "string"
             },
+            "choice": {
+              "type": "string"
+            },
             "direction": {
               "type": "string"
             },
@@ -3928,6 +3977,9 @@
               ]
             },
             "package": {
+              "type": "string"
+            },
+            "prompt": {
               "type": "string"
             },
             "relaunch": {
@@ -4014,6 +4066,9 @@
               ],
               "type": "string"
             },
+            "choice": {
+              "type": "string"
+            },
             "direction": {
               "type": "string"
             },
@@ -4079,6 +4134,9 @@
               ]
             },
             "package": {
+              "type": "string"
+            },
+            "prompt": {
               "type": "string"
             },
             "relaunch": {
@@ -4165,6 +4223,9 @@
               ],
               "type": "string"
             },
+            "choice": {
+              "type": "string"
+            },
             "direction": {
               "type": "string"
             },
@@ -4230,6 +4291,9 @@
               ]
             },
             "package": {
+              "type": "string"
+            },
+            "prompt": {
               "type": "string"
             },
             "relaunch": {
@@ -4316,6 +4380,9 @@
               ],
               "type": "string"
             },
+            "choice": {
+              "type": "string"
+            },
             "direction": {
               "type": "string"
             },
@@ -4381,6 +4448,9 @@
               ]
             },
             "package": {
+              "type": "string"
+            },
+            "prompt": {
               "type": "string"
             },
             "relaunch": {
@@ -4466,6 +4536,9 @@
               ],
               "type": "string"
             },
+            "choice": {
+              "type": "string"
+            },
             "direction": {
               "type": "string"
             },
@@ -4531,6 +4604,9 @@
               ]
             },
             "package": {
+              "type": "string"
+            },
+            "prompt": {
               "type": "string"
             },
             "relaunch": {
@@ -4616,6 +4692,9 @@
               ],
               "type": "string"
             },
+            "choice": {
+              "type": "string"
+            },
             "direction": {
               "type": "string"
             },
@@ -4681,6 +4760,9 @@
               ]
             },
             "package": {
+              "type": "string"
+            },
+            "prompt": {
               "type": "string"
             },
             "relaunch": {
@@ -4767,6 +4849,9 @@
               ],
               "type": "string"
             },
+            "choice": {
+              "type": "string"
+            },
             "direction": {
               "type": "string"
             },
@@ -4832,6 +4917,9 @@
               ]
             },
             "package": {
+              "type": "string"
+            },
+            "prompt": {
               "type": "string"
             },
             "relaunch": {
@@ -4918,6 +5006,9 @@
               ],
               "type": "string"
             },
+            "choice": {
+              "type": "string"
+            },
             "direction": {
               "type": "string"
             },
@@ -4983,6 +5074,9 @@
               ]
             },
             "package": {
+              "type": "string"
+            },
+            "prompt": {
               "type": "string"
             },
             "relaunch": {
@@ -5069,6 +5163,9 @@
               ],
               "type": "string"
             },
+            "choice": {
+              "type": "string"
+            },
             "direction": {
               "type": "string"
             },
@@ -5134,6 +5231,9 @@
               ]
             },
             "package": {
+              "type": "string"
+            },
+            "prompt": {
               "type": "string"
             },
             "relaunch": {
@@ -5200,7 +5300,7 @@
           "additionalProperties": true,
           "properties": {
             "action": {
-              "const": "move"
+              "const": "answer"
             },
             "activity": {
               "type": "string"
@@ -5218,6 +5318,9 @@
                 "lock",
                 "recents"
               ],
+              "type": "string"
+            },
+            "choice": {
               "type": "string"
             },
             "direction": {
@@ -5285,6 +5388,167 @@
               ]
             },
             "package": {
+              "type": "string"
+            },
+            "prompt": {
+              "type": "string"
+            },
+            "relaunch": {
+              "type": "boolean"
+            },
+            "scale": {
+              "exclusiveMinimum": 0,
+              "type": "number"
+            },
+            "text": {
+              "type": "string"
+            },
+            "to": {
+              "anyOf": [
+                {
+                  "maximum": 3,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "until": {
+              "type": "string"
+            },
+            "url": {
+              "type": "string"
+            },
+            "with": {
+              "anyOf": [
+                {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "x": {
+              "type": "integer"
+            },
+            "x2": {
+              "type": "integer"
+            },
+            "y": {
+              "type": "integer"
+            },
+            "y2": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "action",
+            "prompt",
+            "choice"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": true,
+          "properties": {
+            "action": {
+              "const": "move"
+            },
+            "activity": {
+              "type": "string"
+            },
+            "args": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "button": {
+              "enum": [
+                "back",
+                "home",
+                "lock",
+                "recents"
+              ],
+              "type": "string"
+            },
+            "choice": {
+              "type": "string"
+            },
+            "direction": {
+              "type": "string"
+            },
+            "env": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
+            },
+            "expect": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/target.Match"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "find": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/target.Match"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "keycode": {
+              "type": "integer"
+            },
+            "match": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/target.Match"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "max": {
+              "type": "integer"
+            },
+            "modifiers": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "ms": {
+              "type": "integer"
+            },
+            "on": {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "package": {
+              "type": "string"
+            },
+            "prompt": {
               "type": "string"
             },
             "relaunch": {
@@ -5372,6 +5636,9 @@
               ],
               "type": "string"
             },
+            "choice": {
+              "type": "string"
+            },
             "direction": {
               "type": "string"
             },
@@ -5437,6 +5704,9 @@
               ]
             },
             "package": {
+              "type": "string"
+            },
+            "prompt": {
               "type": "string"
             },
             "relaunch": {
@@ -5523,6 +5793,9 @@
               ],
               "type": "string"
             },
+            "choice": {
+              "type": "string"
+            },
             "direction": {
               "type": "string"
             },
@@ -5588,6 +5861,9 @@
               ]
             },
             "package": {
+              "type": "string"
+            },
+            "prompt": {
               "type": "string"
             },
             "relaunch": {
@@ -5674,6 +5950,9 @@
               ],
               "type": "string"
             },
+            "choice": {
+              "type": "string"
+            },
             "direction": {
               "type": "string"
             },
@@ -5739,6 +6018,9 @@
               ]
             },
             "package": {
+              "type": "string"
+            },
+            "prompt": {
               "type": "string"
             },
             "relaunch": {
@@ -5823,6 +6105,16 @@
         },
         "pid": {
           "type": "integer"
+        },
+        "prompt": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/httpapi.PromptInfo"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "region": {
           "anyOf": [
@@ -6470,6 +6762,16 @@
         "package": {
           "type": "string"
         },
+        "prompt": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/httpapi.PromptInfo"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "retryAfterMs": {
           "type": "integer"
         },
@@ -6686,6 +6988,39 @@
         "launch",
         "ready",
         "total"
+      ],
+      "type": "object"
+    },
+    "httpapi.PromptInfo": {
+      "properties": {
+        "answeredBy": {
+          "type": "string"
+        },
+        "app": {
+          "type": "string"
+        },
+        "choices": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "id": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        },
+        "permission": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "permission",
+        "message",
+        "choices",
+        "answeredBy"
       ],
       "type": "object"
     },
@@ -7336,6 +7671,16 @@
         },
         "ok": {
           "type": "boolean"
+        },
+        "prompt": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/httpapi.PromptInfo"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "steps": {
           "items": {
@@ -8210,6 +8555,16 @@
             ]
           },
           "type": "array"
+        },
+        "prompt": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/httpapi.PromptInfo"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "rotation": {
           "type": "integer"

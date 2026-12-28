@@ -101,6 +101,9 @@ func (s *Server) handleDrop(w http.ResponseWriter, r *http.Request) {
 			s.agentFailed(t.ID(), "drop", c)
 		}
 	}()
+	if _, ok := s.promptGate(w, r, t, InputRequest{Action: "drop"}, c, nil, ""); !ok {
+		return
+	}
 	extra := map[string]any{"x": x, "y": y, "ext": kind.Ext}
 	trace := func(outcome string, err error) {
 		extra["outcome"], extra["bytes"], extra["tookMs"] = outcome, body.n, time.Since(began).Milliseconds()
