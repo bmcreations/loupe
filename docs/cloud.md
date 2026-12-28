@@ -41,6 +41,11 @@ A provider registers itself from `cmd/loupe` and receives `cloudDeps`: a
 state directory, the shared credential store, the manager hooks for adding
 and removing targets, the trace, and `ADBBin`.
 
+An ADB-tunnel driver implements `cloud.ADBTunnelDriver`, including
+`Preflight`. `Start` calls `Preflight` before it creates a row or reserves
+a device, so a missing CLI, a signed-out account or a bad request is the
+HTTP error rather than a 202 and a failed row.
+
 Register an unverified provider with `addExperimentalCloudProvider` in
 place of `addCloudProvider`. The server only calls its factory when enabled
 with [`-experimental-cloud`](agent-api.md#cloud-device-providers).

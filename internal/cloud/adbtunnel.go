@@ -32,13 +32,18 @@ type TunnelHandle struct {
 	Close  func() error
 }
 
-// ADBTunnelDriver is the minimal driver a Camp 1 (ADB-tunnel) provider
-// implements. ADBTunnelManager wraps it to handle state persistence, orphan
-// cleanup, exit reaping, reconnect backoff, and target decoration.
+// ADBTunnelDriver is the driver a Camp 1 (ADB-tunnel) provider implements.
+// ADBTunnelManager wraps it to handle state persistence, orphan cleanup, exit
+// reaping, reconnect backoff, and target decoration.
+//
+// Preflight is required: Start calls it before creating a row or reserving a
+// paid device. A driver that omitted it used to skip the check, and Start
+// answered 202 with a failed row instead of 400/503/409.
 type ADBTunnelDriver interface {
 	Meta() ProviderMeta
 	Account(ctx context.Context) AccountStatus
 	Catalog(ctx context.Context, scope string) (Catalog, error)
+	Preflight(ctx context.Context, req StartRequest) error
 	Reserve(ctx context.Context, req StartRequest) (TunnelReservation, error)
 	Connect(ctx context.Context, res TunnelReservation) (TunnelHandle, error)
 	Release(ctx context.Context, res TunnelReservation) error
@@ -56,11 +61,9 @@ type ADBTunnelReverseRelay interface {
 	NeedsReverseRelay() bool
 }
 
-// ADBTunnelPreflight is optionally implemented by an ADBTunnelDriver that can
-// check a start's prerequisites quickly (CLI present, signed in, request
-// valid) before anything is reserved. ADBTunnelManager.Start calls it
-// synchronously, bounded by 45s, before it creates the starting row, so the
-// caller gets the error instead of a 202 and a failed row.
+// ADBTunnelPreflight is the Preflight method of ADBTunnelDriver. Start calls
+// it synchronously, bounded by 45s, before it creates the starting row, so
+// the caller gets the error instead of a 202 and a failed row.
 //
 // Wrap ErrBadRequest for bad input (400), ErrNotInstalled for a missing CLI
 // (503), ErrUnavailable for a provider that is not configured or down
@@ -483,9 +486,9 @@ func (m *ADBTunnelManager) startBlockedLocked() error {
 	return nil
 }
 
-// Start checks the request synchronously (state, cap, credentials, and the
-// driver's Preflight when it has one) and returns an error rather than a
-// key when it cannot begin. Reserving runs in the background.
+// Start checks the request synchronously (state, cap, credentials, and
+// Preflight) and returns an error rather than a key when it cannot begin.
+// Reserving runs in the background.
 func (m *ADBTunnelManager) Start(ctx context.Context, req StartRequest) (StartResponse, error) {
 	m.mu.Lock()
 	err := m.startBlockedLocked()
@@ -493,16 +496,14 @@ func (m *ADBTunnelManager) Start(ctx context.Context, req StartRequest) (StartRe
 	if err != nil {
 		return StartResponse{}, err
 	}
-	if pf, ok := m.drv.(ADBTunnelPreflight); ok {
-		pctx, cancel := context.WithTimeout(ctx, tunnelCallTimeout)
-		err := pf.Preflight(pctx, req)
-		cancel()
-		if err != nil {
-			if !isTypedErr(err) {
-				err = fmt.Errorf("%w: %s", ErrUnavailable, Sanitize(err.Error()))
-			}
-			return StartResponse{}, err
+	pctx, cancel := context.WithTimeout(ctx, tunnelCallTimeout)
+	err = m.drv.Preflight(pctx, req)
+	cancel()
+	if err != nil {
+		if !isTypedErr(err) {
+			err = fmt.Errorf("%w: %s", ErrUnavailable, Sanitize(err.Error()))
 		}
+		return StartResponse{}, err
 	}
 	// Checked again in the same hold as the row is added: a sign-in, another
 	// start or shutdown may have begun while Preflight ran.
