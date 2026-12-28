@@ -42,7 +42,7 @@ func (d *gatedAuthDriver) SignOut(ctx context.Context) (AccountStatus, error) {
 	return d.scriptDriver.SignOut(ctx)
 }
 
-// preflightDriver adds ADBTunnelPreflight to a scriptDriver.
+// preflightDriver records Preflight calls on a scriptDriver.
 type preflightDriver struct {
 	*scriptDriver
 	err   error
@@ -344,6 +344,25 @@ func TestOrphanReapIgnoresPersistedTargetAndReleasesPending(t *testing.T) {
 	if len(ended) != 0 {
 		t.Fatalf("orphan reap ended targets %v", ended)
 	}
+}
+
+func TestStartAlwaysCallsPreflight(t *testing.T) {
+	drv := &preflightDriver{scriptDriver: &scriptDriver{}}
+	mgr, err := NewADBTunnelManager(ADBTunnelConfig{Driver: drv})
+	if err != nil {
+		t.Fatalf("NewADBTunnelManager: %v", err)
+	}
+	if _, err := mgr.Start(context.Background(), StartRequest{Model: "A"}); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	waitFor(t, "active", func() bool { s := sessionsOf(mgr); return len(s) == 1 && s[0].State == StateActive })
+	drv.mu.Lock()
+	calls := drv.calls
+	drv.mu.Unlock()
+	if calls != 1 {
+		t.Fatalf("Preflight calls = %d, want 1", calls)
+	}
+	mgr.StopAll(context.Background())
 }
 
 // Finding f: Preflight runs before the 202 and its errors map to 400/503.

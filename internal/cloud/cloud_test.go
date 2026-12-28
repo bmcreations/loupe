@@ -89,6 +89,8 @@ func (f *fakeTunnelDriver) Catalog(context.Context, string) (Catalog, error) {
 	return Catalog{Models: []CatalogModel{{Model: "Pixel 9", Platform: "android", OSVersion: "15", Available: true}}}, nil
 }
 
+func (f *fakeTunnelDriver) Preflight(context.Context, StartRequest) error { return nil }
+
 func (f *fakeTunnelDriver) Reserve(ctx context.Context, req StartRequest) (TunnelReservation, error) {
 	if f.reserveGate != nil {
 		select {
