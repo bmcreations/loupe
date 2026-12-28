@@ -15,6 +15,7 @@ func init() {
 			Presence:  d.Presence,
 			EndTarget: d.Unregister,
 			Trace:     d.Trace,
+			ADBBin:    d.ADBBin,
 		})
 	})
 }

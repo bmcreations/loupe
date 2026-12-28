@@ -82,6 +82,9 @@ type Config struct {
 	EndTarget func(id, reason string)
 	// Trace receives sanitized cloud lifecycle events.
 	Trace func(map[string]any)
+	// ADBBin is the adb loupe runs, as android.ADB.Path takes it. Empty means
+	// adb on PATH. Preflight looks this binary up.
+	ADBBin string
 	// Now overrides time.Now for tests.
 	Now func() time.Time
 	// Runner overrides subprocess execution for the CLI.
@@ -102,6 +105,7 @@ type Driver struct {
 	findCLIFn   func() string
 	getenv      func(string) string
 	lookPath    func(string) (string, error)
+	adbBin      string
 	now         func() time.Time
 
 	// Tunable timeouts for tests.
@@ -157,6 +161,7 @@ func NewDriver(cfg Config) *Driver {
 		findCLIFn:   findCLI,
 		getenv:      getenv,
 		lookPath:    lookPath,
+		adbBin:      cfg.ADBBin,
 		now:         now,
 		tunnels:     map[string]*activeTunnel{},
 	}
@@ -690,10 +695,7 @@ func (d *Driver) checkCLI(ctx context.Context, cli string) error {
 
 var _ cloud.ADBTunnelPreflight = (*Driver)(nil)
 
-// Preflight checks a start's prerequisites before anything is reserved: the
-// CLI is installed and recent enough, adb is on PATH (the tunnel is handed to
-// adb as a serial), credentials are present, and the request names an
-// Android device. It reserves nothing and starts no tunnel.
+// Preflight rejects a start that cannot succeed before anything is reserved.
 func (d *Driver) Preflight(ctx context.Context, req cloud.StartRequest) error {
 	cli := d.findCLI()
 	if cli == "" {
@@ -705,8 +707,12 @@ func (d *Driver) Preflight(ctx context.Context, req cloud.StartRequest) error {
 	if _, err := validateStart(req); err != nil {
 		return err
 	}
-	if _, err := d.lookPath("adb"); err != nil {
-		return fmt.Errorf("%w: adb is not on PATH; the BrowserStack tunnel is exposed to loupe as an adb serial", cloud.ErrNotInstalled)
+	adb := d.adbBin
+	if adb == "" {
+		adb = "adb"
+	}
+	if _, err := d.lookPath(adb); err != nil {
+		return fmt.Errorf("%w: adb not found; the BrowserStack tunnel is exposed to loupe as an adb serial", cloud.ErrNotInstalled)
 	}
 	return d.checkCLI(ctx, cli)
 }
