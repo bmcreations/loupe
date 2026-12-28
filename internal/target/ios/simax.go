@@ -22,10 +22,14 @@ var errAXNoFrame = errors.New("accessibility root has no frame")
 var errAXNoFrontmost = target.ErrNoFrontmostApp
 
 // axFrontWait is how long Inspect waits for an app to come to the front,
-// asking every axFrontRetryEvery. Variables so tests shorten them.
+// asking every axFrontRetryEvery. axFrontDumpBudget is how long one retry
+// dump may run: a dump slower than the time left in the wait still finishes,
+// so a plain give-up does not cut the helper, and a hung dump ends here
+// rather than at the helper's own timeout. Variables so tests shorten them.
 var (
 	axFrontWait       = 3 * time.Second
 	axFrontRetryEvery = 200 * time.Millisecond
+	axFrontDumpBudget = 2 * time.Second
 )
 
 // axPrefs are the com.apple.Accessibility keys that make apps on a simulator
