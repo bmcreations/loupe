@@ -70,9 +70,11 @@ func (s *Simulator) Inspect(ctx context.Context) (*target.UI, error) {
 // waitForFrontmost reads the tree again every axFrontRetryEvery while simcap
 // finds no app in front (#224), for up to axFrontWait and never past ctx. Any
 // other answer, the tree or another error, ends the wait. Each dump is bounded
-// by the time left, so a slow one ends with the wait rather than at the
-// helper's own timeout. A cut-off stops the helper, so no read starts with
-// less than one interval left: a plain give-up keeps it.
+// by axFrontDumpBudget, so a hung one ends there rather than at the helper's
+// own timeout. The dump is not bounded by the time left in the wait: a dump
+// slower than one retry interval still finishes, and a plain give-up keeps
+// the helper. A cut-off stops the helper, so no read starts with less than
+// one interval left.
 func (s *Simulator) waitForFrontmost(ctx context.Context, w, h int) (*target.UI, error) {
 	began := time.Now()
 	giveUp := func() error {
@@ -95,7 +97,7 @@ func (s *Simulator) waitForFrontmost(ctx context.Context, w, h int) (*target.UI,
 		if left < axFrontRetryEvery {
 			return nil, giveUp()
 		}
-		actx, cancel := context.WithTimeout(ctx, left)
+		actx, cancel := context.WithTimeout(ctx, axFrontDumpBudget)
 		ui, err := s.dumpTree(actx, w, h)
 		cut := actx.Err() != nil
 		cancel()

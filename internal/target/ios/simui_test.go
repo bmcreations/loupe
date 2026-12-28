@@ -168,9 +168,11 @@ func uiRequests(t *testing.T, logPath string) int {
 // shortFrontWait shortens the frontmost-app wait for one test.
 func shortFrontWait(t *testing.T, wait, every time.Duration) {
 	t.Helper()
-	oldWait, oldEvery := axFrontWait, axFrontRetryEvery
+	oldWait, oldEvery, oldBudget := axFrontWait, axFrontRetryEvery, axFrontDumpBudget
 	axFrontWait, axFrontRetryEvery = wait, every
-	t.Cleanup(func() { axFrontWait, axFrontRetryEvery = oldWait, oldEvery })
+	t.Cleanup(func() {
+		axFrontWait, axFrontRetryEvery, axFrontDumpBudget = oldWait, oldEvery, oldBudget
+	})
 }
 
 // TestInspectWaitsForAFrontmostApp: simcap's ui finds no app in front for a
@@ -197,6 +199,12 @@ func TestInspectGivesUpWithoutAFrontmostApp(t *testing.T) {
 	shortFrontWait(t, 200*time.Millisecond, 50*time.Millisecond)
 	s, dir, _ := inspectingSim(t)
 	if err := os.WriteFile(filepath.Join(dir, "ui-refusals"), []byte("1000"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Each refusal takes longer than one retry interval, as a loaded helper
+	// can. Bounding the dump by the time left in the wait would cut it and
+	// stop the helper.
+	if err := os.WriteFile(filepath.Join(dir, "ui-delay"), []byte("0.15"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	helper := startedHelper(t, s)
@@ -227,11 +235,12 @@ func startedHelper(t *testing.T, s *Simulator) *simInputProc {
 	return s.in.proc
 }
 
-// A read that starts inside the wait and answers slowly is cut off when the
-// wait ends, not left to run for the helper's own timeout.
+// A read that starts inside the wait and answers slowly is cut off at the
+// dump budget, not left to run for the helper's own timeout.
 func TestInspectBoundsASlowReadByTheWait(t *testing.T) {
 	const wait = 300 * time.Millisecond
 	shortFrontWait(t, wait, 10*time.Millisecond)
+	axFrontDumpBudget = wait
 	s, dir, _ := inspectingSim(t)
 	for name, v := range map[string]string{"ui-refusals": "2", "ui-sleep": "3"} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(v), 0o644); err != nil {

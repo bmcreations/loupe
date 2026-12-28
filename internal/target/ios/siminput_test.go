@@ -37,8 +37,10 @@ while read -r line; do
     die) exit 3 ;;
     ui)
       # ui-error, when present, is the reply to every ui. Otherwise the first
-      # N requests, N read from ui-refusals, find no app in front. The tree
-      # comes after ui-sleep seconds, when that file is present.
+      # N requests, N read from ui-refusals, find no app in front. ui-delay
+      # seconds pass before every ui reply; the tree comes after a further
+      # ui-sleep seconds, when that file is present.
+      if [ -f "` + dir + `/ui-delay" ]; then sleep "$(cat "` + dir + `/ui-delay")"; fi
       n=$(grep -c '^ui$' "` + logPath + `")
       want=$(cat "` + dir + `/ui-refusals" 2>/dev/null || echo 0)
       if [ -f "` + dir + `/ui-error" ]; then echo "err $(cat "` + dir + `/ui-error")"
