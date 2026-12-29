@@ -122,9 +122,19 @@ func TestPromptStringsAreReadOncePerLanguage(t *testing.T) {
 	}
 }
 
-func TestPromptsAreEmulatorOnly(t *testing.T) {
+func TestAPhysicalPhonesPromptIsRead(t *testing.T) {
 	d := NewDevice(ADB{Path: "/nonexistent"}, DeviceInfo{Serial: "phone", State: "device"}, "", "")
-	if p, err := d.FindPrompt(t.Context()); p != nil || err != nil {
-		t.Errorf("a physical phone answered %v, %v", p, err)
+	if d.Kind() != target.KindDevice {
+		t.Fatalf("kind %q", d.Kind())
+	}
+	ui := &target.UI{Root: &target.Node{Children: []*target.Node{
+		{ID: controllerIDs + "permission_message", Text: "Allow Notes to access your contacts?"},
+		{ID: controllerIDs + "permission_deny_button", Text: "Don't allow", Clickable: true, Bounds: [4]int{0, 0, 10, 10}},
+	}}}
+	if p := d.PromptIn(t.Context(), ui); p == nil || p.Choice("deny") == nil {
+		t.Errorf("prompt %+v", p)
+	}
+	if _, err := d.FindPrompt(t.Context()); err == nil {
+		t.Error("the phone was not asked which window has focus")
 	}
 }

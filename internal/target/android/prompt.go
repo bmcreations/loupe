@@ -36,12 +36,8 @@ func (e *Emulator) PromptIn(ctx context.Context, ui *target.UI) *target.Prompt {
 }
 
 // FindPrompt asks which window has focus, about 20ms, and reads the tree only
-// when it is the permission prompt's. Emulators only: a prompt on a physical
-// phone is its owner's to answer, and loupe does not report one yet.
+// when it is the permission prompt's.
 func (t *Device) FindPrompt(ctx context.Context) (*target.Prompt, error) {
-	if t.kind != target.KindEmulator {
-		return nil, nil
-	}
 	out, err := t.adb.Shell(ctx, t.info.Serial, "dumpsys", "window", "displays")
 	if err != nil {
 		return nil, fmt.Errorf("read focused window: %w", err)
@@ -53,7 +49,11 @@ func (t *Device) FindPrompt(ctx context.Context) (*target.Prompt, error) {
 	if err != nil {
 		return nil, err
 	}
-	return t.PromptIn(ctx, ui), nil
+	if p := t.PromptIn(ctx, ui); p != nil {
+		return p, nil
+	}
+	// The prompt just closed, or its buttons are not ones loupe knows.
+	return nil, target.ErrScreenBetween
 }
 
 // promptFocused reports whether display 0's focused window is the permission
@@ -75,7 +75,7 @@ func promptFocused(dump string) bool {
 // resource ID; the asking app and the permission are not in the tree, so a
 // prompt costs one or two more device calls.
 func (t *Device) PromptIn(ctx context.Context, ui *target.UI) *target.Prompt {
-	if t.kind != target.KindEmulator || ui == nil {
+	if ui == nil {
 		return nil
 	}
 	p := promptInTree(ui.Root)

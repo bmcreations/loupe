@@ -462,15 +462,6 @@ func TestAnswerDoesNotWaitForeverForTheApp(t *testing.T) {
 	}
 }
 
-func TestAPhysicalDevicesPromptCannotBeAnswered(t *testing.T) {
-	s, ft := promptServer(t, "Contacts?")
-	ft.kind = target.KindDevice
-	rec := agentInput(s, answerBody("p_1", "allow"))
-	if rec.Code != http.StatusNotImplemented || errBody(t, rec).Code != ErrCodeNotSupported {
-		t.Fatalf("got %d %s", rec.Code, rec.Body)
-	}
-}
-
 func TestAPeersPromptIsReadRefusedAndAnsweredThroughTheHub(t *testing.T) {
 	_, ft := promptServer(t, "Contacts?") // for the short waits
 	p := newPair(t, false)

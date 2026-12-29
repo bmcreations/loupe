@@ -1,7 +1,9 @@
 package httpapi
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -10,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/bmcreations/loupe/internal/target"
 	"github.com/bmcreations/loupe/internal/trace"
@@ -98,7 +101,7 @@ func TestPromptPolicyChoices(t *testing.T) {
 			p.AddChoice(name, button(name, allowAt))
 		}
 		policy := PromptPolicy{Mode: "ask", Rules: map[string]string{"location": "allow"}}
-		who, choice := policy.decision("sim1", p)
+		who, choice := policy.decision("sim1", false, p)
 		if choice != tc.want || (choice == "" && who != "person") || (choice != "" && who != "rule") {
 			t.Errorf("%s: got %s %s, want %q", tc.choices, who, choice, tc.want)
 		}
@@ -287,16 +290,22 @@ func TestPromptPolicyAPI(t *testing.T) {
 }
 
 // auto and full match on a simulator, but the file also holds the policy for
-// physical devices, where auto asks a person.
+// physical devices, where auto asks a person. A rule for all devices does not
+// reach those.
 func TestPromptPolicyLooseningForPhysicalDevices(t *testing.T) {
 	s, _ := promptServer(t)
 	path := policyFile(t, s, "")
-	for _, query := range []string{"", "?target=sim1"} {
-		for _, body := range []string{`{"mode":"full"}`, `{"permission":"contacts","rule":"agent"}`} {
-			if w := policyCall(s, query, body); w.Code != 403 || errBody(t, w).Code != ErrCodePromptPolicyLoosening {
-				t.Errorf("%s %s: %d %s", query, body, w.Code, w.Body)
-			}
+	for _, c := range [][2]string{
+		{"", `{"mode":"full"}`},
+		{"?target=sim1", `{"mode":"full"}`},
+		{"?target=sim1", `{"permission":"contacts","rule":"agent"}`},
+	} {
+		if w := policyCall(s, c[0], c[1]); w.Code != 403 || errBody(t, w).Code != ErrCodePromptPolicyLoosening {
+			t.Errorf("%s %s: %d %s", c[0], c[1], w.Code, w.Body)
 		}
+	}
+	if w := policyCall(s, "", `{"permission":"contacts","rule":"agent"}`); w.Code != 200 {
+		t.Errorf("agent rule for all devices: %d %s", w.Code, w.Body)
 	}
 	editPolicy(t, path, `{"mode":"full"}`)
 	if w := policyCall(s, "", `{"clear":"mode"}`); w.Code != 200 || !strings.Contains(w.Body.String(), `"mode":"auto"`) {
@@ -419,17 +428,172 @@ func TestPromptPolicyBound(t *testing.T) {
 	}
 }
 
-func TestPromptPolicyPhysicalDevice(t *testing.T) {
-	for _, kind := range []target.Kind{target.KindDevice, target.KindIOSDevice} {
-		s, ft := promptServer(t, "Contacts?")
-		ft.kind = kind
-		policyFile(t, s, `{"mode":"ask"}`)
-		if w := agentInput(s, answerBody("p_1", "allow")); w.Code != 501 || errBody(t, w).Code != ErrCodeNotSupported {
-			t.Errorf("%s: %d %s", kind, w.Code, w.Body)
+// loupe does not read an iPhone's prompts, so nothing there is gated.
+func TestPromptPolicyIPhone(t *testing.T) {
+	s, ft := promptServer(t, "Contacts?")
+	ft.kind = target.KindIOSDevice
+	policyFile(t, s, `{"mode":"ask"}`)
+	if w := agentInput(s, answerBody("p_1", "allow")); w.Code != 501 || errBody(t, w).Code != ErrCodeNotSupported {
+		t.Errorf("%d %s", w.Code, w.Body)
+	}
+	if w := agentInput(s, appTap); w.Code != 200 || ft.looks != 0 {
+		t.Errorf("%d %s looks %d", w.Code, w.Body, ft.looks)
+	}
+}
+
+// On a physical phone a person answers unless a rule for that phone says
+// otherwise. Rules for all devices do not reach it.
+func TestPromptPolicyPhysicalPhone(t *testing.T) {
+	for name, tc := range map[string]struct{ policy, by string }{
+		"no file":            {"", "person"},
+		"ask":                {`{"mode":"ask"}`, "person"},
+		"auto":               {`{"mode":"auto"}`, "person"},
+		"full":               {`{"mode":"full"}`, "person"},
+		"own full":           {`{"targets":{"sim1":{"mode":"full"}}}`, "person"},
+		"invalid":            {`{`, "person"},
+		"all-devices agent":  {`{"rules":{"contacts":"agent"}}`, "person"},
+		"all-devices allow":  {`{"rules":{"contacts":"allow"}}`, "person"},
+		"all-devices deny":   {`{"rules":{"contacts":"deny"}}`, "person"},
+		"own agent":          {`{"mode":"ask","targets":{"sim1":{"rules":{"contacts":"agent"}}}}`, "agent"},
+		"own deny":           {`{"targets":{"sim1":{"rules":{"contacts":"deny"}}}}`, "rule"},
+		"own, other subject": {`{"targets":{"sim1":{"rules":{"camera":"allow"}}}}`, "person"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, ft := promptServer(t, "Contacts?")
+			ft.kind = target.KindDevice
+			policyFile(t, s, tc.policy)
+			p := currentPrompt(t, s)
+			if p.AnsweredBy != tc.by {
+				t.Fatalf("answeredBy %q, want %q", p.AnsweredBy, tc.by)
+			}
+			w := agentInput(s, answerBody(p.ID, "allow"))
+			switch tc.by {
+			case "agent":
+				if w.Code != 200 || len(ft.tapped()) != 1 {
+					t.Errorf("answer: %d %s taps %v", w.Code, w.Body, ft.tapped())
+				}
+			case "person":
+				blocked(t, w)
+				blocked(t, agentInput(s, appTap))
+				if len(ft.tapped()) != 0 {
+					t.Errorf("taps %v", ft.tapped())
+				}
+			case "rule":
+				blocked(t, w)
+				if len(ft.tapped()) != 0 {
+					t.Errorf("answer: taps %v", ft.tapped())
+				}
+				if w := agentInput(s, appTap); w.Code != 200 || !reflect.DeepEqual(ft.tapped(), [][2]int{denyAt, {100, 110}}) {
+					t.Errorf("rule: %d %s taps %v", w.Code, w.Body, ft.tapped())
+				}
+			}
+		})
+	}
+}
+
+// An allow rule the prompt offers no plain grant for falls back to the mode,
+// which on a physical phone is a person whichever mode it is.
+func TestPromptPolicyPhysicalAllowWithoutAGrant(t *testing.T) {
+	p := PromptPolicy{Mode: "full", Targets: map[string]PromptSettings{"phone": {Rules: map[string]string{"location": "allow"}}}}
+	prompt := &target.Prompt{Permission: "location", Choices: []target.PromptChoice{{Name: "allowAlways"}, {Name: "deny"}}}
+	if who, choice := p.decision("phone", true, prompt); who != "person" || choice != "" {
+		t.Errorf("got %q %q", who, choice)
+	}
+}
+
+func TestPromptPolicyGetForAPhysicalPhone(t *testing.T) {
+	s, ft := promptServer(t)
+	policyFile(t, s, `{"mode":"auto","rules":{"contacts":"allow"},"targets":{"sim1":{"rules":{"camera":"deny"}}}}`)
+	get := func() string {
+		return policyCall(s, "?target=sim1", "").Body.String()
+	}
+	if got := get(); !strings.Contains(got, `"contacts":"allow"`) || !strings.Contains(got, `"mode":"auto"`) {
+		t.Errorf("simulator: %s", got)
+	}
+	ft.kind = target.KindDevice
+	if got := get(); strings.Contains(got, "contacts") || !strings.Contains(got, `"camera":"deny"`) || !strings.Contains(got, `"mode":"ask"`) {
+		t.Errorf("phone: %s", got)
+	}
+}
+
+// A person answers on a phone in full today, so a rule that hands a permission
+// to the agent there loosens the policy, although on a simulator it would not.
+func TestPromptPolicyAgentRuleUnderFullLoosens(t *testing.T) {
+	for _, file := range []string{`{"mode":"full"}`, `{"targets":{"sim1":{"mode":"full"}}}`} {
+		s, _ := promptServer(t)
+		policyFile(t, s, file)
+		for _, rule := range []string{"agent", "allow"} {
+			w := policyCall(s, "?target=sim1", `{"permission":"contacts","rule":"`+rule+`"}`)
+			if w.Code != 403 || errBody(t, w).Code != ErrCodePromptPolicyLoosening {
+				t.Errorf("%s %s: %d %s", file, rule, w.Code, w.Body)
+			}
 		}
-		if w := agentInput(s, appTap); w.Code != 200 || ft.looks != 0 {
-			t.Errorf("%s: %d %s looks %d", kind, w.Code, w.Body, ft.looks)
+	}
+}
+
+// An allow rule leaves a prompt with no plain grant to the mode, so agent in
+// its place loosens the policy wherever that mode asks a person.
+func TestPromptPolicyAllowToAgent(t *testing.T) {
+	for _, tc := range []struct {
+		query, file string
+		code        int
+	}{
+		{"", `{"mode":"ask","rules":{"location":"allow"}}`, 403},
+		{"", `{"mode":"auto","rules":{"location":"allow"}}`, 200},
+		{"?target=sim1", `{"targets":{"sim1":{"rules":{"location":"allow"}}}}`, 403},
+	} {
+		s, _ := promptServer(t)
+		policyFile(t, s, tc.file)
+		if w := policyCall(s, tc.query, `{"permission":"location","rule":"agent"}`); w.Code != tc.code {
+			t.Errorf("%s: %d %s", tc.file, w.Code, w.Body)
 		}
+	}
+}
+
+// Input to a physical phone waits when loupe could not tell what is on its
+// screen. A person's input still goes through.
+func TestAPhoneThatCannotBeCheckedTakesNoAgentInput(t *testing.T) {
+	s, ft := promptServer(t)
+	ft.kind = target.KindDevice
+	for _, err := range []error{errors.New("tree read failed"), target.ErrScreenBetween, context.DeadlineExceeded} {
+		ft.findErr = err
+		w := agentInput(s, appTap)
+		if e := errBody(t, w); w.Code != 409 || e.Code != ErrCodePromptBlocked || e.Prompt != nil {
+			t.Errorf("%v: %d %s", err, w.Code, w.Body)
+		}
+	}
+	if len(ft.tapped()) != 0 {
+		t.Fatalf("taps %v", ft.tapped())
+	}
+	ft.findErr = nil
+	if w := agentInput(s, appTap); w.Code != 200 || len(ft.tapped()) != 1 {
+		t.Errorf("once readable: %d %s", w.Code, w.Body)
+	}
+}
+
+// A phone's own rule can close one prompt and leave another that loupe does not
+// recognise. The input that set the rule off must not land on it.
+func TestAPhonesRuleAnswerBeforeAnUnreadablePromptSendsNoInput(t *testing.T) {
+	s, ft := promptServer(t, "Contacts?")
+	ft.kind, ft.closing = target.KindDevice, time.Hour
+	policyFile(t, s, `{"targets":{"sim1":{"rules":{"contacts":"deny"}}}}`)
+	for range 2 {
+		if w := agentInput(s, appTap); w.Code != 409 || errBody(t, w).Code != ErrCodePromptBlocked {
+			t.Errorf("%d %s", w.Code, w.Body)
+		}
+	}
+	if !reflect.DeepEqual(ft.tapped(), [][2]int{denyAt}) {
+		t.Errorf("taps %v, want only the rule's", ft.tapped())
+	}
+}
+
+// Clearing a phone's own deny leaves a person answering there even when all
+// devices deny, so it loosens the policy for the phone.
+func TestPromptPolicyClearingAPhonesDenyLoosens(t *testing.T) {
+	s, _ := promptServer(t)
+	policyFile(t, s, `{"rules":{"contacts":"deny"},"targets":{"sim1":{"rules":{"contacts":"deny"}}}}`)
+	if w := policyCall(s, "?target=sim1", `{"clear":"contacts"}`); w.Code != 403 || errBody(t, w).Code != ErrCodePromptPolicyLoosening {
+		t.Errorf("%d %s", w.Code, w.Body)
 	}
 }
 

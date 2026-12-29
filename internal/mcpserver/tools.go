@@ -421,7 +421,7 @@ func addTools(s *mcp.Server, c *Client) {
 		func(in urlIn) (string, httpapi.InputRequest) {
 			return in.Target, httpapi.InputRequest{Action: "openURL", URL: in.URL}
 		})
-	addInput(s, c, "answer_prompt", "Answer a system permission prompt (simulators and emulators). Returns the next prompt if one follows."+driving,
+	addInput(s, c, "answer_prompt", "Answer a system permission prompt (Android, iOS simulators). Returns the next prompt if one follows."+driving,
 		func(in answerPromptIn) (string, httpapi.InputRequest) {
 			return in.Target, httpapi.InputRequest{Action: "answer", Prompt: in.Prompt, Choice: in.Choice}
 		})
