@@ -663,6 +663,8 @@ request gets 403 `promptPolicyLoosening`. The error gives the file path.
 Edit that file on the owning Mac to loosen the policy. The API cannot yet
 distinguish a paired phone from an agent.
 
+The `prompt_policy` MCP tool and `loupe prompt-policy` call this route.
+
 ### `POST /api/sequence?target=<id>`
 
 Runs 1 to 50 `/api/input` bodies in order:

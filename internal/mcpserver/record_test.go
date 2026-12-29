@@ -194,6 +194,72 @@ func TestSettingsReadsFreeAndWritesUnderAClaim(t *testing.T) {
 	}
 }
 
+// Without a target the policy is the one for all devices, so neither the
+// -target default nor a lone running device may fill it in.
+func TestPromptPolicyReadsAndMakesOneChange(t *testing.T) {
+	var bodies []string
+	fake := &fakeLoupe{handle: func(w http.ResponseWriter, r *http.Request) bool {
+		if r.Method != http.MethodPut {
+			return false
+		}
+		b, _ := io.ReadAll(r.Body)
+		bodies = append(bodies, string(b))
+		if strings.Contains(string(b), "full") {
+			w.WriteHeader(http.StatusForbidden)
+			io.WriteString(w, `{"error":"to loosen the policy, edit /x/prompt-policy.json","code":"promptPolicyLoosening"}`)
+			return true
+		}
+		return false
+	}}
+	_, cs, stop := connectWith(t, fake, "tok", "avd:Default", nil)
+	defer stop()
+	before := len(fake.requests())
+	call(t, cs, "prompt_policy", nil)
+	call(t, cs, "prompt_policy", map[string]any{"target": "avd:P"})
+	call(t, cs, "prompt_policy", map[string]any{"mode": "ask"})
+	call(t, cs, "prompt_policy", map[string]any{"target": "avd:P", "permission": "contacts", "rule": "deny"})
+	call(t, cs, "prompt_policy", map[string]any{"clear": "contacts"})
+	res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "prompt_policy", Arguments: map[string]any{"mode": "full"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := text(res); !res.IsError || !strings.Contains(got, "promptPolicyLoosening") || !strings.Contains(got, "/x/prompt-policy.json") {
+		t.Errorf("loosening: isError %v, %q", res.IsError, got)
+	}
+	// An unset shell variable must not turn one device's change into every
+	// device's, or a change into a read.
+	for _, args := range []map[string]any{
+		{"target": "", "mode": "ask"},
+		{"target": ""},
+		{"target": "avd:P", "mode": ""},
+		{"target": "avd:P", "permission": "contacts", "rule": ""},
+		{"clear": ""},
+	} {
+		res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "prompt_policy", Arguments: args})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !res.IsError || !strings.Contains(text(res), "is empty") {
+			t.Errorf("%v: isError %v, %q", args, res.IsError, text(res))
+		}
+	}
+	want := []string{
+		"GET /api/prompts/policy",
+		"GET /api/prompts/policy?target=avd%3AP",
+		"PUT /api/prompts/policy",
+		"PUT /api/prompts/policy?target=avd%3AP",
+		"PUT /api/prompts/policy",
+		"PUT /api/prompts/policy",
+	}
+	if g := fake.requests()[before:]; strings.Join(g, "\n") != strings.Join(want, "\n") {
+		t.Errorf("requests:\n%s\nwant:\n%s", strings.Join(g, "\n"), strings.Join(want, "\n"))
+	}
+	wantBodies := `{"mode":"ask"} {"permission":"contacts","rule":"deny"} {"clear":"contacts"} {"mode":"full"}`
+	if got := strings.Join(bodies, " "); got != wantBodies {
+		t.Errorf("bodies %s, want %s", got, wantBodies)
+	}
+}
+
 func TestShutdownClaimsAndSendsSave(t *testing.T) {
 	fake := &fakeLoupe{}
 	cs, stop := connect(t, fake)

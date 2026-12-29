@@ -51,6 +51,7 @@ var toolRoutes = []toolRoute{
 	{"app_pid", http.MethodGet, "/api/app"},
 	{"open_url", http.MethodPost, "/api/input"},
 	{"answer_prompt", http.MethodPost, "/api/input"},
+	{"prompt_policy", http.MethodPut, "/api/prompts/policy"},
 	{"sequence", http.MethodPost, "/api/sequence"},
 	{"logcat", http.MethodGet, "/api/logcat"},
 	{"crashes", http.MethodGet, "/api/crashes"},

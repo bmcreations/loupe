@@ -45,6 +45,7 @@ claim before input, and requests. Routes, parameters and errors are in
 | `app-pid` | `app_pid` | target package |
 | `open` | `open_url` | target url |
 | `answer` | `answer_prompt` | target prompt choice |
+| `prompt-policy` | `prompt_policy` | [target], one of `--mode`, `--permission` with `--rule`, or `--clear` to change it |
 | `sequence` | `sequence` | target steps |
 | `logcat`, `crashes` | `logcat`, `crashes` | target |
 | `crash` | `crash` | target id |
@@ -92,6 +93,19 @@ out. `--text` also finds a Flutter or React Native label on Android, which
 sits in `desc`, unless `--textOnly` is set; Tap by selector in
 [agent-api.md](agent-api.md) has the rule. Giving `x`
 without `y` is still an error.
+
+`prompt-policy` prints who answers permission prompts, or changes it. Without
+a target it covers all devices:
+
+```sh
+loupe prompt-policy
+loupe prompt-policy --mode ask
+loupe prompt-policy avd:Pixel_10 --permission contacts --rule deny
+```
+
+It can only tighten the policy. Going back, from `ask` to `auto` for example,
+exits 1 with the path of the file to edit. The modes and rules are in
+[agent-api.md](agent-api.md#permission-prompt-policy).
 
 `install` on a simulator or an iPhone takes the built `.app` directory and
 zips it before the upload, or an `.ipa`:
