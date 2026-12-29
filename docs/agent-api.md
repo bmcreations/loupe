@@ -41,6 +41,8 @@ Common refusals on routes that change a device:
 |---|---|
 | `GET /api/ui` | View hierarchy |
 | `GET`, `PUT /api/prompts/policy` | [Who answers permission prompts](#permission-prompt-policy) |
+| `GET /api/prompts/questions` | [What waits for a person](#answering-from-a-paired-phone) |
+| `POST /api/prompts/answer` | [Answer it from a paired phone](#answering-from-a-paired-phone) |
 | `GET /api/screenshot` | One PNG |
 | `POST /api/input` | Tap, swipe, text, keys, buttons, launch, open URL, wait |
 | `GET /api/app` | The foreground app, or a named app's process ID |
@@ -554,7 +556,8 @@ On an Android phone, an emulator or an iOS simulator, check
 `GET /api/ui` reports the prompt without pressing a button. Loupe checks
 again before an agent's `tap`, `swipe`, `scroll`, `pinch`, `longPress`, `text`,
 `key`, `button` or `/api/drop`. Hands off, another agent's claim and the human
-hold still take precedence. A person can answer in the viewer or on the device.
+hold still take precedence. A person can answer in the
+viewer, on the device or [from a paired phone](#answering-from-a-paired-phone).
 
 | `answeredBy` | What the agent can do |
 |---|---|
@@ -631,8 +634,10 @@ and emulators. An `unknown` permission always follows the mode.
 A physical Android phone is stricter. The all-devices rules don't apply to
 it, so only a rule under its own serial in `targets` can let the agent or loupe
 answer. Without one a person answers in every mode, on the phone or in a
-viewer, and GET with its `?target=` returns `"mode":"ask"`. `full` has no extra
-effect there yet, but changing from `auto` to `full` still counts as loosening.
+viewer, and GET with its `?target=` returns `"mode":"ask"`. The exception is
+`full` set for that serial, by hand, by a paired phone or by a granted request:
+the agent then answers as on an emulator. `full` for all devices does not
+reach a physical phone.
 
 Rules are `ask`, `agent`, `deny` or `allow`. A deny rule needs a `deny` button.
 Allow tries `allowOnce`, then `allowWhileUsing`, then `allow`. It never picks
@@ -659,12 +664,85 @@ one override. The response has the same shape as GET.
 Any authorised caller outside a share can tighten the policy. Shares cannot
 read or change it. Loupe checks the effect of a change, including a clear,
 on every permission and target. From tightest to loosest the order is
-`deny`, `ask`, `agent`, `allow`. If any result becomes looser, the whole
-request gets 403 `promptPolicyLoosening`. The error gives the file path.
-Edit that file on the owning Mac to loosen the policy. The API cannot yet
-distinguish a paired phone from an agent.
+`deny`, `ask`, `agent`, `allow`. A change that makes any result looser needs a
+person: it goes through from a paired phone, or by editing the file on the
+owning Mac. From anyone else it gets 403 `promptPolicyLoosening`, unless it is
+a request.
 
 The `prompt_policy` MCP tool and `loupe prompt-policy` call this route.
+
+##### Asking for a looser policy
+
+An agent can ask a person to loosen the policy on one device it has claimed.
+Send the change with `?target=`, `X-Loupe-Agent` and a `reason` of one line,
+up to 200 characters:
+
+```json
+{"mode":"auto","reason":"The onboarding test opens 12 permission prompts"}
+```
+
+The answer is 202 with the policy still in force and a `request` in state
+`waiting`. Do other work and read the policy with `?target=` again. Each
+read renews the claim and carries the caller's latest request:
+
+| `state` | Meaning |
+|---|---|
+| `waiting` | Nobody has answered. Nothing has changed, and nothing changes on a timeout. |
+| `granted` | In force until the claim ends, by release or by lapsing. It is not written to the file. |
+| `saved` | Saved for this device. It outlasts the claim. |
+| `denied` | A person said no. The same change gets 403 for the rest of the claim. |
+
+One request waits per claim. A new one replaces it. A request and its grant
+belong to that claim, so claiming the device again starts over. A change the
+policy already covers answers 200 with no request: `full` on a simulator in
+`auto`, for example, gives nothing more. Without a claim the call gets 409.
+
+A person's later change to the same setting ends the grant for it.
+
+#### Answering from a paired phone
+
+`GET /api/prompts/questions` lists what waits for a person, oldest first, on
+this Mac and its peers. A prompt is listed once it stops an agent's input, and
+leaves when it closes, even if the agent has released the device by then. A
+request leaves when it is answered or the claim ends.
+
+```json
+{"seq":7,"questions":[
+  {"target":"avd:Pixel_7","label":"Pixel 7","agent":"claude","since":"2026-12-29T10:04:00Z",
+   "canAnswer":true,"prompt":{"id":"p_1a2b3c4d","permission":"camera","answeredBy":"person",
+   "choices":["allowWhileUsing","allowOnce","deny"]}}
+]}
+```
+
+A question has a `prompt` or a `request`, and `server` when the device is on a
+peer. Pass `seq` back as `?after=` to wait for the list to change, for up to
+`?wait=`. `canAnswer` says whether this caller may answer.
+
+`POST /api/prompts/answer?target=<id>` takes one of two bodies:
+
+| Body | Effect |
+|---|---|
+| `{"prompt":"p_1a2b3c4d","choice":"deny"}` | Presses that button. `"always":true` also saves an `allow` or `deny` rule for the permission on this device. |
+| `{"request":"<id>","choice":"grant"}` | `grant` lasts until the claim ends, `always` saves the change for this device, `deny` refuses it. |
+
+The answer has `ok`, `next` when another prompt follows, and `ruleSaved`. If
+the button was pressed but the rule was not saved, `ruleError` says why.
+
+| Status | `code` | Meaning |
+|---|---|---|
+| 403 | `pairedPhoneRequired` | The caller is not a paired phone. |
+| 409 | `promptGone` | The prompt closed first. |
+| 409 | `promptBlocked` | Another prompt has taken its place. It is in `prompt`; nothing was pressed. |
+| 409 | `requestGone` | The request was answered or replaced, or the claim ended. |
+
+Only a phone's own paired session can answer. Loupe refuses the server token,
+agent sessions, shares and browser pages. For a device on a peer, the hub
+checks the phone and passes the answer to `/api/prompts/relay` on the Mac that
+owns it, which accepts it only from a paired hub.
+
+This keeps an agent from approving itself by accident. It is not a boundary
+against a program that runs as your user on the Mac: that program can read the
+server token, pair itself as a phone, or edit `prompt-policy.json`.
 
 ### `POST /api/sequence?target=<id>`
 

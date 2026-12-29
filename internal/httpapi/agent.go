@@ -1627,6 +1627,8 @@ func (s *Server) publishAgentEvent(ctx context.Context, t target.Target, req Inp
 	// the viewer that sent it and draws it as a viewer's everywhere else.
 	if c.viewer != 0 {
 		e.Source, e.Viewer = "viewer", c.viewer
+	} else if c.phone != "" {
+		e.Source = "viewer"
 	} else {
 		e.Agent = c.agent
 	}

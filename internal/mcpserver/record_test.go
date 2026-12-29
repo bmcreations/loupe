@@ -234,6 +234,7 @@ func TestPromptPolicyReadsAndMakesOneChange(t *testing.T) {
 		{"target": "avd:P", "mode": ""},
 		{"target": "avd:P", "permission": "contacts", "rule": ""},
 		{"clear": ""},
+		{"target": "avd:P", "mode": "auto", "reason": ""},
 	} {
 		res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "prompt_policy", Arguments: args})
 		if err != nil {
@@ -257,6 +258,44 @@ func TestPromptPolicyReadsAndMakesOneChange(t *testing.T) {
 	wantBodies := `{"mode":"ask"} {"permission":"contacts","rule":"deny"} {"clear":"contacts"} {"mode":"full"}`
 	if got := strings.Join(bodies, " "); got != wantBodies {
 		t.Errorf("bodies %s, want %s", got, wantBodies)
+	}
+}
+
+// A request is worth nothing without the claim it belongs to.
+func TestPromptPolicyClaimsBeforeAskingAPerson(t *testing.T) {
+	var body string
+	fake := &fakeLoupe{handle: func(w http.ResponseWriter, r *http.Request) bool {
+		if r.Method != http.MethodPut {
+			return false
+		}
+		b, _ := io.ReadAll(r.Body)
+		body = string(b)
+		w.WriteHeader(http.StatusAccepted)
+		io.WriteString(w, `{"mode":"ask","rules":{},"request":{"id":"r_1","state":"waiting"}}`)
+		return true
+	}}
+	cs, stop := connect(t, fake)
+	if got := text(call(t, cs, "prompt_policy", map[string]any{"target": "avd:P", "mode": "auto", "reason": "40 prompts to clear"})); !strings.Contains(got, `"waiting"`) {
+		t.Errorf("answer %q does not say the request is waiting", got)
+	}
+	res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "prompt_policy", Arguments: map[string]any{"target": "avd:P", "reason": "why not"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.IsError || !strings.Contains(text(res), "reason needs a change") {
+		t.Errorf("reason alone: isError %v, %q", res.IsError, text(res))
+	}
+	stop()
+	want := []string{
+		"POST /api/claims?target=avd%3AP",
+		"PUT /api/prompts/policy?target=avd%3AP",
+		"DELETE /api/claims?target=avd%3AP",
+	}
+	if g := fake.requests(); strings.Join(g, "\n") != strings.Join(want, "\n") {
+		t.Errorf("requests %v, want %v", g, want)
+	}
+	if want := `{"mode":"auto","reason":"40 prompts to clear"}`; body != want {
+		t.Errorf("body %s, want %s", body, want)
 	}
 }
 

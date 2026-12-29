@@ -228,6 +228,9 @@
     "GET /api/prompts/policy": {
       "$ref": "#/$defs/httpapi.PromptPolicy"
     },
+    "GET /api/prompts/questions": {
+      "$ref": "#/$defs/httpapi.PromptQuestionsResponse"
+    },
     "GET /api/record": {
       "items": {
         "$ref": "#/$defs/record.Meta"
@@ -552,6 +555,18 @@
     "POST /api/preview/start 200": {
       "$ref": "#/$defs/httpapi.PreviewStartResponse"
     },
+    "POST /api/prompts/answer": {
+      "$ref": "#/$defs/httpapi.PromptAnswerResponse"
+    },
+    "POST /api/prompts/answer request": {
+      "$ref": "#/$defs/httpapi.PromptAnswerRequest"
+    },
+    "POST /api/prompts/relay": {
+      "$ref": "#/$defs/httpapi.PromptAnswerResponse"
+    },
+    "POST /api/prompts/relay request": {
+      "$ref": "#/$defs/httpapi.PromptAnswerRequest"
+    },
     "POST /api/push 200": {
       "$ref": "#/$defs/httpapi.PushResponse"
     },
@@ -775,7 +790,16 @@
     "PUT /api/prompts/policy": {
       "$ref": "#/$defs/httpapi.PromptPolicy"
     },
+    "PUT /api/prompts/policy 202": {
+      "$ref": "#/$defs/httpapi.PromptPolicy"
+    },
     "PUT /api/prompts/policy request": {
+      "$ref": "#/$defs/httpapi.PromptPolicyUpdate"
+    },
+    "PUT /api/prompts/relay": {
+      "$ref": "#/$defs/httpapi.PromptPolicy"
+    },
+    "PUT /api/prompts/relay request": {
       "$ref": "#/$defs/httpapi.PromptPolicyUpdate"
     },
     "PUT /api/settings 200": {
@@ -6667,6 +6691,48 @@
       ],
       "type": "object"
     },
+    "httpapi.PolicyRequest": {
+      "properties": {
+        "agent": {
+          "type": "string"
+        },
+        "clear": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "mode": {
+          "type": "string"
+        },
+        "note": {
+          "type": "string"
+        },
+        "permission": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "rule": {
+          "type": "string"
+        },
+        "since": {
+          "format": "date-time",
+          "type": "string"
+        },
+        "state": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "reason",
+        "state",
+        "since"
+      ],
+      "type": "object"
+    },
     "httpapi.Preset": {
       "properties": {
         "name": {
@@ -7018,6 +7084,54 @@
       ],
       "type": "object"
     },
+    "httpapi.PromptAnswerRequest": {
+      "properties": {
+        "always": {
+          "type": "boolean"
+        },
+        "choice": {
+          "type": "string"
+        },
+        "prompt": {
+          "type": "string"
+        },
+        "request": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "choice"
+      ],
+      "type": "object"
+    },
+    "httpapi.PromptAnswerResponse": {
+      "properties": {
+        "next": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/httpapi.PromptInfo"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "ruleError": {
+          "type": "string"
+        },
+        "ruleSaved": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "ok",
+        "ruleSaved"
+      ],
+      "type": "object"
+    },
     "httpapi.PromptInfo": {
       "properties": {
         "answeredBy": {
@@ -7059,6 +7173,16 @@
         "mode": {
           "type": "string"
         },
+        "request": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/httpapi.PolicyRequest"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "rules": {
           "additionalProperties": {
             "type": "string"
@@ -7088,10 +7212,81 @@
         "permission": {
           "type": "string"
         },
+        "reason": {
+          "type": "string"
+        },
         "rule": {
           "type": "string"
         }
       },
+      "type": "object"
+    },
+    "httpapi.PromptQuestion": {
+      "properties": {
+        "agent": {
+          "type": "string"
+        },
+        "canAnswer": {
+          "type": "boolean"
+        },
+        "label": {
+          "type": "string"
+        },
+        "prompt": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/httpapi.PromptInfo"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "request": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/httpapi.PolicyRequest"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "server": {
+          "type": "string"
+        },
+        "since": {
+          "format": "date-time",
+          "type": "string"
+        },
+        "target": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "target",
+        "label",
+        "since",
+        "canAnswer"
+      ],
+      "type": "object"
+    },
+    "httpapi.PromptQuestionsResponse": {
+      "properties": {
+        "questions": {
+          "items": {
+            "$ref": "#/$defs/httpapi.PromptQuestion"
+          },
+          "type": "array"
+        },
+        "seq": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "seq",
+        "questions"
+      ],
       "type": "object"
     },
     "httpapi.PromptSettings": {

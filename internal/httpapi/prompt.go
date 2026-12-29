@@ -229,8 +229,9 @@ func physicalTarget(t target.Target) bool {
 func (s *Server) recordPrompt(t target.Target, p *target.Prompt) {
 	s.prompts.see(t.ID(), p)
 	if p != nil {
-		p.AnsweredBy, p.RuleChoice = s.readPromptPolicy().decision(t.ID(), physicalTarget(t), p)
+		p.AnsweredBy, p.RuleChoice = s.policyFor(t.ID()).decision(t.ID(), physicalTarget(t), p)
 	}
+	s.desk.saw(t.ID(), p)
 }
 
 // lookForPrompt reads t's screen for a prompt and gives it its ID.
@@ -354,7 +355,7 @@ func (s *Server) promptAfter(ctx context.Context, t target.Target, pr target.Pro
 			if time.Since(between) < promptBetweenWait && time.Now().Before(deadline) {
 				continue
 			}
-			s.prompts.see(t.ID(), nil)
+			s.recordPrompt(t, nil)
 			if physicalTarget(t) {
 				return nil, err
 			}
@@ -395,6 +396,7 @@ func (s *Server) refuseForPrompt(w http.ResponseWriter, r *http.Request, t targe
 	c.annotate(rec)
 	s.trace.Record(rec)
 	s.noteRefusal(t.ID(), action, c, ErrCodePromptBlocked)
+	s.askPerson(t, c, p)
 	writePromptBlocked(w, p, promptInstruction(p))
 }
 
@@ -586,7 +588,7 @@ func (s *Server) answerPrompt(ctx context.Context, t target.Target, req InputReq
 	} else {
 		id = seen.ID
 	}
-	viewer := c.viewer != 0
+	viewer := c.viewer != 0 || c.phone != ""
 	for range maxRuleAnswers {
 		p, err := s.lookForPrompt(ctx, t, pr)
 		if p != nil && s.prompts.leaving(t.ID(), time.Now()) {
@@ -604,6 +606,7 @@ func (s *Server) answerPrompt(ctx context.Context, t target.Target, req InputReq
 			}}
 		}
 		if p.ID != id {
+			s.askPerson(t, c, p)
 			return out, blockedAnswer(p, fmt.Sprintf("prompt %s is gone; %s", id, promptInstruction(p)))
 		}
 		choice := req.Choice
@@ -611,6 +614,7 @@ func (s *Server) answerPrompt(ctx context.Context, t target.Target, req InputReq
 		case viewer:
 			// A viewer can choose any offered button, just as with a tap.
 		case p.AnsweredBy == "person":
+			s.askPerson(t, c, p)
 			return out, blockedAnswer(p, promptInstruction(p))
 		case seen != nil:
 			if p.AnsweredBy != "rule" || p.RuleChoice != seen.RuleChoice {
@@ -667,6 +671,7 @@ func (s *Server) answerPrompt(ctx context.Context, t target.Target, req InputReq
 			return out, nil
 		}
 		if viewer || next.AnsweredBy != "rule" {
+			s.askPerson(t, c, next)
 			if !explicit {
 				return out, blockedAnswer(next, promptInstruction(next))
 			}

@@ -42,8 +42,11 @@ type Server struct {
 	// (prompt.go).
 	prompts          promptBook
 	promptPolicyPath string
-	web              fs.FS
-	trace            *trace.Writer
+	// desk holds what waits for a person: prompts and agents' requests to
+	// loosen the policy (prompt_questions.go).
+	desk  promptDesk
+	web   fs.FS
+	trace *trace.Writer
 	// lifeViewers remembers which viewer last shut down or reset each
 	// target, so the boot that follows counts as that person (lifeviewer.go).
 	lifeViewers lifeViewers
@@ -332,6 +335,9 @@ var routes = []route{
 	// a CONNECT request through Handler to notice.
 	{"/wt", []string{http.MethodGet, http.MethodConnect}, (*Server).handleWebTransport, ""},
 	{"/api/prompts/policy", []string{http.MethodGet, http.MethodPut}, (*Server).handlePromptPolicy, ""},
+	{"/api/prompts/questions", []string{http.MethodGet}, (*Server).handlePromptQuestions, ""},
+	{"/api/prompts/answer", []string{http.MethodPost}, (*Server).handlePromptAnswer, ""},
+	{relayPromptPath, []string{http.MethodPost, http.MethodPut}, (*Server).handlePromptRelay, ""},
 	{"/api/ui", []string{http.MethodGet}, (*Server).handleUI, ""},
 	{"/api/input", []string{http.MethodPost}, (*Server).handleInput, "POST only"},
 	{"/api/control/release", []string{http.MethodPost}, (*Server).handleControlRelease, "POST only"},

@@ -34,11 +34,12 @@ type settingsIn struct {
 // promptPolicyIn has its own target: left out it means all devices, not the
 // default one.
 type promptPolicyIn struct {
-	Target     string `json:"target,omitempty" jsonschema:"target id; omit for all devices"`
-	Mode       string `json:"mode,omitempty" jsonschema:"ask (a person), auto or full"`
+	Target     string `json:"target,omitempty" jsonschema:"omit for all"`
+	Mode       string `json:"mode,omitempty" jsonschema:"ask (a person)|auto|full"`
 	Permission string `json:"permission,omitempty" jsonschema:"e.g. contacts"`
-	Rule       string `json:"rule,omitempty" jsonschema:"deny, ask, agent or allow"`
-	Clear      string `json:"clear,omitempty" jsonschema:"mode or a permission"`
+	Rule       string `json:"rule,omitempty" jsonschema:"deny|ask|agent|allow"`
+	Clear      string `json:"clear,omitempty" jsonschema:"mode or permission"`
+	Reason     string `json:"reason,omitempty" jsonschema:"why loosen"`
 }
 
 type mediaIn struct {
@@ -97,7 +98,7 @@ func addDeviceTools(s *mcp.Server, c *Client) {
 
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "prompt_policy",
-		Description: "Read who answers permission prompts, or make one change (mode, permission+rule, or clear). Can only tighten: loosening is 403, for a person to do. No claim.",
+		Description: "Read who answers permission prompts or make one change. Loosening needs target+reason: claims, asks a person; reread for answer.",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in promptPolicyIn) (*mcp.CallToolResult, any, error) {
 		// An empty field is a mistake, such as an unset shell variable. Taken
 		// as left out, an empty target would change the policy for all devices.
@@ -118,14 +119,25 @@ func addDeviceTools(s *mcp.Server, c *Client) {
 		}
 		update := httpapi.PromptPolicyUpdate{Mode: in.Mode, Permission: in.Permission, Rule: in.Rule, Clear: in.Clear}
 		if update == (httpapi.PromptPolicyUpdate{}) {
+			if in.Reason != "" {
+				return errResult(fmt.Errorf("reason needs a change: mode, permission with rule, or clear")), nil, nil
+			}
 			return jsonResult(c.getJSON(ctx, "/api/prompts/policy", q))
 		}
+		update.Reason = in.Reason
 		body, err := json.Marshal(update)
 		if err != nil {
 			return errResult(err), nil, nil
 		}
-		b, _, err := c.do(ctx, http.MethodPut, "/api/prompts/policy", q, "application/json", bytes.NewReader(body))
-		return jsonResult(b, err)
+		put := func() (json.RawMessage, error) {
+			b, _, err := c.do(ctx, http.MethodPut, "/api/prompts/policy", q, "application/json", bytes.NewReader(body))
+			return b, err
+		}
+		// A request belongs to the agent's claim and ends with it.
+		if in.Target != "" && in.Reason != "" {
+			return jsonResult(c.drive(ctx, in.Target, put))
+		}
+		return jsonResult(put())
 	})
 
 	mcp.AddTool(s, &mcp.Tool{

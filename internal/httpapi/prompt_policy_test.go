@@ -441,15 +441,15 @@ func TestPromptPolicyIPhone(t *testing.T) {
 	}
 }
 
-// On a physical phone a person answers unless a rule for that phone says
-// otherwise. Rules for all devices do not reach it.
+// On a physical phone a person answers unless that phone's own mode or rule
+// says otherwise. Those for all devices do not reach it.
 func TestPromptPolicyPhysicalPhone(t *testing.T) {
 	for name, tc := range map[string]struct{ policy, by string }{
 		"no file":            {"", "person"},
 		"ask":                {`{"mode":"ask"}`, "person"},
 		"auto":               {`{"mode":"auto"}`, "person"},
 		"full":               {`{"mode":"full"}`, "person"},
-		"own full":           {`{"targets":{"sim1":{"mode":"full"}}}`, "person"},
+		"own full":           {`{"targets":{"sim1":{"mode":"full"}}}`, "agent"},
 		"invalid":            {`{`, "person"},
 		"all-devices agent":  {`{"rules":{"contacts":"agent"}}`, "person"},
 		"all-devices allow":  {`{"rules":{"contacts":"allow"}}`, "person"},
@@ -516,8 +516,8 @@ func TestPromptPolicyGetForAPhysicalPhone(t *testing.T) {
 	}
 }
 
-// A person answers on a phone in full today, so a rule that hands a permission
-// to the agent there loosens the policy, although on a simulator it would not.
+// A rule that hands a permission to the agent would outlive the full mode it
+// was set under, so it loosens the policy although it changes nothing yet.
 func TestPromptPolicyAgentRuleUnderFullLoosens(t *testing.T) {
 	for _, file := range []string{`{"mode":"full"}`, `{"targets":{"sim1":{"mode":"full"}}}`} {
 		s, _ := promptServer(t)

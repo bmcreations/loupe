@@ -110,14 +110,19 @@ effect on that device. A call makes one change:
 | `permission` and `rule` | `deny`, `ask`, `agent` or `allow` for one permission, such as `contacts`. |
 | `clear` | Removes the rule for a permission, or the `mode` set at that scope. |
 
-Leaving out `target` means all devices, even under `loupe mcp -target`. A
-call can only tighten the policy. A looser change fails with
-`promptPolicyLoosening` and the path of `prompt-policy.json`, which a person
-edits on the Mac that owns the device. On a physical
-Android phone only a rule set with that phone's `target` applies. Without one a
-person answers, in every mode
+`reason` goes with a change that loosens the policy, to ask a person for it.
+
+Leaving out `target` means all devices, even under `loupe mcp -target`. An
+agent can tighten the policy itself. A looser change fails with
+`promptPolicyLoosening` unless it has a `target` and a `reason`. With both, the
+tool claims the target and asks a person on their paired phone. The policy
+comes back with a `request` that is `waiting`; call `prompt_policy` with the
+`target` later to see whether it was `granted` until the claim ends, `saved` or
+`denied`. Without a `reason` the tool claims nothing.
+
+On a physical Android phone only a rule or `full` set with that phone's
+`target` applies. Without one a person answers
 ([Permission prompt policy](agent-api.md#permission-prompt-policy)).
-The tool claims nothing.
 
 `list_extensions` returns `GET /api/extensions` as the server sends it: each
 registered extension's `name`, `label` and `path`, and `page` when it has

@@ -240,7 +240,9 @@ func (s *Server) deviceLife(w http.ResponseWriter, r *http.Request, action strin
 			if st, ok := t.(target.Stopper); !ok {
 				err = fmt.Errorf("%s cannot be shut down", id)
 			} else {
-				err = st.Stop(ctx)
+				if err = st.Stop(ctx); err == nil {
+					s.desk.drop(id)
+				}
 			}
 		}
 	} else if action == "reset" {
@@ -257,6 +259,7 @@ func (s *Server) deviceLife(w http.ResponseWriter, r *http.Request, action strin
 			s.mgr.Unregister(id)
 			s.claims.drop(id, "deleted")
 			s.txns.drop(id)
+			s.desk.drop(id)
 		}
 	} else if st, ok := t.(target.Stopper); !ok {
 		err = fmt.Errorf("%s cannot be shut down", id)
@@ -269,7 +272,9 @@ func (s *Server) deviceLife(w http.ResponseWriter, r *http.Request, action strin
 		if ss, ok := t.(target.StateSaver); ok && !booting {
 			saved, _ = ss.SaveState(ctx)
 		}
-		err = st.Stop(ctx)
+		if err = st.Stop(ctx); err == nil {
+			s.desk.drop(id)
+		}
 	}
 	// The guard has refused every open since EndSession. A failure lifts it,
 	// since the device is still there; a shutdown that worked starts its grace

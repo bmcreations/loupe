@@ -89,6 +89,14 @@ const ErrCodePromptGone = "promptGone"
 // the policy for any permission on any target.
 const ErrCodePromptPolicyLoosening = "promptPolicyLoosening"
 
+// ErrCodePairedPhoneRequired is the 403 for an answer from anything but a
+// paired phone. An agent's credential, a share and the server token all get it.
+const ErrCodePairedPhoneRequired = "pairedPhoneRequired"
+
+// ErrCodeRequestGone is the 409 when the named policy request was already
+// answered or replaced, or ended with the agent's claim.
+const ErrCodeRequestGone = "requestGone"
+
 // ErrCodePhoneUnreachable is POST /api/input's 503 when a physical iPhone did
 // not accept the input: CoreDevice refused it before anything was sent, the
 // server woke the tunnel with devicectl and sent it once more, and CoreDevice
