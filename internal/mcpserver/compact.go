@@ -137,6 +137,9 @@ func compactPrompt(p *httpapi.PromptInfo) string {
 	if p.App != "" {
 		line += " for " + p.App
 	}
+	if p.AnsweredBy != "" && p.AnsweredBy != httpapi.PromptAnsweredByAgent {
+		line += " answeredBy=" + p.AnsweredBy
+	}
 	return line + ": " + strings.Join(p.Choices, " | ")
 }
 

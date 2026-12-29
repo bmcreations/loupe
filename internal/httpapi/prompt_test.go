@@ -123,6 +123,12 @@ func (f *fakePromptTarget) PromptIn(_ context.Context, ui *target.UI) *target.Pr
 	}
 	f.mu.Unlock()
 	p := &target.Prompt{App: app, Permission: "contacts", Message: c[0].Text}
+	switch p.Message {
+	case "Location?":
+		p.Permission = "location"
+	case "Unknown?":
+		p.Permission = target.PromptUnknown
+	}
 	p.AddChoice("allow", c[1])
 	p.AddChoice("deny", c[2])
 	return p
@@ -453,15 +459,6 @@ func TestAnswerDoesNotWaitForeverForTheApp(t *testing.T) {
 	rec := agentInput(s, answerBody(p.ID, "allow"))
 	if rec.Code != http.StatusConflict || errBody(t, rec).Code != ErrCodePromptGone {
 		t.Errorf("answer again: %d %s", rec.Code, rec.Body)
-	}
-}
-
-func TestAPhysicalDevicesPromptCannotBeAnswered(t *testing.T) {
-	s, ft := promptServer(t, "Contacts?")
-	ft.kind = target.KindDevice
-	rec := agentInput(s, answerBody("p_1", "allow"))
-	if rec.Code != http.StatusNotImplemented || errBody(t, rec).Code != ErrCodeNotSupported {
-		t.Fatalf("got %d %s", rec.Code, rec.Body)
 	}
 }
 

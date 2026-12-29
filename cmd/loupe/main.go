@@ -755,6 +755,7 @@ func main() {
 	if err := api.SetPresetsPath(filepath.Join(filepath.Dir(cfgPath), "presets.json")); err != nil {
 		fmt.Fprintf(os.Stderr, "warning: presets unreadable, starting with none: %v\n", err)
 	}
+	api.SetPromptPolicyPath(filepath.Join(filepath.Dir(cfgPath), "prompt-policy.json"))
 	// Hands-off sits beside the config, so a spare server with its own
 	// -config keeps its own set.
 	if err := api.SetHandsOffPath(filepath.Join(filepath.Dir(cfgPath), "handsoff.json")); err != nil {

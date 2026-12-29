@@ -75,16 +75,19 @@ const ErrCodeAmbiguous = "ambiguous"
 // planned the tap on. At names what is there instead; nothing was touched.
 const ErrCodeExpectMismatch = "expectMismatch"
 
-// ErrCodePromptBlocked is the 409 for an agent's input while a system
-// permission prompt covers the app. Prompt says what is asked and which
-// answers it offers; the answer action, or a tap whose match or expect names
-// one of its buttons, answers it. Nothing was touched, except when an answer
-// says that it tapped and the prompt is still up.
+// ErrCodePromptBlocked is the 409 for input stopped by a permission
+// prompt. Prompt says who answers and which choices the prompt offers.
+// The requested input was not sent, but an answer may have been: Error says
+// so when one was tapped and the prompt stayed up.
 const ErrCodePromptBlocked = "promptBlocked"
 
-// ErrCodePromptGone is the 409 for an answer, or a tap on a prompt's button,
-// when that prompt has gone and no other is up. Nothing was tapped.
+// ErrCodePromptGone is the 409 when the named prompt has gone, including
+// when a rule answered it before the requested tap could be sent.
 const ErrCodePromptGone = "promptGone"
+
+// ErrCodePromptPolicyLoosening is the 403 for a change that would loosen
+// the policy for any permission on any target.
+const ErrCodePromptPolicyLoosening = "promptPolicyLoosening"
 
 // ErrCodePhoneUnreachable is POST /api/input's 503 when a physical iPhone did
 // not accept the input: CoreDevice refused it before anything was sent, the

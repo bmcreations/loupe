@@ -294,6 +294,7 @@ func (p *PeerTarget) Inspect(ctx context.Context) (*UI, error) {
 			Permission string   `json:"permission"`
 			Message    string   `json:"message"`
 			Choices    []string `json:"choices"`
+			AnsweredBy string   `json:"answeredBy"`
 		} `json:"prompt"`
 	}
 	if err := json.NewDecoder(bytes.NewReader(resp.Body)).Decode(&in); err != nil {
@@ -304,7 +305,7 @@ func (p *PeerTarget) Inspect(ctx context.Context) (*UI, error) {
 		ui.Root = in.Nodes[0]
 	}
 	if in.Prompt != nil {
-		ui.Prompt = &Prompt{ID: in.Prompt.ID, App: in.Prompt.App, Permission: in.Prompt.Permission, Message: in.Prompt.Message}
+		ui.Prompt = &Prompt{ID: in.Prompt.ID, App: in.Prompt.App, Permission: in.Prompt.Permission, Message: in.Prompt.Message, AnsweredBy: in.Prompt.AnsweredBy}
 		for _, name := range in.Prompt.Choices {
 			ui.Prompt.Choices = append(ui.Prompt.Choices, PromptChoice{Name: name})
 		}
