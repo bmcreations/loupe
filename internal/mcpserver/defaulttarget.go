@@ -30,6 +30,9 @@ var noDefaultTarget = map[string]bool{
 	"record_frames": true,
 	"record_delete": true,
 	"presets":       true,
+	// Without a target this is the policy for all devices, so a guess would
+	// change the wrong scope.
+	"prompt_policy": true,
 	// `loupe mcp -share`: start picks its own target the way `loupe share`
 	// does, and status and stop take none.
 	"share": true,

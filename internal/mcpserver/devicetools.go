@@ -31,6 +31,16 @@ type settingsIn struct {
 	Changes map[string]any `json:"changes,omitempty" jsonschema:"setting id->value map (e.g. {\"darkMode\":true}); omit to read"`
 }
 
+// promptPolicyIn has its own target: left out it means all devices, not the
+// default one.
+type promptPolicyIn struct {
+	Target     string `json:"target,omitempty" jsonschema:"target id; omit for all devices"`
+	Mode       string `json:"mode,omitempty" jsonschema:"ask (a person), auto or full"`
+	Permission string `json:"permission,omitempty" jsonschema:"e.g. contacts"`
+	Rule       string `json:"rule,omitempty" jsonschema:"deny, ask, agent or allow"`
+	Clear      string `json:"clear,omitempty" jsonschema:"mode or a permission"`
+}
+
 type mediaIn struct {
 	Targeted
 	Path string `json:"path" jsonschema:"local path (PNG/JPEG/GIF/WebP/HEIC/MP4/MOV)"`
@@ -83,6 +93,39 @@ func addDeviceTools(s *mcp.Server, c *Client) {
 			b, _, err := c.do(ctx, http.MethodPut, "/api/settings", q, "application/json", bytes.NewReader(body))
 			return b, err
 		}))
+	})
+
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "prompt_policy",
+		Description: "Read who answers permission prompts, or make one change (mode, permission+rule, or clear). Can only tighten: loosening is 403, for a person to do. No claim.",
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in promptPolicyIn) (*mcp.CallToolResult, any, error) {
+		// An empty field is a mistake, such as an unset shell variable. Taken
+		// as left out, an empty target would change the policy for all devices.
+		var given map[string]any
+		if len(req.Params.Arguments) > 0 {
+			if err := json.Unmarshal(req.Params.Arguments, &given); err != nil {
+				return errResult(err), nil, nil
+			}
+		}
+		for name, v := range given {
+			if v == "" {
+				return errResult(fmt.Errorf("%s is empty; leave it out or give it a value", name)), nil, nil
+			}
+		}
+		q := url.Values{}
+		if in.Target != "" {
+			q.Set("target", in.Target)
+		}
+		update := httpapi.PromptPolicyUpdate{Mode: in.Mode, Permission: in.Permission, Rule: in.Rule, Clear: in.Clear}
+		if update == (httpapi.PromptPolicyUpdate{}) {
+			return jsonResult(c.getJSON(ctx, "/api/prompts/policy", q))
+		}
+		body, err := json.Marshal(update)
+		if err != nil {
+			return errResult(err), nil, nil
+		}
+		b, _, err := c.do(ctx, http.MethodPut, "/api/prompts/policy", q, "application/json", bytes.NewReader(body))
+		return jsonResult(b, err)
 	})
 
 	mcp.AddTool(s, &mcp.Tool{

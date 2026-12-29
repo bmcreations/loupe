@@ -51,7 +51,7 @@ Any other MCP client takes the same command, `~/.local/bin/loupe mcp`, with
 `profile` and `limitations` come through, and so does a `glos:` row's
 `limitations`; see [agent-api.md](agent-api.md#glos-targets-aglose-apksim)), `ui`, `screenshot` (returns an image, not JSON), `point`, `tap`,
 `long_press`, `swipe`, `scroll`, `type_text`, `key`, `button`, `launch`, `terminate`,
-`app_pid`, `open_url`, `answer_prompt`, `sequence`,
+`app_pid`, `open_url`, `answer_prompt`, `prompt_policy`, `sequence`,
 `logcat`, `crashes`, `crash`, `install`, `uninstall`, `camera`, `pull`, `list_files`, `drop`, `push`, `boot`, `boot_status`,
 `preview_start`, `preview`, `preview_status`,
 `shutdown`, `clipboard`, `settings`, `presets`, `add_media`, `camera_sources`,
@@ -99,6 +99,25 @@ rule first. Otherwise pass the id as `prompt` and a choice as `choice`, then ret
 blocked call. When another prompt follows, the answer ends with it, as
 `next prompt ...`. The rules are in
 [agent-api.md](agent-api.md#permission-prompts).
+
+`prompt_policy` reads or changes who answers those prompts. With no fields it
+returns the policy for all devices; with `target`, the mode and rules in
+effect on that device. A call makes one change:
+
+| Fields | Change |
+|---|---|
+| `mode` | `ask` makes a person answer unless a rule applies. `auto`, the default, and `full` let the agent answer on simulators and emulators. |
+| `permission` and `rule` | `deny`, `ask`, `agent` or `allow` for one permission, such as `contacts`. |
+| `clear` | Removes the rule for a permission, or the `mode` set at that scope. |
+
+Leaving out `target` means all devices, even under `loupe mcp -target`. A
+call can only tighten the policy. A looser change fails with
+`promptPolicyLoosening` and the path of `prompt-policy.json`, which a person
+edits on the Mac that owns the device. On a physical
+Android phone only a rule set with that phone's `target` applies. Without one a
+person answers, in every mode
+([Permission prompt policy](agent-api.md#permission-prompt-policy)).
+The tool claims nothing.
 
 `list_extensions` returns `GET /api/extensions` as the server sends it: each
 registered extension's `name`, `label` and `path`, and `page` when it has
@@ -248,7 +267,7 @@ the server it exposes changes:
 - **Tools.** A view share lists `targets`, `ui` and `screenshot`. A control
   share adds `point`, `tap`, `long_press`, `swipe`, `scroll`, `type_text`,
   `key`, `button`, `sequence`, `claim` and `release`. Every other tool is
-  removed, including `launch`, `terminate`, `open_url`, `answer_prompt`, installs, files,
+  removed, including `launch`, `terminate`, `open_url`, `answer_prompt`, `prompt_policy`, installs, files,
   settings, recording, extensions and `share`. The server also refuses those
   input actions if sent by hand.
 - **Target.** The share's target is the default for every call, and a call

@@ -49,6 +49,7 @@ var cliCommands = []cliCommand{
 	{"app-pid", "app_pid", []string{"target", "package"}},
 	{"open", "open_url", []string{"target", "url"}},
 	{"answer", "answer_prompt", []string{"target", "prompt", "choice"}},
+	{"prompt-policy", "prompt_policy", []string{"target?"}},
 	{"sequence", "sequence", []string{"target", "steps"}},
 	{"logcat", "logcat", []string{"target"}},
 	{"crashes", "crashes", []string{"target"}},
