@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -34,7 +35,7 @@ type PromptInfo struct {
 	// deny, allowOnce and so on. A button loupe has no name for goes by its
 	// label.
 	Choices []string `json:"choices"`
-	// AnsweredBy is who may answer. It is always agent.
+	// AnsweredBy is who may answer. It is agent, rule or person.
 	AnsweredBy string `json:"answeredBy"`
 }
 
@@ -46,9 +47,13 @@ func promptInfo(p *target.Prompt) *PromptInfo {
 	if p == nil {
 		return nil
 	}
+	who := p.AnsweredBy
+	if who == "" { // An older peer leaves it out.
+		who = PromptAnsweredByAgent
+	}
 	return &PromptInfo{
 		ID: p.ID, App: p.App, Permission: p.Permission, Message: p.Message,
-		Choices: p.ChoiceNames(), AnsweredBy: PromptAnsweredByAgent,
+		Choices: p.ChoiceNames(), AnsweredBy: who,
 	}
 }
 
@@ -67,13 +72,15 @@ const (
 	// promptAnsweredHold is how long after an answer the same prompt still on
 	// screen may be the one on its way out.
 	promptAnsweredHold = 2 * time.Second
+	maxRuleAnswers     = 4
 	promptPollEvery    = 100 * time.Millisecond
 )
 
 // promptLeaveWait is how long input waits for an answered prompt to finish
 // leaving, and promptAnswerWait how long an answer waits to see that it took.
 // promptBetweenWait is the part of either spent on a screen that shows neither
-// a prompt nor an app, which some system sheets never stop doing. Variables so tests need not wait them out.
+// a prompt nor an app, which some system sheets never stop doing. Variables so
+// tests need not wait them out.
 var (
 	promptLeaveWait  = 1500 * time.Millisecond
 	promptAnswerWait = 3 * time.Second
@@ -88,6 +95,9 @@ type promptBook struct {
 	mu    sync.Mutex
 	up    map[string]promptState
 	turns map[string]chan struct{}
+	// Keep the last chain of rule answers so a named tap waiting its
+	// turn gets promptGone even when another prompt is already up.
+	ruleAnswers map[string][]string
 }
 
 type promptState struct {
@@ -153,6 +163,22 @@ func (b *promptBook) answered(targetID, id string, now time.Time) {
 	}
 }
 
+func (b *promptBook) answeredByRule(targetID, id string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.ruleAnswers == nil {
+		b.ruleAnswers = map[string][]string{}
+	}
+	ids := append(b.ruleAnswers[targetID], id)
+	b.ruleAnswers[targetID] = ids[max(0, len(ids)-maxRuleAnswers):]
+}
+
+func (b *promptBook) wasRuleAnswer(targetID, id string) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return slices.Contains(b.ruleAnswers[targetID], id)
+}
+
 // leaving reports whether the prompt last seen on targetID was answered so
 // recently that it may only be animating out.
 func (b *promptBook) leaving(targetID string, now time.Time) bool {
@@ -178,12 +204,23 @@ func (s *Server) promptIn(ctx context.Context, t target.Target, ui *target.UI) *
 		return ui.Prompt
 	}
 	pr, ok := t.(target.Prompter)
-	if !ok {
+	if !ok || !virtualPromptTarget(t) {
 		return nil
 	}
 	p := pr.PromptIn(ctx, ui)
-	s.prompts.see(t.ID(), p)
+	s.recordPrompt(t.ID(), p)
 	return p
+}
+
+func virtualPromptTarget(t target.Target) bool {
+	return t.Kind() == target.KindSimulator || t.Kind() == target.KindEmulator
+}
+
+func (s *Server) recordPrompt(id string, p *target.Prompt) {
+	s.prompts.see(id, p)
+	if p != nil {
+		p.AnsweredBy, p.RuleChoice = s.readPromptPolicy().decision(id, p)
+	}
 }
 
 // lookForPrompt reads t's screen for a prompt and gives it its ID.
@@ -192,7 +229,7 @@ func (s *Server) lookForPrompt(ctx context.Context, t target.Target, pr target.P
 	if err != nil {
 		return nil, err
 	}
-	s.prompts.see(t.ID(), p)
+	s.recordPrompt(t.ID(), p)
 	return p, nil
 }
 
@@ -204,34 +241,30 @@ var promptGated = map[string]bool{
 	"text": true, "key": true, "button": true, "drop": true,
 }
 
-// promptGate reports whether an agent's input may go to t, which it may not
-// while a permission prompt covers the app. A tap whose match or expect names
-// one of the prompt's buttons is an answer and goes through, where a bare
-// point was planned on the screen underneath. matched is the node req.Match
-// found, and foundOn the ID of the prompt that was up in the tree the match or
-// expect was found in, empty for none: a tap planned on one prompt, or on the
-// app, never lands on another prompt. A person is never refused. When
-// it refuses, it has written the response and traced it. The caller calls done
-// once the input is out: until then nobody else answers a prompt on t. A peer
-// target's owner runs this itself, on the forwarded call.
+// promptGate checks agent input on the owning Mac. Only an agent-owned
+// prompt lets a named tap through. foundOn identifies the prompt in the
+// tree where match or expect found the node, empty for the app. The caller
+// holds the turn until done for a named tap. A rule answers in that same
+// turn and never reuses a point found on the prompt.
 func (s *Server) promptGate(w http.ResponseWriter, r *http.Request, t target.Target, req InputRequest, c inputCaller, matched *target.Node, foundOn string) (done func(), ok bool) {
 	done = func() {}
 	pr, prompts := t.(target.Prompter)
-	if !prompts || c.viewer != 0 || c.person || !promptGated[req.Action] {
+	if !prompts || !virtualPromptTarget(t) || c.viewer != 0 || c.person || !promptGated[req.Action] {
 		return done, true
 	}
 	named := req.Action == "tap" && (req.Match != nil || req.Expect != nil)
-	if named {
-		// The wait has no limit of its own: whoever is answering has one.
-		release, err := s.prompts.turn(r.Context(), t.ID())
-		if err != nil {
-			return done, false // the caller hung up
+	// Hold the turn through a named tap. For other input the turn ends
+	// once any rule answers have settled.
+	release, err := s.prompts.turn(r.Context(), t.ID())
+	if err != nil {
+		return done, false
+	}
+	defer func() {
+		if !ok || !named {
+			release()
 		}
-		defer func() {
-			if !ok {
-				release()
-			}
-		}()
+	}()
+	if named {
 		done = release
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), promptCheckTimeout)
@@ -240,14 +273,21 @@ func (s *Server) promptGate(w http.ResponseWriter, r *http.Request, t target.Tar
 	if (p != nil || errors.Is(err, target.ErrScreenBetween)) && s.prompts.leaving(t.ID(), time.Now()) {
 		p, err = s.promptAfter(ctx, t, pr, p, promptLeaveWait)
 	}
-	if p == nil && foundOn != "" && (err == nil || errors.Is(err, target.ErrScreenBetween)) {
+	if foundOn != "" && (p == nil || p.ID != foundOn && s.prompts.wasRuleAnswer(t.ID(), foundOn)) {
 		s.refuseGone(w, r, t, req.Action, c, foundOn)
 		return done, false
 	}
 	if err != nil || p == nil {
 		return done, true
 	}
-	if named && p.ID == foundOn && namesChoice(p, req, matched) {
+	if p.AnsweredBy == "rule" {
+		if foundOn != "" && foundOn != p.ID {
+			s.refuseGone(w, r, t, req.Action, c, foundOn)
+			return done, false
+		}
+		return done, s.applyPromptRules(w, r, t, req.Action, c, p, foundOn)
+	}
+	if p.AnsweredBy == PromptAnsweredByAgent && named && p.ID == foundOn && namesChoice(p, req, matched) {
 		s.prompts.answered(t.ID(), p.ID, time.Now())
 		return done, true
 	}
@@ -322,7 +362,7 @@ func (s *Server) refuseGone(w http.ResponseWriter, r *http.Request, t target.Tar
 	s.trace.Record(rec)
 	s.noteRefusal(t.ID(), action, c, ErrCodePromptGone)
 	writeJSON(w, http.StatusConflict, ErrorResponse{
-		Error: fmt.Sprintf("the node was on prompt %s, which is gone; nothing was tapped", id), Code: ErrCodePromptGone,
+		Error: fmt.Sprintf("the node was on prompt %s, which is gone; the requested tap was not sent", id), Code: ErrCodePromptGone,
 	})
 }
 
@@ -337,7 +377,17 @@ func (s *Server) refuseForPrompt(w http.ResponseWriter, r *http.Request, t targe
 	c.annotate(rec)
 	s.trace.Record(rec)
 	s.noteRefusal(t.ID(), action, c, ErrCodePromptBlocked)
-	writePromptBlocked(w, p, describePrompt(p)+"; answer it first")
+	writePromptBlocked(w, p, promptInstruction(p))
+}
+
+func promptInstruction(p *target.Prompt) string {
+	switch p.AnsweredBy {
+	case "person":
+		return describePrompt(p) + ". A person has to answer. Please do other work and check back."
+	case "rule":
+		return describePrompt(p) + ". A rule must answer it."
+	}
+	return describePrompt(p) + "; answer it first"
 }
 
 func writePromptBlocked(w http.ResponseWriter, p *target.Prompt, msg string) {
@@ -355,22 +405,52 @@ func describePrompt(p *target.Prompt) string {
 	return fmt.Sprintf("%s is asking for %s", app, p.Permission)
 }
 
-// missedBehindPrompt answers a touch whose match or expect found nothing
-// because prompt p covers the app, and reports whether it did. A person's tap
-// keeps the plain miss. Whoever else holds the target comes first, as it does
-// for a tap that found its node.
-func (s *Server) missedBehindPrompt(w http.ResponseWriter, r *http.Request, t target.Target, action string, p *target.Prompt) bool {
+// A missed match or expect can be retried on a fresh tree once a rule
+// has cleared the screen. A nil body means that retry has already happened.
+func (s *Server) missedBehindPrompt(w http.ResponseWriter, r *http.Request, t target.Target, req InputRequest, body []byte, p *target.Prompt) (handled, retry bool) {
 	c := s.inputCaller(r, t.ID())
-	if p == nil || c.viewer != 0 || c.person {
-		return false
+	gone := req.Prompt != "" && s.prompts.wasRuleAnswer(t.ID(), req.Prompt)
+	if (p == nil && !gone) || c.viewer != 0 || c.person {
+		return false, false
 	}
-	if s.arbitrate(w, r, t.ID(), action, c) {
-		if pt, ok := t.(*target.PeerTarget); !ok || !s.ownerRefuses(w, r, pt, action, c) {
-			s.refuseForPrompt(w, r, t, action, c, p)
+	if !s.arbitrate(w, r, t.ID(), req.Action, c) {
+		return true, false
+	}
+	defer s.agentFailed(t.ID(), req.Action, c)
+	if gone {
+		s.refuseGone(w, r, t, req.Action, c, req.Prompt)
+		return true, false
+	}
+	pt, peer := t.(*target.PeerTarget)
+	if p.AnsweredBy == "rule" && body != nil && req.Prompt == "" {
+		if peer {
+			// Only the owner can answer and resolve the original selector.
+			ctx, cancel := context.WithTimeout(target.WithPeerAs(r.Context(), s.peerInputAs(pt, c)), agentTimeout)
+			defer cancel()
+			status, raw, retryAfter, err := pt.Forward(ctx, http.MethodPost, "/api/input", nil, body)
+			if err == nil && status != http.StatusOK {
+				err = &target.PeerError{Status: status, Body: raw, RetryAfter: retryAfter}
+			}
+			if err != nil {
+				if !writeOwnerError(w, err) {
+					writeJSON(w, http.StatusBadGateway, ErrorResponse{Error: err.Error()})
+				}
+			} else {
+				writeJSON(w, status, json.RawMessage(raw))
+			}
+			return true, false
 		}
-		s.agentFailed(t.ID(), action, c)
+		release, err := s.prompts.turn(r.Context(), t.ID())
+		if err != nil {
+			return true, false
+		}
+		defer release()
+		return true, s.applyPromptRules(w, r, t, req.Action, c, p, "")
 	}
-	return true
+	if !peer || !s.ownerRefuses(w, r, pt, req.Action, c) {
+		s.refuseForPrompt(w, r, t, req.Action, c, p)
+	}
+	return true, false
 }
 
 // ownerRefuses reports whether a peer target's owner refuses c for a reason
@@ -404,7 +484,7 @@ func canAnswer(t target.Target) bool {
 	}
 	_, prompts := t.(target.Prompter)
 	_, acts := t.(target.Actuator)
-	return prompts && acts && t.Kind() != target.KindDevice
+	return prompts && acts && virtualPromptTarget(t)
 }
 
 // answerError is an answer that did not settle the prompt it named.
@@ -425,59 +505,157 @@ type promptAnswer struct {
 	next *PromptInfo
 }
 
-// answerPrompt taps the button named choice on prompt id. It reads the screen
-// again first and touches nothing when the prompt is not the one named, then
-// waits for it to go. Answers on one target take turns, so a second one finds
-// what the first left.
-func (s *Server) answerPrompt(ctx context.Context, t target.Target, id, choice string) (promptAnswer, error) {
+func blockedAnswer(p *target.Prompt, msg string) *answerError {
+	return &answerError{http.StatusConflict, ErrorResponse{Error: msg, Code: ErrCodePromptBlocked, Prompt: promptInfo(p)}}
+}
+
+// applyPromptRules runs with the turn held. A tap found on the prompt
+// belongs to that prompt alone, even if its button also exists underneath.
+func (s *Server) applyPromptRules(w http.ResponseWriter, r *http.Request, t target.Target, action string, c inputCaller, p *target.Prompt, foundOn string) bool {
+	ctx, cancel := context.WithTimeout(r.Context(), agentTimeout)
+	defer cancel()
+	out, err := s.answerPrompt(ctx, t, InputRequest{Action: action, Prompt: foundOn}, c, p)
+	if out.tapped {
+		s.inputs.touch(t.ID(), time.Now())
+	}
+	if err != nil {
+		var ae *answerError
+		if errors.As(err, &ae) && ae.resp.Prompt != nil {
+			writeJSON(w, ae.status, ae.resp)
+		} else {
+			writePromptBlocked(w, p, err.Error())
+		}
+		return false
+	}
+	if foundOn != "" {
+		s.refuseGone(w, r, t, action, c, foundOn)
+		return false
+	}
+	// A person may have taken over while the prompts closed.
+	return s.arbitrate(w, r, t.ID(), action, c)
+}
+
+// answerPrompt takes a turn for an explicit answer. For an automatic
+// answer the caller already holds it and passes the prompt it saw. Each
+// tap needs a fresh read with the same ID and a still applicable choice.
+func (s *Server) answerPrompt(ctx context.Context, t target.Target, req InputRequest, c inputCaller, seen *target.Prompt) (promptAnswer, error) {
 	var out promptAnswer
 	pr, act := t.(target.Prompter), t.(target.Actuator)
-	done, err := s.prompts.turn(ctx, t.ID())
+	id := req.Prompt
+	explicit := seen == nil
+	if explicit {
+		release, err := s.prompts.turn(ctx, t.ID())
+		if err != nil {
+			return out, err
+		}
+		defer release()
+	} else {
+		id = seen.ID
+	}
+	viewer := c.viewer != 0
+	for range maxRuleAnswers {
+		p, err := s.lookForPrompt(ctx, t, pr)
+		if p != nil && s.prompts.leaving(t.ID(), time.Now()) {
+			p, err = s.promptAfter(ctx, t, pr, p, promptLeaveWait)
+		}
+		if seen != nil && (err != nil || p == nil) {
+			return out, blockedAnswer(seen, "could not confirm the rule still applies")
+		}
+		if err != nil && !errors.Is(err, target.ErrScreenBetween) {
+			return out, err
+		}
+		if p == nil {
+			return out, &answerError{http.StatusConflict, ErrorResponse{
+				Error: fmt.Sprintf("prompt %s is gone; no permission prompt is up", id), Code: ErrCodePromptGone,
+			}}
+		}
+		if p.ID != id {
+			return out, blockedAnswer(p, fmt.Sprintf("prompt %s is gone; %s", id, promptInstruction(p)))
+		}
+		choice := req.Choice
+		switch {
+		case viewer:
+			// A viewer can choose any offered button, just as with a tap.
+		case p.AnsweredBy == "person":
+			return out, blockedAnswer(p, promptInstruction(p))
+		case seen != nil:
+			if p.AnsweredBy != "rule" || p.RuleChoice != seen.RuleChoice {
+				return out, blockedAnswer(p, promptInstruction(p))
+			}
+			choice = p.RuleChoice
+		case p.AnsweredBy == "rule" && choice != p.RuleChoice && choice != "deny":
+			msg := "the rule permits only deny"
+			if p.RuleChoice != "deny" {
+				msg = "the rule permits only " + p.RuleChoice + " or deny"
+			}
+			return out, blockedAnswer(p, msg)
+		}
+		ch := p.Choice(choice)
+		if ch == nil {
+			msg := fmt.Sprintf("prompt %s has no choice %q; it offers %s", id, choice, strings.Join(p.ChoiceNames(), ", "))
+			if p.AnsweredBy == "rule" {
+				return out, blockedAnswer(p, msg)
+			}
+			return out, &answerError{http.StatusBadRequest, ErrorResponse{Error: msg}}
+		}
+		s.prompts.answered(t.ID(), id, time.Now())
+		err = act.Tap(ctx, ch.Center[0], ch.Center[1])
+		if seen != nil {
+			s.traceRuleAnswer(t.ID(), c, p, choice, err)
+		}
+		if err != nil {
+			if p.AnsweredBy == "rule" {
+				return out, blockedAnswer(p, err.Error())
+			}
+			return out, err
+		}
+		out.tapped = true
+		if seen == nil {
+			out.at = &ch.Center
+		} else {
+			s.publishAgentEvent(ctx, t, InputRequest{Action: "tap", X: ch.Center[0], Y: ch.Center[1]}, c, nil, nil)
+		}
+		next, err := s.promptAfter(ctx, t, pr, p, promptAnswerWait)
+		if err != nil {
+			err = fmt.Errorf("tapped %q, but could not see whether the prompt closed: %w", ch.Label, err)
+			if p.AnsweredBy == "rule" {
+				return out, blockedAnswer(p, err.Error())
+			}
+			return out, err
+		}
+		if next != nil && next.ID == id {
+			return out, blockedAnswer(next, fmt.Sprintf("tapped %q, but the prompt is still up", ch.Label))
+		}
+		if seen != nil {
+			s.prompts.answeredByRule(t.ID(), id)
+		}
+		if next == nil || (!explicit && req.Prompt != "") {
+			return out, nil
+		}
+		if viewer || next.AnsweredBy != "rule" {
+			if !explicit {
+				return out, blockedAnswer(next, promptInstruction(next))
+			}
+			out.next = promptInfo(next)
+			return out, nil
+		}
+		seen, id = next, next.ID
+	}
+	return out, blockedAnswer(seen, "four prompts answered; another permission prompt is up")
+}
+
+// traceRuleAnswer records an answer a rule gave. The input that set it off has
+// a record of its own.
+func (s *Server) traceRuleAnswer(targetID string, c inputCaller, p *target.Prompt, choice string, err error) {
+	rec := map[string]any{
+		"kind": "agent", "target": targetID, "action": "answer", "answeredBy": "rule",
+		"prompt": p.ID, "permission": p.Permission, "choice": choice,
+	}
+	c.annotate(rec)
 	if err != nil {
-		return out, err
+		rec["err"] = err.Error()
 	}
-	defer done()
-	p, err := s.lookForPrompt(ctx, t, pr)
-	if p != nil && s.prompts.leaving(t.ID(), time.Now()) {
-		p, err = s.promptAfter(ctx, t, pr, p, promptLeaveWait)
-	}
-	if err != nil && !errors.Is(err, target.ErrScreenBetween) {
-		return out, err
-	}
-	if p == nil {
-		return out, &answerError{http.StatusConflict, ErrorResponse{
-			Error: fmt.Sprintf("prompt %s is gone; no permission prompt is up", id), Code: ErrCodePromptGone,
-		}}
-	}
-	if p.ID != id {
-		return out, &answerError{http.StatusConflict, ErrorResponse{
-			Error: fmt.Sprintf("prompt %s is gone; now %s", id, describePrompt(p)),
-			Code:  ErrCodePromptBlocked, Prompt: promptInfo(p),
-		}}
-	}
-	ch := p.Choice(choice)
-	if ch == nil {
-		return out, &answerError{http.StatusBadRequest, ErrorResponse{
-			Error: fmt.Sprintf("prompt %s has no choice %q; it offers %s", id, choice, strings.Join(p.ChoiceNames(), ", ")),
-		}}
-	}
-	s.prompts.answered(t.ID(), id, time.Now())
-	if err := act.Tap(ctx, ch.Center[0], ch.Center[1]); err != nil {
-		return out, err
-	}
-	out.tapped, out.at = true, &ch.Center
-	next, err := s.promptAfter(ctx, t, pr, p, promptAnswerWait)
-	switch {
-	case err != nil:
-		return out, fmt.Errorf("tapped %q, but could not see whether the prompt closed: %w", ch.Label, err)
-	case next != nil && next.ID == id:
-		return out, &answerError{http.StatusConflict, ErrorResponse{
-			Error: fmt.Sprintf("tapped %q, but the prompt is still up", ch.Label),
-			Code:  ErrCodePromptBlocked, Prompt: promptInfo(next),
-		}}
-	}
-	out.next = promptInfo(next)
-	return out, nil
+	s.trace.Record(rec)
 }
 
 // forwardAnswer has a peer target's owner answer its prompt.

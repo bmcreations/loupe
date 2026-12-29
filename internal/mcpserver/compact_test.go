@@ -403,3 +403,12 @@ func TestMCPMetadataTokenBudget(t *testing.T) {
 		t.Errorf("MCP metadata = %d tokens, want <= 8250", total)
 	}
 }
+
+func TestCompactPromptPolicy(t *testing.T) {
+	for _, who := range []string{"person", "rule"} {
+		got := compactScreen([]byte(`{"width":100,"height":200,"nodes":[{"class":"Button"}],"prompt":{"id":"p_1","permission":"contacts","answeredBy":"` + who + `","choices":["deny"]}}`))
+		if !strings.Contains(got, "answeredBy="+who) {
+			t.Errorf("missing %s in %s", who, got)
+		}
+	}
+}

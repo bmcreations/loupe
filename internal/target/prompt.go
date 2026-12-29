@@ -13,6 +13,9 @@ type Prompt struct {
 	// ID names this appearance of the prompt. The HTTP server that owns the
 	// target assigns it; a target leaves it empty.
 	ID string
+	// The owner sets AnsweredBy and, for a rule, the choice to recheck
+	// before tapping. A peer carries only AnsweredBy.
+	AnsweredBy, RuleChoice string
 	// App is the asking app: its package on Android, and on iOS its name as
 	// the prompt shows it, the only name the prompt carries.
 	App string

@@ -219,6 +219,9 @@
     "GET /api/preview 200": {
       "$ref": "#/$defs/httpapi.PreviewStatus"
     },
+    "GET /api/prompts/policy": {
+      "$ref": "#/$defs/httpapi.PromptPolicy"
+    },
     "GET /api/record": {
       "items": {
         "$ref": "#/$defs/record.Meta"
@@ -750,6 +753,12 @@
     },
     "PUT /api/presets request": {
       "$ref": "#/$defs/httpapi.Preset"
+    },
+    "PUT /api/prompts/policy": {
+      "$ref": "#/$defs/httpapi.PromptPolicy"
+    },
+    "PUT /api/prompts/policy request": {
+      "$ref": "#/$defs/httpapi.PromptPolicyUpdate"
     },
     "PUT /api/settings 200": {
       "$ref": "#/$defs/httpapi.SettingsResponse"
@@ -7022,6 +7031,63 @@
         "choices",
         "answeredBy"
       ],
+      "type": "object"
+    },
+    "httpapi.PromptPolicy": {
+      "properties": {
+        "error": {
+          "type": "string"
+        },
+        "mode": {
+          "type": "string"
+        },
+        "rules": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "targets": {
+          "additionalProperties": {
+            "$ref": "#/$defs/httpapi.PromptSettings"
+          },
+          "type": "object"
+        }
+      },
+      "required": [
+        "mode"
+      ],
+      "type": "object"
+    },
+    "httpapi.PromptPolicyUpdate": {
+      "properties": {
+        "clear": {
+          "type": "string"
+        },
+        "mode": {
+          "type": "string"
+        },
+        "permission": {
+          "type": "string"
+        },
+        "rule": {
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "httpapi.PromptSettings": {
+      "properties": {
+        "mode": {
+          "type": "string"
+        },
+        "rules": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        }
+      },
       "type": "object"
     },
     "httpapi.PushResponse": {

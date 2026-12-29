@@ -93,7 +93,9 @@ the prompt blocks fails with `promptBlocked` and the same line:
 prompt p_1a2b3c4d contacts for com.example.app: allow | deny
 ```
 
-Pass the id as `prompt` and one of the choices as `choice`, then retry the
+If the line includes `answeredBy=person`, do other work and check back.
+With `answeredBy=rule`, send the intended app input and loupe applies the
+rule first. Otherwise pass the id as `prompt` and a choice as `choice`, then retry the
 blocked call. When another prompt follows, the answer ends with it, as
 `next prompt ...`. The rules are in
 [agent-api.md](agent-api.md#permission-prompts).

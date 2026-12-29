@@ -40,6 +40,7 @@ Common refusals on routes that change a device:
 | Route | Purpose |
 |---|---|
 | `GET /api/ui` | View hierarchy |
+| `GET`, `PUT /api/prompts/policy` | [Who answers permission prompts](#permission-prompt-policy) |
 | `GET /api/screenshot` | One PNG |
 | `POST /api/input` | Tap, swipe, text, keys, buttons, launch, open URL, wait |
 | `GET /api/app` | The foreground app, or a named app's process ID |
@@ -145,7 +146,7 @@ whatever the parameters:
 | `permission` | What is asked, by the same name on both platforms: `contacts`, `location`, `notifications`, `camera` and so on. `unknown` when loupe recognises the prompt but not the permission. |
 | `message` | The title as shown, in the device's language. |
 | `choices` | The buttons, in the order drawn. Their names don't depend on the language: `allow`, `deny`, `allowOnce`, `allowWhileUsing`, `allowAlways`, `allowLimited`, `continue` and a few more. A button loupe has no name for goes by its label. |
-| `answeredBy` | Always `agent`. |
+| `answeredBy` | `agent`, `person` or `rule`. [Permission prompts](#permission-prompts) describes what to do next. |
 
 Only simulators and emulators report `prompt`. A physical device's prompt
 still shows in the tree as ordinary nodes, without this field.
@@ -547,54 +548,113 @@ name the URL as `scheme://host/…`.
 
 #### Permission prompts
 
-A system permission prompt takes every touch until it is answered, so a tap
-meant for the app is lost or lands on the prompt. On a simulator or an
-emulator loupe looks for one before an agent's `tap`, `swipe`, `scroll`,
-`pinch`, `longPress`, `text`, `key`, `button` and `/api/drop`, and refuses with
-409 `promptBlocked` and the `prompt` object `/api/ui` returns. Nothing reaches
-the device. `launch`, `terminate`, `openURL` and `rotate` go through, since
-they work under a prompt. A person's input is never refused.
+On a simulator or emulator, check `prompt.answeredBy` before acting.
+`GET /api/ui` reports the prompt without pressing a button. Loupe checks
+again before an agent's `tap`, `swipe`, `scroll`, `pinch`, `longPress`, `text`,
+`key`, `button` or `/api/drop`. Hands off, another agent's claim and the human
+hold still take precedence. A person can answer in the viewer or on the device.
 
-`{"action":"answer","prompt":"p_1a2b3c4d","choice":"deny"}` taps that choice
-and waits up to 3 seconds for the prompt to close and the app to be readable
-again, so a `match` sent next finds the app. The response has `prompt`
-when a different one came up in its place, as when an app asks for two
-permissions in a row. The event log shows the answer as the tap it made.
+| `answeredBy` | What the agent can do |
+|---|---|
+| `agent` | Send `answer` or tap a button by `match` or `expect`. Other input gets 409 `promptBlocked` with the prompt. |
+| `person` | Do other work and check back. Even `answer` and taps that name a button get 409 `promptBlocked`. Loupe never answers on a timeout. |
+| `rule` | Send the intended app input. Loupe answers first and checks the screen again. An explicit `answer` can choose only the rule's choice or `deny`. |
+
+For example, send `{"action":"answer","prompt":"p_1a2b3c4d","choice":"deny"}`
+to `POST /api/input?target=<id>`. Answers take turns on each target. Loupe
+reads the screen again, checks the ID, taps the named button and waits up to
+3 seconds for the prompt to close. A tap by `match` or `expect` alone returns
+as soon as the touch goes out. iOS can drop a touch during an animation, so
+use `answer` when you need to know whether the prompt closed.
+
+If another prompt follows, loupe checks its policy too. It answers up to
+four prompts in one pass, including the first. When the screen clears,
+ordinary input proceeds and a selector hidden behind the prompt gets a
+fresh lookup. If the next prompt needs an agent or a person, `answer`
+returns it in `prompt` and ordinary input gets 409 `promptBlocked`.
+
+A tap can include `prompt` alongside `match` or `expect` to name the prompt
+it was planned on. A rule that answers that prompt consumes the tap. The
+caller gets `promptGone` even if the app or the next prompt has an identical
+button. A bare `x`, `y` never counts as an answer.
 
 | Status | `code` | Meaning |
 |---|---|---|
-| 409 | `promptGone` | The prompt is gone and no other is up. Nothing was tapped. |
-| 409 | `promptBlocked` | A different prompt is up, and nothing was tapped; or the choice was tapped and the prompt stayed. `error` says which, and `prompt` is what is up now. |
-| 400 | | The prompt has no such choice. The error lists the ones it has. |
-| 501 | `notSupported` | A physical device, or a target whose prompts loupe can't read. |
+| 409 | `promptGone` | The named prompt is gone. Loupe did not send the requested tap. |
+| 409 | `promptBlocked` | A prompt blocks input, the answer is disallowed, a rule failed, or the limit was reached. Check `error` and `prompt` before retrying. |
+| 400 | | An agent answering its own prompt named a choice it does not offer. |
+| 501 | `notSupported` | Loupe cannot answer prompts on this target. |
 
-A `tap` with a `match` or an `expect` that names one of the prompt's buttons
-also goes through, as long as the prompt its node was found on is still the one
-up. When that prompt has gone the tap gets `promptGone`, and when another has
-come up, over the app or in place of the first, it gets `promptBlocked`. A bare
-`x`, `y` on a button is refused, because the point may have been read off the
-screen underneath. Such a tap can also carry `prompt`, the ID it is meant for,
-and is then refused unless that prompt is up. Answers on one target take turns.
+A `wait` that misses keeps `noMatch` and adds `prompt`. `launch`, `terminate`,
+`openURL` and `rotate` still work under a prompt.
 
-A `match` or `expect` that finds nothing while a prompt is up answers
-`promptBlocked` instead of `noMatch` or `expectMismatch`; a `wait` keeps its
-`noMatch` and adds `prompt`.
+The policy covers only recognised system permission prompts. Loupe leaves
+physical device input unchecked. It does not answer password, Apple Account
+or payment sheets, or alerts drawn by the app. If the initial screen check
+fails or exceeds 3 seconds, ordinary input can still go through. The second
+screen after `continue` on iOS contacts is missing from the accessibility
+tree. Loupe cannot report or guard it. Use a screenshot to check that screen.
 
-A `tap` on a button returns once the touch is sent and doesn't wait for the
-prompt to close. iOS can drop a touch that lands while the prompt is still
-animating in, so the tap says `ok` and the prompt stays up. `answer` checks.
+#### Permission prompt policy
 
-What this does not cover:
+`GET /api/prompts/policy` returns the defaults and target overrides on this
+Mac. Add `?target=<id>` to get just the effective `mode` and `rules` for that
+device. For a peer target the hub forwards reads and writes to the Mac
+that owns it. Only that Mac applies its policy. Older peers keep their
+existing prompt handling.
 
-- Alerts the app draws itself. They are part of the app, and input reaches them.
-- A look that fails or takes longer than 3 seconds. The input is sent as if no
-  prompt were up.
-- The screen after `continue` on the iOS contacts prompt, where the person
-  picks which contacts to share. It comes up about a second after the answer
-  returns and is not in the accessibility tree, so `/api/ui` shows neither it
-  nor a `prompt`, and input is not refused. Take a screenshot and tap by `x`,
-  `y`.
-- Prompts on physical devices.
+The file is `prompt-policy.json` beside `config.json`. A missing file means
+`auto` with no rules. Loupe reads hand edits on the next check. If the file
+is unreadable or invalid, every prompt needs a person. GET returns
+`"mode":"ask"` and an `error`. PUT returns 409 until you fix the file.
+
+This example asks a person about most permissions, denies contacts and
+grants location only on one emulator.
+
+```json
+{
+  "mode": "ask",
+  "rules": {"contacts": "deny"},
+  "targets": {"avd:Pixel_7": {"rules": {"location": "allow"}}}
+}
+```
+
+Loupe checks the device rule, the all-devices rule, the device mode and
+the all-devices mode, in that order. The first match wins. Mode `ask`
+requires a person. Both `auto` and `full` let the agent answer on simulators
+and emulators. They differ only on physical devices, whose prompts loupe
+doesn't read yet: `auto` will ask a person there, so going from `auto` to
+`full` counts as loosening. An `unknown` permission always follows the mode.
+
+Rules are `ask`, `agent`, `deny` or `allow`. A deny rule needs a `deny` button.
+Allow tries `allowOnce`, then `allowWhileUsing`, then `allow`. It never picks
+`allowAlways` or `continue`. If none of those three grants is offered, the
+mode decides.
+
+Rules accept `bluetooth`, `calendar`, `callLog`, `camera`, `contacts`,
+`criticalAlerts`, `faceID`, `focusStatus`, `home`, `location`, `mediaLibrary`,
+`microphone`, `motion`, `nearbyDevices`, `nearbyInteraction`, `notifications`,
+`phone`, `photos`, `photosAdd`, `reminders`, `sensors`, `siri`, `sms`,
+`speechRecognition`, `storage` and `tracking`. Other iOS service names
+follow the mode.
+
+`PUT /api/prompts/policy` changes one default. Add `?target=<id>` to change
+one override. The response has the same shape as GET.
+
+| Body | Change |
+|---|---|
+| `{"mode":"ask"}` | Ask a person unless a rule applies. |
+| `{"permission":"contacts","rule":"deny"}` | Deny contacts. |
+| `{"clear":"contacts"}` | Remove the contacts rule at this scope. |
+| `{"clear":"mode"}` | Inherit the all-devices mode, or restore `auto` at the top level. |
+
+Any authorised caller outside a share can tighten the policy. Shares cannot
+read or change it. Loupe checks the effect of a change, including a clear,
+on every permission and target. From tightest to loosest the order is
+`deny`, `ask`, `agent`, `allow`. If any result becomes looser, the whole
+request gets 403 `promptPolicyLoosening`. The error gives the file path.
+Edit that file on the owning Mac to loosen the policy. The API cannot yet
+distinguish a paired phone from an agent.
 
 ### `POST /api/sequence?target=<id>`
 

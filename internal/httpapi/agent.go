@@ -683,7 +683,7 @@ func (s *Server) handleInput(w http.ResponseWriter, r *http.Request) {
 		req.Match.WaitMs = defaultWaitMs
 	}
 	if req.Match != nil {
-		n, on, ok := s.resolveMatch(w, r, t, *req.Match, req.Action)
+		n, on, ok := s.resolveMatch(w, r, t, req, body)
 		if !ok {
 			return
 		}
@@ -692,7 +692,7 @@ func (s *Server) handleInput(w http.ResponseWriter, r *http.Request) {
 		req.X, req.Y = n.Center[0], n.Center[1]
 	}
 	if req.Expect != nil {
-		on, ok := s.checkExpect(w, r, t, *req.Expect, req.X, req.Y)
+		on, ok := s.checkExpect(w, r, t, req, body)
 		if !ok {
 			return
 		}
@@ -1057,7 +1057,7 @@ func (s *Server) handleInput(w http.ResponseWriter, r *http.Request) {
 		if pt, isPeer := t.(*target.PeerTarget); isPeer {
 			answer, err = forwardAnswer(ctx, pt, body)
 		} else {
-			answer, err = s.answerPrompt(ctx, t, req.Prompt, req.Choice)
+			answer, err = s.answerPrompt(ctx, t, req, c, nil)
 		}
 		extra = map[string]any{"prompt": req.Prompt, "choice": req.Choice, "tapped": answer.tapped}
 	case "openURL":
@@ -1205,7 +1205,8 @@ const matchPollEvery = 50 * time.Millisecond
 // instead, so the step after it is held the same way.
 // foundOn is the ID of the permission prompt up in the dump a node to act on
 // was found in, empty for none.
-func (s *Server) resolveMatch(w http.ResponseWriter, r *http.Request, t target.Target, m target.Match, action string) (node *target.Node, foundOn string, ok bool) {
+func (s *Server) resolveMatch(w http.ResponseWriter, r *http.Request, t target.Target, req InputRequest, body []byte) (node *target.Node, foundOn string, ok bool) {
+	m, action := *req.Match, req.Action
 	acts := action != "wait"
 	if m.Empty() {
 		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: "match needs an id, text or desc"})
@@ -1233,7 +1234,7 @@ func (s *Server) resolveMatch(w http.ResponseWriter, r *http.Request, t target.T
 	polled := false
 	var settleBy, changed time.Time
 	var prevSig string
-	miss := func(ui *target.UI, err error, found []*target.Node) {
+	miss := func(ui *target.UI, err error, found []*target.Node) (retry bool) {
 		if r.Context().Err() != nil {
 			return // cut short, so not a miss
 		}
@@ -1242,10 +1243,13 @@ func (s *Server) resolveMatch(w http.ResponseWriter, r *http.Request, t target.T
 		status, code := http.StatusNotFound, ErrCodeNoMatch
 		if errors.Is(err, target.ErrAmbiguousMatch) {
 			status, code = http.StatusConflict, ErrCodeAmbiguous
-		} else if acts && s.missedBehindPrompt(w, r, t, action, p) {
-			return
+		} else if acts {
+			if handled, retry := s.missedBehindPrompt(w, r, t, req, body, p); handled {
+				return retry
+			}
 		}
 		writeJSON(w, status, ErrorResponse{Error: err.Error(), Code: code, Candidates: leaves(found), Prompt: promptInfo(p)})
+		return false
 	}
 	// Only a node about to be tapped needs to say which prompt it was on.
 	on := func(ui *target.UI) string {
@@ -1306,7 +1310,10 @@ func (s *Server) resolveMatch(w http.ResponseWriter, r *http.Request, t target.T
 			return nil, "", false
 		}
 		if last {
-			miss(ui, err, found)
+			if miss(ui, err, found) {
+				body = nil // A single retry, with a fresh tree after the rule.
+				continue
+			}
 			return nil, "", false
 		}
 		polled = true
@@ -1336,7 +1343,8 @@ func (s *Server) heldUnderTap(targetID string, n *target.Node) bool {
 // ErrCodePromptBlocked when a permission prompt covers the app, or
 // what /api/ui would answer for the dump. foundOn is as resolveMatch has it.
 // The screen can still change between this look and the tap.
-func (s *Server) checkExpect(w http.ResponseWriter, r *http.Request, t target.Target, m target.Match, x, y int) (foundOn string, ok bool) {
+func (s *Server) checkExpect(w http.ResponseWriter, r *http.Request, t target.Target, req InputRequest, body []byte) (foundOn string, ok bool) {
+	m, x, y := *req.Expect, req.X, req.Y
 	if m.Empty() {
 		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: "expect needs an id, text or desc"})
 		return "", false
@@ -1397,7 +1405,11 @@ func (s *Server) checkExpect(w http.ResponseWriter, r *http.Request, t target.Ta
 			if !now.Add(matchPollEvery).Before(deadline) {
 				err := fmt.Errorf("a tap at %d,%d reaches no node matching %s", x, y, m)
 				s.traceAgent(r, t.ID(), "expect", err)
-				if s.missedBehindPrompt(w, r, t, "tap", s.promptIn(ctx, t, ui)) {
+				if handled, retry := s.missedBehindPrompt(w, r, t, req, body, s.promptIn(ctx, t, ui)); handled {
+					if retry {
+						body = nil
+						continue
+					}
 					return "", false
 				}
 				resp := ErrorResponse{Error: err.Error(), Code: ErrCodeExpectMismatch}

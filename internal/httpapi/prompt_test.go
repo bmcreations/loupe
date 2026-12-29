@@ -123,6 +123,12 @@ func (f *fakePromptTarget) PromptIn(_ context.Context, ui *target.UI) *target.Pr
 	}
 	f.mu.Unlock()
 	p := &target.Prompt{App: app, Permission: "contacts", Message: c[0].Text}
+	switch p.Message {
+	case "Location?":
+		p.Permission = "location"
+	case "Unknown?":
+		p.Permission = target.PromptUnknown
+	}
 	p.AddChoice("allow", c[1])
 	p.AddChoice("deny", c[2])
 	return p
