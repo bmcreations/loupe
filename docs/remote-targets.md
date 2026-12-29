@@ -142,6 +142,7 @@ matching route. The response carries the hub's ID.
 | --- | --- |
 | stream (`/wt`, `/ws`) | yes, see Streams |
 | `GET /api/ui` | yes |
+| `/api/hardware` | yes, for a live viewer opened by a paired bearer session such as Handset, on updated Macs |
 | `POST /api/input` (taps, swipes, text, keys, buttons, URLs, launch, terminate) | yes; `with` launch extensions return 501 `notSupported` |
 | `GET /api/screenshot` | yes |
 | `GET /api/frame`, `/api/frame/asset` (device frames) | yes |
@@ -158,6 +159,20 @@ Every forwarded call carries `X-Loupe-Peer-Hop: 1`. A request with that header
 that resolves to a peer target is rejected with `508 Loop Detected`, and a peer
 owner ID containing `/` is rejected with `400`. A capability the owner lacks
 passes the owner's 501 through.
+
+For [Handset inputs](agent-api.md#get-apihardwaretargetid-and-post-apihardwaretargetid),
+pair the hub with the owner using a pairing code. The owner accepts
+`/api/hardware/relay` only from a paired peer with a live viewer. The hub
+maps the phone’s viewer to its own stream and identifies each sender
+separately, so two phones watching the same stream cannot both write to
+the same camera. The hub forwards H.264 packets and acknowledgements
+without re-encoding them.
+
+The Mac paired with Handset sends Live Activity updates. It keeps the APNs
+key and activity token. The owner reports pending state changes for the
+selected test app for up to 15 minutes. Revoking either pairing stops
+the watch. A simulated match applies only to a supported test app or
+simulator.
 
 ### Streams
 

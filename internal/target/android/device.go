@@ -17,11 +17,12 @@ import (
 // running emulator are the same thing at this layer: the emulator type in this
 // package exists only to boot one and then hand control here.
 type Device struct {
-	adb     ADB
-	info    DeviceInfo
-	jar     string
-	version string
-	kind    target.Kind
+	checkout target.CheckoutSession
+	adb      ADB
+	info     DeviceInfo
+	jar      string
+	version  string
+	kind     target.Kind
 
 	// describeCache holds the result of Describe, once it succeeds. See
 	// describe.go.

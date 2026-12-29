@@ -325,6 +325,91 @@ real APNs and answers 501. The route, its errors and the claim rules are in
   JSON object and encode it again: key order can change, and an integer above
   2^53 loses precision.
 
+### Confirm a simulator request from Handset
+
+Open the simulator in Handset and choose **Device Controls → Face ID**
+(or **Touch ID**). Enroll the simulator if needed. Save your work before
+choosing a test app. Loupe restarts it with the simulator input helper.
+
+Turn on **Prompt Automatically** for this session. When the selected app
+calls `LAContext.evaluatePolicy`, Handset asks you to confirm on your own
+device. The simulator accepts the result once, for up to 30 seconds, while
+the same request is pending. Leaving the device in Handset clears the opt-in.
+Use the manual controls for apps opened outside Loupe or for other prompts,
+such as a Keychain access that doesn't call this API.
+
+**Live Activity** adds a shortcut back to the session. To receive alerts
+while Handset is in the background, set up
+[APNs token authentication](https://developer.apple.com/documentation/usernotifications/establishing-a-token-based-connection-to-apns)
+for Handset on the Mac paired with your phone. When the device is on
+another Mac, only the hub needs the key. Use a key authorized for
+`dev.bmcreations.loupe.handset` in the environment of the installed app.
+Keep the key outside the checkout. In the user’s Application Support
+folder, save `loupe/handset-apns.json` with your Apple team ID, APNs
+key ID and absolute key path.
+
+```json
+{
+  "teamID": "<team ID>",
+  "keyID": "<key ID>",
+  "keyFile": "/path/to/key.p8",
+  "production": false
+}
+```
+
+Set both files to mode `600` and restart Loupe. Use `false` for development
+builds and `true` for production. The app needs the Push Notifications
+entitlement and an embedded Live Activity extension.
+
+Loupe watches the selected app for up to 15 minutes after Handset leaves
+the foreground. It sends a generic alert without the app name, device
+name or request ID. Tap the activity to reopen Handset. Handset checks
+for a current request before asking for a new biometric confirmation.
+
+### Test a simulated match on a physical iPhone
+
+The [RequestCheck fixture](../internal/target/ios/testdata/RequestCheck.swift)
+displays a test result on an unlocked iPhone. Build it as an iOS 17 or later
+development app with `DEBUG` enabled. Install it on the receiving phone.
+Pair Handset with the Mac that can launch it or with a hub paired to that Mac.
+
+1. In Handset, open the receiving iPhone and choose **Device Controls →
+   Camera & Face ID**. On a Touch ID device, choose **Camera & Touch ID**.
+2. Turn on **Face ID Test** or **Touch ID Test**, then choose RequestCheck’s
+   bundle ID under **Development Apps**. Loupe restarts the app. Camera
+   sharing can stay off.
+3. Turn on **Prompt Automatically** and close the controls. Tap **Request Now**
+   in RequestCheck and confirm on the phone running Handset. For a background
+   test, enable **Live Activity**, tap **Start 15-second test**, then go Home
+   on the Handset phone. Tap the alert to return and confirm.
+4. Look for **Test matched** in RequestCheck. Choose **End Test** in
+   Handset to reopen RequestCheck without the test session.
+
+RequestCheck creates a new request ID for each test and accepts a reply
+only for that launch and request. Canceling, leaving RequestCheck or waiting
+30 seconds ends the request. Loupe checks the receipt before reporting a
+match. An app that uses only the iOS authentication APIs needs a separate
+debug test path to exchange these events. The result has no effect on
+device unlock, Keychain access or system authentication.
+
+### Confirm a test order or sign-in
+
+Run `internal/target/ios/testdata/build-checkout.sh /tmp/requestcheck` and
+install the resulting `RequestCheck.app` on an iOS simulator. For a physical
+iPhone, set `PROFILE` and `IDENTITY` for development signing and pass
+`iphoneos` as the second argument.
+
+To test sign-in and checkout after a normal launch, turn on
+**Device Controls → Automatic Requests** in Handset. Open **Checkout Test**
+on the remote Home Screen. Tap **Sign In** to simulate a login or
+**Place Test Order** to review the $24 order.
+Handset remembers the setting for this Mac and device.
+
+For a manual test order on either target, open **Payments → Test with
+Face ID** in Handset, then tap **Request Confirmation** in RequestCheck.
+Review the $24 order in Handset and use Face ID to approve it, or choose
+**Decline** or **Cancel**. RequestCheck acknowledges the result without opening a wallet.
+
 ### Text size, appearance and the status bar
 
 `/api/settings` on a booted simulator has `contentSize` (the twelve text

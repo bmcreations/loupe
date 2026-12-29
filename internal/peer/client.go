@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"net/url"
 	"time"
+
+	"github.com/coder/websocket"
 )
 
 // Peer forwarding HTTP headers shared between hub and owner.
@@ -275,4 +277,23 @@ func (c *Client) TargetsWithID(ctx context.Context) ([]json.RawMessage, string, 
 		return nil, "", fmt.Errorf("peer's /api/targets is not a target list: %w", err)
 	}
 	return rows, rep.Header.Get(HeaderServerID), nil
+}
+
+// Camera opens the owner's hardware socket with exactly the same pin,
+// redirect policy and peer session as the initial still frame.
+func (c *Client) Camera(ctx context.Context, path string, header http.Header) (*websocket.Conn, error) {
+	h := header.Clone()
+	h.Set("Authorization", "Bearer "+c.srv.Token)
+	h.Set(HeaderPeerHop, "1")
+	ws, resp, err := websocket.Dial(ctx, c.srv.URL+path, &websocket.DialOptions{HTTPClient: c.long, HTTPHeader: h})
+	if err != nil {
+		if resp != nil {
+			return nil, &StatusError{Status: resp.StatusCode}
+		}
+		if errors.Is(err, ErrCertChanged) {
+			return nil, ErrCertChanged
+		}
+		return nil, ErrServerDown
+	}
+	return ws, nil
 }

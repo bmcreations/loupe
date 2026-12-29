@@ -471,15 +471,20 @@ func (s *Server) serveViewer(targetID string, sess *session.Session, conn Conn) 
 
 // serveViewerWith is serveViewer for a client that said what it decodes.
 func (s *Server) serveViewerWith(targetID string, sess *session.Session, conn Conn, opts session.ViewerOptions) {
-	s.serveViewerEnd(targetID, sess, conn, opts, nil)
+	s.serveViewerEnd(targetID, sess, conn, opts, nil, credential{})
 }
 
 // serveViewerEnd is serveViewerWith with a share's scope (share.go), nil for
 // an unscoped viewer. A scoped viewer ends when its share does, sends only
 // what its permission allows, and is sent no clipboard, gesture log or
 // overlay.
-func (s *Server) serveViewerEnd(targetID string, sess *session.Session, conn Conn, opts session.ViewerOptions, vs *viewerScope) {
+func (s *Server) serveViewerEnd(targetID string, sess *session.Session, conn Conn, opts session.ViewerOptions, vs *viewerScope, cred credential) {
 	viewerID, out := sess.AddViewerWith(opts)
+	if vs == nil && cred.session != nil {
+		key := hardwareViewer{sess, viewerID}
+		s.hardware.viewers.Store(key, cred.session.ID)
+		defer s.hardware.viewers.Delete(key)
+	}
 	// ended stays nil, and its select case idle, for an unscoped viewer.
 	var ended <-chan string
 	if vs != nil {

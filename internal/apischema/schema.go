@@ -141,6 +141,12 @@ var endpoints = []endpoint{
 	{"POST /api/media 200", dirResponse, httpapi.MediaResponse{}},
 	{"POST /api/drop 200", dirResponse, httpapi.DropResponse{}},
 	{"POST /api/push 200", dirResponse, httpapi.PushResponse{}},
+	{"GET /api/hardware", dirResponse, target.Hardware{}},
+	{"POST /api/hardware request", dirRequest, target.Sample{}},
+	{"POST /api/hardware 200", dirResponse, target.SampleReply{}},
+	{"GET /api/hardware/relay", dirResponse, target.Hardware{}},
+	{"POST /api/hardware/relay request", dirRequest, target.Sample{}},
+	{"POST /api/hardware/relay 200", dirResponse, target.SampleReply{}},
 	{"POST /api/camera request", dirRequest, httpapi.CameraHostRequest{}},
 	{"GET /api/camera/sources", dirResponse, httpapi.CameraSourcesResponse{}},
 	{"POST /api/camera 200", dirResponse, httpapi.CameraResponse{}},
@@ -854,6 +860,10 @@ func (g *generator) schemaFor(t reflect.Type) (map[string]any, error) {
 		return g.structRef(t)
 
 	case reflect.Slice:
+		// encoding/json sends hardware PCM as a base64 string.
+		if t == reflect.TypeFor[[]byte]() {
+			return map[string]any{"type": "string", "contentEncoding": "base64"}, nil
+		}
 		items, err := g.schemaFor(t.Elem())
 		if err != nil {
 			return nil, err

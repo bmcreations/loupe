@@ -234,6 +234,9 @@ type Device struct {
 	xcrunner string
 	runner   *xcRunner
 
+	phoneTest phoneTestSession
+	checkout  target.CheckoutSession
+
 	// cams is what loupe knows about each app it gave the camera shim, by
 	// bundle ID. Guarded by camMu.
 	camMu sync.Mutex

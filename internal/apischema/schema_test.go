@@ -121,6 +121,16 @@ func TestSchemaForAnyIsUnconstrained(t *testing.T) {
 	}
 }
 
+func TestSchemaForHardwarePCM(t *testing.T) {
+	got, err := newGen().schemaFor(reflect.TypeOf([]byte{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got["type"] != "string" || got["contentEncoding"] != "base64" {
+		t.Fatalf("hardware PCM schema = %#v, want base64 string", got)
+	}
+}
+
 func TestSchemaForSlice(t *testing.T) {
 	g := newGen()
 	got, err := g.schemaFor(reflect.TypeOf([]string{}))
