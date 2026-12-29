@@ -38,10 +38,15 @@ the server.
 
 ## What it does not do
 
-- **Scopes exist only for a share.** The master token and every ordinary
-  paired session can do everything, on every target. A session can be
-  revoked on its own, but while it is live it carries the master token's
-  full authority. The one scoped kind is a share ([Sharing one
+- **Scopes exist only for a share.** The master token and ordinary paired
+  sessions have access to every target. Some [hardware sharing](agent-api.md#get-apihardwaretargetid-and-post-apihardwaretargetid)
+  actions also require a paired bearer session that is not marked as an
+  agent's, including physical iPhone biometric tests, checkout confirmations
+  and background alerts. That keeps agents from using them by accident. It is
+  not a boundary against the master token, which can mint and redeem such a
+  pairing. None of these actions can answer a system Face ID, Touch ID or
+  fingerprint prompt on a physical device.
+  The one scoped kind is a share ([Sharing one
   device](#sharing-one-device)): one target, view or control, with a
   deadline. There is no scope for a subset of targets, for extensions, or
   for admin routes on an ordinary session.
@@ -148,6 +153,12 @@ screenshots, the agent's session and local paths stay on the Mac, but the
 report's text is the agent's, and it can name anything the agent saw. The
 relay files it as a public issue on `bmcreations/loupe`, so anyone can read it.
 
+With [Handset background alerts](ios.md#confirm-a-simulator-request-from-handset)
+enabled, the Mac paired with Handset sends the Live Activity token and
+whether a test request is pending to Apple’s push service. If another Mac
+hosts the device, that Mac receives the shared inputs and reports pending
+state to the paired Mac. The Live Activity token stays off the peer.
+
 ## Pairing and sessions
 
 A paired device holds a session instead of the master token, so one device
@@ -218,7 +229,7 @@ reads it:
 loupe pair -label "phone"                 # prints the code and its expiry
 loupe pair -link -label "phone"           # also a link and a QR code, for an app not released yet
 loupe pair -can-pair -label "desktop"     # the paired device may pair others
-loupe pair -bearer -label "mcp on ci"     # mints and redeems; prints only the lsn_ token on stdout
+loupe pair -bearer -label "mcp on ci"     # mints and redeems for an agent; prints only the lsn_ token on stdout
 loupe sessions                            # table of sessions
 loupe sessions revoke <id>                # one, and its descendants
 loupe sessions revoke -all

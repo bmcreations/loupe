@@ -84,10 +84,12 @@ func (c EmulatorConfig) withDefaults() EmulatorConfig {
 // as one this server booted, and a port reused by a different AVD is not
 // mistaken for this one.
 type Emulator struct {
-	adb     ADB
-	cfg     EmulatorConfig
-	jar     string
-	version string
+	checkout target.CheckoutSession
+	audio    emulatorAudio
+	adb      ADB
+	cfg      EmulatorConfig
+	jar      string
+	version  string
 
 	// mu is the boot lifecycle. ensureBooted holds it for as long as a boot
 	// takes, which can be minutes, so nothing on the listing path takes it.
@@ -306,6 +308,9 @@ func (e *Emulator) ensureBooted(ctx context.Context) (*Device, error) {
 	snapshot, wipe := bootFrom(e.cfg.Dir, keepState)
 	window := e.cfg.Window != nil && e.cfg.Window()
 	args := emulatorArgs(e.cfg.AVD, port, e.cfg.GPU, snapshot, window, slim)
+	if os.Getenv("LOUPE_EMULATOR_AUDIO") == "1" {
+		args = audioBootArgs(args, port)
+	}
 	if wipe {
 		args = append(args, "-wipe-data")
 	}

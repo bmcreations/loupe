@@ -22,7 +22,11 @@ import (
 // See its header for what it fakes.
 //
 //go:embed loupecam/loupecam.m
-var loupecamSource []byte
+var cameraSource []byte
+
+//go:embed loupecam/hardware.m
+var hardwareSource []byte
+var loupecamSource = append(append([]byte(nil), cameraSource...), hardwareSource...)
 
 var (
 	loupecamMu    sync.Mutex
@@ -76,8 +80,8 @@ func loupecamBuild(ctx context.Context, sdk string) (string, error) {
 	args = append(args,
 		"-fno-objc-arc", "-fobjc-exceptions", "-O2",
 		"-framework", "Foundation", "-framework", "AVFoundation", "-framework", "CoreMedia",
-		"-framework", "CoreVideo", "-framework", "CoreImage", "-framework", "ImageIO",
-		"-framework", "QuartzCore", "-framework", "CoreGraphics",
+		"-framework", "VideoToolbox", "-framework", "CoreVideo", "-framework", "CoreImage", "-framework", "ImageIO",
+		"-framework", "LocalAuthentication", "-framework", "CoreMotion", "-framework", "UIKit", "-framework", "QuartzCore", "-framework", "CoreGraphics",
 		"-o", tmp, src)
 	if b, err := exec.CommandContext(ctx, "xcrun", args...).CombinedOutput(); err != nil {
 		os.Remove(tmp)

@@ -13,6 +13,8 @@ import (
 	"sync"
 	"time"
 	"unicode/utf8"
+
+	"github.com/coder/websocket"
 )
 
 // How the poller treats a peer that stops answering. They are vars so a test
@@ -614,4 +616,14 @@ func SetTimings(poll, stale, drop time.Duration) (restore func()) {
 	p, s, d := pollEvery, staleAfter, dropAfter
 	pollEvery, staleAfter, dropAfter = poll, stale, drop
 	return func() { pollEvery, staleAfter, dropAfter = p, s, d }
+}
+
+func (r *Registry) Camera(ctx context.Context, name, path string, h http.Header) (*websocket.Conn, error) {
+	r.mu.Lock()
+	p, ok := r.peers[name]
+	r.mu.Unlock()
+	if !ok {
+		return nil, ErrServerDown
+	}
+	return p.client.Camera(ctx, path, h)
 }

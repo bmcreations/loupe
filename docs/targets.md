@@ -45,7 +45,11 @@ started from Android Studio is the same target as one this server booted.
 - The emulator runs in its own session, so restarting the server leaves it
   running and the next process attaches by name. Only the picker's Shut Down or
   Delete stops one.
-- A booted AVD runs with its window hidden and no audio. `emulatorWindow`
+- A booted AVD defaults to a hidden window and no audio. To test two-way audio,
+  set `LOUPE_EMULATOR_AUDIO=1` in Loupe’s environment before the next AVD boot.
+  Loupe requests a token-authenticated SDK controller on the console port
+  plus 3000. Handset offers audio on macOS when the running emulator publishes
+  a matching local controller and bearer token. `emulatorWindow`
   (`-emulator-window`) shows the window from the next boot. An emulator started
   from Android Studio keeps its window.
 

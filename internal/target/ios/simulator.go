@@ -141,7 +141,9 @@ func allDigits(s string) bool {
 //
 // Input goes through a second simcap, in -input mode; see siminput.go.
 type Simulator struct {
-	simcap string
+	hardware testConnection
+	checkout target.CheckoutSession
+	simcap   string
 
 	inputOnce sync.Once
 	in        *simInput

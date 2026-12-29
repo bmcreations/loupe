@@ -58,9 +58,10 @@ var ErrShimNotLoaded = errors.New("the app launched without the camera shim: no 
 
 // phoneCam is what loupe knows about one app on a phone.
 type phoneCam struct {
-	home string // the data container's absolute path on the phone
-	libs string // the shim build whose copies are in the container
-	pid  int    // the process launched with the shim
+	stream *cameraStream
+	home   string // the data container's absolute path on the phone
+	libs   string // the shim build whose copies are in the container
+	pid    int    // the process launched with the shim
 	// team signed the app, from its install through loupe or a probe
 	// launch; "" until one says.
 	team string
@@ -482,6 +483,8 @@ func (d *Device) liveCams(ctx context.Context) ([]string, error) {
 		if c.pid > 0 && pids[c.pid] {
 			live = append(live, b)
 		} else {
+			c.stream.close()
+			c.stream = nil
 			c.pid = 0
 		}
 	}
@@ -518,10 +521,16 @@ func (d *Device) stagedCamera() string {
 }
 
 // SetCamera implements CameraFeeder. The image is staged on this Mac and
-// copied into each running app that has the shim, which sees it within a
-// quarter of a second; the next launch through loupe gives the shim to the
-// app it opens.
+// sent directly to a connected camera helper when possible. Older helpers
+// and disconnected phones still receive the file via devicectl.
 func (d *Device) SetCamera(ctx context.Context, png []byte) (target.CameraApplies, error) {
+	if d.streamCamera(ctx, png) {
+		path, err := target.CameraFile(d.cameraName())
+		if err != nil {
+			return "", err
+		}
+		return target.CameraLive, target.WriteCameraFile(path, png)
+	}
 	// Built and signed now, so a missing Xcode or identity fails here
 	// rather than at the launch.
 	if _, err := phoneShimsFor(ctx); err != nil {
@@ -546,6 +555,9 @@ func (d *Device) ClearCamera(ctx context.Context) (target.CameraApplies, error) 
 	}
 	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return "", err
+	}
+	if d.streamCamera(ctx, nil) {
+		return target.CameraLive, nil
 	}
 	empty, err := emptyFile()
 	if err != nil {

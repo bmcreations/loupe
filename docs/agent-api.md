@@ -53,6 +53,7 @@ Common refusals on routes that change a device:
 | `POST /api/install` | Install an APK, a split set or an App Bundle (`.aab`), or an iOS app |
 | `DELETE /api/install` | Uninstall an Android app |
 | `POST /api/media` | Add a photo or video to the device library |
+| `GET`, `POST /api/hardware` | Discover and share a live viewer’s hardware with a test device |
 | `POST`, `DELETE /api/camera` | Feed the back camera an image, or an AVD one of the Mac's cameras |
 | `GET /api/camera/sources` | The Mac cameras an AVD can use as its back camera |
 | `DELETE /api/camera/feed` | Blank Handset Camera's live feed and keep it as the AVD's camera |
@@ -1073,6 +1074,112 @@ The MCP tool is `add_media`, which takes a path on the machine running it.
 
 Dropping a file on the viewer page routes it by type (`web/drop.js`). A picture
 goes into a simulator text field through `/api/drop`, not here.
+
+### `GET /api/hardware?target=<id>` and `POST /api/hardware?target=<id>`
+
+Use the bearer session that opened the device in Handset. A paired session
+can only send input as a viewer it opened. Another session’s viewer gets
+403 on POST and 409 on the camera WebSocket. Shares cannot use this route. GET lists the selected device’s inputs. Omitted fields
+are unavailable.
+A simulator can return `apps` (installed user bundle IDs), `app` (the active
+test app), `camera`, `location`, `biometric`, `motion`, `microphone` and
+`audio`. A target without an adapter returns 501. Cloud targets do not
+forward hardware.
+
+For a peer target, send the live session’s `X-Loupe-Viewer` on GET, POST
+and the camera WebSocket upgrade. Use the same Handset pairing that opened
+the viewer. The hub checks the viewer and forwards the request through its
+own paired connection to the owner. Both Macs must support the relay.
+See [Working on a peer target](remote-targets.md#working-on-a-peer-target).
+
+A physical iPhone returns `camera: "development"`. Its `apps` list contains
+developer bundle IDs with accessible data containers, excluding test runners.
+The signing team is checked at launch. Once a JPEG has been accepted, send
+`launch` to `/api/input` with the selected bundle ID as `package` and
+`with: []`. This can restart the app. Keep sending frames during launch so
+the camera lease stays active. The next frame reports `applies: "live"`
+while a camera-enabled app is running on the phone.
+
+If a JPEG reply includes `cameraGeneration`, send subsequent JPEGs with
+`X-Loupe-Camera-Frame: <generation>:<sequence>`. Start at 1 and increase
+the sequence for each frame. If the reply also sets `cameraAVC` to true,
+Handset can upgrade a GET on the same URL to a WebSocket. Send the viewer
+header and `X-Loupe-Camera-Generation` with that generation. Omit `Origin`.
+Wait for the binary `avc1` greeting before sending video.
+
+Each binary message is a 13-byte header followed by one `LAV1` access unit
+of at most 512 KiB. Bytes 0 to 7 hold the big-endian frame sequence, which
+must increase. Bytes 8 to 12 carry Handset’s timing code, which Loupe
+ignores. Every access unit must be an IDR frame. The reply is the 8-byte
+sequence. With `X-Loupe-Camera-Preview: 1` on the upgrade, the reply can add
+the normalized edges of the picture on screen, as four big-endian uint16
+values.
+
+POST requires `X-Loupe-Viewer` from the live session. For the camera, send
+`image/jpeg` with a raw JPEG up to 2 MiB and 1920 pixels on each side.
+For other inputs, send `application/json` with `action` and the fields
+below. The JSON body can be up to 16 KiB.
+
+| Action | Payload |
+|---|---|
+| `location` | `values` holds latitude and longitude in degrees |
+| `motion` | `values` holds x, y and z acceleration in m/s² |
+| `microphone` | `pcm` holds up to 8192 bytes of base64-encoded signed little-endian 16 kHz mono PCM16 |
+| `audio` | The reply’s `pcm` contains the next playback block in the same format |
+| `match`, `nomatch` | Simulate a biometric prompt result. Android uses fingerprints 1 and 2147483647 |
+| `enroll`, `unenroll` | Change simulated biometric enrollment on an iOS simulator |
+| `launchTest`, `endTest` | Reopen the selected `app` with or without test support |
+| `biometricStatus` | Read the active test `app`’s pending `requestID`, if any |
+| `confirmBiometric` | Send a simulated result for the selected `app` and current `requestID` |
+| `watchBiometric` | Register an `activityToken` for the selected `app`. Omit the token to stop alerts |
+
+`biometryPush: true` means this server can send Live Activity updates for
+`watchBiometric`. It needs APNs credentials on the Mac paired with Handset.
+A watch lasts up to 15 minutes. It ends early if the pairing is revoked,
+another viewer takes control, the test app stops answering or APNs rejects
+the token. While a physical iPhone is still launching a test app, other test
+actions on it get 409.
+
+When `automaticRequests` is true, a paired Handset viewer can follow the
+RequestCheck checkout build after a normal launch. Set `automatic` to true
+on `biometricStatus`, `watchBiometric` and `confirmBiometric` for this mode.
+A pending request includes a `requestID` and a `requestKind`. For `login`,
+the only valid decision is `login`. For `checkout`, use `approve`, `decline`
+or `cancel`. Loupe checks the pairing, process, launch, request kind and
+deadline before writing a reply, then checks the app’s receipt.
+
+When `checkoutConfirmation` is true, Handset can use `launchTest` with
+`dev.bmcreations.loupe.requestcheck.checkout` on iOS or Android. This
+requires a paired Handset viewer and the debug checkout fixture. Read its
+current `requestID` with `biometricStatus`. Only this app accepts a
+`decision` on `confirmBiometric` and requires one of `approve`, `decline`
+or `cancel`. These results apply only to the sample order. They carry no
+payment credentials. The viewer can opt into `watchBiometric` for alerts.
+On a simulator or Android, `endTest` does not apply to this app. Launch it
+normally instead.
+
+A paired Handset session can see `debugBiometry` on a
+physical iPhone. The list of development apps describes container access.
+Only a cooperating debug app can acknowledge a test launch. The same pairing
+then sees `app` and `automaticBiometry`. A physical iPhone rejects `match`,
+`nomatch` and enrollment actions. No action answers a system biometric prompt
+on a physical device.
+
+“Paired” here means a bearer session from a pairing code that is not marked
+as an agent’s. The master token itself, share links and `loupe pair -bearer`
+tokens get 403 for a physical biometric test. A `-bearer` token minted by an
+older loupe carries no agent mark and still passes, so revoke it with
+`loupe sessions revoke <id>` and mint a new one. This is a guard against
+accidents, not a boundary: the master token can mint and redeem an unmarked
+pairing. On simulators and emulators, `match`, `nomatch` and enrollment need
+no pairing. See [RequestCheck](ios.md#test-a-simulated-match-on-a-physical-iphone).
+
+For simulator audio and motion, include the active `app` bundle ID. Prefix a
+continuous action with `stop.` to release it, including `stop.camera` for
+the JPEG feed. A second writer or detached viewer gets 409. Abandoned
+inputs expire after six seconds, or 30 seconds for location. The simulator
+clears its simulated location. Android keeps the last GPS fix. Camera
+sharing replaces the target’s staged image and clears it when sharing ends.
 
 ### `POST /api/camera?target=<id>`, `DELETE /api/camera?target=<id>`
 

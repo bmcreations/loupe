@@ -33,7 +33,8 @@ import (
 
 // Server wires the manager to HTTP routes and serves the browser client.
 type Server struct {
-	mgr *Manager
+	mgr      *Manager
+	hardware hardwareLeases
 	// inputs remembers when each target last took input, for the settle
 	// gate before a match tap (settle.go).
 	inputs lastInputs
@@ -344,6 +345,8 @@ var routes = []route{
 	{"/api/media", []string{http.MethodPost}, (*Server).handleMedia, ""},
 	{"/api/drop", []string{http.MethodPost}, (*Server).handleDrop, ""},
 	{"/api/push", []string{http.MethodPost}, (*Server).handlePush, ""},
+	{relayHardwarePath, []string{http.MethodGet, http.MethodPost}, (*Server).handleHardware, ""},
+	{"/api/hardware", []string{http.MethodGet, http.MethodPost}, (*Server).handleHardware, ""},
 	{"/api/camera", []string{http.MethodPost, http.MethodDelete}, (*Server).handleCamera, ""},
 	{"/api/camera/sources", []string{http.MethodGet}, (*Server).handleCameraSources, ""},
 	{"/api/camera/feed", []string{http.MethodDelete}, (*Server).handleCameraFeed, ""},

@@ -13,7 +13,7 @@
 //     outputs and running state itself, never reaching the real capture
 //     stack.
 //   - While a session runs, every AVCaptureVideoDataOutput's delegate gets the
-//     image 30 times a second, in the pixel format its videoSettings ask for,
+//     image at 30 Hz (60 Hz for live USB), in the requested pixel format,
 //     420v when they ask for none, as on a phone.
 //   - AVCaptureMetadataOutput offers QR, and reports what CIDetector finds in
 //     the image.
@@ -23,11 +23,13 @@
 // The file is polled four times a second, so replacing it changes what the
 // camera sees without relaunching. A missing file is a black frame.
 //
-// It is built by loupe with `xcrun clang`, without ARC: the stand-ins are
-// made with alloc and no init, because AVFoundation's initializers reach for
-// hardware, and they live as long as the process.
+// Built without ARC. The process-wide device, format and input skip
+// hardware initialization. Connections live only as long as their outputs
+// or delegates retain them and must support normal AVFoundation teardown.
 
 #import <AVFoundation/AVFoundation.h>
+#import <UIKit/UIKit.h>
+#import <stdatomic.h>
 #import <CoreImage/CoreImage.h>
 #import <ImageIO/ImageIO.h>
 #import <QuartzCore/QuartzCore.h>
@@ -65,6 +67,7 @@ static void LCSwapClass(Class c, SEL orig, SEL repl) { LCSwap(object_getClass(c)
 	NSMutableDictionary *buffers; // @(OSType) -> CVPixelBufferRef
 	NSArray *codes;               // LCCode
 	NSUInteger generation;
+	CFTimeInterval received; // monotonic USB arrival time, zero for staged images
 }
 - (CVPixelBufferRef)bufferForFormat:(OSType)format angle:(int)angle;
 @end
@@ -134,8 +137,8 @@ static CVPixelBufferRef LCCreateBGRA(CGImageRef image, int angle) {
 		// Core Graphics turns counterclockwise for a positive angle, y up.
 		CGContextTranslateCTM(ctx, w / 2.0, h / 2.0);
 		CGContextRotateCTM(ctx, -(angle - 90) * M_PI / 180);
-		CGFloat iw = CGImageGetWidth(image), ih = CGImageGetHeight(image);
-		CGContextDrawImage(ctx, CGRectMake(-iw / 2, -ih / 2, iw, ih), image);
+		// Only a video-data consumer needs the full advertised pixel dimensions.
+		CGContextDrawImage(ctx, CGRectMake(-kLCShort / 2, -kLCLong / 2, kLCShort, kLCLong), image);
 	}
 	CGContextRelease(ctx);
 	CGColorSpaceRelease(cs);
@@ -226,7 +229,9 @@ static NSArray *LCFindCodes(CGImageRef image, size_t w, size_t h) {
 	if (!image) {
 		return @[];
 	}
-	CIDetector *d = [CIDetector detectorOfType:CIDetectorTypeQRCode context:nil options:@{CIDetectorAccuracy : CIDetectorAccuracyHigh}];
+	// All detections run on the serial metadata queue.
+	static CIDetector *d;
+	if (!d) d = [[CIDetector detectorOfType:CIDetectorTypeQRCode context:nil options:@{CIDetectorAccuracy : CIDetectorAccuracyHigh}] retain];
 	NSArray *features = [d featuresInImage:[CIImage imageWithCGImage:image]];
 	NSMutableArray *out = [NSMutableArray array];
 	CGFloat W = (CGFloat)CGImageGetWidth(image), H = (CGFloat)CGImageGetHeight(image);
@@ -257,12 +262,19 @@ static NSArray *LCFindCodes(CGImageRef image, size_t w, size_t h) {
 	return out;
 }
 
+static CGImageRef LCLiveCanvas(CGImageRef decoded) {
+	// Preserve the sensor aspect ratio without enlarging small live
+	// frames to 1080p for every preview and metadata pass.
+	size_t units = MAX((CGImageGetWidth(decoded) + 8) / 9, (CGImageGetHeight(decoded) + 15) / 16);
+	units = MIN(kLCShort / 9, MAX(1, units));
+	return LCCanvas(decoded, 9 * units, 16 * units);
+}
+
 @implementation LCFrame
-- (instancetype)initWithPath:(NSString *)path generation:(NSUInteger)gen {
+- (instancetype)initWithSource:(CGImageSourceRef)src generation:(NSUInteger)gen {
 	if ((self = [super init])) {
 		buffers = [NSMutableDictionary new];
 		generation = gen;
-		CGImageSourceRef src = path ? CGImageSourceCreateWithURL((CFURLRef)[NSURL fileURLWithPath:path], NULL) : NULL;
 		if (src) {
 			// The thumbnail call applies EXIF orientation and caps the size at
 			// a 1080p camera's long edge; it does not scale a small image up.
@@ -272,14 +284,12 @@ static NSArray *LCFindCodes(CGImageRef image, size_t w, size_t h) {
 				(id)kCGImageSourceThumbnailMaxPixelSize : @1920,
 			};
 			CGImageRef decoded = CGImageSourceCreateThumbnailAtIndex(src, 0, (CFDictionaryRef)opts);
-			CFRelease(src);
 			if (decoded) {
-				image = LCCanvas(decoded, kLCShort, kLCLong);
+				image = LCLiveCanvas(decoded);
 				CGImageRelease(decoded);
 			}
 		}
 		width = kLCShort, height = kLCLong;
-		codes = [LCFindCodes(image, width, height) retain];
 	}
 	return self;
 }
@@ -325,12 +335,30 @@ static NSLock *gFrameLock;
 static struct timespec gFileTime;
 static off_t gFileSize = -1;
 static NSUInteger gGeneration;
+static dispatch_source_t gPumpTimer;
+static int gPumpFPS = 30; // pump queue only
+
+static void LCSetPumpRate(int fps) {
+	gPumpFPS = fps;
+	dispatch_source_set_timer(gPumpTimer, dispatch_time(DISPATCH_TIME_NOW, 0),
+	                          NSEC_PER_SEC / fps, NSEC_PER_MSEC / 2);
+}
 
 static LCFrame *LCCurrentFrame(void) {
 	[gFrameLock lock];
 	LCFrame *f = [[gFrame retain] autorelease];
 	[gFrameLock unlock];
 	return f;
+}
+
+// Both sources publish on the camera pump's serial queue.
+static void LCPublish(LCFrame *f) {
+	[gFrameLock lock];
+	LCFrame *old = gFrame;
+	gFrame = f;
+	[gFrameLock unlock];
+	[old release];
+	if (!f->received && gPumpFPS != 30) LCSetPumpRate(30);
 }
 
 // LCPoll reloads the frame when the file's size or mtime moved. It reports
@@ -345,14 +373,9 @@ static BOOL LCPoll(void) {
 		return NO;
 	}
 	gFileSize = size, gFileTime = mt;
-	LCFrame *f = [[LCFrame alloc] initWithPath:(exists ? path : nil) generation:++gGeneration];
-	[gFrameLock lock];
-	LCFrame *old = gFrame;
-	gFrame = f;
-	[gFrameLock unlock];
-	[old release];
-	LCLog(@"frame %lu: %@ %zux%zu, %lu QR", (unsigned long)f->generation, f->image ? path : @"(no image)", f->width, f->height,
-	      (unsigned long)f->codes.count);
+	CGImageSourceRef src = exists ? CGImageSourceCreateWithURL((CFURLRef)[NSURL fileURLWithPath:path], NULL) : NULL;
+	LCPublish([[LCFrame alloc] initWithSource:src generation:++gGeneration]);
+	if (src) CFRelease(src);
 	return YES;
 }
 
@@ -405,6 +428,11 @@ static BOOL LCPoll(void) {
 static LCDevice *gDevice;
 static LCFormat *gFormat;
 
+static CMTime LCCameraDuration(void) {
+	LCFrame *f = LCCurrentFrame();
+	return CMTimeMake(1, f && f->received && CACurrentMediaTime() - f->received < 0.25 ? 60 : 30);
+}
+
 @implementation LCDevice
 - (NSString *)uniqueID { return @"dev.bmcreations.loupe.camera.back"; }
 - (NSString *)modelID { return @"loupecam"; }
@@ -420,9 +448,9 @@ static LCFormat *gFormat;
 - (NSArray *)formats { return @[ gFormat ]; }
 - (AVCaptureDeviceFormat *)activeFormat { return gFormat; }
 - (void)setActiveFormat:(AVCaptureDeviceFormat *)f {}
-- (CMTime)activeVideoMinFrameDuration { return CMTIME_IS_VALID(minFrame) ? minFrame : CMTimeMake(1, 30); }
+- (CMTime)activeVideoMinFrameDuration { return CMTIME_IS_VALID(minFrame) ? minFrame : LCCameraDuration(); }
 - (void)setActiveVideoMinFrameDuration:(CMTime)t { minFrame = t; }
-- (CMTime)activeVideoMaxFrameDuration { return CMTIME_IS_VALID(maxFrame) ? maxFrame : CMTimeMake(1, 30); }
+- (CMTime)activeVideoMaxFrameDuration { return CMTIME_IS_VALID(maxFrame) ? maxFrame : LCCameraDuration(); }
 - (void)setActiveVideoMaxFrameDuration:(CMTime)t { maxFrame = t; }
 - (BOOL)lockForConfiguration:(NSError **)error { return YES; }
 - (void)unlockForConfiguration {}
@@ -594,7 +622,6 @@ static LCInput *gInput;
 
 @interface LCConnection : AVCaptureConnection {
 @public
-	AVCaptureOutput *lcOutput; // weak: the output holds the connection
 	CGFloat rotation; // clockwise degrees; 0 is the native landscape buffer
 	BOOL mirrored, autoMirror, enabled;
 }
@@ -607,7 +634,6 @@ static int LCAngle(LCConnection *c) {
 }
 
 @implementation LCConnection
-- (AVCaptureOutput *)output { return lcOutput; }
 - (AVMediaType)mediaType { return AVMediaTypeVideo; }
 - (NSArray *)inputPorts { return @[]; }
 - (BOOL)isEnabled { return enabled; }
@@ -685,8 +711,10 @@ static id LCDelegate(id output) {
 static LCConnection *LCConnectionFor(AVCaptureOutput *output) {
 	LCConnection *c = objc_getAssociatedObject(output, kLCConnection);
 	if (!c) {
-		c = [LCConnection alloc];
-		c->lcOutput = output;
+		// Even with no hardware ports, AVCaptureConnection's dealloc
+		// needs the state set up by init. It also holds the output weakly.
+		c = [[LCConnection alloc] initWithInputPorts:@[] output:output];
+		if (!c) return nil;
 		c->enabled = YES;
 		objc_setAssociatedObject(output, kLCConnection, c, OBJC_ASSOCIATION_RETAIN);
 		[c release];
@@ -703,7 +731,8 @@ static LCConnection *LCConnectionFor(AVCaptureOutput *output) {
 }
 - (NSArray *)lc_connections {
 	if ([self isKindOfClass:[AVCaptureVideoDataOutput class]] || [self isKindOfClass:[AVCaptureMetadataOutput class]]) {
-		return @[ LCConnectionFor(self) ];
+		LCConnection *c = LCConnectionFor(self);
+		return c ? @[ c ] : @[];
 	}
 	return [self lc_connections];
 }
@@ -908,7 +937,8 @@ static BOOL LCFaked(AVCaptureSession *s) {
 	@synchronized(self) {
 		for (AVCaptureOutput *o in LCState(self)->outputs) {
 			if ([o isKindOfClass:[AVCaptureVideoDataOutput class]] || [o isKindOfClass:[AVCaptureMetadataOutput class]]) {
-				[out addObject:LCConnectionFor(o)];
+				LCConnection *c = LCConnectionFor(o);
+				if (c) [out addObject:c];
 			}
 		}
 	}
@@ -965,7 +995,7 @@ static NSString *LCGravity(AVLayerVideoGravity g) {
 
 // LCRefreshLayer puts the frame in a sublayer of the preview layer, on top of
 // whatever AVFoundation draws there, for as long as its session runs.
-static void LCRefreshLayer(AVCaptureVideoPreviewLayer *layer) {
+static void LCRefreshLayer(AVCaptureVideoPreviewLayer *layer, LCFrame *f) {
 	CALayer *img = objc_getAssociatedObject(layer, kLCLayer);
 	if (!img) {
 		img = [CALayer layer];
@@ -982,7 +1012,6 @@ static void LCRefreshLayer(AVCaptureVideoPreviewLayer *layer) {
 	img.contentsGravity = LCGravity(layer.videoGravity);
 	AVCaptureSession *s = layer.session;
 	BOOL live = s && LCState(s)->running;
-	LCFrame *f = LCCurrentFrame();
 	img.contents = live && f ? (id)f->image : nil;
 	static CGColorRef black;
 	if (!black) {
@@ -993,22 +1022,108 @@ static void LCRefreshLayer(AVCaptureVideoPreviewLayer *layer) {
 	[CATransaction commit];
 }
 
-static void LCRefreshLayers(void) {
+static void LCPreviewFrame(LCFrame *f) {
 	for (AVCaptureVideoPreviewLayer *l in [gLayers allObjects]) {
-		LCRefreshLayer(l);
+		LCRefreshLayer(l, f);
 	}
 }
+
+static void LCRefreshLayers(void) {
+	LCPreviewFrame(LCCurrentFrame());
+}
+
+#if !TARGET_OS_SIMULATOR
+// Commit to the preview layer when a picture arrives. The display link
+// keeps ProMotion active and picks up the newest generation if the app's
+// main queue is busy. Its previous target time is not a presentation gate.
+// A single upright aspect-fill preview. An empty rectangle tells the
+// sender to show the original screen. The USB thread never waits on UIKit.
+static _Atomic(uint64_t) gPreviewBox;
+static uint64_t LCPreviewBox(void) {
+    AVCaptureVideoPreviewLayer *live = nil;
+    for (AVCaptureVideoPreviewLayer *layer in gLayers) {
+        if (!layer.superlayer || !layer.session || !LCState(layer.session)->running || layer.hidden) continue;
+        if (live) return 0;
+        live = layer;
+    }
+    if (!live || ![live.videoGravity isEqual:AVLayerVideoGravityResizeAspectFill]) return 0;
+    UIWindow *window = nil;
+    for (CALayer *p = live; p; p = p.superlayer) {
+        if (p.hidden || p.opacity < 0.999 || p.mask || !CATransform3DIsIdentity(p.transform) ||
+            !CATransform3DIsIdentity(p.sublayerTransform) || p.animationKeys.count) return 0;
+        if (p.masksToBounds && !CGRectContainsRect(CGRectInset(p.bounds, -0.5, -0.5),
+                                                  [live convertRect:live.bounds toLayer:p])) return 0;
+        if ([p.delegate isKindOfClass:UIWindow.class]) { window = (UIWindow *)p.delegate; break; }
+    }
+    if (!window.isKeyWindow || window.windowScene.activationState != UISceneActivationStateForegroundActive ||
+        window.windowScene.interfaceOrientation != UIInterfaceOrientationPortrait) return 0;
+    CGRect box = [live convertRect:live.bounds toLayer:window.layer];
+    UIScreen *screen = window.windowScene.screen;
+    box = [window convertRect:box toCoordinateSpace:screen.coordinateSpace];
+    CGRect bounds = screen.bounds;
+    if (CGRectIsEmpty(box) || !CGRectContainsRect(bounds, box)) return 0;
+    uint16_t edges[4] = {
+        htons(lround(65535 * CGRectGetMinX(box) / bounds.size.width)),
+        htons(lround(65535 * CGRectGetMinY(box) / bounds.size.height)),
+        htons(lround(65535 * CGRectGetMaxX(box) / bounds.size.width)),
+        htons(lround(65535 * CGRectGetMaxY(box) / bounds.size.height))
+    };
+    uint64_t result;
+    memcpy(&result, edges, sizeof(result));
+    return result;
+}
+
+static CADisplayLink *gDisplayLink;
+static NSUInteger gPresentedGeneration;
+
+static void LCPresentLatest(LCFrame *frame) {
+	if (frame->generation == gPresentedGeneration) return;
+	LCPreviewFrame(frame);
+	atomic_store(&gPreviewBox, LCPreviewBox());
+	gPresentedGeneration = frame->generation;
+}
+
+@implementation LCDevice (LoupePreview)
++ (void)lc_present:(CADisplayLink *)link {
+	LCFrame *current = LCCurrentFrame();
+	CFTimeInterval now = CACurrentMediaTime();
+	if (!current || !current->received || now - current->received > 0.25 || !gLayers.count) {
+		[link invalidate];
+		gDisplayLink = nil;
+		gPresentedGeneration = 0;
+		atomic_store(&gPreviewBox, 0);
+		LCRefreshLayers();
+		return;
+	}
+	LCPresentLatest(current);
+}
+@end
+
+static void LCQueuePreview(void) {
+	LCFrame *frame = LCCurrentFrame();
+	if (!frame || !frame->received || !gLayers.count) {
+		[LCDevice lc_present:gDisplayLink];
+		return;
+	}
+	if (!gDisplayLink) {
+		gDisplayLink = [CADisplayLink displayLinkWithTarget:[LCDevice class] selector:@selector(lc_present:)];
+		gDisplayLink.preferredFrameRateRange = CAFrameRateRangeMake(60, 120, 120);
+		[gDisplayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
+	}
+	LCPresentLatest(frame);
+}
+#endif
 
 @implementation AVCaptureVideoPreviewLayer (LoupeCam)
 - (void)lc_track {
 	if ([NSThread isMainThread]) {
 		[gLayers addObject:self];
-		LCRefreshLayer(self);
+		LCRefreshLayer(self, LCCurrentFrame());
 	} else {
 		[self retain];
 		dispatch_async(dispatch_get_main_queue(), ^{
 			[gLayers addObject:self];
-			LCRefreshLayer(self);
+			LCRefreshLayer(self, LCCurrentFrame());
 			[self release];
 		});
 	}
@@ -1064,6 +1179,7 @@ static void LCDeliver(AVCaptureVideoDataOutput *o, LCFrame *f, CMTime pts) {
 		return;
 	}
 	LCConnection *c = LCConnectionFor(o);
+	if (!c) return;
 	CVPixelBufferRef pb = [f bufferForFormat:LCFormatFor(o) angle:LCAngle(c)];
 	if (!pb) {
 		return;
@@ -1072,7 +1188,7 @@ static void LCDeliver(AVCaptureVideoDataOutput *o, LCFrame *f, CMTime pts) {
 	if (CMVideoFormatDescriptionCreateForImageBuffer(NULL, pb, &desc) != noErr) {
 		return;
 	}
-	CMSampleTimingInfo timing = {.duration = CMTimeMake(1, 30), .presentationTimeStamp = pts, .decodeTimeStamp = kCMTimeInvalid};
+	CMSampleTimingInfo timing = {.duration = CMTimeMake(1, gPumpFPS), .presentationTimeStamp = pts, .decodeTimeStamp = kCMTimeInvalid};
 	CMSampleBufferRef sb = NULL;
 	OSStatus err = CMSampleBufferCreateReadyWithImageBuffer(NULL, pb, desc, &timing, &sb);
 	CFRelease(desc);
@@ -1093,33 +1209,45 @@ static void LCDeliver(AVCaptureVideoDataOutput *o, LCFrame *f, CMTime pts) {
 	});
 }
 
-static void LCDeliverCodes(AVCaptureMetadataOutput *o, LCFrame *f) {
+static void LCDeliverCodes(AVCaptureSession *session, AVCaptureMetadataOutput *o, LCFrame *f) {
 	NSArray *types = objc_getAssociatedObject(o, kLCTypes);
-	if (![types containsObject:AVMetadataObjectTypeQRCode] || f->codes.count == 0) {
-		return;
-	}
+	if (![types containsObject:AVMetadataObjectTypeQRCode] || !f->image ||
+	    [objc_getAssociatedObject(o, kLCBusy) boolValue]) return;
 	id d = LCDelegate(o);
 	dispatch_queue_t q = objc_getAssociatedObject(o, kLCQueue);
-	if (!d || !q || ![d respondsToSelector:@selector(captureOutput:didOutputMetadataObjects:fromConnection:)]) {
-		return;
-	}
-	NSArray *codes = [f->codes retain];
+	if (!d || !q || ![d respondsToSelector:@selector(captureOutput:didOutputMetadataObjects:fromConnection:)]) return;
+
+	// Keep at most one scan per output. A slow detector or delegate must
+	// never hold the camera pump or build a backlog of old frames.
+	static dispatch_queue_t scans;
+	if (!scans) scans = dispatch_queue_create("dev.bmcreations.loupe.camera.qr", DISPATCH_QUEUE_SERIAL);
 	LCConnection *c = LCConnectionFor(o);
-	[d retain];
-	[o retain];
-	dispatch_async(q, ^{
+	if (!c) return;
+	objc_setAssociatedObject(o, kLCBusy, @YES, OBJC_ASSOCIATION_RETAIN);
+	dispatch_async(scans, ^{
 		@autoreleasepool {
-			[(id<AVCaptureMetadataOutputObjectsDelegate>)d captureOutput:o didOutputMetadataObjects:codes fromConnection:c];
+			if (!f->codes) f->codes = [LCFindCodes(f->image, f->width, f->height) retain];
+			if (!f->codes.count) {
+				objc_setAssociatedObject(o, kLCBusy, @NO, OBJC_ASSOCIATION_RETAIN);
+				return;
+			}
+			dispatch_async(q, ^{
+				@autoreleasepool {
+					LCFrame *current = LCCurrentFrame();
+					if (current && current->image && session.isRunning && LCDelegate(o) == d) {
+						[(id<AVCaptureMetadataOutputObjectsDelegate>)d captureOutput:o didOutputMetadataObjects:f->codes fromConnection:c];
+					}
+					objc_setAssociatedObject(o, kLCBusy, @NO, OBJC_ASSOCIATION_RETAIN);
+				}
+			});
 		}
-		[codes release];
-		[d release];
-		[o release];
 	});
 }
 
 static void LCTick(uint64_t n) {
 	@autoreleasepool {
-		if (n % 8 == 0 && LCPoll()) {
+		if (gPumpFPS == 60 && CACurrentMediaTime() - gFrame->received > 0.25) LCSetPumpRate(30);
+		if (n % (gPumpFPS == 60 ? 16 : 8) == 0 && LCPoll()) {
 			dispatch_async(dispatch_get_main_queue(), ^{
 				LCRefreshLayers();
 			});
@@ -1141,13 +1269,196 @@ static void LCTick(uint64_t n) {
 			for (AVCaptureOutput *o in outputs) {
 				if ([o isKindOfClass:[AVCaptureVideoDataOutput class]]) {
 					LCDeliver((AVCaptureVideoDataOutput *)o, f, pts);
-				} else if ([o isKindOfClass:[AVCaptureMetadataOutput class]] && n % 3 == 0) {
-					LCDeliverCodes((AVCaptureMetadataOutput *)o, f);
+				} else if ([o isKindOfClass:[AVCaptureMetadataOutput class]] && n % (gPumpFPS / 10) == 0) {
+					LCDeliverCodes(s, (AVCaptureMetadataOutput *)o, f);
 				}
 			}
 		}
 	}
 }
+
+#if !TARGET_OS_SIMULATOR
+// Only the paired Mac can read this launch's marker from the app container.
+// Listen on loopback, never a LAN interface. One acknowledged image at a time
+// bounds both memory and latency when the receiving app is busy.
+#import <arpa/inet.h>
+#import <netinet/tcp.h>
+#import <sys/socket.h>
+#import <unistd.h>
+
+#import <VideoToolbox/VideoToolbox.h>
+
+// Accessed only on the camera pump. Keep the decoder warm until the
+// connection closes, but rebuild it if the source changes format.
+static VTDecompressionSessionRef gDecoder;
+static CMVideoFormatDescriptionRef gDecoderFormat;
+
+static void LCResetDecoder(void) {
+    if (gDecoder) {
+        VTDecompressionSessionInvalidate(gDecoder);
+        CFRelease(gDecoder);
+        gDecoder = NULL;
+    }
+    if (gDecoderFormat) {
+        CFRelease(gDecoderFormat);
+        gDecoderFormat = NULL;
+    }
+}
+
+static CGImageRef LCDecodeAVC(NSData *data) {
+    const uint8_t *p = data.bytes;
+    if (data.length < 14 || data.length > (512U << 10)) return NULL;
+    size_t sizes[] = {((size_t)p[4] << 8) | p[5], ((size_t)p[6] << 8) | p[7]};
+    size_t offset = 8 + sizes[0] + sizes[1];
+    if (!sizes[0] || !sizes[1] || sizes[0] > 1024 || sizes[1] > 1024 || offset >= data.length) return NULL;
+    const uint8_t *sets[] = {p + 8, p + 8 + sizes[0]};
+    CMVideoFormatDescriptionRef fmt = NULL;
+    if (CMVideoFormatDescriptionCreateFromH264ParameterSets(NULL, 2, sets, sizes, 4, &fmt)) return NULL;
+    CMVideoDimensions dims = CMVideoFormatDescriptionGetDimensions(fmt);
+    if (dims.width < 1 || dims.height < 1 || dims.width > 1920 || dims.height > 1920) {
+        CFRelease(fmt);
+        return NULL;
+    }
+    if (!gDecoderFormat || !CMFormatDescriptionEqual(gDecoderFormat, fmt)) {
+        LCResetDecoder();
+        NSDictionary *attrs = @{(id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),
+                                (id)kCVPixelBufferIOSurfacePropertiesKey: @{}};
+        if (VTDecompressionSessionCreate(NULL, fmt, NULL, (CFDictionaryRef)attrs, NULL, &gDecoder)) {
+            CFRelease(fmt);
+            return NULL;
+        }
+        gDecoderFormat = fmt;
+        VTSessionSetProperty(gDecoder, kVTDecompressionPropertyKey_RealTime, kCFBooleanTrue);
+    } else {
+        CFRelease(fmt);
+    }
+    // No async or temporal flags. The output callback finishes before
+    // DecodeFrame returns, while the packet's bytes are still valid.
+    CMBlockBufferRef block = NULL;
+    size_t length = data.length - offset;
+    if (CMBlockBufferCreateWithMemoryBlock(NULL, (void *)(p + offset), length,
+            kCFAllocatorNull, NULL, 0, length, 0, &block)) return NULL;
+    CMSampleBufferRef sample = NULL;
+    OSStatus status = CMSampleBufferCreateReady(NULL, block, gDecoderFormat, 1, 0, NULL, 1, &length, &sample);
+    CFRelease(block);
+    if (status) return NULL;
+    __block CGImageRef image = NULL;
+    status = VTDecompressionSessionDecodeFrameWithOutputHandler(gDecoder, sample, 0, NULL,
+        ^(OSStatus err, VTDecodeInfoFlags flags, CVImageBufferRef pixels, CMTime pts, CMTime duration) {
+            if (!err && pixels) VTCreateCGImageFromCVPixelBuffer(pixels, NULL, &image);
+        });
+    CFRelease(sample);
+    if (status && image) { CGImageRelease(image); return NULL; }
+    return image;
+}
+
+static unsigned char gCameraTokens[32];
+
+static BOOL LCReadAll(int fd, void *p, size_t count) {
+    while (count) {
+        ssize_t n = read(fd, p, count);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return NO;
+        p = (char *)p + n;
+        count -= n;
+    }
+    return YES;
+}
+
+static void LCReceive(int fd, dispatch_queue_t pump) {
+    int yes = 1;
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, sizeof(yes));
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &yes, sizeof(yes));
+    struct timeval timeout = {1, 0};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+    unsigned char key[16];
+    if (write(fd, gCameraTokens, 16) != 16 || !LCReadAll(fd, key, sizeof(key)) ||
+        memcmp(key, gCameraTokens + 16, 16) != 0) return;
+    timeout.tv_sec = 8;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+    for (;;) {
+        @autoreleasepool {
+            uint32_t size;
+            if (!LCReadAll(fd, &size, sizeof(size))) return;
+            size = ntohl(size);
+            if (size > (32U << 20)) return;
+            NSMutableData *data = [NSMutableData dataWithLength:size];
+            if (size && !LCReadAll(fd, data.mutableBytes, size)) return;
+            __block BOOL published = NO;
+            dispatch_sync(pump, ^{
+                if (!size) {
+                    if (unlink(LCPath().fileSystemRepresentation) && errno != ENOENT) return;
+                    gFileSize = -1;
+                    gFileTime = (struct timespec){0, 0};
+                }
+                BOOL avc = size >= 4 && !memcmp(data.bytes, "LAV1", 4);
+                CGImageSourceRef src = size && !avc ? CGImageSourceCreateWithData((CFDataRef)data, NULL) : NULL;
+                LCFrame *next = [[LCFrame alloc] initWithSource:src generation:++gGeneration];
+                if (src) CFRelease(src);
+                if (avc) {
+                    CGImageRef decoded = LCDecodeAVC(data);
+                    if (decoded) {
+                        // The encoder rounds to even pixel dimensions. A
+                        // near-16:9 image needs no padding or bitmap redraw.
+                        // Preserve letterboxing for other camera formats.
+                        NSInteger w = CGImageGetWidth(decoded), h = CGImageGetHeight(decoded);
+                        if (labs(w * 16 - h * 9) <= 16) {
+                            next->image = decoded;
+                        } else {
+                            next->image = LCLiveCanvas(decoded);
+                            CGImageRelease(decoded);
+                        }
+                    }
+                }
+                if (size && !next->image) { [next release]; return; }
+                if (size) {
+                    next->received = CACurrentMediaTime();
+                    if (gPumpFPS != 60) LCSetPumpRate(60);
+                }
+                LCPublish(next);
+                dispatch_async(dispatch_get_main_queue(), ^{ LCQueuePreview(); });
+                published = YES;
+            });
+            if (!published) return;
+            uint64_t box = size && size >= 4 && !memcmp(data.bytes, "LAV1", 4) ? atomic_load(&gPreviewBox) : 0;
+            uint8_t ack[9] = {box ? 2 : 1};
+            memcpy(ack + 1, &box, sizeof(box));
+            size_t n = box ? sizeof(ack) : 1;
+            if (write(fd, ack, n) != n || !size) return;
+        }
+    }
+}
+
+static NSString *LCStreamMarker(dispatch_queue_t pump) {
+    int server = socket(AF_INET, SOCK_STREAM, 0);
+    if (server < 0) return nil;
+    struct sockaddr_in addr = {.sin_len = sizeof(addr), .sin_family = AF_INET,
+                               .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    socklen_t len = sizeof(addr);
+    if (bind(server, (struct sockaddr *)&addr, len) || listen(server, 1) ||
+        getsockname(server, (struct sockaddr *)&addr, &len)) {
+        close(server);
+        return nil;
+    }
+    arc4random_buf(gCameraTokens, sizeof(gCameraTokens));
+    NSMutableString *marker = [NSMutableString stringWithFormat:@"%d %u ", getpid(), ntohs(addr.sin_port)];
+    for (size_t i = 0; i < sizeof(gCameraTokens); i++) [marker appendFormat:@"%02x", gCameraTokens[i]];
+    [marker appendString:@" avc2"];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        for (;;) {
+            int fd = accept(server, NULL, NULL);
+            if (fd < 0 && errno == EINTR) continue;
+            if (fd < 0) break;
+            LCReceive(fd, pump);
+            dispatch_sync(pump, ^{ LCResetDecoder(); });
+            close(fd);
+        }
+        close(server);
+    });
+    return marker;
+}
+#endif
 
 #pragma mark - Install
 
@@ -1248,7 +1559,8 @@ __attribute__((constructor)) static void LCInstall(void) {
 
 		dispatch_queue_t q = dispatch_queue_create("dev.bmcreations.loupe.camera", DISPATCH_QUEUE_SERIAL);
 		dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, q);
-		dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 0), NSEC_PER_SEC / 30, NSEC_PER_MSEC);
+		gPumpTimer = timer;
+		LCSetPumpRate(30);
 		__block uint64_t n = 0;
 		dispatch_source_set_event_handler(timer, ^{
 			LCTick(n++);
@@ -1258,6 +1570,11 @@ __attribute__((constructor)) static void LCInstall(void) {
 		// Loupe reads this back to tell that the running app loaded the shim:
 		// dyld drops an insert it cannot load without a word.
 		NSString *marker = [LCPath() stringByAppendingString:@".loaded"];
-		[[NSString stringWithFormat:@"%d\n", getpid()] writeToFile:marker atomically:YES encoding:NSUTF8StringEncoding error:NULL];
+		NSString *info = nil;
+#if !TARGET_OS_SIMULATOR
+		info = LCStreamMarker(q);
+#endif
+		if (!info) info = [NSString stringWithFormat:@"%d\n", getpid()];
+		[info writeToFile:marker atomically:YES encoding:NSUTF8StringEncoding error:NULL];
 	}
 }

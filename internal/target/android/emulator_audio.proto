@@ -1,0 +1,16 @@
+syntax = "proto3";
+package loupe.android;
+option go_package = "github.com/bmcreations/loupe/internal/target/android";
+
+// Wire-compatible subset of the SDK's emulator_controller.proto, AudioFormat and AudioPacket.
+message EmulatorAudioFormat {
+  uint64 samplingRate = 1;
+  uint32 channels = 2;
+  uint32 format = 3;
+  uint32 mode = 4;
+}
+message EmulatorAudioPacket {
+  EmulatorAudioFormat format = 1;
+  uint64 timestamp = 2;
+  bytes audio = 3;
+}

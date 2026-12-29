@@ -56,6 +56,7 @@ type fakePhone struct {
 	// onHome runs at each DYLD_PRINT_ENV launch, which finds the container.
 	onHome func(f *fakePhone)
 	// failCopy is the output of a `copy to` that fails, by destination.
+	onCopy   func(dst string, data []byte)
 	failCopy map[string]string
 	copies   []string // destinations of the `copy to` calls that ran
 	// raceLaunch is how many of the next real launches fail as devicectl's
@@ -128,7 +129,10 @@ func (f *fakePhone) run(_ context.Context, env []string, args ...string) ([]byte
 		if err != nil {
 			return nil, err
 		}
-		f.files[flag(args, "--destination")] = b
+		f.files[dst] = b
+		if f.onCopy != nil {
+			f.onCopy(dst, b)
+		}
 	case "device copy from":
 		b, ok := f.files[flag(args, "--source")]
 		if !ok {

@@ -920,7 +920,7 @@ func (s *Server) acquireFor(ctx context.Context, cred credential, targetID strin
 func (s *Server) serveViewerFor(cred credential, targetID string, sess *session.Session, conn Conn, opts session.ViewerOptions) {
 	sc := cred.scope()
 	if sc == nil {
-		s.serveViewerWith(targetID, sess, conn, opts)
+		s.serveViewerEnd(targetID, sess, conn, opts, nil, cred)
 		return
 	}
 	// Proxied conns come from loopback; a share's viewer is remote whatever
@@ -936,7 +936,7 @@ func (s *Server) serveViewerFor(cred credential, targetID string, sess *session.
 	}
 	id := cred.session.ID
 	alive := func() bool { return s.pairing != nil && s.pairing.ScopedLive(id) }
-	s.serveViewerEnd(targetID, sess, conn, opts, &viewerScope{conn: hc, control: sc.Allows(pairing.PermControl), alive: alive})
+	s.serveViewerEnd(targetID, sess, conn, opts, &viewerScope{conn: hc, control: sc.Allows(pairing.PermControl), alive: alive}, cred)
 }
 
 // viewerScope is what serveViewerEnd needs to hold a scoped viewer.

@@ -196,7 +196,7 @@ func runPair(args []string) int {
 		return 1
 	}
 	var code httpapi.PairingResponse
-	if err := c.do(http.MethodPost, "/api/pairings", httpapi.PairingRequest{Target: targets, Label: *label, CanPair: *canPair}, &code); err != nil {
+	if err := c.do(http.MethodPost, "/api/pairings", httpapi.PairingRequest{Target: targets, Label: *label, CanPair: *canPair, Agent: *bearerF}, &code); err != nil {
 		fmt.Fprintln(os.Stderr, "loupe pair:", err)
 		return 1
 	}

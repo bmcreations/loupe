@@ -198,6 +198,12 @@
     "GET /api/handoff": {
       "$ref": "#/$defs/httpapi.HandoffResponse"
     },
+    "GET /api/hardware": {
+      "$ref": "#/$defs/target.Hardware"
+    },
+    "GET /api/hardware/relay": {
+      "$ref": "#/$defs/target.Hardware"
+    },
     "GET /api/lan": {
       "$ref": "#/$defs/httpapi.LANResponse"
     },
@@ -467,6 +473,18 @@
     },
     "POST /api/flags/end request": {
       "$ref": "#/$defs/httpapi.FlagEndRequest"
+    },
+    "POST /api/hardware 200": {
+      "$ref": "#/$defs/target.SampleReply"
+    },
+    "POST /api/hardware request": {
+      "$ref": "#/$defs/target.Sample"
+    },
+    "POST /api/hardware/relay 200": {
+      "$ref": "#/$defs/target.SampleReply"
+    },
+    "POST /api/hardware/relay request": {
+      "$ref": "#/$defs/target.Sample"
     },
     "POST /api/input 200": {
       "$ref": "#/$defs/httpapi.InputResponse"
@@ -9247,6 +9265,53 @@
       ],
       "type": "object"
     },
+    "target.Hardware": {
+      "properties": {
+        "app": {
+          "type": "string"
+        },
+        "apps": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "audio": {
+          "type": "boolean"
+        },
+        "automaticBiometry": {
+          "type": "boolean"
+        },
+        "automaticRequests": {
+          "type": "boolean"
+        },
+        "biometric": {
+          "type": "string"
+        },
+        "biometryPush": {
+          "type": "boolean"
+        },
+        "camera": {
+          "type": "string"
+        },
+        "checkoutConfirmation": {
+          "type": "boolean"
+        },
+        "debugBiometry": {
+          "type": "boolean"
+        },
+        "location": {
+          "type": "boolean"
+        },
+        "microphone": {
+          "type": "boolean"
+        },
+        "motion": {
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
     "target.HostCamera": {
       "properties": {
         "label": {
@@ -9451,6 +9516,66 @@
         "bounds",
         "center"
       ],
+      "type": "object"
+    },
+    "target.Sample": {
+      "properties": {
+        "action": {
+          "type": "string"
+        },
+        "activityToken": {
+          "type": "string"
+        },
+        "app": {
+          "type": "string"
+        },
+        "automatic": {
+          "type": "boolean"
+        },
+        "decision": {
+          "type": "string"
+        },
+        "pcm": {
+          "contentEncoding": "base64",
+          "type": "string"
+        },
+        "requestID": {
+          "type": "string"
+        },
+        "values": {
+          "items": {
+            "type": "number"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "action"
+      ],
+      "type": "object"
+    },
+    "target.SampleReply": {
+      "properties": {
+        "applies": {
+          "type": "string"
+        },
+        "cameraAVC": {
+          "type": "boolean"
+        },
+        "cameraGeneration": {
+          "type": "integer"
+        },
+        "pcm": {
+          "contentEncoding": "base64",
+          "type": "string"
+        },
+        "requestID": {
+          "type": "string"
+        },
+        "requestKind": {
+          "type": "string"
+        }
+      },
       "type": "object"
     },
     "target.Setting": {

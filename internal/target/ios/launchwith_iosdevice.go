@@ -351,22 +351,26 @@ func (d *Device) findAppURL(ctx context.Context, bundle string) (string, error) 
 // listedAppURL is bundle's URL from devicectl's app list with extra
 // flags, or "" when the list leaves it out.
 func (d *Device) listedAppURL(ctx context.Context, bundle string, extra ...string) (string, error) {
-	dir, err := os.MkdirTemp("", "loupe-phoneapp")
-	if err != nil {
-		return "", err
-	}
-	defer os.RemoveAll(dir)
-	path := filepath.Join(dir, "apps.json")
-	args := append([]string{"device", "info", "apps",
-		"--device", d.device(), "--bundle-id", bundle}, extra...)
-	if b, err := devicectl(ctx, nil, append(args, "-j", path)...); err != nil {
-		return "", fmt.Errorf("devicectl apps: %v: %s", err, strings.TrimSpace(string(b)))
-	}
-	raw, err := os.ReadFile(path)
+	raw, err := d.listedApps(ctx, append([]string{"--bundle-id", bundle}, extra...)...)
 	if err != nil {
 		return "", err
 	}
 	return parseAppURL(raw, bundle), nil
+}
+
+func (d *Device) listedApps(ctx context.Context, extra ...string) ([]byte, error) {
+	dir, err := os.MkdirTemp("", "loupe-phoneapp")
+	if err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(dir)
+	path := filepath.Join(dir, "apps.json")
+	args := append([]string{"device", "info", "apps",
+		"--device", d.device()}, extra...)
+	if b, err := devicectl(ctx, nil, append(args, "-j", path)...); err != nil {
+		return nil, fmt.Errorf("devicectl apps: %v: %s", err, strings.TrimSpace(string(b)))
+	}
+	return os.ReadFile(path)
 }
 
 // parseAppURL is bundle's URL in devicectl's app list JSON, with a
@@ -723,12 +727,15 @@ func (d *Device) appLaunch(ctx context.Context, bundle string, l phoneLaunch) (p
 	r.pid = launchPid(raw)
 
 	if l.camera != "" {
-		r.shim = d.markerHolds(ctx, bundle, phoneCameraMarker, r.pid)
+		pid, stream := cameraMarker(d.readMarker(ctx, bundle, phoneCameraMarker), r.pid)
+		r.shim = pid > 0
 		if r.shim {
 			c := d.cam(bundle)
 			d.camMu.Lock()
-			c.pid = r.pid
+			old := c.stream
+			c.pid, c.stream = pid, stream
 			d.camMu.Unlock()
+			old.close()
 		}
 	}
 	for i, e := range l.exts {
@@ -763,6 +770,11 @@ var markerRetry = time.Second
 // before the app's main, so it is there by the time devicectl answers; one
 // retry covers a slow start.
 func (d *Device) markerHolds(ctx context.Context, bundle, rel string, pid int) bool {
+	n, _ := strconv.Atoi(string(bytes.TrimSpace(d.readMarker(ctx, bundle, rel))))
+	return n > 0 && (pid == 0 || n == pid)
+}
+
+func (d *Device) readMarker(ctx context.Context, bundle, rel string) []byte {
 	var got []byte
 	for i := 0; i < 2; i++ {
 		got, _ = d.readFromApp(ctx, bundle, rel)
@@ -773,8 +785,7 @@ func (d *Device) markerHolds(ctx context.Context, bundle, rel string, pid int) b
 			time.Sleep(markerRetry)
 		}
 	}
-	n, _ := strconv.Atoi(string(bytes.TrimSpace(got)))
-	return n > 0 && (pid == 0 || n == pid)
+	return got
 }
 
 // resolveHome is env with "@home", as a whole value or its prefix before a
