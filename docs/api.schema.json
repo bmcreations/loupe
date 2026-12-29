@@ -7774,6 +7774,9 @@
         "canPair": {
           "type": "boolean"
         },
+        "codeId": {
+          "type": "string"
+        },
         "createdAt": {
           "format": "date-time",
           "type": "string"
