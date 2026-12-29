@@ -518,11 +518,27 @@ root-free path Device MCP uses is not a Wi-Fi bypass of the Mac's refusal;
 it is the same path moved onto a cable, where usbmuxd carries the lockdown
 service and CoreDeviceProxy answers. Without the cable we cannot run it.
 
-One Wi-Fi route stays untested: fresh RemotePairing over `_remotepairing._tcp`
-(bmc-iphone.local:49152), which shows a six-digit code on the phone and
-registers a new trusted host. It is a different mechanism from the pair-verify
-above and might complete where verify does not, but it writes a persisted
-trust record to the device, so it needs an explicit go-ahead before it runs.
+Tried again on 2026-12-28 (iOS 27.3) with the same probe against bmc-iphone,
+after phone-cli (lusor-ai/phone-cli, MIT) claimed iOS 27 control over USB or
+Wi-Fi with no Xcode. Its source builds on the same crate (idevice 0.1.69).
+The lockdown session and `StartService` for CoreDeviceProxy still succeeded,
+and the client sent the `CDTunnel` handshake as before. The difference is that
+the phone now closed the connection without a TLS `close_notify` instead of
+staying silent. Over Wi-Fi lockdown, the result is the same on 27.2 and 27.3.
+
+Fresh RemotePairing over `_remotepairing._tcp` was the one route left. On
+2026-12-28 bmc-iphone was not advertising it (port 49152 closed over IPv4,
+absent from the mDNS browse), so it ran against Brandon's iPhone (iOS 27.2.1,
+also on a cable) at its IPv6 address, since IPv4 was dropped at once. The
+phone answered `attemptPairVerify` and `verifyManualPairing`, and reported the
+expected error for an unknown host. The client then reconnected and sent
+`setupManualPairing`, the step that should show a six-digit code. The phone
+closed the socket straight away, with no code on screen, twice. No trust record
+was written. This used idevice's `remote_pairing` module from 27 October, and
+no one has run it against iOS 27.3 or with the phone off a cable, so the
+refusal could belong to that client or to the phone's state. What phone-cli
+does for Wi-Fi was not run; reading its source found no Wi-Fi route beyond the
+tunnel a caller supplies.
 
 No root was needed for anything tried, and nothing tried needed a root-only
 record: usbmuxd returned both phones' pair records to an ordinary user, and
