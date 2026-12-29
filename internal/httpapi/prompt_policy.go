@@ -12,6 +12,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/bmcreations/loupe/internal/target"
@@ -24,6 +25,9 @@ type PromptPolicy struct {
 	Rules   map[string]string         `json:"rules,omitempty"`
 	Targets map[string]PromptSettings `json:"targets,omitempty"`
 	Error   string                    `json:"error,omitempty"`
+	// Request is the last change the device's claim holder asked a person
+	// for. It is set only with ?target=, and ends with the claim.
+	Request *PolicyRequest `json:"request,omitempty"`
 }
 
 // PromptSettings overrides individual defaults for one local target.
@@ -38,7 +42,12 @@ type PromptPolicyUpdate struct {
 	Permission string `json:"permission,omitempty"`
 	Rule       string `json:"rule,omitempty"`
 	Clear      string `json:"clear,omitempty"`
+	// Reason is shown to the person when the change needs their say.
+	Reason string `json:"reason,omitempty"`
 }
+
+// policyReasonMax is the longest reason, in runes.
+const policyReasonMax = 200
 
 // Only the names mapped explicitly by the two detectors take rules.
 // Other iOS services and unknown follow the mode.
@@ -55,15 +64,16 @@ func validPermission(name string) bool {
 }
 
 // effective is the policy enforced on one device. The rules for all devices
-// stop at simulators and emulators, so a physical phone takes only its own,
-// and every mode asks a person there: full is to hand prompts to the agent
-// only until its claim is released, and nothing ends it then yet.
+// stop at simulators and emulators, so a physical phone takes only its own.
+// A person answers there in every mode but full, and full counts only when a
+// person set it for that phone.
 func (p PromptPolicy) effective(id string, physical bool) PromptPolicy {
+	own := p.Targets[id].Mode
 	if physical {
 		p.Rules = nil
 	}
 	p = p.merged(id)
-	if physical {
+	if physical && own != "full" {
 		p.Mode = "ask"
 	}
 	return p
@@ -120,15 +130,19 @@ func (p PromptPolicy) decision(id string, physical bool, prompt *target.Prompt) 
 }
 
 // views are the policies p can amount to for id. The file does not say
-// whether id is a physical device, so it counts as both. The last is a
-// physical device once full means something there: full is already looser
-// than auto, so that no agent can store it before then.
+// whether id is a physical device, so it counts as both. The third is a
+// physical device where a default of full counts too. It does not, but full
+// is then always looser than auto, so no agent can store it anywhere. The
+// last has the device's mode back at ask, so that no agent can leave a rule
+// behind under full that outlives it.
 func (p PromptPolicy) views(id string) []PromptPolicy {
 	later := p.effective(id, true)
 	if p.merged(id).Mode == "full" {
 		later.Mode = "full"
 	}
-	return []PromptPolicy{p.effective(id, false), p.effective(id, true), later}
+	asks := p.effective(id, true)
+	asks.Mode = "ask"
+	return []PromptPolicy{p.effective(id, false), p.effective(id, true), later, asks}
 }
 
 // loosens reports whether p is looser than old for any permission on any
@@ -142,16 +156,24 @@ func (p PromptPolicy) loosens(old PromptPolicy) bool {
 	for id := range p.Targets {
 		ids[id] = true
 	}
-	rank := []string{"deny", "ask", "agent", "allow"} // tightest first
 	for id := range ids {
 		before, after := old.views(id), p.views(id)
 		for i := range before {
-			for _, perm := range promptPermissions {
-				for _, grant := range []bool{true, false} {
-					if slices.Index(rank, after[i].outcome(perm, grant)) > slices.Index(rank, before[i].outcome(perm, grant)) {
-						return true
-					}
-				}
+			if after[i].looser(before[i]) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// looser compares two effective policies for one device.
+func (p PromptPolicy) looser(old PromptPolicy) bool {
+	rank := []string{"deny", "ask", "agent", "allow"} // tightest first
+	for _, perm := range promptPermissions {
+		for _, grant := range []bool{true, false} {
+			if slices.Index(rank, p.outcome(perm, grant)) > slices.Index(rank, old.outcome(perm, grant)) {
+				return true
 			}
 		}
 	}
@@ -259,13 +281,17 @@ func parsePolicy(raw []byte) (PromptPolicy, error) {
 
 func parsePolicyUpdate(raw []byte) (PromptPolicyUpdate, error) {
 	var u PromptPolicyUpdate
-	fields, err := policyObject(raw, "mode", "permission", "rule", "clear")
+	fields, err := policyObject(raw, "mode", "permission", "rule", "clear", "reason")
 	if err != nil {
 		return u, err
 	}
 	if err := json.Unmarshal(raw, &u); err != nil {
 		return u, err
 	}
+	if utf8.RuneCountInString(u.Reason) > policyReasonMax || strings.TrimSpace(u.Reason) != u.Reason || strings.ContainsFunc(u.Reason, func(c rune) bool { return !unicode.IsPrint(c) }) {
+		return u, fmt.Errorf("reason must be one line of at most %d characters", policyReasonMax)
+	}
+	delete(fields, "reason")
 	if len(fields) == 1 && (validMode(u.Mode) || u.Clear == "mode" || validPermission(u.Clear)) ||
 		len(fields) == 2 && validPermission(u.Permission) && validRule(u.Rule) {
 		return u, nil
@@ -332,6 +358,58 @@ func (s *Server) readPromptPolicy() PromptPolicy {
 	return PromptPolicy{Mode: "ask", Error: fmt.Sprintf("%s: %v", s.promptPolicyPath, err)}
 }
 
+// policyFor is the policy in force on one device: the file's, with what a
+// person granted the claim holder laid over it. A file that cannot be read
+// leaves ask, whatever was granted.
+func (s *Server) policyFor(id string) PromptPolicy {
+	p := s.readPromptPolicy()
+	if p.Error != "" {
+		return p
+	}
+	for _, u := range s.desk.grants(s.claims, id) {
+		p = p.updated(id, u)
+	}
+	return p
+}
+
+// policyView is what GET and PUT answer with: the whole file, or the policy
+// in force on one device and the change its agent last asked for.
+func (s *Server) policyView(id string, physical bool) PromptPolicy {
+	if id == "" {
+		return s.readPromptPolicy()
+	}
+	p := s.policyFor(id).effective(id, physical)
+	p.Request = s.desk.request(s.claims, id)
+	return p
+}
+
+// lockPolicy takes the same lock as claims, so two servers sharing a config
+// compare against the latest policy before either replaces the file.
+func (s *Server) lockPolicy() (unlock func(), err error) {
+	if s.promptPolicyPath == "" {
+		return nil, errors.New("no prompt policy path configured")
+	}
+	return (&claimFile{path: s.promptPolicyPath}).lock(claimLockWait)
+}
+
+// savePolicy stores a change a person made.
+func (s *Server) savePolicy(id string, u PromptPolicyUpdate) error {
+	unlock, err := s.lockPolicy()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	p := s.readPromptPolicy()
+	if p.Error != "" {
+		return errors.New(p.Error)
+	}
+	if err := writeJSONFile(s.promptPolicyPath, p.updated(id, u)); err != nil {
+		return err
+	}
+	s.desk.stored(id, u)
+	return nil
+}
+
 func (s *Server) handlePromptPolicy(w http.ResponseWriter, r *http.Request) {
 	q, err := url.ParseQuery(r.URL.RawQuery)
 	q.Del("token")
@@ -340,8 +418,9 @@ func (s *Server) handlePromptPolicy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var update PromptPolicyUpdate
+	var raw []byte
 	if r.Method == http.MethodPut {
-		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 4096))
+		raw, err = io.ReadAll(http.MaxBytesReader(w, r.Body, 4096))
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: err.Error()})
 			return
@@ -354,53 +433,99 @@ func (s *Server) handlePromptPolicy(w http.ResponseWriter, r *http.Request) {
 		// A peer's transport needs well-formed JSON before it can forward it.
 		r.Body = io.NopCloser(bytes.NewReader(raw))
 	}
-	id, physical := q.Get("target"), false
+	id, label, physical := q.Get("target"), "", false
 	if id != "" {
 		t, ok := s.agentTarget(w, r)
 		if !ok {
 			return
 		}
 		if pt, ok := t.(*target.PeerTarget); ok {
+			if r.URL.Path == relayPromptPath {
+				writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: "local owner required"})
+				return
+			}
+			if phone := s.promptPerson(r); phone != "" && r.Method == http.MethodPut && s.relayPolicy(w, r, pt, phone, raw) {
+				return
+			}
 			r = r.Clone(r.Context())
 			r.URL.RawQuery = q.Encode()
-			s.forwardToOwner(w, r, pt, "/api/prompts/policy", "", "")
+			s.forwardToOwner(w, r, pt, "/api/prompts/policy", agentName(r.Header.Get(HeaderAgent)), agentName(r.Header.Get(HeaderSession)))
 			return
 		}
-		id, physical = t.ID(), physicalTarget(t)
+		id, label, physical = t.ID(), t.Label(), physicalTarget(t)
 	}
-	var p PromptPolicy
 	if r.Method == http.MethodPut {
-		if s.promptPolicyPath == "" {
-			writeJSON(w, http.StatusServiceUnavailable, ErrorResponse{Error: "no prompt policy path configured"})
-			return
-		}
-		// Use the same lock as claims so two servers sharing a config
-		// compare against the latest policy before either replaces the file.
-		unlock, err := (&claimFile{path: s.promptPolicyPath}).lock(claimLockWait)
-		if err != nil {
-			writeJSON(w, http.StatusInternalServerError, ErrorResponse{Error: err.Error()})
-			return
-		}
-		defer unlock()
-		old := s.readPromptPolicy()
-		if old.Error != "" {
-			writeJSON(w, http.StatusConflict, ErrorResponse{Error: old.Error})
-			return
-		}
-		p = old.updated(id, update)
-		if p.loosens(old) {
-			writeJSON(w, http.StatusForbidden, ErrorResponse{Code: ErrCodePromptPolicyLoosening, Error: "to loosen the policy, edit " + s.promptPolicyPath + " on the Mac that owns the device"})
-			return
-		}
+		s.putPolicy(w, r, id, label, physical, update)
+		return
+	}
+	writeJSON(w, http.StatusOK, s.policyView(id, physical))
+}
+
+// putPolicy stores a change that loosens nothing, and any change a person
+// makes. An agent's change that loosens its own device becomes a request for
+// a person to answer; any other one is refused.
+func (s *Server) putPolicy(w http.ResponseWriter, r *http.Request, id, label string, physical bool, update PromptPolicyUpdate) {
+	if s.promptPolicyPath == "" {
+		writeJSON(w, http.StatusServiceUnavailable, ErrorResponse{Error: "no prompt policy path configured"})
+		return
+	}
+	reason := update.Reason
+	update.Reason = ""
+	unlock, err := s.lockPolicy()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, ErrorResponse{Error: err.Error()})
+		return
+	}
+	defer unlock()
+	old := s.readPromptPolicy()
+	if old.Error != "" {
+		writeJSON(w, http.StatusConflict, ErrorResponse{Error: old.Error})
+		return
+	}
+	p := old.updated(id, update)
+	if s.promptPerson(r) != "" || !p.loosens(old) {
 		if err := writeJSONFile(s.promptPolicyPath, p); err != nil {
 			writeJSON(w, http.StatusInternalServerError, ErrorResponse{Error: err.Error()})
 			return
 		}
-	} else {
-		p = s.readPromptPolicy()
+		s.desk.stored(id, update)
+		writeJSON(w, http.StatusOK, s.policyView(id, physical))
+		return
 	}
-	if id != "" {
-		p = p.effective(id, physical)
+	agent, session := agentName(r.Header.Get(HeaderAgent)), agentName(r.Header.Get(HeaderSession))
+	key := callerKey(agent, session)
+	refuse := func(msg string) {
+		writeJSON(w, http.StatusForbidden, ErrorResponse{Code: ErrCodePromptPolicyLoosening, Error: msg})
 	}
-	writeJSON(w, http.StatusOK, p)
+	if id == "" || key == "" {
+		refuse("to loosen the policy, edit " + s.promptPolicyPath + " on the Mac that owns the device; an agent can ask a person to loosen it for one device it has claimed, with ?target=, its X-Loupe-Agent name and a reason")
+		return
+	}
+	since, held := s.claims.heldSince(id, key)
+	force := s.policyFor(id)
+	if held && !force.updated(id, update).effective(id, physical).looser(force.effective(id, physical)) {
+		// What a person granted covers it already.
+		s.desk.regrant(s.claims, id, update)
+		writeJSON(w, http.StatusOK, s.policyView(id, physical))
+		return
+	}
+	if reason == "" {
+		refuse("this loosens the policy, which a person has to approve; send it again with a reason to ask them")
+		return
+	}
+	if !held {
+		if holder := s.claims.refusal(id, agent, session); holder != nil {
+			writeJSON(w, http.StatusConflict, *holder)
+			return
+		}
+		writeJSON(w, http.StatusConflict, ErrorResponse{Error: "claim " + id + " first (POST /api/claims): a person can grant this only to the agent holding the device"})
+		return
+	}
+	filed, denied := s.desk.file(id, label, key, since, agent, update, reason)
+	if denied {
+		refuse("a person already said no to this change; keep to the policy in force, and ask about each prompt as it comes")
+		return
+	}
+	s.traceInputWith(r, id, "promptPolicyRequest", inputCaller{agent: agent, session: session}, nil, map[string]any{"request": filed.ID, "change": update})
+	writeJSON(w, http.StatusAccepted, s.policyView(id, physical))
 }

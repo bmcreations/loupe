@@ -1529,6 +1529,23 @@ func (b *claimBook) holderOf(id string) (agent, session string, ok bool) {
 	return c.agent, c.session, true
 }
 
+// heldSince reports when the claim that key (callerKey) holds on id began, or
+// ok false when key does not hold it. Renewing keeps the time, so it tells one
+// claim from the next by the same holder.
+func (b *claimBook) heldSince(id, key string) (since time.Time, ok bool) {
+	if b == nil || key == "" {
+		return time.Time{}, false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.view()
+	c := b.claims[id]
+	if c == nil || c.key() != key {
+		return time.Time{}, false
+	}
+	return c.since, true
+}
+
 // holderHere is holderOf for a holder whose claim was last taken through this
 // server, which is where its flag listener is. A claim taken through another
 // server still refuses other agents here, but a flag raised here goes to

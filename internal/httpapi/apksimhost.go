@@ -155,6 +155,7 @@ func (s *Server) unlistAPKSim(h *APKSimHost, why string) {
 		s.mgr.UnregisterAs(id, "deleted")
 		s.claims.drop(id, "deleted")
 		s.txns.drop(id)
+		s.desk.drop(id)
 	}
 	done := make(chan struct{})
 	h.stopping = done

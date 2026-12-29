@@ -45,7 +45,7 @@ claim before input, and requests. Routes, parameters and errors are in
 | `app-pid` | `app_pid` | target package |
 | `open` | `open_url` | target url |
 | `answer` | `answer_prompt` | target prompt choice |
-| `prompt-policy` | `prompt_policy` | [target], one of `--mode`, `--permission` with `--rule`, or `--clear` to change it |
+| `prompt-policy` | `prompt_policy` | [target], one of `--mode`, `--permission` with `--rule`, or `--clear` to change it, and `--reason` to ask for a looser one |
 | `sequence` | `sequence` | target steps |
 | `logcat`, `crashes` | `logcat`, `crashes` | target |
 | `crash` | `crash` | target id |
@@ -103,9 +103,19 @@ loupe prompt-policy --mode ask
 loupe prompt-policy avd:Pixel_10 --permission contacts --rule deny
 ```
 
-It can only tighten the policy. Going back, from `ask` to `auto` for example,
-exits 1 with the path of the file to edit. The modes and rules are in
-[agent-api.md](agent-api.md#permission-prompt-policy).
+On its own it can only tighten the policy. Going back, from `ask` to `auto` for
+example, takes a person. With a target and a reason it claims the device and
+asks one on their paired phone:
+
+```sh
+loupe prompt-policy avd:Pixel_10 --mode auto --reason "12 prompts in the onboarding test"
+loupe prompt-policy avd:Pixel_10
+```
+
+The first prints the policy with a `request` that is `waiting`. The second
+shows whether it was `granted`, `saved` or `denied`. A grant ends with the claim, on
+`loupe release` or after 10 minutes without a call. The modes, rules and
+requests are in [agent-api.md](agent-api.md#permission-prompt-policy).
 
 `install` on a simulator or an iPhone takes the built `.app` directory and
 zips it before the upload, or an `.ipa`:

@@ -46,6 +46,9 @@ type inputCaller struct {
 	// The human hold does not apply to it, but claims and hands-off never
 	// refuse it: it is the picker acting for the person.
 	person bool
+	// phone is the pairing session of a person answering a prompt from
+	// their phone with no stream open.
+	phone string
 }
 
 // annotate adds the caller to a kind:"agent" trace record.
@@ -53,6 +56,10 @@ func (c inputCaller) annotate(rec map[string]any) {
 	if c.viewer != 0 {
 		rec["caller"] = "viewer"
 		rec["viewer"] = c.viewer
+		return
+	}
+	if c.phone != "" {
+		rec["caller"], rec["phone"] = "phone", c.phone
 		return
 	}
 	rec["caller"] = "agent"
