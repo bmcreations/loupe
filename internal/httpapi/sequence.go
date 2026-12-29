@@ -30,10 +30,12 @@ type SequenceStep struct {
 // repeat its own, so a caller that keys on a code (humanHeld, claimedBy)
 // reads it where it would for a single input.
 type SequenceResponse struct {
-	OK     bool           `json:"ok"`
-	Failed *int           `json:"failed,omitempty"`
-	Error  string         `json:"error,omitempty"`
-	Code   string         `json:"code,omitempty"`
+	OK     bool   `json:"ok"`
+	Failed *int   `json:"failed,omitempty"`
+	Error  string `json:"error,omitempty"`
+	Code   string `json:"code,omitempty"`
+	// Prompt is the failed step's: the permission prompt it met.
+	Prompt *PromptInfo    `json:"prompt,omitempty"`
 	Steps  []SequenceStep `json:"steps"`
 }
 
@@ -102,6 +104,7 @@ func (s *Server) handleSequence(w http.ResponseWriter, r *http.Request) {
 			var e ErrorResponse
 			_ = json.Unmarshal(out, &e)
 			resp.Error, resp.Code = fmt.Sprintf("step %d: %s", i, e.Error), e.Code
+			resp.Prompt = e.Prompt
 			writeJSON(w, status, resp)
 			return
 		}

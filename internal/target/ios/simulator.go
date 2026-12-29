@@ -33,6 +33,8 @@ type SimInfo struct {
 	// DeviceType is CoreSimulator's device type identifier, which is what
 	// leads to the bezel art (see simframe.go).
 	DeviceType string
+	// Runtime is the runtime's identifier, as `simctl list runtimes` has it.
+	Runtime string
 }
 
 // Booted reports whether simctl says the simulator is running.
@@ -97,7 +99,7 @@ func parseSimctlList(raw []byte) ([]SimInfo, error) {
 			if strings.Contains(d.DeviceType, ".iPad") {
 				form = "tablet"
 			}
-			out = append(out, SimInfo{UDID: d.UDID, Name: d.Name, State: d.State, OSVersion: version, Form: form, DeviceType: d.DeviceType})
+			out = append(out, SimInfo{UDID: d.UDID, Name: d.Name, State: d.State, OSVersion: version, Form: form, DeviceType: d.DeviceType, Runtime: runtime})
 		}
 	}
 	return out, nil

@@ -1,0 +1,74 @@
+{
+ "class": "Application",
+ "text": "PromptSim",
+ "bounds": [
+  0,
+  0,
+  1206,
+  2622
+ ],
+ "center": [
+  603,
+  1311
+ ],
+ "children": [
+  {
+   "class": "StaticText",
+   "text": "\"PromptSim\" Would Like to Access Your Contacts",
+   "bounds": [
+    213,
+    1158,
+    993,
+    1285
+   ],
+   "center": [
+    603,
+    1221
+   ]
+  },
+  {
+   "class": "StaticText",
+   "text": "The app drew this one",
+   "bounds": [
+    213,
+    1307,
+    993,
+    1361
+   ],
+   "center": [
+    603,
+    1334
+   ]
+  },
+  {
+   "class": "Button",
+   "text": "Don’t Allow",
+   "bounds": [
+    171,
+    1422,
+    591,
+    1566
+   ],
+   "center": [
+    381,
+    1494
+   ],
+   "clickable": true
+  },
+  {
+   "class": "Button",
+   "text": "Allow",
+   "bounds": [
+    615,
+    1422,
+    1035,
+    1566
+   ],
+   "center": [
+    825,
+    1494
+   ],
+   "clickable": true
+  }
+ ]
+}

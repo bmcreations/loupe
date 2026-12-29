@@ -274,6 +274,7 @@ func TestAControlShareSendsOnlyScreenActions(t *testing.T) {
 		`{"action":"terminate","package":"com.example"}`,
 		`{"action":"openURL","url":"https://example.com"}`,
 		`{"action":"reclaim"}`,
+		`{"action":"answer","prompt":"p_1","choice":"allow"}`,
 	} {
 		if rec := pdo(f.h, call{method: http.MethodPost, path: "/api/input", body: body, auth: auth}); !isOutsideScope(rec) {
 			t.Errorf("%s: %d %s", body, rec.Code, rec.Body)

@@ -1,0 +1,240 @@
+{
+ "class": "FrameLayout",
+ "id": "android:id/content",
+ "bounds": [
+  28,
+  495,
+  1052,
+  1959
+ ],
+ "center": [
+  540,
+  1227
+ ],
+ "children": [
+  {
+   "class": "LinearLayout",
+   "id": "com.android.permissioncontroller:id/grant_singleton",
+   "bounds": [
+    28,
+    495,
+    1052,
+    1959
+   ],
+   "center": [
+    540,
+    1227
+   ],
+   "clickable": true,
+   "children": [
+    {
+     "class": "LinearLayout",
+     "id": "com.android.permissioncontroller:id/grant_dialog",
+     "bounds": [
+      28,
+      495,
+      1052,
+      1959
+     ],
+     "center": [
+      540,
+      1227
+     ],
+     "clickable": true,
+     "children": [
+      {
+       "class": "LinearLayout",
+       "id": "com.android.permissioncontroller:id/content_container",
+       "bounds": [
+        70,
+        537,
+        1010,
+        912
+       ],
+       "center": [
+        540,
+        724
+       ],
+       "children": [
+        {
+         "class": "LinearLayout",
+         "bounds": [
+          133,
+          600,
+          947,
+          849
+         ],
+         "center": [
+          540,
+          724
+         ],
+         "children": [
+          {
+           "class": "ImageView",
+           "id": "com.android.permissioncontroller:id/permission_icon",
+           "bounds": [
+            498,
+            600,
+            582,
+            684
+           ],
+           "center": [
+            540,
+            642
+           ]
+          },
+          {
+           "class": "TextView",
+           "id": "com.android.permissioncontroller:id/permission_message",
+           "text": "Allow PromptDroid to access this device’s location?",
+           "bounds": [
+            133,
+            716,
+            947,
+            849
+           ],
+           "center": [
+            540,
+            782
+           ]
+          }
+         ]
+        }
+       ]
+      },
+      {
+       "class": "LinearLayout",
+       "id": "com.android.permissioncontroller:id/permission_location_accuracy",
+       "bounds": [
+        70,
+        912,
+        1010,
+        1388
+       ],
+       "center": [
+        540,
+        1150
+       ],
+       "children": [
+        {
+         "class": "RadioGroup",
+         "id": "com.android.permissioncontroller:id/permission_location_accuracy_radio_group",
+         "bounds": [
+          70,
+          912,
+          1010,
+          1325
+         ],
+         "center": [
+          540,
+          1118
+         ],
+         "children": [
+          {
+           "class": "RadioButton",
+           "id": "com.android.permissioncontroller:id/permission_location_accuracy_radio_fine",
+           "text": "Precise",
+           "bounds": [
+            157,
+            912,
+            498,
+            1325
+           ],
+           "center": [
+            327,
+            1118
+           ],
+           "clickable": true,
+           "checkable": true,
+           "checked": true
+          },
+          {
+           "class": "RadioButton",
+           "id": "com.android.permissioncontroller:id/permission_location_accuracy_radio_coarse",
+           "text": "Approximate",
+           "bounds": [
+            582,
+            912,
+            923,
+            1325
+           ],
+           "center": [
+            752,
+            1118
+           ],
+           "clickable": true,
+           "checkable": true
+          }
+         ]
+        }
+       ]
+      },
+      {
+       "class": "LinearLayout",
+       "bounds": [
+        70,
+        1388,
+        1010,
+        1917
+       ],
+       "center": [
+        540,
+        1652
+       ],
+       "children": [
+        {
+         "class": "Button",
+         "id": "com.android.permissioncontroller:id/permission_allow_foreground_only_button",
+         "text": "While using the app",
+         "bounds": [
+          133,
+          1393,
+          947,
+          1540
+         ],
+         "center": [
+          540,
+          1466
+         ],
+         "clickable": true
+        },
+        {
+         "class": "Button",
+         "id": "com.android.permissioncontroller:id/permission_allow_one_time_button",
+         "text": "Only this time",
+         "bounds": [
+          133,
+          1550,
+          947,
+          1697
+         ],
+         "center": [
+          540,
+          1623
+         ],
+         "clickable": true
+        },
+        {
+         "class": "Button",
+         "id": "com.android.permissioncontroller:id/permission_deny_button",
+         "text": "Don’t allow",
+         "bounds": [
+          133,
+          1707,
+          947,
+          1854
+         ],
+         "center": [
+          540,
+          1780
+         ],
+         "clickable": true
+        }
+       ]
+      }
+     ]
+    }
+   ]
+  }
+ ]
+}

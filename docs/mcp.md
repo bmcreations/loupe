@@ -51,7 +51,7 @@ Any other MCP client takes the same command, `~/.local/bin/loupe mcp`, with
 `profile` and `limitations` come through, and so does a `glos:` row's
 `limitations`; see [agent-api.md](agent-api.md#glos-targets-aglose-apksim)), `ui`, `screenshot` (returns an image, not JSON), `point`, `tap`,
 `long_press`, `swipe`, `scroll`, `type_text`, `key`, `button`, `launch`, `terminate`,
-`app_pid`, `open_url`, `sequence`,
+`app_pid`, `open_url`, `answer_prompt`, `sequence`,
 `logcat`, `crashes`, `crash`, `install`, `uninstall`, `camera`, `pull`, `list_files`, `drop`, `push`, `boot`, `boot_status`,
 `preview_start`, `preview`, `preview_status`,
 `shutdown`, `clipboard`, `settings`, `presets`, `add_media`, `camera_sources`,
@@ -84,6 +84,19 @@ at stage `ready`, the signals of the last sample. Both claim the target.
 that can serve the launch and lists the rest as skipped; `[]` or `["none"]`
 loads none; names load exactly those or fail. The answer's `with` names each
 extension loaded or skipped, and why.
+
+`answer_prompt` answers a system permission prompt on a simulator or an
+emulator. `ui` puts the prompt on its own line under the header, and a call
+the prompt blocks fails with `promptBlocked` and the same line:
+
+```
+prompt p_1a2b3c4d contacts for com.example.app: allow | deny
+```
+
+Pass the id as `prompt` and one of the choices as `choice`, then retry the
+blocked call. When another prompt follows, the answer ends with it, as
+`next prompt ...`. The rules are in
+[agent-api.md](agent-api.md#permission-prompts).
 
 `list_extensions` returns `GET /api/extensions` as the server sends it: each
 registered extension's `name`, `label` and `path`, and `page` when it has
@@ -233,7 +246,7 @@ the server it exposes changes:
 - **Tools.** A view share lists `targets`, `ui` and `screenshot`. A control
   share adds `point`, `tap`, `long_press`, `swipe`, `scroll`, `type_text`,
   `key`, `button`, `sequence`, `claim` and `release`. Every other tool is
-  removed, including `launch`, `terminate`, `open_url`, installs, files,
+  removed, including `launch`, `terminate`, `open_url`, `answer_prompt`, installs, files,
   settings, recording, extensions and `share`. The server also refuses those
   input actions if sent by hand.
 - **Target.** The share's target is the default for every call, and a call

@@ -18,6 +18,8 @@ type SimRuntime struct {
 	Name    string // iOS 27.0
 	Version string
 	Types   []SimDeviceType
+	// Root is the runtime's file system on the Mac, where its frameworks are.
+	Root string
 }
 
 // SimDeviceType is one entry of a runtime's supportedDeviceTypes.
@@ -40,6 +42,7 @@ func ParseSimRuntimes(raw []byte) ([]SimRuntime, error) {
 			Version     string `json:"version"`
 			IsAvailable bool   `json:"isAvailable"`
 			Platform    string `json:"platform"`
+			RuntimeRoot string `json:"runtimeRoot"`
 			Supported   []struct {
 				Name          string `json:"name"`
 				Identifier    string `json:"identifier"`
@@ -56,7 +59,7 @@ func ParseSimRuntimes(raw []byte) ([]SimRuntime, error) {
 		if !r.IsAvailable || r.Platform != "iOS" || !strings.HasPrefix(r.Identifier, "com.apple.CoreSimulator.SimRuntime.iOS-") {
 			continue
 		}
-		rt := SimRuntime{ID: r.Identifier, Name: r.Name, Version: r.Version}
+		rt := SimRuntime{ID: r.Identifier, Name: r.Name, Version: r.Version, Root: r.RuntimeRoot}
 		for _, t := range r.Supported {
 			if t.ProductFamily != "iPhone" && t.ProductFamily != "iPad" {
 				continue

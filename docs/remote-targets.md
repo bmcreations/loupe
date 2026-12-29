@@ -205,8 +205,9 @@ Input is arbitrated on both servers, each for what it can see:
 - An agent's `/api/input` on the hub is refused while a hub viewer holds the
   target. Otherwise it is forwarded with the agent's headers, and the owner
   refuses it with `humanHeld` while a person on the owner holds the target,
-  or with `claimedBy` while another agent's claim does. The hub passes the
-  refusal through unchanged.
+  with `claimedBy` while another agent's claim does, or with `promptBlocked`
+  while a permission prompt covers the app. The hub passes the refusal
+  through unchanged.
 - A hub viewer's own `/api/input` (a phone's Home or Back button) reaches
   the owner as that person: never refused `humanHeld`, never refused by a
   claim. With no stream open it goes as an agent. The owner cannot tell two

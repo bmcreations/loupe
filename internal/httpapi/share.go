@@ -171,7 +171,8 @@ func scopedTargetRoute(path string) bool {
 
 // scopedInputActions are the /api/input actions a control share may send:
 // what a person's finger, keys and the rotate button do. launch, terminate,
-// openURL and reclaim reach past the screen and are refused.
+// openURL and reclaim reach past the screen and are refused. So is answer: it
+// grants an app a permission, which is not the share's to give by name.
 var scopedInputActions = map[string]bool{
 	"tap": true, "swipe": true, "text": true, "key": true, "button": true,
 	"pinch": true, "longPress": true, "rotate": true, "scroll": true,

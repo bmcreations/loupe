@@ -16,7 +16,7 @@ loupe release avd:Pixel_10
 and its fields. The answer is on stdout (compact text for `ui`, `sequence` and
 input commands other than `launch`, JSON for everything else and `ui --json`).
 An error goes to
-stderr with the server's code (`humanHeld`, `claimedBy`, `handsOff`) and
+stderr with the server's code (`humanHeld`, `claimedBy`, `handsOff`, `promptBlocked`) and
 exit status 1; bad arguments exit 2. A note about the answer, such as
 `logcat` saying it cut a dump, also goes to stderr, so piped output holds
 only the answer.
@@ -44,6 +44,7 @@ claim before input, and requests. Routes, parameters and errors are in
 | `terminate` | `terminate` | target package |
 | `app-pid` | `app_pid` | target package |
 | `open` | `open_url` | target url |
+| `answer` | `answer_prompt` | target prompt choice |
 | `sequence` | `sequence` | target steps |
 | `logcat`, `crashes` | `logcat`, `crashes` | target |
 | `crash` | `crash` | target id |

@@ -104,7 +104,8 @@ func compactScreen(b []byte) string {
 		Rotation int            `json:"rotation"`
 		Nodes    []*target.Node `json:"nodes"`
 		// ComposeError is why compose=1 named nothing.
-		ComposeError string `json:"composeError"`
+		ComposeError string              `json:"composeError"`
+		Prompt       *httpapi.PromptInfo `json:"prompt"`
 	}
 	if err := json.Unmarshal(b, &s); err != nil || s.Nodes == nil {
 		return string(b)
@@ -122,8 +123,21 @@ func compactScreen(b []byte) string {
 	if s.ComposeError != "" {
 		fmt.Fprintf(&w, "compose: no composables named: %s\n", s.ComposeError)
 	}
+	if s.Prompt != nil {
+		w.WriteString(compactPrompt(s.Prompt) + "\n")
+	}
 	writeChildren(&w, s.Nodes, 0, pkg)
 	return strings.TrimSuffix(w.String(), "\n")
+}
+
+// compactPrompt is a permission prompt on one line, with what answer_prompt
+// needs: its id and its choices.
+func compactPrompt(p *httpapi.PromptInfo) string {
+	line := "prompt " + p.ID + " " + p.Permission
+	if p.App != "" {
+		line += " for " + p.App
+	}
+	return line + ": " + strings.Join(p.Choices, " | ")
 }
 
 // commonIDPrefix is the "package:id/" most of the tree's ids share, so each
@@ -344,6 +358,9 @@ func compactInputResult(action string, b json.RawMessage) string {
 	}
 	if resp.Matched != nil {
 		parts = append(parts, compactMatched(resp.Matched))
+	}
+	if resp.Prompt != nil {
+		parts = append(parts, "next "+compactPrompt(resp.Prompt))
 	}
 	return strings.Join(parts, " ")
 }

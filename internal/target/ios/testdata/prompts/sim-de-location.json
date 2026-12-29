@@ -1,0 +1,89 @@
+{
+ "class": "Application",
+ "text": " ",
+ "bounds": [
+  0,
+  0,
+  1206,
+  2622
+ ],
+ "center": [
+  603,
+  1311
+ ],
+ "children": [
+  {
+   "class": "StaticText",
+   "text": "Darf „PromptSim“ deinen Standort verwenden?",
+   "bounds": [
+    213,
+    990,
+    993,
+    1117
+   ],
+   "center": [
+    603,
+    1053
+   ]
+  },
+  {
+   "class": "StaticText",
+   "text": "Spike",
+   "bounds": [
+    213,
+    1139,
+    993,
+    1193
+   ],
+   "center": [
+    603,
+    1166
+   ]
+  },
+  {
+   "class": "Button",
+   "text": "Einmal erlauben",
+   "bounds": [
+    171,
+    1254,
+    1035,
+    1398
+   ],
+   "center": [
+    603,
+    1326
+   ],
+   "clickable": true
+  },
+  {
+   "class": "Button",
+   "text": "Beim Verwenden der App erlauben",
+   "bounds": [
+    171,
+    1422,
+    1035,
+    1566
+   ],
+   "center": [
+    603,
+    1494
+   ],
+   "clickable": true
+  },
+  {
+   "class": "Button",
+   "text": "Nicht erlauben",
+   "bounds": [
+    171,
+    1590,
+    1035,
+    1734
+   ],
+   "center": [
+    603,
+    1662
+   ],
+   "clickable": true
+  }
+ ]
+}

@@ -31,6 +31,7 @@ Common refusals on routes that change a device:
 | 409 | `claimLapsed` | The caller's own claim ran out (no call for 10 minutes) and nobody has claimed since. Claim again. |
 | 409 | `handsOff` | The target is marked off limits. No retry time. |
 | 409 | `interrupted` | A person sent an interrupt flag the agent has not read ([flags.md](flags.md)). |
+| 409 | `promptBlocked` | A system permission prompt covers the app, so the input would not reach it. `prompt` describes it. See [Permission prompts](#permission-prompts). |
 | 503 | `claimLockBusy` | `POST` or `DELETE /api/claims`, the holder's boot, or a shutdown, reset or delete: another loupe server on the Mac held the claims lock for 5 seconds. Nothing changed. Has a `Retry-After` header. Retry. |
 | 503 | none | A tree read (`/api/ui`, `match`, `expect`, `scroll`) on a simulator found no app in front for 3 seconds: an app is still launching or SpringBoard is restarting. A dump already underway is allowed to finish. `Retry-After: 2`. Retry. |
 
@@ -123,6 +124,32 @@ into `~/Library/Caches/loupe/compose-inspector/<version>/`. A failure never
 fails the request: the plain tree comes back with `composeError` saying why
 (`app is not debuggable`). It combines with `interactive=1`.
 
+When a system permission prompt covers the app, the response adds `prompt`,
+whatever the parameters:
+
+```json
+{"prompt": {
+  "id": "p_1a2b3c4d",
+  "app": "com.example.app",
+  "permission": "contacts",
+  "message": "Allow Example to access your contacts?",
+  "choices": ["allow", "deny"],
+  "answeredBy": "agent"
+}}
+```
+
+| Field | Meaning |
+|---|---|
+| `id` | Names this prompt for `answer`. The same prompt keeps its id from read to read, and the next prompt gets a new one. |
+| `app` | The package name on Android. On iOS, the app's name as the prompt shows it, because the prompt carries no bundle ID. Absent when it could not be read. |
+| `permission` | What is asked, by the same name on both platforms: `contacts`, `location`, `notifications`, `camera` and so on. `unknown` when loupe recognises the prompt but not the permission. |
+| `message` | The title as shown, in the device's language. |
+| `choices` | The buttons, in the order drawn. Their names don't depend on the language: `allow`, `deny`, `allowOnce`, `allowWhileUsing`, `allowAlways`, `allowLimited`, `continue` and a few more. A button loupe has no name for goes by its label. |
+| `answeredBy` | Always `agent`. |
+
+Only simulators and emulators report `prompt`. A physical device's prompt
+still shows in the tree as ordinary nodes, without this field.
+
 ### `GET /api/screenshot?target=<id>`
 
 Returns one PNG of the framebuffer at the device's own resolution. It needs no
@@ -136,7 +163,7 @@ Body: `{"action": "...", ...}`. Field shapes are in `docs/api.schema.json`.
 
 | Action | Fields | Notes |
 |---|---|---|
-| `tap` | `x`, `y` or `match`; `expect?` with `x`, `y` | See Tap by selector and Tap a point with expect. |
+| `tap` | `x`, `y` or `match`; `expect?` with `x`, `y`; `prompt?` with `match` or `expect` | See Tap by selector, Tap a point with expect and Permission prompts. |
 | `swipe` | `x`, `y`, `x2`, `y2`, `ms` | |
 | `longPress` | `x`, `y` or `match`, `ms?` | See Long press. |
 | `scroll` | `direction`, `until?`, `find?`, `x?`, `y?`, `max?`, `ms?` | See Scroll. |
@@ -147,6 +174,7 @@ Body: `{"action": "...", ...}`. Field shapes are in `docs/api.schema.json`.
 | `launch` | `package`, `activity?`, `with?`, `relaunch?`, `args?`, `env?` | See Launch. |
 | `terminate` | `package` | See Terminate. |
 | `openURL` | `url` | See Open a URL. |
+| `answer` | `prompt`, `choice` | See Permission prompts. |
 | `move` | `x`, `y` | Touches nothing. |
 | `wait` | `ms` or `match` | Touches nothing. |
 
@@ -517,6 +545,57 @@ The URL's path and query never reach the trace or an error, because a deep
 link can carry a token. The trace has `scheme`, `host` and `urlLen`, and errors
 name the URL as `scheme://host/…`.
 
+#### Permission prompts
+
+A system permission prompt takes every touch until it is answered, so a tap
+meant for the app is lost or lands on the prompt. On a simulator or an
+emulator loupe looks for one before an agent's `tap`, `swipe`, `scroll`,
+`pinch`, `longPress`, `text`, `key`, `button` and `/api/drop`, and refuses with
+409 `promptBlocked` and the `prompt` object `/api/ui` returns. Nothing reaches
+the device. `launch`, `terminate`, `openURL` and `rotate` go through, since
+they work under a prompt. A person's input is never refused.
+
+`{"action":"answer","prompt":"p_1a2b3c4d","choice":"deny"}` taps that choice
+and waits up to 3 seconds for the prompt to close and the app to be readable
+again, so a `match` sent next finds the app. The response has `prompt`
+when a different one came up in its place, as when an app asks for two
+permissions in a row. The event log shows the answer as the tap it made.
+
+| Status | `code` | Meaning |
+|---|---|---|
+| 409 | `promptGone` | The prompt is gone and no other is up. Nothing was tapped. |
+| 409 | `promptBlocked` | A different prompt is up, and nothing was tapped; or the choice was tapped and the prompt stayed. `error` says which, and `prompt` is what is up now. |
+| 400 | | The prompt has no such choice. The error lists the ones it has. |
+| 501 | `notSupported` | A physical device, or a target whose prompts loupe can't read. |
+
+A `tap` with a `match` or an `expect` that names one of the prompt's buttons
+also goes through, as long as the prompt its node was found on is still the one
+up. When that prompt has gone the tap gets `promptGone`, and when another has
+come up, over the app or in place of the first, it gets `promptBlocked`. A bare
+`x`, `y` on a button is refused, because the point may have been read off the
+screen underneath. Such a tap can also carry `prompt`, the ID it is meant for,
+and is then refused unless that prompt is up. Answers on one target take turns.
+
+A `match` or `expect` that finds nothing while a prompt is up answers
+`promptBlocked` instead of `noMatch` or `expectMismatch`; a `wait` keeps its
+`noMatch` and adds `prompt`.
+
+A `tap` on a button returns once the touch is sent and doesn't wait for the
+prompt to close. iOS can drop a touch that lands while the prompt is still
+animating in, so the tap says `ok` and the prompt stays up. `answer` checks.
+
+What this does not cover:
+
+- Alerts the app draws itself. They are part of the app, and input reaches them.
+- A look that fails or takes longer than 3 seconds. The input is sent as if no
+  prompt were up.
+- The screen after `continue` on the iOS contacts prompt, where the person
+  picks which contacts to share. It comes up about a second after the answer
+  returns and is not in the accessibility tree, so `/api/ui` shows neither it
+  nor a `prompt`, and input is not refused. Take a screenshot and tap by `x`,
+  `y`.
+- Prompts on physical devices.
+
 ### `POST /api/sequence?target=<id>`
 
 Runs 1 to 50 `/api/input` bodies in order:
@@ -549,6 +628,8 @@ step that answers anything else stops the rest. The response then carries that
 step's status, `"failed": <index>`, its `error` (prefixed `step N:`) and `code`
 at the top level, where a single input would put them, and `steps` with each
 step's `status` and `body` up to and including it.
+A step refused with `promptBlocked` also puts its `prompt` at the top level, so
+the next call can answer it.
 
 A step that depends on an earlier step's screen should look for its node with
 a `wait`, or with `waitMs` on its own `match`. A coordinate `tap` can carry
@@ -2232,7 +2313,8 @@ while a finger is down and for `humanHoldMs` (5000 by default, in the config
 file) after the last input.
 
 While held, an agent's `tap`, `swipe`, `longPress`, `pinch`, `text`, `key`,
-`button`, `rotate`, `reclaim`, `launch`, `terminate` or `openURL` answers 409 `code: "humanHeld"` with
+`button`, `rotate`, `reclaim`, `launch`, `terminate`, `openURL` or `answer`
+answers 409 `code: "humanHeld"` with
 `retryAfterMs` and a `Retry-After` header, and nothing reaches the device.
 There is no override. Reads, `hardwareKeyboard` and `move` are never refused,
 and with no session open there is no hold.
@@ -2679,8 +2761,9 @@ narrower set than the server accepts: `/wt` is not reachable through it.
   `X-Loupe-Viewer` must belong to a viewer streaming through this share.
 - **Input actions.** `/api/input` and `/api/sequence` accept `tap`, `swipe`,
   `text`, `key`, `button`, `pinch`, `longPress`, `rotate`, `scroll`, `wait`,
-  `move` and `hardwareKeyboard`. `launch`, `terminate`, `openURL` and
-  `reclaim` are refused. The `start` and `force` query parameters are
+  `move` and `hardwareKeyboard`. `launch`, `terminate`, `openURL`,
+  `reclaim` and `answer` are refused. A permission prompt still blocks a
+  scoped agent, which can tap one of its buttons by `match`. The `start` and `force` query parameters are
   dropped, so a scoped caller cannot boot a device. A stream request on a
   target whose open would boot it (one that is not running) is refused,
   and the viewer reads it as "just shut down".

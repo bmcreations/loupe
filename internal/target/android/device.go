@@ -61,6 +61,9 @@ type Device struct {
 	// a11ydump dex on the device. See a11ydump.go.
 	inspectMu  sync.Mutex
 	a11yPushed bool
+
+	// prompts is the permission controller's questions. See prompt.go.
+	prompts promptStrings
 }
 
 // NewDevice builds a target for an already-attached device. jar and version

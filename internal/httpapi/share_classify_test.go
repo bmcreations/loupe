@@ -94,7 +94,7 @@ func TestEveryClientMessageTypeIsClassifiedForAShare(t *testing.T) {
 // unreviewed. button and key stay in: they are the same presses (home, back,
 // recents, lock, any keycode) a control viewer already sends on the stream.
 func TestEveryInputActionIsClassifiedForAShare(t *testing.T) {
-	refused := map[string]bool{"launch": true, "terminate": true, "openURL": true, "reclaim": true}
+	refused := map[string]bool{"launch": true, "terminate": true, "openURL": true, "reclaim": true, "answer": true}
 
 	fset := token.NewFileSet()
 	f, err := parser.ParseFile(fset, "agent.go", nil, 0)

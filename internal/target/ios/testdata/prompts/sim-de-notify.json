@@ -1,0 +1,74 @@
+{
+ "class": "Application",
+ "text": " ",
+ "bounds": [
+  0,
+  0,
+  1206,
+  2622
+ ],
+ "center": [
+  603,
+  1311
+ ],
+ "children": [
+  {
+   "class": "StaticText",
+   "text": "„PromptSim“ möchte dir Mitteilungen senden",
+   "bounds": [
+    213,
+    1068,
+    993,
+    1195
+   ],
+   "center": [
+    603,
+    1131
+   ]
+  },
+  {
+   "class": "StaticText",
+   "text": "Mitteilungen können Hinweise, Töne und Symbolkennzeichen sein. Sie können in den Einstellungen konfiguriert werden.",
+   "bounds": [
+    213,
+    1217,
+    993,
+    1451
+   ],
+   "center": [
+    603,
+    1334
+   ]
+  },
+  {
+   "class": "Button",
+   "text": "Nicht erlauben",
+   "bounds": [
+    171,
+    1512,
+    591,
+    1656
+   ],
+   "center": [
+    381,
+    1584
+   ],
+   "clickable": true
+  },
+  {
+   "class": "Button",
+   "text": "Erlauben",
+   "bounds": [
+    615,
+    1512,
+    1035,
+    1656
+   ],
+   "center": [
+    825,
+    1584
+   ],
+   "clickable": true
+  }
+ ]
+}

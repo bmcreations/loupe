@@ -193,6 +193,52 @@ func TestCompactActionReplies(t *testing.T) {
 	}
 }
 
+// TestCompactPrompt covers the prompt line everywhere an agent can meet one:
+// ui, a refused input, and the answer to the prompt before it.
+func TestCompactPrompt(t *testing.T) {
+	const contacts = `{"id":"p_1a2b3c4d","permission":"contacts","app":"Spike","choices":["continue","deny"]}`
+	const notify = `{"id":"p_5e6f7a8b","permission":"notifications","choices":["allow","deny"]}`
+	var answered map[string]any
+	fake := &fakeLoupe{handle: func(w http.ResponseWriter, r *http.Request) bool {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/ui":
+			io.WriteString(w, `{"width":1206,"height":2622,"rotation":0,"nodes":[{"class":"StaticText","text":"Welcome","bounds":[0,0,1206,200],"center":[603,100]}],"prompt":`+contacts+`}`)
+			return true
+		case "/api/input":
+			var req map[string]any
+			json.NewDecoder(r.Body).Decode(&req)
+			if req["action"] == "answer" {
+				answered = req
+				io.WriteString(w, `{"ok":true,"prompt":`+notify+`}`)
+				return true
+			}
+			w.WriteHeader(http.StatusConflict)
+			io.WriteString(w, `{"error":"a permission prompt is up","code":"promptBlocked","prompt":`+contacts+`}`)
+			return true
+		}
+		return false
+	}}
+	cs, stop := connect(t, fake)
+	defer stop()
+
+	const line = "prompt p_1a2b3c4d contacts for Spike: continue | deny"
+	if got, want := text(call(t, cs, "ui", map[string]any{"target": "e"})), "1206x2622\n"+line+"\nText \"Welcome\""; got != want {
+		t.Errorf("ui = %q, want %q", got, want)
+	}
+	res := call(t, cs, "tap", map[string]any{"target": "e", "x": 10, "y": 20})
+	if got := text(res); !res.IsError || !strings.Contains(got, "promptBlocked") || !strings.HasSuffix(got, "\n"+line) {
+		t.Errorf("blocked tap = %q (error %v), want promptBlocked and the prompt line", got, res.IsError)
+	}
+	got := text(call(t, cs, "answer_prompt", map[string]any{"target": "e", "prompt": "p_1a2b3c4d", "choice": "deny"}))
+	if want := "ok next prompt p_5e6f7a8b notifications: allow | deny"; got != want {
+		t.Errorf("answer_prompt = %q, want %q", got, want)
+	}
+	if answered["prompt"] != "p_1a2b3c4d" || answered["choice"] != "deny" {
+		t.Errorf("answer_prompt sent %v", answered)
+	}
+}
+
 // ceilDiv4 matches the NoMac-app/simulator-use benchmark's per-call token
 // estimate: ceil(chars / 4).
 func ceilDiv4(s string) int {
@@ -336,7 +382,7 @@ func TestSignInFlowTokenBudget(t *testing.T) {
 
 // TestMCPMetadataTokenBudget guards against tools/list + instructions bloat.
 // Baseline before trimming was ~13,150 tokens across 46 tools. The three
-// preview tools added about 430.
+// preview tools added about 430, and answer_prompt about 165.
 func TestMCPMetadataTokenBudget(t *testing.T) {
 	cs, stop := connect(t, &fakeLoupe{})
 	defer stop()
@@ -353,7 +399,7 @@ func TestMCPMetadataTokenBudget(t *testing.T) {
 	insTokens := ceilDiv4(ins)
 	total := toolsTokens + insTokens
 	t.Logf("MCP metadata: %d tools (%d tokens) + instructions (%d tokens) = %d tokens", len(res.Tools), toolsTokens, insTokens, total)
-	if total > 8100 {
-		t.Errorf("MCP metadata = %d tokens, want <= 8100", total)
+	if total > 8250 {
+		t.Errorf("MCP metadata = %d tokens, want <= 8250", total)
 	}
 }

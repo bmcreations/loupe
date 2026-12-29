@@ -218,6 +218,13 @@ func (p *PeerTarget) Tap(ctx context.Context, x, y int) error {
 	return p.input(ctx, map[string]any{"action": "tap", "x": x, "y": y})
 }
 
+// TapOnPrompt is Tap on a button of the owner's permission prompt with that
+// ID. The owner checks that expect names the node at the point and that the
+// prompt is still up before it taps.
+func (p *PeerTarget) TapOnPrompt(ctx context.Context, x, y int, expect Match, prompt string) error {
+	return p.input(ctx, map[string]any{"action": "tap", "x": x, "y": y, "expect": expect, "prompt": prompt})
+}
+
 func (p *PeerTarget) Swipe(ctx context.Context, x1, y1, x2, y2 int, ms int) error {
 	return p.input(ctx, map[string]any{"action": "swipe", "x": x1, "y": y1, "x2": x2, "y2": y2, "ms": ms})
 }
@@ -281,6 +288,13 @@ func (p *PeerTarget) Inspect(ctx context.Context) (*UI, error) {
 		Height   int     `json:"height"`
 		Rotation int     `json:"rotation"`
 		Nodes    []*Node `json:"nodes"`
+		Prompt   *struct {
+			ID         string   `json:"id"`
+			App        string   `json:"app"`
+			Permission string   `json:"permission"`
+			Message    string   `json:"message"`
+			Choices    []string `json:"choices"`
+		} `json:"prompt"`
 	}
 	if err := json.NewDecoder(bytes.NewReader(resp.Body)).Decode(&in); err != nil {
 		return nil, fmt.Errorf("%s answered /api/ui with something else: %w", p.server, err)
@@ -288,6 +302,12 @@ func (p *PeerTarget) Inspect(ctx context.Context) (*UI, error) {
 	ui := &UI{Width: in.Width, Height: in.Height, Rotation: in.Rotation}
 	if len(in.Nodes) > 0 {
 		ui.Root = in.Nodes[0]
+	}
+	if in.Prompt != nil {
+		ui.Prompt = &Prompt{ID: in.Prompt.ID, App: in.Prompt.App, Permission: in.Prompt.Permission, Message: in.Prompt.Message}
+		for _, name := range in.Prompt.Choices {
+			ui.Prompt.Choices = append(ui.Prompt.Choices, PromptChoice{Name: name})
+		}
 	}
 	return ui, nil
 }

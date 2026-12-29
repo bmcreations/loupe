@@ -1,0 +1,117 @@
+{
+ "text": " ",
+ "bounds": [
+  0,
+  0,
+  1206,
+  2622
+ ],
+ "center": [
+  603,
+  1311
+ ],
+ "children": [
+  {
+   "class": "StaticText",
+   "text": "Allow “PromptSim” to use your location?",
+   "bounds": [
+    213,
+    823,
+    993,
+    950
+   ],
+   "center": [
+    603,
+    886
+   ]
+  },
+  {
+   "class": "StaticText",
+   "text": "Spike",
+   "bounds": [
+    213,
+    973,
+    993,
+    1027
+   ],
+   "center": [
+    603,
+    1000
+   ]
+  },
+  {
+   "class": "Image",
+   "text": "Map",
+   "bounds": [
+    0,
+    0,
+    864,
+    540
+   ],
+   "center": [
+    432,
+    270
+   ]
+  },
+  {
+   "class": "Button",
+   "text": "Precise: On",
+   "bounds": [
+    24,
+    24,
+    319,
+    91
+   ],
+   "center": [
+    171,
+    57
+   ],
+   "clickable": true
+  },
+  {
+   "class": "Button",
+   "text": "Allow Once",
+   "bounds": [
+    171,
+    1688,
+    1035,
+    1832
+   ],
+   "center": [
+    603,
+    1760
+   ],
+   "clickable": true
+  },
+  {
+   "class": "Button",
+   "text": "Allow While Using App",
+   "bounds": [
+    171,
+    1856,
+    1035,
+    2000
+   ],
+   "center": [
+    603,
+    1928
+   ],
+   "clickable": true
+  },
+  {
+   "class": "Button",
+   "text": "Don’t Allow",
+   "bounds": [
+    171,
+    2024,
+    1035,
+    2168
+   ],
+   "center": [
+    603,
+    2096
+   ],
+   "clickable": true
+  }
+ ]
+}
