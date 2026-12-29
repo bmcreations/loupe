@@ -133,6 +133,11 @@ func TestPromptQuestionLifecycle(t *testing.T) {
 	})
 	d.ft.show()
 	eventually(t, "answered on the device", func() bool { return len(d.questions()) == 0 })
+	eventually(t, "the desk forgets the device", func() bool {
+		d.desk.lock()
+		defer d.desk.mu.Unlock()
+		return len(d.desk.looked) == 0 && len(d.desk.looking) == 0
+	})
 }
 
 func TestPromptQuestionOnlyForAPerson(t *testing.T) {
@@ -389,6 +394,38 @@ func TestPolicyRequestAlwaysThatCannotBeSaved(t *testing.T) {
 		t.Fatalf("after a failed save: %+v", p)
 	}
 	d.person("POST", deskAnswer, requestAnswer(req.ID, "always"), 200)
+}
+
+// Nobody hears "saved" before the file has the change, and no second answer
+// lands while it is being written.
+func TestPolicyRequestAlwaysWaitsForTheFile(t *testing.T) {
+	d := newDesk(t, `{"mode":"ask"}`)
+	d.claim()
+	req := d.ask(askFull)
+	unlock, err := d.lockPolicy()
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan int, 1)
+	go func() {
+		done <- deskCall(d.Handler(), "POST", deskAnswer, requestAnswer(req.ID, "always"), d.phone).Code
+	}()
+	eventually(t, "the save starts", func() bool {
+		d.desk.lock()
+		defer d.desk.mu.Unlock()
+		return d.desk.asks["sim1"].saving == req.ID
+	})
+	if p := d.policy(); p.Mode != "ask" || p.Request.State != RequestWaiting {
+		t.Errorf("before the write: %+v", p)
+	}
+	d.person("POST", deskAnswer, requestAnswer(req.ID, "deny"), 409)
+	unlock()
+	if code := <-done; code != 200 {
+		t.Fatalf("always: %d", code)
+	}
+	if p := d.policy(); p.Mode != "full" || p.Request.State != RequestSaved {
+		t.Fatalf("after the write: %+v", p)
+	}
 }
 
 func TestPolicyRequestDenied(t *testing.T) {

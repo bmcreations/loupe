@@ -129,6 +129,7 @@ type claimAsks struct {
 	since   time.Time
 	label   string
 	request *PolicyRequest
+	saving  string // the request being written to the policy file
 	denied  []PromptPolicyUpdate
 	grants  []PromptPolicyUpdate
 }
@@ -193,6 +194,7 @@ func (d *promptDesk) saw(id string, p *target.Prompt) {
 	case q == nil:
 	case p == nil || p.AnsweredBy != "person":
 		delete(d.questions, id)
+		delete(d.looked, id)
 		d.bump()
 	case q.Prompt.ID != p.ID:
 		next := *q
@@ -327,25 +329,50 @@ func (d *promptDesk) file(id, label, key string, since time.Time, agent string, 
 	return *a.request, false
 }
 
-// settle moves the request named from one state to another and returns its
-// change, or ok false when it is not there in that state.
-func (d *promptDesk) settle(b *claimBook, id, request, from, to string) (u PromptPolicyUpdate, ok bool) {
+// settle answers the waiting request named, granting or denying it, and
+// returns its change, or ok false when it is not there to answer.
+func (d *promptDesk) settle(b *claimBook, id, request, to string) (u PromptPolicyUpdate, ok bool) {
 	d.withAsks(b, id, func(a *claimAsks) {
-		if a.request == nil || a.request.ID != request || a.request.State != from {
+		if !a.open(request) {
 			return
 		}
 		u, ok = a.request.change(), true
 		a.request.State = to
-		switch to {
-		case RequestGranted:
+		if to == RequestGranted {
 			a.ungrant(u)
 			a.grants = append(a.grants, u)
-		case RequestDenied:
+		} else {
 			a.denied = append(a.denied, u)
 		}
 		d.bump()
 	})
 	return u, ok
+}
+
+// reserve holds the waiting request named for the caller to save, so no other
+// answer lands meanwhile. It still reads as waiting: stored marks it saved
+// once the file has it. The caller must unreserve it either way.
+func (d *promptDesk) reserve(b *claimBook, id, request string) (u PromptPolicyUpdate, ok bool) {
+	d.withAsks(b, id, func(a *claimAsks) {
+		if a.open(request) {
+			u, ok = a.request.change(), true
+			a.saving = request
+		}
+	})
+	return u, ok
+}
+
+func (d *promptDesk) unreserve(id, request string) {
+	d.lock()
+	defer d.mu.Unlock()
+	if a := d.asks[id]; a != nil && a.saving == request {
+		a.saving = ""
+	}
+}
+
+// open reports whether the request named can be answered now.
+func (a *claimAsks) open(request string) bool {
+	return a.request != nil && a.request.ID == request && a.request.State == RequestWaiting && a.saving != request
 }
 
 // list is everything waiting, oldest first, with this Mac's own only unless
@@ -422,7 +449,9 @@ func (s *Server) recheckQuestions() {
 			d.lock()
 			defer d.mu.Unlock()
 			delete(d.looking, id)
-			d.looked[id] = time.Now()
+			if d.questions[id] != nil {
+				d.looked[id] = time.Now()
+			}
 		}()
 	}
 }
@@ -767,7 +796,15 @@ func (s *Server) answerRequest(w http.ResponseWriter, r *http.Request, t target.
 		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: "a request's choice is grant, always or deny"})
 		return
 	}
-	change, ok := s.desk.settle(s.claims, t.ID(), req.Request, RequestWaiting, to)
+	var change PromptPolicyUpdate
+	var ok bool
+	if to == RequestSaved {
+		if change, ok = s.desk.reserve(s.claims, t.ID(), req.Request); ok {
+			defer s.desk.unreserve(t.ID(), req.Request)
+		}
+	} else {
+		change, ok = s.desk.settle(s.claims, t.ID(), req.Request, to)
+	}
 	if !ok {
 		writeJSON(w, http.StatusConflict, ErrorResponse{
 			Code: ErrCodeRequestGone, Error: "request " + req.Request + " is gone: it was answered or replaced, or the agent released the device",
@@ -776,9 +813,7 @@ func (s *Server) answerRequest(w http.ResponseWriter, r *http.Request, t target.
 	}
 	var err error
 	if to == RequestSaved {
-		if err = s.savePolicy(t.ID(), change); err != nil {
-			s.desk.settle(s.claims, t.ID(), req.Request, RequestSaved, RequestWaiting)
-		}
+		err = s.savePolicy(t.ID(), change)
 	}
 	s.traceInputWith(r, t.ID(), "promptPolicyAnswer", inputCaller{phone: phone}, err, map[string]any{
 		"request": req.Request, "choice": req.Choice, "change": change,

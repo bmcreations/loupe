@@ -703,7 +703,8 @@ A person's later change to the same setting ends the grant for it.
 
 `GET /api/prompts/questions` lists what waits for a person, oldest first, on
 this Mac and its peers. A prompt is listed once it stops an agent's input, and
-leaves when it closes or that agent's claim ends.
+leaves when it closes, even if the agent has released the device by then. A
+request leaves when it is answered or the claim ends.
 
 ```json
 {"seq":7,"questions":[
@@ -730,7 +731,8 @@ the button was pressed but the rule was not saved, `ruleError` says why.
 | Status | `code` | Meaning |
 |---|---|---|
 | 403 | `pairedPhoneRequired` | The caller is not a paired phone. |
-| 409 | `promptGone` | The prompt closed or changed first. |
+| 409 | `promptGone` | The prompt closed first. |
+| 409 | `promptBlocked` | Another prompt has taken its place. It is in `prompt`; nothing was pressed. |
 | 409 | `requestGone` | The request was answered or replaced, or the claim ended. |
 
 Only a phone's own paired session can answer. Loupe refuses the server token,
