@@ -204,22 +204,32 @@ func (s *Server) promptIn(ctx context.Context, t target.Target, ui *target.UI) *
 		return ui.Prompt
 	}
 	pr, ok := t.(target.Prompter)
-	if !ok || !virtualPromptTarget(t) {
+	if !ok || !readsPrompts(t) {
 		return nil
 	}
 	p := pr.PromptIn(ctx, ui)
-	s.recordPrompt(t.ID(), p)
+	s.recordPrompt(t, p)
 	return p
 }
 
-func virtualPromptTarget(t target.Target) bool {
-	return t.Kind() == target.KindSimulator || t.Kind() == target.KindEmulator
+// readsPrompts reports whether loupe looks for permission prompts on t. An
+// iPhone's are not read yet.
+func readsPrompts(t target.Target) bool {
+	switch t.Kind() {
+	case target.KindSimulator, target.KindEmulator, target.KindDevice:
+		return true
+	}
+	return false
 }
 
-func (s *Server) recordPrompt(id string, p *target.Prompt) {
-	s.prompts.see(id, p)
+func physicalTarget(t target.Target) bool {
+	return t.Kind() == target.KindDevice || t.Kind() == target.KindIOSDevice
+}
+
+func (s *Server) recordPrompt(t target.Target, p *target.Prompt) {
+	s.prompts.see(t.ID(), p)
 	if p != nil {
-		p.AnsweredBy, p.RuleChoice = s.readPromptPolicy().decision(id, p)
+		p.AnsweredBy, p.RuleChoice = s.readPromptPolicy().decision(t.ID(), physicalTarget(t), p)
 	}
 }
 
@@ -229,7 +239,7 @@ func (s *Server) lookForPrompt(ctx context.Context, t target.Target, pr target.P
 	if err != nil {
 		return nil, err
 	}
-	s.recordPrompt(t.ID(), p)
+	s.recordPrompt(t, p)
 	return p, nil
 }
 
@@ -249,7 +259,7 @@ var promptGated = map[string]bool{
 func (s *Server) promptGate(w http.ResponseWriter, r *http.Request, t target.Target, req InputRequest, c inputCaller, matched *target.Node, foundOn string) (done func(), ok bool) {
 	done = func() {}
 	pr, prompts := t.(target.Prompter)
-	if !prompts || !virtualPromptTarget(t) || c.viewer != 0 || c.person || !promptGated[req.Action] {
+	if !prompts || !readsPrompts(t) || c.viewer != 0 || c.person || !promptGated[req.Action] {
 		return done, true
 	}
 	named := req.Action == "tap" && (req.Match != nil || req.Expect != nil)
@@ -275,6 +285,10 @@ func (s *Server) promptGate(w http.ResponseWriter, r *http.Request, t target.Tar
 	}
 	if foundOn != "" && (p == nil || p.ID != foundOn && s.prompts.wasRuleAnswer(t.ID(), foundOn)) {
 		s.refuseGone(w, r, t, req.Action, c, foundOn)
+		return done, false
+	}
+	if err != nil && physicalTarget(t) {
+		s.refuseUnchecked(w, r, t, req.Action, c, err)
 		return done, false
 	}
 	if err != nil || p == nil {
@@ -320,8 +334,9 @@ func namesChoice(p *target.Prompt, req InputRequest, matched *target.Node) bool 
 // promptAfter looks at t until prompt p is gone or replaced, for up to wait,
 // and returns what is up then: nil, another prompt, or p itself. Gone means
 // the app is back, so the next input finds it, or that promptBetweenWait
-// passed without it. p is nil when it is already closing. An error means the
-// last look failed.
+// passed without it. On a physical phone that wait running out is an error: a
+// prompt loupe does not know may be up. p is nil when it is already closing.
+// Any other error means the last look failed.
 func (s *Server) promptAfter(ctx context.Context, t target.Target, pr target.Prompter, p *target.Prompt, wait time.Duration) (*target.Prompt, error) {
 	deadline := time.Now().Add(wait)
 	var between time.Time
@@ -340,6 +355,9 @@ func (s *Server) promptAfter(ctx context.Context, t target.Target, pr target.Pro
 				continue
 			}
 			s.prompts.see(t.ID(), nil)
+			if physicalTarget(t) {
+				return nil, err
+			}
 			return nil, nil
 		}
 		if err == nil && (next == nil || p == nil || next.ID != p.ID) {
@@ -378,6 +396,23 @@ func (s *Server) refuseForPrompt(w http.ResponseWriter, r *http.Request, t targe
 	s.trace.Record(rec)
 	s.noteRefusal(t.ID(), action, c, ErrCodePromptBlocked)
 	writePromptBlocked(w, p, promptInstruction(p))
+}
+
+// refuseUnchecked refuses input to a physical phone whose screen could not be
+// checked: it may show a prompt that is a person's to answer. Simulators and
+// emulators let such input through.
+func (s *Server) refuseUnchecked(w http.ResponseWriter, r *http.Request, t target.Target, action string, c inputCaller, err error) {
+	rec := map[string]any{
+		"kind": "agent", "target": t.ID(), "action": action,
+		"ua": r.UserAgent(), "refused": ErrCodePromptBlocked, "err": err.Error(),
+	}
+	c.annotate(rec)
+	s.trace.Record(rec)
+	s.noteRefusal(t.ID(), action, c, ErrCodePromptBlocked)
+	writeJSON(w, http.StatusConflict, ErrorResponse{
+		Error: fmt.Sprintf("could not check the phone for a permission prompt, so the input was not sent; try again, and ask a person to look at the phone if it keeps failing: %v", err),
+		Code:  ErrCodePromptBlocked,
+	})
 }
 
 func promptInstruction(p *target.Prompt) string {
@@ -477,14 +512,13 @@ func (s *Server) ownerRefuses(w http.ResponseWriter, r *http.Request, pt *target
 }
 
 // canAnswer reports whether prompts on t can be answered through this server.
-// A physical device's are not read yet.
 func canAnswer(t target.Target) bool {
 	if _, ok := t.(*target.PeerTarget); ok {
 		return true
 	}
 	_, prompts := t.(target.Prompter)
 	_, acts := t.(target.Actuator)
-	return prompts && acts && virtualPromptTarget(t)
+	return prompts && acts && readsPrompts(t)
 }
 
 // answerError is an answer that did not settle the prompt it named.

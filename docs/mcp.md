@@ -85,9 +85,9 @@ that can serve the launch and lists the rest as skipped; `[]` or `["none"]`
 loads none; names load exactly those or fail. The answer's `with` names each
 extension loaded or skipped, and why.
 
-`answer_prompt` answers a system permission prompt on a simulator or an
-emulator. `ui` puts the prompt on its own line under the header, and a call
-the prompt blocks fails with `promptBlocked` and the same line:
+`answer_prompt` answers a system permission prompt on an Android phone, an
+emulator or an iOS simulator. `ui` puts the prompt on its own line under the
+header, and a call the prompt blocks fails with `promptBlocked` and the same line:
 
 ```
 prompt p_1a2b3c4d contacts for com.example.app: allow | deny

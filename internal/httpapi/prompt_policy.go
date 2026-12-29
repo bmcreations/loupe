@@ -54,7 +54,23 @@ func validPermission(name string) bool {
 	return name != target.PromptUnknown && slices.Contains(promptPermissions, name)
 }
 
-func (p PromptPolicy) effective(id string) PromptPolicy {
+// effective is the policy enforced on one device. The rules for all devices
+// stop at simulators and emulators, so a physical phone takes only its own,
+// and every mode asks a person there: full is to hand prompts to the agent
+// only until its claim is released, and nothing ends it then yet.
+func (p PromptPolicy) effective(id string, physical bool) PromptPolicy {
+	if physical {
+		p.Rules = nil
+	}
+	p = p.merged(id)
+	if physical {
+		p.Mode = "ask"
+	}
+	return p
+}
+
+// merged lays the overrides for id over the defaults.
+func (p PromptPolicy) merged(id string) PromptPolicy {
 	local := p.Targets[id]
 	p.Targets = nil
 	if local.Mode != "" {
@@ -69,8 +85,12 @@ func (p PromptPolicy) effective(id string) PromptPolicy {
 	return p
 }
 
-func (p PromptPolicy) outcome(permission string) string {
-	if rule := p.Rules[permission]; permission != target.PromptUnknown && rule != "" {
+// outcome is ask, agent, deny or allow for a prompt that offers a grant an
+// allow rule may pick (allowOnce, allowWhileUsing, allow) or offers none, in
+// which case the mode decides in place of the rule.
+func (p PromptPolicy) outcome(permission string, grant bool) string {
+	rule := p.Rules[permission]
+	if permission != target.PromptUnknown && rule != "" && (rule != "allow" || grant) {
 		return rule
 	}
 	if p.Mode == "ask" {
@@ -79,43 +99,41 @@ func (p PromptPolicy) outcome(permission string) string {
 	return "agent"
 }
 
-func (p PromptPolicy) decision(id string, prompt *target.Prompt) (who, choice string) {
-	p = p.effective(id)
-	switch p.outcome(prompt.Permission) {
+// decision is who answers prompt on the device id, and a rule's choice.
+func (p PromptPolicy) decision(id string, physical bool, prompt *target.Prompt) (who, choice string) {
+	grant := ""
+	for _, name := range []string{"allowOnce", "allowWhileUsing", "allow"} {
+		if prompt.Choice(name) != nil {
+			grant = name
+			break
+		}
+	}
+	switch p.effective(id, physical).outcome(prompt.Permission, grant != "") {
 	case "ask":
 		return "person", ""
 	case "deny":
 		return "rule", "deny"
 	case "allow":
-		for _, name := range []string{"allowOnce", "allowWhileUsing", "allow"} {
-			if prompt.Choice(name) != nil {
-				return "rule", name
-			}
-		}
-		// No grant the rule may make. Fall through to the mode.
-		if p.Mode == "ask" {
-			return "person", ""
-		}
+		return "rule", grant
 	}
 	return PromptAnsweredByAgent, ""
 }
 
-// looseness ranks who answers permission, tightest first. The modes auto and
-// full differ only on a physical device, where auto asks a person.
-func (p PromptPolicy) looseness(permission string, physical bool) int {
-	outcome := p.outcome(permission)
-	ruled := permission != target.PromptUnknown && p.Rules[permission] != ""
-	if physical && !ruled && p.Mode != "full" {
-		outcome = "ask"
+// views are the policies p can amount to for id. The file does not say
+// whether id is a physical device, so it counts as both. The last is a
+// physical device once full means something there: full is already looser
+// than auto, so that no agent can store it before then.
+func (p PromptPolicy) views(id string) []PromptPolicy {
+	later := p.effective(id, true)
+	if p.merged(id).Mode == "full" {
+		later.Mode = "full"
 	}
-	return slices.Index([]string{"deny", "ask", "agent", "allow"}, outcome)
+	return []PromptPolicy{p.effective(id, false), p.effective(id, true), later}
 }
 
 // loosens reports whether p is looser than old for any permission on any
-// target: those either overrides, and "" for one with no overrides. Physical
-// devices count although loupe does not read their prompts yet, so that no
-// agent can store a policy for them now. Unknown compares the modes, even
-// when every other permission has a rule.
+// target: those either overrides, and "" for one with no overrides. Unknown
+// compares the modes, even when every other permission has a rule.
 func (p PromptPolicy) loosens(old PromptPolicy) bool {
 	ids := map[string]bool{"": true}
 	for id := range old.Targets {
@@ -124,12 +142,15 @@ func (p PromptPolicy) loosens(old PromptPolicy) bool {
 	for id := range p.Targets {
 		ids[id] = true
 	}
+	rank := []string{"deny", "ask", "agent", "allow"} // tightest first
 	for id := range ids {
-		before, after := old.effective(id), p.effective(id)
-		for _, perm := range promptPermissions {
-			for _, physical := range []bool{false, true} {
-				if after.looseness(perm, physical) > before.looseness(perm, physical) {
-					return true
+		before, after := old.views(id), p.views(id)
+		for i := range before {
+			for _, perm := range promptPermissions {
+				for _, grant := range []bool{true, false} {
+					if slices.Index(rank, after[i].outcome(perm, grant)) > slices.Index(rank, before[i].outcome(perm, grant)) {
+						return true
+					}
 				}
 			}
 		}
@@ -333,7 +354,7 @@ func (s *Server) handlePromptPolicy(w http.ResponseWriter, r *http.Request) {
 		// A peer's transport needs well-formed JSON before it can forward it.
 		r.Body = io.NopCloser(bytes.NewReader(raw))
 	}
-	id := q.Get("target")
+	id, physical := q.Get("target"), false
 	if id != "" {
 		t, ok := s.agentTarget(w, r)
 		if !ok {
@@ -345,7 +366,7 @@ func (s *Server) handlePromptPolicy(w http.ResponseWriter, r *http.Request) {
 			s.forwardToOwner(w, r, pt, "/api/prompts/policy", "", "")
 			return
 		}
-		id = t.ID()
+		id, physical = t.ID(), physicalTarget(t)
 	}
 	var p PromptPolicy
 	if r.Method == http.MethodPut {
@@ -379,7 +400,7 @@ func (s *Server) handlePromptPolicy(w http.ResponseWriter, r *http.Request) {
 		p = s.readPromptPolicy()
 	}
 	if id != "" {
-		p = p.effective(id)
+		p = p.effective(id, physical)
 	}
 	writeJSON(w, http.StatusOK, p)
 }

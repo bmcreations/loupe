@@ -31,7 +31,7 @@ Common refusals on routes that change a device:
 | 409 | `claimLapsed` | The caller's own claim ran out (no call for 10 minutes) and nobody has claimed since. Claim again. |
 | 409 | `handsOff` | The target is marked off limits. No retry time. |
 | 409 | `interrupted` | A person sent an interrupt flag the agent has not read ([flags.md](flags.md)). |
-| 409 | `promptBlocked` | A system permission prompt covers the app, so the input would not reach it. `prompt` describes it. See [Permission prompts](#permission-prompts). |
+| 409 | `promptBlocked` | A system permission prompt covers the app, so the input would not reach it. `prompt` describes it. Without `prompt`, a physical phone could not be checked for one: retry, then ask a person to look at it. See [Permission prompts](#permission-prompts). |
 | 503 | `claimLockBusy` | `POST` or `DELETE /api/claims`, the holder's boot, or a shutdown, reset or delete: another loupe server on the Mac held the claims lock for 5 seconds. Nothing changed. Has a `Retry-After` header. Retry. |
 | 503 | none | A tree read (`/api/ui`, `match`, `expect`, `scroll`) on a simulator found no app in front for 3 seconds: an app is still launching or SpringBoard is restarting. A dump already underway is allowed to finish. `Retry-After: 2`. Retry. |
 
@@ -148,8 +148,8 @@ whatever the parameters:
 | `choices` | The buttons, in the order drawn. Their names don't depend on the language: `allow`, `deny`, `allowOnce`, `allowWhileUsing`, `allowAlways`, `allowLimited`, `continue` and a few more. A button loupe has no name for goes by its label. |
 | `answeredBy` | `agent`, `person` or `rule`. [Permission prompts](#permission-prompts) describes what to do next. |
 
-Only simulators and emulators report `prompt`. A physical device's prompt
-still shows in the tree as ordinary nodes, without this field.
+Android phones, emulators and iOS simulators report `prompt`. Loupe doesn't
+look for prompts on an iPhone or a cloud device.
 
 ### `GET /api/screenshot?target=<id>`
 
@@ -548,7 +548,8 @@ name the URL as `scheme://host/…`.
 
 #### Permission prompts
 
-On a simulator or emulator, check `prompt.answeredBy` before acting.
+On an Android phone, an emulator or an iOS simulator, check
+`prompt.answeredBy` before acting.
 `GET /api/ui` reports the prompt without pressing a button. Loupe checks
 again before an agent's `tap`, `swipe`, `scroll`, `pinch`, `longPress`, `text`,
 `key`, `button` or `/api/drop`. Hands off, another agent's claim and the human
@@ -588,10 +589,12 @@ button. A bare `x`, `y` never counts as an answer.
 A `wait` that misses keeps `noMatch` and adds `prompt`. `launch`, `terminate`,
 `openURL` and `rotate` still work under a prompt.
 
-The policy covers only recognised system permission prompts. Loupe leaves
-physical device input unchecked. It does not answer password, Apple Account
+The policy covers only recognised system permission prompts. Loupe doesn't
+check input to an iPhone or a cloud device. It does not answer password, Apple Account
 or payment sheets, or alerts drawn by the app. If the initial screen check
-fails or exceeds 3 seconds, ordinary input can still go through. The second
+fails or exceeds 3 seconds, ordinary input can still go through on a simulator
+or emulator. A physical phone refuses it with 409 `promptBlocked` and no
+`prompt`. The second
 screen after `continue` on iOS contacts is missing from the accessibility
 tree. Loupe cannot report or guard it. Use a screenshot to check that screen.
 
@@ -622,9 +625,13 @@ grants location only on one emulator.
 Loupe checks the device rule, the all-devices rule, the device mode and
 the all-devices mode, in that order. The first match wins. Mode `ask`
 requires a person. Both `auto` and `full` let the agent answer on simulators
-and emulators. They differ only on physical devices, whose prompts loupe
-doesn't read yet: `auto` will ask a person there, so going from `auto` to
-`full` counts as loosening. An `unknown` permission always follows the mode.
+and emulators. An `unknown` permission always follows the mode.
+
+A physical Android phone is stricter. The all-devices rules don't apply to
+it, so only a rule under its own serial in `targets` can let the agent or loupe
+answer. Without one a person answers in every mode, on the phone or in a
+viewer, and GET with its `?target=` returns `"mode":"ask"`. `full` has no extra
+effect there yet, but changing from `auto` to `full` still counts as loosening.
 
 Rules are `ask`, `agent`, `deny` or `allow`. A deny rule needs a `deny` button.
 Allow tries `allowOnce`, then `allowWhileUsing`, then `allow`. It never picks

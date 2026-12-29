@@ -653,7 +653,7 @@ func (s *Server) handleInput(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.Action == "answer" && !canAnswer(t) {
 		writeJSON(w, http.StatusNotImplemented, ErrorResponse{
-			Error: fmt.Sprintf("loupe cannot answer permission prompts on %q; it does on simulators and emulators", t.ID()),
+			Error: fmt.Sprintf("loupe cannot answer permission prompts on %q; it does on Android devices, emulators and iOS simulators", t.ID()),
 			Code:  ErrCodeNotSupported,
 		})
 		return
