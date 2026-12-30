@@ -60,8 +60,6 @@ type Server struct {
 	// restores holds what claim-scoped settings were before a claim changed
 	// them, so the claim's end can put them back (settingsrestore.go).
 	restores settingsLedger
-	// bgBoots holds the ids of AVDs with a wait=0 boot running.
-	bgBoots sync.Map
 	// exts is the registry /api/ext/ passes through to (extension.go).
 	exts *extensionRegistry
 	// managed adds and removes the extensions loupe runs itself

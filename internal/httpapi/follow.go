@@ -27,6 +27,7 @@ type followChanges struct {
 type followBoot struct {
 	id, agent, session string
 	since              time.Time
+	detached           bool
 }
 
 func (f *followChanges) notify() {
@@ -49,17 +50,39 @@ func (f *followChanges) bump() {
 // Two callers can be waiting for the same device to boot. One timing out
 // must not remove the other's boot.
 func (f *followChanges) boot(id string, c inputCaller, since time.Time) func() {
+	return f.startBoot(id, c, since, false)
+}
+
+// A wait=0 boot has one worker but may be followed by several sessions.
+// Only the first caller gets a finish function and starts the worker.
+func (f *followChanges) startBoot(id string, c inputCaller, since time.Time, detached bool) func() {
 	if c.person || c.viewer != 0 {
 		c = inputCaller{}
 	}
-	b := &followBoot{id, c.agent, c.session, since}
 	f.mu.Lock()
+	defer f.mu.Unlock()
+	joined := false
+	if detached {
+		for _, active := range f.boots {
+			if active.detached && active.id == id {
+				if c.session == "" || active.session == c.session {
+					return nil
+				}
+				joined = true
+			}
+		}
+	}
+	b := &followBoot{id, c.agent, c.session, since, detached}
 	f.boots = append(f.boots, b)
 	f.bump()
-	f.mu.Unlock()
+	if joined {
+		return nil
+	}
 	return func() {
 		f.mu.Lock()
-		f.boots = slices.DeleteFunc(f.boots, func(active *followBoot) bool { return active == b })
+		f.boots = slices.DeleteFunc(f.boots, func(active *followBoot) bool {
+			return active == b || detached && active.detached && active.id == id
+		})
 		f.bump()
 		f.mu.Unlock()
 	}

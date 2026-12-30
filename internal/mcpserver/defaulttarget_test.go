@@ -7,9 +7,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"testing"
 
+	"github.com/bmcreations/loupe/internal/httpapi"
+	"github.com/bmcreations/loupe/internal/target"
+	"github.com/bmcreations/loupe/internal/target/ios"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -72,6 +76,48 @@ func TestMissingTargetWithSeveralRunningSaysSo(t *testing.T) {
 	}
 	if got := uiTarget(f); got != "" {
 		t.Fatalf("ui reached the server with target %q", got)
+	}
+}
+
+func TestMissingTargetCountsPhoneThatNeedsCableForVideo(t *testing.T) {
+	m := httpapi.NewManager(target.Options{})
+	t.Cleanup(m.Shutdown)
+	m.SyncIOSDevices([]ios.DeviceInfo{{UDID: "phone", OSVersion: "26.6", Transport: "localNetwork"}})
+	phone := m.Targets(t.Context())[0]
+	sim := httpapi.TargetInfo{ID: "sim:A", State: "device", Available: true}
+	stale := phone
+	stale.ID, stale.Server, stale.Reason = "peer/"+phone.ID, "peer", httpapi.ErrCodeServerDown
+	for _, tc := range []struct {
+		name string
+		rows []httpapi.TargetInfo
+		want string
+	}{
+		{"alone", []httpapi.TargetInfo{phone}, phone.ID},
+		{"with simulator", []httpapi.TargetInfo{phone, sim}, ""},
+		{"unreachable peer", []httpapi.TargetInfo{stale, sim}, sim.ID},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rows, err := json.Marshal(tc.rows)
+			if err != nil {
+				t.Fatal(err)
+			}
+			f := targetsFake(string(rows))
+			cs, stop := connect(t, f)
+			defer stop()
+			res := call(t, cs, "screenshot", nil)
+			want := []string{"GET /api/targets"}
+			if tc.want != "" {
+				want = append(want, "GET /api/screenshot?target="+url.QueryEscape(tc.want))
+				if res.IsError {
+					t.Errorf("screenshot: %s", text(res))
+				}
+			} else if !res.IsError || !strings.Contains(text(res), "2 devices are running") {
+				t.Errorf("want ambiguous target, got %q", text(res))
+			}
+			if got := f.requests(); !slices.Equal(got, want) {
+				t.Fatalf("requests %v, want %v", got, want)
+			}
+		})
 	}
 }
 

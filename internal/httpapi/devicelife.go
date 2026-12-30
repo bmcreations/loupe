@@ -682,13 +682,11 @@ func (s *Server) bootInBackground(w http.ResponseWriter, r *http.Request, id, pl
 // caller's claim hold when the boot does. /api/preview/start's prewarm uses
 // it too.
 func (s *Server) bootDetached(r *http.Request, id, platform string, st target.Starter, c inputCaller, began time.Time, unhold func()) {
-	if _, running := s.bgBoots.LoadOrStore(id, true); running {
+	if finishBoot := s.mgr.follow.startBoot(id, c, began, true); finishBoot == nil {
 		unhold()
 	} else {
-		finishBoot := s.mgr.follow.boot(id, c, began)
 		go func() {
 			defer finishBoot()
-			defer s.bgBoots.Delete(id)
 			defer unhold()
 			ctx, cancel := context.WithTimeout(context.Background(), bootWaitMax)
 			defer cancel()

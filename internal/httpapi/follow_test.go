@@ -233,6 +233,51 @@ func TestFollowBoot(t *testing.T) {
 	}
 }
 
+func TestFollowJoinedBackgroundBoot(t *testing.T) {
+	s := followServer()
+	d := &lifeTarget{describingTarget: describingTarget{id: "avd:test"}, boots: true, holdBoot: make(chan struct{}), bootEntered: make(chan struct{}, 3)}
+	s.mgr.Register(d)
+	const path = "/api/devices/boot?target=avd:test&wait=0"
+	for _, session := range []string{"first", "second", "second"} {
+		if w := doRecord(s, http.MethodPost, path, as("agent", session)); w.Code != http.StatusAccepted {
+			close(d.holdBoot)
+			t.Fatalf("boot: %d %s", w.Code, w.Body)
+		}
+	}
+	for _, session := range []string{"first", "second"} {
+		got := getFollow(t, s, "mode=session:"+session)
+		if got.Reason != FollowBoot || got.Session != session || got.Readiness != FollowWaiting {
+			t.Errorf("session %s: %+v", session, got)
+		}
+	}
+	rev, _, boots := s.mgr.follow.watch()
+	close(d.holdBoot)
+	after := decode[FollowResponse](t, answer(t, pollFollow(t.Context(), s, rev)))
+	if len(boots) != 2 || after.Target != nil || d.bootCalls.Load() != 1 {
+		t.Fatalf("%d session entries, after %+v, %d boots", len(boots), after, d.bootCalls.Load())
+	}
+}
+
+func TestFollowIdleSimulatorShutdown(t *testing.T) {
+	s := followServer()
+	sim := bootedSim(t, s.mgr, "SIM-FOLLOW")
+	s.claims.acted(sim.ID(), "a")
+	before := getFollow(t, s, "mode=active")
+	old := stopSim
+	t.Cleanup(func() { stopSim = old })
+	stopSim = func(sim *ios.Simulator, _ context.Context, _ time.Duration, _ func() bool) (bool, error) {
+		info := sim.Info()
+		info.State = "Shutdown"
+		sim.Update(info)
+		return true, nil
+	}
+	s.mgr.stopIdleSimulator(t.Context(), sim, time.Minute)
+	after := getFollow(t, s, "mode=active")
+	if before.Readiness != FollowReady || after.Readiness != FollowWaiting || after.Rev <= before.Rev {
+		t.Fatalf("idle shutdown: before %+v, after %+v", before, after)
+	}
+}
+
 func TestFollowSharedClaims(t *testing.T) {
 	fastWaitTick(t)
 	path := filepath.Join(t.TempDir(), "claims.json")

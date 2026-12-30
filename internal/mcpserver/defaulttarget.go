@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/bmcreations/loupe/internal/target"
+	"github.com/bmcreations/loupe/internal/target/ios"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -81,7 +83,7 @@ func defaultTargetMiddleware(c *Client) mcp.Middleware {
 }
 
 // pickTarget is the target a call without one drives: the -target flag's, or
-// the one device that is up and available.
+// the one running device an agent can reach.
 func (c *Client) pickTarget(ctx context.Context) (string, error) {
 	if c.defaultTarget != "" {
 		return c.defaultTarget, nil
@@ -91,16 +93,21 @@ func (c *Client) pickTarget(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("no target given, and listing targets to pick one failed: %w", err)
 	}
 	var rows []struct {
-		ID        string `json:"id"`
-		State     string `json:"state"`
-		Available bool   `json:"available"`
+		ID        string      `json:"id"`
+		Kind      target.Kind `json:"kind"`
+		Reason    string      `json:"reason"`
+		State     string      `json:"state"`
+		Available bool        `json:"available"`
 	}
 	if err := json.Unmarshal(b, &rows); err != nil {
 		return "", fmt.Errorf("no target given, and the targets list did not parse: %w", err)
 	}
 	var up []string
 	for _, t := range rows {
-		if t.State == "device" && t.Available {
+		// A cable requirement blocks video but leaves screenshots and launch
+		// usable. A stale peer can also report "device", with reason serverDown.
+		needsCable := t.Kind == target.KindIOSDevice && t.Reason == ios.ErrIOSStreamNeedsCable.Error()
+		if t.State == "device" && (t.Available || needsCable) {
 			up = append(up, t.ID)
 		}
 	}
