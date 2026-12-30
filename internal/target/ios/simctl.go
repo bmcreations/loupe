@@ -2,6 +2,8 @@ package ios
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -10,8 +12,8 @@ import (
 
 // Every simctl command that reaches inside an existing simulator goes
 // through this file. The guarded doors (simctlCmd, simctlOn, launchctlOn,
-// simctlLaunchOn, simctlArgv) call wake first and hand its error back the
-// way the command's own error would come; the list doors never wake, so
+// launchctlList, simctlLaunchOn, simctlArgv) call wake first and return
+// its error like a command error. The simctl list doors never wake, so
 // listing simulators or reading their state cannot start one. simctl_door_test.go
 // fails the build on a simctl command assembled anywhere else.
 
@@ -91,6 +93,29 @@ func launchctlOn(ctx context.Context, udid string, args ...string) ([]byte, erro
 		return nil, err
 	}
 	return simLaunchctl(ctx, udid, args...)
+}
+
+// launchctlList wakes and holds the simulator even when we can read its
+// running jobs from the host without spawning launchctl.
+func (s *Simulator) launchctlList(ctx context.Context) (string, error) {
+	udid := s.UDID()
+	defer holdOn(udid)()
+	err := wake(ctx, udid)
+	if err == nil {
+		if list, ok := simulatorJobs(udid); ok && ctx.Err() == nil {
+			return list, nil
+		}
+		var out []byte
+		out, err = simLaunchctl(ctx, udid, "list")
+		if err == nil {
+			return string(out), nil
+		}
+	}
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		// A killed process reports only "signal: killed".
+		return "", errors.New("launchctl list: timed out waiting for the simulator")
+	}
+	return "", fmt.Errorf("launchctl list: %w", err)
 }
 
 // launchctlPassive runs launchctl inside udid's simulator without waking it
