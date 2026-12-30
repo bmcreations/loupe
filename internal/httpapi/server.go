@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -13,6 +14,8 @@ import (
 	"io"
 	"io/fs"
 	"net/http"
+	"path"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -100,11 +103,8 @@ type Server struct {
 	// lan is what /api/lan answers with (lan.go); nil turns it off.
 	lan *lanListen
 
-	// indexHTML is the client page with its script reference stamped with a
-	// content hash, and build is that hash.
-	indexHTML []byte
-	js        map[string][]byte
-	build     string
+	assets map[string]clientAsset
+	build  string
 
 	// token is the shared secret every request must present. Empty disables
 	// the check entirely, which is what -no-auth selects.
@@ -234,7 +234,9 @@ func NewServer(mgr *Manager, web fs.FS, tracer *trace.Writer) *Server {
 	mgr.useClaims(s.claims)
 	mgr.SetHandsOff(s.claims.isHandsOff)
 	mgr.SetOnUnregister(s.previews.drop)
-	s.build, s.indexHTML, s.js = stampIndex(web)
+	build, page, files := stampIndex(web)
+	s.build = build
+	s.assets = clientAssets(web, page, files)
 	return s
 }
 
@@ -243,29 +245,28 @@ var clientModules = []string{"jitter.js", "transport.js", "pane.js", "panes.js",
 // no-store does not evict a URL a browser already cached, and iOS will not
 // drop it, so a URL that does not change with the content keeps serving the
 // old file.
-func stampIndex(web fs.FS) (build string, page []byte, js map[string][]byte) {
+func stampIndex(web fs.FS) (build string, page []byte, files map[string][]byte) {
 	h := sha256.New()
-	names := append([]string{"app.js", "style.css"}, clientModules...)
-	for _, name := range names {
+	files = make(map[string][]byte)
+	for _, name := range append([]string{"app.js", "style.css"}, clientModules...) {
 		b, err := fs.ReadFile(web, name)
 		if err != nil {
 			continue
 		}
-		_, _ = h.Write(b)
+		// Hash the same snapshot we serve, including boundaries: moving bytes
+		// between files must change both immutable URLs.
+		fmt.Fprintf(h, "%s:%d:", name, len(b))
+		h.Write(b)
+		files[name] = b
 	}
-	build = hex.EncodeToString(h.Sum(nil))[:10]
+	build = hex.EncodeToString(h.Sum(nil)[:16])
 
-	page, err := fs.ReadFile(web, "index.html")
-	if err != nil {
-		return build, nil, nil
-	}
+	page, _ = fs.ReadFile(web, "index.html")
 	page = bytes.ReplaceAll(page, []byte(`src="/app.js"`), []byte(`src="/app.js?b=`+build+`"`))
 	page = bytes.ReplaceAll(page, []byte(`href="/style.css"`), []byte(`href="/style.css?b=`+build+`"`))
 
-	js = map[string][]byte{}
-	for _, name := range append([]string{"app.js"}, clientModules...) {
-		b, err := fs.ReadFile(web, name)
-		if err != nil {
+	for name, b := range files {
+		if name == "style.css" {
 			continue
 		}
 		for _, dep := range clientModules {
@@ -275,9 +276,50 @@ func stampIndex(web fs.FS) (build string, page []byte, js map[string][]byte) {
 					[]byte(q+`./`+dep+`?b=`+build+q))
 			}
 		}
-		js[name] = b
+		files[name] = b
 	}
-	return build, page, js
+	return build, page, files
+}
+
+type clientAsset struct {
+	plain, gzip []byte
+	stamped     bool
+}
+
+// The embed patterns also pick up text outside the build hash, such as
+// icon.svg. Compress it too, but never give it an immutable URL.
+func clientAssets(web fs.FS, page []byte, files map[string][]byte) map[string]clientAsset {
+	assets := make(map[string]clientAsset)
+	var buf bytes.Buffer
+	zw := gzip.NewWriter(&buf)
+	add := func(name string, b []byte, stamped bool) {
+		buf.Reset()
+		zw.Reset(&buf)
+		zw.Write(b)
+		zw.Close()
+		assets["/"+name] = clientAsset{b, bytes.Clone(buf.Bytes()), stamped}
+	}
+	for name, b := range files {
+		add(name, b, true)
+	}
+	if page != nil {
+		add("index.html", page, false)
+		assets["/"] = assets["/index.html"]
+	}
+	entries, _ := fs.ReadDir(web, ".")
+	for _, e := range entries {
+		name := e.Name()
+		if _, ok := assets["/"+name]; ok || e.IsDir() {
+			continue
+		}
+		switch path.Ext(name) {
+		case ".js", ".css", ".html", ".svg", ".json":
+			if b, err := fs.ReadFile(web, name); err == nil {
+				add(name, b, false)
+			}
+		}
+	}
+	return assets
 }
 
 // route is one entry in the table Handler registers from. Keeping the table
@@ -523,6 +565,54 @@ func (w *statusRecorder) Write(b []byte) (int, error) {
 	return n, err
 }
 
+// ServeContent and FileServer strip Cache-Control on errors. Decide at
+// WriteHeader, when the status of a range or conditional request is known.
+type assetResponse struct {
+	*statusRecorder
+	immutable bool
+}
+
+func (w *assetResponse) WriteHeader(code int) {
+	h := w.Header()
+	if code == http.StatusOK && w.immutable {
+		h.Set("Cache-Control", "private, max-age=31536000, immutable")
+		h.Del("Pragma")
+		h.Del("Expires")
+	} else if code != http.StatusOK {
+		setNoStore(w)
+		if h.Get("Content-Encoding") == "gzip" {
+			h.Del("Content-Encoding")
+			h.Del("Content-Length")
+		}
+	}
+	w.statusRecorder.WriteHeader(code)
+}
+
+// An explicit gzip weight overrides a wildcard, including gzip;q=0.
+func acceptsGzip(h http.Header) bool {
+	wildcard := false
+	for _, line := range h.Values("Accept-Encoding") {
+		for item := range strings.SplitSeq(line, ",") {
+			name, param, weighted := strings.Cut(item, ";")
+			name = strings.TrimSpace(name)
+			if name != "*" && !strings.EqualFold(name, "gzip") {
+				continue
+			}
+			allowed := true
+			if weighted {
+				key, value, _ := strings.Cut(param, "=")
+				q, err := strconv.ParseFloat(strings.TrimSpace(value), 64)
+				allowed = strings.EqualFold(strings.TrimSpace(key), "q") && err == nil && q > 0 && q <= 1
+			}
+			if name != "*" {
+				return allowed
+			}
+			wildcard = allowed
+		}
+	}
+	return wildcard
+}
+
 // handleRoot serves the stamped client page, and everything else from the
 // embedded filesystem.
 //
@@ -531,19 +621,31 @@ func (w *statusRecorder) Write(b []byte) (int, error) {
 // that never loaded from one that loaded and then died, and no way to see
 // which asset a browser actually asked for.
 func (s *Server) handleRoot(w http.ResponseWriter, r *http.Request) {
-	rec := &statusRecorder{ResponseWriter: w}
+	rec := &assetResponse{statusRecorder: &statusRecorder{ResponseWriter: w}}
 	setNoStore(rec)
 	rec.Header().Set("Content-Security-Policy", s.frameAncestors(r))
 
+	asset, ok := s.assets[r.URL.Path]
 	switch {
-	case s.indexHTML != nil && (r.URL.Path == "/" || r.URL.Path == "/index.html"):
-		rec.Header().Set("Content-Type", "text/html; charset=utf-8")
-		_, _ = rec.Write(s.indexHTML)
 	case r.URL.Path == manifestPath:
 		s.handleManifest(rec, r)
-	case len(r.URL.Path) > 1 && s.js[r.URL.Path[1:]] != nil:
-		rec.Header().Set("Content-Type", "text/javascript; charset=utf-8")
-		_, _ = rec.Write(s.js[r.URL.Path[1:]])
+	case ok:
+		// Only cache the exact URL emitted by stampIndex. A share listener
+		// may already have stripped a token from the original query.
+		rec.immutable = asset.stamped && r.URL.RawQuery == "b="+s.build && r.Header.Get(HeaderShare) == "" &&
+			(r.Method == http.MethodGet || r.Method == http.MethodHead)
+		rec.Header().Add("Vary", "Accept-Encoding")
+		body := asset.plain
+		if r.Header.Get("Range") == "" && acceptsGzip(r.Header) {
+			body = asset.gzip
+			rec.Header().Set("Content-Encoding", "gzip")
+			rec.Header().Set("Content-Length", strconv.Itoa(len(body)))
+		}
+		name := r.URL.Path
+		if name == "/" {
+			name = "index.html"
+		}
+		http.ServeContent(rec, r, name, time.Time{}, bytes.NewReader(body))
 	default:
 		http.FileServer(http.FS(s.web)).ServeHTTP(rec, r)
 	}
@@ -780,16 +882,8 @@ func (s *Server) dispatch(conn Conn, sess *session.Session, viewerID uint64, pay
 	}
 }
 
-// noStore stops browsers caching the client.
-//
-// This is not a nicety. Files served from an embed.FS carry a zero modtime, so
-// net/http sends no Last-Modified and there is nothing for the browser to
-// revalidate against. Safari will then reuse a cached copy indefinitely, and
-// every reload silently runs the previous build. That turns a fixed bug into a
-// bug that appears unfixed, which is far more expensive than the bytes saved.
-//
-// The client is a few tens of kilobytes on a link that is already carrying
-// video, so caching it buys nothing worth this failure mode.
+// Embedded files have no Last-Modified. Safari can reuse an unversioned
+// URL indefinitely unless the response explicitly forbids storage.
 func setNoStore(w http.ResponseWriter) {
 	w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
 	w.Header().Set("Pragma", "no-cache")

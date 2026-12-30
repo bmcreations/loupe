@@ -53,7 +53,7 @@ connection.
 | `internal/trace/`, `internal/tspath/` | NDJSON trace writer; how Tailscale carries a viewer (direct, peer relay, DERP) |
 | `internal/quicdial/` | The QUIC client dial every probe and the peer relay use: `quic.DialAddr` that tries every address of a host name, each from a socket of its own family |
 | `internal/awake/` | Holds off the Mac's idle sleep while a viewer or agent is active |
-| `web/` | Browser client: vanilla ES modules, no build step. `app.js` is the only importer of client modules |
+| `web/` | Browser client. Vanilla ES modules with `app.js` as the entry point, no build step |
 | `testdata/client/` | JSON fixtures the `web/*.test.mjs` suites load |
 | `action/` | GitHub Action: install a PR's APK through `/api/install` and comment a viewer link |
 | `action/setup/` | GitHub Action: start loupe and one device on a hosted runner ([ci.md](ci.md)) |
@@ -67,6 +67,14 @@ Can't reach, Can't stream, No devices), `keyboard.js`, `clipboard.js`,
 `record.js`, `inspect.js`, `drop.js` (drop a photo, video or `.apk` on the
 viewer), `control.js` (the agent pill), `sync.js` (synced input across
 panes). Every new module must be listed in `clientModules` (trap 43).
+
+**Client caching.** The browser fetches the HTML on every visit. The server
+stamps the script, stylesheet and module imports with the same `?b=` hash.
+Changing any listed module, `app.js` or `style.css` gives all of them new
+URLs on the next load. The browser can cache the current stamped files
+privately for a year. Old stamps, token links and requests through a share
+listener get `no-store`. The server compresses static text once at startup
+and serves gzip to clients that accept it, except on range requests.
 
 **Synced input.** With two or more panes open, Sync input in the overflow
 menu mirrors what happens in the focused pane onto every other pane. The
