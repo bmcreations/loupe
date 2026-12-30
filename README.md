@@ -47,6 +47,28 @@ For another agent, register `loupe mcp` as an MCP server.
 Loupe also works with [physical iPhones and iPads](docs/ios.md#sign-simcap-with-a-team),
 and you can [open it on your phone](docs/getting-started.md#3-open-it-on-your-phone).
 
+## Use it from your editor or T3 Code
+
+Your agent drives the device through `loupe mcp`, and you can watch it next to
+your work:
+
+- **T3 Code** opens the viewer in its browser panel, and takes flags into its
+  threads ([setup](docs/getting-started.md#t3-code)).
+- **VS Code** has an extension that shows the device in the side bar
+  ([setup](docs/getting-started.md#vs-code)).
+- **[Claude Code](docs/getting-started.md#claude-code),
+  [Claude Desktop](docs/getting-started.md#claude-desktop),
+  [Codex](docs/getting-started.md#codex),
+  [Antigravity](docs/getting-started.md#antigravity),
+  [Cursor (now Grok Build)](docs/getting-started.md#cursor-now-grok-build)** and
+  **[Windsurf (now Devin Desktop)](docs/getting-started.md#windsurf-now-devin-desktop)**
+  connect over MCP. `loupe view -follow active -open` shows the device in your
+  browser.
+
+The editor extension, the viewer link and starting the server on demand are not
+in v0.17.0 or earlier. Until a release has them,
+[build from source](docs/getting-started.md#build-a-current-binary).
+
 ## Things to ask your agent
 
 > Fix this bug, then use Loupe to show me it working on Android and iOS.

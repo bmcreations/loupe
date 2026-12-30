@@ -8,6 +8,7 @@ The top-level `README.md` says what loupe does. Start with
 | Doc | What's in it |
 | --- | --- |
 | [getting-started.md](getting-started.md) | From a clone to a device on your phone, a launchd service and a connected agent |
+| [getting-started.md#5-connect-an-agent](getting-started.md#5-connect-an-agent) | Setup for [T3 Code](getting-started.md#t3-code), [Claude Code](getting-started.md#claude-code), [Claude Desktop](getting-started.md#claude-desktop), [Codex](getting-started.md#codex), [Antigravity](getting-started.md#antigravity), [Cursor](getting-started.md#cursor-now-grok-build), [Windsurf](getting-started.md#windsurf-now-devin-desktop) and [VS Code](getting-started.md#vs-code) with its extension |
 | [running.md](running.md) | Every flag, the settings file, reading the stats overlay, tests and probes |
 | [targets.md](targets.md) | AVDs (boot, pause, idle shutdown, reset, New device), the Android phone keyboard, the clipboard, device frames |
 | [ios.md](ios.md) | iOS simulators through simcap (slim mode, idle freeze/shutdown, WebView/bar hit-tests), physical iPhones and iPads (USB & Wi-Fi), and signing |

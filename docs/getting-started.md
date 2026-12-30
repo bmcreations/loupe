@@ -136,13 +136,203 @@ sleeps it.
 
 ## 5. Connect an agent
 
+An agent reaches loupe through `loupe mcp`. [Build a current binary](#build-a-current-binary),
+then follow the steps for your app: [T3 Code](#t3-code),
+[Claude Code](#claude-code), [Claude Desktop](#claude-desktop),
+[Codex](#codex), [Antigravity](#antigravity),
+[Cursor](#cursor-now-grok-build), [Windsurf](#windsurf-now-devin-desktop) or
+[VS Code](#vs-code).
+
+### Build a current binary
+
+v0.17.0 and earlier releases have no `loupe start`, don't start a server from
+`loupe mcp`, and have neither the `view` tool nor the VS Code extension. For
+those, build from the clone to a path outside it:
+
 ```sh
-cp loupe ~/.local/bin/loupe          # a copy, so make build can replace ./loupe
-claude mcp add loupe -- ~/.local/bin/loupe mcp
+go build -o ~/.local/bin/loupe ./cmd/loupe
+~/.local/bin/loupe start    # starts a server if none is running
+~/.local/bin/loupe setup
 ```
 
-Or install the loupe plugin instead ([mcp.md](mcp.md#plugin)), which a T3
-Code thread needs to receive flags.
+Run `loupe start` first: `loupe setup` starts only the Homebrew service, not a
+source build. [`loupe setup`](cli.md#check-an-install) asks before each change,
+registers the binary you ran it from, and ignores what you haven't installed.
+The message from `loupe start` suggests `brew services start loupe`; skip it,
+because that runs the Homebrew release.
+
+An older install can take the source build's place:
+
+- When nothing is listening on 18456 and Loupe.app's service or the Homebrew
+  formula is installed, lazy start starts that service, not the binary it was
+  run from. Uninstall the older copy.
+- The Claude Code plugin and the VS Code extension take the first binary they
+  find: `$LOUPE_BIN`, Handset.app's, `loupe` on `PATH`,
+  `~/.local/bin/loupe`, then Homebrew's. Uninstall the older copy, or set
+  `LOUPE_BIN` in the environment the app starts in.
+
+To update, run `git pull` and the `go build` line again, then restart the server
+that `loupe start` left running:
+
+```sh
+pkill -f 'loupe -addr 127.0.0.1:18456'
+~/.local/bin/loupe start
+```
+
+In the config files below, replace `/Users/you` with your home directory.
+Apps don't expand `~` there.
+
+### T3 Code
+
+Add the server in **Settings → Tools**, or under `mcpServers` in
+`~/.t3/userdata/settings.json`:
+
+```json
+{
+  "mcpServers": {
+    "loupe": { "command": "/Users/you/.local/bin/loupe", "args": ["mcp"] }
+  }
+}
+```
+
+Agent sessions get it when they next start
+([T3's MCP docs](https://github.com/pingdotgg/t3code/blob/main/docs/user/tools.md)).
+`loupe setup` doesn't edit T3 Code's settings; it suggests the Claude Code
+plugin or `codex mcp add`. For a Claude thread, you can use the
+[plugin](#claude-code) instead of this entry. Don't use both.
+
+To watch the device, ask the agent to open loupe in the browser panel. It calls
+`view`, which returns a sign-in link good once, for two minutes, and opens it
+with `preview_open`. The link is a loopback address, so the panel has to run on
+the Mac that runs loupe.
+
+To send flags from the viewer to T3 threads, set `t3Projects`
+([Sending to T3 Code](flags.md#sending-to-t3-code)). A Claude thread can also
+receive them through the plugin's [channel](mcp.md#flags-over-channels).
+
+### Claude Code
+
+```sh
+claude plugin marketplace add bmcreations/loupe
+claude plugin install loupe@loupe
+```
+
+`loupe setup` asks `Connect it now?` and runs the same two commands. Start a
+new session afterwards. To register the binary directly instead:
+
+```sh
+claude mcp add --scope user loupe -- ~/.local/bin/loupe mcp
+```
+
+Use one or the other; with both, every tool is listed twice. Only the plugin
+can receive flags in a headless session ([mcp.md](mcp.md#setup)).
+
+### Claude Desktop
+
+Open **Settings → Developer → Edit Config**, which opens
+`~/Library/Application Support/Claude/claude_desktop_config.json`. Add loupe
+under `mcpServers`, beside any servers already there:
+
+```json
+{
+  "mcpServers": {
+    "loupe": { "command": "/Users/you/.local/bin/loupe", "args": ["mcp"] }
+  }
+}
+```
+
+Quit Claude Desktop completely and open it again. It asks you to approve tool
+calls. `loupe setup` prints this entry and leaves the file to you.
+
+### Codex
+
+```sh
+codex mcp add loupe -- ~/.local/bin/loupe mcp
+```
+
+`loupe setup` asks `Connect Codex?` and runs this when the `codex` command is
+on `PATH`; with only the app, it prints the entry instead. Without the command,
+add it to `~/.codex/config.toml`:
+
+```toml
+[mcp_servers.loupe]
+command = "/Users/you/.local/bin/loupe"
+args = ["mcp"]
+```
+
+The ChatGPT desktop app, Codex CLI and the Codex IDE extension share that file.
+Restart the one you use.
+
+### Antigravity
+
+With the Antigravity CLI:
+
+```sh
+agy mcp add loupe ~/.local/bin/loupe mcp
+```
+
+Without it, add the [Claude Desktop entry](#claude-desktop) to
+`~/.gemini/config/mcp_config.json`; `loupe setup` prints it. In the CLI, `/mcp`
+reloads the config and shows whether loupe connected.
+
+### Cursor (now Grok Build)
+
+Add the [Claude Desktop entry](#claude-desktop) to `~/.cursor/mcp.json`, or to
+`.cursor/mcp.json` for one project. `loupe setup` prints it under `Cursor`. The
+agent asks for approval before it uses a tool.
+
+For the screen beside your code, install the
+[extension](#vs-code) with **Extensions: Install from VSIX…**.
+
+### Windsurf (now Devin Desktop)
+
+Add the [Claude Desktop entry](#claude-desktop) to
+`~/.config/devin/mcp_config.json`, or to `.devin/mcp_config.json` for one
+project. In the Agents window, **Customize → MCPs** lists it. `loupe setup`
+still names Windsurf and its Cascade menu; use the paths here instead. Devin
+asks for approval before each MCP tool unless you allow it.
+
+The [extension](#vs-code) has not been tested in Devin Desktop.
+
+### VS Code
+
+Register the server:
+
+```sh
+code --add-mcp "{\"name\":\"loupe\",\"command\":\"$HOME/.local/bin/loupe\",\"args\":[\"mcp\"]}"
+```
+
+`loupe setup` asks `Connect VS Code?` and runs this when `code` is on `PATH`.
+Without it, run **MCP: Open User Configuration** and add:
+
+```json
+{
+  "servers": {
+    "loupe": { "type": "stdio", "command": "/Users/you/.local/bin/loupe", "args": ["mcp"] }
+  }
+}
+```
+
+Approve the server when VS Code asks.
+
+The extension shows the device your agent is using in the secondary side bar.
+It is a viewer: it doesn't register the MCP server. No release or extension
+marketplace ships it yet, so package it from the clone, with Node.js:
+
+```sh
+dir=$(mktemp -d)
+cp editors/vscode/*.js editors/vscode/package.json LICENSE "$dir"
+(cd "$dir" && npx -y @vscode/vsce package --no-dependencies -o ~/Downloads/loupe.vsix)
+code --install-extension ~/Downloads/loupe.vsix
+```
+
+Without the `code` command, run **Extensions: Install from VSIX…** and pick the
+file. Open the **Loupe** view, and press **Start** if no server is running. The
+view asks you to update loupe when the running server is too old for it. The
+`loupe.follow` setting picks which device it shows: `active`, or
+`session:<id>` for one agent's.
+
+### What the agent can do
 
 The agent then has tools to list targets, read the UI tree, take
 screenshots, tap, swipe, type, launch apps, read logs and crashes, and
