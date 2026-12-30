@@ -108,8 +108,7 @@ func parseSimLogErrors(r io.Reader) ([]simLogEntry, error) {
 	return entries, sc.Err()
 }
 
-// simAppList is launchctl's list inside the simulator. A var so tests can
-// stand in for simctl.
+// simAppList lists simulator jobs. A var so tests can supply the list.
 var simAppList = func(ctx context.Context, s *Simulator) (string, error) { return s.launchctlList(ctx) }
 
 // logErrors scans the simulator's log for JS and Dart errors since since,

@@ -854,10 +854,10 @@ GET /api/app?target=sim:<udid>&package=com.apple.Preferences
 {"package":"com.apple.Preferences","pid":4242}
 ```
 
-The ID comes from the target itself: the simulator's own `launchctl` list,
-or `pidof` on the Android device. So two simulators running the same app
-never answer with each other's process, which a host `ps` cannot promise.
-It is a read and needs no claim.
+If two simulators run the same app, each returns its own process ID.
+Loupe checks the processes started by that simulator's `launchd_sim` and
+falls back to `launchctl list` inside the simulator if it can't identify
+them all. On Android it runs `pidof` on the device. This read needs no claim.
 
 | Status | `code` | Meaning |
 |---|---|---|

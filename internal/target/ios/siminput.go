@@ -1111,11 +1111,11 @@ func (s *Simulator) frontApp(ctx context.Context) string {
 	if err != nil {
 		return ""
 	}
-	out, err := simctlCmd(ctx, s.UDID(), "spawn", s.UDID(), "launchctl", "list").Output()
+	list, err := s.launchctlList(ctx)
 	if err != nil {
 		return ""
 	}
-	return appForPid(string(out), pid)
+	return appForPid(list, pid)
 }
 
 // appForPid reads `launchctl list` for the app running as pid. Apps are
@@ -1140,11 +1140,11 @@ func appForPid(list, pid string) string {
 }
 
 func (s *Simulator) springBoardPid(ctx context.Context) string {
-	out, err := simctlCmd(ctx, s.UDID(), "spawn", s.UDID(), "launchctl", "list").Output()
+	list, err := s.launchctlList(ctx)
 	if err != nil {
 		return ""
 	}
-	for _, line := range strings.Split(string(out), "\n") {
+	for _, line := range strings.Split(list, "\n") {
 		if f := strings.Fields(line); len(f) == 3 && f[2] == "com.apple.SpringBoard" && f[0] != "-" {
 			return f[0]
 		}
