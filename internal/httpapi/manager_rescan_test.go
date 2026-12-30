@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/bmcreations/loupe/internal/target"
@@ -330,9 +331,78 @@ func TestAnUnknownSimIDDoesNotRescanAVDs(t *testing.T) {
 	}
 }
 
-// GET /api/targets lists simctl too, throttled, so `simctl create` then
-// `targets` shows the new simulator before the 5s poll does.
-func TestTargetsListsASimulatorMadeSinceThePoll(t *testing.T) {
+// Even a successful empty listing is a snapshot. Once it ages, the next
+// poll starts a refresh, but neither it nor a second poll waits on simctl.
+func TestTargetsRefreshesSimulatorsWithoutWaiting(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := NewManager(target.Options{})
+		m.SyncSimulators(nil, "")
+		s := &Server{mgr: m}
+		release := make(chan struct{})
+		defer close(release)
+		var scans atomic.Int32
+		m.SetSimulatorRescan(func() {
+			scans.Add(1)
+			<-release
+		})
+		poll := func(want int32) {
+			t.Helper()
+			start := time.Now()
+			if code := do(s, http.MethodGet, "/api/targets", "").Code; code != http.StatusOK {
+				t.Fatalf("GET /api/targets = %d", code)
+			}
+			synctest.Wait()
+			if elapsed := time.Since(start); elapsed != 0 || scans.Load() != want {
+				t.Errorf("waited %v, scans %d, want no wait and %d scans", elapsed, scans.Load(), want)
+			}
+		}
+		poll(0)
+		time.Sleep(simRescanEvery)
+		poll(1)
+		poll(1)
+	})
+}
+
+// `simctl create` then `targets` shows the new simulator (#195), and `simctl
+// delete` drops it, before the 5s poll. The next request waits on nothing.
+func TestTargetsWaitsWhenTheSimulatorSetChanged(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const simctl = 250 * time.Millisecond
+		m := NewManager(target.Options{})
+		m.SyncSimulators(nil, "")
+		var sims []ios.SimInfo
+		changedAt := time.Now()
+		m.SetSimulatorSetChanged(func() time.Time { return changedAt })
+		m.SetSimulatorRescan(func() {
+			at := time.Now()
+			time.Sleep(simctl)
+			m.SyncSimulatorsAt(at, sims, "simcap")
+		})
+		s := &Server{mgr: m}
+		check := func(listed bool, wait time.Duration) {
+			t.Helper()
+			start := time.Now()
+			_, ok := targetRow(t, s, "sim:NEW")
+			if took := time.Since(start); ok != listed || took != wait {
+				t.Errorf("listed %v after %v, want %v after %v", ok, took, listed, wait)
+			}
+		}
+		check(false, 0)
+		time.Sleep(time.Second)
+		sims, changedAt = []ios.SimInfo{{UDID: "NEW", Name: "New", OSVersion: "27.0", State: "Shutdown"}}, time.Now()
+		time.Sleep(time.Millisecond)
+		check(true, simctl)
+		check(true, 0)
+		time.Sleep(simRescanEvery)
+		sims, changedAt = nil, time.Now()
+		time.Sleep(time.Millisecond)
+		check(false, simctl)
+		check(false, 0)
+	})
+}
+
+// When startup failed to list any simulators, wait for the first snapshot.
+func TestTargetsWaitsForTheFirstSimulatorListing(t *testing.T) {
 	m := NewManager(target.Options{})
 	var scans atomic.Int32
 	m.SetSimulatorRescan(func() {

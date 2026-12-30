@@ -94,13 +94,15 @@ type Manager struct {
 	// `simctl create` is found before the next poll. Nil means no rescan.
 	// simRescanAt throttles a lookup's rescan and simListRescanAt a
 	// listing's, apart, so the picker's poll never spends a lookup's turn.
+	// simSetChangedAt is when a simulator was last created or deleted, by
+	// loupe or not. Nil or a zero time means unknown.
 	rescanSims      func()
+	simSetChangedAt func() time.Time
 	simRescanAt     time.Time
 	simListRescanAt time.Time
 	// simScanDone is open while a simctl listing runs and closes when it
-	// ends, so a lookup or listing arriving meanwhile waits for it rather
-	// than answering without the simulator on the stamped throttle, and only
-	// one rescan runs at a time (the 5s poll lists apart from them).
+	// ends. Lookups and lists without a snapshot wait on it. Only one
+	// rescan runs at a time (the 5s poll lists apart from them).
 	// simScanBy is the throttle stamp that started it.
 	simScanDone chan struct{}
 	simScanBy   *time.Time
@@ -2215,6 +2217,14 @@ func (m *Manager) SetSimulatorRescan(f func()) {
 	m.rescanSims = f
 }
 
+// SetSimulatorSetChanged sets the function that says when a simulator was last
+// created or deleted. GET /api/targets calls it every time, so it must be cheap.
+func (m *Manager) SetSimulatorSetChanged(f func() time.Time) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.simSetChangedAt = f
+}
+
 // RescanSimulators lists simctl for simulators made since the last poll, at
 // most once per simRescanEvery, so a lookup of id finds one just made. A
 // lookup made while a listing runs waits for that listing. It waits at most
@@ -2226,10 +2236,21 @@ func (m *Manager) RescanSimulators(ctx context.Context, id string) bool {
 	return m.awaitSimRescan(ctx, &m.simRescanAt, func() bool { return m.Registered(id) })
 }
 
-// RescanSimulatorsForList is RescanSimulators for GET /api/targets, on its
-// own throttle so the picker's poll leaves a lookup's rescan alone. It waits
-// for the listing at most simListRescanWait, or until ctx ends.
+// RescanSimulatorsForList refreshes an aging simulator list in the
+// background, on its own throttle so polls leave a lookup's turn alone.
+// GET /api/targets waits, up to simListRescanWait, only when the list it has
+// is known to be wrong: no listing has worked yet, or a simulator was created
+// or deleted since the last one began.
 func (m *Manager) RescanSimulatorsForList(ctx context.Context) {
+	m.mu.Lock()
+	listedAt, changedAt := m.simListedAt, m.simSetChangedAt
+	m.mu.Unlock()
+	if !listedAt.IsZero() && (changedAt == nil || !changedAt().After(listedAt)) {
+		if time.Since(listedAt) >= simRescanEvery && ctx.Err() == nil {
+			m.joinSimRescan(&m.simListRescanAt)
+		}
+		return
+	}
 	ctx, cancel := context.WithTimeout(ctx, simListRescanWait)
 	defer cancel()
 	m.awaitSimRescan(ctx, &m.simListRescanAt, func() bool { return false })

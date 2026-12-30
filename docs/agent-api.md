@@ -2980,12 +2980,14 @@ transaction is dropped, which advances `seq` and wakes readers with `null`.
 `GET` on a target loupe doesn't list answers 404 `{"error":"no target \"<id>\""}`,
 the same as every other agent route. On every route, a `sim:` id loupe has
 not listed yet lists simctl once first (at most every 2s), so a simulator
-just made with `simctl create` is found. `GET /api/targets` lists simctl
-too, at most every 2s and waiting on it at most 1s, so the new simulator is
-in the list. One of these listings runs at a time, apart from the 5s poll,
-and a request that arrives while one runs waits for it. A route waits on
-simctl at most 3s in all, that listing and its own together, and stops
+just made with `simctl create` can be addressed directly. The lookup waits
+at most 3s for a rescan already running and its own together, and stops
 waiting when its request ends.
+
+`GET /api/targets` lists that simulator too: it waits up to 1s for simctl, at
+most every 2s, when one was created or deleted since the last listing. A boot,
+shutdown or rename outside loupe shows after the next
+[simulator refresh](ios.md#ios-simulator-targets).
 
 ## Shares and scoped sessions
 

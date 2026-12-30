@@ -50,6 +50,7 @@ func startSimulators(ctx context.Context, mgr *httpapi.Manager, simcapPath strin
 	// A lookup of a sim: id not listed yet lists simctl once, so
 	// `simctl create` then `boot sim:<udid>` does not wait on the poll.
 	mgr.SetSimulatorRescan(func() { _, _ = syncSimulators(ctx, mgr, bin, list, log) })
+	mgr.SetSimulatorSetChanged(ios.SimulatorSetChangedAt)
 	go watchSimulators(ctx, mgr, bin, list, log)
 	return bin, registered
 }
