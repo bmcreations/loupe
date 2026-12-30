@@ -36,6 +36,7 @@ type toolRoute struct {
 // own schema is a oneOf over all of them.
 var toolRoutes = []toolRoute{
 	{"targets", http.MethodGet, "/api/targets"},
+	{"view", http.MethodPost, "/api/pairings"},
 	{"ui", http.MethodGet, "/api/ui"},
 	{"screenshot", http.MethodGet, "/api/screenshot"},
 	{"point", http.MethodPost, "/api/input"},
@@ -93,7 +94,7 @@ var toolRoutes = []toolRoute{
 
 // Targeted is the one field every device tool takes.
 type Targeted struct {
-	Target string `json:"target,omitempty" jsonschema:"target id (from targets); omit for default or sole running device"`
+	Target string `json:"target,omitempty" jsonschema:"id (omit for default or sole running device)"`
 }
 
 type uiIn struct {
@@ -331,7 +332,15 @@ func addTools(s *mcp.Server, c *Client) {
 		Name:        "targets",
 		Description: targetsDesc,
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, any, error) {
-		return jsonResult(c.getJSON(ctx, "/api/targets", nil))
+		body, err := c.getJSON(ctx, "/api/targets", nil)
+		return c.withViewURL("", body, err)
+	})
+
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "view",
+		Description: "Get a one-use sign-in link valid for two minutes. Open viewUrl in the host browser panel (T3: preview_open). Do not share it. No claim.",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in viewIn) (*mcp.CallToolResult, any, error) {
+		return jsonResult(c.view(ctx, in))
 	})
 
 	mcp.AddTool(s, &mcp.Tool{
@@ -642,9 +651,10 @@ func addTools(s *mcp.Server, c *Client) {
 		if in.Wait != "" {
 			q.Set("wait", in.Wait)
 		}
-		return jsonResult(c.drive(ctx, in.Target, func() (json.RawMessage, error) {
+		body, err := c.drive(ctx, in.Target, func() (json.RawMessage, error) {
 			return c.postJSON(ctx, "/api/devices/boot", q, nil)
-		}))
+		})
+		return c.withViewURL(in.Target, body, err)
 	})
 
 	mcp.AddTool(s, &mcp.Tool{
@@ -676,7 +686,8 @@ func addTools(s *mcp.Server, c *Client) {
 			}
 			wait = d
 		}
-		return jsonResult(c.takeClaim(ctx, in.Target, wait, true))
+		body, err := c.takeClaim(ctx, in.Target, wait, true)
+		return c.withViewURL(in.Target, body, err)
 	})
 
 	mcp.AddTool(s, &mcp.Tool{

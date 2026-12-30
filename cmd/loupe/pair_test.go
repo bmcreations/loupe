@@ -28,7 +28,7 @@ func TestPairLink(t *testing.T) {
 func TestPairBearerIsMarkedAsAnAgent(t *testing.T) {
 	for _, bearer := range []bool{true, false} {
 		var minted httpapi.PairingRequest
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srv := httptest.NewServer(withHealth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
 			if r.URL.Path == "/api/pairings" {
 				_ = json.NewDecoder(r.Body).Decode(&minted)
@@ -36,7 +36,7 @@ func TestPairBearerIsMarkedAsAnAgent(t *testing.T) {
 				return
 			}
 			_, _ = w.Write([]byte(`{"id":"s1","token":"lsn_test"}`))
-		}))
+		})))
 		args := []string{"-url", srv.URL, "-token", "test"}
 		if bearer {
 			args = append(args, "-bearer")

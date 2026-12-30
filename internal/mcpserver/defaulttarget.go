@@ -16,6 +16,7 @@ import (
 // running yet, which no default could guess.
 var noDefaultTarget = map[string]bool{
 	"targets":         true,
+	"view":            true, // follows a session even before a target boots
 	"flags":           true,
 	"flag":            true,
 	"submit_feedback": true,

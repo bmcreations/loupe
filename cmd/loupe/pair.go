@@ -18,6 +18,7 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"github.com/bmcreations/loupe/internal/autostart"
 	"github.com/bmcreations/loupe/internal/httpapi"
 	"github.com/bmcreations/loupe/internal/mcpserver"
 	qrcode "github.com/skip2/go-qrcode"
@@ -39,7 +40,7 @@ type adminClient struct {
 }
 
 func newAdminClient(rawURL, tokenFlag string) (*adminClient, error) {
-	tok, err := mcpToken(tokenFlag)
+	rawURL, tok, err := clientEndpoint(context.Background(), rawURL, tokenFlag, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -64,13 +65,15 @@ func newTokenlessClient(rawURL string) (*adminClient, error) {
 		tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
 	}
 	c.http = &http.Client{Transport: tr, Timeout: 15 * time.Second}
+	if c.loopback() {
+		c.http.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	}
 	return c, nil
 }
 
 // loopback reports whether the client's server is on this machine.
 func (c *adminClient) loopback() bool {
-	h := c.base.Hostname()
-	return h == "localhost" || (net.ParseIP(h) != nil && net.ParseIP(h).IsLoopback())
+	return autostart.Loopback(c.base.Hostname())
 }
 
 // do sends a request and decodes a 2xx JSON answer into out, which may be

@@ -192,6 +192,9 @@ func main() {
 		fmt.Println(version)
 		os.Exit(0)
 	}
+	if len(os.Args) > 1 && os.Args[1] == "start" {
+		os.Exit(runStart(os.Args[2:]))
+	}
 	// `loupe mcp` is a client of a running server, with flags of its own, and
 	// must not print the banner: its stdout is the MCP wire.
 	if len(os.Args) > 1 && os.Args[1] == "mcp" {

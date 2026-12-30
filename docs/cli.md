@@ -14,8 +14,8 @@ loupe release avd:Pixel_10
 
 `loupe help` lists every command, and `loupe <command> -h` describes one
 and its fields. The answer is on stdout (compact text for `ui`, `sequence` and
-input commands other than `launch`, JSON for everything else and `ui --json`).
-An error goes to
+input commands other than `launch`, a bare URL for `view` and `start`, JSON for
+everything else and `ui --json`). An error goes to
 stderr with the server's code (`humanHeld`, `claimedBy`, `handsOff`, `promptBlocked`) and
 exit status 1; bad arguments exit 2. A note about the answer, such as
 `logcat` saying it cut a dump, also goes to stderr, so piped output holds
@@ -58,6 +58,7 @@ claim before input, and requests. Routes, parameters and errors are in
 | `push` | `push` | target package payload |
 | `boot`, `claim`, `release` | `boot`, `claim`, `release` | target |
 | `boot-status` | `boot_status` | target |
+| `view` | `view` | |
 | `preview-start`, `preview-status` | `preview_start`, `preview_status` | target |
 | `preview` | `preview` | target path..., `--ticket` required |
 | `preset` | `apply_preset` | target name |
@@ -163,6 +164,27 @@ build reached `ready`. Add `--expect "<text>"` when a given screen has to be up
 before it counts. `preview-status apksim:demo --seq <n> --wait 25s` waits for
 the state to change.
 
+`targets` prints the array `/api/targets` returns. The `targets` MCP tool wraps
+that array next to a `viewUrl` ([mcp.md](mcp.md#viewer-links)); the command
+drops the wrapper, so a filter reads the array:
+
+```sh
+loupe targets | jq -r '.[].id'
+```
+
+`boot` and `claim` add a `viewUrl` to their answer.
+
+`view` prints a one-use sign-in link to the embedded view, good for two
+minutes, and `-open` opens it in the default browser without printing it:
+
+```sh
+loupe view -target avd:Pixel_10
+loupe view -follow active -open
+```
+
+`-follow` is `active` or `session:<id>`; left out, it follows `-session` when
+there is one. It needs a server with `embedOnlyCodes`.
+
 `ext list` and `ext call` are two-word commands. `loupe ext call slipway
 builds/run -method POST -body '{"ref":"main"}'` calls `/api/ext/slipway/builds/run`
 with the CLI's token and prints the extension's status, content type and body.
@@ -199,6 +221,38 @@ loupe record start avd:Pixel_10 --duration 10s --path ./out
 later. `clipboard avd:Pixel_10` reads the clipboard and `clipboard avd:Pixel_10
 hello --paste` sets it and pastes. `settings avd:Pixel_10` reads the settings,
 and `--changes '{"darkMode":true}'` writes them under a claim.
+
+## Start the server
+
+```sh
+loupe start                               # https://localhost:18456
+loupe start -url http://127.0.0.1:18500 -wait 40s
+```
+
+`loupe start` prints the URL a loopback server answers at, starting one if the
+first connection is refused. `loupe mcp`, the commands above, `pair`, `sessions`,
+`share` and `ext add`/`remove` do the same before they talk to a loopback
+server. A remote URL never starts anything.
+
+For port 18456 it tries the `dev.bmcreations.loupe` launchd job (macOS), then
+the Homebrew service. Otherwise, and for any other port, it runs `loupe -addr
+127.0.0.1:<port>` in the background (the URL's own address when it names an
+IP), logging to `~/Library/Logs/loupe/autostart.log`. It then waits up to
+`-wait` (default `20s`) for `/healthz` and checks the token against
+`/api/version`. The background server does not get `LOUPE_TOKEN`; it uses the
+token file, so a different `LOUPE_TOKEN` or `-token` fails that check.
+
+A server is ready when `/healthz` answers `ok`. loupe asks over https, then over
+http if the listener answers in plain HTTP, and sends no token with the probe. A
+timeout, a dropped connection or a 5xx is retried until the deadline. Any other
+answer is reported at once as `port <n> is held by something that is not
+loupe`. The commands and `loupe mcp`, but not `loupe start`, also accept a
+server behind a proxy that hides `/healthz`, if `/api/auth` answers the way
+loupe does.
+
+`LOUPE_AUTOSTART=0` stops loupe from starting a server: with none running, a
+command fails. Windows cannot start one; a server that is already running
+works.
 
 ## Adding an extension
 

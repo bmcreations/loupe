@@ -629,7 +629,7 @@ func TestShareTunnelFailureMintsNothing(t *testing.T) {
 func stubTargets(t *testing.T, rows []httpapi.TargetInfo) (*httptest.Server, *int) {
 	minted := new(int)
 	var mu sync.Mutex
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(withHealth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/targets":
 			_ = json.NewEncoder(w).Encode(rows)
@@ -641,7 +641,7 @@ func stubTargets(t *testing.T, rows []httpapi.TargetInfo) (*httptest.Server, *in
 		default:
 			http.NotFound(w, r)
 		}
-	}))
+	})))
 	t.Cleanup(srv.Close)
 	return srv, minted
 }
