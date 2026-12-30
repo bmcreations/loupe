@@ -205,7 +205,9 @@ token gets a plain `/`.
 
 **Paired sessions.** A paired device presents an `lsn_` session as `Authorization:
 Bearer` or the `loupe_session` cookie (`HttpOnly`, `SameSite=Strict`, `Secure`
-over TLS, 30-day `Max-Age`). The same Origin check applies. `GET /api/auth`
+over TLS, 30-day `Max-Age`). The same Origin check applies. A view embedded in
+another app uses the `loupe_embed` cookie, under the stricter checks in
+[security.md](security.md#embedded-views). `GET /api/auth`
 reports which credential was accepted; `POST /api/pairings` allows only the
 master token or a `canPair` session; `POST /api/pair` and `GET /api/auth` are
 open. An ordinary session carries the master token's full authority; only a share's

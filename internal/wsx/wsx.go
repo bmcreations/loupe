@@ -65,21 +65,37 @@ type Conn struct {
 	closedCh  chan struct{}
 }
 
+// CheckHandshake reports what keeps r from being a complete WebSocket upgrade
+// (RFC 6455 section 4.2.1), or nil. It only reads r, so a caller can ask
+// before it spends anything on the request; Upgrade makes the same check.
+func CheckHandshake(r *http.Request) error {
+	if r.Method != http.MethodGet || !r.ProtoAtLeast(1, 1) {
+		return fmt.Errorf("wsx: %s over %s: want GET over HTTP/1.1", r.Method, r.Proto)
+	}
+	if !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+		return errors.New("wsx: not a websocket upgrade request")
+	}
+	if !headerContainsToken(strings.Join(r.Header.Values("Connection"), ","), "upgrade") {
+		return errors.New("wsx: missing Connection: Upgrade")
+	}
+	if r.Header.Get("Sec-WebSocket-Version") != "13" {
+		return fmt.Errorf("wsx: unsupported websocket version %q", r.Header.Get("Sec-WebSocket-Version"))
+	}
+	keys := r.Header.Values("Sec-WebSocket-Key")
+	if len(keys) != 1 {
+		return fmt.Errorf("wsx: %d Sec-WebSocket-Key headers, want 1", len(keys))
+	}
+	if nonce, err := base64.StdEncoding.DecodeString(keys[0]); err != nil || len(nonce) != 16 {
+		return errors.New("wsx: Sec-WebSocket-Key is not 16 bytes in base64")
+	}
+	return nil
+}
+
 // Upgrade completes the WebSocket handshake and takes ownership of the
 // connection. The caller must Close the returned Conn.
 func Upgrade(w http.ResponseWriter, r *http.Request) (*Conn, error) {
-	if !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
-		return nil, errors.New("wsx: not a websocket upgrade request")
-	}
-	if !headerContainsToken(r.Header.Get("Connection"), "upgrade") {
-		return nil, errors.New("wsx: missing Connection: Upgrade")
-	}
-	if r.Header.Get("Sec-WebSocket-Version") != "13" {
-		return nil, fmt.Errorf("wsx: unsupported websocket version %q", r.Header.Get("Sec-WebSocket-Version"))
-	}
-	key := r.Header.Get("Sec-WebSocket-Key")
-	if key == "" {
-		return nil, errors.New("wsx: missing Sec-WebSocket-Key")
+	if err := CheckHandshake(r); err != nil {
+		return nil, err
 	}
 
 	hj, ok := w.(http.Hijacker)
@@ -91,7 +107,7 @@ func Upgrade(w http.ResponseWriter, r *http.Request) (*Conn, error) {
 		return nil, fmt.Errorf("wsx: hijack: %w", err)
 	}
 
-	accept := acceptKey(key)
+	accept := acceptKey(r.Header.Get("Sec-WebSocket-Key"))
 	resp := "HTTP/1.1 101 Switching Protocols\r\n" +
 		"Upgrade: websocket\r\n" +
 		"Connection: Upgrade\r\n" +

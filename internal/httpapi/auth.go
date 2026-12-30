@@ -49,6 +49,9 @@ func (s *Server) SetToken(t string) { s.token = t }
 // A paired device presents a session instead (pairing.go): an lsn_ token as
 // Bearer, or the loupe_session cookie, which gets the same Origin check. The
 // handler finds which credential it was on the request's context (credOf).
+//
+// A view embedded in another app presents the loupe_embed cookie, which other
+// sites' requests can carry too; embedCheck (embed.go) says which count.
 func (s *Server) authed(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Every response, because the token rides in the first URL a phone
@@ -117,6 +120,17 @@ func (s *Server) authed(next http.Handler) http.Handler {
 				s.serveSession(w, r, sess, next)
 				return
 			}
+			if verdict := embedCheck(r); verdict != embedIgnored {
+				if sess := s.sessionFromEmbedCookie(r); sess != nil {
+					if verdict == embedForeign {
+						forbidCrossOriginCookie(w, r)
+						return
+					}
+					s.refreshEmbedCookie(w, r, sess.ID)
+					s.serveSession(w, r, sess, next)
+					return
+				}
+			}
 		}
 
 		if s.tokenMatches(q) {
@@ -165,9 +179,19 @@ func (s *Server) authed(next http.Handler) http.Handler {
 		}
 
 		w.Header().Set("WWW-Authenticate", `Bearer realm="loupe"`)
-		if r.Method == http.MethodGet && isNavigation(r.URL.Path) && acceptsHTML(r) {
-			writeTokenPrompt(w, r, q != "")
-			return
+		if r.Method == http.MethodGet && isNavigation(r.URL.Path) {
+			w.Header().Set("Content-Security-Policy", s.frameAncestors(r))
+			// Never the token form inside another app's window: the master
+			// token must not be typed there.
+			if embedRequested(r.URL) {
+				http.Error(w, "loupe: this view is not signed in, or was signed out. "+
+					"Open it again from the app that showed it.", http.StatusUnauthorized)
+				return
+			}
+			if acceptsHTML(r) {
+				writeTokenPrompt(w, r, q != "")
+				return
+			}
 		}
 		http.Error(w, "loupe: a token is required. Open the link the server "+
 			"printed at startup, or send Authorization: Bearer <token>.",

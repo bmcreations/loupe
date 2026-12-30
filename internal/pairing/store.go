@@ -225,7 +225,7 @@ type Code struct {
 	Parent    string    `json:"parent"`
 	CreatedAt time.Time `json:"createdAt"`
 	ExpiresAt time.Time `json:"expiresAt"`
-	// EmbedOnly holds the code to a KindEmbed session. Nothing sets it yet.
+	// EmbedOnly holds the code to a KindEmbed session.
 	EmbedOnly bool `json:"embedOnly,omitempty"`
 	// Scope is set on a share's browser code and passed to the session it
 	// is redeemed for. Scoped codes live in shares.json.
@@ -247,6 +247,11 @@ type MintRequest struct {
 	CanPair bool
 	// Agent is passed on to the session, marking it as an agent's token.
 	Agent bool
+	// EmbedOnly makes a code that redeems only as KindEmbed. The session never
+	// takes CanPair or Agent from it.
+	EmbedOnly bool
+	// TTL is how long the code lives. Zero is CodeTTL.
+	TTL time.Duration
 	// Parent is the minting session's id, or ParentMaster.
 	Parent string
 }
@@ -345,6 +350,16 @@ func (s *Store) load(path string, shares bool) error {
 		}
 		s.codes[c.Hash] = c
 	}
+	if shares {
+		return nil
+	}
+	for _, c := range f.EmbedCodes {
+		if c == nil || c.Hash == "" || c.Scope != nil {
+			continue
+		}
+		c.EmbedOnly = true
+		s.codes[c.Hash] = c
+	}
 	return nil
 }
 
@@ -358,6 +373,10 @@ func (s *Store) SetClock(now func() time.Time) {
 type file struct {
 	Sessions []*Session `json:"sessions"`
 	Codes    []*Code    `json:"codes"`
+	// EmbedCodes holds the EmbedOnly codes, apart from Codes. A binary older
+	// than EmbedOnly ignores the flag, so from Codes it would redeem one for a
+	// full session. It does not know this key, and drops the codes instead.
+	EmbedCodes []*Code `json:"embedCodes,omitempty"`
 }
 
 // Mint makes a pairing code and returns its public id and the code itself,
@@ -376,6 +395,10 @@ func (s *Store) Mint(req MintRequest) (Code, string, error) {
 			return Code{}, "", ErrParentGone
 		}
 	}
+	ttl := req.TTL
+	if ttl == 0 {
+		ttl = CodeTTL
+	}
 	raw := newCode()
 	c := &Code{
 		ID:        newID(),
@@ -384,9 +407,10 @@ func (s *Store) Mint(req MintRequest) (Code, string, error) {
 		Label:     req.Label,
 		CanPair:   req.CanPair,
 		Agent:     req.Agent,
+		EmbedOnly: req.EmbedOnly,
 		Parent:    req.Parent,
 		CreatedAt: now,
-		ExpiresAt: now.Add(CodeTTL),
+		ExpiresAt: now.Add(ttl),
 	}
 	s.codes[c.Hash] = c
 	if err := s.saveLocked(); err != nil {
@@ -417,6 +441,9 @@ func (s *Store) Redeem(code string, req RedeemRequest) (Session, string, Code, e
 	if req.Share != "" && (c.Scope == nil || c.Scope.Share != req.Share) {
 		return Session{}, "", Code{}, ErrBadCode
 	}
+	if c.EmbedOnly && req.Kind != KindEmbed {
+		return Session{}, "", Code{}, ErrBadCode
+	}
 	switch {
 	case c.Scope != nil:
 		// A share's code redeems only into a browser session, only while
@@ -433,7 +460,9 @@ func (s *Store) Redeem(code string, req RedeemRequest) (Session, string, Code, e
 	}
 	token := SessionPrefix + base64.RawURLEncoding.EncodeToString(randomBytes(32))
 	label := req.Label
-	if label == "" {
+	// An embed is named by whoever minted its code. The page that redeems it
+	// knows less, and its name for itself must not hide the minter.
+	if label == "" || (req.Kind == KindEmbed && c.Label != "") {
 		label = c.Label
 	}
 	row := &Session{
@@ -455,6 +484,9 @@ func (s *Store) Redeem(code string, req RedeemRequest) (Session, string, Code, e
 		row.Scope = c.Scope.clone()
 		row.CanPair, row.Agent = false, false
 		row.ExpiresAt = c.Scope.NotAfter
+	}
+	if row.Kind == KindEmbed {
+		row.CanPair, row.Agent = false, false
 	}
 	delete(s.codes, h)
 	s.sessions[row.Hash] = row
@@ -956,9 +988,12 @@ func (s *Store) saveLocked() error {
 		}
 	}
 	for _, c := range s.codes {
-		if c.Scope != nil {
+		switch {
+		case c.Scope != nil:
 			scoped.Codes = append(scoped.Codes, c)
-		} else {
+		case c.EmbedOnly:
+			plain.EmbedCodes = append(plain.EmbedCodes, c)
+		default:
 			plain.Codes = append(plain.Codes, c)
 		}
 	}
@@ -974,6 +1009,7 @@ func (s *Store) saveLocked() error {
 func writeFile(path string, f file) error {
 	sort.Slice(f.Sessions, func(i, j int) bool { return f.Sessions[i].ID < f.Sessions[j].ID })
 	sort.Slice(f.Codes, func(i, j int) bool { return f.Codes[i].ID < f.Codes[j].ID })
+	sort.Slice(f.EmbedCodes, func(i, j int) bool { return f.EmbedCodes[i].ID < f.EmbedCodes[j].ID })
 	raw, err := json.MarshalIndent(f, "", "  ")
 	if err != nil {
 		return err

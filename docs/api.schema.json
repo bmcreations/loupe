@@ -534,10 +534,10 @@
     "POST /api/pairings 201": {
       "$ref": "#/$defs/httpapi.PairingResponse"
     },
-    "POST /api/pairings 403": {
+    "POST /api/pairings 400": {
       "$ref": "#/$defs/httpapi.ErrorResponse"
     },
-    "POST /api/pairings 501": {
+    "POST /api/pairings 403": {
       "$ref": "#/$defs/httpapi.ErrorResponse"
     },
     "POST /api/pairings request": {
@@ -719,6 +719,12 @@
         },
         "bonjour": {
           "type": "boolean"
+        },
+        "embedAncestors": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         },
         "emulatorKeepState": {
           "type": "boolean"
@@ -6693,6 +6699,9 @@
         "createdAt": {
           "format": "date-time",
           "type": "string"
+        },
+        "embedOnly": {
+          "type": "boolean"
         },
         "expiresAt": {
           "format": "date-time",

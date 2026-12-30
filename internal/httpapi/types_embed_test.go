@@ -120,16 +120,16 @@ func TestEmbedCapabilitiesMatchTheirRoutes(t *testing.T) {
 	}
 }
 
-// TestPairingLifetimeIsNeverIgnored: a code whose request names ttlSeconds,
-// whatever the number, must not come out as an ordinary 300 s code.
+// TestPairingLifetimeIsNeverIgnored: a ttlSeconds out of range is refused, not
+// clamped or taken as absent.
 func TestPairingLifetimeIsNeverIgnored(t *testing.T) {
 	_, h := pairingServer(t)
 	for body, want := range map[string]int{
-		`{"ttlSeconds":0}`:    http.StatusNotImplemented,
-		`{"ttlSeconds":-1}`:   http.StatusNotImplemented,
-		`{"ttlSeconds":1}`:    http.StatusNotImplemented,
-		`{"ttlSeconds":300}`:  http.StatusNotImplemented,
-		`{"ttlSeconds":301}`:  http.StatusNotImplemented,
+		`{"ttlSeconds":0}`:    http.StatusBadRequest,
+		`{"ttlSeconds":-1}`:   http.StatusBadRequest,
+		`{"ttlSeconds":1}`:    http.StatusCreated,
+		`{"ttlSeconds":300}`:  http.StatusCreated,
+		`{"ttlSeconds":301}`:  http.StatusBadRequest,
 		`{}`:                  http.StatusCreated,
 		`{"ttlSeconds":null}`: http.StatusCreated,
 		`{"label":"phone"}`:   http.StatusCreated,

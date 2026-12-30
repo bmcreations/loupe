@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -167,6 +168,9 @@ func TestConfigPutRejectsUnknownAndInvalid(t *testing.T) {
 		{"out of range", `{"maxFps":900}`},
 		{"bad codec", `{"videoCodec":"vp9"}`},
 		{"malformed", `{`},
+		{"ancestors as CSV", `{"embedAncestors":"vscode-webview:"}`},
+		{"ancestors null", `{"embedAncestors":null}`},
+		{"any https ancestor", `{"embedAncestors":["https:"]}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			st, applied := newTestStore(t)
@@ -349,7 +353,12 @@ func assertGetMatchesApplied(t *testing.T, st *ConfigStore, applied config.Confi
 		if f.Name == "feedbackRelay" {
 			continue // Value is the resolved relay state, not the setting.
 		}
-		if f.Value != want[f.Name] {
+		// A list has to go through JSON too, to be the type GET gave.
+		var w any
+		if b, err := json.Marshal(want[f.Name]); err != nil || json.Unmarshal(b, &w) != nil {
+			t.Fatalf("%s: %v", f.Name, err)
+		}
+		if !reflect.DeepEqual(f.Value, w) {
 			t.Errorf("GET %s value = %v, applied %v", f.Name, f.Value, want[f.Name])
 		}
 	}
@@ -612,5 +621,66 @@ func TestConfigPutChecksAShutdownAgainstAPinnedPause(t *testing.T) {
 	}
 	if len(applied) != 1 || applied[0].SimulatorPauseSec != 600 || applied[0].SimulatorShutdownSec != 1200 {
 		t.Fatalf("applied %+v, want pause 600 (pinned) and shutdown 1200", applied)
+	}
+}
+
+// A list cannot be compared with ==, and shares its array when copied.
+func TestConfigEmbedAncestorsIsAList(t *testing.T) {
+	field := func(st *ConfigStore) string {
+		var got struct{ Fields []json.RawMessage }
+		if err := json.Unmarshal(serveConfig(t, st, http.MethodGet, "").Body.Bytes(), &got); err != nil {
+			t.Fatal(err)
+		}
+		for _, raw := range got.Fields {
+			var f struct {
+				Name, Source     string
+				Value, FileValue json.RawMessage
+			}
+			if err := json.Unmarshal(raw, &f); err != nil {
+				t.Fatal(err)
+			}
+			if f.Name == "embedAncestors" {
+				return fmt.Sprintf("%s %s %s", f.Source, f.Value, f.FileValue)
+			}
+		}
+		t.Fatal("no embedAncestors in GET /api/config")
+		return ""
+	}
+	const def = `["vscode-webview:","vscode-file:"]`
+
+	st, applied := newTestStore(t)
+	if got, want := field(st), "default "+def+" "+def; got != want {
+		t.Errorf("before a PUT: %s, want %s", got, want)
+	}
+	if _, err := putConfig(t, st, `{"embedAncestors":[]}`); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := field(st), "file [] []"; got != want {
+		t.Errorf("after an empty list: %s, want %s", got, want)
+	}
+	if _, err := putConfig(t, st, `{"embedAncestors":["https://a.example"]}`); err != nil {
+		t.Fatal(err)
+	}
+	if len(*applied) != 2 {
+		t.Fatalf("applied %d changes, want 2", len(*applied))
+	}
+	st.EmbedAncestors()[0] = "https:"
+	st.Current().EmbedAncestors[0] = "https:"
+	(*applied)[1].EmbedAncestors[0] = "https:"
+	if got := st.EmbedAncestors(); len(got) != 1 || got[0] != "https://a.example" {
+		t.Errorf("a caller changed the store's list to %v", got)
+	}
+
+	inForce := config.Default()
+	inForce.EmbedAncestors = config.Ancestors{"https://flag.example"}
+	st, _ = newPinnedStore(t, config.Default(), inForce, "embedAncestors")
+	if _, err := putConfig(t, st, `{"embedAncestors":["https://a.example"]}`); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := field(st), `flag ["https://flag.example"] ["https://a.example"]`; got != want {
+		t.Errorf("pinned: %s, want %s", got, want)
+	}
+	if got := st.EmbedAncestors(); len(got) != 1 || got[0] != "https://flag.example" {
+		t.Errorf("pinned list in force = %v", got)
 	}
 }

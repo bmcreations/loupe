@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -97,17 +98,20 @@ func (s *Server) sessionFromBearer(r *http.Request) *pairing.Session {
 
 // sessionFromToken returns the live session an lsn_ token names. QUIC's open
 // message carries its credential this way, with no request to read it from.
+// An embed's token is refused: it counts only as its own cookie, under
+// embedCheck.
 func (s *Server) sessionFromToken(tok string) *pairing.Session {
 	if s.pairing == nil || !strings.HasPrefix(tok, pairing.SessionPrefix) {
 		return nil
 	}
-	if row, ok := s.pairing.Authenticate(tok); ok {
+	if row, ok := s.pairing.Authenticate(tok); ok && row.Kind != pairing.KindEmbed {
 		return &row
 	}
 	return nil
 }
 
-// sessionFromCookie returns the session the loupe_session cookie names.
+// sessionFromCookie returns the session the loupe_session cookie names, never
+// an embed's.
 func (s *Server) sessionFromCookie(r *http.Request) *pairing.Session {
 	if s.pairing == nil {
 		return nil
@@ -116,7 +120,7 @@ func (s *Server) sessionFromCookie(r *http.Request) *pairing.Session {
 	if err != nil {
 		return nil
 	}
-	if row, ok := s.pairing.Authenticate(c.Value); ok {
+	if row, ok := s.pairing.Authenticate(c.Value); ok && row.Kind != pairing.KindEmbed {
 		return &row
 	}
 	return nil
@@ -149,6 +153,17 @@ func setSessionCookieFor(w http.ResponseWriter, r *http.Request, token string, m
 // refreshSessionCookie re-sends a cookie session's cookie when it was last
 // set more than a day ago, so its Max-Age follows the sliding expiry.
 func (s *Server) refreshSessionCookie(w http.ResponseWriter, r *http.Request, id string) {
+	if !s.cookieStale(id) {
+		return
+	}
+	if c, err := r.Cookie(sessionCookie); err == nil {
+		setSessionCookie(w, r, c.Value)
+	}
+}
+
+// cookieStale reports whether session id's cookie is due to be sent again,
+// and if so counts it as sent.
+func (s *Server) cookieStale(id string) bool {
 	now := time.Now()
 	s.cookieMu.Lock()
 	last, ok := s.cookieSet[id]
@@ -160,12 +175,7 @@ func (s *Server) refreshSessionCookie(w http.ResponseWriter, r *http.Request, id
 		s.cookieSet[id] = now
 	}
 	s.cookieMu.Unlock()
-	if !stale {
-		return
-	}
-	if c, err := r.Cookie(sessionCookie); err == nil {
-		setSessionCookie(w, r, c.Value)
-	}
+	return stale
 }
 
 // pairLimiter counts failed POST /api/pair attempts over the last minute,
@@ -250,6 +260,7 @@ type PairingInfo struct {
 	Label     string    `json:"label,omitempty"`
 	CanPair   bool      `json:"canPair,omitempty"`
 	Agent     bool      `json:"agent,omitempty"`
+	EmbedOnly bool      `json:"embedOnly,omitempty"`
 	Parent    string    `json:"parent"`
 	CreatedAt time.Time `json:"createdAt"`
 	ExpiresAt time.Time `json:"expiresAt"`
@@ -258,13 +269,16 @@ type PairingInfo struct {
 // PairRequest is POST /api/pair's body.
 type PairRequest struct {
 	Code string `json:"code"`
-	// Kind is browser, bearer or peer. A browser gets its session as a
-	// cookie and a 204; the others get the token in the body.
-	Kind  string `json:"kind"`
+	// Kind is browser, embed, bearer or peer. A browser and an embed (a view
+	// inside another app) get their session as a cookie and a 204; the others
+	// get the token in the body. An embed-only code redeems as embed alone.
+	Kind string `json:"kind"`
+	// Label names the device. An embed keeps the label its code was minted
+	// with, if it had one.
 	Label string `json:"label,omitempty"`
-	// KeepSession, for a browser: one already signed in with more than a
-	// share's session keeps that, gets the same 204, and the code is not
-	// spent.
+	// KeepSession, for a browser or an embed: one already signed in with more
+	// than a share's session keeps that, gets the same 204, and the code is
+	// not spent. An embed's session does not sign a browser in.
 	KeepSession bool `json:"keepSession,omitempty"`
 }
 
@@ -365,7 +379,7 @@ func (s *Server) handlePairings(w http.ResponseWriter, r *http.Request) {
 		codes := s.pairing.Codes()
 		out := make([]PairingInfo, 0, len(codes))
 		for _, p := range codes {
-			out = append(out, PairingInfo{ID: p.ID, Target: p.Target, Label: p.Label, CanPair: p.CanPair, Agent: p.Agent, Parent: p.Parent, CreatedAt: p.CreatedAt, ExpiresAt: p.ExpiresAt})
+			out = append(out, PairingInfo{ID: p.ID, Target: p.Target, Label: p.Label, CanPair: p.CanPair, Agent: p.Agent, EmbedOnly: p.EmbedOnly, Parent: p.Parent, CreatedAt: p.CreatedAt, ExpiresAt: p.ExpiresAt})
 		}
 		writeJSON(w, http.StatusOK, out)
 		return
@@ -375,14 +389,19 @@ func (s *Server) handlePairings(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: "body: " + err.Error()})
 		return
 	}
-	// Until codes can be held to an embedded view, refuse the ask: minting an
-	// ordinary code instead would sign its holder in with a wider session, or
-	// for longer than asked. An explicit ttlSeconds of 0 is an ask too.
-	if req.EmbedOnly || req.TTLSeconds != nil {
-		writeJSON(w, http.StatusNotImplemented, ErrorResponse{Error: "this loupe cannot mint embed-only codes or set a code's lifetime"})
+	if req.EmbedOnly && (req.CanPair || req.Agent) {
+		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: "an embedOnly code cannot also be canPair or agent"})
 		return
 	}
-	code, raw, err := s.pairing.Mint(pairing.MintRequest{Target: req.Target, Label: req.Label, CanPair: req.CanPair, Agent: req.Agent, Parent: c.parent()})
+	var ttl time.Duration
+	if t := req.TTLSeconds; t != nil {
+		if *t < PairingTTLMin || *t > PairingTTLMax {
+			writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: fmt.Sprintf("ttlSeconds %d: want %d to %d", *t, PairingTTLMin, PairingTTLMax)})
+			return
+		}
+		ttl = time.Duration(*t) * time.Second
+	}
+	code, raw, err := s.pairing.Mint(pairing.MintRequest{Target: req.Target, Label: req.Label, CanPair: req.CanPair, Agent: req.Agent, EmbedOnly: req.EmbedOnly, TTL: ttl, Parent: c.parent()})
 	if errors.Is(err, pairing.ErrParentGone) {
 		writeJSON(w, http.StatusForbidden, ErrorResponse{Error: err.Error()})
 		return
@@ -391,7 +410,7 @@ func (s *Server) handlePairings(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, ErrorResponse{Error: "saving the code: " + err.Error()})
 		return
 	}
-	s.trace.Record(map[string]any{"kind": "pairing", "op": "mint", "id": code.ID, "parent": code.Parent, "canPair": code.CanPair, "targets": code.Target})
+	s.trace.Record(map[string]any{"kind": "pairing", "op": "mint", "id": code.ID, "parent": code.Parent, "canPair": code.CanPair, "embedOnly": code.EmbedOnly, "targets": code.Target})
 	writeJSON(w, http.StatusCreated, PairingResponse{ID: code.ID, Code: raw, ExpiresAt: code.ExpiresAt})
 }
 
@@ -433,14 +452,15 @@ func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
 	case "approval":
 		s.receiveApproval(w, r, req.Label)
 		return
-	case pairing.KindBrowser, pairing.KindBearer, pairing.KindPeer:
+	case pairing.KindBrowser, pairing.KindEmbed, pairing.KindBearer, pairing.KindPeer:
 	default:
-		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: `kind must be "browser", "bearer" or "peer"`})
+		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: `kind must be "browser", "embed", "bearer" or "peer"`})
 		return
 	}
-	// A browser exchange sets a cookie, so a page elsewhere must not be able
-	// to pair a visitor's browser into a session the page's author chose.
-	if req.Kind == pairing.KindBrowser && !sameOrigin(r) {
+	// Both of these exchanges set a cookie, so a page elsewhere must not be
+	// able to pair a visitor's browser into a session the page's author chose.
+	setsCookie := req.Kind == pairing.KindBrowser || req.Kind == pairing.KindEmbed
+	if setsCookie && !sameOrigin(r) {
 		writeJSON(w, http.StatusForbidden, ErrorResponse{Error: "loupe: a browser pairing was sent from another origin"})
 		return
 	}
@@ -448,7 +468,10 @@ func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
 	c := credOf(r)
 	// Decided here, on the credential this request carries: a page that asked
 	// /api/auth first could be signed in between the two.
-	if req.Kind == pairing.KindBrowser && req.KeepSession && c.method != credNone && c.scope() == nil {
+	// An embed's session is no reason to leave a browser without its own.
+	embedded := c.session != nil && c.session.Kind == pairing.KindEmbed
+	if setsCookie && req.KeepSession && c.method != credNone && c.scope() == nil &&
+		(req.Kind == pairing.KindEmbed || !embedded) {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
@@ -492,10 +515,13 @@ func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.trace.Record(map[string]any{"kind": "pairing", "op": "redeem", "code": code.ID, "session": row.ID, "parent": row.Parent, "pairKind": row.Kind, "label": row.Label, "remote": ip})
-	if req.Kind == pairing.KindBrowser {
-		if row.Scope != nil {
+	if setsCookie {
+		switch {
+		case row.Kind == pairing.KindEmbed:
+			setEmbedCookie(w, token)
+		case row.Scope != nil:
 			setSessionCookieFor(w, r, token, time.Until(row.Scope.NotAfter))
-		} else {
+		default:
 			setSessionCookie(w, r, token)
 		}
 		s.cookieMu.Lock()

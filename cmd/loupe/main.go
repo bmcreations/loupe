@@ -295,6 +295,7 @@ func main() {
 		emuWindowFlag  = flag.Bool("emulator-window", def.EmulatorWindow, "open the emulator's window when booting an AVD; off runs it headless with no audio")
 		tracePath      = flag.String("trace", "", "write a JSON-lines trace of per-second stream metrics to this file")
 		t3Projects     = flag.String("t3-projects", "", "comma-separated T3 Code project paths whose threads a flag can be sent to")
+		embedAncestors = flag.String("embed-ancestors", strings.Join(def.EmbedAncestors, ","), "comma-separated schemes or origins that may show the embedded view (/?embed=1) in a frame")
 		feedbackRelay  = flag.Bool("feedback-relay", false, "send agents' loupe feedback reports to loupe's maintainer (default: on, or off when LOUPE_FEEDBACK=0 or another app bundles loupe)")
 		tlsCert        = flag.String("tls-cert", "", "TLS certificate; serve HTTPS directly instead of behind a proxy")
 		tlsKey         = flag.String("tls-key", "", "TLS private key, required with -tls-cert")
@@ -384,6 +385,11 @@ func main() {
 	// and can break it, so check the pair this process will run with.
 	if err := config.SimulatorIdle(*simPauseSec, *simShutSec); err != nil {
 		fmt.Fprintf(os.Stderr, "loupe: -simulator-pause and -simulator-shutdown with %s: %v\n", cfgPath, err)
+		os.Exit(2)
+	}
+	ancestors, err := embedAncestorsInForce(cfgPath, cfg, *embedAncestors, pinned["embedAncestors"])
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "loupe: %v\n", err)
 		os.Exit(2)
 	}
 	// Read at each boot, so a PUT reaches the next AVD this server starts.
@@ -741,6 +747,7 @@ func main() {
 		Bonjour:              *bonjourFlag,
 		TracePath:            *tracePath,
 		T3Projects:           *t3Projects,
+		EmbedAncestors:       ancestors,
 		FeedbackRelay:        relaySetting,
 	}
 
@@ -1253,6 +1260,10 @@ func resolveToken(flagValue string) (string, error) {
 // settle reads the settings file and works out which fields the command line
 // has pinned. A missing file is not an error: it is a first run, and the
 // defaults are written out so there is something for a settings UI to edit.
+//
+// A file that cannot be read gives defaults too, except for embedAncestors:
+// the file may have narrowed that list, so only loupe's own pages may frame
+// the embedded view until it is set again.
 func settle(fs *flag.FlagSet, path string) (string, config.Config, map[string]bool, error) {
 	pinned := map[string]bool{}
 	fs.Visit(func(f *flag.Flag) {
@@ -1271,7 +1282,9 @@ func settle(fs *flag.FlagSet, path string) (string, config.Config, map[string]bo
 
 	cfg, existed, err := config.Load(path)
 	if err != nil {
-		return path, config.Default(), pinned, fmt.Errorf("settings: %v; using defaults", err)
+		cfg = config.Default()
+		cfg.EmbedAncestors = config.Ancestors{}
+		return path, cfg, pinned, fmt.Errorf("settings: %v; using defaults, and no embedAncestors", err)
 	}
 	if !existed {
 		if err := config.Save(path, cfg); err != nil {
@@ -1279,6 +1292,21 @@ func settle(fs *flag.FlagSet, path string) (string, config.Config, map[string]bo
 		}
 	}
 	return path, cfg, pinned, nil
+}
+
+// embedAncestorsInForce is who may frame the embedded view: the flag's list
+// when it was given, else the file's. Neither has been checked by now, since
+// config.Load takes a hand-edited file as it is, so the list gets the check a
+// settings update does.
+func embedAncestorsInForce(path string, cfg config.Config, flagList string, pinned bool) (config.Ancestors, error) {
+	list, from := cfg.EmbedAncestors, path
+	if pinned {
+		list, from = config.ParseAncestors(flagList), "-embed-ancestors"
+	}
+	if err := list.Validate(); err != nil {
+		return nil, fmt.Errorf("%s: %w", from, err)
+	}
+	return list, nil
 }
 
 // simulatorPoll is how often simctl is listed, and how long one listing may
