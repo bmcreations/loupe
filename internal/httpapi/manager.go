@@ -36,6 +36,7 @@ var idleGrace = 15 * time.Second
 
 // Manager owns the set of known targets and the sessions running against them.
 type Manager struct {
+	follow followChanges
 	// onUnregister runs after UnregisterAs forgets a target (SetOnUnregister).
 	onUnregister func(id string)
 	trace        *trace.Writer
@@ -346,6 +347,7 @@ func (m *Manager) Register(t target.Target) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.targets[t.ID()] = t
+	m.follow.notify()
 }
 
 // SyncDevices brings the registered adb devices in line with what adb lists
@@ -438,6 +440,7 @@ func (m *Manager) SyncDevices(devices []android.DeviceInfo, build func(android.D
 			// A serial target from before its name was known.
 			if cur, ok := m.targets[d.Serial]; ok && isADB(cur) {
 				delete(m.targets, d.Serial)
+				m.follow.notify()
 				delete(m.presence, d.Serial)
 				delete(m.missingAt, d.Serial)
 			}
@@ -533,6 +536,7 @@ func (m *Manager) dropSerialRow(serial string, stale *[]*session.Session) {
 		return
 	}
 	delete(m.targets, serial)
+	m.follow.notify()
 	delete(m.presence, serial)
 	delete(m.missingAt, serial)
 	if s, live := m.sessions[serial]; live {
@@ -578,6 +582,7 @@ func (m *Manager) SyncSimulatorsAt(listedAt time.Time, sims []ios.SimInfo, simca
 		seen[id] = true
 		if cur, ok := m.targets[id].(*ios.Simulator); ok {
 			if was := cur.Info(); was.State != info.State {
+				m.follow.notify()
 				m.trace.Record(map[string]any{
 					"kind": "target-state", "target": id, "state": info.State, "was": was.State,
 				})
@@ -618,6 +623,7 @@ func (m *Manager) SyncSimulatorsAt(listedAt time.Time, sims []ios.SimInfo, simca
 			ios.ForgetDeleted(context.Background(), sim.UDID(), listedAt)
 		}()
 		delete(m.targets, id)
+		m.follow.notify()
 		delete(m.presence, id)
 		delete(m.lastErr, id)
 		delete(m.shutAt, id)
@@ -684,7 +690,11 @@ func (m *Manager) SyncIOSDevices(devs []ios.DeviceInfo) {
 		id := ios.DeviceID(info)
 		seen[id] = true
 		if cur, ok := m.targets[id].(*ios.Device); ok {
-			if was := cur.Info(); was.Transport != info.Transport {
+			was := cur.Info()
+			if was.Transport != info.Transport || was.OSVersion != info.OSVersion {
+				m.follow.notify()
+			}
+			if was.Transport != info.Transport {
 				m.trace.Record(map[string]any{
 					"kind": "target-state", "target": id, "transport": info.Transport, "was": was.Transport,
 				})
@@ -723,6 +733,7 @@ func (m *Manager) SyncIOSDevices(devs []ios.DeviceInfo) {
 // traceAVD records an AVD starting or stopping. It is not presence: an AVD
 // that is not running is still available, since opening it boots it.
 func (m *Manager) traceAVD(e *android.Emulator, state, serial string) {
+	m.follow.notify()
 	fmt.Printf("target: %s is %s as %s\n", e.ID(), state, serial)
 	m.trace.Record(map[string]any{
 		"kind": "target-state", "target": e.ID(), "state": state, "serial": serial,
@@ -810,6 +821,7 @@ func (m *Manager) setPresence(id, state string) {
 		return
 	}
 	m.presence[id] = state
+	m.follow.notify()
 	if state == "missing" {
 		m.missingAt[id] = time.Now()
 		if isLoopbackSerial(id) {
@@ -838,6 +850,9 @@ func (m *Manager) clearLastErr(id string) {
 func (m *Manager) SetADBDown(reason string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if (m.adbDown == "") != (reason == "") {
+		m.follow.notify()
+	}
 	m.adbDown = reason
 }
 
@@ -894,6 +909,21 @@ func (m *Manager) unavailable(id string, t target.Target) error {
 		return fmt.Errorf("%s is offline: adb can see it but cannot talk to it", t.Label())
 	default:
 		return fmt.Errorf("%s is in adb state %q, not ready to stream", t.Label(), state)
+	}
+}
+
+// A reachable phone can still require a cable for video. Keep its OS and
+// transport in the listing and leave non-streaming agent calls available.
+func (row *TargetInfo) checkStream(t target.Target) {
+	phone, ok := t.(*ios.Device)
+	if !ok || !row.Available {
+		return
+	}
+	info := phone.Info()
+	major, _, _ := strings.Cut(info.OSVersion, ".")
+	if v, err := strconv.Atoi(major); info.Transport == "localNetwork" && err == nil && v < 27 {
+		row.Available = false
+		row.Reason = ios.ErrIOSStreamNeedsCable.Error()
 	}
 }
 
@@ -975,7 +1005,8 @@ type TargetInfo struct {
 	HandsOff bool `json:"handsOff,omitempty"`
 	// DrivenBy names the agent whose input last went through on this target,
 	// for 10s after it did, whether or not a session is open.
-	DrivenBy string `json:"drivenBy,omitempty"`
+	DrivenBy    string `json:"drivenBy,omitempty"`
+	drivenSince time.Time
 	// Waiting is an agent a person's hold is keeping off this target.
 	Waiting *WaitingInfo `json:"waiting,omitempty"`
 	// Refused is the last agent refused on this target, for a minute.
@@ -1109,6 +1140,7 @@ func (m *Manager) targetRows(ctx context.Context, withPeers bool) []TargetInfo {
 	// After Describe, which is what asks the console about an emulator a
 	// previous process paused.
 	for i := range out {
+		out[i].checkStream(targets[out[i].ID])
 		if e, ok := targets[out[i].ID].(*android.Emulator); ok && !out[i].BootsOnOpen {
 			out[i].Paused = e.Paused()
 		}
@@ -1172,7 +1204,9 @@ func (m *Manager) SetPeerRows(rows []TargetInfo) {
 		want[r.ID] = r
 	}
 	m.mu.Lock()
-	m.peerRows = slices.Clone(rows)
+	next := slices.Clone(rows)
+	m.followPeers(next)
+	m.peerRows = next
 	for _, r := range rows {
 		owner := strings.TrimPrefix(r.ID, r.Server+"/")
 		if cur, ok := m.targets[r.ID].(*target.PeerTarget); ok && cur.Kind() == target.Kind(r.Kind) && cur.Label() == r.Label {
@@ -1205,6 +1239,9 @@ func (m *Manager) UpdatePeerRow(row TargetInfo) {
 	defer m.mu.Unlock()
 	for i := range m.peerRows {
 		if m.peerRows[i].ID == row.ID {
+			if updateFollowPeer(&row, m.peerRows[i], time.Now()) {
+				m.follow.notify()
+			}
 			m.peerRows[i] = row
 			return
 		}
@@ -1384,7 +1421,14 @@ func (m *Manager) Acquire(ctx context.Context, targetID string) (*session.Sessio
 
 	// Open outside the lock: launching scrcpy takes hundreds of milliseconds
 	// and must not block the targets listing or other sessions.
+	var finishBoot func()
+	if b, ok := t.(target.Booter); ok && b.BootsOnOpen() {
+		finishBoot = m.follow.boot(targetID, inputCaller{}, began)
+	}
 	s, err := session.Open(ctx, targetID, t, opts)
+	if finishBoot != nil {
+		finishBoot()
+	}
 	m.mu.Lock()
 	if err != nil {
 		var ended *peer.StreamEndedError
@@ -1863,6 +1907,7 @@ func (m *Manager) FinishEnded(id string, armed time.Time) {
 		e.pending = false
 		e.at = time.Now()
 		m.shutAt[id] = e
+		m.follow.notify()
 	}
 	m.mu.Unlock()
 }
@@ -1900,6 +1945,7 @@ func (m *Manager) UnregisterAs(id, reason string) {
 
 	m.mu.Lock()
 	delete(m.targets, id)
+	m.follow.notify()
 	delete(m.presence, id)
 	delete(m.missingAt, id)
 	delete(m.lastErr, id)
@@ -1962,6 +2008,7 @@ func (m *Manager) RegisterScanned(t target.Target, scannedAt time.Time) bool {
 		return false
 	}
 	m.targets[id] = t
+	m.follow.notify()
 	return true
 }
 

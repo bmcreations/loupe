@@ -225,6 +225,7 @@ func (s *Server) EnableWebTransport(wt *webtransport.Server) { s.wtServer = wt }
 func NewServer(mgr *Manager, web fs.FS, tracer *trace.Writer) *Server {
 	s := &Server{mgr: mgr, web: web, trace: tracer}
 	s.claims = newClaimBook(tracer.Record)
+	s.claims.follow = &mgr.follow
 	s.claims.ended = s.settleSettingsLater
 	s.txns = newTxnStore(tracer.Record)
 	s.pills = newPillCache()

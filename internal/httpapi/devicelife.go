@@ -637,7 +637,14 @@ func (s *Server) handleDeviceBoot(w http.ResponseWriter, r *http.Request) {
 	// must not leave a boot half done.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), max(wait, time.Second))
 	defer cancel()
+	var finishBoot func()
+	if !wasRunning {
+		finishBoot = s.mgr.follow.boot(id, c, began)
+	}
 	err := st.Boot(ctx)
+	if finishBoot != nil {
+		finishBoot()
+	}
 	unhold()
 	outcome := "ok"
 	if err != nil {
@@ -678,7 +685,9 @@ func (s *Server) bootDetached(r *http.Request, id, platform string, st target.St
 	if _, running := s.bgBoots.LoadOrStore(id, true); running {
 		unhold()
 	} else {
+		finishBoot := s.mgr.follow.boot(id, c, began)
 		go func() {
+			defer finishBoot()
 			defer s.bgBoots.Delete(id)
 			defer unhold()
 			ctx, cancel := context.WithTimeout(context.Background(), bootWaitMax)
@@ -947,6 +956,9 @@ func (s *Server) peerDeviceBoot(w http.ResponseWriter, r *http.Request, pt *targ
 	}
 	as := s.peerInputAs(pt, c)
 	began := time.Now()
+	if ti.BootsOnOpen {
+		defer s.mgr.follow.boot(id, c, began)()
+	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), timeout)
 	defer cancel()
 	resp, err := s.peerStream(ctx, pt, http.MethodPost, "/api/devices/boot?"+q.Encode(), peerForwardHeaders(as), nil, 0)

@@ -73,6 +73,7 @@ Common refusals on routes that change a device:
 | `GET`, `POST /api/clipboard` | Device clipboard |
 | `GET`, `POST /api/clipboard/shared` | Shared clipboard |
 | `GET`, `POST`, `DELETE /api/record` and `/api/record/{id}` | Screen recording to MP4 ([recording.md](recording.md)) |
+| `GET /api/follow` | [The device a view should show](#get-apifollowmodeactivesessionidafterrevwaitmsms), as a long poll |
 | `GET /api/handoff` | Link that moves a session to another browser |
 | `GET /api/lan` | Addresses on the local network, and the key to check there |
 | `GET /api/version` | The server's version, API protocol and capabilities |
@@ -2325,6 +2326,55 @@ A hub bridges the shared clipboard to each of its peers; two servers that hold
 each other as peers settle without looping.
 
 ## Viewers and extensions
+
+### `GET /api/follow?mode=active|session:<id>&after=<rev>&waitMs=<ms>`
+
+Says which one device a view that follows the agents should show. It reads
+what the server already knows, so it never boots, resumes or claims a device.
+A share's session is refused.
+
+`mode=active` considers every agent. `mode=session:<id>` considers only the
+claim and the boot made with that `X-Loupe-Session`.
+
+```json
+{"rev":42,"mode":"active","target":"avd:Pixel_9","reason":"claim",
+ "agent":"claude","session":"abc","since":"2026-01-02T15:04:05Z",
+ "state":"up","readiness":"ready","paused":false}
+```
+
+| Field | Value |
+|---|---|
+| `rev` | A revision to send back as `after` |
+| `target` | The device's id, or `null` when nothing matches |
+| `reason` | `claim`, `driven` (an agent's recent input; `active` only), `boot`, or `none` |
+| `agent`, `session` | Whose claim, input or boot it is. Empty when unknown; input has no session, and a person's boot has neither |
+| `since` | When that claim, run of input or boot began, or `null` |
+| `state` | `up`, `booting` or `stopped`; empty with no target |
+| `readiness` | `ready`; `waiting` while booting or stopped; `blocked` when hands off or unavailable; `none` with no target |
+| `paused` | Always `false`. The field is for the view's own use |
+
+A claim wins over input, and input over a boot. Within one kind the newest
+wins, and a tie goes to the id that sorts first. On `blocked`, the target's row
+in `GET /api/targets` has `handsOff` or a `reason`, such as an iPhone on Wi-Fi
+before iOS 27, which needs a cable to stream.
+
+The call returns as soon as `rev` differs from `after`, so one without `after`
+returns at once. Otherwise it waits `waitMs`, 25000 by default and at most
+30000 (a larger value is cut to that); `0` doesn't wait. A timeout is a 200
+with the current answer. A missing or unknown `mode`, or an `after` or `waitMs`
+that isn't a non-negative whole number, is a 400.
+
+Keep one request open per view, and apply every response:
+
+- `rev` belongs to one server process and starts again when it restarts, so
+  compare it only for equality.
+- Not every change to the answer moves `rev`. Shutting a simulator down, for
+  one, can show only at the next timeout.
+- `boot` covers a boot only while this server's call for it runs. A boot that
+  outlasts `?wait=`, or one a peer's device was sent with `wait=0`, drops out,
+  as does one started outside loupe. A claim on the device still holds it.
+- For a peer's device, the `since` of `driven` is when this server first saw
+  the input, not when it began.
 
 ### `GET /api/handoff?target=<id>&target=<id>`
 
