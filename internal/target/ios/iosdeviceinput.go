@@ -194,6 +194,8 @@ func (d *Device) do(ctx context.Context, budget time.Duration, format string, a 
 			return "", fmt.Errorf("%w: %v (devicectl wake: %v)", ErrPhoneUnreachable, first, ctx.Err())
 		}
 		wake = werr.Error()
+	} else {
+		d.ClearAppFileFailures()
 	}
 	out, err = in.do(ctx, budget, format, a...)
 	if err == nil {

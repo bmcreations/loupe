@@ -46,6 +46,7 @@ func (d *Device) OpenURL(ctx context.Context, u string) (*target.LaunchResult, e
 	if err != nil {
 		return nil, target.RedactErr(fmt.Errorf("devicectl launch %s with a payload: %w: %s", safariBundle, err, strings.TrimSpace(string(out))), u)
 	}
+	d.ClearAppFileFailures()
 	return &target.LaunchResult{Activity: safariBundle}, nil
 }
 
