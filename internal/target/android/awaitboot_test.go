@@ -27,8 +27,7 @@ esac`)
 		t.Fatal("attached after emulator exit")
 	}
 	for _, want := range []string{
-		"emulator Pixel exited while booting: device emulator-5560 did not finish booting within 1m0s",
-		"check that -gpu host is supported on this host",
+		"emulator Pixel exited while booting (check that -gpu host is supported on this host)",
 		"the emulator process has exited", log, "last lines: bad image",
 	} {
 		if !strings.Contains(err.Error(), want) {

@@ -431,8 +431,7 @@ func (e *Emulator) awaitBoot(ctx context.Context) (*Device, error) {
 		return p.read && (p.qemu.PID == 0 || p.qemu.Port != 0 && p.qemu.Port != e.port)
 	}
 	failure := func() error {
-		err := bootTimeoutError(serial, budget)
-		return e.bootFailure(fmt.Errorf("emulator %s exited while booting: %w (check that -gpu %s is supported on this host)", e.cfg.AVD, err, e.cfg.GPU), serial)
+		return e.bootFailure(fmt.Errorf("emulator %s exited while booting (check that -gpu %s is supported on this host)", e.cfg.AVD, e.cfg.GPU), serial)
 	}
 	if closed(exited) {
 		if gone() {

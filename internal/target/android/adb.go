@@ -231,10 +231,6 @@ func (a ADB) waitForBoot(ctx context.Context, serial string, budget time.Duratio
 		case <-time.After(100 * time.Millisecond):
 		}
 	}
-	return bootTimeoutError(serial, budget)
-}
-
-func bootTimeoutError(serial string, budget time.Duration) error {
 	return fmt.Errorf("device %s did not finish booting within %s", serial, budget)
 }
 
