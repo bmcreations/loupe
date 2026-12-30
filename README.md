@@ -113,7 +113,7 @@ can't do.
 - **Gives you full control:** multi-touch, hardware buttons, your phone's own
   keyboard and [the clipboard](docs/targets.md#shared-clipboard).
 - **Gives agents the UI tree**, input, app installs, screenshots, logs, crash
-  reports, files and a fake camera image over [44 MCP tools](docs/mcp.md), CLI
+  reports, files and a fake camera image over [MCP tools](docs/mcp.md), CLI
   and [HTTP API](docs/agent-api.md).
 - **Manages emulators and simulators:** [creates, boots, pauses and resets](docs/targets.md)
   AVDs, and runs iOS simulators with slim mode (~8.9 GB → ~2.8 GB), idle freeze

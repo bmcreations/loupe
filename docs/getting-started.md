@@ -147,7 +147,8 @@ then follow the steps for your app: [T3 Code](#t3-code),
 
 v0.17.0 and earlier releases have no `loupe start`, don't start a server from
 `loupe mcp`, and have neither the `view` tool nor the VS Code extension. For
-those, build from the clone to a path outside it:
+those, build from the clone to a path outside it. The build replaces any file
+already at that path, so check `ls -l ~/.local/bin/loupe` first.
 
 ```sh
 go build -o ~/.local/bin/loupe ./cmd/loupe
@@ -161,21 +162,62 @@ registers the binary you ran it from, and ignores what you haven't installed.
 The message from `loupe start` suggests `brew services start loupe`; skip it,
 because that runs the Homebrew release.
 
-An older install can take the source build's place:
+#### When another loupe is installed
 
-- When nothing is listening on 18456 and Loupe.app's service or the Homebrew
-  formula is installed, lazy start starts that service, not the binary it was
-  run from. Uninstall the older copy.
-- The Claude Code plugin and the VS Code extension take the first binary they
-  find: `$LOUPE_BIN`, Handset.app's, `loupe` on `PATH`,
-  `~/.local/bin/loupe`, then Homebrew's. Uninstall the older copy, or set
-  `LOUPE_BIN` in the environment the app starts in.
+`loupe start`, `loupe mcp` and the extension's **Start Loupe** button leave a
+server that already answers on 18456 in place. If none answers, they start a
+loaded `dev.bmcreations.loupe` launchd job (Loupe.app or `make agent-install`),
+or else an installed Homebrew formula, even one whose service is stopped. Only
+without either do they start the binary they were run from.
 
-To update, run `git pull` and the `go build` line again, then restart the server
-that `loupe start` left running:
+To use the source build and keep the other install, stop its server if it is
+running (`brew services stop loupe`, or
+`launchctl bootout gui/$(id -u)/dev.bmcreations.loupe` until the job is next
+loaded). Then run the build in a terminal you leave open:
 
 ```sh
-pkill -f 'loupe -addr 127.0.0.1:18456'
+~/.local/bin/loupe -addr 127.0.0.1:18456
+```
+
+Which binary an app runs for MCP is a separate choice:
+
+- A config entry that names a path runs that binary. `loupe setup` registers
+  the binary you ran it from with Codex and VS Code.
+- The Claude Code plugin, including the one `loupe setup` installs, and the
+  VS Code extension take the first binary they find: `$LOUPE_BIN`,
+  Handset.app's, `loupe` on `PATH`, `~/.local/bin/loupe`, then Homebrew's and
+  `/usr/local/bin`. To pick the source build, set `LOUPE_BIN` to its absolute
+  path in the environment the app starts in.
+
+`LOUPE_BIN` doesn't change which service gets started.
+
+#### iOS simulators
+
+A server started in the background runs in `~/Library/Logs/loupe`, so it can't
+see a clone's `.build/simcap`. It needs `simcap` on its `PATH`
+(`brew install --HEAD bmcreations/tap/simcap`). Check that `command -v simcap`
+prints a path, then run `loupe start` from that terminal before you open the
+agent app: an app opened from the Dock may not have Homebrew on its `PATH`. A
+server that was already running needs a restart.
+
+#### Update
+
+Run `git pull` and the `go build` line again, then restart the server. If it
+runs in your terminal, press Ctrl-C and run the same command. If `loupe start`
+left it in the background, find its process ID and command:
+
+```sh
+lsof -nP -iTCP:18456 -sTCP:LISTEN    # note the PID
+ps -p 12345 -o command=              # put that PID in place of 12345
+```
+
+Continue only if the command is exactly
+`/Users/you/.local/bin/loupe -addr 127.0.0.1:18456`. Anything else is another
+server: stop it the way it was started. Restarting ends open streams.
+
+```sh
+kill 12345
+ps -p 12345 -o command=              # repeat until this prints nothing
 ~/.local/bin/loupe start
 ```
 
@@ -203,8 +245,10 @@ plugin or `codex mcp add`. For a Claude thread, you can use the
 
 To watch the device, ask the agent to open loupe in the browser panel. It calls
 `view`, which returns a sign-in link good once, for two minutes, and opens it
-with `preview_open`. The link is a loopback address, so the panel has to run on
-the Mac that runs loupe.
+with `preview_open`. From a plain HTTP server the link is a loopback address,
+so the panel has to run on the Mac that runs loupe. From a TLS server whose
+certificate doesn't cover `localhost`, the link names the certificate's
+hostname, which has to resolve to that Mac from where the panel runs.
 
 To send flags from the viewer to T3 threads, set `t3Projects`
 ([Sending to T3 Code](flags.md#sending-to-t3-code)). A Claude thread can also
@@ -272,17 +316,21 @@ agy mcp add loupe ~/.local/bin/loupe mcp
 ```
 
 Without it, add the [Claude Desktop entry](#claude-desktop) to
-`~/.gemini/config/mcp_config.json`; `loupe setup` prints it. In the CLI, `/mcp`
-reloads the config and shows whether loupe connected.
+`~/.gemini/config/mcp_config.json`. `loupe setup` prints it only when it finds
+the `antigravity` command or Antigravity.app; `agy` alone doesn't count. In the
+CLI,
+`/mcp` reloads the config and shows whether loupe connected.
 
 ### Cursor (now Grok Build)
 
 Add the [Claude Desktop entry](#claude-desktop) to `~/.cursor/mcp.json`, or to
-`.cursor/mcp.json` for one project. `loupe setup` prints it under `Cursor`. The
-agent asks for approval before it uses a tool.
+`.cursor/mcp.json` for one project. `loupe setup` prints it under `Cursor` only
+when it finds the `cursor` command or Cursor.app, so Grok Build alone isn't
+detected. The agent asks for approval before it uses a tool.
 
 For the screen beside your code, install the
-[extension](#vs-code) with **Extensions: Install from VSIX…**.
+[extension](#vs-code) with **Extensions: Install from VSIX…**. It has not been
+tested in Grok Build.
 
 ### Windsurf (now Devin Desktop)
 
@@ -324,13 +372,19 @@ dir=$(mktemp -d)
 cp editors/vscode/*.js editors/vscode/package.json LICENSE "$dir"
 (cd "$dir" && npx -y @vscode/vsce package --no-dependencies -o ~/Downloads/loupe.vsix)
 code --install-extension ~/Downloads/loupe.vsix
+rm -r -- "${dir:?}"    # the temporary directory made above
 ```
 
 Without the `code` command, run **Extensions: Install from VSIX…** and pick the
-file. Open the **Loupe** view, and press **Start** if no server is running. The
-view asks you to update loupe when the running server is too old for it. The
+file. Open the **Loupe** view's **Device** section, and press **Start Loupe**
+if no server is running. The view asks you to update loupe when the running server is too old for it. The
 `loupe.follow` setting picks which device it shows: `active`, or
 `session:<id>` for one agent's.
+
+The extension tries `https://localhost:18456`, then `http://127.0.0.1:18456`,
+and verifies TLS certificates. If your server's certificate names another host,
+such as a `ts.net` one, set `loupe.url` to `https://<that host>:18456`.
+**Start Loupe** starts only a loopback server, so start that one yourself.
 
 ### What the agent can do
 
