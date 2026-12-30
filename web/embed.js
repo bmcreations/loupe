@@ -1,21 +1,33 @@
 // Embedded view: loupe inside another app's webview (?embed=1), such as the
 // VS Code extension or a T3 Code tab.
 //
-// Only isEmbed is built so far. app.js does not import this module yet, and
-// every other function throws, so nothing can mistake a stub for an answer.
-// The signatures are what the host side and the tests are written against:
-// testdata/embed/messages.json holds the bridge's cases, and
-// testdata/embed/follow-cases.json the follow ones.
+// testdata/embed/messages.json holds the bridge's cases, which the host side is
+// tested against too, and testdata/embed/follow-cases.json the follow ones.
 //
 // The helpers are pure; mount() owns the window. An embedded view never sizes
 // its window, never posts to an origin that has not said hello, and never puts
 // a token, code or cookie in a message.
 
 const PARAM = 'embed';
+const VERSION = 1;
 
-function notBuilt(name) {
-  throw new Error(`embed.js: ${name} is not implemented`);
-}
+// After a switch, the least time before another automatic one.
+const DWELL_MS = 3000;
+// How long the view stays on a device whose followed claim has ended.
+const ENDED_HOLD_MS = 10000;
+
+const WAIT_MS = 25000;
+const RETRY_MIN_MS = 1000;
+const RETRY_MAX_MS = 30000;
+// The longest one switch may keep the next one waiting.
+const SWITCH_MAX_MS = 10000;
+
+// Below this many CSS px there is no stream, only a request to widen the panel.
+const MIN_WIDTH = 240;
+
+const isObject = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
+const isText = (v) => typeof v === 'string' && v !== '';
+const isLine = (v) => Number.isInteger(v) && v > 0;
 
 // isEmbed reports whether a query string asks for the embedded view.
 // index.html's prepaint keeps the same rule by hand.
@@ -25,29 +37,107 @@ export function isEmbed(search) {
 
 // parseFollowMode returns 'active' or 'session:<id>' when value is one of
 // those, and null for anything else.
-export function parseFollowMode(value) { return notBuilt('parseFollowMode', value); }
+export function parseFollowMode(value) {
+  if (value === 'active') return value;
+  return typeof value === 'string' && /^session:\S+$/.test(value) ? value : null;
+}
 
 // parseHostMessage returns a loupe.hello or loupe.follow with only the fields
 // the bridge defines, and null for any other type, version or shape.
-export function parseHostMessage(data) { return notBuilt('parseHostMessage', data); }
+export function parseHostMessage(data) {
+  if (!isObject(data)) return null;
+  if (data.type === 'loupe.hello') {
+    if (data.v !== VERSION || !isText(data.nonce)) return null;
+    return { type: data.type, v: VERSION, nonce: data.nonce };
+  }
+  if (data.type === 'loupe.follow') {
+    const mode = parseFollowMode(data.mode);
+    return mode && { type: data.type, mode };
+  }
+  return null;
+}
 
 // acceptsHostEvent reports whether a message event may be acted on.
 // ctx is {parent, self, hostOrigin}: hostOrigin is null until a hello has been
 // taken. Only the parent window may speak; before a hello only a hello counts,
 // and after it only the origin that sent the hello. With no parent (parent is
-// self, a top-level tab) nothing is accepted.
-export function acceptsHostEvent(event, ctx) { return notBuilt('acceptsHostEvent', event, ctx); }
+// self, a top-level tab) nothing is accepted. An opaque origin ('null') is
+// refused: a reply could not be addressed to that window alone.
+export function acceptsHostEvent(event, { parent, self, hostOrigin }) {
+  if (!parent || parent === self || event.source !== parent) return false;
+  if (!event.origin || event.origin === 'null') return false;
+  const msg = parseHostMessage(event.data);
+  if (!msg) return false;
+  return hostOrigin ? event.origin === hostOrigin : msg.type === 'loupe.hello';
+}
 
 // viewMessage builds a loupe.ready, loupe.state, loupe.openSource or
 // loupe.flagRaised from fields, dropping any field the bridge does not define.
-export function viewMessage(type, fields) { return notBuilt('viewMessage', type, fields); }
+// It is null for another type, or a source the host must not open.
+export function viewMessage(type, fields) {
+  const f = fields || {};
+  switch (type) {
+    case 'loupe.ready':
+      return { type, v: VERSION, nonce: f.nonce, capabilities: (f.capabilities || []).filter(isText) };
+    case 'loupe.state':
+      return {
+        type,
+        target: f.target || null,
+        label: f.label || '',
+        follow: f.follow || null,
+        paused: !!f.paused,
+        claim: f.claim ? { agent: f.claim.agent || '', session: f.claim.session || '' } : null,
+        state: f.state,
+      };
+    case 'loupe.openSource':
+      if (!isRelativeFile(f.file) || !isLine(f.line)) return null;
+      return { type, file: f.file, line: f.line };
+    case 'loupe.flagRaised':
+      return { type, flagId: f.flagId, target: f.target };
+    default:
+      return null;
+  }
+}
+
+// isRelativeFile is false for an absolute path, on any system, and for one
+// that climbs out of the workspace.
+function isRelativeFile(file) {
+  return isText(file) && !/^[\\/]|^[A-Za-z][A-Za-z0-9+.-]*:/.test(file) && !file.split(/[\\/]/).includes('..');
+}
 
 // parseSource turns a node's source, 'MessageList.kt:661', into {file, line}.
 // It is null without a line, and for an absolute path or one with '..'.
-export function parseSource(source) { return notBuilt('parseSource', source); }
+export function parseSource(source) {
+  const m = typeof source === 'string' && /^(.+):(\d+)$/.exec(source);
+  if (!m || !isRelativeFile(m[1]) || !isLine(Number(m[2]))) return null;
+  return { file: m[1], line: Number(m[2]) };
+}
 
 // followStart is the state followStep begins from, for a mode.
-export function followStart(mode) { return notBuilt('followStart', mode); }
+export function followStart(mode) {
+  return {
+    mode,
+    // What the view shows: null before the first answer, then 'target',
+    // 'waiting' or 'blocked'. shown is the device for 'target' and 'blocked'.
+    view: null,
+    shown: null,
+    paused: false,
+    // The switch that has not finished, and a pick made while it runs.
+    inFlight: null,
+    next: null,
+    // The latest answer, and whether the shown device is still up.
+    answer: null,
+    running: false,
+    // The claim the shown device was followed for. Null once it has ended.
+    followed: null,
+    switchedAt: -Infinity,
+    holdUntil: -Infinity,
+    // Resume was pressed: the next automatic switch waits for nothing.
+    hurry: false,
+    // When a switch being held back falls due, for the caller's timer.
+    due: null,
+  };
+}
 
 // followStep takes one event at a time in milliseconds and returns
 // {state, action}. The state is followStep's own; callers only pass it back.
@@ -73,18 +163,455 @@ export function followStart(mode) { return notBuilt('followStart', mode); }
 // A waiting target gets its {switch} from the first answer that says it is
 // ready, and only one.
 // No second switch is returned until the first one's {switched}.
-export function followStep(state, now, event) { return notBuilt('followStep', state, now, event); }
+// Neither wait applies once the shown device is gone: there is nothing to stay on.
+export function followStep(state, now, event) {
+  const s = { ...state };
+  if ('answer' in event) {
+    s.answer = event.answer;
+    s.running = !!event.running;
+    noteClaim(s, now);
+  } else if ('picked' in event) {
+    s.paused = true;
+    s.hurry = false;
+    s.due = null;
+    if (s.inFlight) {
+      s.next = event.picked === s.inFlight ? null : event.picked;
+      return { state: s, action: null };
+    }
+    if (s.view === 'target' && s.shown === event.picked) return { state: s, action: null };
+    return { state: s, action: goTo(s, event.picked) };
+  } else if ('resumed' in event) {
+    s.paused = false;
+    s.next = null;
+    s.hurry = true;
+    s.followed = null;
+    s.holdUntil = -Infinity;
+    noteClaim(s, now);
+  } else if ('switched' in event) {
+    if (event.switched !== s.inFlight) return { state: s, action: null };
+    s.inFlight = null;
+    s.switchedAt = now;
+    s.running = true;
+    if (s.next) {
+      const id = s.next;
+      s.next = null;
+      return { state: s, action: goTo(s, id) };
+    }
+  }
+  return { state: s, action: decide(s, now) };
+}
+
+function goTo(s, id) {
+  s.inFlight = id;
+  s.view = 'target';
+  s.shown = id;
+  s.followed = null;
+  s.holdUntil = -Infinity;
+  s.due = null;
+  return { switch: id };
+}
+
+// noteClaim keeps the followed claim in step with the latest answer, and
+// starts the hold when that claim has ended.
+function noteClaim(s, now) {
+  const a = s.answer;
+  if (!a || s.view !== 'target') return;
+  if (a.target === s.shown) {
+    s.followed = a;
+    s.holdUntil = -Infinity;
+    return;
+  }
+  if (!s.followed || !claimEnded(s.followed, a)) return;
+  s.followed = null;
+  s.holdUntil = now + ENDED_HOLD_MS;
+}
+
+// claimEnded tells a followed claim that ended from one a newer claim passed.
+// The server picks the newest claim, then the newest agent input, then a boot,
+// so anything older or lower than what was followed means that is gone.
+const RANK = { claim: 3, driven: 2, boot: 1 };
+function claimEnded(followed, a) {
+  const was = RANK[followed.reason] || 0, is = RANK[a.reason] || 0;
+  if (!a.target || is < was) return true;
+  if (is > was) return false;
+  return !(Date.parse(a.since) > Date.parse(followed.since));
+}
+
+function decide(s, now) {
+  s.due = null;
+  const a = s.answer;
+  if (s.paused || s.inFlight || !a) return null;
+  const showing = s.view === 'target' && s.running;
+  if (!a.target) {
+    s.hurry = false;
+    return showing ? null : wait(s);
+  }
+  const here = s.view === 'target' && s.shown === a.target;
+  if (here && a.readiness === 'ready') {
+    s.hurry = false;
+    return null;
+  }
+  if (!here && showing && !s.hurry) {
+    const due = Math.max(s.switchedAt + DWELL_MS, s.holdUntil);
+    if (now < due) {
+      s.due = due;
+      return null;
+    }
+  }
+  s.hurry = false;
+  if (a.readiness === 'ready') {
+    const action = goTo(s, a.target);
+    s.followed = a;
+    return action;
+  }
+  if (a.readiness !== 'blocked') return wait(s);
+  if (s.view === 'blocked' && s.shown === a.target) return null;
+  s.view = 'blocked';
+  s.shown = a.target;
+  s.followed = null;
+  return { blocked: a.target };
+}
+
+function wait(s) {
+  if (s.view === 'waiting') return null;
+  s.view = 'waiting';
+  s.shown = null;
+  s.followed = null;
+  return { waiting: true };
+}
+
+// createSwitcher turns the pane's own switch, which reports back through its
+// hooks, into the promise mount waits for. go(id) starts the switch, and
+// returns true when the view was already there. settled(id) is called when a
+// connection to id opened, failed or closed. A handshake that never answers
+// stops holding up the next switch after SWITCH_MAX_MS; the pane's connection
+// generation drops it if it lands later (trap 41).
+export function createSwitcher({ go, setTimeout, clearTimeout }) {
+  let pending = null;
+  function finish() {
+    const p = pending;
+    pending = null;
+    clearTimeout(p.timer);
+    p.resolve();
+  }
+  return {
+    to(id) {
+      if (pending) finish();
+      return new Promise((resolve) => {
+        if (go(id) === true) { resolve(); return; }
+        pending = { id, resolve, timer: setTimeout(finish, SWITCH_MAX_MS) };
+      });
+    },
+    settled(id) { if (pending && pending.id === id) finish(); },
+  };
+}
+
+// tooNarrow reports whether a stage this wide shows a stream at all.
+export function tooNarrow(width) { return width < MIN_WIDTH; }
+
+// viewState is the overlay for a view (onView's argument), in states.js's
+// shape, or null when the stream shows. rows is GET /api/targets' list. pick is
+// false for a page that may not choose a device. An action with a target picks
+// that device; 'pick' opens the picker.
+export function viewState(v, { rows, narrow = false, pick = true }) {
+  if (narrow) {
+    return {
+      key: 'embedNarrow', trace: 'Widen the panel', icon: 'warning',
+      title: 'Widen the panel', body: 'There is not enough room here to show a device.', actions: [],
+    };
+  }
+  if (v.view === 'target') return null;
+  if (v.view === 'blocked') {
+    const row = rows.find((t) => t.id === v.target);
+    const body = (row && row.reason)
+      || (row && row.handsOff ? 'This device is marked hands off.' : 'This device is not available.');
+    return {
+      key: 'embedBlocked', trace: 'Follow blocked', icon: 'warning',
+      title: `Can\u2019t show ${(row && row.label) || v.target}`, body,
+      actions: pick ? [{ id: 'pick', label: 'Pick another device' }] : [],
+    };
+  }
+  const booting = v.booting && ((rows.find((t) => t.id === v.booting) || {}).label || v.booting);
+  let body = 'It opens here when one does.';
+  if (booting) body = `${booting} is starting.`;
+  else if (v.unsupported) body = 'This version of loupe can\u2019t follow an agent. Pick a device, or update loupe.';
+  const open = pick ? rows.filter((t) => t.available !== false && t.state !== 'creating') : [];
+  return {
+    key: 'embedWaiting', trace: 'Waiting to follow', icon: 'progress',
+    title: 'Waiting for an agent to claim or boot a device', body,
+    actions: open.map((t) => ({ id: `target:${t.id}`, target: t.id, label: t.label || t.id })),
+  };
+}
 
 // mount runs the bridge and following for win's page. deps is what app.js
 // already has:
-//   getJSON(path)         an authenticated GET
+//   getJSON(path)         an authenticated GET; rejects with .status set when
+//                         the server answered with an error
 //   currentTarget()       the shown target's id, or null
 //   switchTarget(id)      resolves once the one transport is on the new target
-//   capabilities()        the server's list, for loupe.ready
-// It returns {active, picked(id), resume(), flagRaised(flagId, target),
-// openSource(node), stop()}, which app.js calls and does nothing outside an
-// embedded view.
+//   capabilities()        the server's list, for loupe.ready; may be a promise
+//   targets()             GET /api/targets' rows, or null when that failed
+//   hidden()              true while the page can draw nothing: answers wait
+//                         until wake() (optional)
+//   startTarget           the URL's target, opened when the server cannot
+//                         follow (optional)
+//   follow                false for a page that may not follow (optional)
+//   onView(view)          {view, target, booting, paused, unsupported, mode}
+//                         whenever one changes (optional)
+//   now()                 milliseconds (optional)
+// It returns {active, following(), view(), picked(id), resume(), wake(),
+// noteRows(rows), flagRaised(flagId, target), openSource(node), stop()}, which app.js calls and
+// does nothing outside an embedded view.
 export function mount(win, deps) {
-  const idle = () => {};
-  return { active: false, picked: idle, resume: idle, flagRaised: idle, openSource: idle, stop: idle };
+  const search = win.location.search;
+  if (!isEmbed(search)) {
+    const idle = () => {};
+    return {
+      active: false, following: () => false, view: () => null,
+      picked: idle, resume: idle, wake: idle, noteRows: idle, flagRaised: idle, openSource: idle, stop: idle,
+    };
+  }
+
+  const now = deps.now || (() => performance.now());
+  const hidden = deps.hidden || (() => false);
+  const mayFollow = deps.follow !== false;
+
+  let stopped = false;
+  let mode = mayFollow ? parseFollowMode(new URLSearchParams(search).get('follow')) : null;
+  let state = followStart(mode);
+  let rows = [];
+  // An answer that came while the page could not draw.
+  let held = null;
+  // The server has no follow route.
+  let unsupported = false;
+  let tickTimer = null;
+
+  // ---- Bridge ----
+  let hostOrigin = null;
+  let ready = false;
+  let lastState = '';
+
+  function post(type, fields) {
+    if (stopped || !ready) return;
+    const msg = viewMessage(type, fields);
+    if (msg) win.parent.postMessage(msg, hostOrigin);
+  }
+
+  async function sayReady(nonce) {
+    let capabilities = [];
+    try { capabilities = (await deps.capabilities()) || []; } catch (_) {}
+    if (stopped) return;
+    ready = true;
+    post('loupe.ready', { nonce, capabilities });
+    lastState = '';
+    postState();
+  }
+
+  function onMessage(event) {
+    if (!acceptsHostEvent(event, { parent: win.parent, self: win, hostOrigin })) return;
+    const msg = parseHostMessage(event.data);
+    if (msg.type === 'loupe.hello') {
+      hostOrigin = event.origin;
+      sayReady(msg.nonce);
+    } else if (mayFollow) {
+      setMode(msg.mode);
+    }
+  }
+
+  // ---- What is shown ----
+  function view() {
+    // Without a mode the page is an ordinary viewer that never waits.
+    const v = mode ? state.view || 'waiting' : 'target';
+    const a = state.answer;
+    return {
+      view: v,
+      target: v === 'target' ? state.shown || deps.currentTarget() : v === 'blocked' ? state.shown : null,
+      booting: v === 'waiting' && a && a.target ? a.target : null,
+      paused: !!mode && state.paused,
+      unsupported,
+      mode,
+    };
+  }
+
+  function postState() {
+    if (!ready) return;
+    const v = view();
+    const target = v.target || v.booting;
+    const row = rows.find((t) => t.id === target) || {};
+    const a = state.answer;
+    const claim = a && a.target === target && a.session ? a : row.claim;
+    const fields = {
+      target, label: target ? row.label || target : '', follow: mode, paused: v.paused, claim: target ? claim : null,
+      state: v.booting ? 'booting' : v.view === 'target' && target ? 'streaming' : v.view === 'blocked' ? 'blocked' : 'waiting',
+    };
+    const key = JSON.stringify(fields);
+    if (key === lastState) return;
+    lastState = key;
+    post('loupe.state', fields);
+  }
+
+  let lastView = '';
+  function changed() {
+    const v = view();
+    const key = JSON.stringify(v);
+    if (key !== lastView) {
+      lastView = key;
+      if (deps.onView) deps.onView(v);
+    }
+    postState();
+  }
+
+  // ---- Following ----
+  function step(event) {
+    if (stopped) return;
+    const r = followStep(state, now(), event);
+    state = r.state;
+    clearTimer();
+    if (state.due !== null) {
+      tickTimer = win.setTimeout(() => { tickTimer = null; if (!hidden()) step({ tick: true }); }, Math.max(0, state.due - now()));
+    }
+    // The view changes before the switch starts, so the page is no longer
+    // holding its transport closed when the pane connects.
+    changed();
+    if (r.action && r.action.switch) go(r.action.switch);
+  }
+
+  function clearTimer() {
+    if (tickTimer !== null) win.clearTimeout(tickTimer);
+    tickTimer = null;
+  }
+
+  function go(id) {
+    Promise.resolve(deps.switchTarget(id)).catch(() => {}).then(() => step({ switched: id }));
+  }
+
+  async function refreshRows() {
+    let list = null;
+    try { list = await deps.targets(); } catch (_) {}
+    if (list) rows = list;
+    return !!list;
+  }
+
+  const isUp = (id) => {
+    const t = rows.find((x) => x.id === id);
+    return !!t && t.available !== false && !t.bootsOnOpen;
+  };
+
+  function take(answer, listed) {
+    // A list that could not be read says nothing about the shown device.
+    const running = state.view === 'target' && (!listed || isUp(state.shown));
+    if (hidden()) { held = answer; return; }
+    held = null;
+    step({ answer, running });
+  }
+
+  // pollGen ends a poll loop: a new mode starts another, and stop() none.
+  let pollGen = 0;
+  let sleeping = null;
+  function sleep(ms) {
+    return new Promise((resolve) => { sleeping = win.setTimeout(() => { sleeping = null; resolve(); }, ms); });
+  }
+
+  async function poll() {
+    const gen = ++pollGen;
+    if (sleeping !== null) { win.clearTimeout(sleeping); sleeping = null; }
+    const live = () => !stopped && gen === pollGen;
+    let after = null;
+    let retry = RETRY_MIN_MS;
+    while (live() && mode) {
+      const params = new URLSearchParams({ mode, waitMs: String(WAIT_MS) });
+      if (after !== null) params.set('after', String(after));
+      const asked = now();
+      let answer = null, status = 0;
+      try { answer = await deps.getJSON(`/api/follow?${params}`); } catch (err) { status = (err && err.status) || 0; }
+      if (!live()) return;
+      if (!isObject(answer)) {
+        // 404 and 501 are a server without the route. The view works as one
+        // that only the person drives, and asks again now and then in case
+        // the server is updated under it.
+        const missing = status === 404 || status === 501;
+        if (missing && !unsupported) {
+          unsupported = true;
+          const listed = await refreshRows();
+          if (!live()) return;
+          const start = !state.view && isUp(deps.startTarget) ? deps.startTarget : null;
+          take({ target: start, reason: 'none', since: null, readiness: start ? 'ready' : 'none' }, listed);
+          changed();
+        }
+        await sleep(missing ? RETRY_MAX_MS : retry);
+        retry = Math.min(retry * 2, RETRY_MAX_MS);
+        continue;
+      }
+      retry = RETRY_MIN_MS;
+      unsupported = false;
+      const listed = await refreshRows();
+      if (!live()) return;
+      const repeated = answer.rev === after;
+      after = answer.rev;
+      take(answer, listed);
+      // The same rev is the long-poll running out. One that came back at once
+      // did not wait, so the next one must.
+      if (repeated && now() - asked < RETRY_MIN_MS) await sleep(RETRY_MIN_MS);
+    }
+  }
+
+  // setMode is the host asking to follow. It is a person's choice there, so it
+  // ends a pause here, and the shown device stays until the first answer.
+  function setMode(next) {
+    if (next === mode) {
+      if (state.paused) step({ resumed: true });
+      return;
+    }
+    const shown = mode ? state.shown : deps.currentTarget();
+    state = {
+      ...followStart(next),
+      view: mode ? state.view : shown ? 'target' : null,
+      shown,
+      inFlight: state.inFlight,
+      switchedAt: state.switchedAt,
+    };
+    mode = next;
+    held = null;
+    clearTimer();
+    changed();
+    poll();
+  }
+
+  win.addEventListener('message', onMessage);
+  if (mode) poll();
+
+  return {
+    active: true,
+    following: () => !!mode,
+    view,
+    // The person chose a device in the view.
+    picked(id) {
+      if (stopped) return;
+      if (mode) { step({ picked: id }); return; }
+      Promise.resolve(deps.switchTarget(id)).catch(() => {}).then(changed);
+      changed();
+    },
+    resume() { if (mode && !stopped) step({ resumed: true }); },
+    // The page can draw again.
+    wake() {
+      if (stopped || !mode || hidden()) return;
+      if (held) take(held, true);
+      else step({ tick: true });
+    },
+    // The rows or the shown device changed outside a follow answer.
+    noteRows(list) { rows = list; if (!stopped) postState(); },
+    flagRaised(flagId, target) { post('loupe.flagRaised', { flagId, target }); },
+    openSource(node) {
+      const at = parseSource(node && node.source);
+      if (at) post('loupe.openSource', at);
+    },
+    stop() {
+      stopped = true;
+      pollGen++;
+      clearTimer();
+      if (sleeping !== null) win.clearTimeout(sleeping);
+      sleeping = null;
+      win.removeEventListener('message', onMessage);
+    },
+  };
 }

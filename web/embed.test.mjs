@@ -3,17 +3,34 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 
-const { isEmbed, mount } = await import('./embed.js');
+const {
+  isEmbed, parseFollowMode, parseHostMessage, acceptsHostEvent, viewMessage, parseSource,
+  followStart, followStep, mount, viewState, tooNarrow, createSwitcher,
+} = await import('./embed.js');
+const { createPane } = await import('./pane.js');
+const { createPanes } = await import('./panes.js');
+const { JitterBuffer, ArrivalJitter } = await import('./jitter.js');
+const { createRotator, closedExhausted, MSG_ROTATE } = await import('./rotate.js');
+const { secondRtt } = await import('./health.js');
+const states = await import('./states.js');
+const { turnPoint, unturnPoint, unturnVector } = await import('./orientation.js');
+const { installFakeDom, fakeDocument, FakeElement, tick } = await import('./fakedom.js');
+
+installFakeDom();
+
+const vectors = (name) => JSON.parse(readFileSync(new URL(`../testdata/embed/${name}`, import.meta.url), 'utf8'));
+const messages = vectors('messages.json');
+const follow = vectors('follow-cases.json');
 
 let failures = 0;
-function test(name, fn) {
-  try { fn(); console.log(`  PASS ${name}`); }
+async function test(name, fn) {
+  try { await fn(); console.log(`  PASS ${name}`); }
   catch (err) { failures++; console.log(`  FAIL ${name}\n        ${err.message}`); }
 }
 
 const QUERIES = ['?embed=1', '?embed=1&follow=active', '?target=avd:x&embed', '?embedded=1', '?follow=embed', '?peek=1', ''];
 
-test('isEmbed reads the query parameter alone', () => {
+await test('isEmbed reads the query parameter alone', () => {
   assert.deepEqual(QUERIES.map(isEmbed), [true, true, true, false, false, false, false]);
 });
 
@@ -31,7 +48,7 @@ function classesFor(search) {
   return [...classes].sort();
 }
 
-test('the prepaint agrees with isEmbed, and adds the peek class too', () => {
+await test('the prepaint agrees with isEmbed, and adds the peek class too', () => {
   assert.ok(prepaint, 'no prepaint block names ?embed');
   for (const q of QUERIES) {
     const want = isEmbed(q) ? ['embed', 'peek'] : q === '?peek=1' ? ['peek'] : [];
@@ -39,9 +56,607 @@ test('the prepaint agrees with isEmbed, and adds the peek class too', () => {
   }
 });
 
-test('the mount stub leaves the window alone', () => {
-  const win = new Proxy({}, { get(_, k) { throw new Error(`touched window.${String(k)}`); } });
-  assert.equal(mount(win, {}).active, false);
+// ---------------------------------------------------------------------------
+// Shared vectors
+// ---------------------------------------------------------------------------
+for (const c of messages.hostToView) {
+  await test(`host message: ${c.name}`, () => assert.deepEqual(parseHostMessage(c.data), c.want));
+}
+
+for (const c of messages.viewToHost) {
+  await test(`view message: ${c.name}`, () => {
+    const { type, ...fields } = c.data;
+    assert.deepEqual(viewMessage(type, fields), c.want);
+  });
+}
+
+for (const c of messages.viewAccepts) {
+  await test(`accepts: ${c.name}`, () => {
+    const self = {}, host = {}, other = {};
+    const parent = c.source === 'self' ? self : host;
+    const source = { parent: host, other, self }[c.source];
+    assert.equal(acceptsHostEvent({ source, origin: c.origin, data: c.data }, { parent, self, hostOrigin: c.established }), c.accept);
+  });
+}
+
+await test('a hello from an opaque origin is refused: nothing could be posted back to it alone', () => {
+  const host = {};
+  const data = { type: 'loupe.hello', v: 1, nonce: 'n' };
+  assert.equal(acceptsHostEvent({ source: host, origin: 'null', data }, { parent: host, self: {}, hostOrigin: null }), false);
+});
+
+for (const c of messages.source) {
+  await test(`source ${JSON.stringify(c.source)}`, () => assert.deepEqual(parseSource(c.source), c.want));
+}
+
+await test('follow modes', () => {
+  assert.equal(parseFollowMode('active'), 'active');
+  assert.equal(parseFollowMode('session:0f6c'), 'session:0f6c');
+  for (const bad of [...follow.badModes, null, undefined, 7]) assert.equal(parseFollowMode(bad), null, JSON.stringify(bad));
+});
+
+for (const c of follow.client) {
+  await test(`follow: ${c.name}`, () => {
+    let state = followStart(c.mode);
+    c.steps.forEach((s, i) => {
+      const r = followStep(state, s.at, s.event);
+      assert.deepEqual(r.action, s.want, `step ${i} at ${s.at}`);
+      state = r.state;
+    });
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Follow rules the shared vectors leave out
+// ---------------------------------------------------------------------------
+const P = 'avd:Pixel_10', S = 'sim:5E0B', D = '39061FDJH00B7K';
+const ans = (target, extra = {}) => ({
+  rev: 1, mode: 'active', target, reason: target ? 'claim' : 'none', agent: 'claude', session: `s-${target}`,
+  since: target ? '2026-12-29T10:04:00Z' : null, state: target ? 'up' : '', readiness: target ? 'ready' : 'none', paused: false, ...extra,
+});
+function run(steps, mode = 'active') {
+  let state = followStart(mode);
+  return steps.map(([at, event]) => {
+    const r = followStep(state, at, event);
+    state = r.state;
+    return r.action;
+  });
+}
+const START = [[0, { answer: ans(P), running: false }], [400, { switched: P }]];
+
+await test('a followed device that is gone does not hold the view for 10 s', () => {
+  const got = run([...START, [60000, { answer: ans(S, { since: '2026-12-29T09:00:00Z' }), running: false }]]);
+  assert.deepEqual(got[2], { switch: S });
+});
+
+await test('the shown device rebooting shows waiting, then comes back', () => {
+  const got = run([...START,
+    [9000, { answer: ans(P, { state: 'booting', readiness: 'waiting' }), running: true }],
+    [9500, { answer: ans(P), running: true }]]);
+  assert.deepEqual(got.slice(2), [{ waiting: true }, { switch: P }]);
+});
+
+await test('hands off on the shown device blocks it', () => {
+  const got = run([...START, [9000, { answer: ans(P, { readiness: 'blocked' }), running: true }]]);
+  assert.deepEqual(got[2], { blocked: P });
+});
+
+await test('picking the shown device pauses without a switch', () => {
+  const got = run([...START, [1000, { picked: P }], [60000, { answer: ans(S, { since: '2026-12-29T11:00:00Z' }), running: true }]]);
+  assert.deepEqual(got.slice(2), [null, null]);
+});
+
+await test('Resume during a switch waits for it, then goes without a dwell', () => {
+  const later = { answer: ans(S, { since: '2026-12-29T11:00:00Z' }), running: true };
+  const got = run([...START, [1000, { picked: D }], [1100, later], [1200, { resumed: true }], [1300, { switched: D }]]);
+  assert.deepEqual(got.slice(2), [{ switch: D }, null, null, { switch: S }]);
+});
+
+// ---------------------------------------------------------------------------
+// mount
+// ---------------------------------------------------------------------------
+const HOST = messages.hostOrigin;
+
+function fakeWindow(search, { framed = true } = {}) {
+  const listeners = {};
+  const posted = [];
+  const timers = new Map();
+  let nextTimer = 0;
+  const win = {
+    clock: 0,
+    location: { search },
+    addEventListener(type, fn) { (listeners[type] ||= new Set()).add(fn); },
+    removeEventListener(type, fn) { if (listeners[type]) listeners[type].delete(fn); },
+    setTimeout(fn, ms) { timers.set(++nextTimer, { fn, at: win.clock + ms }); return nextTimer; },
+    clearTimeout(id) { timers.delete(id); },
+    resizeTo() { throw new Error('an embedded view resized its window'); },
+    resizeBy() { throw new Error('an embedded view resized its window'); },
+  };
+  const host = { postMessage: (data, origin) => posted.push({ data, origin }) };
+  win.parent = framed ? host : win;
+  win.postMessage = () => { throw new Error('posted to itself'); };
+  return {
+    win, host, posted, listeners, timers,
+    say: (data, { source = host, origin = HOST } = {}) => {
+      for (const fn of [...(listeners.message || [])]) fn({ source, origin, data });
+    },
+    // Moves the clock, running each timer that falls due in order.
+    async advance(ms) {
+      const end = win.clock + ms;
+      for (;;) {
+        const due = [...timers].filter(([, t]) => t.at <= end).sort((a, b) => a[1].at - b[1].at)[0];
+        if (!due) break;
+        timers.delete(due[0]);
+        win.clock = Math.max(win.clock, due[1].at);
+        due[1].fn();
+        await settle();
+      }
+      win.clock = end;
+      await settle();
+    },
+  };
+}
+const settle = async () => { for (let i = 0; i < 12; i++) await tick(); };
+
+// A server whose long-polls the test answers by hand, and one transport slot.
+function harness(search, { rows = [], framed, hidden = false, slow = false, startTarget } = {}) {
+  const w = fakeWindow(search, { framed });
+  const polls = [];
+  const switches = [];
+  const h = {
+    ...w, polls, switches, rows, views: [], shown: null, hidden,
+    async answer(body) { polls.at(-1).resolve(body); await settle(); },
+    async fail(status) { const e = new Error(`HTTP ${status}`); e.status = status; polls.at(-1).reject(e); await settle(); },
+    states: () => w.posted.filter((p) => p.data.type === 'loupe.state').map((p) => p.data),
+  };
+  h.embed = mount(w.win, {
+    getJSON: (path) => new Promise((resolve, reject) => polls.push({ path, resolve, reject })),
+    currentTarget: () => h.shown,
+    switchTarget: (id) => new Promise((resolve) => {
+      h.shown = id;
+      switches.push({ id, done: async () => { resolve(); await settle(); } });
+      if (!slow) resolve();
+    }),
+    capabilities: async () => ['embed', 'follow'],
+    targets: async () => h.rows,
+    hidden: () => h.hidden,
+    now: () => w.win.clock,
+    startTarget,
+    onView: (v) => h.views.push(v),
+  });
+  return h;
+}
+const row = (id, extra = {}) => ({ id, label: `Label ${id}`, available: true, ...extra });
+const hello = { type: 'loupe.hello', v: 1, nonce: 'n1' };
+
+await test('outside an embedded view mount touches nothing but the query', () => {
+  const win = new Proxy({ location: { search: '?peek=1' } }, {
+    get(t, k) { if (k in t) return t[k]; throw new Error(`touched window.${String(k)}`); },
+  });
+  const e = mount(win, {});
+  assert.equal(e.active, false);
+  e.picked('x'); e.resume(); e.flagRaised(1, 'x'); e.openSource({ source: 'a.kt:1' }); e.stop();
+});
+
+await test('nothing is posted before a hello, then only to the origin that said it', async () => {
+  const h = harness('?embed=1&follow=active', { rows: [row(P)] });
+  await settle();
+  await h.answer(ans(P));
+  h.embed.openSource({ source: 'MessageList.kt:661' });
+  h.embed.flagRaised(4, P);
+  assert.deepEqual(h.posted, []);
+  h.say(hello, { source: {}, origin: 'https://example.com' });
+  await settle();
+  assert.deepEqual(h.posted, []);
+  h.say(hello);
+  await settle();
+  assert.deepEqual(h.posted[0], { data: { type: 'loupe.ready', v: 1, nonce: 'n1', capabilities: ['embed', 'follow'] }, origin: HOST });
+  assert.deepEqual(h.states(), [{
+    type: 'loupe.state', target: P, label: `Label ${P}`, follow: 'active', paused: false,
+    claim: { agent: 'claude', session: `s-${P}` }, state: 'streaming',
+  }]);
+  h.embed.openSource({ source: 'MessageList.kt:661' });
+  h.embed.openSource({ source: '/Users/dev/MessageList.kt:661' });
+  h.embed.flagRaised(4, P);
+  assert.deepEqual(h.posted.slice(2).map((p) => p.data), [
+    { type: 'loupe.openSource', file: 'MessageList.kt', line: 661 },
+    { type: 'loupe.flagRaised', flagId: 4, target: P },
+  ]);
+  assert.ok(h.posted.every((p) => p.origin === HOST));
+  h.embed.stop();
+});
+
+await test('a top-level tab posts nothing and still follows', async () => {
+  const h = harness('?embed=1&follow=active', { framed: false, rows: [row(P)] });
+  h.say(hello, { source: h.win });
+  await settle();
+  await h.answer(ans(P));
+  assert.equal(h.shown, P);
+  assert.deepEqual(h.posted, []);
+  h.embed.stop();
+});
+
+await test('a booting device opens no transport until it is ready, and then one', async () => {
+  const h = harness('?embed=1&follow=active&peek=1', { rows: [row(P, { bootsOnOpen: true })] });
+  h.say(hello);
+  await settle();
+  await h.answer(ans(P, { rev: 3, reason: 'boot', state: 'booting', readiness: 'waiting' }));
+  assert.deepEqual(h.switches, []);
+  assert.equal(h.states().at(-1).state, 'booting');
+  assert.equal(h.views.at(-1).view, 'waiting');
+  assert.match(h.polls.at(-1).path, /[?&]after=3(&|$)/);
+  h.rows = [row(P)];
+  await h.answer(ans(P, { rev: 4 }));
+  assert.deepEqual(h.switches.map((s) => s.id), [P]);
+  assert.equal(h.views.at(-1).view, 'target');
+  h.embed.stop();
+});
+
+await test('a pick during a switch waits for it', async () => {
+  const h = harness('?embed=1&follow=active', { slow: true, rows: [row(P), row(D)] });
+  await settle();
+  await h.answer(ans(P));
+  h.embed.picked(D);
+  await settle();
+  assert.deepEqual(h.switches.map((s) => s.id), [P]);
+  await h.switches[0].done();
+  assert.deepEqual(h.switches.map((s) => s.id), [P, D]);
+  assert.equal(h.views.at(-1).paused, true);
+  h.embed.stop();
+});
+
+await test('the dwell runs on a timer, not on the next answer', async () => {
+  const h = harness('?embed=1&follow=active', { rows: [row(P), row(S)] });
+  await settle();
+  await h.answer(ans(P));
+  await h.advance(1000);
+  await h.answer(ans(S, { rev: 2, since: '2026-12-29T10:06:30Z' }));
+  await h.advance(1999);
+  assert.equal(h.shown, P);
+  await h.advance(1);
+  assert.equal(h.shown, S);
+  h.embed.stop();
+});
+
+await test('a pick pauses, and Resume goes back to the followed device', async () => {
+  const h = harness('?embed=1&follow=active', { rows: [row(P), row(D)] });
+  await settle();
+  await h.answer(ans(P));
+  h.embed.picked(D);
+  await settle();
+  assert.equal(h.shown, D);
+  assert.equal(h.views.at(-1).paused, true);
+  h.embed.resume();
+  await settle();
+  assert.equal(h.shown, P);
+  assert.equal(h.views.at(-1).paused, false);
+  h.embed.stop();
+});
+
+await test('without a follow mode a pick only switches', async () => {
+  const h = harness('?embed=1', { rows: [row(D)] });
+  await settle();
+  h.embed.picked(D);
+  await settle();
+  assert.equal(h.shown, D);
+  assert.deepEqual(h.polls, []);
+  assert.equal(h.views.at(-1).paused, false);
+  h.embed.stop();
+});
+
+await test('the host turns following on with loupe.follow', async () => {
+  const h = harness('?embed=1', { rows: [row(P)] });
+  h.say(hello);
+  await settle();
+  h.say({ type: 'loupe.follow', mode: 'session:abc' });
+  await settle();
+  assert.match(h.polls[0].path, /mode=session%3Aabc/);
+  assert.doesNotMatch(h.polls[0].path, /after=/);
+  h.embed.stop();
+});
+
+await test('an answer for the mode just left is dropped', async () => {
+  const h = harness('?embed=1&follow=active', { rows: [row(P), row(S)] });
+  h.say(hello);
+  await settle();
+  const old = h.polls[0];
+  h.say({ type: 'loupe.follow', mode: 'session:abc' });
+  await settle();
+  old.resolve(ans(P));
+  await settle();
+  assert.equal(h.shown, null);
+  await h.answer(ans(S, { mode: 'session:abc' }));
+  assert.equal(h.shown, S);
+  h.embed.stop();
+});
+
+await test('a server with no follow route opens the URL\'s running target', async () => {
+  const h = harness('?embed=1&follow=active&target=x', { rows: [row(P)], startTarget: P });
+  await settle();
+  await h.fail(501);
+  assert.equal(h.shown, P);
+  assert.equal(h.views.at(-1).unsupported, true);
+  // It keeps asking, slowly, so an updated server is picked up.
+  assert.equal(h.polls.length, 1);
+  await h.advance(30000);
+  assert.equal(h.polls.length, 2);
+  await h.answer(ans(P));
+  assert.equal(h.views.at(-1).unsupported, false);
+  h.embed.stop();
+});
+
+await test('a server with no follow route does not boot a stopped target', async () => {
+  const h = harness('?embed=1&follow=active', { rows: [row(P, { bootsOnOpen: true })], startTarget: P });
+  await settle();
+  await h.fail(501);
+  assert.equal(h.shown, null);
+  assert.equal(h.views.at(-1).view, 'waiting');
+  h.embed.stop();
+});
+
+await test('failed polls back off, and an answer that repeats itself at once is not asked for in a loop', async () => {
+  const h = harness('?embed=1&follow=active', { rows: [row(P)] });
+  await settle();
+  await h.fail(500);
+  await h.advance(999);
+  assert.equal(h.polls.length, 1);
+  await h.advance(1);
+  assert.equal(h.polls.length, 2);
+  await h.fail(500);
+  await h.advance(1000);
+  assert.equal(h.polls.length, 2);
+  await h.advance(1000);
+  assert.equal(h.polls.length, 3);
+  await h.answer(ans(P));
+  assert.equal(h.polls.length, 4);
+  await h.answer(ans(P));
+  assert.equal(h.polls.length, 4);
+  await h.advance(1000);
+  assert.equal(h.polls.length, 5);
+  h.embed.stop();
+});
+
+await test('a view that cannot draw switches when it can', async () => {
+  const h = harness('?embed=1&follow=active', { rows: [row(P)], hidden: true });
+  await settle();
+  await h.answer(ans(P));
+  assert.equal(h.shown, null);
+  h.hidden = false;
+  h.embed.wake();
+  await settle();
+  assert.equal(h.shown, P);
+  h.embed.stop();
+});
+
+await test('a device that leaves the list shows waiting; one that is blocked shows why', async () => {
+  const h = harness('?embed=1&follow=active', { rows: [row(P)] });
+  h.say(hello);
+  await settle();
+  await h.answer(ans(P));
+  h.rows = [];
+  await h.answer(ans(null, { rev: 2 }));
+  assert.equal(h.views.at(-1).view, 'waiting');
+  assert.equal(h.states().at(-1).state, 'waiting');
+  h.rows = [row(D, { available: false, reason: 'needs a cable' })];
+  await h.answer(ans(D, { rev: 3, readiness: 'blocked' }));
+  assert.deepEqual([h.views.at(-1).view, h.views.at(-1).target], ['blocked', D]);
+  assert.equal(h.states().at(-1).state, 'blocked');
+  assert.equal(h.switches.length, 1);
+  h.embed.stop();
+});
+
+await test('stop ends polling, timers and listening', async () => {
+  const h = harness('?embed=1&follow=active', { rows: [row(P)] });
+  h.say(hello);
+  await settle();
+  h.embed.stop();
+  const n = h.posted.length;
+  await h.answer(ans(P));
+  h.say(hello);
+  await h.advance(60000);
+  assert.equal(h.shown, null);
+  assert.equal(h.posted.length, n);
+  assert.equal(h.polls.length, 1);
+  assert.equal(h.timers.size, 0);
+});
+
+// ---------------------------------------------------------------------------
+// What the page shows
+// ---------------------------------------------------------------------------
+await test('the page states', () => {
+  assert.equal(tooNarrow(239.9), true);
+  assert.equal(tooNarrow(240), false);
+  assert.equal(viewState({ view: 'target' }, { rows: [] }), null);
+  assert.equal(viewState({ view: 'target' }, { rows: [], narrow: true }).title, 'Widen the panel');
+  const waiting = viewState({ view: 'waiting' }, { rows: [row(P), row(D, { available: false, reason: 'offline' })] });
+  assert.equal(waiting.title, 'Waiting for an agent to claim or boot a device');
+  assert.deepEqual(waiting.actions.map((a) => [a.target, a.label]), [[P, `Label ${P}`]]);
+  const blocked = viewState({ view: 'blocked', target: D }, { rows: [row(D, { reason: 'needs a cable' })] });
+  assert.equal(blocked.body, 'needs a cable');
+  assert.match(viewState({ view: 'blocked', target: D }, { rows: [row(D, { handsOff: true })] }).body, /hands off/i);
+});
+
+await test('a guest is offered no devices', () => {
+  assert.deepEqual(viewState({ view: 'waiting' }, { rows: [row(P)], pick: false }).actions, []);
+});
+
+// ---------------------------------------------------------------------------
+// One transport (trap 41): the real panes and pane behind a follow switch
+// ---------------------------------------------------------------------------
+function realPanes(hooks) {
+  const conns = [];
+  const noop = () => {};
+  const mount = () => new Proxy({}, { get: (_, k) => (k === 'then' ? undefined : k === 'hasControl' ? () => false : k === 'headers' ? () => ({}) : noop) });
+  const modules = {};
+  for (const n of ['touches', 'cursor', 'overlays', 'control', 'inspect', 'eventlog', 'record', 'flag']) modules[n] = mount;
+  const create = (targetId, id) => {
+    const m = {};
+    for (const k of ['fps', 'dec', 'rtt', 'jit', 'q', 'drop', 'buf', 'trans', 'shed', 'rate']) m[k] = new FakeElement('span');
+    const canvas = new FakeElement('canvas');
+    canvas.getContext = () => ({ drawImage() {} });
+    return createPane({
+      id, targetId,
+      els: { canvas, root: new FakeElement('div'), overlay: new FakeElement('div'), m },
+      lib: {
+        // Each handshake waits for the test to open or refuse it.
+        connectTransport: (opts) => new Promise((resolve, reject) => {
+          const conn = { name: 'websocket', open: true, closed: false, send: noop, sendFrameAck: noop, close() { this.open = false; this.closed = true; } };
+          conns.push({
+            target: opts.target, conn, opened: false,
+            async open() { this.opened = true; resolve(conn); await settle(); },
+            async refuse() { reject(new Error('refused')); await settle(); },
+            async init() {
+              const body = new TextEncoder().encode(JSON.stringify({ codec: 'avc1.42E01F', codedWidth: 1080, codedHeight: 2400, control: true }));
+              opts.onControl(new Uint8Array([0x01, ...body]));
+              await settle();
+            },
+          });
+        }),
+        ArrivalJitter, JitterBuffer, createRotator, closedExhausted, MSG_ROTATE, secondRtt,
+        mountOverlay: () => ({ show: noop, hide: noop, state: () => null }),
+        reconnectingState: states.reconnectingState, shutDownState: states.shutDownState,
+        connectingState: states.connectingState, afterClose: states.afterClose, afterResume: states.afterResume,
+        endedFromClose: states.endedFromClose, previewFailedState: states.previewFailedState,
+        turnPoint, unturnPoint, unturnVector,
+      },
+      modules,
+      moduleDeps: { doc: fakeDocument, fetch: () => Promise.reject(new Error('no fetch')), toast: new FakeElement('div'), inspectSheet: new FakeElement('div'), pillRec: new FakeElement('span'), postInput: noop, takeOver: noop, storage: null, onInspectToggle: noop, logIsOpen: () => false },
+      createDecoder: () => ({ state: 'unconfigured', decodeQueueSize: 0, configure: noop, decode: noop, close: noop }),
+      raf: () => 1, cancelRaf: noop, now: () => 0,
+      setTimeout: (fn, ms) => (ms > 0 ? 0 : setTimeout(fn, 0)), clearTimeout: (t) => clearTimeout(t),
+      preferWebTransport: false, report: noop, onStatus: noop, onShape: noop, onControlMessage: noop,
+      hidden: () => false,
+      ...hooks,
+    });
+  };
+  const panes = createPanes({ create, destroy: noop, max: 4 });
+  panes.open(null);
+  return { panes, conns, openConns: () => conns.filter((c) => c.opened && !c.conn.closed) };
+}
+
+await test('a switch during a switch leaves one transport open', async () => {
+  let switcher;
+  const settled = (p) => switcher.settled(p.targetId);
+  const { panes, conns, openConns } = realPanes({ onInit: settled, onClosed: settled, onConnectFailed: settled });
+  const w = fakeWindow('?embed=1&follow=active');
+  switcher = createSwitcher({ go: (id) => { panes.pick(id); }, setTimeout: w.win.setTimeout, clearTimeout: w.win.clearTimeout });
+  const polls = [];
+  const e = mount(w.win, {
+    getJSON: () => new Promise((resolve) => polls.push(resolve)),
+    currentTarget: () => panes.focused().targetId,
+    switchTarget: (id) => switcher.to(id),
+    capabilities: async () => [],
+    targets: async () => [row(P), row(S), row(D)],
+    now: () => w.win.clock,
+  });
+  await settle();
+  polls[0](ans(P));
+  await settle();
+  assert.deepEqual(conns.map((c) => c.target), [P]);
+  // Two picks and a newer claim land while P's handshake is still open.
+  e.picked(D);
+  e.picked(S);
+  polls.at(-1)(ans(D, { rev: 2, since: '2026-12-29T11:00:00Z' }));
+  await settle();
+  assert.equal(conns.length, 1, 'no second handshake beside the first');
+  await conns[0].open();
+  await conns[0].init();
+  assert.deepEqual(conns.map((c) => c.target), [P, S]);
+  await conns[1].open();
+  await conns[1].init();
+  assert.deepEqual(openConns().map((c) => c.target), [S]);
+  assert.equal(panes.focused().targetId, S);
+  e.stop();
+});
+
+await test('a switch that never connects does not hold up the next one', async () => {
+  let switcher;
+  const settled = (p) => switcher.settled(p.targetId);
+  const { panes, conns, openConns } = realPanes({ onInit: settled, onClosed: settled, onConnectFailed: settled });
+  const w = fakeWindow('');
+  switcher = createSwitcher({ go: (id) => { panes.pick(id); }, setTimeout: w.win.setTimeout, clearTimeout: w.win.clearTimeout });
+  let done = 0;
+  switcher.to(P).then(() => done++);
+  await settle();
+  await conns[0].refuse();
+  assert.equal(done, 1);
+  switcher.to(S).then(() => done++);
+  await settle();
+  await w.advance(10000);
+  assert.equal(done, 2, 'a handshake that hangs gives up its turn');
+  // Its replacement still ends with one transport: the pane's generation drops the late one.
+  switcher.to(D).then(() => done++);
+  await settle();
+  await conns[1].open();
+  await conns.at(-1).open();
+  await conns.at(-1).init();
+  assert.equal(done, 3);
+  assert.deepEqual(openConns().map((c) => c.target), [D]);
+});
+
+await test('a switch to where the view already is finishes at once', async () => {
+  const switcher = createSwitcher({ go: () => true, setTimeout: () => assert.fail('waited'), clearTimeout: () => {} });
+  await switcher.to(P);
+});
+
+// ---- What the page's own modules hand the bridge ----
+const { mount: mountInspect } = await import('./inspect.js');
+const { mount: mountFlag } = await import('./flag.js');
+const answered = (status, body) => ({ ok: status < 300, status, json: async () => body, text: async () => JSON.stringify(body), headers: { get: () => null } });
+
+async function tapSource(openSource) {
+  const layer = document.createElement('div'), card = document.createElement('div');
+  const node = { class: 'View', composable: 'Row', source: 'List.kt:12', bounds: [0, 0, 100, 100], center: [50, 50], children: [] };
+  const rect = { left: 0, top: 0, width: 100, height: 100 };
+  const m = mountInspect(layer, {
+    targetId: () => P, screenRect: () => rect, card, openSource,
+    fetchImpl: async () => answered(200, { width: 100, height: 100, nodes: [node] }),
+  });
+  m.run();
+  await tick(2);
+  layer.dispatch('click', { clientX: 50, clientY: 50 });
+  assert.ok(card.textContent.includes('List.kt:12'));
+  return { node, link: card.querySelector('.inspectSource') };
+}
+
+await test('the inspected source opens in the editor, and is plain text without one', async () => {
+  const opened = [];
+  const { node, link } = await tapSource((n) => opened.push(n.source));
+  link.dispatch('click');
+  assert.deepEqual(opened, [node.source]);
+  assert.equal((await tapSource(null)).link, null);
+});
+
+await test('a filed flag is reported for the target it was filed on, even if the sheet closed first', async () => {
+  for (const close of [false, true]) {
+    const layer = new FakeElement('div'), host = new FakeElement('div'), toast = new FakeElement('div');
+    let target = P, answer;
+    const raised = [];
+    const flag = mountFlag(layer, {
+      doc: fakeDocument, host, toast, report() {},
+      targetId: () => target,
+      pictureRect: () => ({ left: 0, top: 0, width: 100, height: 100 }),
+      onFlagRaised: (id, on) => raised.push([id, on]),
+      fetch: async (url, init) => init.method === 'POST' ? new Promise((r) => { answer = r; })
+        : answered(200, url.startsWith('/api/flags/listeners') ? { pick: { agent: 'a', session: 's' }, listeners: [{ agent: 'a', session: 's' }], active: [] } : {}),
+    });
+    flag.run();
+    await tick(4);
+    host.querySelector('.flagSend').dispatch('click');
+    await tick(2);
+    if (close) flag.run();
+    target = S;
+    answer(answered(201, { id: 7 }));
+    await tick(4);
+    assert.deepEqual(raised, [[7, P]]);
+  }
+});
+
+await test('app.js never sizes a window from an embedded view', () => {
+  const app = readFileSync(new URL('./app.js', import.meta.url), 'utf8');
+  const calls = app.split('\n').flatMap((l, i, all) => (l.includes('peek.sizeTo(') ? [all.slice(Math.max(0, i - 3), i).join('\n')] : []));
+  assert.equal(calls.length, 1);
+  assert.match(calls[0], /if \(peek\.active && !embedded &&/);
 });
 
 if (failures) { console.log(`${failures} failed`); process.exit(1); }

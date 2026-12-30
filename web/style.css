@@ -1199,6 +1199,17 @@ html.inspecting #cornerMore { display: none; }
 }
 .inspectFacts dt { color: var(--label-secondary); }
 .inspectFacts dd { margin: 0; color: var(--label-primary); word-break: break-word; }
+.inspectSource {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--tint);
+  font: inherit;
+  text-align: left;
+  text-decoration: underline;
+  word-break: break-word;
+  cursor: pointer;
+}
 
 /* App card (Tools sheet, client Task 9). */
 /* A header (tile, name, package) over a few plain rows, with the long
@@ -2818,11 +2829,86 @@ html.hand-right .toast[data-corner="more"] {
 html.peek body { grid-template-rows: 1fr; }
 html.peek #topbar { display: none; }
 
+/* Embedded view (embed.js): a panel inside an editor. A slim strip takes the
+   top bar's place and height, so what hangs below the bar still clears it. The
+   strip sits over the connecting and can't-stream screens, which would
+   otherwise hide Resume and the way to another device. */
+html.embed { --bar-h: 36px; }
+/* The column is held to the panel, or a long device name would widen the page. */
+html.embed body { grid-template-rows: auto minmax(0, 1fr); grid-template-columns: minmax(0, 1fr); }
+html.embed #stage { grid-row: 2; padding: 8px; }
+.embedBar {
+  grid-row: 1;
+  position: relative;
+  z-index: 19;
+  height: var(--bar-h);
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 8px;
+  background: var(--background-primary);
+  border-bottom: 1px solid var(--separator);
+  font-size: var(--text-footnote); line-height: var(--leading-footnote); letter-spacing: var(--tracking-footnote);
+}
+.embedBar[hidden],
+.embedPaused[hidden] { display: none; }
+.embedBar button {
+  min-height: 28px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+}
+.embedBar button:focus-visible { outline: 2px solid var(--tint); outline-offset: -2px; }
+.embedPick {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  font-weight: 600;
+}
+.embedName {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.embedPick .chevron {
+  width: 14px; height: 14px;
+  flex: none;
+  fill: none;
+  stroke: var(--label-secondary);
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.embedPaused {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  color: var(--label-secondary);
+  white-space: pre;
+}
+.embedBar .embedResume { color: var(--tint); font-weight: 600; }
+/* Little room: the strip says Paused, and the name takes what is left. */
+@media (max-width: 299px) {
+  .embedPausedWhat { display: none; }
+  .embedPausedText { text-transform: capitalize; }
+}
+/* A long device list scrolls inside the overlay rather than off both ends. */
+html.embed .overlay { padding: 16px; overflow-y: auto; }
+html.embed .overlay .ovButton { overflow-wrap: anywhere; }
+
 html.immersive body { grid-template-rows: 1fr; }
 html.immersive #topbar,
 html.immersive #cornerNav,
 html.immersive #cornerMore { display: none; }
 html.immersive #stage { padding: 0; }
+html.embed.immersive body { grid-template-rows: minmax(0, 1fr); }
+html.embed.immersive #stage { grid-row: 1; padding: 0; }
+html.embed.immersive .embedBar { display: none; }
 
 /* A grabber at the top edge, over the video. It is a real button so it takes
    the pointer and the device never sees a hold on it; touch-action and the

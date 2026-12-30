@@ -55,6 +55,7 @@ import { mount as mountStreamConfig } from './streamconfig.js';
 import { mount as mountControl, MSG_CONTROL, MSG_TAKE_OVER, pillTop, pillBelow } from './control.js';
 import { mount as mountPip } from './pip.js';
 import { mount as mountPeek } from './peek.js';
+import { mount as mountEmbed, isEmbed, parseFollowMode, createSwitcher, tooNarrow, viewState } from './embed.js';
 import { mount as mountZoom } from './zoom.js';
 import { collect as collectLayout, check as checkLayout } from './livecheck.js';
 import { connectionRows } from './connstats.js';
@@ -151,6 +152,15 @@ const recordListeners = [];
 // peek.js's handle. Mounted here rather than with the other modules because
 // layoutScreen, which runs from the first frame, sizes a peek's window.
 const peek = mountPeek(window, { targetId: () => focused().targetId, report });
+
+// embedded is a page inside an editor or another app (embed.js): one pane,
+// never docked, never sizing a window. embed is embed.js's handle, mounted at
+// the end of this module; until then embedFollows says whether the page starts
+// out waiting for the server to pick its device.
+const embedded = isEmbed(location.search);
+let embed = null;
+const embedFollows = embedded && !guest
+  && !!parseFollowMode(new URLSearchParams(location.search).get('follow'));
 
 // The page's own elements. Each pane's canvas, bezel, layers, HUD and
 // overlay are a clone of #paneTemplate (makePaneEls), found on p.els.
@@ -286,7 +296,16 @@ function createPaneFor(targetId, id) {
     },
     modules: {
       touches: mountTouches, cursor: mountCursors, overlays: mountExtOverlays, control: mountControl,
-      inspect: mountInspect, eventlog: mountEventLog, record: mountRecord, flag: mountFlag,
+      inspect: !embedded ? mountInspect : (layer, d) => mountInspect(layer, {
+        ...d,
+        // Opened in a tab of its own there is no editor to ask, so the source
+        // stays plain text.
+        openSource: window.parent === window ? null : (node) => { if (embed) embed.openSource(node); },
+      }),
+      eventlog: mountEventLog, record: mountRecord,
+      flag: !embedded ? mountFlag : (layer, d) => mountFlag(layer, {
+        ...d, onFlagRaised: (flagId, target) => { if (embed) embed.flagRaised(flagId, target); },
+      }),
     },
     moduleDeps: {
       doc: document,
@@ -355,7 +374,7 @@ function createPaneFor(targetId, id) {
     now: () => performance.now(),
     setTimeout: (fn, ms) => setTimeout(fn, ms),
     clearTimeout: (handle) => clearTimeout(handle),
-    hidden: () => document.hidden,
+    hidden: () => document.hidden || embedHeld(),
     visibility: () => document.visibilityState,
     // PiP floats the focused pane's canvas only.
     pipActive: () => isFront() && !!(pip && pip.active()),
@@ -372,15 +391,15 @@ function createPaneFor(targetId, id) {
     // Whether this page's share was stopped or ran out, as explainFailure
     // asks it. False on a page that is no share guest, and on a failed read.
     shareEnded: async () => !!share && (shareOver || Date.now() >= share.notAfter || await shareGone()),
-    onInit: (pp, info) => onPaneInit(pp, info),
+    onInit: (pp, info) => { onPaneInit(pp, info); switcher.settled(pp.targetId); },
     onShape: (pp) => { onPaneShape(pp); if (sync) sync.shape(pp); },
     // Input this pane just sent, which sync mirrors to the other panes.
     onPointer: (pp, action, nx, ny, t) => { if (sync) sync.pointer(pp, action, nx, ny, t); },
     onWheel: (pp, nx, ny, h, v) => { if (sync) sync.wheel(pp, nx, ny, h, v); },
     onStatus: (pp) => { if (isFront()) paintConnection(); paintPaneHeader(pp); },
     onStats: (pp) => { if (isFront()) refreshPill(); paintPaneHeader(pp); },
-    onClosed: (pp) => onPaneClosed(pp),
-    onConnectFailed: (pp, targetId) => explainFailure(pp, targetId),
+    onClosed: (pp) => { onPaneClosed(pp); switcher.settled(pp.targetId); },
+    onConnectFailed: (pp, targetId) => { switcher.settled(targetId); return explainFailure(pp, targetId); },
     onControlMessage: (pp, type, body) => routeControl(pp, type, body),
     // A completed tap or swipe is the one gesture likely to change the
     // foreground app; notifyActivity's own 2s throttle (design spec, appcard.js's
@@ -452,6 +471,122 @@ const panes = createPanes({ create: createPaneFor, destroy: destroyPane, max: 4 
 // pane captured at mount: focus moves between panes.
 function focused() { return panes.focused(); }
 
+// Embedded view. The pane sees a held view as it does a hidden page: no
+// transport is open and none is retried while the panel is too narrow, or
+// while following has no device that is ready to stream.
+const switcher = createSwitcher({
+  go: (id) => showTarget(id, 'embed-switch'),
+  setTimeout: (fn, ms) => setTimeout(fn, ms),
+  clearTimeout: (handle) => clearTimeout(handle),
+});
+function embedNarrow() { return embedded && tooNarrow(document.documentElement.clientWidth); }
+function embedHeld() {
+  return embedded && (embedNarrow() || (embed ? embed.view().view !== 'target' : embedFollows));
+}
+// embedAsleep is set while the pane was suspended by syncEmbed, so it is
+// resumed once, and never beside a switch that connects by itself.
+let embedAsleep = false;
+function syncEmbed({ resume = true } = {}) {
+  if (document.hidden || embedHeld()) {
+    if (embedAsleep) return;
+    embedAsleep = true;
+    const p = focused();
+    p.suspend();
+    corners.setControl(false);
+    // A suspended connection reports nothing more, so a switch waiting on it
+    // is over.
+    switcher.settled(p.targetId);
+  } else if (embedAsleep && resume) {
+    embedAsleep = false;
+    focused().resume();
+  }
+}
+
+// reviewEmbed runs when the page is hidden or shown, or crosses the narrow
+// cutoff. An answer that came meanwhile goes first: it may switch the pane,
+// which connects, and then there is nothing left to resume.
+function reviewEmbed() {
+  if (!embed) return;
+  if (!document.hidden && !embedNarrow()) embed.wake();
+  syncEmbed();
+  paintEmbed();
+  // Too narrow since it opened, so nothing has picked a device yet.
+  if (!document.hidden && !embedHeld() && !embed.following() && !focused().targetId) loadTargets();
+}
+let embedWasNarrow = embedNarrow();
+function embedResized() {
+  if (embedNarrow() === embedWasNarrow) return;
+  embedWasNarrow = !embedWasNarrow;
+  reviewEmbed();
+}
+
+// The embedded view's strip, in place of the top bar: the device's name, which
+// opens the picker, and "Following paused" with Resume after a person picked.
+const embedBar = embedded && !guest ? mountEmbedBar() : null;
+function mountEmbedBar() {
+  const make = (tag, cls, text) => {
+    const e = document.createElement(tag);
+    e.className = cls;
+    if (text) e.textContent = text;
+    return e;
+  };
+  const root = make('div', 'embedBar');
+  root.hidden = true;
+  const pick = make('button', 'embedPick');
+  pick.type = 'button';
+  pick.setAttribute('aria-haspopup', 'dialog');
+  pick.setAttribute('aria-controls', 'drawer');
+  pick.setAttribute('aria-expanded', 'false');
+  const name = make('span', 'embedName');
+  const chevron = el.pill.querySelector('.chevron').cloneNode(true);
+  pick.append(name, chevron);
+  pick.addEventListener('click', () => { if (drawer.isOpen()) drawer.close(); else openPicker(); });
+  const paused = make('div', 'embedPaused');
+  paused.setAttribute('role', 'status');
+  const resume = make('button', 'embedResume', 'Resume');
+  resume.type = 'button';
+  resume.addEventListener('click', () => {
+    report({ event: 'embed-resume' });
+    embed.resume();
+  });
+  const text = make('span', '');
+  text.append(make('span', 'embedPausedWhat', 'Following '), make('span', 'embedPausedText', 'paused'));
+  paused.append(text, resume);
+  root.append(pick, paused);
+  document.body.insertBefore(root, el.stage);
+  return { root, pick, name, paused };
+}
+
+// paintEmbed draws the strip and the page overlay for the embedded view. The
+// overlay is left alone while it already says the same thing, so its device
+// buttons do not move under a finger.
+let embedPainted = '';
+let embedAnswered = false; // the first answer has come; "Connecting" stays until then
+function paintEmbed() {
+  if (!embed) return;
+  const v = embed.view();
+  const narrow = embedNarrow();
+  if (embedBar) {
+    embedBar.root.hidden = narrow || v.view !== 'target' || !focused().targetId;
+    embedBar.name.textContent = focused().targetLabel || focused().targetId || '';
+    embedBar.paused.hidden = !v.paused;
+  }
+  const waiting = v.view !== 'target';
+  const showing = pageOverlay.state();
+  if (!narrow && waiting && !embedAnswered) return;
+  const s = viewState(v, { rows: lastTargets, narrow, pick: !guest });
+  if (!s) {
+    if (embed.following() || /^embed/.test(showing || '')) pageOverlay.hide();
+    return;
+  }
+  const key = JSON.stringify(s);
+  if (showing === s.key && key === embedPainted) return;
+  embedPainted = key;
+  const handlers = { pick: openPicker };
+  for (const a of s.actions) if (a.target) handlers[a.id] = () => onPickTarget(a.target);
+  pageOverlay.show(s, handlers);
+}
+
 // The focused pane's input, mirrored to the others while the overflow menu's
 // "Sync input" is on (sync.js). Each sibling is gated by its own pane and
 // /api/targets row: claims, hands off and an agent's state come from there.
@@ -480,8 +615,10 @@ sync = mountSync({
 // A share opens its own device and nothing else, whatever the URL says.
 // A lapsed or unsure page opens no device: it has no session to open one with.
 const urlTargets = (lapsed || unsure) ? [] : share ? [share.target] : parseTargets(location.search);
-panes.open(urlTargets[0] || null);
-hiddenTargets = urlTargets.slice(1);
+// An embedded view has one pane, and one that follows waits for the server to
+// pick its target; the URL's is the fallback when the server cannot.
+panes.open(embedFollows ? null : urlTargets[0] || null);
+hiddenTargets = embedded ? [] : urlTargets.slice(1);
 // A share ends at its deadline whether or not the page is connected: its
 // stream may be down and /api/auth unreachable, so no one would tell it.
 // Every pane gets the ended screen and stops retrying.
@@ -526,6 +663,7 @@ function refreshPill() {
       performance.now()
     ),
   });
+  if (embedBar) embedBar.name.textContent = p.targetLabel || p.targetId || '';
 }
 
 // What the dot means, spelled out. The dot is three colours and no words, so
@@ -580,6 +718,8 @@ async function loadTargets() {
   // loadTargets itself made the request for, not off whatever the most
   // recent /api/targets caller happened to be.
   if (failed) {
+    // Following goes on asking by itself; a device on screen stays there.
+    if (embed && embed.following() && !embedHeld()) return;
     pageOverlay.show(unreachableState({ hostname: location.hostname }), { retry: loadTargets, switchServer: openSwitchServer });
     return;
   }
@@ -587,6 +727,14 @@ async function loadTargets() {
   // A server that answered is one worth offering in Switch server later.
   // A share's listener is not a server the guest can switch to.
   if (!share) rememberServer(safeStorage(), location.origin);
+
+  // While following, embed.js says which device opens and when.
+  if (embed && embed.following()) {
+    if (current) takeTargets(list);
+    // Reachable again: the overlay that said otherwise goes.
+    paintEmbed();
+    return;
+  }
 
   if (list.length === 0) {
     if (share) {
@@ -610,6 +758,7 @@ async function loadTargets() {
   if (current) {
     lastTargets = list;
     drawer.refresh(list);
+    if (embed) embed.noteRows(list);
   }
 
   // A target named in the URL is kept even when it cannot open, so the
@@ -617,6 +766,9 @@ async function loadTargets() {
   // is not picked over one that can stream. Only the first pane can be
   // without one: every other pane was opened on a target.
   pageOverlay.hide();
+  // Too narrow to stream: the pane still takes its target, and connects once
+  // there is room.
+  const held = embedHeld();
   for (const p of panes.list()) {
     const asked = p.targetId;
     // With other panes open, a pane whose target the list lacks closes. Its
@@ -646,8 +798,11 @@ async function loadTargets() {
       continue;
     }
     p.overlay.show(connectingState({ label: p.targetLabel, kind: found && found.kind, booting: found && found.bootsOnOpen }));
-    if (!switched) p.connect();
+    if (held) p.suspend();
+    else if (!switched) p.connect();
   }
+  if (held) embedAsleep = true;
+  paintEmbed();
   syncUrl();
 }
 
@@ -686,7 +841,26 @@ function syncUrl() {
 // the initial load and the auto-reconnect timer use. A target open in another
 // pane is focused there instead: two viewers on one target garble both.
 function onPickTarget(id) {
+  if (!embed) { showTarget(id, 'drawer-pick'); return; }
+  // A pick pauses following, and goes through the same queue as a follow
+  // switch, so only one is ever under way.
+  const ended = focused().targetId === id && focused().ended;
+  report({ event: 'drawer-pick', pane: focused().id, from: focused().targetId, to: id });
+  embed.picked(id);
+  // Picked again from its ended screen: the target is the same, so nothing
+  // above switched to it.
+  if (ended && focused().ended) showTarget(id, 'embed-switch');
+}
+
+// showTarget puts the focused pane on a target. It returns true when there is
+// no connection to wait for: the pane is on it already, or the embedded view
+// is hidden or too narrow and connects later.
+function showTarget(id, event) {
   const pane = focused();
+  if (embedded && pane.targetId === id && !pane.ended) {
+    syncEmbed();
+    return true;
+  }
   const from = pane.targetId;
   // panes.pick switches the pane and fires panes.onChange, which sync and
   // the URL listen to. A pick of the current target is a no-op, except from
@@ -700,8 +874,8 @@ function onPickTarget(id) {
   // page's recording on the old target, closes the old connection, tears
   // down its decoder, resets the pane's inspect, markers, cursors and
   // control pill, and connects again on a timer.
-  if (panes.pick(id, { again: !!pane.ended }) !== pane) return;
-  report({ event: 'drawer-pick', pane: pane.id, from, to: id });
+  if (panes.pick(id, { again: !!pane.ended }) !== pane) return true;
+  report({ event, pane: pane.id, from, to: id });
   const t = lastTargets.find((x) => x.id === id);
   // Explicit rather than relying solely on the close event the switch
   // triggers: the nav row should not wait on an async close to disappear for
@@ -717,6 +891,13 @@ function onPickTarget(id) {
   applyTarget(pane, t);
   syncUrl();
   pane.overlay.show(connectingState({ label: pane.targetLabel, kind: t && t.kind, booting: t && t.bootsOnOpen }));
+  if (!embedded) return false;
+  // The switch connects on a timer, so a page that may not connect stops it
+  // here, and one that was asleep has nothing left to resume.
+  embedAsleep = document.hidden || embedHeld();
+  if (embedAsleep) pane.suspend();
+  paintEmbed();
+  return embedAsleep;
 }
 
 function docked() { return dockQuery.matches; }
@@ -846,7 +1027,7 @@ async function agentRowAction(id, action, t) {
 
 const drawer = mountDrawer(el.drawer, {
   scrim: el.scrim,
-  trigger: el.pill,
+  trigger: embedBar ? embedBar.pick : el.pill,
   toast: el.toast,
   onPick: onPickTarget,
   onAction: onPickerAction,
@@ -1151,6 +1332,7 @@ function takeTargets(list) {
   const changed = !sameShown(lastTargets, list);
   lastTargets = list;
   if (changed) drawer.refresh(list);
+  if (embed) { embed.noteRows(list); paintEmbed(); }
   // A Peek or a reboot changes the window under the same target.
   for (const p of panes.list()) {
     const cur = list.find(t => t.id === p.targetId);
@@ -1391,7 +1573,10 @@ function paneHeaderHeight() {
 // and Tools one on the right, with the stage between them (style.css,
 // "Docked panels"). Crossing the breakpoint pins and opens both, or unpins
 // and closes both, so a phone is back to one sheet at a time.
-const dockQuery = window.matchMedia('(min-width: 900px)');
+// An embedded view is one pane however wide its panel is.
+const dockQuery = embedded
+  ? { matches: false, addEventListener() {} }
+  : window.matchMedia('(min-width: 900px)');
 function syncDock() {
   const docked = dockQuery.matches;
   const root = document.documentElement;
@@ -1570,7 +1755,8 @@ function layoutScreen(p, cell) {
   // A peek's window takes the bezel's shape once per shape. What the page
   // keeps beside the box is the stage's padding plus, below the device, the
   // band the corners sit in, or beside it, their columns.
-  if (peek.active && frame && !cell) {
+  // An embedded view has a panel, not a window of its own, even with ?peek.
+  if (peek.active && !embedded && frame && !cell) {
     const c = cornerReservation();
     peek.sizeTo(seen, {
       width: stageRect.width - availW + (fit.band ? 0 : 2 * (c.width + c.gap)),
@@ -1901,7 +2087,7 @@ async function refreshFrame(p, tries = 0) {
 // (client Task 6) wires a switch to this; there is no button here yet.
 function toggleFrame() {
   state.frameWanted = !state.frameWanted;
-  if (!peek.active) try { localStorage.setItem('loupe.frame', state.frameWanted ? '1' : '0'); } catch (_) {}
+  if (!peek.active && !embedded) try { localStorage.setItem('loupe.frame', state.frameWanted ? '1' : '0'); } catch (_) {}
   for (const p of panes.list()) {
     p.frameFor = null;
     refreshFrame(p);
@@ -2028,8 +2214,9 @@ async function recheckTurn(p) {
 state.frameWanted = true;
 try { state.frameWanted = frameWantedFrom(localStorage.getItem('loupe.frame')); } catch (_) {}
 // A peek is the bezel: it is shown whatever loupe.frame says, and the
-// preference is left as the person set it in their main tab.
-if (peek.active) state.frameWanted = true;
+// preference is left as the person set it in their main tab. An embedded view
+// starts the same way.
+if (peek.active || embedded) state.frameWanted = true;
 
 // ---------------------------------------------------------------------------
 // Tools sheet
@@ -2732,7 +2919,8 @@ const ownerOnly = guest ? { rotate: false } : {
     run: () => { zoomMode.exit(); focused().mods.inspect.run(); },
   },
   flag: { run: () => focused().mods.flag.run() },
-  peek,
+  // There is no window to open from inside another app's panel.
+  peek: embedded ? { ...peek, offered: () => false } : peek,
   clipboard,
   // The menu's label follows the focused pane's recording: every pane's
   // record fans into recordListeners while it is in front, and a focus change
@@ -2895,13 +3083,25 @@ setInterval(() => panes.each((p) => p.ping()), 500);
 // (trap 21).
 
 document.addEventListener('visibilitychange', () => {
+  if (embed) { reviewEmbed(); return; }
   if (document.hidden) panes.each((p) => p.suspend()); else panes.each((p) => p.resume());
 });
 // A page restored from the back/forward cache can come back without firing
 // visibilitychange at all, so pageshow is the only signal some resumes
 // produce. Both funnel through the same guarded pair.
-window.addEventListener('pageshow', () => panes.each((p) => p.resume()));
-window.addEventListener('pagehide', () => panes.each((p) => p.suspend()));
+window.addEventListener('pageshow', (e) => {
+  if (embed) {
+    reviewEmbed();
+    // Restored without having been suspended: the connection may be gone.
+    if (e.persisted && !embedAsleep && !focused().open) focused().resume();
+    return;
+  }
+  panes.each((p) => p.resume());
+});
+window.addEventListener('pagehide', () => {
+  if (embed) { reviewEmbed(); return; }
+  panes.each((p) => p.suspend());
+});
 
 // Refit on anything that can change the available box: rotation, Safari's
 // toolbars sliding in and out (which move the visual viewport without firing a
@@ -2912,6 +3112,7 @@ if (typeof ResizeObserver !== 'undefined') {
 } else {
   window.addEventListener('resize', fitScreen);
 }
+if (embedded) window.addEventListener('resize', embedResized);
 
 window.addEventListener('orientationchange', () => setTimeout(fitScreen, 100));
 if (window.visualViewport) {
@@ -2996,6 +3197,38 @@ window.addEventListener('resize', sizeToScreen);
 keyboard.onChange(() => { sizeToScreen(); fitScreen(); });
 setTimeout(() => reportViewport('load'), 1000);
 window.addEventListener('orientationchange', () => setTimeout(() => reportViewport('turn'), 500));
+
+if (embedded && !lapsed && !unsure) {
+  const getJSON = async (path) => {
+    const res = await fetch(path, { credentials: 'same-origin', cache: 'no-store' });
+    if (!res.ok) throw Object.assign(new Error(`${path}: ${res.status}`), { status: res.status });
+    return res.json();
+  };
+  embed = mountEmbed(window, {
+    getJSON,
+    currentTarget: () => focused().targetId,
+    switchTarget: (id) => switcher.to(id),
+    capabilities: async () => (await getJSON('/api/version')).capabilities,
+    targets: async () => {
+      const { current, result } = await fetchTargetsLatest();
+      if (result.failed) return null;
+      if (current) takeTargets(result.list);
+      return result.list;
+    },
+    hidden: () => document.hidden || embedNarrow(),
+    startTarget: urlTargets[0] || null,
+    follow: !guest,
+    onView: () => {
+      embedAnswered = true;
+      // A view that is back on a device has a switch on its way, which
+      // resumes or connects the pane.
+      syncEmbed({ resume: false });
+      paintEmbed();
+    },
+  });
+  syncEmbed();
+  paintEmbed();
+}
 
 report({ event: 'module-end', build: CLIENT_BUILD });
 if (lapsed) pageOverlay.show(shutDownState({ reason: 'shareEnded' }), {});
