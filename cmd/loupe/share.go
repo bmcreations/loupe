@@ -34,6 +34,12 @@ const (
 	// revoke's shareEnded (the server writes it at once and cuts a stream
 	// that stops reading after 1s), short enough to keep the 2s promise.
 	shareCloseBy = 1500 * time.Millisecond
+	// shareTunnelFlush is how long cloudflared runs on after the listener's
+	// last stream closed. The listener counts a stream gone once it has
+	// handed the last bytes to cloudflared, which may not have sent them on
+	// to the viewer yet; stopping it then loses shareEnded. It never runs
+	// past shareCloseBy.
+	shareTunnelFlush = 250 * time.Millisecond
 	// shareRevokeWait bounds the revoke itself. Past it the listener and
 	// tunnel are already gone, and the person is told how to revoke.
 	shareRevokeWait = 5 * time.Second
@@ -352,8 +358,8 @@ func (rs *runningShare) live(ctx context.Context) (live, known bool) {
 
 // end is the one teardown: revoke on the server, so every browser and agent
 // session of the share ends and its streams get MsgEnded; then close the
-// listener and every connection through it; then stop cloudflared. The
-// revoke is the DELETE and closing the owner connection, either of which
+// listener and every connection through it; then stop cloudflared, up to
+// shareTunnelFlush later when the streams closed by themselves. The revoke is the DELETE and closing the owner connection, either of which
 // ends the share on the server, so a DELETE that stalls still ends it. The
 // streams are closed within shareCloseBy however slow the server is; the
 // DELETE goes on beside that, up to shareRevokeWait. A revoke neither the
@@ -382,15 +388,19 @@ func (rs *runningShare) end(reason string, err error) {
 		// revoke failed and the server may still hold the share live.
 		serverEnded := reason == "revoked" || reason == "expired"
 		var rerr error
-		answered := false
+		answered, drained := false, false
 		tick := time.NewTicker(20 * time.Millisecond)
 		defer tick.Stop()
 	drain:
 		for {
 			if (serverEnded || (answered && rerr == nil)) && rs.ln.Streams() == 0 {
+				drained = true
 				break
 			}
 			if answered && rerr != nil && !serverEnded {
+				// Closing the owner connection may have ended the streams
+				// anyway.
+				drained = rs.ln.Streams() == 0
 				break
 			}
 			select {
@@ -402,6 +412,12 @@ func (rs *runningShare) end(reason string, err error) {
 			}
 		}
 		_ = rs.ln.Close()
+		if drained {
+			select {
+			case <-time.After(shareTunnelFlush):
+			case <-closeBy.C:
+			}
+		}
 		_ = rs.tun.Close()
 		rs.cancelTun()
 		if !answered {
