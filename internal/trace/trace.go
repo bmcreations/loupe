@@ -9,6 +9,7 @@ package trace
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"sync"
@@ -17,9 +18,14 @@ import (
 
 // Writer appends JSON records to a file. It is safe for concurrent use.
 type Writer struct {
-	mu  sync.Mutex
-	f   *os.File
-	enc *json.Encoder
+	mu    sync.Mutex
+	enc   *json.Encoder
+	dirty bool
+
+	syncFile func() error
+	stop     chan struct{}
+	done     chan struct{}
+	closeErr error
 }
 
 // maxTraceBytes is the size at which the existing trace is rolled aside at
@@ -52,8 +58,14 @@ func Open(path string) (*Writer, error) {
 	}
 	// O_CREATE's mode applies only to a file it creates.
 	_ = f.Chmod(0o600)
-	w := &Writer{f: f, enc: json.NewEncoder(f)}
+	w := &Writer{
+		enc:      json.NewEncoder(f),
+		syncFile: f.Sync,
+		stop:     make(chan struct{}),
+		done:     make(chan struct{}),
+	}
 	w.Record(map[string]any{"kind": "trace-open", "pid": os.Getpid()})
+	go w.syncLoop(f)
 	return w, nil
 }
 
@@ -65,18 +77,52 @@ func (w *Writer) Record(rec map[string]any) {
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if w.enc == nil {
+		return
+	}
 	rec["t"] = time.Now().Format(time.RFC3339Nano)
 	// A failed trace write must never disturb the stream it is observing.
-	_ = w.enc.Encode(rec)
-	_ = w.f.Sync()
+	if w.enc.Encode(rec) == nil {
+		w.dirty = true
+	}
 }
 
-// Close flushes and closes the file.
+// Sync can take longer than a request. Leave the file open for Record and
+// clear dirty before syncing so a write during Sync counts for the next pass.
+func (w *Writer) syncLoop(f *os.File) {
+	timer := time.NewTimer(time.Second)
+	defer timer.Stop()
+	for {
+		select {
+		case <-w.stop:
+			w.closeErr = errors.Join(w.syncFile(), f.Close())
+			close(w.done)
+			return
+		case <-timer.C:
+			w.mu.Lock()
+			dirty := w.dirty
+			w.dirty = false
+			w.mu.Unlock()
+			if dirty {
+				_ = w.syncFile()
+			}
+			timer.Reset(time.Second)
+		}
+	}
+}
+
+// Close stops accepting records and waits for any outstanding sync, then a
+// final sync and close. Concurrent callers wait for the same result.
 func (w *Writer) Close() error {
 	if w == nil {
 		return nil
 	}
 	w.mu.Lock()
-	defer w.mu.Unlock()
-	return w.f.Close()
+	if w.enc != nil {
+		w.enc = nil
+		close(w.stop)
+	}
+	w.mu.Unlock()
+	<-w.done
+	return w.closeErr
 }
