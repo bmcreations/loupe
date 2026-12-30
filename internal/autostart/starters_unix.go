@@ -18,6 +18,8 @@ import (
 	"time"
 )
 
+const connectionRefused = syscall.ECONNREFUSED
+
 func lockStart(ctx context.Context, f *os.File) error {
 	for {
 		if err := ctx.Err(); err != nil {
@@ -130,6 +132,10 @@ func (d detached) Start(ctx context.Context, opts Options) error {
 	if err := cmd.Process.Release(); err != nil {
 		return err
 	}
-	fmt.Fprintln(os.Stderr, "Started loupe in the background. To run it as a service, use brew services start loupe.")
+	if runtime.GOOS == "darwin" {
+		fmt.Fprintln(os.Stderr, "Started loupe in the background. To run it as a service, use brew services start loupe.")
+	} else {
+		fmt.Fprintln(os.Stderr, "Started loupe in the background. Log:", d.Log())
+	}
 	return nil
 }

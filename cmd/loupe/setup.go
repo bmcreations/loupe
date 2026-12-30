@@ -35,9 +35,11 @@ type setup struct {
 	in  *bufio.Reader
 	out io.Writer
 	// ask is false for -check and without a terminal: nothing is changed.
-	ask  bool
-	goos string
-	port string // where the Homebrew service listens
+	ask        bool
+	goos       string
+	port       string // where the Homebrew service listens
+	loupe      string // absolute command for hosts that do not inherit PATH
+	codeConfig string // VS Code's default profile
 	// token finds the master token, which a first start of the service writes.
 	token func() (string, error)
 	// look is exec.LookPath, run runs a command on this terminal, and output
@@ -82,8 +84,14 @@ func runSetup(args []string) int {
 	}
 	// Listing iOS runtimes asks simctl, which can be slow the first time.
 	c.http.Timeout = time.Minute
+	exe, err := os.Executable()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "loupe setup:", err)
+		return 1
+	}
 	s := &setup{
-		c: c, in: bufio.NewReader(os.Stdin), out: os.Stdout,
+		loupe: exe,
+		c:     c, in: bufio.NewReader(os.Stdin), out: os.Stdout,
 		ask:   !*check && canAnswer(os.Stdin),
 		goos:  runtime.GOOS,
 		port:  servicePort,
@@ -114,6 +122,9 @@ func runSetup(args []string) int {
 			return cmd.Output()
 		},
 		poll: 500 * time.Millisecond, startWait: 30 * time.Second, installWait: 20 * time.Minute,
+	}
+	if dir, err := os.UserConfigDir(); err == nil {
+		s.codeConfig = filepath.Join(dir, "Code", "User", "mcp.json")
 	}
 	return s.all()
 }
@@ -164,11 +175,11 @@ func (s *setup) offer(question string, yes bool, cmds ...[]string) bool {
 				label = "Fix: "
 			}
 		}
-		line := strings.Join(argv, " ")
-		if argv[0] == "code" && len(argv) == 3 && argv[1] == "--add-mcp" {
-			line = "code --add-mcp '" + argv[2] + "'"
+		words := make([]string, len(argv))
+		for i, arg := range argv {
+			words[i] = quoteSetupArg(arg)
 		}
-		s.note("%s %s", label, line)
+		s.note("%s %s", label, strings.Join(words, " "))
 	}
 	if !s.confirm(question, yes) {
 		return false
@@ -486,9 +497,28 @@ func claudePluginState(raw []byte) (installed, enabled bool, err error) {
 	return installed, enabled, nil
 }
 
+func quoteSetupArg(arg string) string {
+	if arg != "" && strings.Trim(arg, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-./_@") == "" {
+		return arg
+	}
+	return "'" + strings.ReplaceAll(arg, "'", "'\\''") + "'"
+}
+
+// Only skip an offer for an entry we can confirm. A custom profile or
+// JSON with comments may still get the default-no prompt.
+func (s *setup) codeRegistered() bool {
+	if s.codeConfig == "" {
+		return false
+	}
+	raw, err := os.ReadFile(s.codeConfig)
+	var config struct{ Servers map[string]json.RawMessage }
+	return err == nil && json.Unmarshal(raw, &config) == nil && config.Servers["loupe"] != nil
+}
+
 func (s *setup) hosts() {
 	fmt.Fprintln(s.out, "\nHosts")
 	s.claude()
+	command, _ := json.Marshal(s.loupe)
 	found := func(cli, app string) bool {
 		if cli != "" {
 			if _, err := s.look(cli); err == nil {
@@ -502,31 +532,36 @@ func (s *setup) hosts() {
 			s.row("✓", "Codex", "loupe is registered")
 		} else {
 			s.row("·", "Codex", "register loupe")
-			s.offer("Connect Codex?", false, []string{"codex", "mcp", "add", "loupe", "--", "loupe", "mcp"})
+			s.offer("Connect Codex?", false, []string{"codex", "mcp", "add", "loupe", "--", s.loupe, "mcp"})
 		}
 	} else if found("", "Codex") {
-		s.row("·", "Codex", "config.toml")
+		s.row("·", "Codex", "~/.codex/config.toml")
 		s.note("[mcp_servers.loupe]")
-		s.note(`command = "loupe"`)
+		s.note("command = %s", command)
 		s.note(`args = ["mcp"]`)
 	}
 	if _, err := s.look("code"); err == nil {
-		s.row("·", "VS Code", "register loupe")
-		s.offer("Connect VS Code?", false, []string{"code", "--add-mcp", `{"name":"loupe","command":"loupe","args":["mcp"]}`})
+		if s.codeRegistered() {
+			s.row("✓", "VS Code", "loupe is registered")
+		} else {
+			s.row("·", "VS Code", "register loupe")
+			s.offer("Connect VS Code?", false, []string{"code", "--add-mcp", fmt.Sprintf(`{"name":"loupe","command":%s,"args":["mcp"]}`, command)})
+		}
 	} else if found("", "Visual Studio Code") {
-		s.row("·", "VS Code", `mcp.json: {"servers":{"loupe":{"type":"stdio","command":"loupe","args":["mcp"]}}}`)
+		s.row("·", "VS Code", `MCP: Open User Configuration (mcp.json)  {"servers":{"loupe":{"type":"stdio","command":%s,"args":["mcp"]}}}`, command)
 	}
 	if found("t3", "T3 Code") || found("", "T3 Code (Beta)") {
-		s.row("·", "T3 Code", "use the loupe Claude Code plugin or run `codex mcp add loupe -- loupe mcp` for Codex")
+		s.row("·", "T3 Code", "use the loupe Claude Code plugin or run `codex mcp add loupe -- %s mcp` for Codex", quoteSetupArg(s.loupe))
 	}
-	for _, h := range []struct{ name, cli, app string }{
-		{"Claude Desktop", "", "Claude"},
-		{"Cursor", "cursor", "Cursor"},
-		{"Windsurf", "windsurf", "Windsurf"},
-		{"Antigravity", "antigravity", "Antigravity"},
+	for _, h := range []struct{ name, cli, app, config string }{
+		{"Claude Desktop", "", "Claude", "Settings > Developer > Edit Config (claude_desktop_config.json)"},
+		{"Cursor", "cursor", "Cursor", "~/.cursor/mcp.json"},
+		{"Windsurf", "windsurf", "Windsurf", "Cascade > Open MCP config file (mcp_config.json)"},
+		{"Antigravity", "antigravity", "Antigravity", "~/.gemini/config/mcp_config.json"},
 	} {
 		if found(h.cli, h.app) {
-			s.row("·", h.name, `{"mcpServers":{"loupe":{"command":"loupe","args":["mcp"]}}}`)
+			s.row("·", h.name, "%s", h.config)
+			s.note(`{"mcpServers":{"loupe":{"command":%s,"args":["mcp"]}}}`, command)
 		}
 	}
 	s.row("·", "Other agents", "register `loupe mcp` as an MCP server")

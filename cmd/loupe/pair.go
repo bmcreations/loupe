@@ -65,6 +65,9 @@ func newTokenlessClient(rawURL string) (*adminClient, error) {
 		tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
 	}
 	c.http = &http.Client{Transport: tr, Timeout: 15 * time.Second}
+	if c.loopback() {
+		c.http.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	}
 	return c, nil
 }
 

@@ -16,7 +16,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 )
 
@@ -34,8 +33,13 @@ var (
 	ErrDisabled = errors.New("autostart: turned off by " + DisableEnv + "=0")
 	// ErrNotLoopback: nothing answers at a URL that is not this machine.
 	ErrNotLoopback = errors.New("autostart: only a server on this machine can be started")
+	// ErrUnavailable means a valid local endpoint could not be brought up.
+	ErrUnavailable = errors.New("loupe unavailable")
 	// ErrPortHeld completes "port 18456 is ...".
 	ErrPortHeld = errors.New("held by something that is not loupe")
+
+	// Keep arbitrary response bytes from a credentialed request out of errors.
+	errRetryVersion = errors.New("could not read /api/version")
 )
 
 // Options says which server to look for.
@@ -47,6 +51,10 @@ type Options struct {
 	Token string
 	// ReadToken reads the token file after a first start when Token is empty.
 	ReadToken func() (string, error)
+	// AllowProxy also accepts a Loupe API behind a proxy without /healthz.
+	AllowProxy bool
+	// ProbeOnly checks for a server without trying a starter.
+	ProbeOnly bool
 	// Starters replaces the platform starters when testing a client.
 	Starters []Starter
 	// Wait is how long a started server has to answer. Zero is DefaultWait.
@@ -108,12 +116,30 @@ func Ensure(ctx context.Context, opts Options) (Result, error) {
 	if opts.Wait < 0 {
 		return Result{}, errors.New("wait must be positive")
 	}
+	result, err := ensureLocal(ctx, u, opts)
+	if err != nil && !errors.Is(err, ErrPortHeld) && ctx.Err() == nil {
+		err = fmt.Errorf("%w: %w", ErrUnavailable, err)
+	}
+	return result, err
+}
+
+func ensureLocal(ctx context.Context, u *url.URL, opts Options) (Result, error) {
 	// Never follow a health redirect or send a bearer token to a redirected version endpoint.
 	tr := &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}
 	defer tr.CloseIdleConnections()
-	client := &http.Client{Transport: tr, Timeout: 2 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	if up, err := probe(ctx, client, u); err != nil || up {
+	// A single stalled connection must leave room for another attempt
+	// within the default readiness deadline.
+	client := &http.Client{Transport: tr, Timeout: 5 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	check := func() (bool, error) {
+		probing, cancel := context.WithTimeout(ctx, opts.Wait)
+		defer cancel()
+		return poll(probing, client, u, opts, false)
+	}
+	if up, err := check(); err != nil || up {
 		return Result{URL: u.String()}, err
+	}
+	if opts.ProbeOnly {
+		return Result{}, connectionRefused
 	}
 	if os.Getenv(DisableEnv) == "0" {
 		return Result{}, ErrDisabled
@@ -136,13 +162,13 @@ func Ensure(ctx context.Context, opts Options) (Result, error) {
 	stop()
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
-			if up, e := probe(ctx, client, u); e != nil || up {
+			if up, e := check(); e != nil || up {
 				return Result{URL: u.String()}, e
 			}
 		}
 		return Result{}, fmt.Errorf("waiting for start.lock: %w", err)
 	}
-	if up, err := probe(ctx, client, u); err != nil || up {
+	if up, err := check(); err != nil || up {
 		return Result{URL: u.String()}, err
 	}
 
@@ -152,14 +178,19 @@ func Ensure(ctx context.Context, opts Options) (Result, error) {
 		starters = platformStarters(u.Port())
 	}
 	for _, s := range starters {
-		check, cancel := context.WithTimeout(ctx, 10*time.Second)
-		ok, err := s.Applies(check)
+		applicable, cancel := context.WithTimeout(ctx, 10*time.Second)
+		ok, err := s.Applies(applicable)
 		cancel()
 		if err != nil {
 			return Result{}, fmt.Errorf("%s (%s): %w", s.Name(), s.Log(), err)
 		}
 		if !ok {
 			continue
+		}
+		// Service detection can take seconds. Another listener may have
+		// appeared since we took the lock.
+		if up, err := check(); err != nil || up {
+			return Result{URL: u.String()}, err
 		}
 		ready, cancel := context.WithTimeout(ctx, opts.Wait)
 		defer cancel()
@@ -185,52 +216,92 @@ func PlainHTTPAnswered(base *url.URL, err error) bool {
 	return base.Scheme == "https" && Loopback(base.Hostname()) && strings.Contains(err.Error(), "server gave HTTP response to HTTPS client")
 }
 
-// Only a refused connection means it is safe to start another server.
-func probe(ctx context.Context, client *http.Client, u *url.URL) (bool, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String()+"/healthz", nil)
-	if err != nil {
-		return false, err
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		if ctx.Err() != nil {
-			return false, ctx.Err()
-		}
-		if errors.Is(err, syscall.ECONNREFUSED) {
+// Only the first connection being refused permits starting. After a listener
+// answers, even a reset followed by a refusal must not launch another daemon.
+func poll(ctx context.Context, client *http.Client, u *url.URL, opts Options, started bool) (bool, error) {
+	var last error
+	for {
+		refused, err := probe(ctx, client, u, opts.AllowProxy)
+		if refused && !started && last == nil {
 			return false, nil
 		}
-		if PlainHTTPAnswered(u, err) {
-			u.Scheme = "http"
-			return probe(ctx, client, u)
+		if err == nil && started {
+			err = checkVersion(ctx, client, u, opts)
+			if !errors.Is(err, errRetryVersion) {
+				return err == nil, err
+			}
 		}
-	} else {
-		defer resp.Body.Close()
-		var health struct{ OK bool }
-		raw, err := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		if err == nil && resp.StatusCode == http.StatusOK && json.Unmarshal(raw, &health) == nil && health.OK {
-			return true, nil
+		if err == nil || errors.Is(err, ErrPortHeld) {
+			return err == nil, err
 		}
+		if last == nil || ctx.Err() == nil {
+			last = err
+		}
+		select {
+		case <-ctx.Done():
+			return false, fmt.Errorf("%w (last probe: %w)", ctx.Err(), last)
+		case <-time.After(250 * time.Millisecond):
+		}
+	}
+}
+
+func probe(ctx context.Context, client *http.Client, u *url.URL, allowProxy bool) (refused bool, err error) {
+	status, raw, err := probeGET(ctx, client, u, "/healthz")
+	if err != nil {
+		if !PlainHTTPAnswered(u, err) {
+			return errors.Is(err, connectionRefused), err
+		}
+		u.Scheme = "http"
+		status, raw, err = probeGET(ctx, client, u, "/healthz")
+		if err != nil {
+			return false, err
+		}
+	}
+	var health struct{ OK bool }
+	if status == http.StatusOK && json.Unmarshal(raw, &health) == nil && health.OK {
+		return false, nil
+	}
+	// Some reverse proxies expose only /api/*. Require the complete public
+	// auth response before giving such a listener any credentials.
+	if allowProxy && (status == 404 || status == 403 || status == 401 || status == 200) {
+		status, raw, err = probeGET(ctx, client, u, "/api/auth")
+		if err != nil {
+			return false, err
+		}
+		var auth struct {
+			Method           string
+			Pairing, CanPair *bool
+		}
+		if status == http.StatusOK && json.Unmarshal(raw, &auth) == nil && (auth.Method == "none" || auth.Method == "master") && auth.Pairing != nil && auth.CanPair != nil {
+			return false, nil
+		}
+	}
+	if status >= 500 {
+		return false, fmt.Errorf("readiness probe returned %d", status)
 	}
 	return false, fmt.Errorf("port %s is %w", u.Port(), ErrPortHeld)
 }
 
-func waitReady(ctx context.Context, client *http.Client, u *url.URL, opts Options) error {
-	ticker := time.NewTicker(250 * time.Millisecond)
-	defer ticker.Stop()
-	for {
-		up, err := probe(ctx, client, u)
-		if err != nil {
-			return err
-		}
-		if up {
-			break
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-ticker.C:
-		}
+func probeGET(ctx context.Context, client *http.Client, u *url.URL, path string) (int, []byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String()+path, nil)
+	if err != nil {
+		return 0, nil, err
 	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	return resp.StatusCode, raw, err
+}
+
+func waitReady(ctx context.Context, client *http.Client, u *url.URL, opts Options) error {
+	_, err := poll(ctx, client, u, opts, true)
+	return err
+}
+
+func checkVersion(ctx context.Context, client *http.Client, u *url.URL, opts Options) error {
 	token := opts.Token
 	if token == "" && opts.ReadToken != nil {
 		var err error
@@ -249,9 +320,12 @@ func waitReady(ctx context.Context, client *http.Client, u *url.URL, opts Option
 	req.Header.Set("Authorization", "Bearer "+token)
 	resp, err := client.Do(req)
 	if err != nil {
-		return errors.New("could not read /api/version")
+		return errRetryVersion
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode >= 500 {
+		return fmt.Errorf("%w: HTTP %d", errRetryVersion, resp.StatusCode)
+	}
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("/api/version returned %d", resp.StatusCode)
 	}
@@ -259,7 +333,11 @@ func waitReady(ctx context.Context, client *http.Client, u *url.URL, opts Option
 		Version  string
 		Protocol int
 	}
-	if json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&version) != nil || version.Version == "" || version.Protocol <= 0 {
+	err = json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&version)
+	if errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) || errors.Is(err, context.DeadlineExceeded) {
+		return errRetryVersion
+	}
+	if err != nil || version.Version == "" || version.Protocol <= 0 {
 		return fmt.Errorf("port %s is %w", u.Port(), ErrPortHeld)
 	}
 	return nil

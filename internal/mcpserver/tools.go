@@ -94,7 +94,7 @@ var toolRoutes = []toolRoute{
 
 // Targeted is the one field every device tool takes.
 type Targeted struct {
-	Target string `json:"target,omitempty" jsonschema:"target id (from targets); omit for default or sole running device"`
+	Target string `json:"target,omitempty" jsonschema:"id (omit for default or sole running device)"`
 }
 
 type uiIn struct {
@@ -330,7 +330,7 @@ func addTools(s *mcp.Server, c *Client) {
 	}
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "targets",
-		Description: targetsDesc + bareViewHint,
+		Description: targetsDesc,
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, any, error) {
 		body, err := c.getJSON(ctx, "/api/targets", nil)
 		return c.withViewURL("", body, err)
@@ -338,7 +338,7 @@ func addTools(s *mcp.Server, c *Client) {
 
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "view",
-		Description: "Open viewUrl in the host browser panel (T3: preview_open). This one-use sign-in link is good for two minutes from issue. Do not share it. No claim.",
+		Description: "Get a one-use sign-in link valid for two minutes. Open viewUrl in the host browser panel (T3: preview_open). Do not share it. No claim.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in viewIn) (*mcp.CallToolResult, any, error) {
 		return jsonResult(c.view(ctx, in))
 	})
@@ -645,7 +645,7 @@ func addTools(s *mcp.Server, c *Client) {
 
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "boot",
-		Description: "Boot an AVD or iOS simulator (immediate if up or wait=0; poll boot_status on timeout, then boot again before driving). Honors emulatorSlim/simulatorSlim. Holds claim while booting." + bareViewHint,
+		Description: "Boot an AVD or iOS simulator (immediate if up or wait=0; poll boot_status on timeout, then boot again before driving). Honors emulatorSlim/simulatorSlim. Holds claim while booting.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in bootIn) (*mcp.CallToolResult, any, error) {
 		q := url.Values{"target": {in.Target}}
 		if in.Wait != "" {
@@ -676,7 +676,7 @@ func addTools(s *mcp.Server, c *Client) {
 
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "claim",
-		Description: "Claim or renew a target (driving tools auto-claim). Pass wait to queue behind another agent." + bareViewHint,
+		Description: "Claim or renew a target (driving tools auto-claim). Pass wait to queue behind another agent.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in claimIn) (*mcp.CallToolResult, any, error) {
 		var wait time.Duration
 		if in.Wait != "" {

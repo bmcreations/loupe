@@ -183,28 +183,38 @@ func runWithStarters(cmd cliCommand, argv []string, starters []autostart.Starter
 		fmt.Fprintf(os.Stderr, "loupe %s: %v\n", cmd.name, err)
 		return 1
 	}
-	if cmd.tool == "view" && !res.IsError {
-		var link struct {
-			URL string `json:"viewUrl"`
+	if (cmd.tool == "targets" || cmd.tool == "view") && !res.IsError {
+		var result struct {
+			Targets json.RawMessage `json:"targets"`
+			URL     string          `json:"viewUrl"`
 		}
 		if len(res.Content) > 0 {
 			if t, ok := res.Content[0].(*mcp.TextContent); ok {
-				_ = json.Unmarshal([]byte(t.Text), &link)
+				_ = json.Unmarshal([]byte(t.Text), &result)
 			}
 		}
-		if link.URL == "" {
+		// Keep the array that shell scripts consume. Only MCP wraps it with viewUrl.
+		if cmd.tool == "targets" {
+			if len(result.Targets) == 0 {
+				fmt.Fprintln(os.Stderr, "loupe targets: missing targets")
+				return 1
+			}
+			fmt.Println(string(result.Targets))
+			return 0
+		}
+		if result.URL == "" {
 			fmt.Fprintln(os.Stderr, "loupe view: missing viewer link")
 			return 1
 		}
 		if !g.open {
-			fmt.Println(link.URL)
+			fmt.Println(result.URL)
 			return 0
 		}
 		opener := "xdg-open"
 		if runtime.GOOS == "darwin" {
 			opener = "open"
 		}
-		browser := exec.CommandContext(ctx, opener, link.URL)
+		browser := exec.CommandContext(ctx, opener, result.URL)
 		browser.Env = slices.DeleteFunc(os.Environ(), func(v string) bool { return strings.HasPrefix(v, "LOUPE_TOKEN=") })
 		if err := browser.Run(); err != nil {
 			fmt.Fprintln(os.Stderr, "loupe view: could not open the browser")

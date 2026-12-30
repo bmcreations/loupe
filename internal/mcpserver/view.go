@@ -19,8 +19,6 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-const bareViewHint = " Open viewUrl in the host browser panel (T3: preview_open). For a fresh profile, call view for a one-use two-minute sign-in link."
-
 type viewIn struct {
 	Target string `json:"target,omitempty" jsonschema:"initial target id"`
 	Follow string `json:"follow,omitempty" jsonschema:"active or session:<id> (default: this session, otherwise active)"`

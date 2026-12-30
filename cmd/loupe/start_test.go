@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -19,7 +20,9 @@ import (
 
 	"github.com/bmcreations/loupe/internal/autostart"
 	"github.com/bmcreations/loupe/internal/httpapi"
+	"github.com/bmcreations/loupe/internal/mcpserver"
 	scrcpyserver "github.com/bmcreations/loupe/internal/scrcpy/server"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 func withHealth(handler http.Handler) http.Handler {
@@ -116,7 +119,7 @@ func TestTenConcurrentTargetsStartOnce(t *testing.T) {
 		wg.Wait()
 		return 0
 	})
-	if code != 0 || starter.starts.Load() != 1 || versions.Load() != 1 || targets.Load() != 10 || strings.Count(out, `"viewUrl"`) != 10 || strings.Contains(out, "fixture") {
+	if code != 0 || starter.starts.Load() != 1 || versions.Load() != 1 || targets.Load() != 10 || strings.Count(out, `[{"id":"one"}]`) != 10 || strings.Contains(out, "viewUrl") || strings.Contains(out, "fixture") {
 		t.Fatalf("starts %d, versions %d, targets %d", starter.starts.Load(), versions.Load(), targets.Load())
 	}
 }
@@ -176,6 +179,13 @@ test -z "$LOUPE_TOKEN" && test "$1" = "$EXPECTED_LINK"
 	if code != 0 || out != "" {
 		t.Error("browser did not get the expected link in isolation")
 	}
+	t.Setenv("EXPECTED_LINK", "fail")
+	errOut := captureStderr(t, func() {
+		code, out = captureStdout(t, func() int { return runCLI(cmd, []string{"-open"}) })
+	})
+	if code != 1 || out != "" || strings.Contains(errOut, "FIXTURE") || !strings.Contains(errOut, "could not open") {
+		t.Error("failed browser open must exit 1 without printing the link")
+	}
 	var g cliGlobals
 	if in, err := parseCLIArgs(cmd, listTools(t)["view"], []string{"-open"}, &g); err != nil || !g.open || len(in) != 0 {
 		t.Fatal("-open should be CLI-only")
@@ -185,22 +195,168 @@ test -z "$LOUPE_TOKEN" && test "$1" = "$EXPECTED_LINK"
 func TestSetupHosts(t *testing.T) {
 	for _, answers := range []string{"", "n\nn\n", "y\ny\n"} {
 		r := newSetupRig(t, answers)
+		r.s.loupe = "/Test Bin/loupe"
 		for _, name := range []string{"code", "codex", "cursor", "windsurf", "t3", "antigravity"} {
 			r.path[name] = true
 		}
 		r.s.installed = func(name string) bool { return name == "Claude" }
 		r.s.hosts()
-		for _, want := range []string{"Hosts", "Codex", "Claude Desktop", "T3 Code", "Windsurf", "Antigravity", "Cursor", "codex mcp add loupe -- loupe mcp", `code --add-mcp '{"name":"loupe","command":"loupe","args":["mcp"]}'`} {
+		for _, want := range []string{
+			"Hosts", "Codex", "Claude Desktop", "T3 Code", "Windsurf", "Antigravity", "Cursor",
+			"claude_desktop_config.json", "~/.cursor/mcp.json", "mcp_config.json",
+			"codex mcp add loupe -- '/Test Bin/loupe' mcp",
+			`code --add-mcp '{"name":"loupe","command":"/Test Bin/loupe","args":["mcp"]}'`,
+		} {
 			if !strings.Contains(r.out.String(), want) {
 				t.Errorf("missing %s", want)
 			}
 		}
 		var want []string
 		if strings.HasPrefix(answers, "y") {
-			want = []string{"codex mcp add loupe -- loupe mcp", `code --add-mcp {"name":"loupe","command":"loupe","args":["mcp"]}`}
+			want = []string{"codex mcp add loupe -- /Test Bin/loupe mcp", `code --add-mcp {"name":"loupe","command":"/Test Bin/loupe","args":["mcp"]}`}
 		}
 		if !slices.Equal(r.ran, want) {
 			t.Errorf("ran %v, want %v", r.ran, want)
 		}
+	}
+}
+
+func TestClientsRecognizeAPIProxyWithoutHealth(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/p/healthz", "/p/api/auth":
+			if r.Header.Get("Authorization") != "" {
+				t.Error("sent credentials before identifying proxy")
+			}
+			if r.URL.Path == "/p/healthz" {
+				http.NotFound(w, r)
+				return
+			}
+			io.WriteString(w, `{"method":"none","canPair":false,"pairing":true}`)
+		case "/p/api/targets":
+			if r.Header.Get("Authorization") != "Bearer fixture" {
+				t.Error("missing token")
+			}
+			io.WriteString(w, `[{"id":"proxy"}]`)
+		default:
+			t.Error("lost proxy prefix")
+		}
+	}))
+	defer server.Close()
+	addr := server.URL + "/p"
+	t.Setenv("LOUPE_AUTOSTART", "1")
+	t.Setenv("LOUPE_URL", addr)
+	t.Setenv("LOUPE_TOKEN", "fixture")
+	if code := runStart([]string{"-url", addr}); code != 1 {
+		t.Fatal("explicit start accepted missing health")
+	}
+	cmd, _ := findCLICommand("targets")
+	code, out := captureStdout(t, func() int { return runCLI(cmd, nil) })
+	if code != 0 || strings.TrimSpace(out) != `[{"id":"proxy"}]` {
+		t.Errorf("targets exit %d, got %q", code, out)
+	}
+	c, err := newAdminClient(addr, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.do(http.MethodGet, "/api/targets", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestClientsRejectForeignListenerEvenWithAutostartOff(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "" {
+			t.Error("credential on unverified listener")
+		}
+		if r.URL.Path == "/healthz" {
+			http.NotFound(w, r)
+			return
+		}
+		io.WriteString(w, `{"method":"none"}`)
+	}))
+	defer srv.Close()
+	for _, setting := range []string{"0", "1"} {
+		t.Setenv("LOUPE_AUTOSTART", setting)
+		if _, err := newAdminClient(srv.URL, "fixture"); !errors.Is(err, autostart.ErrPortHeld) {
+			t.Errorf("autostart=%s: %v", setting, err)
+		}
+	}
+}
+
+func TestMCPUnavailableStarterRecoversOnlyOnLoupe(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CACHE_HOME", home)
+	t.Setenv("LOUPE_AUTOSTART", "1")
+	addr := freePort(t)
+	f := mcpFlags{addr: "https://" + addr, token: "fixture"}
+	logger := log.New(io.Discard, "", 0)
+	// A platform without a starter still serves owner tools offline.
+	c, err := f.client(t.Context(), []autostart.Starter{}, logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.token = "lsn_fixture"
+	if _, err := f.client(t.Context(), []autostart.Starter{}, logger); err == nil {
+		t.Fatal("unknown session scope accepted offline")
+	}
+	st, ct := mcp.NewInMemoryTransports()
+	ss, err := mcpserver.NewServer(c).Connect(t.Context(), st, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ss.Close()
+	cs, err := mcp.NewClient(&mcp.Implementation{Name: "test"}, nil).Connect(t.Context(), ct, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cs.Close()
+	if tools, err := cs.ListTools(t.Context(), nil); err != nil || len(tools.Tools) == 0 {
+		t.Fatalf("offline tools: %v", err)
+	}
+	var ready atomic.Bool
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !ready.Load() || r.URL.Path == "/healthz" {
+			if r.Header.Get("Authorization") != "" {
+				t.Error("credential before verification")
+			}
+			if !ready.Load() {
+				http.NotFound(w, r)
+				return
+			}
+			io.WriteString(w, `{"ok":true}`)
+			return
+		}
+		if r.URL.Path != "/api/targets" || r.Header.Get("Authorization") != "Bearer fixture" {
+			t.Error("unexpected request")
+		}
+		io.WriteString(w, `[]`)
+	})}
+	go srv.Serve(ln)
+	defer srv.Close()
+	for _, up := range []bool{false, true} {
+		ready.Store(up)
+		res, err := cs.CallTool(t.Context(), &mcp.CallToolParams{Name: "targets", Arguments: map[string]any{}})
+		if err != nil || res.IsError == up {
+			t.Fatalf("ready=%t: %+v %v", up, res, err)
+		}
+	}
+}
+
+func TestSetupSkipsRegisteredCode(t *testing.T) {
+	r := newSetupRig(t, "y\n")
+	r.path["code"] = true
+	r.s.codeConfig = filepath.Join(t.TempDir(), "mcp.json")
+	if err := os.WriteFile(r.s.codeConfig, []byte(`{"servers":{"loupe":{"command":"loupe"}}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	r.s.hosts()
+	if len(r.ran) != 0 || strings.Contains(r.out.String(), "--add-mcp") || !strings.Contains(r.out.String(), "loupe is registered") {
+		t.Fatal(r.out.String())
 	}
 }

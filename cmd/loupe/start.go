@@ -42,13 +42,14 @@ func runStart(args []string) int {
 
 // Read the token after probing: on a fresh install the first server writes it.
 func clientEndpoint(ctx context.Context, addr, tokenFlag string, starters []autostart.Starter) (string, string, error) {
-	if os.Getenv(autostart.DisableEnv) != "0" {
-		r, err := autostart.Ensure(ctx, autostart.Options{URL: addr, Starters: starters, ReadToken: func() (string, error) { return mcpToken(tokenFlag) }})
-		if err == nil {
-			addr = r.URL
-		} else if !errors.Is(err, autostart.ErrNotLoopback) {
-			return "", "", err
-		}
+	r, err := autostart.Ensure(ctx, autostart.Options{
+		URL: addr, Starters: starters, AllowProxy: true,
+		ReadToken: func() (string, error) { return mcpToken(tokenFlag) },
+	})
+	if err == nil {
+		addr = r.URL
+	} else if !errors.Is(err, autostart.ErrNotLoopback) {
+		return "", "", err
 	}
 	token, err := mcpToken(tokenFlag)
 	return addr, token, err

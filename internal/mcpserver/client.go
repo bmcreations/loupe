@@ -60,6 +60,9 @@ type Client struct {
 	// claimWaitMax caps the claim tool's wait (SetClaimWaitMax).
 	claimWaitMax time.Duration
 
+	probeMu    sync.Mutex
+	needsProbe bool
+
 	viewMu   sync.Mutex
 	viewCode httpapi.PairingResponse
 
@@ -82,18 +85,19 @@ func NewClient(rawURL, token, agent string) (*Client, error) {
 		return nil, errors.New("server url: want https:// or http:// without credentials")
 	}
 	tr := http.DefaultTransport.(*http.Transport).Clone()
+	hc := &http.Client{Transport: tr}
+	noFollow := &http.Client{Transport: tr, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	if autostart.Loopback(u.Hostname()) {
 		tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
+		hc = noFollow
 	}
 	return &Client{
-		base:    u,
-		token:   token,
-		agent:   agent,
-		session: newSessionID(),
-		http:    &http.Client{Transport: tr},
-		noFollow: &http.Client{Transport: tr, CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		}},
+		base:         u,
+		token:        token,
+		agent:        agent,
+		session:      newSessionID(),
+		http:         hc,
+		noFollow:     noFollow,
 		claims:       map[string]bool{},
 		claimWaitMax: time.Minute,
 	}, nil
@@ -245,9 +249,35 @@ func (c *Client) send(ctx context.Context, hc *http.Client, method, path string,
 	return resp.StatusCode, resp.Header, b, nil
 }
 
+// RequireProbe is set before serving an offline MCP client. Until a
+// credential-free probe succeeds, neither flags nor tools may send the token.
+func (c *Client) RequireProbe() { c.needsProbe = true }
+
+func (c *Client) verifyEndpoint(ctx context.Context) error {
+	c.probeMu.Lock()
+	defer c.probeMu.Unlock()
+	if !c.needsProbe {
+		return nil
+	}
+	r, err := autostart.Ensure(ctx, autostart.Options{URL: c.base.String(), ProbeOnly: true, AllowProxy: true})
+	if err != nil {
+		return err
+	}
+	base, err := url.Parse(r.URL)
+	if err != nil {
+		return err
+	}
+	c.base = base
+	c.needsProbe = false
+	return nil
+}
+
 // request builds a request to path on the server with this client's token,
 // agent and session.
 func (c *Client) request(ctx context.Context, method, path string, q url.Values, contentType string, body io.Reader) (*http.Request, error) {
+	if err := c.verifyEndpoint(ctx); err != nil {
+		return nil, err
+	}
 	u := *c.base
 	u.Path = c.base.Path + path
 	u.RawQuery = q.Encode()

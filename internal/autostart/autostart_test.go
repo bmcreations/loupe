@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -103,5 +104,71 @@ func TestFailedReadinessRedactsServerBody(t *testing.T) {
 	u, _ := url.Parse(server.URL)
 	if err := waitReady(t.Context(), server.Client(), u, Options{Token: "dummy"}); err == nil || strings.Contains(err.Error(), "dummy") || !strings.Contains(err.Error(), "401") {
 		t.Fatal("bad readiness failure")
+	}
+}
+
+func TestSlowOrDroppedHealthDoesNotStartAnotherServer(t *testing.T) {
+	for _, slow := range []bool{true, false} {
+		var attempts atomic.Int32
+		server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/healthz" || r.Header.Get("Authorization") != "" {
+				t.Error("unexpected request")
+			}
+			if attempts.Add(1) == 1 {
+				if !slow {
+					panic(http.ErrAbortHandler)
+				}
+				time.Sleep(2500 * time.Millisecond)
+			}
+			io.WriteString(w, `{"ok":true}`)
+		}))
+		defer server.Close()
+		starter := &stub{applies: true}
+		got, err := Ensure(t.Context(), Options{URL: server.URL, Wait: 5 * time.Second, Starters: []Starter{starter}})
+		if err != nil || got.Started || starter.calls != 0 || got.URL != server.URL {
+			t.Errorf("slow=%t: got %+v, starts %d, err %v", slow, got, starter.calls, err)
+		}
+	}
+}
+
+func TestReadinessRetriesDroppedHealthAndVersion(t *testing.T) {
+	var health, version atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/healthz":
+			if r.Header.Get("Authorization") != "" {
+				t.Error("credential on probe")
+			}
+			if health.Add(1) == 1 {
+				panic(http.ErrAbortHandler)
+			}
+			io.WriteString(w, `{"ok":true}`)
+		case "/api/version":
+			if version.Add(1) == 1 {
+				panic(http.ErrAbortHandler)
+			}
+			io.WriteString(w, `{"version":"dev","protocol":1}`)
+		}
+	}))
+	defer server.Close()
+	u, _ := url.Parse(server.URL)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	if err := waitReady(ctx, server.Client(), u, Options{Token: "fixture"}); err != nil || version.Load() != 2 {
+		t.Errorf("version attempts %d, err %v", version.Load(), err)
+	}
+}
+
+func TestReadinessTimeoutIncludesLastFailure(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		panic(http.ErrAbortHandler)
+	}))
+	defer server.Close()
+	u, _ := url.Parse(server.URL)
+	ctx, cancel := context.WithTimeout(t.Context(), 150*time.Millisecond)
+	defer cancel()
+	err := waitReady(ctx, server.Client(), u, Options{Token: "fixture"})
+	if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "EOF") || errors.Is(err, ErrPortHeld) {
+		t.Fatalf("lost transport failure: %v", err)
 	}
 }

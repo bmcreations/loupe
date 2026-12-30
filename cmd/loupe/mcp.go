@@ -17,6 +17,7 @@ import (
 
 	"github.com/bmcreations/loupe/internal/autostart"
 	"github.com/bmcreations/loupe/internal/mcpserver"
+	"github.com/bmcreations/loupe/internal/pairing"
 	scrcpyserver "github.com/bmcreations/loupe/internal/scrcpy/server"
 )
 
@@ -65,35 +66,7 @@ func runMCP(args []string) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	defer stop()
 
-	addr, tok, err := clientEndpoint(ctx, f.addr, f.token, nil)
-	if err != nil {
-		logger.Print(err)
-		return 1
-	}
-	c, err := mcpserver.NewClient(addr, tok, f.agent)
-	if err != nil {
-		logger.Print(err)
-		return 1
-	}
-	if f.session != "" {
-		c.SetSharedSession(f.session)
-	}
-	c.SetDefaultTarget(f.target)
-	if f.edit {
-		wd, err := os.Getwd()
-		if err != nil {
-			logger.Print(err)
-			return 1
-		}
-		c.SetEditRoot(wd)
-	}
-
-	// A share's token carries its scope: one target, view or control, until
-	// a deadline. Read it before serving, so the tool list is cut to what
-	// the server would allow and the target is the shared one.
-	lctx, lcancel := context.WithTimeout(ctx, 15*time.Second)
-	err = c.LoadScope(lctx)
-	lcancel()
+	c, err := f.client(ctx, nil, logger)
 	if err != nil {
 		logger.Print(err)
 		return 1
@@ -107,7 +80,7 @@ func runMCP(args []string) int {
 			logger.Print("-share is ignored: a scoped token cannot start a share")
 		}
 	} else if f.share {
-		share = newMCPShare(ctx, addr, tok)
+		share = newMCPShare(ctx, f.addr, f.token)
 		c.AddServerTools(share.register)
 	}
 
@@ -123,6 +96,55 @@ func runMCP(args []string) int {
 		return 1
 	}
 	return 0
+}
+
+// Owners can list tools while the daemon is down, including on machines
+// without a starter. A session token still needs a verified scope at startup.
+func (f *mcpFlags) client(ctx context.Context, starters []autostart.Starter, logger *log.Logger) (*mcpserver.Client, error) {
+	addr, token, err := clientEndpoint(ctx, f.addr, f.token, starters)
+	offline := errors.Is(err, autostart.ErrUnavailable)
+	if offline {
+		addr = f.addr
+		var tokenErr error
+		token, tokenErr = mcpToken(f.token)
+		if tokenErr != nil || strings.HasPrefix(token, pairing.SessionPrefix) {
+			return nil, err
+		}
+		logger.Printf("%v; serving tools offline", err)
+	} else if err != nil {
+		return nil, err
+	}
+	f.addr, f.token = addr, token
+	c, err := mcpserver.NewClient(f.addr, f.token, f.agent)
+	if err != nil {
+		return nil, err
+	}
+	if f.session != "" {
+		c.SetSharedSession(f.session)
+	}
+	c.SetDefaultTarget(f.target)
+	if f.edit {
+		wd, err := os.Getwd()
+		if err != nil {
+			return nil, err
+		}
+		c.SetEditRoot(wd)
+	}
+
+	if offline {
+		c.RequireProbe()
+		return c, nil
+	}
+
+	// A share's token carries its scope: one target, view or control, until
+	// a deadline. Read it before serving, so the tool list is cut to what
+	// the server would allow and the target is the shared one.
+	lctx, lcancel := context.WithTimeout(ctx, 15*time.Second)
+	defer lcancel()
+	if err := c.LoadScope(lctx); err != nil {
+		return nil, err
+	}
+	return c, nil
 }
 
 // mcpURL is -url's default: LOUPE_URL, as `loupe <command>` and `loupe ext`

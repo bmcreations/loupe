@@ -164,15 +164,15 @@ build reached `ready`. Add `--expect "<text>"` when a given screen has to be up
 before it counts. `preview-status apksim:demo --seq <n> --wait 25s` waits for
 the state to change.
 
-`targets` prints `{"targets": [...], "viewUrl": "..."}`, not the bare array of
-`/api/targets`, so a filter reads `.targets`:
+`targets` prints the array `/api/targets` returns. The `targets` MCP tool wraps
+that array next to a `viewUrl` ([mcp.md](mcp.md#viewer-links)); the command
+drops the wrapper, so a filter reads the array:
 
 ```sh
-loupe targets | jq -r '.targets[].id'
+loupe targets | jq -r '.[].id'
 ```
 
-`boot` and `claim` add the same `viewUrl` to their answer
-([mcp.md](mcp.md#viewer-links)).
+`boot` and `claim` add a `viewUrl` to their answer.
 
 `view` prints a one-use sign-in link to the embedded view, good for two
 minutes, and `-open` opens it in the default browser without printing it:
@@ -230,7 +230,7 @@ loupe start -url http://127.0.0.1:18500 -wait 40s
 ```
 
 `loupe start` prints the URL a loopback server answers at, starting one if the
-connection is refused. `loupe mcp`, the commands above, `pair`, `sessions`,
+first connection is refused. `loupe mcp`, the commands above, `pair`, `sessions`,
 `share` and `ext add`/`remove` do the same before they talk to a loopback
 server. A remote URL never starts anything.
 
@@ -242,10 +242,17 @@ IP), logging to `~/Library/Logs/loupe/autostart.log`. It then waits up to
 `/api/version`. The background server does not get `LOUPE_TOKEN`; it uses the
 token file, so a different `LOUPE_TOKEN` or `-token` fails that check.
 
-A listener that does not answer `/healthz` with `ok` within 2 seconds is
-reported as `port <n> is held by something that is not loupe`.
-`LOUPE_AUTOSTART=0` stops loupe from starting a server. Windows cannot start
-one; a server that is already running works.
+A server is ready when `/healthz` answers `ok`. loupe asks over https, then over
+http if the listener answers in plain HTTP, and sends no token with the probe. A
+timeout, a dropped connection or a 5xx is retried until the deadline. Any other
+answer is reported at once as `port <n> is held by something that is not
+loupe`. The commands and `loupe mcp`, but not `loupe start`, also accept a
+server behind a proxy that hides `/healthz`, if `/api/auth` answers the way
+loupe does.
+
+`LOUPE_AUTOSTART=0` stops loupe from starting a server: with none running, a
+command fails. Windows cannot start one; a server that is already running
+works.
 
 ## Adding an extension
 

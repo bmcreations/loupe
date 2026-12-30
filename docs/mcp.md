@@ -48,9 +48,18 @@ Any other MCP client takes the same command, `~/.local/bin/loupe mcp`, with
 ### Starting the server
 
 When nothing is listening at a loopback `-url`, `loupe mcp` starts a server
-before it serves tools, as [`loupe start`](cli.md#start-the-server) does. If it
-cannot start one, or something else holds the port, it exits 1.
+before it serves tools, as [`loupe start`](cli.md#start-the-server) does.
 `LOUPE_AUTOSTART=0` turns this off. A remote `-url` never starts anything.
+
+If no server becomes ready (autostart off, no way to start one, or the start
+failed), `loupe mcp` logs why and serves its tools offline, as long as it has
+the master token from `-token`, `LOUPE_TOKEN` or the token file. Until a probe
+that carries no token finds loupe at the URL, calls fail and the token is not
+sent. Those calls do not start the server, so start it with `loupe start`.
+
+`loupe mcp` exits 1 when something other than loupe holds the port, and when the
+server is not ready and it has no token or a session token (`lsn_…`), whose
+scope it cannot read.
 
 ## Tools
 
@@ -199,9 +208,8 @@ and `o name` for anything else. A cut listing ends with `… N more`.
 ## Viewer links
 
 `targets`, `boot` and `claim` return a `viewUrl` for a host that has a browser
-panel, such as T3 Code's `preview_open`. `GET /api/targets` over HTTP is still
-an array; only the tool's result is wrapped. A script that read the old array
-has to read `.targets`.
+panel, such as T3 Code's `preview_open`. Only the MCP tool's `targets` result is
+wrapped: `GET /api/targets` and `loupe targets` still give the array.
 
 That link is bare: it carries `embed=1`, `follow` and, from `boot` and `claim`,
 the `target`, with no code. `follow` is `session:<id>` when the MCP server has a

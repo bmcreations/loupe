@@ -53,7 +53,7 @@ func NewServer(c *Client) *mcp.Server {
 // instructions reach the model on connect. They explain the channel
 // messages pushFlags sends, which arrive as <channel source="loupe" ...> tags,
 // or source="plugin:loupe:loupe" when the server runs from the loupe plugin.
-const instructions = `loupe reads and drives Android and iOS devices. Driving tools auto-claim the target and refuse while a person is using it.
+const instructions = `loupe reads and drives Android and iOS devices. Driving tools auto-claim the target and refuse while a person is using it. Open viewUrl from targets, boot or claim in the host browser panel (T3: preview_open). Call view to sign in.
 
 Minimize round trips:
 - Read screens with ui (interactive: true), not screenshot (use screenshot only for visual checks). Format: header "WxH [rot=N] [pkg=P]", then indented lines: Role "text" d="desc" ="value" #id @x,y flags (#id omits pkg:id/; @x,y is device pixels on interactive nodes). Copy text, desc or id verbatim into tap/match.
