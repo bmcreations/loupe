@@ -358,8 +358,8 @@ func (rs *runningShare) live(ctx context.Context) (live, known bool) {
 
 // end is the one teardown: revoke on the server, so every browser and agent
 // session of the share ends and its streams get MsgEnded; then close the
-// listener and every connection through it; then, once cloudflared has had
-// shareTunnelFlush to pass on what it holds, stop cloudflared. The revoke is the DELETE and closing the owner connection, either of which
+// listener and every connection through it; then stop cloudflared, up to
+// shareTunnelFlush later when the streams closed by themselves. The revoke is the DELETE and closing the owner connection, either of which
 // ends the share on the server, so a DELETE that stalls still ends it. The
 // streams are closed within shareCloseBy however slow the server is; the
 // DELETE goes on beside that, up to shareRevokeWait. A revoke neither the
@@ -398,6 +398,9 @@ func (rs *runningShare) end(reason string, err error) {
 				break
 			}
 			if answered && rerr != nil && !serverEnded {
+				// Closing the owner connection may have ended the streams
+				// anyway.
+				drained = rs.ln.Streams() == 0
 				break
 			}
 			select {
