@@ -58,6 +58,10 @@ func (s *Server) authed(next http.Handler) http.Handler {
 		// opens and in the /wt URL, and a Referer would carry it to whatever
 		// the page links to.
 		w.Header().Set("Referrer-Policy", "no-referrer")
+		// A token redirect or a rejected asset request never reaches handleRoot.
+		if isNavigation(r.URL.Path) {
+			setNoStore(w)
+		}
 
 		// Through a share's listener: only that share's credentials, and
 		// before -no-auth, so a tunnel never carries the master token's
