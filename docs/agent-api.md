@@ -1508,6 +1508,11 @@ no listing at all, since the attachment is then all there is to go on. Once
 adb lists the serial as `offline`, or answers without listing it, the state is
 `booting` even though the target is still attached.
 
+If the emulator exits while `POST /api/devices/boot` is waiting for it to
+boot, loupe checks for a QEMU process still running that AVD. If none
+remains, the request returns 502 without waiting for `wait` to expire.
+The error includes the emulator log path and its last lines when available.
+
 A boot that runs past `wait` (or past the emulator's own 3-minute budget when
 no `wait` bounds it) does not kill the emulator. loupe keeps tracking the
 process: the 504 or 502 error names its pid, the log path and the log's last

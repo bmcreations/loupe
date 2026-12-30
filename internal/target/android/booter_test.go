@@ -90,9 +90,7 @@ func TestBootsOnOpenStaysTrueWhenWaitForBootFails(t *testing.T) {
 // ever exercised the already-attached branch, so a mutation hoisting THIS
 // branch's Store(true) ahead of its WaitForBoot call was not caught by it.
 // EmulatorPath is /usr/bin/true so `cmd.Start()` succeeds instantly and
-// exits, leaving WaitForBoot to fail on its own BootBudget timeout -- same
-// shape as the already-attached case, pinning the ordering rather than an
-// unrelated process-start error.
+// exits, so the launch succeeds but the boot fails before attachment.
 func TestBootsOnOpenStaysTrueWhenLaunchedBootFails(t *testing.T) {
 	dir := t.TempDir()
 	fakeADB := filepath.Join(dir, "adb")
