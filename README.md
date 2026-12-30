@@ -91,9 +91,11 @@ can't do.
 - **Gives you full control:** multi-touch, hardware buttons, your phone's own
   keyboard and [the clipboard](docs/targets.md#shared-clipboard).
 - **Gives agents the UI tree**, input, app installs, screenshots, logs, crash
-  reports, files and a fake camera image. See [agent-api.md](docs/agent-api.md).
-- **Manages emulators:** [creates, boots, pauses and resets](docs/targets.md)
-  them, and shuts down idle ones.
+  reports, files and a fake camera image over [44 MCP tools](docs/mcp.md), CLI
+  and [HTTP API](docs/agent-api.md).
+- **Manages emulators and simulators:** [creates, boots, pauses and resets](docs/targets.md)
+  AVDs, and runs iOS simulators with slim mode (~8.9 GB → ~2.8 GB), idle freeze
+  with auto-thaw, idle shutdown, and APFS snapshots ([docs/ios.md](docs/ios.md)).
 - **Records** a device to [MP4](docs/recording.md).
 - **Works in CI:** GitHub Actions [link a PR to a device](action/README.md)
   running its APK, or [start a device on a hosted runner](docs/ci.md).

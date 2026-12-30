@@ -10,7 +10,7 @@ The top-level `README.md` says what loupe does. Start with
 | [getting-started.md](getting-started.md) | From a clone to a device on your phone, a launchd service and a connected agent |
 | [running.md](running.md) | Every flag, the settings file, reading the stats overlay, tests and probes |
 | [targets.md](targets.md) | AVDs (boot, pause, idle shutdown, reset, New device), the Android phone keyboard, the clipboard, device frames |
-| [ios.md](ios.md) | iOS simulators through simcap, and physical iPhones and iPads |
+| [ios.md](ios.md) | iOS simulators through simcap (slim mode, idle freeze/shutdown, WebView/bar hit-tests), physical iPhones and iPads (USB & Wi-Fi), and signing |
 | [security.md](security.md) | What the token protects and what it doesn't, pairing a device, sessions and revoking them, and sharing one device through a tunnel |
 | [cloud.md](cloud.md) | Cloud device providers: session limits, stops and forced drops, what a provider author hooks into, and per-provider notes |
 | [ci.md](ci.md) | loupe and a device on a GitHub-hosted runner: which device runs where, the limits, measured boot times |
@@ -23,7 +23,7 @@ The top-level `README.md` says what loupe does. Start with
 | --- | --- |
 | [agent-api.md](agent-api.md) | Every device route under `/api/*`, tap by text and `/api/sequence`, claims and the human hold, the `/api/shares` routes and what a scoped session may call |
 | [cli.md](cli.md) | `loupe <command>`: the MCP tools as shell commands, `loupe setup`, `loupe share`, and how claims last between them |
-| [mcp.md](mcp.md) | `loupe mcp`, its tools, the `share` tool and scoped tokens, and pushing flags into Claude Code over channels |
+| [mcp.md](mcp.md) | `loupe mcp` (44 tools), the `share` tool and scoped tokens, and pushing flags into Claude Code over channels |
 | [flags.md](flags.md) | A person flagging a screen or interrupting an agent, and where a flag can be sent |
 | [recording.md](recording.md) | Recording a target's encoder output to MP4 |
 | [api.schema.json](api.schema.json) | Request and response schema for the agent API |
@@ -58,4 +58,4 @@ The top-level `README.md` says what loupe does. Start with
 | Doc | What's in it |
 | --- | --- |
 | [Open issues](https://github.com/bmcreations/loupe/issues) | Open bugs, enhancements and work ready to pick up |
-| [releasing.md](releasing.md) | Tagging a release, the Homebrew formula, and why simcap builds from source |
+| [releasing.md](releasing.md) | Tagging a release, the Homebrew formula, and why simcap builds from source against Xcode's CoreDevice |
