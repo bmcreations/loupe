@@ -272,7 +272,7 @@ func (e *Emulator) ensureBooted(ctx context.Context) (*Device, error) {
 	// Still booting from an earlier Open that ran out of budget. Starting a
 	// second emulator for the same AVD would be refused, so wait on this one.
 	if e.proc != nil && !closed(e.exited) {
-		return e.awaitBoot(ctx)
+		return e.awaitBootWithAuth(ctx, authTiming{})
 	}
 
 	// Running, and adb does not have it. A second emulator for the same AVD
@@ -357,7 +357,7 @@ func (e *Emulator) ensureBooted(ctx context.Context) (*Device, error) {
 		close(exited)
 	}()
 	e.proc, e.exited, e.port = cmd, exited, port
-	in, err := e.awaitBoot(ctx)
+	in, err := e.awaitBootWithAuth(ctx, authTiming{})
 	if err != nil {
 		return nil, err
 	}

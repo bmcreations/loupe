@@ -87,6 +87,13 @@ go within 3 s, leaves the AVD running and unsaved; the stream has already
 ended by then, so reopen it to keep watching. Reset goes back to the
 system image's own data and removes the saved start state.
 
+A saved start state can leave adb reporting `unauthorized` even after Android
+accepts the host key again. While waiting for an emulator it started, loupe
+checks the AVD name on the console and reconnects adb up to three times.
+If the boot succeeds and “Allow USB debugging?” has focus, loupe presses
+Back to dismiss it. It never presses Allow. If Android keeps refusing the
+key, the usual boot timeout still applies.
+
 `emulatorKeepState` (off by default, `-emulator-keep-state`) saves the state
 over `loupe-warm` before a shutdown, the idle one and the picker's Shut Down,
 so the next open resumes where the last left off. Delete never saves. A failed
