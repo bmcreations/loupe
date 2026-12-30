@@ -2368,11 +2368,14 @@ Keep one request open per view, and apply every response:
 
 - `rev` belongs to one server process and starts again when it restarts, so
   compare it only for equality.
-- Not every change to the answer moves `rev`. Shutting a simulator down, for
-  one, can show only at the next timeout.
-- `boot` covers a boot only while this server's call for it runs. A boot that
-  outlasts `?wait=`, or one a peer's device was sent with `wait=0`, drops out,
-  as does one started outside loupe. A claim on the device still holds it.
+- Not every change to the answer moves `rev`, so one can show only at the next
+  timeout.
+- `boot` covers a boot only while this server's call or `wait=0` worker for it
+  runs. A boot that outlasts `?wait=`, or one a peer's device was sent with
+  `wait=0`, drops out, as does one started outside loupe. A claim on the device
+  still holds it.
+- On iOS 27 and later, a `simcap` too old to stream over Wi-Fi is found only
+  when the stream opens, so `readiness` can say `ready` for that phone.
 - For a peer's device, the `since` of `driven` is when this server first saw
   the input, not when it began.
 
