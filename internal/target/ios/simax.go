@@ -21,6 +21,79 @@ var errAXNoFrame = errors.New("accessibility root has no frame")
 // off without a test here failing.
 var errAXNoFrontmost = target.ErrNoFrontmostApp
 
+// errAXStarting is a read refused because SpringBoard is not known to be up.
+// The wait for it is over, so Inspect does not wait again for an app.
+var errAXStarting = fmt.Errorf("%w: SpringBoard is still starting; retry in a few seconds", errAXNoFrontmost)
+
+// axStartupWait is how long one call waits for SpringBoard: iOS 27.2 can take
+// another four seconds after bootstatus, and four of the API's ten seconds
+// are left for the dump. axStartupLimit is how long after a boot's first call
+// one still refuses while SpringBoard is not known to be up, so a runtime that
+// never sets the flag gets its tree. Variables so tests shorten them.
+var (
+	axStartupWait  = 6 * time.Second
+	axStartupLimit = 30 * time.Second
+)
+
+// CoreSimulatorBridge caches the system app on the first accessibility
+// request. Before SpringBoard registers it caches pid 0 for the whole boot.
+func (in *simInput) waitForAX(ctx context.Context) error {
+	select {
+	case in.axLock <- struct{}{}:
+		defer func() { <-in.axLock }()
+	case <-ctx.Done():
+		return errAXStarting
+	}
+	if ctx.Err() != nil {
+		return errAXStarting
+	}
+	wait, cancel := context.WithTimeout(ctx, axStartupWait)
+	defer cancel()
+	// An outside reboot can fit between listings. Check the old launchd_sim
+	// is still alive without listing processes again on every hit test.
+	epoch := in.epoch.Load()
+	fresh := in.axSince.IsZero() || in.axEpoch != epoch
+	if fresh || in.axRoot == 0 || !pidAlive(in.axRoot) {
+		// When ps gave no root last time, this is taken as the same boot, or
+		// the limit would start over on every call.
+		if fresh || in.axRoot != 0 {
+			in.axSince = time.Now()
+		}
+		in.axRoot, in.axEpoch, in.axReady = liveRoot(wait, in.udid), epoch, false
+	}
+	// Past the limit nothing is checked, so a caller with a deadline shorter
+	// than axStartupWait gets its read too.
+	left := axStartupLimit - time.Since(in.axSince)
+	if in.axReady || left <= 0 {
+		return nil
+	}
+	wait, cancelLeft := context.WithTimeout(wait, left)
+	defer cancelLeft()
+	starting := true
+	for {
+		ready, err := notifyActive(wait, in.udid, "com.apple.springboard.finishedstartup")
+		// A check that ran out of time leaves the last answer standing. One
+		// that failed says nothing, and the read goes ahead.
+		if err == nil || wait.Err() == nil {
+			starting = err == nil && !ready
+		}
+		if err != nil || ready || sleepCtx(wait, 100*time.Millisecond) != nil {
+			break
+		}
+	}
+	if ctx.Err() != nil {
+		return errAXStarting
+	}
+	if epoch != in.epoch.Load() || in.axRoot != 0 && !pidAlive(in.axRoot) {
+		return fmt.Errorf("%s shut down while waiting for SpringBoard", in.udid)
+	}
+	if starting && time.Since(in.axSince) < axStartupLimit {
+		return errAXStarting
+	}
+	in.axReady = true
+	return nil
+}
+
 // axFrontWait is how long Inspect waits for an app to come to the front,
 // asking every axFrontRetryEvery. axFrontDumpBudget is how long one retry
 // dump may run: a dump slower than the time left in the wait still finishes,

@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -144,14 +145,19 @@ func TestPruneDropsOccludedNodesAndKeepsTheirChildren(t *testing.T) {
 // with no hit-test pass, and the directory the fake reads its ui-* files from.
 func inspectingSim(t *testing.T) (*Simulator, string, string) {
 	t.Helper()
+	s, logPath, _ := inspectingSimWithProcs(t)
+	return s, filepath.Dir(logPath), logPath
+}
+
+func inspectingSimWithProcs(t *testing.T) (*Simulator, string, *fakeProcs) {
+	t.Helper()
 	bin, logPath := fakeSimcap(t)
-	s := &Simulator{}
-	s.inputOnce.Do(func() { s.in = &simInput{bin: bin, udid: "u"} })
-	t.Cleanup(s.in.close)
-	s.booted.Store(true)
+	p := newFakeProcs(t, twoSims()...)
+	s := NewSimulator(SimInfo{UDID: udidA, State: "Booted"}, bin)
+	t.Cleanup(s.input().close)
 	no := false
 	s.hitCap = &no
-	return s, filepath.Dir(logPath), logPath
+	return s, logPath, p
 }
 
 func uiRequests(t *testing.T, logPath string) int {
@@ -297,5 +303,237 @@ func TestInspectReturnsAnyOtherRefusalAtOnce(t *testing.T) {
 	}
 	if n := uiRequests(t, logPath); n != 1 {
 		t.Errorf("ui requests = %d, want 1", n)
+	}
+}
+
+const startup = "com.apple.springboard.finishedstartup"
+
+func TestAXStartupOncePerBoot(t *testing.T) {
+	s, log, p := inspectingSimWithProcs(t)
+	checks, sent := 0, 0
+	simctl = func(_ context.Context, args ...string) ([]byte, error) {
+		if strings.Join(args, " ") != "spawn "+udidA+" notifyutil -g "+startup {
+			t.Fatalf("unexpected simctl %v", args)
+		}
+		checks++
+		if uiRequests(t, log) != sent {
+			t.Fatalf("ui sent before startup: %v", commands(t, log))
+		}
+		if checks%2 == 1 {
+			return []byte(startup + " 0"), nil
+		}
+		return []byte(startup + " 101"), nil
+	}
+	for boot := 1; boot <= 2; boot++ {
+		if boot == 2 {
+			// An outside reboot entirely between listings, with the same helper.
+			replaceRoot(p, udidA)
+		}
+		for range 2 {
+			if _, err := s.Inspect(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		sent += 2
+		if checks != 2*boot || uiRequests(t, log) != sent {
+			t.Fatalf("boot %d: %d checks, commands %v", boot, checks, commands(t, log))
+		}
+	}
+}
+
+func TestAXStartupCancel(t *testing.T) {
+	for _, cmd := range []string{"ui", "front", "hit 1 2"} {
+		t.Run(cmd, func(t *testing.T) {
+			s, _, log := inspectingSim(t)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			simctl = func(context.Context, ...string) ([]byte, error) {
+				cancel()
+				return []byte(startup + " 0"), nil
+			}
+			var err error
+			if cmd == "ui" {
+				_, err = s.Inspect(ctx)
+			} else {
+				_, err = s.input().do(ctx, 0, "%s", cmd)
+			}
+			got := strings.Join(commands(t, log), " ")
+			if !errors.Is(err, errAXNoFrontmost) || got != "" && got != "size" {
+				t.Fatalf("got %v, commands %v", err, commands(t, log))
+			}
+			rechecked := false
+			simctl = func(context.Context, ...string) ([]byte, error) {
+				rechecked = true
+				return []byte(startup + " 101"), nil
+			}
+			if _, err := s.Inspect(t.Context()); err != nil || !rechecked {
+				t.Fatalf("retry: %v, rechecked: %t", err, rechecked)
+			}
+		})
+	}
+}
+
+func TestAXStartupFallback(t *testing.T) {
+	for _, reason := range []string{"error", "timeout"} {
+		t.Run(reason, func(t *testing.T) {
+			// An error lets the read through at once, no answer only past the
+			// limit.
+			setAXStartup(t, time.Minute, time.Hour)
+			if reason == "timeout" {
+				setAXStartup(t, time.Minute, 200*time.Millisecond)
+			}
+			s, _, log := inspectingSim(t)
+			checks := 0
+			simctl = func(ctx context.Context, _ ...string) ([]byte, error) {
+				checks++
+				if reason == "error" {
+					return nil, errors.New("no notifyutil")
+				}
+				if _, ok := ctx.Deadline(); !ok {
+					t.Fatal("unbounded startup check")
+				}
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
+			for range 2 {
+				if _, err := s.Inspect(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if checks != 1 || uiRequests(t, log) != 2 {
+				t.Fatalf("%d checks, commands %v", checks, commands(t, log))
+			}
+		})
+	}
+}
+
+func TestAXStartupConcurrent(t *testing.T) {
+	s, _, log := inspectingSim(t)
+	var checks atomic.Int32
+	simctl = func(context.Context, ...string) ([]byte, error) {
+		if checks.Add(1) == 1 {
+			return []byte(startup + " 0"), nil
+		}
+		return []byte(startup + " 101"), nil
+	}
+	errs := make(chan error, 4)
+	for range cap(errs) {
+		go func() { _, err := s.Inspect(t.Context()); errs <- err }()
+	}
+	for range cap(errs) {
+		if err := <-errs; err != nil {
+			t.Error(err)
+		}
+	}
+	if checks.Load() != 2 || uiRequests(t, log) != 4 {
+		t.Fatalf("%d checks, commands %v", checks.Load(), commands(t, log))
+	}
+}
+
+func setAXStartup(t *testing.T, wait, limit time.Duration) {
+	t.Helper()
+	oldWait, oldLimit := axStartupWait, axStartupLimit
+	axStartupWait, axStartupLimit = wait, limit
+	t.Cleanup(func() { axStartupWait, axStartupLimit = oldWait, oldLimit })
+}
+
+func TestAXStartupStillStarting(t *testing.T) {
+	setAXStartup(t, 200*time.Millisecond, time.Hour)
+	shortFrontWait(t, time.Minute, time.Millisecond)
+	s, _, log := inspectingSim(t)
+	state := "0"
+	simctl = func(context.Context, ...string) ([]byte, error) { return []byte(startup + " " + state), nil }
+	for range 2 {
+		// The wait for an app must not run after the one for SpringBoard.
+		began := time.Now()
+		_, err := s.Inspect(t.Context())
+		if !errors.Is(err, errAXNoFrontmost) || !strings.Contains(err.Error(), "retry in a few seconds") || uiRequests(t, log) != 0 {
+			t.Fatalf("got %v, commands %v", err, commands(t, log))
+		}
+		if took := time.Since(began); took > 20*time.Second {
+			t.Fatalf("refused after %v", took)
+		}
+	}
+	state = "101"
+	if _, err := s.Inspect(t.Context()); err != nil || uiRequests(t, log) != 1 {
+		t.Fatalf("once up: %v, commands %v", err, commands(t, log))
+	}
+}
+
+// A Mac too busy to answer the check is likely still booting the simulator.
+func TestAXStartupNoAnswer(t *testing.T) {
+	setAXStartup(t, 200*time.Millisecond, time.Hour)
+	shortFrontWait(t, time.Millisecond, time.Millisecond)
+	s, _, log := inspectingSim(t)
+	simctl = func(ctx context.Context, _ ...string) ([]byte, error) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	if _, err := s.Inspect(t.Context()); !errors.Is(err, errAXNoFrontmost) || uiRequests(t, log) != 0 {
+		t.Fatalf("got %v, commands %v", err, commands(t, log))
+	}
+}
+
+// A runtime that never sets the flag still gets its tree.
+func TestAXStartupLimit(t *testing.T) {
+	setAXStartup(t, time.Minute, 200*time.Millisecond)
+	s, _, log := inspectingSim(t)
+	checks := 0
+	simctl = func(context.Context, ...string) ([]byte, error) {
+		checks++
+		return []byte(startup + " 0"), nil
+	}
+	first := 0
+	for range 2 {
+		if _, err := s.Inspect(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if first == 0 {
+			first = checks
+		}
+	}
+	if first == 0 || checks != first || uiRequests(t, log) != 2 {
+		t.Fatalf("%d then %d checks, commands %v", first, checks, commands(t, log))
+	}
+}
+
+// A caller whose deadline is shorter than the wait gets its read once the
+// limit has passed, on a runtime that never sets the flag.
+func TestAXStartupLimitShortDeadline(t *testing.T) {
+	setAXStartup(t, time.Minute, time.Hour)
+	s, _, log := inspectingSim(t)
+	startedHelper(t, s)
+	simctl = func(context.Context, ...string) ([]byte, error) { return []byte(startup + " 0"), nil }
+	read := func() error {
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel()
+		_, err := s.Inspect(ctx)
+		return err
+	}
+	if err := read(); !errors.Is(err, errAXNoFrontmost) || uiRequests(t, log) != 0 {
+		t.Fatalf("inside the limit: %v, commands %v", err, commands(t, log))
+	}
+	axStartupLimit = time.Millisecond
+	if err := read(); err != nil || uiRequests(t, log) != 1 {
+		t.Fatalf("past the limit: %v, commands %v", err, commands(t, log))
+	}
+}
+
+// Without a root from ps the read is still refused, and the limit still ends.
+func TestAXStartupNoRoot(t *testing.T) {
+	setAXStartup(t, 200*time.Millisecond, time.Hour)
+	s, _, log := inspectingSim(t)
+	psTable = func(context.Context) ([]proc, error) { return nil, errors.New("ps failed") }
+	simctl = func(context.Context, ...string) ([]byte, error) { return []byte(startup + " 0"), nil }
+	if _, err := s.Inspect(t.Context()); !errors.Is(err, errAXNoFrontmost) || uiRequests(t, log) != 0 {
+		t.Fatalf("inside the limit: %v, commands %v", err, commands(t, log))
+	}
+	since := s.input().axSince
+	if _, err := s.Inspect(t.Context()); !errors.Is(err, errAXNoFrontmost) || !s.input().axSince.Equal(since) {
+		t.Fatalf("second read: %v, limit counted from %v, want %v", err, s.input().axSince, since)
+	}
+	axStartupLimit = time.Millisecond
+	if _, err := s.Inspect(t.Context()); err != nil || uiRequests(t, log) != 1 {
+		t.Fatalf("past the limit: %v, commands %v", err, commands(t, log))
 	}
 }
