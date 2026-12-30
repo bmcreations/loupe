@@ -129,6 +129,12 @@ with the client's report, which is the only place the two can be compared on
 the same timeline. [architecture.md](architecture.md#client-telemetry) lists the
 records.
 
+Loupe writes each row directly to the file, so killing the server leaves
+completed writes intact. It syncs new rows to disk in the background at most
+once a second and syncs again when the writer closes. An OS crash or power
+loss can lose rows since the last successful sync, usually about a second of
+data or less, but longer if the disk stalls or a sync fails.
+
 ## Tests
 
 ```sh
