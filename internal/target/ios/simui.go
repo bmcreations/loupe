@@ -53,7 +53,7 @@ func (s *Simulator) Inspect(ctx context.Context) (*target.UI, error) {
 		return nil, err
 	}
 	ui, err := s.inspect(ctx, w, h)
-	if errors.Is(err, errAXNoFrontmost) {
+	if errors.Is(err, errAXNoFrontmost) && !errors.Is(err, errAXStarting) {
 		ui, err = s.waitForFrontmost(ctx, w, h)
 	}
 	if !errors.Is(err, errAXNoFrame) {
