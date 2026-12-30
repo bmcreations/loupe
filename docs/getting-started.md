@@ -150,6 +150,10 @@ v0.17.0 and earlier releases have no `loupe start`, don't start a server from
 those, build from the clone to a path outside it. The build replaces any file
 already at that path, so check `ls -l ~/.local/bin/loupe` first.
 
+If you already have Homebrew's `loupe`, Loupe.app, or `make agent-install`, read
+[When another loupe is installed](#when-another-loupe-is-installed) before
+running `loupe start`.
+
 ```sh
 go build -o ~/.local/bin/loupe ./cmd/loupe
 ~/.local/bin/loupe start    # starts a server if none is running
@@ -158,7 +162,8 @@ go build -o ~/.local/bin/loupe ./cmd/loupe
 
 Run `loupe start` first: `loupe setup` starts only the Homebrew service, not a
 source build. [`loupe setup`](cli.md#check-an-install) asks before each change,
-registers the binary you ran it from, and ignores what you haven't installed.
+registers the binary you ran it from for Codex and VS Code, installs the
+Claude Code plugin, and ignores what you haven't installed.
 The message from `loupe start` suggests `brew services start loupe`; skip it,
 because that runs the Homebrew release.
 
