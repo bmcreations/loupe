@@ -84,7 +84,7 @@ jobs:
           VSIX="loupe-vscode-${VERSION}.vsix"
           npm pkg set --prefix editors/vscode version="$VERSION"
           node editors/vscode/test/run.mjs
-          (cd editors/vscode && npx --yes @vscode/vsce package --no-dependencies --out "../../$VSIX")
+          (cd editors/vscode && npx --yes @vscode/vsce@4.1.1 package --no-dependencies --out "../../$VSIX")
           shasum -a 256 "$VSIX" > "$VSIX.sha256"
           echo "VSIX=$VSIX" >> "$GITHUB_ENV"
           # Marketplace requires a numeric version. Keep suffixed tags on GitHub only.
@@ -104,7 +104,7 @@ jobs:
           VSCE_PAT: ${{ secrets.VSCE_PAT }}
         run: |
           if [[ -n "$VSCE_PAT" ]]; then
-            npx --yes @vscode/vsce publish --packagePath "$VSIX" --skip-duplicate
+            npx --yes @vscode/vsce@4.1.1 publish --packagePath "$VSIX" --skip-duplicate
           fi
 
       - name: Publish to Open VSX
@@ -114,5 +114,5 @@ jobs:
           OVSX_PAT: ${{ secrets.OVSX_PAT }}
         run: |
           if [[ -n "$OVSX_PAT" ]]; then
-            npx --yes ovsx publish --packagePath "$VSIX" --skip-duplicate
+            npx --yes ovsx@1.5.0 publish --packagePath "$VSIX" --skip-duplicate
           fi

@@ -1,6 +1,6 @@
 {
   "name": "loupe-vscode",
-  "displayName": "Loupe",
+  "displayName": "Loupe Device View",
   "description": "Shows the Android or iOS device your agent is using, beside your code.",
   "version": "0.0.0",
   "publisher": "bmcreations",
