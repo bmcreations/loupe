@@ -340,8 +340,8 @@ func TestPeerBootShutdownAndDestructiveGuards(t *testing.T) {
 	}
 	close(sim.holdBoot)
 	eventually(t, "background boot worker finished", func() bool {
-		_, running := owner.bgBoots.Load("sim:UDID-1")
-		return !running
+		_, _, boots := ownerMgr.follow.watch()
+		return len(boots) == 0
 	})
 	sim.holdBoot = nil
 	sim.bootEntered = nil

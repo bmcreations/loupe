@@ -54,9 +54,7 @@ var (
 	freezeSim = func(ctx context.Context, sim *ios.Simulator, idle time.Duration, still func() bool) {
 		_, _ = sim.FreezeIfIdle(ctx, idle, still)
 	}
-	stopSim = func(ctx context.Context, sim *ios.Simulator, idle time.Duration, still func() bool) {
-		_, _ = sim.StopIfIdle(ctx, idle, still)
-	}
+	stopSim = (*ios.Simulator).StopIfIdle
 )
 
 // simHoldStampEvery is how often a held simulator's use is stamped again:
@@ -208,5 +206,8 @@ func (m *Manager) stopIdleSimulator(ctx context.Context, sim *ios.Simulator, idl
 	}()
 	sctx, cancel := context.WithTimeout(ctx, deviceLifeTimeout)
 	defer cancel()
-	stopSim(sctx, sim, idle, func() bool { return m.simStillIdle(id, true) })
+	if stopped, _ := stopSim(sim, sctx, idle, func() bool { return m.simStillIdle(id, true) }); stopped {
+		// Stop already updated the simulator, so the next listing sees no change.
+		m.follow.notify()
+	}
 }

@@ -260,8 +260,8 @@ func splitKey(key string) (agent, session string) {
 func machineWide(id string) bool { return id != "synthetic" }
 
 type driver struct {
-	agent string
-	at    time.Time
+	agent     string
+	since, at time.Time
 }
 
 type waiter struct {
@@ -318,7 +318,8 @@ type refusalNote struct {
 // only while something streams, and an agent driving a device nobody is
 // watching is exactly the case this has to cover.
 type claimBook struct {
-	mu sync.Mutex
+	follow *followChanges
+	mu     sync.Mutex
 	// grants numbers the claims' gens. Guarded by mu.
 	grants   uint64
 	now      func() time.Time
@@ -415,7 +416,10 @@ func (b *claimBook) load(path string) error {
 		return err
 	}
 	for _, id := range f.HandsOff {
-		b.handsOff[id] = true
+		if !b.handsOff[id] {
+			b.handsOff[id] = true
+			b.follow.notify()
+		}
 	}
 	return nil
 }
@@ -468,6 +472,7 @@ func (b *claimBook) loadClaims(local, shared string) error {
 					// Only this server read the file beside its config.
 					via: b.self,
 				}
+				b.follow.notify()
 			}
 		}
 		return moved
@@ -521,6 +526,9 @@ func (b *claimBook) fold(f *claimFile, d claimData) {
 			}
 			c = &claim{session: sc.Session, since: sc.Since}
 			b.claims[sc.Target] = c
+			b.follow.notify()
+		} else if c.agent != sc.Agent {
+			b.follow.notify()
 		}
 		c.agent, c.link, c.saved, c.holdUntil, c.via = sc.Agent, sc.Link, sc.Seen, sc.HoldUntil, sc.Via
 		if sc.Seen.After(c.seen) {
@@ -531,6 +539,7 @@ func (b *claimBook) fold(f *claimFile, d claimData) {
 	for id := range b.claims {
 		if b.fileFor(id) == f && !inFile[id] {
 			delete(b.claims, id)
+			b.follow.notify()
 			b.freed[id] = "elsewhere"
 			if b.ended != nil {
 				b.ended(id)
@@ -707,6 +716,7 @@ func (b *claimBook) expire() bool {
 			continue
 		}
 		delete(b.claims, id)
+		b.follow.notify()
 		b.freed[id] = "lapse"
 		b.noteLapse(id, c.key())
 		b.trace(map[string]any{"action": "claimExpired", "target": id, "agent": c.agent, "session": c.session, "idleMs": now.Sub(c.seen).Milliseconds()})
@@ -932,6 +942,9 @@ func (b *claimBook) take(id, agent, session, link string) (got, holder *ClaimInf
 				holder = b.info(id, c)
 				return false
 			}
+			if c.agent != agent {
+				b.follow.notify()
+			}
 			changed := c.agent != agent || (link != "" && link != c.link) || c.via != b.self
 			c.agent, c.seen, c.via, c.gen = agent, now, b.self, b.nextGrant()
 			if link != "" {
@@ -943,6 +956,7 @@ func (b *claimBook) take(id, agent, session, link string) (got, holder *ClaimInf
 		}
 		c = &claim{agent: agent, session: session, link: link, since: now, seen: now, via: b.self, gen: b.nextGrant()}
 		b.claims[id] = c
+		b.follow.notify()
 		delete(b.lapsed, lapseKey{id, key})
 		// A caller whose wait ran out takes its place in line with it.
 		b.queues[id] = slices.DeleteFunc(b.queues[id], func(q *queued) bool { return q.key() == key && !q.gone.IsZero() })
@@ -979,6 +993,7 @@ func (b *claimBook) release(id, agent, session string, force bool) (holder *Clai
 			return false
 		}
 		delete(b.claims, id)
+		b.follow.notify()
 		if d, ok := b.driving[id]; ok && d.agent == cmpOr(c.agent, "agent") {
 			delete(b.driving, id)
 		}
@@ -1016,6 +1031,7 @@ func (b *claimBook) rollback(id string, got *ClaimInfo) (ended bool, err error) 
 			return false
 		}
 		delete(b.claims, id)
+		b.follow.notify()
 		if d, ok := b.driving[id]; ok && d.agent == cmpOr(c.agent, "agent") {
 			delete(b.driving, id)
 		}
@@ -1266,6 +1282,7 @@ func (b *claimBook) drop(id, reason string) {
 			return b.fileFor(id) != nil
 		}
 		delete(b.claims, id)
+		b.follow.notify()
 		delete(b.freed, id)
 		b.trace(map[string]any{"action": "release", "target": id, "agent": c.agent, "session": c.session, "reason": reason})
 		if b.ended != nil {
@@ -1428,7 +1445,14 @@ func (b *claimBook) acted(id, agent string) {
 		agent = "agent"
 	}
 	b.mu.Lock()
-	b.driving[id] = driver{agent: agent, at: b.now()}
+	now := b.now()
+	d := b.driving[id]
+	if d.agent != agent || now.Sub(d.at) >= drivingShown {
+		d.agent, d.since = agent, now
+		b.follow.notify()
+	}
+	d.at = now
+	b.driving[id] = d
 	delete(b.waiting, id)
 	b.mu.Unlock()
 }
@@ -1473,6 +1497,7 @@ func (b *claimBook) setHandsOff(id string, on bool) error {
 	} else {
 		delete(b.handsOff, id)
 	}
+	b.follow.notify()
 	b.trace(map[string]any{"action": "handsOff", "target": id, "on": on})
 	return b.save()
 }
@@ -1586,6 +1611,27 @@ func shareGone(w http.ResponseWriter, err error) bool {
 	return true
 }
 
+// pollFollow checks for changes with no local writer. A writer may be
+// waiting for a file lock; leave that check for the next tick so a
+// disconnected viewer can still cancel its wait.
+func (b *claimBook) pollFollow() {
+	if b == nil || !b.mu.TryLock() {
+		return
+	}
+	defer b.mu.Unlock()
+	b.view()
+	b.expireDrivers(b.now())
+}
+
+func (b *claimBook) expireDrivers(now time.Time) {
+	for id, d := range b.driving {
+		if now.Sub(d.at) >= drivingShown {
+			delete(b.driving, id)
+			b.follow.notify()
+		}
+	}
+}
+
 // decorate fills each row's claim, hands-off and driving fields.
 func (b *claimBook) decorate(rows []TargetInfo) {
 	if b == nil {
@@ -1595,6 +1641,7 @@ func (b *claimBook) decorate(rows []TargetInfo) {
 	defer b.mu.Unlock()
 	b.view()
 	now := b.now()
+	b.expireDrivers(now)
 	for i := range rows {
 		// A peer's claim, hands-off and driving are the owner's, which
 		// arbitrates them; this book has nothing under a namespaced id.
@@ -1606,8 +1653,8 @@ func (b *claimBook) decorate(rows []TargetInfo) {
 			rows[i].Claim = b.info(id, c)
 		}
 		rows[i].HandsOff = b.handsOff[id]
-		if d, ok := b.driving[id]; ok && now.Sub(d.at) < drivingShown {
-			rows[i].DrivenBy = d.agent
+		if d, ok := b.driving[id]; ok {
+			rows[i].DrivenBy, rows[i].drivenSince = d.agent, d.since
 		}
 		if w, ok := b.waiting[id]; ok && now.Sub(w.last) < waitingShown {
 			rows[i].Waiting = &WaitingInfo{Agent: w.agent, Session: w.session, Since: w.since}

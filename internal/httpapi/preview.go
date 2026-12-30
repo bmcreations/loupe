@@ -783,7 +783,9 @@ func (s *Server) previewPost(w http.ResponseWriter, r *http.Request) {
 	// A boot that a newer ticket cuts short can leave an engine running;
 	// that run's own engine scan stops it.
 	bctx, bcancel := context.WithTimeout(ctx, previewBootBound)
+	finishBoot := s.mgr.follow.boot(id, run.c, at)
 	err = st.Boot(bctx)
+	finishBoot()
 	bcancel()
 	run.took.Boot = time.Since(at).Milliseconds()
 	if err != nil {

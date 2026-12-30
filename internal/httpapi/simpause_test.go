@@ -229,10 +229,11 @@ func passActions(t *testing.T) (frozen, stopped func() []string, budget func() t
 			b = time.Until(dl)
 		}
 	}
-	stopSim = func(_ context.Context, sim *ios.Simulator, _ time.Duration, _ func() bool) {
+	stopSim = func(sim *ios.Simulator, _ context.Context, _ time.Duration, _ func() bool) (bool, error) {
 		mu.Lock()
 		defer mu.Unlock()
 		s = append(s, sim.ID())
+		return true, nil
 	}
 	t.Cleanup(func() { freezeSim, stopSim = oldF, oldS })
 	get := func(p *[]string) func() []string {
@@ -309,11 +310,12 @@ func TestSimulatorPassSharesOneFreezeBudget(t *testing.T) {
 		mu.Unlock()
 		time.Sleep(20 * time.Millisecond)
 	}
-	stopSim = func(ctx context.Context, _ *ios.Simulator, _ time.Duration, _ func() bool) {
+	stopSim = func(_ *ios.Simulator, ctx context.Context, _ time.Duration, _ func() bool) (bool, error) {
 		mu.Lock()
 		defer mu.Unlock()
 		stopAt = time.Now()
 		stopDeadline, _ = ctx.Deadline()
+		return true, nil
 	}
 	t.Cleanup(func() { freezeSim, stopSim = oldF, oldS })
 	m := NewManager(target.Options{})
@@ -361,10 +363,11 @@ func TestIdleSimulatorShutdownReservesTheTarget(t *testing.T) {
 		claimErr      error
 	}
 	oldS := stopSim
-	stopSim = func(_ context.Context, sim *ios.Simulator, _ time.Duration, _ func() bool) {
+	stopSim = func(sim *ios.Simulator, _ context.Context, _ time.Duration, _ func() bool) (bool, error) {
 		during.ran = true
 		during.stopping = b.isStopping(sim.ID())
 		_, _, during.claimErr = b.take(sim.ID(), "b", "sb", "")
+		return true, nil
 	}
 	t.Cleanup(func() { stopSim = oldS })
 	m := NewManager(target.Options{})
@@ -456,9 +459,10 @@ func TestSimulatorPassRechecksAfterAWait(t *testing.T) {
 	freezeSim = func(_ context.Context, sim *ios.Simulator, _ time.Duration, still func() bool) {
 		stills[sim.ID()] = still
 	}
-	stopSim = func(_ context.Context, sim *ios.Simulator, _ time.Duration, still func() bool) {
+	stopSim = func(sim *ios.Simulator, _ context.Context, _ time.Duration, still func() bool) (bool, error) {
 		stopSaw = still()
 		stills[sim.ID()] = still
+		return true, nil
 	}
 	t.Cleanup(func() { freezeSim, stopSim = oldF, oldS })
 

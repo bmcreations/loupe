@@ -135,6 +135,7 @@ func (b *claimBook) grantWaiters() bool {
 		now := b.now()
 		c := &claim{agent: q.agent, session: q.session, link: q.link, since: now, seen: now, via: b.self, gen: b.nextGrant()}
 		b.claims[id] = c
+		b.follow.notify()
 		delete(b.lapsed, lapseKey{id, c.key()})
 		b.queues[id] = slices.Delete(line, i, i+1)
 		if len(b.queues[id]) == 0 {

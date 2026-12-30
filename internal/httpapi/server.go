@@ -60,8 +60,6 @@ type Server struct {
 	// restores holds what claim-scoped settings were before a claim changed
 	// them, so the claim's end can put them back (settingsrestore.go).
 	restores settingsLedger
-	// bgBoots holds the ids of AVDs with a wait=0 boot running.
-	bgBoots sync.Map
 	// exts is the registry /api/ext/ passes through to (extension.go).
 	exts *extensionRegistry
 	// managed adds and removes the extensions loupe runs itself
@@ -225,6 +223,7 @@ func (s *Server) EnableWebTransport(wt *webtransport.Server) { s.wtServer = wt }
 func NewServer(mgr *Manager, web fs.FS, tracer *trace.Writer) *Server {
 	s := &Server{mgr: mgr, web: web, trace: tracer}
 	s.claims = newClaimBook(tracer.Record)
+	s.claims.follow = &mgr.follow
 	s.claims.ended = s.settleSettingsLater
 	s.txns = newTxnStore(tracer.Record)
 	s.pills = newPillCache()
