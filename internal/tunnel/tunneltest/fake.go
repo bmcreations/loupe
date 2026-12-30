@@ -11,9 +11,11 @@
 package tunneltest
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -57,6 +59,10 @@ type Behavior struct {
 	Grandchild bool
 	// ExitAfterReady exits 3 this long after the registered line.
 	ExitAfterReady time.Duration
+	// Latency holds every byte from the origin this long before the fake
+	// passes it on, as a real edge connection does. A fake stopped sooner
+	// loses what it holds.
+	Latency time.Duration
 }
 
 // Record is what one attempt saw.
@@ -230,7 +236,17 @@ func run(args []string) int {
 		logf("ERR", "forwarder: %v", err)
 		return 1
 	}
-	go http.Serve(ln, httputil.NewSingleHostReverseProxy(origin))
+	fwd := httputil.NewSingleHostReverseProxy(origin)
+	if b.Latency > 0 {
+		fwd.Transport = &http.Transport{DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			c, err := (&net.Dialer{}).DialContext(ctx, network, addr)
+			if err != nil {
+				return nil, err
+			}
+			return newLaggedConn(c, b.Latency), nil
+		}}
+	}
+	go http.Serve(ln, fwd)
 	if err := writeAtomic(filepath.Join(dir, forwardFile), []byte(ln.Addr().String())); err != nil {
 		logf("ERR", "forwarder: %v", err)
 		return 1
@@ -252,6 +268,53 @@ func run(args []string) int {
 	}
 	blockForever()
 	return 0
+}
+
+// laggedConn delivers what its connection reads lag after it arrived, without
+// slowing the rate.
+type laggedConn struct {
+	net.Conn
+	out *io.PipeReader
+}
+
+func newLaggedConn(c net.Conn, lag time.Duration) *laggedConn {
+	type chunk struct {
+		data []byte
+		err  error
+		due  time.Time
+	}
+	pr, pw := io.Pipe()
+	line := make(chan chunk, 4096)
+	go func() {
+		defer close(line)
+		for {
+			buf := make([]byte, 32<<10)
+			n, err := c.Read(buf)
+			line <- chunk{buf[:n], err, time.Now().Add(lag)}
+			if err != nil {
+				return
+			}
+		}
+	}()
+	go func() {
+		// After a failed write the reader is gone; the rest is drained so
+		// the goroutine above ends too.
+		for ch := range line {
+			time.Sleep(time.Until(ch.due))
+			_, _ = pw.Write(ch.data)
+			if ch.err != nil {
+				_ = pw.CloseWithError(ch.err)
+			}
+		}
+	}()
+	return &laggedConn{Conn: c, out: pr}
+}
+
+func (c *laggedConn) Read(p []byte) (int, error) { return c.out.Read(p) }
+
+func (c *laggedConn) Close() error {
+	_ = c.out.Close()
+	return c.Conn.Close()
 }
 
 func originArg(args []string) (*url.URL, error) {

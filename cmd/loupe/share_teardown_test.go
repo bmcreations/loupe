@@ -158,3 +158,39 @@ func TestShareTeardownBoundedBySlowServer(t *testing.T) {
 		})
 	}
 }
+
+// TestShareEndedOutlivesTunnelLatency: the listener's streams reach zero
+// while cloudflared still holds shareEnded, so teardown must not stop
+// cloudflared at that moment or the viewer sees a bare disconnect.
+func TestShareEndedOutlivesTunnelLatency(t *testing.T) {
+	s := startTestServer(t)
+	fake := newFake(t, tunneltest.Behavior{Latency: 100 * time.Millisecond})
+	ctx, interrupt := context.WithCancel(context.Background())
+	defer interrupt()
+	rs, err := startShare(ctx, shareOptions{
+		Server: s.URL, Token: testMaster, Label: "latency", PollEvery: 50 * time.Millisecond,
+		Tunnel: tunnel.Config{Binary: fake.Binary, HTTPClient: fake.Client(), Dir: t.TempDir()},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		interrupt()
+		<-rs.Done()
+	})
+	e := newEdge(fake, rs.Details.PublicURL)
+	rctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	ws := e.ws(t, rctx, "/ws?target=synthetic", map[string]string{"Authorization": "Bearer " + rs.Details.AgentToken})
+	readUntilFrame(t, rctx, ws)
+
+	began := time.Now()
+	interrupt()
+	ended, at := readUntilEnded(rctx, ws)
+	if ended != `{"reason":"shareEnded"}` {
+		t.Errorf("ended %q, want shareEnded", ended)
+	}
+	if took := at.Sub(began); took > 2*time.Second {
+		t.Errorf("stream closed %v after Ctrl-C, want within 2s", took)
+	}
+}
