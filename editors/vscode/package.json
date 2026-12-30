@@ -14,7 +14,17 @@
   "engines": { "vscode": "^1.90.0" },
   "categories": ["Other"],
   "main": "./extension.js",
+  "activationEvents": ["onStartupFinished"],
+  "extensionKind": ["ui"],
   "contributes": {
+    "commands": [
+      { "command": "loupe.copyFlag", "title": "Copy flag for agent", "category": "Loupe", "icon": "$(copy)" }
+    ],
+    "menus": {
+      "view/title": [
+        { "command": "loupe.copyFlag", "when": "view == loupe.device || view == loupe.deviceSidebar", "group": "navigation" }
+      ]
+    },
     "viewsContainers": {
       "secondarySidebar": [
         { "id": "loupe", "title": "Loupe", "icon": "$(device-mobile)" }
@@ -25,7 +35,7 @@
     },
     "views": {
       "loupe": [
-        { "type": "webview", "id": "loupe.device", "name": "Device" }
+        { "type": "webview", "id": "loupe.device", "name": "Device", "when": "!loupe.legacyHost" }
       ],
       "loupeSidebar": [
         { "type": "webview", "id": "loupe.deviceSidebar", "name": "Device", "when": "loupe.legacyHost" }
@@ -35,21 +45,22 @@
       "title": "Loupe",
       "properties": {
         "loupe.url": {
+          "scope": "machine",
           "type": "string",
           "default": "",
           "description": "The loupe server's address. Empty tries https://localhost:18456, then http://127.0.0.1:18456."
         },
         "loupe.tokenFile": {
+          "scope": "machine",
           "type": "string",
           "default": "~/Library/Caches/loupe/token",
           "description": "The file holding the loupe server's token."
         },
         "loupe.follow": {
           "type": "string",
-          "enum": ["active"],
-          "enumDescriptions": ["Follow the device an agent most recently claimed, drove or booted."],
+          "pattern": "^(active|session:\\S+)$",
           "default": "active",
-          "description": "Which device the view shows."
+          "description": "Use active to follow the most recent agent activity or session:<id> to follow one session."
         }
       }
     }
