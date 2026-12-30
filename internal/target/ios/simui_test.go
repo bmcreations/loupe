@@ -376,6 +376,12 @@ func TestAXStartupCancel(t *testing.T) {
 func TestAXStartupFallback(t *testing.T) {
 	for _, reason := range []string{"error", "timeout"} {
 		t.Run(reason, func(t *testing.T) {
+			// An error lets the read through at once, no answer only past the
+			// limit.
+			setAXStartup(t, time.Minute, time.Hour)
+			if reason == "timeout" {
+				setAXStartup(t, 200*time.Millisecond, 0)
+			}
 			s, _, log := inspectingSim(t)
 			checks := 0
 			simctl = func(ctx context.Context, _ ...string) ([]byte, error) {
@@ -421,5 +427,66 @@ func TestAXStartupConcurrent(t *testing.T) {
 	}
 	if checks.Load() != 2 || uiRequests(t, log) != 4 {
 		t.Fatalf("%d checks, commands %v", checks.Load(), commands(t, log))
+	}
+}
+
+func setAXStartup(t *testing.T, wait, limit time.Duration) {
+	t.Helper()
+	oldWait, oldLimit := axStartupWait, axStartupLimit
+	axStartupWait, axStartupLimit = wait, limit
+	t.Cleanup(func() { axStartupWait, axStartupLimit = oldWait, oldLimit })
+}
+
+func TestAXStartupStillStarting(t *testing.T) {
+	setAXStartup(t, 200*time.Millisecond, time.Hour)
+	shortFrontWait(t, time.Millisecond, time.Millisecond)
+	s, _, log := inspectingSim(t)
+	state := "0"
+	simctl = func(context.Context, ...string) ([]byte, error) { return []byte(startup + " " + state), nil }
+	for range 2 {
+		if _, err := s.Inspect(t.Context()); !errors.Is(err, errAXNoFrontmost) || uiRequests(t, log) != 0 {
+			t.Fatalf("got %v, commands %v", err, commands(t, log))
+		}
+	}
+	state = "101"
+	if _, err := s.Inspect(t.Context()); err != nil || uiRequests(t, log) != 1 {
+		t.Fatalf("once up: %v, commands %v", err, commands(t, log))
+	}
+}
+
+// A Mac too busy to answer the check is likely still booting the simulator.
+func TestAXStartupNoAnswer(t *testing.T) {
+	setAXStartup(t, 200*time.Millisecond, time.Hour)
+	shortFrontWait(t, time.Millisecond, time.Millisecond)
+	s, _, log := inspectingSim(t)
+	simctl = func(ctx context.Context, _ ...string) ([]byte, error) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	if _, err := s.Inspect(t.Context()); !errors.Is(err, errAXNoFrontmost) || uiRequests(t, log) != 0 {
+		t.Fatalf("got %v, commands %v", err, commands(t, log))
+	}
+}
+
+// A runtime that never sets the flag still gets its tree.
+func TestAXStartupLimit(t *testing.T) {
+	setAXStartup(t, 200*time.Millisecond, 0)
+	s, _, log := inspectingSim(t)
+	checks := 0
+	simctl = func(context.Context, ...string) ([]byte, error) {
+		checks++
+		return []byte(startup + " 0"), nil
+	}
+	first := 0
+	for range 2 {
+		if _, err := s.Inspect(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if first == 0 {
+			first = checks
+		}
+	}
+	if first == 0 || checks != first || uiRequests(t, log) != 2 {
+		t.Fatalf("%d then %d checks, commands %v", first, checks, commands(t, log))
 	}
 }

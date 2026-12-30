@@ -54,10 +54,13 @@ type simInput struct {
 	procEpoch uint64
 
 	// axLock serializes the first accessibility reads without holding mu
-	// across the wait for SpringBoard.
+	// across the wait for SpringBoard. axRoot and axEpoch name the boot that
+	// axReady and axSince, the time of its first read, are about.
 	axLock  chan struct{}
 	axRoot  int
 	axEpoch uint64
+	axReady bool
+	axSince time.Time
 
 	// viaHub is set once simcap has opened CoreDevice's HID capabilities,
 	// the path Device Hub itself uses. Input sent that way reaches the

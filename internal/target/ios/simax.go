@@ -21,9 +21,15 @@ var errAXNoFrame = errors.New("accessibility root has no frame")
 // off without a test here failing.
 var errAXNoFrontmost = target.ErrNoFrontmostApp
 
-// On iOS 27.2 SpringBoard can take another four seconds after bootstatus.
-// Leave four of the API's ten seconds for the dump on runtimes without the flag.
-const axStartupWait = 6 * time.Second
+// axStartupWait is how long one call waits for SpringBoard: iOS 27.2 can take
+// another four seconds after bootstatus, and four of the API's ten seconds
+// are left for the dump. axStartupLimit is how long after a boot's first call
+// one still refuses while SpringBoard is not known to be up, so a runtime that
+// never sets the flag gets its tree. Variables so tests shorten them.
+var (
+	axStartupWait  = 6 * time.Second
+	axStartupLimit = 30 * time.Second
+)
 
 // CoreSimulatorBridge caches the system app on the first accessibility
 // request. Before SpringBoard registers it caches pid 0 for the whole boot.
@@ -37,17 +43,26 @@ func (in *simInput) waitForAX(ctx context.Context) error {
 	if ctx.Err() != nil {
 		return errAXNoFrontmost
 	}
+	wait, cancel := context.WithTimeout(ctx, axStartupWait)
+	defer cancel()
 	// An outside reboot can fit between listings. Check the old launchd_sim
 	// is still alive without listing processes again on every hit test.
 	epoch := in.epoch.Load()
-	if in.axEpoch == epoch && in.axRoot != 0 && pidAlive(in.axRoot) {
+	if in.axEpoch != epoch || in.axRoot == 0 || !pidAlive(in.axRoot) {
+		in.axRoot, in.axEpoch = liveRoot(wait, in.udid), epoch
+		in.axReady, in.axSince = false, time.Now()
+	}
+	if in.axReady {
 		return nil
 	}
-	wait, cancel := context.WithTimeout(ctx, axStartupWait)
-	defer cancel()
-	root := liveRoot(wait, in.udid)
+	starting := true
 	for {
 		ready, err := notifyActive(wait, in.udid, "com.apple.springboard.finishedstartup")
+		// A check that ran out of time leaves the last answer standing. One
+		// that failed says nothing, and the read goes ahead.
+		if err == nil || wait.Err() == nil {
+			starting = err == nil && !ready
+		}
 		if err != nil || ready || sleepCtx(wait, 100*time.Millisecond) != nil {
 			break
 		}
@@ -55,10 +70,15 @@ func (in *simInput) waitForAX(ctx context.Context) error {
 	if ctx.Err() != nil {
 		return errAXNoFrontmost
 	}
-	if epoch != in.epoch.Load() || root != 0 && !pidAlive(root) {
+	if epoch != in.epoch.Load() || in.axRoot != 0 && !pidAlive(in.axRoot) {
 		return fmt.Errorf("%s shut down while waiting for SpringBoard", in.udid)
 	}
-	in.axRoot, in.axEpoch = root, epoch
+	// Without a root there is no telling this boot from the last, so the
+	// limit would start over on every call.
+	if starting && in.axRoot != 0 && time.Since(in.axSince) < axStartupLimit {
+		return errAXNoFrontmost
+	}
+	in.axReady = true
 	return nil
 }
 
