@@ -184,16 +184,18 @@ export function endedFromClose(info) {
 // canCreate puts New device… first, for a server that has the android CLI.
 // Without it Try again leads; with it there is none, since the targets poll
 // leaves this state on its own once a device appears.
-export function noDevicesState({ canCreate = false } = {}) {
+// help replaces the sentence on how to add a device; the embedded view has its
+// own (embed.js).
+export function noDevicesState({ canCreate = false, help: body = '' } = {}) {
   const help = { id: 'connectHelp', label: 'How to connect a phone' };
   return {
     key: 'noDevices',
     trace: 'No targets',
     icon: 'add',
     title: 'No devices yet',
-    body: canCreate
+    body: body || (canCreate
       ? 'Plug in an Android phone with USB debugging on, start an emulator, or create one here.'
-      : 'Plug in an Android phone with USB debugging on, or start an emulator.',
+      : 'Plug in an Android phone with USB debugging on, or start an emulator.'),
     detail: '',
     actions: canCreate
       ? [{ id: 'newDevice', label: 'New device…', primary: true }, help]

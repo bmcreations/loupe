@@ -382,6 +382,8 @@ export function pinchSpacing(start, d0, d1) {
 //   tab -- the tab inspect opens on: 'tree' or 'tapped' (the default).
 //   postInput(body) -- sends one /api/input as this viewer. Tap it uses it.
 //   writeClipboard(text) -- defaults to navigator.clipboard.writeText.
+//   openSource(node) -- optional; opens the node's source line in the editor
+//     this page is embedded in. Without it the source is plain text.
 //   onToggle(on) -- called after inspect turns on or off, so app.js can
 //     refit the device into the space the sheet leaves.
 //   toast -- shown on a failed fetch (no Inspector on this target, or the
@@ -699,7 +701,18 @@ export function mount(layer, deps) {
       const [k, ...rest] = line.split(': ');
       dt.textContent = k;
       const dd = document.createElement('dd');
-      dd.textContent = rest.join(': ');
+      const value = rest.join(': ');
+      if (k === 'source' && deps.openSource) {
+        const open = document.createElement('button');
+        open.type = 'button';
+        open.className = 'inspectSource';
+        open.title = 'Open in the editor';
+        open.textContent = value;
+        open.addEventListener('click', () => deps.openSource(node));
+        dd.appendChild(open);
+      } else {
+        dd.textContent = value;
+      }
       dl.appendChild(dt);
       dl.appendChild(dd);
     }

@@ -160,6 +160,7 @@ function errorOf(j, res) {
 //     keyboard would cover the picture the person is about to box, so the page
 //     says no on a coarse pointer.
 //   onToggle(on) -- optional.
+//   onFlagRaised(id, target) -- optional; a flag was filed on target.
 //   toast -- the shared #toast element.
 //   report(obj) -- client telemetry.
 //   storage -- optional; localStorage, where the last Send-to choice is kept.
@@ -371,11 +372,12 @@ export function mount(layer, deps) {
     const watch = watchBox.checked;
     const body = requestBody({ note: note.value, region, watch, to: opt && opt.to });
     const mine = gen;
+    const target = deps.targetId() || '';
     sending = true;
     setError('');
     paint();
     try {
-      const res = await deps.fetch(`/api/flags?target=${encodeURIComponent(deps.targetId() || '')}`, {
+      const res = await deps.fetch(`/api/flags?target=${encodeURIComponent(target)}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...(deps.headers ? deps.headers() : {}) },
         body: JSON.stringify(body),
@@ -397,6 +399,8 @@ export function mount(layer, deps) {
         throw new Error(errorOf(j, res));
       }
       const flag = await res.json();
+      // Before the check below: a flag filed as the sheet closed is still filed.
+      if (deps.onFlagRaised && flag && flag.id != null) deps.onFlagRaised(flag.id, target);
       if (mine !== gen) return;
       report({ event: 'flag-sent', watch, region: !!region, note: !!body.note, to: opt ? (opt.to ? opt.key.slice(0, 1) : AUTO) : '' });
       if (opt && opt.to) remember(opt.key);

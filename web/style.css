@@ -85,6 +85,7 @@
   --device-screen: #000;
   /* The agent pill is dark in both themes, like the device it sits on. */
   --agent-pill-bg: #24231f;
+  --agent-pill-tint: #0a84ff;
   --agent-pill-edge: #33312b;
   --agent-pill-text: #f2f0eb;
   --agent-pill-amber: #ff9f0a;
@@ -133,6 +134,10 @@
   --platform-ios: #3a7bf0;
   --platform-other: #6e7781;
   --label-on-platform: #ffffff;
+  /* The embedded view's --tint, --label-on-tint and button edge. */
+  --embed-tint: #0062c4;
+  --embed-on-tint: #ffffff;
+  --embed-edge: #807c73;
 }
 :root[data-theme="light"] { color-scheme: light; }
 @media (prefers-color-scheme: dark) {
@@ -161,6 +166,9 @@
     --platform-ios: #3a7bf0;
     --platform-other: #6e7781;
     --label-on-platform: #ffffff;
+    --embed-tint: #5eaeff;
+    --embed-on-tint: #1b1a18;
+    --embed-edge: #827e74;
   }
 }
 :root[data-theme="dark"] {
@@ -188,6 +196,9 @@
   --platform-ios: #3a7bf0;
   --platform-other: #6e7781;
   --label-on-platform: #ffffff;
+  --embed-tint: #5eaeff;
+  --embed-on-tint: #1b1a18;
+  --embed-edge: #827e74;
   color-scheme: dark;
 }
 
@@ -1199,6 +1210,17 @@ html.inspecting #cornerMore { display: none; }
 }
 .inspectFacts dt { color: var(--label-secondary); }
 .inspectFacts dd { margin: 0; color: var(--label-primary); word-break: break-word; }
+.inspectSource {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--tint);
+  font: inherit;
+  text-align: left;
+  text-decoration: underline;
+  word-break: break-word;
+  cursor: pointer;
+}
 
 /* App card (Tools sheet, client Task 9). */
 /* A header (tile, name, package) over a few plain rows, with the long
@@ -1963,6 +1985,10 @@ html.multi .pane .overlay .card { max-width: 100%; }
   .pickerSwipe > .pickerRow { transition: none; }
 }
 .pickerActions { position: absolute; top: 0; right: 0; bottom: 0; display: flex; }
+/* Under a closed row the actions still show as slivers of colour along the
+   card's rounded corners, so they are clear until the row moves, and stay for
+   the .25s it takes to slide shut. */
+.pickerRow:not([style*="translateX"]) ~ .pickerActions { opacity: 0; transition: opacity 0s .25s; }
 .pickerAction {
   border: none;
   padding: 0 16px;
@@ -2818,11 +2844,121 @@ html.hand-right .toast[data-corner="more"] {
 html.peek body { grid-template-rows: 1fr; }
 html.peek #topbar { display: none; }
 
+/* Embedded view (embed.js): a panel inside an editor. A slim strip takes the
+   top bar's place and height, so what hangs below the bar still clears it. The
+   strip sits over the connecting and can't-stream screens, which would
+   otherwise hide Resume and the way to another device. */
+html.embed { --bar-h: 36px; --corner-btn: 46px; }
+/* The page's blue is under 4.5:1 as text on the light paper and on dark
+   buttons, and under white. The embedded view uses one per theme that is not.
+   :root is there to outrank the token blocks. */
+html.embed:root { --tint: var(--embed-tint); --label-on-tint: var(--embed-on-tint); }
+html.embed .pickerTile--add,
+html.embed .pickerAction--release { color: var(--label-on-tint); }
+/* The agent pill is dark in both themes, so it keeps the page's blue. */
+html.embed .agentPill { --tint: var(--agent-pill-tint); }
+/* The column is held to the panel, or a long device name would widen the page. */
+html.embed body { grid-template-rows: auto minmax(0, 1fr); grid-template-columns: minmax(0, 1fr); }
+html.embed #stage { grid-row: 2; padding: 8px; }
+.embedBar {
+  grid-row: 1;
+  position: relative;
+  z-index: 20; /* .overlay is 19 and later in the page */
+  height: var(--bar-h);
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 0 6px;
+  background: var(--background-primary);
+  border-bottom: 1px solid var(--separator);
+  font-size: var(--text-footnote); line-height: var(--leading-footnote); letter-spacing: var(--tracking-footnote);
+}
+.embedBar[hidden],
+.embedPaused[hidden] { display: none; }
+.embedBar button {
+  min-height: 26px;
+  padding: 0 8px;
+  border: 1px solid var(--embed-edge);
+  border-radius: 6px;
+  background: transparent;
+}
+.embedBar button:focus-visible { outline: 2px solid var(--tint); outline-offset: -2px; }
+.embedPick {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  font-weight: 600;
+}
+.embedName {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.embedPick .chevron {
+  width: 14px; height: 14px;
+  flex: none;
+  fill: none;
+  stroke: var(--label-secondary);
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.embedPaused {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--label-secondary);
+  white-space: pre;
+}
+.embedBar .embedResume { color: var(--tint); font-weight: 600; }
+/* Little room: the strip says Paused, and the name takes what is left. */
+@media (max-width: 299px) {
+  .embedPausedWhat { display: none; }
+  .embedPausedText { text-transform: capitalize; }
+  .embedBar { gap: 4px; padding: 0 4px; }
+  .embedBar button { padding: 0 5px; }
+  .embedPick { gap: 2px; }
+  .embedPaused { gap: 4px; }
+}
+/* The nav row and the overflow corner share the bottom edge. At full size they
+   meet under 286px, or 340px with the fold button, so the buttons shrink to fit
+   both at 240px. --corner-w stays a px literal (see :root). */
+@media (max-width: 299px) {
+  html.embed { --corner-btn: 34px; --corner-btn-gap: 4px; --corner-h: 34px; --corner-w: 110px; }
+}
+@media (max-width: 359px) {
+  /* Room for the agent's name beside Take over: the glow still says it drives. */
+  html.embed .agentPill { max-width: calc(100% - 8px); padding: 4px 10px; gap: 6px; font-size: var(--text-footnote); line-height: var(--leading-footnote); letter-spacing: var(--tracking-footnote); }
+  html.embed .agentPill:has(.agentPillTakeOver:not([hidden])) { padding-right: 4px; }
+  html.embed .agentPill:has(.agentPillTakeOver:not([hidden])) .agentPillMark { display: none; }
+  html.embed .agentPillTakeOver { padding: 5px 8px; }
+}
+@media (max-width: 339px) {
+  html.embed.has-fold { --corner-btn: 34px; --corner-btn-gap: 4px; --corner-h: 34px; --corner-w: 148px; }
+  html.embed #cornerNav .foldMenu { left: 0; right: auto; }
+  html.embed.hand-right #cornerNav .foldMenu { left: auto; right: 0; }
+}
+html.embed .cornerBtn { width: var(--corner-btn); height: var(--corner-btn); }
+html.embed #cornerNav { grid-template-columns: repeat(3, var(--corner-btn)); grid-template-rows: var(--corner-btn); }
+html.embed.has-fold #cornerNav { grid-template-columns: repeat(4, var(--corner-btn)); }
+html.embed #cornerMore { height: var(--corner-btn); }
+/* A long device list scrolls inside the overlay rather than off both ends. */
+html.embed .overlay { padding: 16px; overflow-y: auto; }
+html.embed .overlay .ovButton { overflow-wrap: anywhere; border: 1px solid var(--embed-edge); }
+html.embed .overlay .ovButton--primary { border-color: transparent; }
+
 html.immersive body { grid-template-rows: 1fr; }
 html.immersive #topbar,
 html.immersive #cornerNav,
 html.immersive #cornerMore { display: none; }
 html.immersive #stage { padding: 0; }
+html.embed.immersive body { grid-template-rows: minmax(0, 1fr); }
+html.embed.immersive #stage { grid-row: 1; padding: 0; }
+html.embed.immersive .embedBar { display: none; }
 
 /* A grabber at the top edge, over the video. It is a real button so it takes
    the pointer and the device never sees a hold on it; touch-action and the
