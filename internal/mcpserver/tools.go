@@ -36,6 +36,7 @@ type toolRoute struct {
 // own schema is a oneOf over all of them.
 var toolRoutes = []toolRoute{
 	{"targets", http.MethodGet, "/api/targets"},
+	{"view", http.MethodPost, "/api/pairings"},
 	{"ui", http.MethodGet, "/api/ui"},
 	{"screenshot", http.MethodGet, "/api/screenshot"},
 	{"point", http.MethodPost, "/api/input"},
@@ -329,9 +330,17 @@ func addTools(s *mcp.Server, c *Client) {
 	}
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "targets",
-		Description: targetsDesc,
+		Description: targetsDesc + bareViewHint,
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, any, error) {
-		return jsonResult(c.getJSON(ctx, "/api/targets", nil))
+		body, err := c.getJSON(ctx, "/api/targets", nil)
+		return c.withViewURL("", body, err)
+	})
+
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "view",
+		Description: "Open viewUrl in the host browser panel (T3: preview_open). This one-use sign-in link is good for two minutes from issue. Do not share it. No claim.",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in viewIn) (*mcp.CallToolResult, any, error) {
+		return jsonResult(c.view(ctx, in))
 	})
 
 	mcp.AddTool(s, &mcp.Tool{
@@ -636,15 +645,16 @@ func addTools(s *mcp.Server, c *Client) {
 
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "boot",
-		Description: "Boot an AVD or iOS simulator (immediate if up or wait=0; poll boot_status on timeout, then boot again before driving). Honors emulatorSlim/simulatorSlim. Holds claim while booting.",
+		Description: "Boot an AVD or iOS simulator (immediate if up or wait=0; poll boot_status on timeout, then boot again before driving). Honors emulatorSlim/simulatorSlim. Holds claim while booting." + bareViewHint,
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in bootIn) (*mcp.CallToolResult, any, error) {
 		q := url.Values{"target": {in.Target}}
 		if in.Wait != "" {
 			q.Set("wait", in.Wait)
 		}
-		return jsonResult(c.drive(ctx, in.Target, func() (json.RawMessage, error) {
+		body, err := c.drive(ctx, in.Target, func() (json.RawMessage, error) {
 			return c.postJSON(ctx, "/api/devices/boot", q, nil)
-		}))
+		})
+		return c.withViewURL(in.Target, body, err)
 	})
 
 	mcp.AddTool(s, &mcp.Tool{
@@ -666,7 +676,7 @@ func addTools(s *mcp.Server, c *Client) {
 
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "claim",
-		Description: "Claim or renew a target (driving tools auto-claim). Pass wait to queue behind another agent.",
+		Description: "Claim or renew a target (driving tools auto-claim). Pass wait to queue behind another agent." + bareViewHint,
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in claimIn) (*mcp.CallToolResult, any, error) {
 		var wait time.Duration
 		if in.Wait != "" {
@@ -676,7 +686,8 @@ func addTools(s *mcp.Server, c *Client) {
 			}
 			wait = d
 		}
-		return jsonResult(c.takeClaim(ctx, in.Target, wait, true))
+		body, err := c.takeClaim(ctx, in.Target, wait, true)
+		return c.withViewURL(in.Target, body, err)
 	})
 
 	mcp.AddTool(s, &mcp.Tool{

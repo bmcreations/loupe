@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"syscall"
@@ -41,9 +42,10 @@ type setup struct {
 	token func() (string, error)
 	// look is exec.LookPath, run runs a command on this terminal, and output
 	// runs one quietly and answers its stdout.
-	look   func(string) (string, error)
-	run    func(argv ...string) error
-	output func(argv ...string) ([]byte, error)
+	look      func(string) (string, error)
+	installed func(string) bool
+	run       func(argv ...string) error
+	output    func(argv ...string) ([]byte, error)
 
 	poll        time.Duration // between looks at the server
 	startWait   time.Duration // for a started service to answer
@@ -87,6 +89,17 @@ func runSetup(args []string) int {
 		port:  servicePort,
 		token: func() (string, error) { return mcpToken(*token) },
 		look:  exec.LookPath,
+		installed: func(name string) bool {
+			if runtime.GOOS != "darwin" {
+				return false
+			}
+			for _, dir := range []string{"/Applications", filepath.Join(os.Getenv("HOME"), "Applications")} {
+				if _, err := os.Stat(filepath.Join(dir, name+".app")); err == nil {
+					return true
+				}
+			}
+			return false
+		},
 		run: func(argv ...string) error {
 			cmd := exec.Command(argv[0], argv[1:]...)
 			cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
@@ -121,8 +134,7 @@ func (s *setup) all() int {
 	}
 	android := s.android()
 	ios := s.ios()
-	s.claude()
-	s.row("·", "Other agents", "register `loupe mcp` as an MCP server")
+	s.hosts()
 	fmt.Fprintf(s.out, "\nTo use loupe from a phone, see %s\n", setupDocs)
 	if s.ask {
 		s.browser()
@@ -152,7 +164,11 @@ func (s *setup) offer(question string, yes bool, cmds ...[]string) bool {
 				label = "Fix: "
 			}
 		}
-		s.note("%s %s", label, strings.Join(argv, " "))
+		line := strings.Join(argv, " ")
+		if argv[0] == "code" && len(argv) == 3 && argv[1] == "--add-mcp" {
+			line = "code --add-mcp '" + argv[2] + "'"
+		}
+		s.note("%s %s", label, line)
 	}
 	if !s.confirm(question, yes) {
 		return false
@@ -468,6 +484,52 @@ func claudePluginState(raw []byte) (installed, enabled bool, err error) {
 		}
 	}
 	return installed, enabled, nil
+}
+
+func (s *setup) hosts() {
+	fmt.Fprintln(s.out, "\nHosts")
+	s.claude()
+	found := func(cli, app string) bool {
+		if cli != "" {
+			if _, err := s.look(cli); err == nil {
+				return true
+			}
+		}
+		return s.installed != nil && s.installed(app)
+	}
+	if _, err := s.look("codex"); err == nil {
+		if _, err := s.output("codex", "mcp", "get", "loupe"); err == nil {
+			s.row("✓", "Codex", "loupe is registered")
+		} else {
+			s.row("·", "Codex", "register loupe")
+			s.offer("Connect Codex?", false, []string{"codex", "mcp", "add", "loupe", "--", "loupe", "mcp"})
+		}
+	} else if found("", "Codex") {
+		s.row("·", "Codex", "config.toml")
+		s.note("[mcp_servers.loupe]")
+		s.note(`command = "loupe"`)
+		s.note(`args = ["mcp"]`)
+	}
+	if _, err := s.look("code"); err == nil {
+		s.row("·", "VS Code", "register loupe")
+		s.offer("Connect VS Code?", false, []string{"code", "--add-mcp", `{"name":"loupe","command":"loupe","args":["mcp"]}`})
+	} else if found("", "Visual Studio Code") {
+		s.row("·", "VS Code", `mcp.json: {"servers":{"loupe":{"type":"stdio","command":"loupe","args":["mcp"]}}}`)
+	}
+	if found("t3", "T3 Code") || found("", "T3 Code (Beta)") {
+		s.row("·", "T3 Code", "use the loupe Claude Code plugin or run `codex mcp add loupe -- loupe mcp` for Codex")
+	}
+	for _, h := range []struct{ name, cli, app string }{
+		{"Claude Desktop", "", "Claude"},
+		{"Cursor", "cursor", "Cursor"},
+		{"Windsurf", "windsurf", "Windsurf"},
+		{"Antigravity", "antigravity", "Antigravity"},
+	} {
+		if found(h.cli, h.app) {
+			s.row("·", h.name, `{"mcpServers":{"loupe":{"command":"loupe","args":["mcp"]}}}`)
+		}
+	}
+	s.row("·", "Other agents", "register `loupe mcp` as an MCP server")
 }
 
 func (s *setup) claude() {

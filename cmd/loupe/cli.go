@@ -6,17 +6,21 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"os/signal"
+	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"syscall"
 	"text/tabwriter"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/bmcreations/loupe/internal/autostart"
 	"github.com/bmcreations/loupe/internal/mcpserver"
-	"time"
 )
 
 // cliCommand is one `loupe <name>` command. Each is an MCP tool from
@@ -34,6 +38,7 @@ type cliCommand struct {
 
 var cliCommands = []cliCommand{
 	{"targets", "targets", nil},
+	{"view", "view", nil},
 	{"ui", "ui", []string{"target"}},
 	{"screenshot", "screenshot", []string{"target"}},
 	{"point", "point", []string{"target", "x", "y"}},
@@ -124,17 +129,14 @@ func resolveCLICommand(args []string) (cliCommand, []string, bool) {
 // checks it.
 type cliGlobals struct {
 	server, token, agent, session, out string
-	help                               bool
+	help, open                         bool
 }
 
 func defaultCLIGlobals() cliGlobals {
 	g := cliGlobals{
-		server:  os.Getenv("LOUPE_URL"),
+		server:  mcpURL(),
 		agent:   os.Getenv("LOUPE_AGENT"),
 		session: os.Getenv("LOUPE_SESSION"),
-	}
-	if g.server == "" {
-		g.server = "https://localhost:18456"
 	}
 	if g.agent == "" {
 		g.agent = "cli"
@@ -147,11 +149,15 @@ func defaultCLIGlobals() cliGlobals {
 // It never releases a claim it took: the claim is a lease the next command
 // renews, and `loupe release` or ten idle minutes end it.
 func runCLI(cmd cliCommand, argv []string) int {
+	return runWithStarters(cmd, argv, nil)
+}
+
+func runWithStarters(cmd cliCommand, argv []string, starters []autostart.Starter) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	g := defaultCLIGlobals()
-	tool, cs, closeFn, err := cliSession(ctx, cmd, &g, argv)
+	tool, cs, closeFn, err := cliSession(ctx, cmd, &g, argv, starters)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "loupe %s: %v\n", cmd.name, err)
 		return 2
@@ -176,6 +182,35 @@ func runCLI(cmd cliCommand, argv []string) int {
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "loupe %s: %v\n", cmd.name, err)
 		return 1
+	}
+	if cmd.tool == "view" && !res.IsError {
+		var link struct {
+			URL string `json:"viewUrl"`
+		}
+		if len(res.Content) > 0 {
+			if t, ok := res.Content[0].(*mcp.TextContent); ok {
+				_ = json.Unmarshal([]byte(t.Text), &link)
+			}
+		}
+		if link.URL == "" {
+			fmt.Fprintln(os.Stderr, "loupe view: missing viewer link")
+			return 1
+		}
+		if !g.open {
+			fmt.Println(link.URL)
+			return 0
+		}
+		opener := "xdg-open"
+		if runtime.GOOS == "darwin" {
+			opener = "open"
+		}
+		browser := exec.CommandContext(ctx, opener, link.URL)
+		browser.Env = slices.DeleteFunc(os.Environ(), func(v string) bool { return strings.HasPrefix(v, "LOUPE_TOKEN=") })
+		if err := browser.Run(); err != nil {
+			fmt.Fprintln(os.Stderr, "loupe view: could not open the browser")
+			return 1
+		}
+		return 0
 	}
 	code := writeResult(res, g.out)
 	if code == 0 && cmd.tool == "call_extension" && extensionCallFailed(res) {
@@ -206,13 +241,17 @@ func extensionCallFailed(res *mcp.CallToolResult) bool {
 // cliSession connects an in-process MCP client to the tools. The globals
 // are read first, since the client needs -server and -token before it can
 // list the tools whose schemas parse the rest.
-func cliSession(ctx context.Context, cmd cliCommand, g *cliGlobals, argv []string) (*mcp.Tool, *mcp.ClientSession, func(), error) {
+func cliSession(ctx context.Context, cmd cliCommand, g *cliGlobals, argv []string, starters []autostart.Starter) (*mcp.Tool, *mcp.ClientSession, func(), error) {
 	preparseGlobals(argv, g)
-	tok, err := mcpToken(g.token)
-	if err != nil && !g.help {
-		return nil, nil, nil, err
+	addr, tok := g.server, ""
+	if !g.help {
+		var err error
+		addr, tok, err = clientEndpoint(ctx, addr, g.token, starters)
+		if err != nil {
+			return nil, nil, nil, err
+		}
 	}
-	c, err := mcpserver.NewClient(g.server, tok, g.agent)
+	c, err := mcpserver.NewClient(addr, tok, g.agent)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -327,6 +366,17 @@ func parseCLIArgs(cmd cliCommand, tool *mcp.Tool, argv []string, g *cliGlobals) 
 		if g.ptr(name) != nil {
 			if !hasVal {
 				i++
+			}
+			continue
+		}
+		if cmd.tool == "view" && name == "open" {
+			g.open = true
+			if hasVal {
+				v, err := strconv.ParseBool(val)
+				if err != nil {
+					return nil, fmt.Errorf("-open needs true or false")
+				}
+				g.open = v
 			}
 			continue
 		}
@@ -592,6 +642,9 @@ func printCommandHelp(w io.Writer, cmd cliCommand, tool *mcp.Tool) {
 		}
 		tw.Flush()
 	}
+	if cmd.tool == "view" {
+		fmt.Fprintln(w, "  -open    open the link in your browser instead of printing it")
+	}
 	fmt.Fprint(w, cliGlobalsHelp)
 }
 
@@ -613,6 +666,7 @@ and lets agents and scripts drive them.
 usage:
   loupe [flags]              run the server (loupe -h lists its flags)
   loupe <command> [args]     drive a running server
+  loupe start                start the local server if needed
   loupe setup                check the install and offer to fix what is missing
   loupe mcp                  the same commands as an MCP server on stdio
   loupe pair | sessions      pair a device, list and revoke sessions

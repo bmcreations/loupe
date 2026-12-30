@@ -20,12 +20,12 @@ import (
 )
 
 func TestCloudProbeDisabled(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewServer(withHealth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != "GET" || r.URL.Path != "/api/cloud/providers" {
 			t.Errorf("unexpected request %v", r.URL)
 		}
 		fmt.Fprint(w, `{"providers":[{"id":"aws"}]}`)
-	}))
+	})))
 	defer server.Close()
 	var out strings.Builder
 	code := runCloud([]string{"probe", "saucelabs", "--url", server.URL, "--token", "private-token", "--live"}, &out, &out)
@@ -166,7 +166,7 @@ func TestCloudProbe(t *testing.T) {
 				}
 				mux.ServeHTTP(w, r)
 			})
-			server := httptest.NewTLSServer(handler)
+			server := httptest.NewTLSServer(withHealth(handler))
 			defer server.Close()
 			t.Setenv("LOUPE_URL", server.URL)
 			t.Setenv("LOUPE_TOKEN", token)
@@ -206,7 +206,7 @@ func TestCloudProbeInterruptedDuringStart(t *testing.T) {
 	ctx, interrupt := context.WithCancel(t.Context())
 	defer interrupt()
 	var deleted atomic.Bool
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewServer(withHealth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
 		case "POST":
 			interrupt()
@@ -217,7 +217,7 @@ func TestCloudProbeInterruptedDuringStart(t *testing.T) {
 		default:
 			t.Errorf("unexpected %s", r.Method)
 		}
-	}))
+	})))
 	defer server.Close()
 	client, err := newAdminClient(server.URL, "token")
 	if err != nil {
@@ -247,7 +247,7 @@ func TestCloudProbeReportRedaction(t *testing.T) {
 	mux.HandleFunc("GET /api/cloud/argent/catalog", func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, `{"models":[{"platform":"ios"},{"platform":"android"}]}`)
 	})
-	server := httptest.NewServer(mux)
+	server := httptest.NewServer(withHealth(mux))
 	defer server.Close()
 
 	var out strings.Builder
@@ -269,7 +269,7 @@ func TestCloudProbeInterruptedWhileStarting(t *testing.T) {
 	ctx, interrupt := context.WithCancel(t.Context())
 	defer interrupt()
 	var deletes, polls atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewServer(withHealth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
 		case "POST":
 			fmt.Fprint(w, `{"key":"created"}`)
@@ -288,7 +288,7 @@ func TestCloudProbeInterruptedWhileStarting(t *testing.T) {
 				fmt.Fprint(w, `{"sessions":[]}`)
 			}
 		}
-	}))
+	})))
 	defer server.Close()
 	client, err := newAdminClient(server.URL, "token")
 	if err != nil {
@@ -306,7 +306,7 @@ func TestCloudProbeCleanupRetries(t *testing.T) {
 	for _, name := range []string{"stop error", "transient errors"} {
 		t.Run(name, func(t *testing.T) {
 			var deletes, confirms atomic.Int32
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			server := httptest.NewServer(withHealth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch r.Method {
 				case "POST":
 					fmt.Fprint(w, `{"key":"created"}`)
@@ -331,7 +331,7 @@ func TestCloudProbeCleanupRetries(t *testing.T) {
 					}
 					fmt.Fprint(w, `{"sessions":[]}`)
 				}
-			}))
+			})))
 			defer server.Close()
 			client, err := newAdminClient(server.URL, "token")
 			if err != nil {

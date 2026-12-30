@@ -214,14 +214,14 @@ func fmtMap(m map[string]any) string {
 func TestCLIKeepsItsClaim(t *testing.T) {
 	var mu sync.Mutex
 	var log []string
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(withHealth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.Copy(io.Discard, r.Body)
 		mu.Lock()
 		log = append(log, r.Method+" "+r.URL.Path+" agent="+r.Header.Get("X-Loupe-Agent")+" session="+r.Header.Get("X-Loupe-Session")+" auth="+r.Header.Get("Authorization"))
 		mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{}`))
-	}))
+	})))
 	defer srv.Close()
 	t.Setenv("LOUPE_URL", srv.URL)
 	t.Setenv("LOUPE_TOKEN", "tok")
@@ -280,7 +280,7 @@ func TestResolveCLICommand(t *testing.T) {
 // It is 1 from 400 up, loupe's own 404 and 502 included, and the answer stays
 // on stdout.
 func TestExtCallExitsOneOnAnErrorStatus(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(withHealth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
 		case "/api/ext/fake/ok":
@@ -300,7 +300,7 @@ func TestExtCallExitsOneOnAnErrorStatus(t *testing.T) {
 		default:
 			t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
 		}
-	}))
+	})))
 	defer srv.Close()
 	t.Setenv("LOUPE_URL", srv.URL)
 	t.Setenv("LOUPE_TOKEN", "tok")

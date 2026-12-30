@@ -45,18 +45,25 @@ A client holds the executable open for its whole session, so pointing it at
 Any other MCP client takes the same command, `~/.local/bin/loupe mcp`, with
 `-url` (or `LOUPE_URL`) if the server is not on `https://localhost:18456`.
 
+### Starting the server
+
+When nothing is listening at a loopback `-url`, `loupe mcp` starts a server
+before it serves tools, as [`loupe start`](cli.md#start-the-server) does. If it
+cannot start one, or something else holds the port, it exits 1.
+`LOUPE_AUTOSTART=0` turns this off. A remote `-url` never starts anything.
+
 ## Tools
 
-`targets` (returns `/api/targets` as the server wrote it, so an apksim row's
-`profile` and `limitations` come through, and so does a `glos:` row's
-`limitations`; see [agent-api.md](agent-api.md#glos-targets-aglose-apksim)), `ui`, `screenshot` (returns an image, not JSON), `point`, `tap`,
+`targets` (returns `{"targets": [...], "viewUrl": "..."}`, where `targets` is
+the array `/api/targets` wrote, so an apksim row's `profile` and `limitations`
+come through, and so does a `glos:` row's `limitations`; see [agent-api.md](agent-api.md#glos-targets-aglose-apksim)), `ui`, `screenshot` (returns an image, not JSON), `point`, `tap`,
 `long_press`, `swipe`, `scroll`, `type_text`, `key`, `button`, `launch`, `terminate`,
 `app_pid`, `open_url`, `answer_prompt`, `prompt_policy`, `sequence`,
 `logcat`, `crashes`, `crash`, `install`, `uninstall`, `camera`, `pull`, `list_files`, `drop`, `push`, `boot`, `boot_status`,
 `preview_start`, `preview`, `preview_status`,
 `shutdown`, `clipboard`, `settings`, `presets`, `add_media`, `camera_sources`,
 `record_start`, `record_stop`, `record_save`, `recordings`, `record_frames`, `record_delete`,
-`claim`, `release`, `flags`, `flag`, `submit_feedback`, `list_extensions` and `call_extension`, plus
+`claim`, `release`, `view`, `flags`, `flag`, `submit_feedback`, `list_extensions` and `call_extension`, plus
 `edit_source` with `-edit` (MCP only; see [Editing source](#editing-source)) and `share` with `-share`
 (see [Scoped tokens and the share tool](#scoped-tokens-and-the-share-tool)). `logcat` takes `tag` and
 `text` as `/api/logcat` does
@@ -188,6 +195,28 @@ from it.
 per entry by name: `d logs/` for a folder, `f 18234 2026-12-10T14:02Z
 trace.log` for a file (size in bytes, modified in UTC), `l cur` for a symlink
 and `o name` for anything else. A cut listing ends with `… N more`.
+
+## Viewer links
+
+`targets`, `boot` and `claim` return a `viewUrl` for a host that has a browser
+panel, such as T3 Code's `preview_open`. `GET /api/targets` over HTTP is still
+an array; only the tool's result is wrapped. A script that read the old array
+has to read `.targets`.
+
+That link is bare: it carries `embed=1`, `follow` and, from `boot` and `claim`,
+the `target`, with no code. `follow` is `session:<id>` when the MCP server has a
+session and `active` otherwise.
+
+A browser profile that is not signed in needs `view`. It takes an optional
+`target` and `follow` (`active` or `session:<id>`) and returns
+`{"viewUrl": "...", "expiresAt": "..."}`. The `viewUrl` is a `/pair` link with
+a one-use, embed-only code in its fragment. The code lasts 120 seconds. One
+`loupe mcp` process hands out the same code until it has been used or has 30
+seconds or less left.
+
+`view` needs a server that lists `embedOnlyCodes` in `GET /api/version`.
+Against any other server it fails with `update loupe to use this view (missing
+embedOnlyCodes)`. A share's token does not get `view`.
 
 ## Feedback
 

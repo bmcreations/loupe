@@ -15,7 +15,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -24,6 +23,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/bmcreations/loupe/internal/autostart"
 	"github.com/bmcreations/loupe/internal/httpapi"
 )
 
@@ -60,7 +60,11 @@ type Client struct {
 	// claimWaitMax caps the claim tool's wait (SetClaimWaitMax).
 	claimWaitMax time.Duration
 
-	mu sync.Mutex
+	viewMu   sync.Mutex
+	viewCode httpapi.PairingResponse
+
+	mu       sync.Mutex
+	viewHost string // certificate name for a TLS listener reached over loopback
 	// claims has every target this process holds a claim on, and whether it
 	// took that claim, which is what ReleaseAll gives back.
 	claims map[string]bool
@@ -74,14 +78,11 @@ type Client struct {
 // anywhere else would hand the bearer token to whatever answered.
 func NewClient(rawURL, token, agent string) (*Client, error) {
 	u, err := url.Parse(strings.TrimRight(rawURL, "/"))
-	if err != nil {
-		return nil, fmt.Errorf("server url: %w", err)
-	}
-	if u.Scheme != "https" && u.Scheme != "http" {
-		return nil, fmt.Errorf("server url %q: want https:// or http://", rawURL)
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" || u.User != nil {
+		return nil, errors.New("server url: want https:// or http:// without credentials")
 	}
 	tr := http.DefaultTransport.(*http.Transport).Clone()
-	if isLoopback(u.Hostname()) {
+	if autostart.Loopback(u.Hostname()) {
 		tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
 	}
 	return &Client{
@@ -117,8 +118,7 @@ func (c *Client) SetClaimWaitMax(d time.Duration) { c.claimWaitMax = d }
 // nothing is lost by following it. Off loopback the error stands, since
 // dropping TLS there would send the token in the clear.
 func PlainHTTPAnswered(base *url.URL, err error) bool {
-	return base.Scheme == "https" && isLoopback(base.Hostname()) &&
-		strings.Contains(err.Error(), "server gave HTTP response to HTTPS client")
+	return autostart.PlainHTTPAnswered(base, err)
 }
 
 // SetSession replaces the random session NewClient picks. The CLI sends a
@@ -139,14 +139,6 @@ func (c *Client) SetCwd(dir string) { c.cwd = dir }
 // for the agent to release.
 func (c *Client) SetSharedSession(s string) {
 	c.session, c.shared = s, s != ""
-}
-
-func isLoopback(host string) bool {
-	if host == "localhost" {
-		return true
-	}
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
 }
 
 // newSessionID tells this process's claims apart from another session of the
@@ -239,6 +231,9 @@ func (c *Client) send(ctx context.Context, hc *http.Client, method, path string,
 		return 0, nil, nil, err
 	}
 	defer resp.Body.Close()
+	if resp.TLS != nil && len(resp.TLS.PeerCertificates) > 0 && autostart.Loopback(c.base.Hostname()) {
+		c.rememberViewHost(resp.TLS.PeerCertificates[0])
+	}
 	var r io.Reader = resp.Body
 	if limit > 0 {
 		r = io.LimitReader(resp.Body, limit)

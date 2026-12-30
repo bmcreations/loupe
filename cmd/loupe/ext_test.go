@@ -85,7 +85,7 @@ type managedLoupe struct {
 
 func (m *managedLoupe) start(t *testing.T) string {
 	t.Helper()
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(withHealth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/api/extensions/managed" {
 			t.Errorf("unexpected %s %s", r.Method, r.URL)
 			http.NotFound(w, r)
@@ -107,7 +107,7 @@ func (m *managedLoupe) start(t *testing.T) string {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(m.status)
 		io.WriteString(w, m.answer)
-	}))
+	})))
 	t.Cleanup(srv.Close)
 	return srv.URL
 }
@@ -221,13 +221,13 @@ func TestExtCallSendsCwd(t *testing.T) {
 		mu   sync.Mutex
 		cwds = map[string][]string{}
 	)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(withHealth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		cwds[r.URL.Path] = r.Header.Values(httpapi.HeaderCwd)
 		mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		io.WriteString(w, `{"extensions":[]}`)
-	}))
+	})))
 	defer srv.Close()
 	t.Setenv("LOUPE_URL", srv.URL)
 	t.Setenv("LOUPE_TOKEN", "tok")
