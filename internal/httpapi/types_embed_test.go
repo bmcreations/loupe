@@ -120,6 +120,26 @@ func TestEmbedCapabilitiesMatchTheirRoutes(t *testing.T) {
 	}
 }
 
+// TestPairingLifetimeIsNeverIgnored: a code whose request names ttlSeconds,
+// whatever the number, must not come out as an ordinary 300 s code.
+func TestPairingLifetimeIsNeverIgnored(t *testing.T) {
+	_, h := pairingServer(t)
+	for body, want := range map[string]int{
+		`{"ttlSeconds":0}`:    http.StatusNotImplemented,
+		`{"ttlSeconds":-1}`:   http.StatusNotImplemented,
+		`{"ttlSeconds":1}`:    http.StatusNotImplemented,
+		`{"ttlSeconds":300}`:  http.StatusNotImplemented,
+		`{"ttlSeconds":301}`:  http.StatusNotImplemented,
+		`{}`:                  http.StatusCreated,
+		`{"ttlSeconds":null}`: http.StatusCreated,
+		`{"label":"phone"}`:   http.StatusCreated,
+	} {
+		if rec := pdo(h, call{method: http.MethodPost, path: "/api/pairings", body: body, auth: master}); rec.Code != want {
+			t.Errorf("%s: %d %s, want %d", body, rec.Code, rec.Body, want)
+		}
+	}
+}
+
 func TestAddCapabilityKeepsTheListSortedAndUnique(t *testing.T) {
 	before := slices.Clone(Capabilities)
 	t.Cleanup(func() { Capabilities = before })

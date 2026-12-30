@@ -6743,7 +6743,16 @@
           "type": "array"
         },
         "ttlSeconds": {
-          "type": "integer"
+          "anyOf": [
+            {
+              "maximum": 300,
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "type": "object"

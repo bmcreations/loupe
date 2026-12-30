@@ -18,10 +18,18 @@ type PairingRequest struct {
 	// Check for the embedOnlyCodes capability first: an older server ignores
 	// the field and mints an ordinary code.
 	EmbedOnly bool `json:"embedOnly,omitempty"`
-	// TTLSeconds is how long the code can be redeemed, 1 to 300. Absent or 0
-	// is 300. Needs the embedOnlyCodes capability.
-	TTLSeconds int `json:"ttlSeconds,omitempty"`
+	// TTLSeconds is how long the code can be redeemed, PairingTTLMin to
+	// PairingTTLMax. Absent (or null) is 300. A pointer so an explicit 0 is
+	// refused as out of range, not taken as absent. Needs the embedOnlyCodes
+	// capability.
+	TTLSeconds *int `json:"ttlSeconds,omitempty"`
 }
+
+// The range PairingRequest.TTLSeconds may name, in seconds.
+const (
+	PairingTTLMin = 1
+	PairingTTLMax = 300
+)
 
 // Why GET /api/follow picked its target (FollowResponse.Reason).
 const (

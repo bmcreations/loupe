@@ -376,8 +376,9 @@ func (s *Server) handlePairings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Until codes can be held to an embedded view, refuse the ask: minting an
-	// ordinary code instead would sign its holder in with a wider session.
-	if req.EmbedOnly || req.TTLSeconds != 0 {
+	// ordinary code instead would sign its holder in with a wider session, or
+	// for longer than asked. An explicit ttlSeconds of 0 is an ask too.
+	if req.EmbedOnly || req.TTLSeconds != nil {
 		writeJSON(w, http.StatusNotImplemented, ErrorResponse{Error: "this loupe cannot mint embed-only codes or set a code's lifetime"})
 		return
 	}

@@ -483,6 +483,9 @@ var marshalerSchemas = map[reflect.Type]map[string]any{
 //     ever called.
 //   - "scale" is above 0, which handleInput checks before calling the
 //     Pincher.
+//   - "ttlSeconds" is httpapi.PairingTTLMin/PairingTTLMax. It is the one
+//     entry ahead of its handler: handlePairings answers 501 to any value
+//     until it can set a code's lifetime.
 //
 // InputRequest's "action" field carries no entry: since inputActionSchemas
 // (below) gives POST /api/input's request body one oneOf variant per
@@ -499,6 +502,9 @@ var fieldOverrides = map[reflect.Type]map[string]map[string]any{
 		"button": {"enum": stringsToAny(android.ButtonNames())},
 		"to":     {"minimum": httpapi.InputToMin, "maximum": httpapi.InputToMax},
 		"scale":  {"exclusiveMinimum": 0},
+	},
+	reflect.TypeOf(httpapi.PairingRequest{}): {
+		"ttlSeconds": {"minimum": httpapi.PairingTTLMin, "maximum": httpapi.PairingTTLMax},
 	},
 }
 

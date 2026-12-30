@@ -62,8 +62,16 @@ export function followStart(mode) { return notBuilt('followStart', mode); }
 // Actions, or null to leave the view alone:
 //   {switch: id}    switch, on the path a person's own switch takes
 //   {blocked: id}   show why this target cannot be streamed
-//   {waiting: true} show the waiting text and the target list
+//   {waiting: true} show the waiting text and the target list, with no
+//                   transport open: there is nothing to follow, or the target
+//                   is not ready yet (readiness 'waiting')
 //
+// A newer claim switches once 3 s have passed since the last {switched}. When the
+// followed claim is seen to end, the view stays 10 s from that answer, even if
+// a newer claim arrives meanwhile, then switches to the latest answer's target.
+// A new claim on the shown target ends the hold.
+// A waiting target gets its {switch} from the first answer that says it is
+// ready, and only one.
 // No second switch is returned until the first one's {switched}.
 export function followStep(state, now, event) { return notBuilt('followStep', state, now, event); }
 
