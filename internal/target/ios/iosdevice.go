@@ -238,6 +238,8 @@ type Device struct {
 	xcrunner string
 	runner   *xcRunner
 
+	reads appFileReads
+
 	phoneTest phoneTestSession
 	checkout  target.CheckoutSession
 
@@ -274,6 +276,9 @@ func (d *Device) Update(info DeviceInfo) {
 	}
 	if info.Transport != "wired" || info.UDID != d.info.UDID {
 		d.dropRunnerLocked()
+	}
+	if !info.Reachable() || info.UDID != d.info.UDID {
+		d.CloseAppFiles()
 	}
 	d.info = info
 	d.mu.Unlock()

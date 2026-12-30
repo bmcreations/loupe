@@ -729,7 +729,8 @@ func (m *Manager) SyncIOSDevices(devs []ios.DeviceInfo) {
 		m.setPresence(id, state)
 	}
 	for id, t := range m.targets {
-		if _, ok := t.(*ios.Device); ok && !seen[id] {
+		if d, ok := t.(*ios.Device); ok && !seen[id] {
+			d.CloseAppFiles()
 			m.setPresence(id, "missing")
 		}
 	}
@@ -1783,6 +1784,11 @@ func (m *Manager) reapLocked(targetID string, s *session.Session, self *time.Tim
 // Shutdown closes every running session.
 func (m *Manager) Shutdown() {
 	m.mu.Lock()
+	for _, t := range m.targets {
+		if d, ok := t.(*ios.Device); ok {
+			d.StopAppFiles()
+		}
+	}
 	sessions := make([]*session.Session, 0, len(m.sessions))
 	for id, s := range m.sessions {
 		sessions = append(sessions, s)
