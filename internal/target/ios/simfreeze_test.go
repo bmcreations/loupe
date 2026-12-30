@@ -76,6 +76,7 @@ func newFakeProcs(t *testing.T, procs ...proc) *fakeProcs {
 	t.Cleanup(bg.Wait)
 	simctl = func(context.Context, ...string) ([]byte, error) { return nil, nil }
 	simLaunchctl = func(context.Context, string, ...string) ([]byte, error) { return nil, nil }
+	pidAlive = func(pid int) bool { return f.stat(pid) != "" }
 	psTable = func(ctx context.Context) ([]proc, error) {
 		// Real ps runs under exec.CommandContext.
 		if err := ctx.Err(); err != nil {

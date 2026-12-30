@@ -506,8 +506,7 @@ func (s *Simulator) ensureBooted(ctx context.Context) error {
 	} else if !unfinished {
 		s.slimWanted, s.slimRec, s.ownBoot, s.bootRoot = nil, nil, false, 0
 	}
-	// -b boots it if needed and returns once SpringBoard is up, which is
-	// when the framebuffer shows the home screen rather than a boot logo.
+	// -b boots it if needed. SpringBoard can still be starting when it returns.
 	if out, err := simctlOn(ctx, udid, "bootstatus", udid, "-b"); err != nil {
 		return s.bootFailed(ctx, began, fmt.Errorf("wait for %s to boot: %v: %s", s.Label(), err, strings.TrimSpace(string(out))))
 	}

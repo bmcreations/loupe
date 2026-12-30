@@ -53,6 +53,12 @@ type simInput struct {
 	epoch     atomic.Uint64
 	procEpoch uint64
 
+	// axLock serializes the first accessibility reads without holding mu
+	// across the wait for SpringBoard.
+	axLock  chan struct{}
+	axRoot  int
+	axEpoch uint64
+
 	// viaHub is set once simcap has opened CoreDevice's HID capabilities,
 	// the path Device Hub itself uses. Input sent that way reaches the
 	// simulator whether or not Device Hub holds it, so nothing needs
@@ -338,6 +344,11 @@ func (in *simInput) do(ctx context.Context, budget time.Duration, format string,
 		was := in.booted != nil && in.booted()
 		if err := wake(ctx, in.udid); err != nil {
 			return "", err
+		}
+		if line == "ui" || line == "front" || strings.HasPrefix(line, "hit ") {
+			if err := in.waitForAX(ctx); err != nil {
+				return "", err
+			}
 		}
 		// The wait above may have outlasted a shutdown.
 		if was && !in.booted() {
@@ -699,7 +710,7 @@ func (k iosKey) command() string {
 func (s *Simulator) input() *simInput {
 	s.inputOnce.Do(func() {
 		udid := s.UDID()
-		s.in = &simInput{bin: s.simcap, udid: udid, booted: s.booted.Load, keepWarm: func() bool { return freezeManaged(udid) }}
+		s.in = &simInput{bin: s.simcap, udid: udid, booted: s.booted.Load, axLock: make(chan struct{}, 1), keepWarm: func() bool { return freezeManaged(udid) }}
 	})
 	return s.in
 }
@@ -976,12 +987,19 @@ const hubFlag = "com.apple.coredevice.dtuhidd.active"
 var ErrHubHoldsInput = errors.New("Device Hub holds this simulator's buttons and keyboard")
 
 func (s *Simulator) hubActive(ctx context.Context) (bool, error) {
-	out, err := simctlOn(ctx, s.UDID(), "spawn", s.UDID(), "notifyutil", "-g", hubFlag)
+	return notifyActive(ctx, s.UDID(), hubFlag)
+}
+
+func notifyActive(ctx context.Context, udid, key string) (bool, error) {
+	out, err := simctlOn(ctx, udid, "spawn", udid, "notifyutil", "-g", key)
 	if err != nil {
-		return false, fmt.Errorf("read %s: %v: %s", hubFlag, err, strings.TrimSpace(string(out)))
+		return false, fmt.Errorf("read %s: %v: %s", key, err, strings.TrimSpace(string(out)))
 	}
 	f := strings.Fields(string(out))
-	return len(f) == 2 && f[1] != "0", nil
+	if len(f) != 2 {
+		return false, fmt.Errorf("read %s: %q", key, strings.TrimSpace(string(out)))
+	}
+	return f[1] != "0", nil
 }
 
 // checkHub runs before every button and key, since while Device Hub holds

@@ -21,6 +21,47 @@ var errAXNoFrame = errors.New("accessibility root has no frame")
 // off without a test here failing.
 var errAXNoFrontmost = target.ErrNoFrontmostApp
 
+// On iOS 27.2 SpringBoard can take another four seconds after bootstatus.
+// Leave four of the API's ten seconds for the dump on runtimes without the flag.
+const axStartupWait = 6 * time.Second
+
+// CoreSimulatorBridge caches the system app on the first accessibility
+// request. Before SpringBoard registers it caches pid 0 for the whole boot.
+func (in *simInput) waitForAX(ctx context.Context) error {
+	select {
+	case in.axLock <- struct{}{}:
+		defer func() { <-in.axLock }()
+	case <-ctx.Done():
+		return errAXNoFrontmost
+	}
+	if ctx.Err() != nil {
+		return errAXNoFrontmost
+	}
+	// An outside reboot can fit between listings. Check the old launchd_sim
+	// is still alive without listing processes again on every hit test.
+	epoch := in.epoch.Load()
+	if in.axEpoch == epoch && in.axRoot != 0 && pidAlive(in.axRoot) {
+		return nil
+	}
+	wait, cancel := context.WithTimeout(ctx, axStartupWait)
+	defer cancel()
+	root := liveRoot(wait, in.udid)
+	for {
+		ready, err := notifyActive(wait, in.udid, "com.apple.springboard.finishedstartup")
+		if err != nil || ready || sleepCtx(wait, 100*time.Millisecond) != nil {
+			break
+		}
+	}
+	if ctx.Err() != nil {
+		return errAXNoFrontmost
+	}
+	if epoch != in.epoch.Load() || root != 0 && !pidAlive(root) {
+		return fmt.Errorf("%s shut down while waiting for SpringBoard", in.udid)
+	}
+	in.axRoot, in.axEpoch = root, epoch
+	return nil
+}
+
 // axFrontWait is how long Inspect waits for an app to come to the front,
 // asking every axFrontRetryEvery. axFrontDumpBudget is how long one retry
 // dump may run: a dump slower than the time left in the wait still finishes,
