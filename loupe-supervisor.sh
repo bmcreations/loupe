@@ -54,7 +54,7 @@ KEY="$ROOT/$HOSTNAME_TS.key"
 TRACE="$ROOT/loupe-trace.jsonl"
 TRACE_KEEP=10      # rotated traces retained
 
-POLL=2             # seconds between liveness and hash checks
+POLL=2             # seconds between liveness and build checks
 CERT_MAX_AGE=30    # days before the tailnet cert is reissued
 FAST_EXIT=15       # a child gone sooner than this counts as a crash loop
 BACKOFF_MAX=60
@@ -96,6 +96,13 @@ trap 'stop_child' EXIT
 
 # ------------------------------------------------------------------- binary
 sha_of() { [ -f "$1" ] || return 1; shasum -a 256 "$1" 2>/dev/null | awk '{print $1}'; }
+
+binary_signature() {
+  case "$OSTYPE" in
+    linux*) stat -Lc '%i %s %y %z' "$BINARY" ;;
+    *)      stat -Lf '%i %z %.9Fm %.9Fc' "$BINARY" ;;
+  esac 2>/dev/null
+}
 
 # `go build` writes its output in place, so a hash read mid-build can catch a
 # partial file. Require the same hash twice before trusting it.
@@ -225,6 +232,9 @@ backoff=1
 while true; do
   ensure_cert || { sleep 30; continue; }
 
+  # Sample before hashing, both here and on each poll. A write during
+  # the hash then leaves a different signature for the next poll.
+  last_signature="$(binary_signature)" || last_signature=""
   running_sha="$(stable_sha)"
   started_at=$(date +%s)
   reason=""
@@ -241,7 +251,11 @@ while true; do
       break
     fi
 
+    # If stat fails, keep checking the contents on every poll.
+    signature="$(binary_signature)" || signature=""
+    [ -n "$signature" ] && [ "$signature" = "$last_signature" ] && continue
     current_sha="$(sha_of "$BINARY")" || continue
+    last_signature="$signature"
     if [ -n "$current_sha" ] && [ "$current_sha" != "$running_sha" ]; then
       log "binary changed ${running_sha:0:12} -> ${current_sha:0:12}; restarting"
       stop_child
