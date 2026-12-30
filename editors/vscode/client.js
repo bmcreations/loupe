@@ -111,7 +111,8 @@ async function connect(origin, file, signal) {
         withdraw: () => request('/api/pairings/' + id, { method: 'DELETE', signal: AbortSignal.timeout(5000) }),
       };
     },
-    flags: after => request('/api/flags?after=' + after + '&waitMs=25000', {}, 30000),
+    flags: after => after === undefined ? request('/api/flags')
+      : request('/api/flags?after=' + after + '&waitMs=25000', {}, 30000),
   };
 }
 

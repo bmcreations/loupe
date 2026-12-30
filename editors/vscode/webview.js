@@ -24,8 +24,8 @@ function parseViewMessage(data) {
       }
       break;
     case 'loupe.openSource':
-      // The name is interpolated into a VS Code glob. Accept literal segments only.
-      if (positive(line) && text(file) && !/[\\:\x00-\x1f*?{}[\]]/.test(file) &&
+      // openSource escapes literal brackets in route names such as [id].tsx.
+      if (positive(line) && text(file) && !/[\\:\x00-\x1f*?{}]/.test(file) &&
           file.split('/').every(part => part && part !== '.' && part !== '..')) {
         return { type, file, line };
       }
@@ -88,8 +88,8 @@ function html(state, nonce, url) {
   const origin = url ? url.origin : "'none'";
   const csp = `default-src 'none'; frame-src ${origin}; script-src 'nonce-${scriptNonce}'; style-src 'unsafe-inline'`;
   const controls = {
-    noBinary: '<a href="https://github.com/bmcreations/loupe/blob/main/docs/getting-started.md">Install Loupe</a>',
-    stopped: '<button id="start">Start Loupe</button>',
+    noBinary: '<a href="https://github.com/bmcreations/loupe/blob/main/docs/getting-started.md">Install Loupe</a> <button id="retry">Retry</button>',
+    stopped: '<button id="start">Start Loupe</button> <button id="retry">Retry</button>',
     error: '<button id="log">Show log</button> <button id="retry">Retry</button>',
   };
   const body = url

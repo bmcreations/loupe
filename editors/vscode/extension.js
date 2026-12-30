@@ -20,7 +20,15 @@ async function legacyHost({ version, commands }) {
 
 async function inWorkspace(workspace, uri) {
   const root = workspace.getWorkspaceFolder(uri)?.uri;
-  if (uri.scheme !== 'file' || root?.scheme !== 'file') return false;
+  if (!root || root.scheme !== uri.scheme || root.authority !== uri.authority) return false;
+  if (uri.scheme === 'vscode-remote') {
+    // The UI extension host cannot resolve remote paths with local realpath.
+    if (!uri.path.startsWith('/') || uri.query || uri.fragment ||
+        uri.path.includes('\\') || uri.path.split('/').includes('..')) return false;
+    const relative = path.posix.relative(root.path, uri.path);
+    return !!relative && relative.split('/')[0] !== '..';
+  }
+  if (uri.scheme !== 'file') return false;
   try {
     const relative = path.relative(await realpath(root.fsPath), await realpath(uri.fsPath));
     return relative && !path.isAbsolute(relative) && relative.split(path.sep)[0] !== '..';
@@ -31,7 +39,8 @@ async function inWorkspace(workspace, uri) {
 
 async function openSource(vscode, { file, line }) {
   const { workspace, window } = vscode;
-  const matches = await workspace.findFiles('**/' + file, '**/{node_modules,build,.gradle,DerivedData}/**', 5);
+  const literal = file.replace(/[\[\]]/g, bracket => `[${bracket}]`);
+  const matches = await workspace.findFiles('**/' + literal, '**/{node_modules,build,.gradle,DerivedData}/**', 5);
   const choices = [];
   for (const uri of matches) {
     if (await inWorkspace(workspace, uri)) choices.push({ label: workspace.asRelativePath(uri, true), uri });
@@ -40,6 +49,24 @@ async function openSource(vscode, { file, line }) {
   const picked = choices.length === 1 ? choices[0] : await window.showQuickPick(choices);
   if (!picked || !await inWorkspace(workspace, picked.uri)) return;
   await window.showTextDocument(picked.uri, { selection: new vscode.Range(line - 1, 0, line - 1, 0) });
+}
+
+function flagText(origin, { id, target, note, width, height, region, regionNodes = [], start }) {
+  const lines = [`Loupe flag #${id} on ${target}`];
+  if (note) lines.push(note);
+  lines.push(region ? `Region at (${region.x}, ${region.y}), ${region.width} × ${region.height} px` : 'Whole screen');
+  if (width && height) lines.push(`Screen size ${width} × ${height} px`);
+  for (const { class: name, id, text, desc, bounds } of regionNodes) {
+    lines.push('UI node ' + JSON.stringify({ class: name, id, text, desc, bounds }));
+  }
+  // Use only the probed origin and numeric id, never a server-supplied URL or error.
+  if (start?.screenshotError) {
+    lines.push('Screenshot unavailable');
+  } else {
+    const shot = `${origin}/api/flags/shot?id=${id}&which=start`;
+    lines.push(`Screenshot${start?.pending ? ' pending' : ''} (Loupe authentication required) ${shot}`);
+  }
+  return lines.join('\n');
 }
 
 class DeviceView {
@@ -156,7 +183,7 @@ class DeviceView {
     if (data.nonce === this.nonce) {
       if (this.state === 'stopped' && data.type === 'start') return this.load(true);
       if (this.state === 'error' && data.type === 'log') return this.log.show();
-      if (this.state === 'error' && data.type === 'retry') return this.load();
+      if (data.type === 'retry' && ['noBinary', 'stopped', 'error'].includes(this.state)) return this.load();
       if (this.state === 'ready' && data.type === 'timeout') return this.error('The Loupe view did not respond.');
     }
     if (this.state !== 'ready') return;
@@ -176,15 +203,26 @@ class DeviceView {
   }
 
   async poll(api, signal) {
-    let after = 0;
+    // Snapshot retained flags without waiting, even on an empty server (rev 0).
+    let after;
     while (!signal.aborted) {
       try {
         const { rev, flags } = await api.flags(after);
         if (signal.aborted) return;
         if (!Number.isSafeInteger(rev) || rev < 0 || !Array.isArray(flags)) throw new Error();
-        if (rev < after) this.flags.clear();
+        if (after !== undefined && rev < after) {
+          this.flags.clear();
+          after = undefined;
+          this.updateBadge();
+          continue;
+        }
+        for (const flag of flags) {
+          if (!Number.isSafeInteger(flag.id) || flag.id <= 0) continue;
+          const entry = this.flags.get(flag.id);
+          if (entry) entry.flag = flag;
+          else this.flags.set(flag.id, { flag, unread: after !== undefined });
+        }
         after = rev;
-        for (const flag of flags) this.flags.set(flag.id, flag);
         // The server retains its last 32 flags. Capture updates revise a flag in place.
         while (this.flags.size > 32) this.flags.delete(this.flags.keys().next().value);
         this.updateBadge();
@@ -196,27 +234,21 @@ class DeviceView {
   }
 
   updateBadge() {
-    const value = this.flags.size;
+    const value = [...this.flags.values()].filter(entry => entry.unread).length;
     this.view.badge = value ? { value, tooltip: 'Loupe flags' } : undefined;
   }
 
   async copyFlag() {
     const { window, env } = this.vscode;
-    const choices = [...this.flags.values()].reverse().map(flag => ({
-      label: `#${flag.id} · ${flag.target}`, description: flag.note, flag,
+    const choices = [...this.flags.values()].reverse().map(entry => ({
+      label: `#${entry.flag.id} · ${entry.flag.target}`, description: entry.flag.note, entry,
     }));
     if (!choices.length) return window.showInformationMessage('No Loupe flags');
     const picked = choices.length === 1 ? choices[0] : await window.showQuickPick(choices);
-    if (!picked) return;
-    const { id, target, note, region } = picked.flag;
-    const lines = [`Loupe flag #${id} on ${target}`];
-    if (note) lines.push(note);
-    if (region) lines.push(`Region at (${region.x}, ${region.y}), ${region.width} × ${region.height} px`);
-    await env.clipboard.writeText(lines.join('\n'));
-    if (this.flags.get(id) === picked.flag) {
-      this.flags.delete(id);
-      this.updateBadge();
-    }
+    if (!picked || this.flags.get(picked.entry.flag.id) !== picked.entry) return;
+    await env.clipboard.writeText(flagText(this.origin, picked.entry.flag));
+    picked.entry.unread = false;
+    if (this.view) this.updateBadge();
   }
 }
 

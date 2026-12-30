@@ -55,7 +55,7 @@ test('view messages and origin checks match the shared bridge vectors', () => {
     const event = { source: source === 'frame' ? frame : {}, origin };
     assert.equal(extension.acceptsViewEvent(event, frame, bridge.loupeOrigin), accept, name);
   }
-  for (const file of ['C:\\tmp\\Foo.kt', '../foo', 'x/../foo', 'foo//bar', 'file:foo', '*', '{a,b}', 'a[bc]', '?']) {
+  for (const file of ['C:\\tmp\\Foo.kt', '../foo', 'x/../foo', 'foo//bar', 'file:foo', '*', '{a,b}', '[a]*', '?']) {
     assert.equal(extension.parseViewMessage({ type: 'loupe.openSource', file, line: 1 }), null, file);
   }
   const state = bridge.viewToHost.find(c => c.data?.claim);
@@ -159,7 +159,7 @@ function network(t, options = {}) {
     }
     if (pathname === '/api/pairings/fixture' && init.method === 'DELETE') return Response.json({ ok: true });
     if (pathname === '/api/flags') {
-      if (options.pages?.length) return Response.json(options.pages.shift());
+      if (options.pages?.length) return Response.json(await options.pages.shift());
       return new Promise((_, reject) => init.signal.addEventListener('abort', () => reject(new Error()), { once: true }));
     }
     throw new Error('Unexpected route');
@@ -211,6 +211,24 @@ test('stopped needs one explicit start, checks capabilities, and keeps credentia
   assert.ok(requests.find(r => r.url.includes('/flags')).signal.aborted);
   assert.equal(requests.at(-1).method, 'DELETE');
   assert.equal(requests.at(-1).url, server + '/api/pairings/fixture');
+});
+
+test('Retry detects an installation or an externally started server without starting Loupe', async t => {
+  const options = { down: true };
+  network(t, options);
+  let binary;
+  t.mock.method(client, 'findBinary', async () => binary);
+  const start = t.mock.method(client, 'start', noop);
+  const { resolve, view, send } = await editor(t);
+  await resolve();
+  assert.match(view.webview.html, /Install Loupe.*id="retry"/);
+  binary = '/mock/loupe';
+  await send({ type: 'retry' });
+  assert.match(view.webview.html, /Start Loupe.*id="retry"/);
+  options.down = false;
+  await send({ type: 'retry' });
+  assert.match(view.webview.html, /data-state="ready"/);
+  assert.equal(start.mock.callCount(), 0);
 });
 
 test('no binary shows install and failed starts show a sanitized log', async t => {
@@ -332,23 +350,85 @@ test('source jumps stay in the workspace, offer a pick and open the one-based li
   assert.deepEqual(notices, ['No Foo.kt in this workspace']);
 });
 
-test('one long poll advances by revision, updates the badge and copies a selected flag', async t => {
-  const flag = { id: 2, target: 'avd:Test', note: 'Check the label' };
+test('remote source jumps match the workspace URI and search for literal route brackets', async t => {
+  network(t);
+  const { resolve, view, send, workspace, opened } = await editor(t);
+  await resolve();
+  await send({ ...ready, nonce: nonce(view.webview.html) });
+  const root = { scheme: 'vscode-remote', authority: 'ssh-remote+dev', path: '/project' };
+  const match = { ...root, path: '/project/app/[id].tsx' };
+  workspace.getWorkspaceFolder = () => ({ uri: root });
+  workspace.asRelativePath = uri => uri.path;
+  let glob;
+  workspace.findFiles = pattern => {
+    glob = pattern;
+    return [
+      { ...match, authority: 'ssh-remote+other' }, { ...match, scheme: 'file' },
+      { ...match, path: '/project-other/app/[id].tsx' }, { ...match, path: '/project/../app/[id].tsx' }, match,
+    ];
+  };
+  await send({ type: 'loupe.openSource', file: 'app/[id].tsx', line: 8 });
+  assert.equal(glob, '**/app/[[]id[]].tsx');
+  assert.deepEqual(opened.map(([uri]) => uri), [match]);
+});
+
+test('retained flags stay copyable and only new flags count toward the badge', async t => {
+  const retained = { id: 1, target: 'sim:Test', width: 800, height: 1200, start: { screenshot: '/ignored?token=' + token } };
+  const node = { class: 'Button', id: 'next', text: 'Next', desc: 'Continue', bounds: [5, 6, 10, 20] };
+  const flag = {
+    id: 2, target: 'avd:Test', note: 'Check the label', width: 1080, height: 1920,
+    region: { x: 3, y: 4, width: 20, height: 30 }, regionNodes: [{ ...node, value: token }, { text: 'Back' }],
+    start: { screenshot: '/api/flags/shot?id=2&which=start' }, delivery: { output: code },
+  };
   const requests = network(t, { pages: [
-    { rev: 1, flags: [{ ...flag, id: 1 }] },
-    { rev: 3, flags: [{ ...flag, id: 1 }, flag] },
+    { rev: 1, flags: [retained] },
+    { rev: 3, flags: [retained, flag] },
   ] });
   const { resolve, view, events, copied, window } = await editor(t);
   await resolve();
   await setImmediate();
   assert.deepEqual(requests.filter(r => r.url.includes('/flags')).map(r => r.url),
-    [0, 1, 3].map(rev => server + '/api/flags?after=' + rev + '&waitMs=25000'));
-  assert.equal(view.badge.value, 2);
+    [server + '/api/flags', ...[1, 3].map(rev => server + '/api/flags?after=' + rev + '&waitMs=25000')]);
+  assert.equal(view.badge.value, 1);
+  window.showQuickPick = choices => choices[1];
+  await events['loupe.copyFlag']();
+  assert.equal(copied[0], [
+    'Loupe flag #1 on sim:Test', 'Whole screen', 'Screen size 800 × 1200 px',
+    'Screenshot (Loupe authentication required) ' + server + '/api/flags/shot?id=1&which=start',
+  ].join('\n'));
+  assert.equal(view.badge.value, 1);
   window.showQuickPick = choices => choices[0];
   await events['loupe.copyFlag']();
-  assert.deepEqual(copied, ['Loupe flag #2 on avd:Test\nCheck the label']);
-  assert.equal(view.badge.value, 1);
+  assert.equal(copied[1], [
+    'Loupe flag #2 on avd:Test', 'Check the label', 'Region at (3, 4), 20 × 30 px', 'Screen size 1080 × 1920 px',
+    'UI node ' + JSON.stringify(node), 'UI node {"text":"Back"}',
+    'Screenshot (Loupe authentication required) ' + server + '/api/flags/shot?id=2&which=start',
+  ].join('\n'));
+  assert.equal(view.badge, undefined);
 });
+
+test('a first flag after an empty snapshot counts once even when capture finishes after copy', async t => {
+  let finish;
+  const capture = new Promise(resolve => { finish = resolve; });
+  const flag = { id: 1, target: 'sim:Test' };
+  const requests = network(t, { pages: [
+    { rev: 0, flags: [] }, { rev: 1, flags: [{ ...flag, start: { pending: true } }] }, capture,
+  ] });
+  const { resolve, view, events, copied } = await editor(t);
+  await resolve();
+  await setImmediate();
+  assert.ok(requests.some(r => r.url === server + '/api/flags?after=0&waitMs=25000'));
+  assert.equal(view.badge.value, 1);
+  await events['loupe.copyFlag']();
+  assert.match(copied[0], /Screenshot pending .*\/api\/flags\/shot\?id=1&which=start/);
+  assert.equal(view.badge, undefined);
+  finish({ rev: 2, flags: [{ ...flag, start: { screenshotError: token } }] });
+  await setImmediate();
+  assert.equal(view.badge, undefined);
+  await events['loupe.copyFlag']();
+  assert.equal(copied[1], 'Loupe flag #1 on sim:Test\nWhole screen\nScreenshot unavailable');
+});
+
 test('closing during a mint withdraws its result before the replacement can mint', async t => {
   let finish;
   const waitForCode = new Promise(resolve => { finish = resolve; });
