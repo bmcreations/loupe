@@ -18,8 +18,8 @@ import (
 func promptRoot(t *testing.T) string {
 	t.Helper()
 	root := filepath.Join(t.TempDir(), "iOS [27.2]", "RuntimeRoot")
-	write := func(framework, lang, table string, strs map[string]string) {
-		dir := filepath.Join(root, "System/Library", framework, lang+".lproj")
+	write := func(bundle, lang, table string, strs map[string]string) {
+		dir := filepath.Join(root, bundle, lang+".lproj")
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -32,9 +32,10 @@ func promptRoot(t *testing.T) string {
 		}
 	}
 	const (
-		tcc = "PrivateFrameworks/TCC.framework"
-		uns = "PrivateFrameworks/UserNotificationsServer.framework"
-		loc = "Frameworks/CoreLocation.framework"
+		tcc = "System/Library/PrivateFrameworks/TCC.framework"
+		uns = "System/Library/PrivateFrameworks/UserNotificationsServer.framework"
+		loc = "System/Library/Frameworks/CoreLocation.framework"
+		lim = "Applications/LimitedAccessPromptView.app"
 	)
 	write(tcc, "en", "Localizable.strings", map[string]string{
 		"REQUEST_ACCESS_ALLOW": "Allow",
@@ -71,6 +72,17 @@ func promptRoot(t *testing.T) string {
 		"LOCATION_CLIENT_PERMISSION_ONETIME_BUTTON":   "Einmal erlauben",
 		"LOCATION_CLIENT_PERMISSION_WHENINUSE_BUTTON": "Beim Verwenden der App erlauben",
 		"LOCATION_CLIENT_PERMISSION_NEVER_BUTTON":     "Nicht erlauben",
+	})
+	write(lim, "en", "Localizable.strings", map[string]string{
+		"GET_STARTED_TITLE":                                    "How do you want to share contacts?",
+		"GET_STARTED_SELECT_CONTACTS_BUTTON":                   "Select Contacts",
+		"GET_STARTED_ALLOW_FULL_ACCESS_BUTTON":                 "Allow Full Access",
+		"GET_STARTED_ALLOW_FULL_ACCESS_WITH_COUNT_BUTTON %lld": "Share All %lld Contacts",
+	})
+	write(lim, "ar", "Localizable.strings", map[string]string{
+		"GET_STARTED_TITLE":                                    "كيف ترغب في مشاركة جهات الاتصال؟",
+		"GET_STARTED_SELECT_CONTACTS_BUTTON":                   "تحديد جهات الاتصال",
+		"GET_STARTED_ALLOW_FULL_ACCESS_WITH_COUNT_BUTTON %lld": "مشاركة كل جهات اتصال %lld",
 	})
 	return root
 }
@@ -163,6 +175,41 @@ func TestPromptNeedsBothChecks(t *testing.T) {
 	}
 }
 
+func TestContactsSecondScreen(t *testing.T) {
+	cat, err := loadPromptCatalogue(promptRoot(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const title = "How do you want to share contacts?"
+	for _, buttons := range [][]string{
+		{title, "Select Contacts", "Share All 6 Contacts"},
+		{title, "Select Contacts", "Share All 1,204 Contacts"},
+		{title, "Select Contacts", "Allow Full Access"},
+		{"كيف ترغب في مشاركة جهات الاتصال؟", "تحديد جهات الاتصال", "مشاركة كل جهات اتصال ٦"},
+	} {
+		p := promptOf(cat, screen(" ", buttons[0], buttons[1:]...))
+		if p == nil {
+			t.Errorf("%q: no prompt", buttons)
+			continue
+		}
+		if p.App != "" || p.Permission != "contacts" || p.Message != buttons[0] ||
+			!reflect.DeepEqual(p.ChoiceNames(), []string{"allowLimited", "allow"}) {
+			t.Errorf("%q: got %+v", buttons, p)
+		}
+	}
+	for name, ui := range map[string]*target.UI{
+		"one button still off screen": screen(" ", title, "Select Contacts"),
+		"sliding in over the app":     screen(" ", title, "Ask contacts", "Select Contacts", "Share All 6 Contacts"),
+		"no number in the count":      screen(" ", title, "Select Contacts", "Share All My Contacts"),
+		"the picker it opens":         screen(" ", "John Appleseed", "Select Contacts", "Continue"),
+		"an app's own copy":           screen("Notes", title, "Select Contacts", "Share All 6 Contacts"),
+	} {
+		if p := promptOf(cat, ui); p != nil {
+			t.Errorf("%s: read as %+v", name, p)
+		}
+	}
+}
+
 func TestPromptText(t *testing.T) {
 	cat, err := loadPromptCatalogue(promptRoot(t))
 	if err != nil {
@@ -229,6 +276,26 @@ func TestPromptCatalogueOfInstalledRuntimes(t *testing.T) {
 		if p == nil || p.Permission != "location" || !reflect.DeepEqual(p.ChoiceNames(), []string{"allowOnce", "allowWhileUsing", "deny"}) {
 			t.Errorf("%s: English location read as %+v", r.ID, p)
 		}
-		t.Logf("%s: %d titles", r.ID, len(cat.titles))
+		// The contacts prompt's second screen, in every language it ships in.
+		whole := 0
+		for _, pt := range cat.titles {
+			if pt.whole == "" {
+				continue
+			}
+			whole++
+			var limited string
+			for label, name := range pt.buttons {
+				if name == "allowLimited" && label != "" {
+					limited = label
+				}
+			}
+			if limited == "" || len(pt.counted) != 1 {
+				t.Errorf("%s: %q lacks a button: limited %q, counted %+v", r.ID, pt.whole, limited, pt.counted)
+			}
+		}
+		if whole == 0 {
+			t.Errorf("%s: no second contacts screen", r.ID)
+		}
+		t.Logf("%s: %d titles, %d of them contacts' second screen", r.ID, len(cat.titles), whole)
 	}
 }

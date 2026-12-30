@@ -149,7 +149,7 @@ whatever the parameters:
 | `app` | The package name on Android. On iOS, the app's name as the prompt shows it, because the prompt carries no bundle ID. Absent when it could not be read. |
 | `permission` | What is asked, by the same name on both platforms: `contacts`, `location`, `notifications`, `camera` and so on. `unknown` when loupe recognises the prompt but not the permission. |
 | `message` | The title as shown, in the device's language. |
-| `choices` | The buttons, in the order drawn. Their names don't depend on the language: `allow`, `deny`, `allowOnce`, `allowWhileUsing`, `allowAlways`, `allowLimited`, `continue` and a few more. A button loupe has no name for goes by its label. |
+| `choices` | The buttons, in the order drawn. Their names don't depend on the language: `allow`, `deny`, `allowOnce`, `allowWhileUsing`, `allowAlways`, `allowLimited`, `continue` and a few more. A button loupe has no name for goes by its label. On iOS, `continue` on a contacts prompt leads to a second one, with `allowLimited` and `allow` and no `deny`. Answering `continue` waits up to 3 s for it and returns it as the next `prompt`. |
 | `answeredBy` | `agent`, `person` or `rule`. [Permission prompts](#permission-prompts) describes what to do next. |
 
 Android phones, emulators and iOS simulators report `prompt`. Loupe doesn't
@@ -643,7 +643,8 @@ reach a physical phone.
 Rules are `ask`, `agent`, `deny` or `allow`. A deny rule needs a `deny` button.
 Allow tries `allowOnce`, then `allowWhileUsing`, then `allow`. It never picks
 `allowAlways` or `continue`. If none of those three grants is offered, the
-mode decides.
+mode decides. On iOS, an `allow` rule for contacts therefore answers the
+second contacts prompt, with all contacts, but not the first.
 
 Rules accept `bluetooth`, `calendar`, `callLog`, `camera`, `contacts`,
 `criticalAlerts`, `faceID`, `focusStatus`, `home`, `location`, `mediaLibrary`,

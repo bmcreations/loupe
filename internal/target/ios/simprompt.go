@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"howett.net/plist"
 
@@ -19,7 +20,8 @@ import (
 var _ target.Prompter = (*Simulator)(nil)
 
 // FindPrompt reads the tree once, without Inspect's wait for an app to come to
-// the front and without filling in bars: neither matters to a prompt.
+// the front and without filling in bars: neither matters to a prompt. A system
+// screen that only answers hit tests is filled in, since it can be one.
 func (s *Simulator) FindPrompt(ctx context.Context) (*target.Prompt, error) {
 	if err := s.requireBooted(); err != nil {
 		return nil, err
@@ -32,17 +34,17 @@ func (s *Simulator) FindPrompt(ctx context.Context) (*target.Prompt, error) {
 	if err != nil {
 		return nil, err
 	}
-	if betweenScreens(ui) {
+	bare := bareScreen(ui)
+	if bare {
+		s.fillScreen(ctx, ui)
+	}
+	p := s.PromptIn(ctx, ui)
+	// Elements found by hit tests do not mean the app is back: while a prompt
+	// animates out they can already be the app's.
+	if p == nil && bare {
 		return nil, target.ErrScreenBetween
 	}
-	return s.PromptIn(ctx, ui), nil
-}
-
-// betweenScreens reports whether a tree is the empty one the simulator gives
-// while a prompt animates out, about 0.3 s, and for as long as the contacts
-// prompt's second screen is up.
-func betweenScreens(ui *target.UI) bool {
-	return ui != nil && ui.Root != nil && ui.Root.Text == " " && len(ui.Root.Children) == 0
+	return p, nil
 }
 
 // PromptIn implements target.Prompter. The strings are read only for a screen
@@ -93,7 +95,57 @@ func promptParts(root *target.Node) (texts, buttons []*target.Node) {
 type promptTitle struct {
 	target.PromptText
 	permission string
+	whole      string            // set for a title that names no app, in place of PromptText
 	buttons    map[string]string // label to choice name, in that language
+	counted    []countedButton
+}
+
+// countedButton is a button whose label holds a number, "Share All 6 Contacts".
+type countedButton struct {
+	target.PromptText
+	name string
+}
+
+func (t promptTitle) match(shown string) (app string, ok bool) {
+	if t.whole != "" {
+		return "", strings.TrimSpace(shown) == t.whole
+	}
+	return t.Match(shown)
+}
+
+func (t promptTitle) literal() int {
+	if t.whole != "" {
+		return len([]rune(t.whole))
+	}
+	return t.Literal()
+}
+
+// choice names the button with this label, or returns "".
+func (t promptTitle) choice(label string) string {
+	label = strings.TrimSpace(label)
+	if name := t.buttons[label]; name != "" {
+		return name
+	}
+	for _, c := range t.counted {
+		if n, ok := c.Match(label); ok && isCount(n) {
+			return c.name
+		}
+	}
+	return ""
+}
+
+// isCount accepts any script's digits, with separators between them.
+func isCount(s string) bool {
+	digits := 0
+	for _, r := range s {
+		switch {
+		case unicode.IsDigit(r):
+			digits++
+		case unicode.IsLetter(r):
+			return false
+		}
+	}
+	return digits > 0
 }
 
 // promptCatalogue is every permission title of one runtime, in every language
@@ -115,14 +167,14 @@ func (c *promptCatalogue) prompt(ui *target.UI) *target.Prompt {
 	)
 	for _, t := range texts {
 		for _, pt := range c.titles {
-			name, ok := pt.Match(t.Text)
+			name, ok := pt.match(t.Text)
 			if !ok {
 				continue
 			}
 			switch {
-			case len(best) == 0 || pt.Literal() > best[0].Literal():
+			case len(best) == 0 || pt.literal() > best[0].literal():
 				best, title, app = []promptTitle{pt}, t, name
-			case pt.Literal() == best[0].Literal() && t == title:
+			case pt.literal() == best[0].literal() && t == title:
 				best = append(best, pt)
 			}
 		}
@@ -134,7 +186,7 @@ func (c *promptCatalogue) prompt(ui *target.UI) *target.Prompt {
 	for _, b := range buttons {
 		name := ""
 		for _, pt := range best {
-			if name = pt.buttons[strings.TrimSpace(b.Text)]; name != "" {
+			if name = pt.choice(b.Text); name != "" {
 				break
 			}
 		}
@@ -144,7 +196,10 @@ func (c *promptCatalogue) prompt(ui *target.UI) *target.Prompt {
 			p.AddChoice(name, b)
 		}
 	}
-	if len(p.Choices) == 0 {
+	// A title that names no app is only the system's with its two answers and no
+	// other button. While the screen slides in, hit tests also find the app's.
+	if len(p.Choices) == 0 || best[0].whole != "" &&
+		(len(buttons) != 2 || p.Choice("allow") == nil || p.Choice("allowLimited") == nil) {
 		return nil
 	}
 	return p
@@ -176,9 +231,21 @@ var promptButtonKeys = []struct{ key, name string }{
 	{"LOCATION_CLIENT_PERMISSION_INCIDENTAL_USE_MODE_NO_BUTTON", "deny"},
 	{"LOCATION_CLIENT_PERMISSION_ALLOW_LOCATION_BUTTONS", "allow"},
 	{"LOCATION_CLIENT_PERMISSION_DENY_LOCATION_BUTTONS", "deny"},
-	// Contacts asks in two steps: Continue leads to a second screen, whose
-	// buttons are not in the accessibility tree.
+	// Contacts asks in two steps: Continue leads to a second screen, which
+	// only answers hit tests (bareScreen) and has no button to refuse with.
 	{"REQUEST_ACCESS_LEARN_MORE_kTCCServiceAddressBook_LEARN_MORE", "continue"},
+	{"GET_STARTED_SELECT_CONTACTS_BUTTON", "allowLimited"},
+	{"GET_STARTED_ALLOW_FULL_ACCESS_BUTTON", "allow"},
+}
+
+// promptCountedKeys are the button strings with a number in them.
+var promptCountedKeys = []struct{ key, name string }{
+	{"GET_STARTED_ALLOW_FULL_ACCESS_WITH_COUNT_BUTTON %lld", "allow"},
+}
+
+// promptWholeTitles are the titles that name no app, and what they ask for.
+var promptWholeTitles = []struct{ key, permission string }{
+	{"GET_STARTED_TITLE", "contacts"},
 }
 
 // promptButtonPrefixes covers the buttons a service has of its own, tried
@@ -255,11 +322,13 @@ func promptPermission(key string) string {
 }
 
 // promptTables are the strings files the prompts are drawn from, under a
-// runtime's /System/Library.
-var promptTables = []struct{ framework, table string }{
-	{"PrivateFrameworks/TCC.framework", "Localizable.strings"},
-	{"PrivateFrameworks/UserNotificationsServer.framework", "Localizable.strings"},
-	{"Frameworks/CoreLocation.framework", "locationd.strings"},
+// runtime's root. The last is the contacts prompt's second screen, which is an
+// app of its own.
+var promptTables = []struct{ dir, table string }{
+	{"System/Library/PrivateFrameworks/TCC.framework", "Localizable.strings"},
+	{"System/Library/PrivateFrameworks/UserNotificationsServer.framework", "Localizable.strings"},
+	{"System/Library/Frameworks/CoreLocation.framework", "locationd.strings"},
+	{"Applications/LimitedAccessPromptView.app", "Localizable.strings"},
 }
 
 // loadPromptCatalogue reads every language's prompt strings under a runtime
@@ -267,7 +336,7 @@ var promptTables = []struct{ framework, table string }{
 func loadPromptCatalogue(root string) (*promptCatalogue, error) {
 	langs := map[string]map[string]string{} // en.lproj to key to text
 	for _, t := range promptTables {
-		files, err := filepath.Glob(filepath.Join(globQuote(root), "System/Library", t.framework, "*.lproj", t.table))
+		files, err := filepath.Glob(filepath.Join(globQuote(root), t.dir, "*.lproj", t.table))
 		if err != nil {
 			return nil, err
 		}
@@ -334,6 +403,19 @@ func (c *promptCatalogue) add(table map[string]string) {
 			if strings.HasPrefix(k, b.prefix) {
 				name(k, b.name)
 			}
+		}
+	}
+
+	var counted []countedButton
+	for _, b := range promptCountedKeys {
+		label := strings.NewReplacer("%lld", "%@", "%1$lld", "%@").Replace(table[b.key])
+		if text, ok := target.ParsePromptText(label); ok {
+			counted = append(counted, countedButton{text, b.name})
+		}
+	}
+	for _, t := range promptWholeTitles {
+		if whole := strings.TrimSpace(table[t.key]); whole != "" {
+			c.titles = append(c.titles, promptTitle{whole: whole, permission: t.permission, buttons: buttons, counted: counted})
 		}
 	}
 

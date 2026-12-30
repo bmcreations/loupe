@@ -86,6 +86,10 @@ var (
 	promptAnswerWait = 3 * time.Second
 
 	promptBetweenWait = time.Second
+
+	// promptFollowWait is how long an answer of "continue" waits for the prompt
+	// it leads to. iOS shows the app for about a second in between.
+	promptFollowWait = 3 * time.Second
 )
 
 // promptBook gives each target's prompt its ID, remembers when it was
@@ -368,6 +372,26 @@ func (s *Server) promptAfter(ctx context.Context, t target.Target, pr target.Pro
 			return next, err
 		}
 	}
+}
+
+// promptFollowing looks at t until a prompt comes up, for up to
+// promptFollowWait, and returns nil when none did. The app being there, or a
+// look that failed, does not end it. The last look starts after that time, so
+// one that hung while the prompt came up does not hide it.
+func (s *Server) promptFollowing(ctx context.Context, t target.Target, pr target.Prompter) (*target.Prompt, error) {
+	deadline := time.Now().Add(promptFollowWait)
+	for last := false; !last; {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(promptPollEvery):
+		}
+		last = !time.Now().Before(deadline)
+		if p, err := s.lookForPrompt(ctx, t, pr); err == nil && p != nil {
+			return p, nil
+		}
+	}
+	return nil, ctx.Err()
 }
 
 // refuseGone answers a tap whose node was on prompt id, which is gone: 409
@@ -654,6 +678,9 @@ func (s *Server) answerPrompt(ctx context.Context, t target.Target, req InputReq
 			s.publishAgentEvent(ctx, t, InputRequest{Action: "tap", X: ch.Center[0], Y: ch.Center[1]}, c, nil, nil)
 		}
 		next, err := s.promptAfter(ctx, t, pr, p, promptAnswerWait)
+		if err == nil && next == nil && choice == "continue" {
+			next, err = s.promptFollowing(ctx, t, pr)
+		}
 		if err != nil {
 			err = fmt.Errorf("tapped %q, but could not see whether the prompt closed: %w", ch.Label, err)
 			if p.AnsweredBy == "rule" {
