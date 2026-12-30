@@ -1,0 +1,40 @@
+# Loupe for VS Code
+
+Watch the Android or iOS device your coding agent is using beside your code.
+Open **Loupe** in the secondary side bar, or in the Activity Bar on older
+versions of VS Code.
+
+## Connect to Loupe
+
+The extension needs a [Loupe server](https://github.com/bmcreations/loupe/blob/main/docs/getting-started.md).
+On a Mac, install it with Homebrew and run `loupe setup`.
+
+```sh
+brew install bmcreations/tap/loupe
+loupe setup
+```
+
+The extension adds a viewer. To let your agent drive devices, accept
+**Connect VS Code?** during setup and approve the MCP server in VS Code.
+If setup can't find the `code` command, [register the server manually](https://github.com/bmcreations/loupe/blob/main/docs/getting-started.md#vs-code).
+
+Open **Device** in the Loupe view. If the local server is stopped, click
+**Start Loupe**. If the view asks you to update Loupe, update the server.
+
+## Follow an agent
+
+By default, the view follows the most recent agent activity. To keep watching
+one session while other agents work, set `loupe.follow` to `session:<id>`.
+Set it back to `active` to follow activity again.
+
+Run **Loupe: Copy flag for agent** and paste the details into your agent's
+chat. The screenshot link requires Loupe authentication.
+
+## Connection settings
+
+The extension tries `https://localhost:18456`, then `http://127.0.0.1:18456`.
+For a remote server, start it yourself and set `loupe.url` to its HTTPS address
+using the hostname on the certificate.
+
+Set `loupe.tokenFile` if your token is outside `~/Library/Caches/loupe/token`.
+The `LOUPE_TOKEN` environment variable takes precedence over the file.
