@@ -129,7 +129,11 @@ func (f *fakePromptTarget) PromptIn(_ context.Context, ui *target.UI) *target.Pr
 	case "Unknown?":
 		p.Permission = target.PromptUnknown
 	}
-	p.AddChoice("allow", c[1])
+	first := "allow"
+	if p.Message == "More to ask?" {
+		first = "continue"
+	}
+	p.AddChoice(first, c[1])
 	p.AddChoice("deny", c[2])
 	return p
 }
@@ -166,9 +170,12 @@ func (f *fakePromptTarget) show(prompts ...string) {
 
 func promptServer(t *testing.T, prompts ...string) (*Server, *fakePromptTarget) {
 	t.Helper()
-	leave, answer, between := promptLeaveWait, promptAnswerWait, promptBetweenWait
+	leave, answer, between, follow := promptLeaveWait, promptAnswerWait, promptBetweenWait, promptFollowWait
 	promptLeaveWait, promptAnswerWait, promptBetweenWait = 250*time.Millisecond, 250*time.Millisecond, 200*time.Millisecond
-	t.Cleanup(func() { promptLeaveWait, promptAnswerWait, promptBetweenWait = leave, answer, between })
+	promptFollowWait = 600 * time.Millisecond
+	t.Cleanup(func() {
+		promptLeaveWait, promptAnswerWait, promptBetweenWait, promptFollowWait = leave, answer, between, follow
+	})
 	ft := &fakePromptTarget{id: "sim1", prompts: prompts}
 	m := NewManager(target.Options{})
 	m.Register(ft)
@@ -367,6 +374,70 @@ func TestAnswerReportsThePromptThatFollows(t *testing.T) {
 	}
 }
 
+// iOS shows the app for about a second between the two contacts prompts.
+func TestContinueWaitsForThePromptItLeadsTo(t *testing.T) {
+	for name, c := range map[string]struct {
+		choice string
+		after  time.Duration
+		want   string
+	}{
+		"the second prompt comes up": {"continue", 300 * time.Millisecond, "Location?"},
+		"none does":                  {"continue", time.Hour, ""},
+		"another choice":             {"deny", 300 * time.Millisecond, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, ft := promptServer(t, "More to ask?")
+			p := blocked(t, agentInput(s, `{"action":"tap","x":100,"y":110}`))
+			var once sync.Once
+			ft.onTap = func() {
+				once.Do(func() {
+					timer := time.AfterFunc(c.after, func() { ft.show("Location?") })
+					t.Cleanup(func() { timer.Stop() })
+				})
+			}
+			rec := agentInput(s, answerBody(p.ID, c.choice))
+			var ir InputResponse
+			if err := json.Unmarshal(rec.Body.Bytes(), &ir); err != nil || rec.Code != http.StatusOK {
+				t.Fatalf("answer: %d %s", rec.Code, rec.Body)
+			}
+			got := ""
+			if ir.Prompt != nil {
+				got = ir.Prompt.Message
+			}
+			if got != c.want {
+				t.Errorf("next prompt = %q, want %q", got, c.want)
+			}
+			if len(ft.tapped()) != 1 {
+				t.Errorf("taps = %v; want one", ft.taps)
+			}
+		})
+	}
+}
+
+func TestALookThatHangsDoesNotHideThePromptAfterContinue(t *testing.T) {
+	s, ft := promptServer(t, "More to ask?")
+	p := blocked(t, agentInput(s, `{"action":"tap","x":100,"y":110}`))
+	ft.onTap = func() {
+		looks := 0
+		ft.onFind = func() {
+			switch looks++; looks {
+			case 2: // the first look after the tap saw the app
+				time.Sleep(promptFollowWait + 50*time.Millisecond)
+			case 3:
+				ft.show("Location?")
+			}
+		}
+	}
+	rec := agentInput(s, answerBody(p.ID, "continue"))
+	var ir InputResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &ir); err != nil || rec.Code != http.StatusOK {
+		t.Fatalf("answer: %d %s", rec.Code, rec.Body)
+	}
+	if ir.Prompt == nil || ir.Prompt.Message != "Location?" {
+		t.Errorf("next prompt = %+v", ir.Prompt)
+	}
+}
+
 func TestAnswersThatDoNotSettleThePrompt(t *testing.T) {
 	s, ft := promptServer(t, "Contacts?")
 	p := blocked(t, agentInput(s, `{"action":"tap","x":100,"y":110}`))
@@ -440,8 +511,8 @@ func TestAnswerWaitsForTheAppToComeBack(t *testing.T) {
 	}
 }
 
-// The contacts prompt's second screen on iOS never shows an app, and an answer
-// that opened it still succeeds, without holding up the input after it.
+// A system screen loupe cannot read never shows an app, and an answer that
+// opened one still succeeds, without holding up the input after it.
 func TestAnswerDoesNotWaitForeverForTheApp(t *testing.T) {
 	s, ft := promptServer(t, "Contacts?")
 	ft.closing = time.Hour

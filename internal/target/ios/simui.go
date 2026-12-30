@@ -129,9 +129,14 @@ func (s *Simulator) dumpTree(ctx context.Context, w, h int) (*target.UI, error) 
 	return parseAXTree([]byte(out), w, h)
 }
 
-// fillBars fills in bars that list no children (simfill.go). A failed hit
-// test keeps the tree as dumped, plus whatever was found before it.
+// fillBars fills in bars that list no children (simfill.go), or the whole
+// screen when it lists nothing (simbare.go). A failed hit test keeps the tree
+// as dumped, plus whatever was found before it.
 func (s *Simulator) fillBars(ctx context.Context, ui *target.UI) {
+	if bareScreen(ui) {
+		s.fillScreen(ctx, ui)
+		return
+	}
 	if s.canHit(ctx) {
 		_ = fillByHit(ui, func(x, y int) (*target.Node, error) { return s.hitAt(ctx, x, y, ui.Scale) })
 	}
