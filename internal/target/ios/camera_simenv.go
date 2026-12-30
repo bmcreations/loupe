@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -22,29 +23,22 @@ func isLoupecam(insert string) bool {
 	return strings.HasPrefix(filepath.Base(insert), "loupecam-") && strings.HasSuffix(insert, ".dylib")
 }
 
-// cameraEnvCalls is the launchctl calls that bring the simulator's
-// environment in line with what is staged: the shim and the file while an
-// image is staged, neither once it is cleared. An insert that is not
-// loupe's is someone else's, and is left alone either way.
-func cameraEnvCalls(staged, lib, current string) [][]string {
+// cameraEnvCall leaves someone else's insert alone, even on a clear.
+func cameraEnvCall(staged, lib, current, file string) []string {
 	if current != "" && !isLoupecam(current) {
 		return nil
 	}
 	if staged != "" {
-		// The file first: an app that starts between the two calls then
-		// finds it when the shim loads.
-		return [][]string{
-			{"setenv", "LOUPE_CAMERA_FILE", staged},
-			{"setenv", "DYLD_INSERT_LIBRARIES", lib},
+		// Another server can have changed the file without changing the shim.
+		if current == lib && file == staged {
+			return nil
 		}
+		return []string{"setenv", "LOUPE_CAMERA_FILE", staged, "DYLD_INSERT_LIBRARIES", lib}
 	}
 	if current == "" {
 		return nil
 	}
-	return [][]string{
-		{"unsetenv", "DYLD_INSERT_LIBRARIES"},
-		{"unsetenv", "LOUPE_CAMERA_FILE"},
-	}
+	return []string{"unsetenv", "DYLD_INSERT_LIBRARIES", "LOUPE_CAMERA_FILE"}
 }
 
 // syncCameraEnv sets or clears the shim in the simulator's launchd to match
@@ -54,14 +48,26 @@ func (s *Simulator) syncCameraEnv(ctx context.Context) error {
 	return s.syncCameraEnvWith(ctx, launchctlOn)
 }
 
-// syncCameraEnvWith is syncCameraEnv with launchctl run through launchctl.
+// syncCameraEnvWith reads both variables in parallel. Wait for both even
+// on error so a passive sync holds the simulator lock until they finish.
 func (s *Simulator) syncCameraEnvWith(ctx context.Context, launchctl func(context.Context, string, ...string) ([]byte, error)) error {
 	udid := s.UDID()
+	var wg sync.WaitGroup
+	var file []byte
+	var fileErr error
+	wg.Go(func() {
+		file, fileErr = launchctl(ctx, udid, "getenv", "LOUPE_CAMERA_FILE")
+	})
 	out, err := launchctl(ctx, udid, "getenv", "DYLD_INSERT_LIBRARIES")
+	wg.Wait()
 	if err != nil {
 		return err
 	}
-	current := strings.TrimSpace(string(out))
+	if fileErr != nil {
+		return fileErr
+	}
+	// Strip only the newline from getenv. Spaces are part of the path.
+	current := strings.TrimSuffix(string(out), "\n")
 	staged := s.stagedCamera()
 	lib := ""
 	if staged != "" {
@@ -69,15 +75,14 @@ func (s *Simulator) syncCameraEnvWith(ctx context.Context, launchctl func(contex
 			return err
 		}
 	}
-	calls := cameraEnvCalls(staged, lib, current)
-	for _, c := range calls {
-		if _, err := launchctl(ctx, udid, c...); err != nil {
-			return err
-		}
+	call := cameraEnvCall(staged, lib, current, strings.TrimSuffix(string(file), "\n"))
+	if call == nil {
+		return nil
 	}
-	if len(calls) > 0 {
-		s.traceCamera(map[string]any{"kind": "camera-env", "target": s.ID(), "staged": staged != "", "calls": len(calls)})
+	if _, err := launchctl(ctx, udid, call...); err != nil {
+		return err
 	}
+	s.traceCamera(map[string]any{"kind": "camera-env", "target": s.ID(), "staged": staged != "", "calls": 1})
 	return nil
 }
 
