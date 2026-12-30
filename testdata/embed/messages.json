@@ -1,0 +1,549 @@
+{
+  "about": "The postMessage bridge between a host and an embedded view. `hostToView` and `viewToHost`: `want` is what the receiver keeps of `data`, null when it drops the message. `viewAccepts` and `hostAccepts` say whether each side acts on an event. In viewAccepts `established` is the origin that has said hello, null before one. `source` is a node's source and the loupe.openSource body it becomes.",
+  "hostOrigin": "vscode-webview://1k3v0c7m9q2d5s8f4h6j",
+  "loupeOrigin": "https://localhost:18456",
+  "hostToView": [
+    {
+      "name": "hello",
+      "data": {
+        "type": "loupe.hello",
+        "v": 1,
+        "nonce": "b7Jx0n2TqY5kLw9RzP3mVg"
+      },
+      "want": {
+        "type": "loupe.hello",
+        "v": 1,
+        "nonce": "b7Jx0n2TqY5kLw9RzP3mVg"
+      }
+    },
+    {
+      "name": "follow whichever agent is active",
+      "data": {
+        "type": "loupe.follow",
+        "mode": "active"
+      },
+      "want": {
+        "type": "loupe.follow",
+        "mode": "active"
+      }
+    },
+    {
+      "name": "follow one session",
+      "data": {
+        "type": "loupe.follow",
+        "mode": "session:0f6c2b1e-6a34-4c58-9d0b-52d1f0a7c911"
+      },
+      "want": {
+        "type": "loupe.follow",
+        "mode": "session:0f6c2b1e-6a34-4c58-9d0b-52d1f0a7c911"
+      }
+    },
+    {
+      "name": "unknown fields are dropped",
+      "data": {
+        "type": "loupe.hello",
+        "v": 1,
+        "nonce": "b7Jx0n2TqY5kLw9RzP3mVg",
+        "theme": "dark"
+      },
+      "want": {
+        "type": "loupe.hello",
+        "v": 1,
+        "nonce": "b7Jx0n2TqY5kLw9RzP3mVg"
+      }
+    },
+    {
+      "name": "a version this view does not speak",
+      "data": {
+        "type": "loupe.hello",
+        "v": 2,
+        "nonce": "b7Jx0n2TqY5kLw9RzP3mVg"
+      },
+      "want": null
+    },
+    {
+      "name": "a hello with no nonce",
+      "data": {
+        "type": "loupe.hello",
+        "v": 1
+      },
+      "want": null
+    },
+    {
+      "name": "a follow mode that does not exist",
+      "data": {
+        "type": "loupe.follow",
+        "mode": "latest"
+      },
+      "want": null
+    },
+    {
+      "name": "an unknown type",
+      "data": {
+        "type": "loupe.eval",
+        "code": "1+1"
+      },
+      "want": null
+    },
+    {
+      "name": "a view's own message sent back to it",
+      "data": {
+        "type": "loupe.ready",
+        "v": 1,
+        "nonce": "b7Jx0n2TqY5kLw9RzP3mVg",
+        "capabilities": [
+          "claims",
+          "embed",
+          "follow"
+        ]
+      },
+      "want": null
+    },
+    {
+      "name": "another library's message",
+      "data": "webpackHotUpdate8f2c",
+      "want": null
+    },
+    {
+      "name": "null",
+      "data": null,
+      "want": null
+    }
+  ],
+  "viewToHost": [
+    {
+      "name": "ready",
+      "data": {
+        "type": "loupe.ready",
+        "v": 1,
+        "nonce": "b7Jx0n2TqY5kLw9RzP3mVg",
+        "capabilities": [
+          "claims",
+          "embed",
+          "follow"
+        ]
+      },
+      "want": {
+        "type": "loupe.ready",
+        "v": 1,
+        "nonce": "b7Jx0n2TqY5kLw9RzP3mVg",
+        "capabilities": [
+          "claims",
+          "embed",
+          "follow"
+        ]
+      }
+    },
+    {
+      "name": "streaming a claimed simulator",
+      "data": {
+        "type": "loupe.state",
+        "target": "sim:5E0B7C1A-3D52-4F7E-9C38-A1D6E4F20B97",
+        "label": "iPhone 17 Pro",
+        "follow": "active",
+        "paused": false,
+        "claim": {
+          "agent": "claude",
+          "session": "0f6c2b1e-6a34-4c58-9d0b-52d1f0a7c911"
+        },
+        "state": "streaming"
+      },
+      "want": {
+        "type": "loupe.state",
+        "target": "sim:5E0B7C1A-3D52-4F7E-9C38-A1D6E4F20B97",
+        "label": "iPhone 17 Pro",
+        "follow": "active",
+        "paused": false,
+        "claim": {
+          "agent": "claude",
+          "session": "0f6c2b1e-6a34-4c58-9d0b-52d1f0a7c911"
+        },
+        "state": "streaming"
+      }
+    },
+    {
+      "name": "waiting for a device",
+      "data": {
+        "type": "loupe.state",
+        "target": null,
+        "label": "",
+        "follow": "session:0f6c2b1e-6a34-4c58-9d0b-52d1f0a7c911",
+        "paused": false,
+        "claim": null,
+        "state": "waiting"
+      },
+      "want": {
+        "type": "loupe.state",
+        "target": null,
+        "label": "",
+        "follow": "session:0f6c2b1e-6a34-4c58-9d0b-52d1f0a7c911",
+        "paused": false,
+        "claim": null,
+        "state": "waiting"
+      }
+    },
+    {
+      "name": "following paused on a device nobody claimed",
+      "data": {
+        "type": "loupe.state",
+        "target": "avd:Pixel_10",
+        "label": "Pixel 10",
+        "follow": "active",
+        "paused": true,
+        "claim": null,
+        "state": "streaming"
+      },
+      "want": {
+        "type": "loupe.state",
+        "target": "avd:Pixel_10",
+        "label": "Pixel 10",
+        "follow": "active",
+        "paused": true,
+        "claim": null,
+        "state": "streaming"
+      }
+    },
+    {
+      "name": "booting",
+      "data": {
+        "type": "loupe.state",
+        "target": "avd:Pixel_10",
+        "label": "Pixel 10",
+        "follow": "active",
+        "paused": false,
+        "claim": {
+          "agent": "claude",
+          "session": "0f6c2b1e-6a34-4c58-9d0b-52d1f0a7c911"
+        },
+        "state": "booting"
+      },
+      "want": {
+        "type": "loupe.state",
+        "target": "avd:Pixel_10",
+        "label": "Pixel 10",
+        "follow": "active",
+        "paused": false,
+        "claim": {
+          "agent": "claude",
+          "session": "0f6c2b1e-6a34-4c58-9d0b-52d1f0a7c911"
+        },
+        "state": "booting"
+      }
+    },
+    {
+      "name": "a phone that needs a cable",
+      "data": {
+        "type": "loupe.state",
+        "target": "ios:00008140-000A1C2E3F80801C",
+        "label": "Test iPhone",
+        "follow": "active",
+        "paused": false,
+        "claim": {
+          "agent": "claude",
+          "session": "0f6c2b1e-6a34-4c58-9d0b-52d1f0a7c911"
+        },
+        "state": "blocked"
+      },
+      "want": {
+        "type": "loupe.state",
+        "target": "ios:00008140-000A1C2E3F80801C",
+        "label": "Test iPhone",
+        "follow": "active",
+        "paused": false,
+        "claim": {
+          "agent": "claude",
+          "session": "0f6c2b1e-6a34-4c58-9d0b-52d1f0a7c911"
+        },
+        "state": "blocked"
+      }
+    },
+    {
+      "name": "open a source line",
+      "data": {
+        "type": "loupe.openSource",
+        "file": "MessageList.kt",
+        "line": 661
+      },
+      "want": {
+        "type": "loupe.openSource",
+        "file": "MessageList.kt",
+        "line": 661
+      }
+    },
+    {
+      "name": "a relative path",
+      "data": {
+        "type": "loupe.openSource",
+        "file": "feature/chat/MessageList.kt",
+        "line": 661
+      },
+      "want": {
+        "type": "loupe.openSource",
+        "file": "feature/chat/MessageList.kt",
+        "line": 661
+      }
+    },
+    {
+      "name": "a flag was raised",
+      "data": {
+        "type": "loupe.flagRaised",
+        "flagId": 42,
+        "target": "sim:5E0B7C1A-3D52-4F7E-9C38-A1D6E4F20B97"
+      },
+      "want": {
+        "type": "loupe.flagRaised",
+        "flagId": 42,
+        "target": "sim:5E0B7C1A-3D52-4F7E-9C38-A1D6E4F20B97"
+      }
+    },
+    {
+      "name": "unknown fields are dropped",
+      "data": {
+        "type": "loupe.openSource",
+        "file": "MessageList.kt",
+        "line": 661,
+        "column": 4
+      },
+      "want": {
+        "type": "loupe.openSource",
+        "file": "MessageList.kt",
+        "line": 661
+      }
+    },
+    {
+      "name": "an absolute path",
+      "data": {
+        "type": "loupe.openSource",
+        "file": "/Users/dev/app/MessageList.kt",
+        "line": 661
+      },
+      "want": null
+    },
+    {
+      "name": "a path that climbs out of the workspace",
+      "data": {
+        "type": "loupe.openSource",
+        "file": "../../.ssh/config",
+        "line": 661
+      },
+      "want": null
+    },
+    {
+      "name": "a line that is not a positive integer",
+      "data": {
+        "type": "loupe.openSource",
+        "file": "MessageList.kt",
+        "line": 0
+      },
+      "want": null
+    },
+    {
+      "name": "an unknown type",
+      "data": {
+        "type": "loupe.run",
+        "command": "workbench.action.terminal.new"
+      },
+      "want": null
+    }
+  ],
+  "viewAccepts": [
+    {
+      "name": "hello from the parent",
+      "established": null,
+      "source": "parent",
+      "origin": "vscode-webview://1k3v0c7m9q2d5s8f4h6j",
+      "data": {
+        "type": "loupe.hello",
+        "v": 1,
+        "nonce": "b7Jx0n2TqY5kLw9RzP3mVg"
+      },
+      "accept": true
+    },
+    {
+      "name": "hello from another window",
+      "established": null,
+      "source": "other",
+      "origin": "https://example.com",
+      "data": {
+        "type": "loupe.hello",
+        "v": 1,
+        "nonce": "b7Jx0n2TqY5kLw9RzP3mVg"
+      },
+      "accept": false
+    },
+    {
+      "name": "hello in a top-level tab, whose parent is itself",
+      "established": null,
+      "source": "self",
+      "origin": "https://localhost:18456",
+      "data": {
+        "type": "loupe.hello",
+        "v": 1,
+        "nonce": "b7Jx0n2TqY5kLw9RzP3mVg"
+      },
+      "accept": false
+    },
+    {
+      "name": "follow before any hello",
+      "established": null,
+      "source": "parent",
+      "origin": "vscode-webview://1k3v0c7m9q2d5s8f4h6j",
+      "data": {
+        "type": "loupe.follow",
+        "mode": "active"
+      },
+      "accept": false
+    },
+    {
+      "name": "follow from the host that said hello",
+      "established": "vscode-webview://1k3v0c7m9q2d5s8f4h6j",
+      "source": "parent",
+      "origin": "vscode-webview://1k3v0c7m9q2d5s8f4h6j",
+      "data": {
+        "type": "loupe.follow",
+        "mode": "active"
+      },
+      "accept": true
+    },
+    {
+      "name": "follow from the parent at another origin",
+      "established": "vscode-webview://1k3v0c7m9q2d5s8f4h6j",
+      "source": "parent",
+      "origin": "https://example.com",
+      "data": {
+        "type": "loupe.follow",
+        "mode": "active"
+      },
+      "accept": false
+    },
+    {
+      "name": "a second hello from another origin",
+      "established": "vscode-webview://1k3v0c7m9q2d5s8f4h6j",
+      "source": "parent",
+      "origin": "https://example.com",
+      "data": {
+        "type": "loupe.hello",
+        "v": 1,
+        "nonce": "b7Jx0n2TqY5kLw9RzP3mVg"
+      },
+      "accept": false
+    }
+  ],
+  "hostAccepts": [
+    {
+      "name": "the iframe at loupe's origin",
+      "source": "frame",
+      "origin": "https://localhost:18456",
+      "data": {
+        "type": "loupe.ready",
+        "v": 1,
+        "nonce": "b7Jx0n2TqY5kLw9RzP3mVg",
+        "capabilities": [
+          "claims",
+          "embed",
+          "follow"
+        ]
+      },
+      "accept": true
+    },
+    {
+      "name": "another window at loupe's origin",
+      "source": "other",
+      "origin": "https://localhost:18456",
+      "data": {
+        "type": "loupe.ready",
+        "v": 1,
+        "nonce": "b7Jx0n2TqY5kLw9RzP3mVg",
+        "capabilities": [
+          "claims",
+          "embed",
+          "follow"
+        ]
+      },
+      "accept": false
+    },
+    {
+      "name": "the iframe after it moved to another origin",
+      "source": "frame",
+      "origin": "https://example.com",
+      "data": {
+        "type": "loupe.ready",
+        "v": 1,
+        "nonce": "b7Jx0n2TqY5kLw9RzP3mVg",
+        "capabilities": [
+          "claims",
+          "embed",
+          "follow"
+        ]
+      },
+      "accept": false
+    },
+    {
+      "name": "the iframe over plain http",
+      "source": "frame",
+      "origin": "http://localhost:18456",
+      "data": {
+        "type": "loupe.ready",
+        "v": 1,
+        "nonce": "b7Jx0n2TqY5kLw9RzP3mVg",
+        "capabilities": [
+          "claims",
+          "embed",
+          "follow"
+        ]
+      },
+      "accept": false
+    }
+  ],
+  "source": [
+    {
+      "source": "MessageList.kt:661",
+      "want": {
+        "file": "MessageList.kt",
+        "line": 661
+      }
+    },
+    {
+      "source": "feature/chat/MessageList.kt:661",
+      "want": {
+        "file": "feature/chat/MessageList.kt",
+        "line": 661
+      }
+    },
+    {
+      "source": "ChatView.swift:48",
+      "want": {
+        "file": "ChatView.swift",
+        "line": 48
+      }
+    },
+    {
+      "source": "MessageList.kt",
+      "want": null
+    },
+    {
+      "source": "MessageList.kt:0",
+      "want": null
+    },
+    {
+      "source": "/Users/dev/app/MessageList.kt:661",
+      "want": null
+    },
+    {
+      "source": "C:\\app\\MessageList.kt:661",
+      "want": null
+    },
+    {
+      "source": "../MessageList.kt:661",
+      "want": null
+    },
+    {
+      "source": "",
+      "want": null
+    },
+    {
+      "source": null,
+      "want": null
+    }
+  ]
+}

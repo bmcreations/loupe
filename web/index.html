@@ -34,8 +34,11 @@
 })();
 // Peek, applied before first paint so the pop-up never shows the top bar it
 // is about to hide. Kept in step with peek.js's isPeek by hand.
+// An embedded view (embed.js's isEmbed) has no top bar either, so it takes the
+// same class as well as its own. Only ?peek itself makes peek.js size a window.
 (function () {
   try {
+    if (/[?&]embed(=|&|$)/.test(window.location.search)) document.documentElement.classList.add('peek', 'embed');
     if (/[?&]peek(=|&|$)/.test(window.location.search)) document.documentElement.classList.add('peek');
   } catch (e) { /* no URL: not a peek */ }
 })();

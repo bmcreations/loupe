@@ -309,6 +309,11 @@ var endpoints = []endpoint{
 	// 409 with code "claimedBy": another agent holds it, `claim` says who.
 	{"POST /api/claims 409", dirResponse, httpapi.ErrorResponse{}},
 	{"DELETE /api/claims 409", dirResponse, httpapi.ErrorResponse{}},
+	// ?mode=active|session:<id>&after=<rev>&waitMs=: held until rev differs
+	// from after, or waitMs (at most 30000) ends. 501 while the server's
+	// capabilities lack "follow".
+	{"GET /api/follow", dirResponse, httpapi.FollowResponse{}},
+	{"GET /api/follow 501", dirResponse, httpapi.ErrorResponse{}},
 	// ?target=&after=<seq>&wait=: with after, held until seq moves past it
 	// or wait (at most 30 s) ends. transaction is null when there is none.
 	{"GET /api/transactions", dirResponse, httpapi.TransactionsResponse{}},
@@ -348,6 +353,9 @@ var endpoints = []endpoint{
 	{"POST /api/pairings 201", dirResponse, httpapi.PairingResponse{}},
 	// 403: the caller is a session without canPair.
 	{"POST /api/pairings 403", dirResponse, httpapi.ErrorResponse{}},
+	// 501: embedOnly or ttlSeconds, while the server's capabilities lack
+	// "embedOnlyCodes".
+	{"POST /api/pairings 501", dirResponse, httpapi.ErrorResponse{}},
 	{"GET /api/pairings/approval", dirResponse, httpapi.ApprovalInfo{}},
 	{"POST /api/pairings/approval request", dirRequest, httpapi.ApprovalRequest{}},
 	{"POST /api/pairings/approval", dirResponse, httpapi.ApprovalEvent{}},
@@ -475,6 +483,9 @@ var marshalerSchemas = map[reflect.Type]map[string]any{
 //     ever called.
 //   - "scale" is above 0, which handleInput checks before calling the
 //     Pincher.
+//   - "ttlSeconds" is httpapi.PairingTTLMin/PairingTTLMax. It is the one
+//     entry ahead of its handler: handlePairings answers 501 to any value
+//     until it can set a code's lifetime.
 //
 // InputRequest's "action" field carries no entry: since inputActionSchemas
 // (below) gives POST /api/input's request body one oneOf variant per
@@ -491,6 +502,9 @@ var fieldOverrides = map[reflect.Type]map[string]map[string]any{
 		"button": {"enum": stringsToAny(android.ButtonNames())},
 		"to":     {"minimum": httpapi.InputToMin, "maximum": httpapi.InputToMax},
 		"scale":  {"exclusiveMinimum": 0},
+	},
+	reflect.TypeOf(httpapi.PairingRequest{}): {
+		"ttlSeconds": {"minimum": httpapi.PairingTTLMin, "maximum": httpapi.PairingTTLMax},
 	},
 }
 

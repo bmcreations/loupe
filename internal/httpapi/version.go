@@ -4,6 +4,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"slices"
 )
 
 // APIProtocol is the HTTP API's protocol number. It goes up only when an
@@ -31,6 +32,31 @@ var Capabilities = []string{
 	"managed-extensions",
 	"overlays",
 	"snapshots",
+}
+
+// Capabilities of the embedded view. Each is absent from Capabilities until
+// the change that implements it calls AddCapability, so a host never sees one
+// whose route still answers 501.
+const (
+	// CapEmbed: ?embed=1 pages sign in from a cross-site iframe and speak the
+	// host bridge.
+	CapEmbed = "embed"
+	// CapFollow: GET /api/follow answers.
+	CapFollow = "follow"
+	// CapEmbedOnlyCodes: POST /api/pairings honours embedOnly and ttlSeconds.
+	// Servers without it may ignore both fields and mint an ordinary code, so
+	// a host checks for it before it asks.
+	CapEmbedOnlyCodes = "embedOnlyCodes"
+	// CapAutostart: this build's `loupe start` starts the server on demand.
+	CapAutostart = "autostart"
+)
+
+// AddCapability adds name to Capabilities, in order and at most once. Call it
+// only from an init function: handlers read the list without a lock.
+func AddCapability(name string) {
+	if i, found := slices.BinarySearch(Capabilities, name); !found {
+		Capabilities = slices.Insert(Capabilities, i, name)
+	}
 }
 
 // distributions are the values Distribution may hold.

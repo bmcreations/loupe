@@ -1,0 +1,57 @@
+{
+  "name": "loupe-vscode",
+  "displayName": "Loupe",
+  "description": "Shows the Android or iOS device your agent is using, beside your code.",
+  "version": "0.0.0",
+  "private": true,
+  "publisher": "bmcreations",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/bmcreations/loupe.git",
+    "directory": "editors/vscode"
+  },
+  "engines": { "vscode": "^1.90.0" },
+  "categories": ["Other"],
+  "main": "./extension.js",
+  "contributes": {
+    "viewsContainers": {
+      "secondarySidebar": [
+        { "id": "loupe", "title": "Loupe", "icon": "$(device-mobile)" }
+      ],
+      "activitybar": [
+        { "id": "loupeSidebar", "title": "Loupe", "icon": "$(device-mobile)" }
+      ]
+    },
+    "views": {
+      "loupe": [
+        { "type": "webview", "id": "loupe.device", "name": "Device" }
+      ],
+      "loupeSidebar": [
+        { "type": "webview", "id": "loupe.deviceSidebar", "name": "Device", "when": "loupe.legacyHost" }
+      ]
+    },
+    "configuration": {
+      "title": "Loupe",
+      "properties": {
+        "loupe.url": {
+          "type": "string",
+          "default": "",
+          "description": "The loupe server's address. Empty tries https://localhost:18456, then http://127.0.0.1:18456."
+        },
+        "loupe.tokenFile": {
+          "type": "string",
+          "default": "~/Library/Caches/loupe/token",
+          "description": "The file holding the loupe server's token."
+        },
+        "loupe.follow": {
+          "type": "string",
+          "enum": ["active"],
+          "enumDescriptions": ["Follow the device an agent most recently claimed, drove or booted."],
+          "default": "active",
+          "description": "Which device the view shows."
+        }
+      }
+    }
+  }
+}
