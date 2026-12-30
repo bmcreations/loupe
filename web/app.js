@@ -55,7 +55,7 @@ import { mount as mountStreamConfig } from './streamconfig.js';
 import { mount as mountControl, MSG_CONTROL, MSG_TAKE_OVER, pillTop, pillBelow } from './control.js';
 import { mount as mountPip } from './pip.js';
 import { mount as mountPeek } from './peek.js';
-import { mount as mountEmbed, isEmbed, parseFollowMode, createSwitcher, tooNarrow, viewState } from './embed.js';
+import { mount as mountEmbed, isEmbed, parseFollowMode, createSwitcher, tooNarrow, viewState, START_HELP } from './embed.js';
 import { mount as mountZoom } from './zoom.js';
 import { collect as collectLayout, check as checkLayout } from './livecheck.js';
 import { connectionRows } from './connstats.js';
@@ -557,6 +557,14 @@ function mountEmbedBar() {
   return { root, pick, name, paused };
 }
 
+// The whole name is the button's tooltip, since a narrow strip cuts it short.
+function nameEmbedBar(p) {
+  if (!embedBar) return;
+  const name = p.targetLabel || p.targetId || '';
+  embedBar.name.textContent = name;
+  embedBar.pick.title = name;
+}
+
 // paintEmbed draws the strip and the page overlay for the embedded view. The
 // overlay is left alone while it already says the same thing, so its device
 // buttons do not move under a finger.
@@ -568,13 +576,13 @@ function paintEmbed() {
   const narrow = embedNarrow();
   if (embedBar) {
     embedBar.root.hidden = narrow || v.view !== 'target' || !focused().targetId;
-    embedBar.name.textContent = focused().targetLabel || focused().targetId || '';
+    nameEmbedBar(focused());
     embedBar.paused.hidden = !v.paused;
   }
   const waiting = v.view !== 'target';
   const showing = pageOverlay.state();
   if (!narrow && waiting && !embedAnswered) return;
-  const s = viewState(v, { rows: lastTargets, narrow, pick: !guest });
+  const s = viewState(v, { rows: lastTargets, listed: targetsListed, narrow, pick: !guest });
   if (!s) {
     if (embed.following() || /^embed/.test(showing || '')) pageOverlay.hide();
     return;
@@ -663,7 +671,7 @@ function refreshPill() {
       performance.now()
     ),
   });
-  if (embedBar) embedBar.name.textContent = p.targetLabel || p.targetId || '';
+  nameEmbedBar(p);
 }
 
 // What the dot means, spelled out. The dot is three colours and no words, so
@@ -690,6 +698,7 @@ if (typeof VideoDecoder === 'undefined') {
 // opens), so onPick can find the label for the id it was handed without a
 // second round trip.
 let lastTargets = [];
+let targetsListed = false; // the list has been read at least once
 let canCreate = false; // set once /api/devices/options answers; see canCreateReady
 
 // fetchTargetsLatest is fetchTargets (the pure round trip + shape check in
@@ -744,7 +753,7 @@ async function loadTargets() {
       return;
     }
     await canCreateReady;
-    pageOverlay.show(noDevicesState({ canCreate }), { retry: loadTargets, newDevice: openNewDevice, connectHelp: openConnectHelp });
+    pageOverlay.show(noDevicesState({ canCreate, help: embedded ? START_HELP : '' }), { retry: loadTargets, newDevice: openNewDevice, connectHelp: openConnectHelp });
     return;
   }
 
@@ -757,6 +766,7 @@ async function loadTargets() {
   // does nothing while the picker is closed.
   if (current) {
     lastTargets = list;
+    targetsListed = true;
     drawer.refresh(list);
     if (embed) embed.noteRows(list);
   }
@@ -1331,6 +1341,7 @@ setInterval(() => {
 function takeTargets(list) {
   const changed = !sameShown(lastTargets, list);
   lastTargets = list;
+  targetsListed = true;
   if (changed) drawer.refresh(list);
   if (embed) { embed.noteRows(list); paintEmbed(); }
   // A Peek or a reboot changes the window under the same target.

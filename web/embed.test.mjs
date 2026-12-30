@@ -605,6 +605,21 @@ await test('the page states', () => {
   assert.match(viewState({ view: 'blocked', target: D }, { rows: [row(D, { handsOff: true })] }).body, /hands off/i);
 });
 
+await test('a device on its way is the title, not one of the choices', () => {
+  const s = viewState({ view: 'waiting', booting: D }, { rows: [row(P), row(D)] });
+  assert.equal(s.title, `Label ${D} is starting`);
+  assert.deepEqual(s.actions.map((a) => a.target), [P]);
+  assert.equal(viewState({ view: 'waiting', booting: D }, { rows: [] }).title, `${D} is starting`);
+});
+
+await test('an empty list names both platforms, and says whether following still works', () => {
+  const s = viewState({ view: 'waiting' }, { rows: [] });
+  assert.equal(s.title, 'No devices yet');
+  assert.match(s.body, /iOS simulator.*Android emulator.*opens here by itself/);
+  assert.match(viewState({ view: 'waiting', unsupported: true }, { rows: [] }).body, /can\u2019t follow/);
+  assert.match(viewState({ view: 'waiting' }, { rows: [], listed: false }).title, /^Waiting/);
+});
+
 await test('a guest is offered no devices', () => {
   assert.deepEqual(viewState({ view: 'waiting' }, { rows: [row(P)], pick: false }).actions, []);
 });

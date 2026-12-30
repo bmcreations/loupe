@@ -325,11 +325,15 @@ export function createSwitcher({ go, setTimeout, clearTimeout }) {
 // tooNarrow reports whether a stage this wide shows a stream at all.
 export function tooNarrow(width) { return width < MIN_WIDTH; }
 
+// What to do about an empty device list, on either platform.
+export const START_HELP = 'Start an iOS simulator or an Android emulator, or plug in a phone.';
+
 // viewState is the overlay for a view (onView's argument), in states.js's
-// shape, or null when the stream shows. rows is GET /api/targets' list. pick is
-// false for a page that may not choose a device. An action with a target picks
-// that device; 'pick' opens the picker.
-export function viewState(v, { rows, narrow = false, pick = true }) {
+// shape, or null when the stream shows. rows is GET /api/targets' list, and
+// listed is false until it has been read once, so an unread list is not called
+// empty. pick is false for a page that may not choose a device. An action with
+// a target picks that device; 'pick' opens the picker.
+export function viewState(v, { rows, listed = true, narrow = false, pick = true }) {
   if (narrow) {
     return {
       key: 'embedNarrow', trace: 'Widen the panel', icon: 'warning',
@@ -347,14 +351,26 @@ export function viewState(v, { rows, narrow = false, pick = true }) {
       actions: pick ? [{ id: 'pick', label: 'Pick another device' }] : [],
     };
   }
+  if (!v.booting && listed && !rows.length) {
+    return {
+      key: 'embedEmpty', trace: 'No targets', icon: 'add', title: 'No devices yet',
+      body: `${START_HELP} ${v.unsupported
+        ? 'This version of loupe can\u2019t follow an agent.'
+        : 'When an agent claims a device, it opens here by itself.'}`,
+      actions: [],
+    };
+  }
   const booting = v.booting && ((rows.find((t) => t.id === v.booting) || {}).label || v.booting);
+  let title = 'Waiting for an agent to claim or boot a device';
   let body = 'It opens here when one does.';
-  if (booting) body = `${booting} is starting.`;
-  else if (v.unsupported) body = 'This version of loupe can\u2019t follow an agent. Pick a device, or update loupe.';
-  const open = pick ? rows.filter((t) => t.available !== false && t.state !== 'creating') : [];
+  if (booting) {
+    title = `${booting} is starting`;
+    body = 'It opens here when it is ready.';
+  } else if (v.unsupported) body = 'This version of loupe can\u2019t follow an agent. Pick a device, or update loupe.';
+  // The device already on its way is not offered as a choice.
+  const open = pick ? rows.filter((t) => t.id !== v.booting && t.available !== false && t.state !== 'creating') : [];
   return {
-    key: 'embedWaiting', trace: 'Waiting to follow', icon: 'progress',
-    title: 'Waiting for an agent to claim or boot a device', body,
+    key: 'embedWaiting', trace: 'Waiting to follow', icon: 'progress', title, body,
     actions: open.map((t) => ({ id: `target:${t.id}`, target: t.id, label: t.label || t.id })),
   };
 }
