@@ -1020,6 +1020,18 @@ func ForgetDeleted(ctx context.Context, udid string, listedAt time.Time) {
 	forget(ctx, udid, listedAt)
 }
 
+// SimulatorSetChangedAt is when a simulator was last created or deleted in the
+// default device set, or zero when that can't be read. Each one is a directory
+// there, so the parent's mtime moves with them. A boot or a rename doesn't
+// move it.
+func SimulatorSetChangedAt() time.Time {
+	fi, err := os.Stat(deviceDir(""))
+	if err != nil {
+		return time.Time{}
+	}
+	return fi.ModTime()
+}
+
 // deviceDir is udid's directory in the default device set. A var for tests.
 var deviceDir = func(udid string) string {
 	home, _ := os.UserHomeDir()

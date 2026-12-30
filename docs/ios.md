@@ -51,14 +51,16 @@ and simcap has only been run against iPhones.
   state first (one `simctl list`, about 0.1s), so a boot right after an
   outside shutdown boots it. During `Shutting Down` the boot waits for the
   shutdown to finish, up to 10s. `ui` and input still follow the 5s refresh.
-  A call that names a `sim:` id not listed yet lists simctl once before it
-  answers 404, at most every 2s, so `simctl create` followed at once by a boot
-  of the new id works. `GET /api/targets` lists simctl too, at most every 2s
-  and on a throttle of its own, and waits on it at most 1s, so the new
-  simulator is in the list as well. One of these listings runs at a time,
-  apart from the 5s poll: a call or list that arrives while one runs waits for
-  it. A call waits on simctl at most 3s in all, that listing and its own
-  together, then answers 404; a hung simctl runs on in the background.
+- **After `simctl create`**, pass the new `sim:<udid>` directly to boot.
+  A lookup of an unknown simulator asks simctl before answering 404, at
+  most once every 2s. It waits up to 3s in all, including any rescan already
+  running.
+- `GET /api/targets` waits for simctl, up to 1s and at most once every 2s,
+  only when a simulator was created or deleted since the last listing or no
+  listing has succeeded. So `simctl create` then `GET /api/targets` shows the
+  new simulator. Otherwise it answers from the last listing, and starts a
+  refresh in the background when that is at least 2s old. A simulator booted,
+  shut down or renamed outside loupe can take until the next 5s poll to show.
 - **A first boot** after `simctl create` or an OS update migrates data and can
   outrun a boot's `wait`. The 504 then says the simulator is still booting,
   with simctl's state and the time waited, and the boot goes on. `GET

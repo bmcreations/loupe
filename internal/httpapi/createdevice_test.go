@@ -471,6 +471,47 @@ func TestCreateSimulatorRowThenSyncsTheManager(t *testing.T) {
 	}
 }
 
+// The creator syncs the real simulator target. Stub xcrun for its lifecycle
+// commands, but give the picker no rescan to fix up a stale row.
+func TestTargetsReflectsSimulatorActionsWithoutARescan(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("HOME", dir)
+	t.Setenv("XDG_CACHE_HOME", dir)
+	t.Setenv("PATH", dir)
+	if err := os.WriteFile(filepath.Join(dir, "xcrun"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	e := devServer(t, false, true)
+	if code := post(e, `{"platform":"ios","os":"`+rt27+`","device":"`+ip17+`","name":"Fresh"}`); code != http.StatusAccepted {
+		t.Fatalf("create = %d", code)
+	}
+	if rec := <-e.trace; rec["outcome"] != "ok" {
+		t.Fatalf("create = %v", rec)
+	}
+	const id = "sim:AAAA-1111"
+	check := func(stopped bool) {
+		t.Helper()
+		if row, ok := targetRow(t, e.s, id); !ok || row.BootsOnOpen != stopped {
+			t.Fatalf("row = %+v, want %s with bootsOnOpen=%v", row, id, stopped)
+		}
+	}
+	check(true)
+	for _, action := range []string{"boot", "shutdown"} {
+		w := do(e.s, http.MethodPost, "/api/devices/"+action+"?target="+id, "")
+		if w.Code != http.StatusOK {
+			t.Fatalf("%s = %d %s", action, w.Code, w.Body)
+		}
+		check(action == "shutdown")
+	}
+	w := do(e.s, http.MethodDelete, "/api/devices?target="+id, "")
+	if w.Code != http.StatusNoContent {
+		t.Fatalf("delete = %d %s", w.Code, w.Body)
+	}
+	if _, ok := targetRow(t, e.s, id); ok {
+		t.Fatal("deleted simulator is still listed")
+	}
+}
+
 func TestCreateSimulatorFailureUsesStdoutMessage(t *testing.T) {
 	e := devServer(t, false, true)
 	e.tools.simFail = true
