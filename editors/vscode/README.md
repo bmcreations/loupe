@@ -6,8 +6,9 @@ versions of VS Code.
 
 ## Connect to Loupe
 
-The extension needs a [Loupe server](https://github.com/bmcreations/loupe/blob/main/docs/getting-started.md).
-On a Mac, install it with Homebrew and run `loupe setup`.
+The extension needs a [Loupe server](https://github.com/bmcreations/loupe/blob/main/docs/getting-started.md)
+newer than v0.17.0. On a Mac, install it with Homebrew and run `loupe setup`.
+If you already have it, run `brew upgrade loupe`.
 
 ```sh
 brew install bmcreations/tap/loupe
@@ -16,7 +17,8 @@ loupe setup
 
 The extension adds a viewer. To let your agent drive devices, accept
 **Connect VS Code?** during setup and approve the MCP server in VS Code.
-If setup can't find the `code` command, [register the server manually](https://github.com/bmcreations/loupe/blob/main/docs/getting-started.md#vs-code).
+If setup can't find the `code` command,
+[register the server manually](https://github.com/bmcreations/loupe/blob/main/docs/getting-started.md#vs-code).
 
 Open **Device** in the Loupe view. If the local server is stopped, click
 **Start Loupe**. If the view asks you to update Loupe, update the server.
