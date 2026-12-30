@@ -419,15 +419,57 @@ func (e *Emulator) keepWarm(ctx context.Context, serial, snapshot, logPath strin
 // under this AVD's name is the bug choosing ports at boot exists to prevent.
 func (e *Emulator) awaitBoot(ctx context.Context) (*Device, error) {
 	serial := "emulator-" + strconv.Itoa(e.port)
-	if err := e.adb.WaitForBoot(ctx, serial, e.bootBudget(ctx)); err != nil {
-		if closed(e.exited) {
-			return nil, e.bootFailure(fmt.Errorf("emulator %s exited while booting: %w (check that -gpu %s is supported on this host)", e.cfg.AVD, err, e.cfg.GPU), serial)
-		}
-		return nil, e.bootFailure(err, serial)
+	budget := e.bootBudget(ctx)
+
+	// The SDK launcher execs qemu in place. A launcher that spawns it
+	// instead can exit while qemu is still booting on our port.
+	exited := e.exited
+	gone := func() bool {
+		probe, cancel := context.WithTimeout(ctx, statusProbe)
+		defer cancel()
+		p := readAVDProc(probe, e.cfg.AVD)
+		return p.read && (p.qemu.PID == 0 || p.qemu.Port != 0 && p.qemu.Port != e.port)
 	}
-	name, err := nameEmulator(ctx, e.adb, serial)
-	if err != nil {
-		return nil, err
+	failure := func() error {
+		err := bootTimeoutError(serial, budget)
+		return e.bootFailure(fmt.Errorf("emulator %s exited while booting: %w (check that -gpu %s is supported on this host)", e.cfg.AVD, err, e.cfg.GPU), serial)
+	}
+	if closed(exited) {
+		if gone() {
+			return nil, failure()
+		}
+		exited = nil
+	}
+
+	// Cancel both a stuck adb command and the sleep between polls. Keep
+	// watching through the name check so a final getprop cannot win an exit.
+	wait, cancel := context.WithCancel(ctx)
+	defer cancel()
+	done := make(chan struct{})
+	var name string
+	var bootErr, nameErr error
+	go func() {
+		defer close(done)
+		bootErr = e.adb.waitForBoot(wait, serial, budget, wait.Done())
+		if bootErr == nil {
+			name, nameErr = nameEmulator(wait, e.adb, serial)
+		}
+	}()
+	select {
+	case <-exited:
+	case <-done:
+	}
+	if exited != nil && closed(exited) && gone() {
+		cancel()
+		<-done
+		return nil, failure()
+	}
+	<-done
+	if bootErr != nil {
+		return nil, e.bootFailure(bootErr, serial)
+	}
+	if nameErr != nil {
+		return nil, nameErr
 	}
 	if name != e.cfg.AVD {
 		return nil, fmt.Errorf("%s is running %s, not %s", serial, name, e.cfg.AVD)

@@ -207,6 +207,12 @@ func parseDevices(out string) ([]DeviceInfo, error) {
 // than adb reporting "device". Streaming before boot completes yields a black
 // frame stream with no error, so this wait is load bearing for emulators.
 func (a ADB) WaitForBoot(ctx context.Context, serial string, budget time.Duration) error {
+	return a.waitForBoot(ctx, serial, budget, nil)
+}
+
+// wake is ctx.Done() for a boot watching its own emulator process. Other
+// callers still check cancellation at the start of each poll.
+func (a ADB) waitForBoot(ctx context.Context, serial string, budget time.Duration, wake <-chan struct{}) error {
 	deadline := time.Now().Add(budget)
 	for time.Now().Before(deadline) {
 		select {
@@ -220,8 +226,15 @@ func (a ADB) WaitForBoot(ctx context.Context, serial string, budget time.Duratio
 		}
 		// Short, because a boot from a snapshot is about 2s and arrives with
 		// sys.boot_completed already 1: a 500ms poll was a quarter of it.
-		time.Sleep(100 * time.Millisecond)
+		select {
+		case <-wake:
+		case <-time.After(100 * time.Millisecond):
+		}
 	}
+	return bootTimeoutError(serial, budget)
+}
+
+func bootTimeoutError(serial string, budget time.Duration) error {
 	return fmt.Errorf("device %s did not finish booting within %s", serial, budget)
 }
 
