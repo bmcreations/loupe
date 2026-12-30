@@ -1,0 +1,1572 @@
+{
+  "about": "Following an agent's device. `select` is the server's pick (GET /api/follow): `targets` and `boots` are what the server knows, `want` the answer without rev, mode and paused. `badModes` answer 400. `client` is web/embed.js's followStep: `at` is milliseconds, `want` the action, null for none.",
+  "select": [
+    {
+      "name": "active: the newest claim wins, whatever the list order",
+      "mode": "active",
+      "targets": [
+        {
+          "id": "avd:Pixel_10",
+          "available": true,
+          "state": "up",
+          "claim": {
+            "agent": "claude",
+            "session": "0f6c2b1e-6a34-4c58-9d0b-52d1f0a7c911",
+            "since": "2026-12-29T10:04:00Z"
+          }
+        },
+        {
+          "id": "sim:5E0B7C1A-3D52-4F7E-9C38-A1D6E4F20B97",
+          "available": true,
+          "state": "up",
+          "claim": {
+            "agent": "codex",
+            "session": "7b91d3aa-20c4-4e0f-8f3e-c1a4be5d6620",
+            "since": "2026-12-29T10:06:30Z"
+          }
+        },
+        {
+          "id": "39061FDJH00B7K",
+          "available": true,
+          "state": "up"
+        }
+      ],
+      "boots": [],
+      "want": {
+        "target": "sim:5E0B7C1A-3D52-4F7E-9C38-A1D6E4F20B97",
+        "reason": "claim",
+        "agent": "codex",
+        "session": "7b91d3aa-20c4-4e0f-8f3e-c1a4be5d6620",
+        "since": "2026-12-29T10:06:30Z",
+        "state": "up",
+        "readiness": "ready"
+      }
+    },
+    {
+      "name": "active: claims made in the same second go to the lower target id",
+      "mode": "active",
+      "targets": [
+        {
+          "id": "sim:5E0B7C1A-3D52-4F7E-9C38-A1D6E4F20B97",
+          "available": true,
+          "state": "up",
+          "claim": {
+            "agent": "codex",
+            "session": "7b91d3aa-20c4-4e0f-8f3e-c1a4be5d6620",
+            "since": "2026-12-29T10:04:00Z"
+          }
+        },
+        {
+          "id": "avd:Pixel_10",
+          "available": true,
+          "state": "up",
+          "claim": {
+            "agent": "claude",
+            "session": "0f6c2b1e-6a34-4c58-9d0b-52d1f0a7c911",
+            "since": "2026-12-29T10:04:00Z"
+          }
+        }
+      ],
+      "boots": [],
+      "want": {
+        "target": "avd:Pixel_10",
+        "reason": "claim",
+        "agent": "claude",
+        "session": "0f6c2b1e-6a34-4c58-9d0b-52d1f0a7c911",
+        "since": "2026-12-29T10:04:00Z",
+        "state": "up",
+        "readiness": "ready"
+      }
+    },
+    {
+      "name": "active: a claim beats newer unclaimed input",
+      "mode": "active",
+      "targets": [
+        {
+          "id": "avd:Pixel_10",
+          "available": true,
+          "state": "up",
+          "claim": {
+            "agent": "claude",
+            "session": "0f6c2b1e-6a34-4c58-9d0b-52d1f0a7c911",
+            "since": "2026-12-29T10:04:00Z"
+          }
+        },
+        {
+          "id": "39061FDJH00B7K",
+          "available": true,
+          "state": "up",
+          "drivenBy": "codex",
+          "drivenSince": "2026-12-29T10:09:58Z"
+        }
+      ],
+      "boots": [],
+      "want": {
+        "target": "avd:Pixel_10",
+        "reason": "claim",
+        "agent": "claude",
+        "session": "0f6c2b1e-6a34-4c58-9d0b-52d1f0a7c911",
+        "since": "2026-12-29T10:04:00Z",
+        "state": "up",
+        "readiness": "ready"
+      }
+    },
+    {
+      "name": "active: with no claim, the newest driven target",
+      "mode": "active",
+      "targets": [
+        {
+          "id": "avd:Pixel_10",
+          "available": true,
+          "state": "up",
+          "drivenBy": "claude",
+          "drivenSince": "2026-12-29T10:09:51Z"
+        },
+        {
+          "id": "39061FDJH00B7K",
+          "available": true,
+          "state": "up",
+          "drivenBy": "codex",
+          "drivenSince": "2026-12-29T10:09:55Z"
+        },
+        {
+          "id": "avd:Pixel_10_Pro_Fold",
+          "available": true,
+          "state": "booting"
+        }
+      ],
+      "boots": [
+        {
+          "target": "avd:Pixel_10_Pro_Fold",
+          "agent": "claude",
+          "session": "0f6c2b1e-6a34-4c58-9d0b-52d1f0a7c911",
+          "since": "2026-12-29T10:09:57Z"
+        }
+      ],
+      "want": {
+        "target": "39061FDJH00B7K",
+        "reason": "driven",
+        "agent": "codex",
+        "session": "",
+        "since": "2026-12-29T10:09:55Z",
+        "state": "up",
+        "readiness": "ready"
+      }
+    },
+    {
+      "name": "active: input that began in the same second goes to the lower target id",
+      "mode": "active",
+      "targets": [
+        {
+          "id": "avd:Pixel_10",
+          "available": true,
+          "state": "up",
+          "drivenBy": "claude",
+          "drivenSince": "2026-12-29T10:09:55Z"
+        },
+        {
+          "id": "39061FDJH00B7K",
+          "available": true,
+          "state": "up",
+          "drivenBy": "codex",
+          "drivenSince": "2026-12-29T10:09:55Z"
+        }
+      ],
+      "boots": [],
+      "want": {
+        "target": "39061FDJH00B7K",
+        "reason": "driven",
+        "agent": "codex",
+        "session": "",
+        "since": "2026-12-29T10:09:55Z",
+        "state": "up",
+        "readiness": "ready"
+      }
+    },
+    {
+      "name": "active: with no claim or input, a boot in progress",
+      "mode": "active",
+      "targets": [
+        {
+          "id": "avd:Pixel_10",
+          "available": true,
+          "state": "booting"
+        },
+        {
+          "id": "39061FDJH00B7K",
+          "available": true,
+          "state": "up"
+        }
+      ],
+      "boots": [
+        {
+          "target": "avd:Pixel_10",
+          "agent": "claude",
+          "session": "0f6c2b1e-6a34-4c58-9d0b-52d1f0a7c911",
+          "since": "2026-12-29T10:09:40Z"
+        }
+      ],
+      "want": {
+        "target": "avd:Pixel_10",
+        "reason": "boot",
+        "agent": "claude",
+        "session": "0f6c2b1e-6a34-4c58-9d0b-52d1f0a7c911",
+        "since": "2026-12-29T10:09:40Z",
+        "state": "booting",
+        "readiness": "waiting"
+      }
+    },
+    {
+      "name": "active: the newest of two boots, one a person's",
+      "mode": "active",
+      "targets": [
+        {
+          "id": "avd:Pixel_10",
+          "available": true,
+          "state": "booting"
+        },
+        {
+          "id": "avd:Pixel_10_Pro_Fold",
+          "available": true,
+          "state": "booting"
+        }
+      ],
+      "boots": [
+        {
+          "target": "avd:Pixel_10",
+          "agent": "claude",
+          "session": "0f6c2b1e-6a34-4c58-9d0b-52d1f0a7c911",
+          "since": "2026-12-29T10:09:40Z"
+        },
+        {
+          "target": "avd:Pixel_10_Pro_Fold",
+          "agent": "",
+          "session": "",
+          "since": "2026-12-29T10:09:44Z"
+        }
+      ],
+      "want": {
+        "target": "avd:Pixel_10_Pro_Fold",
+        "reason": "boot",
+        "agent": "",
+        "session": "",
+        "since": "2026-12-29T10:09:44Z",
+        "state": "booting",
+        "readiness": "waiting"
+      }
+    },
+    {
+      "name": "active: devices nobody is using are not picked",
+      "mode": "active",
+      "targets": [
+        {
+          "id": "avd:Pixel_10",
+          "available": true,
+          "state": "stopped"
+        },
+        {
+          "id": "39061FDJH00B7K",
+          "available": true,
+          "state": "up"
+        }
+      ],
+      "boots": [],
+      "want": {
+        "target": null,
+        "reason": "none",
+        "agent": "",
+        "session": "",
+        "since": null,
+        "state": "",
+        "readiness": "none"
+      }
+    },
+    {
+      "name": "active: no devices at all",
+      "mode": "active",
+      "targets": [],
+      "boots": [],
+      "want": {
+        "target": null,
+        "reason": "none",
+        "agent": "",
+        "session": "",
+        "since": null,
+        "state": "",
+        "readiness": "none"
+      }
+    },
+    {
+      "name": "active: a claimed target that is off is waited for, not booted",
+      "mode": "active",
+      "targets": [
+        {
+          "id": "avd:Pixel_10",
+          "available": true,
+          "state": "stopped",
+          "claim": {
+            "agent": "claude",
+            "session": "0f6c2b1e-6a34-4c58-9d0b-52d1f0a7c911",
+            "since": "2026-12-29T10:04:00Z"
+          }
+        }
+      ],
+      "boots": [],
+      "want": {
+        "target": "avd:Pixel_10",
+        "reason": "claim",
+        "agent": "claude",
+        "session": "0f6c2b1e-6a34-4c58-9d0b-52d1f0a7c911",
+        "since": "2026-12-29T10:04:00Z",
+        "state": "stopped",
+        "readiness": "waiting"
+      }
+    },
+    {
+      "name": "active: a claimed target marked hands off is picked but blocked",
+      "mode": "active",
+      "targets": [
+        {
+          "id": "39061FDJH00B7K",
+          "available": true,
+          "state": "up",
+          "claim": {
+            "agent": "claude",
+            "session": "0f6c2b1e-6a34-4c58-9d0b-52d1f0a7c911",
+            "since": "2026-12-29T10:04:00Z"
+          },
+          "handsOff": true
+        }
+      ],
+      "boots": [],
+      "want": {
+        "target": "39061FDJH00B7K",
+        "reason": "claim",
+        "agent": "claude",
+        "session": "0f6c2b1e-6a34-4c58-9d0b-52d1f0a7c911",
+        "since": "2026-12-29T10:04:00Z",
+        "state": "up",
+        "readiness": "blocked"
+      }
+    },
+    {
+      "name": "active: a claimed phone that needs a cable is picked but blocked",
+      "mode": "active",
+      "targets": [
+        {
+          "id": "ios:00008140-000A1C2E3F80801C",
+          "available": false,
+          "state": "up",
+          "reason": "needs a cable",
+          "claim": {
+            "agent": "claude",
+            "session": "0f6c2b1e-6a34-4c58-9d0b-52d1f0a7c911",
+            "since": "2026-12-29T10:04:00Z"
+          }
+        }
+      ],
+      "boots": [],
+      "want": {
+        "target": "ios:00008140-000A1C2E3F80801C",
+        "reason": "claim",
+        "agent": "claude",
+        "session": "0f6c2b1e-6a34-4c58-9d0b-52d1f0a7c911",
+        "since": "2026-12-29T10:04:00Z",
+        "state": "up",
+        "readiness": "blocked"
+      }
+    },
+    {
+      "name": "session: its own claim, not another session's newer one",
+      "mode": "session:0f6c2b1e-6a34-4c58-9d0b-52d1f0a7c911",
+      "targets": [
+        {
+          "id": "avd:Pixel_10",
+          "available": true,
+          "state": "up",
+          "claim": {
+            "agent": "claude",
+            "session": "0f6c2b1e-6a34-4c58-9d0b-52d1f0a7c911",
+            "since": "2026-12-29T10:04:00Z"
+          }
+        },
+        {
+          "id": "sim:5E0B7C1A-3D52-4F7E-9C38-A1D6E4F20B97",
+          "available": true,
+          "state": "up",
+          "claim": {
+            "agent": "claude",
+            "session": "7b91d3aa-20c4-4e0f-8f3e-c1a4be5d6620",
+            "since": "2026-12-29T10:06:30Z"
+          }
+        }
+      ],
+      "boots": [],
+      "want": {
+        "target": "avd:Pixel_10",
+        "reason": "claim",
+        "agent": "claude",
+        "session": "0f6c2b1e-6a34-4c58-9d0b-52d1f0a7c911",
+        "since": "2026-12-29T10:04:00Z",
+        "state": "up",
+        "readiness": "ready"
+      }
+    },
+    {
+      "name": "session: the newest of its own claims",
+      "mode": "session:0f6c2b1e-6a34-4c58-9d0b-52d1f0a7c911",
+      "targets": [
+        {
+          "id": "avd:Pixel_10",
+          "available": true,
+          "state": "up",
+          "claim": {
+            "agent": "claude",
+            "session": "0f6c2b1e-6a34-4c58-9d0b-52d1f0a7c911",
+            "since": "2026-12-29T10:04:00Z"
+          }
+        },
+        {
+          "id": "sim:5E0B7C1A-3D52-4F7E-9C38-A1D6E4F20B97",
+          "available": true,
+          "state": "up",
+          "claim": {
+            "agent": "claude",
+            "session": "0f6c2b1e-6a34-4c58-9d0b-52d1f0a7c911",
+            "since": "2026-12-29T10:06:30Z"
+          }
+        }
+      ],
+      "boots": [],
+      "want": {
+        "target": "sim:5E0B7C1A-3D52-4F7E-9C38-A1D6E4F20B97",
+        "reason": "claim",
+        "agent": "claude",
+        "session": "0f6c2b1e-6a34-4c58-9d0b-52d1f0a7c911",
+        "since": "2026-12-29T10:06:30Z",
+        "state": "up",
+        "readiness": "ready"
+      }
+    },
+    {
+      "name": "session: its own claims made in the same second go to the lower target id",
+      "mode": "session:0f6c2b1e-6a34-4c58-9d0b-52d1f0a7c911",
+      "targets": [
+        {
+          "id": "sim:5E0B7C1A-3D52-4F7E-9C38-A1D6E4F20B97",
+          "available": true,
+          "state": "up",
+          "claim": {
+            "agent": "claude",
+            "session": "0f6c2b1e-6a34-4c58-9d0b-52d1f0a7c911",
+            "since": "2026-12-29T10:04:00Z"
+          }
+        },
+        {
+          "id": "avd:Pixel_10",
+          "available": true,
+          "state": "up",
+          "claim": {
+            "agent": "claude",
+            "session": "0f6c2b1e-6a34-4c58-9d0b-52d1f0a7c911",
+            "since": "2026-12-29T10:04:00Z"
+          }
+        }
+      ],
+      "boots": [],
+      "want": {
+        "target": "avd:Pixel_10",
+        "reason": "claim",
+        "agent": "claude",
+        "session": "0f6c2b1e-6a34-4c58-9d0b-52d1f0a7c911",
+        "since": "2026-12-29T10:04:00Z",
+        "state": "up",
+        "readiness": "ready"
+      }
+    },
+    {
+      "name": "session: with no claim, the target its agent is booting",
+      "mode": "session:0f6c2b1e-6a34-4c58-9d0b-52d1f0a7c911",
+      "targets": [
+        {
+          "id": "avd:Pixel_10",
+          "available": true,
+          "state": "booting"
+        },
+        {
+          "id": "avd:Pixel_10_Pro_Fold",
+          "available": true,
+          "state": "booting"
+        },
+        {
+          "id": "sim:5E0B7C1A-3D52-4F7E-9C38-A1D6E4F20B97",
+          "available": true,
+          "state": "up",
+          "claim": {
+            "agent": "codex",
+            "session": "7b91d3aa-20c4-4e0f-8f3e-c1a4be5d6620",
+            "since": "2026-12-29T10:06:30Z"
+          }
+        }
+      ],
+      "boots": [
+        {
+          "target": "avd:Pixel_10",
+          "agent": "claude",
+          "session": "0f6c2b1e-6a34-4c58-9d0b-52d1f0a7c911",
+          "since": "2026-12-29T10:09:40Z"
+        },
+        {
+          "target": "avd:Pixel_10_Pro_Fold",
+          "agent": "codex",
+          "session": "7b91d3aa-20c4-4e0f-8f3e-c1a4be5d6620",
+          "since": "2026-12-29T10:09:44Z"
+        }
+      ],
+      "want": {
+        "target": "avd:Pixel_10",
+        "reason": "boot",
+        "agent": "claude",
+        "session": "0f6c2b1e-6a34-4c58-9d0b-52d1f0a7c911",
+        "since": "2026-12-29T10:09:40Z",
+        "state": "booting",
+        "readiness": "waiting"
+      }
+    },
+    {
+      "name": "session: its own claim beats its own newer boot",
+      "mode": "session:0f6c2b1e-6a34-4c58-9d0b-52d1f0a7c911",
+      "targets": [
+        {
+          "id": "avd:Pixel_10",
+          "available": true,
+          "state": "booting"
+        },
+        {
+          "id": "sim:5E0B7C1A-3D52-4F7E-9C38-A1D6E4F20B97",
+          "available": true,
+          "state": "up",
+          "claim": {
+            "agent": "claude",
+            "session": "0f6c2b1e-6a34-4c58-9d0b-52d1f0a7c911",
+            "since": "2026-12-29T10:04:00Z"
+          }
+        }
+      ],
+      "boots": [
+        {
+          "target": "avd:Pixel_10",
+          "agent": "claude",
+          "session": "0f6c2b1e-6a34-4c58-9d0b-52d1f0a7c911",
+          "since": "2026-12-29T10:09:40Z"
+        }
+      ],
+      "want": {
+        "target": "sim:5E0B7C1A-3D52-4F7E-9C38-A1D6E4F20B97",
+        "reason": "claim",
+        "agent": "claude",
+        "session": "0f6c2b1e-6a34-4c58-9d0b-52d1f0a7c911",
+        "since": "2026-12-29T10:04:00Z",
+        "state": "up",
+        "readiness": "ready"
+      }
+    },
+    {
+      "name": "session: input is not matched, because it names an agent and no session",
+      "mode": "session:0f6c2b1e-6a34-4c58-9d0b-52d1f0a7c911",
+      "targets": [
+        {
+          "id": "39061FDJH00B7K",
+          "available": true,
+          "state": "up",
+          "drivenBy": "claude",
+          "drivenSince": "2026-12-29T10:09:55Z"
+        }
+      ],
+      "boots": [],
+      "want": {
+        "target": null,
+        "reason": "none",
+        "agent": "",
+        "session": "",
+        "since": null,
+        "state": "",
+        "readiness": "none"
+      }
+    },
+    {
+      "name": "session: a session that holds nothing",
+      "mode": "session:c3e8f7d2-91ab-4b67-a5d8-0e9f12b34c56",
+      "targets": [
+        {
+          "id": "avd:Pixel_10",
+          "available": true,
+          "state": "up",
+          "claim": {
+            "agent": "claude",
+            "session": "0f6c2b1e-6a34-4c58-9d0b-52d1f0a7c911",
+            "since": "2026-12-29T10:04:00Z"
+          }
+        },
+        {
+          "id": "sim:5E0B7C1A-3D52-4F7E-9C38-A1D6E4F20B97",
+          "available": true,
+          "state": "up",
+          "claim": {
+            "agent": "claude",
+            "session": "7b91d3aa-20c4-4e0f-8f3e-c1a4be5d6620",
+            "since": "2026-12-29T10:06:30Z"
+          }
+        }
+      ],
+      "boots": [],
+      "want": {
+        "target": null,
+        "reason": "none",
+        "agent": "",
+        "session": "",
+        "since": null,
+        "state": "",
+        "readiness": "none"
+      }
+    }
+  ],
+  "badModes": [
+    "",
+    "latest",
+    "session",
+    "session:",
+    "session: ",
+    "ACTIVE"
+  ],
+  "client": [
+    {
+      "name": "the first answer switches at once",
+      "mode": "active",
+      "steps": [
+        {
+          "at": 0,
+          "event": {
+            "answer": {
+              "rev": 7,
+              "mode": "active",
+              "target": "avd:Pixel_10",
+              "reason": "claim",
+              "agent": "claude",
+              "session": "0f6c2b1e-6a34-4c58-9d0b-52d1f0a7c911",
+              "since": "2026-12-29T10:04:00Z",
+              "state": "up",
+              "readiness": "ready",
+              "paused": false
+            },
+            "running": false
+          },
+          "want": {
+            "switch": "avd:Pixel_10"
+          }
+        },
+        {
+          "at": 400,
+          "event": {
+            "switched": "avd:Pixel_10"
+          },
+          "want": null
+        }
+      ]
+    },
+    {
+      "name": "the same target again does nothing",
+      "mode": "active",
+      "steps": [
+        {
+          "at": 0,
+          "event": {
+            "answer": {
+              "rev": 7,
+              "mode": "active",
+              "target": "avd:Pixel_10",
+              "reason": "claim",
+              "agent": "claude",
+              "session": "0f6c2b1e-6a34-4c58-9d0b-52d1f0a7c911",
+              "since": "2026-12-29T10:04:00Z",
+              "state": "up",
+              "readiness": "ready",
+              "paused": false
+            },
+            "running": false
+          },
+          "want": {
+            "switch": "avd:Pixel_10"
+          }
+        },
+        {
+          "at": 400,
+          "event": {
+            "switched": "avd:Pixel_10"
+          },
+          "want": null
+        },
+        {
+          "at": 9000,
+          "event": {
+            "answer": {
+              "rev": 8,
+              "mode": "active",
+              "target": "avd:Pixel_10",
+              "reason": "claim",
+              "agent": "claude",
+              "session": "0f6c2b1e-6a34-4c58-9d0b-52d1f0a7c911",
+              "since": "2026-12-29T10:04:00Z",
+              "state": "up",
+              "readiness": "ready",
+              "paused": false
+            },
+            "running": true
+          },
+          "want": null
+        }
+      ]
+    },
+    {
+      "name": "dwell: a newer claim waits until 3 s after the last switch finished",
+      "mode": "active",
+      "steps": [
+        {
+          "at": 0,
+          "event": {
+            "answer": {
+              "rev": 7,
+              "mode": "active",
+              "target": "avd:Pixel_10",
+              "reason": "claim",
+              "agent": "claude",
+              "session": "0f6c2b1e-6a34-4c58-9d0b-52d1f0a7c911",
+              "since": "2026-12-29T10:04:00Z",
+              "state": "up",
+              "readiness": "ready",
+              "paused": false
+            },
+            "running": false
+          },
+          "want": {
+            "switch": "avd:Pixel_10"
+          }
+        },
+        {
+          "at": 400,
+          "event": {
+            "switched": "avd:Pixel_10"
+          },
+          "want": null
+        },
+        {
+          "at": 1000,
+          "event": {
+            "answer": {
+              "rev": 8,
+              "mode": "active",
+              "target": "sim:5E0B7C1A-3D52-4F7E-9C38-A1D6E4F20B97",
+              "reason": "claim",
+              "agent": "codex",
+              "session": "7b91d3aa-20c4-4e0f-8f3e-c1a4be5d6620",
+              "since": "2026-12-29T10:06:30Z",
+              "state": "up",
+              "readiness": "ready",
+              "paused": false
+            },
+            "running": true
+          },
+          "want": null
+        },
+        {
+          "at": 3399,
+          "event": {
+            "tick": true
+          },
+          "want": null
+        },
+        {
+          "at": 3400,
+          "event": {
+            "tick": true
+          },
+          "want": {
+            "switch": "sim:5E0B7C1A-3D52-4F7E-9C38-A1D6E4F20B97"
+          }
+        }
+      ]
+    },
+    {
+      "name": "dwell: past 3 s a newer claim switches at once",
+      "mode": "active",
+      "steps": [
+        {
+          "at": 0,
+          "event": {
+            "answer": {
+              "rev": 7,
+              "mode": "active",
+              "target": "avd:Pixel_10",
+              "reason": "claim",
+              "agent": "claude",
+              "session": "0f6c2b1e-6a34-4c58-9d0b-52d1f0a7c911",
+              "since": "2026-12-29T10:04:00Z",
+              "state": "up",
+              "readiness": "ready",
+              "paused": false
+            },
+            "running": false
+          },
+          "want": {
+            "switch": "avd:Pixel_10"
+          }
+        },
+        {
+          "at": 400,
+          "event": {
+            "switched": "avd:Pixel_10"
+          },
+          "want": null
+        },
+        {
+          "at": 60000,
+          "event": {
+            "answer": {
+              "rev": 8,
+              "mode": "active",
+              "target": "sim:5E0B7C1A-3D52-4F7E-9C38-A1D6E4F20B97",
+              "reason": "claim",
+              "agent": "codex",
+              "session": "7b91d3aa-20c4-4e0f-8f3e-c1a4be5d6620",
+              "since": "2026-12-29T10:06:30Z",
+              "state": "up",
+              "readiness": "ready",
+              "paused": false
+            },
+            "running": true
+          },
+          "want": {
+            "switch": "sim:5E0B7C1A-3D52-4F7E-9C38-A1D6E4F20B97"
+          }
+        }
+      ]
+    },
+    {
+      "name": "dwell: only the latest answer counts when it ends",
+      "mode": "active",
+      "steps": [
+        {
+          "at": 0,
+          "event": {
+            "answer": {
+              "rev": 7,
+              "mode": "active",
+              "target": "avd:Pixel_10",
+              "reason": "claim",
+              "agent": "claude",
+              "session": "0f6c2b1e-6a34-4c58-9d0b-52d1f0a7c911",
+              "since": "2026-12-29T10:04:00Z",
+              "state": "up",
+              "readiness": "ready",
+              "paused": false
+            },
+            "running": false
+          },
+          "want": {
+            "switch": "avd:Pixel_10"
+          }
+        },
+        {
+          "at": 400,
+          "event": {
+            "switched": "avd:Pixel_10"
+          },
+          "want": null
+        },
+        {
+          "at": 1000,
+          "event": {
+            "answer": {
+              "rev": 8,
+              "mode": "active",
+              "target": "sim:5E0B7C1A-3D52-4F7E-9C38-A1D6E4F20B97",
+              "reason": "claim",
+              "agent": "codex",
+              "session": "7b91d3aa-20c4-4e0f-8f3e-c1a4be5d6620",
+              "since": "2026-12-29T10:06:30Z",
+              "state": "up",
+              "readiness": "ready",
+              "paused": false
+            },
+            "running": true
+          },
+          "want": null
+        },
+        {
+          "at": 2000,
+          "event": {
+            "answer": {
+              "rev": 9,
+              "mode": "active",
+              "target": "avd:Pixel_10",
+              "reason": "claim",
+              "agent": "claude",
+              "session": "0f6c2b1e-6a34-4c58-9d0b-52d1f0a7c911",
+              "since": "2026-12-29T10:04:00Z",
+              "state": "up",
+              "readiness": "ready",
+              "paused": false
+            },
+            "running": true
+          },
+          "want": null
+        },
+        {
+          "at": 3400,
+          "event": {
+            "tick": true
+          },
+          "want": null
+        }
+      ]
+    },
+    {
+      "name": "stale: the claim ended and an older one is next, so hold 10 s",
+      "mode": "active",
+      "steps": [
+        {
+          "at": 0,
+          "event": {
+            "answer": {
+              "rev": 7,
+              "mode": "active",
+              "target": "avd:Pixel_10",
+              "reason": "claim",
+              "agent": "claude",
+              "session": "0f6c2b1e-6a34-4c58-9d0b-52d1f0a7c911",
+              "since": "2026-12-29T10:04:00Z",
+              "state": "up",
+              "readiness": "ready",
+              "paused": false
+            },
+            "running": false
+          },
+          "want": {
+            "switch": "avd:Pixel_10"
+          }
+        },
+        {
+          "at": 400,
+          "event": {
+            "switched": "avd:Pixel_10"
+          },
+          "want": null
+        },
+        {
+          "at": 60000,
+          "event": {
+            "answer": {
+              "rev": 8,
+              "mode": "active",
+              "target": "sim:5E0B7C1A-3D52-4F7E-9C38-A1D6E4F20B97",
+              "reason": "claim",
+              "agent": "codex",
+              "session": "7b91d3aa-20c4-4e0f-8f3e-c1a4be5d6620",
+              "since": "2026-12-29T10:02:10Z",
+              "state": "up",
+              "readiness": "ready",
+              "paused": false
+            },
+            "running": true
+          },
+          "want": null
+        },
+        {
+          "at": 69999,
+          "event": {
+            "tick": true
+          },
+          "want": null
+        },
+        {
+          "at": 70000,
+          "event": {
+            "tick": true
+          },
+          "want": {
+            "switch": "sim:5E0B7C1A-3D52-4F7E-9C38-A1D6E4F20B97"
+          }
+        }
+      ]
+    },
+    {
+      "name": "stale: a new claim on the same target inside 10 s keeps it",
+      "mode": "active",
+      "steps": [
+        {
+          "at": 0,
+          "event": {
+            "answer": {
+              "rev": 7,
+              "mode": "active",
+              "target": "avd:Pixel_10",
+              "reason": "claim",
+              "agent": "claude",
+              "session": "0f6c2b1e-6a34-4c58-9d0b-52d1f0a7c911",
+              "since": "2026-12-29T10:04:00Z",
+              "state": "up",
+              "readiness": "ready",
+              "paused": false
+            },
+            "running": false
+          },
+          "want": {
+            "switch": "avd:Pixel_10"
+          }
+        },
+        {
+          "at": 400,
+          "event": {
+            "switched": "avd:Pixel_10"
+          },
+          "want": null
+        },
+        {
+          "at": 60000,
+          "event": {
+            "answer": {
+              "rev": 8,
+              "mode": "active",
+              "target": "sim:5E0B7C1A-3D52-4F7E-9C38-A1D6E4F20B97",
+              "reason": "claim",
+              "agent": "codex",
+              "session": "7b91d3aa-20c4-4e0f-8f3e-c1a4be5d6620",
+              "since": "2026-12-29T10:02:10Z",
+              "state": "up",
+              "readiness": "ready",
+              "paused": false
+            },
+            "running": true
+          },
+          "want": null
+        },
+        {
+          "at": 65000,
+          "event": {
+            "answer": {
+              "rev": 9,
+              "mode": "active",
+              "target": "avd:Pixel_10",
+              "reason": "claim",
+              "agent": "claude",
+              "session": "c3e8f7d2-91ab-4b67-a5d8-0e9f12b34c56",
+              "since": "2026-12-29T10:08:00Z",
+              "state": "up",
+              "readiness": "ready",
+              "paused": false
+            },
+            "running": true
+          },
+          "want": null
+        },
+        {
+          "at": 70000,
+          "event": {
+            "tick": true
+          },
+          "want": null
+        }
+      ]
+    },
+    {
+      "name": "stale: a claim newer than the ended one does not wait",
+      "mode": "active",
+      "steps": [
+        {
+          "at": 0,
+          "event": {
+            "answer": {
+              "rev": 7,
+              "mode": "active",
+              "target": "avd:Pixel_10",
+              "reason": "claim",
+              "agent": "claude",
+              "session": "0f6c2b1e-6a34-4c58-9d0b-52d1f0a7c911",
+              "since": "2026-12-29T10:04:00Z",
+              "state": "up",
+              "readiness": "ready",
+              "paused": false
+            },
+            "running": false
+          },
+          "want": {
+            "switch": "avd:Pixel_10"
+          }
+        },
+        {
+          "at": 400,
+          "event": {
+            "switched": "avd:Pixel_10"
+          },
+          "want": null
+        },
+        {
+          "at": 60000,
+          "event": {
+            "answer": {
+              "rev": 8,
+              "mode": "active",
+              "target": "sim:5E0B7C1A-3D52-4F7E-9C38-A1D6E4F20B97",
+              "reason": "claim",
+              "agent": "codex",
+              "session": "7b91d3aa-20c4-4e0f-8f3e-c1a4be5d6620",
+              "since": "2026-12-29T10:02:10Z",
+              "state": "up",
+              "readiness": "ready",
+              "paused": false
+            },
+            "running": true
+          },
+          "want": null
+        },
+        {
+          "at": 65000,
+          "event": {
+            "answer": {
+              "rev": 9,
+              "mode": "active",
+              "target": "sim:5E0B7C1A-3D52-4F7E-9C38-A1D6E4F20B97",
+              "reason": "claim",
+              "agent": "codex",
+              "session": "7b91d3aa-20c4-4e0f-8f3e-c1a4be5d6620",
+              "since": "2026-12-29T10:06:30Z",
+              "state": "up",
+              "readiness": "ready",
+              "paused": false
+            },
+            "running": true
+          },
+          "want": {
+            "switch": "sim:5E0B7C1A-3D52-4F7E-9C38-A1D6E4F20B97"
+          }
+        }
+      ]
+    },
+    {
+      "name": "stale: nothing next and the target still runs, so stay",
+      "mode": "active",
+      "steps": [
+        {
+          "at": 0,
+          "event": {
+            "answer": {
+              "rev": 7,
+              "mode": "active",
+              "target": "avd:Pixel_10",
+              "reason": "claim",
+              "agent": "claude",
+              "session": "0f6c2b1e-6a34-4c58-9d0b-52d1f0a7c911",
+              "since": "2026-12-29T10:04:00Z",
+              "state": "up",
+              "readiness": "ready",
+              "paused": false
+            },
+            "running": false
+          },
+          "want": {
+            "switch": "avd:Pixel_10"
+          }
+        },
+        {
+          "at": 400,
+          "event": {
+            "switched": "avd:Pixel_10"
+          },
+          "want": null
+        },
+        {
+          "at": 60000,
+          "event": {
+            "answer": {
+              "rev": 9,
+              "mode": "active",
+              "target": null,
+              "reason": "none",
+              "agent": "",
+              "session": "",
+              "since": null,
+              "state": "",
+              "readiness": "none",
+              "paused": false
+            },
+            "running": true
+          },
+          "want": null
+        },
+        {
+          "at": 70000,
+          "event": {
+            "tick": true
+          },
+          "want": null
+        }
+      ]
+    },
+    {
+      "name": "gone: nothing next and the target is not running",
+      "mode": "active",
+      "steps": [
+        {
+          "at": 0,
+          "event": {
+            "answer": {
+              "rev": 7,
+              "mode": "active",
+              "target": "avd:Pixel_10",
+              "reason": "claim",
+              "agent": "claude",
+              "session": "0f6c2b1e-6a34-4c58-9d0b-52d1f0a7c911",
+              "since": "2026-12-29T10:04:00Z",
+              "state": "up",
+              "readiness": "ready",
+              "paused": false
+            },
+            "running": false
+          },
+          "want": {
+            "switch": "avd:Pixel_10"
+          }
+        },
+        {
+          "at": 400,
+          "event": {
+            "switched": "avd:Pixel_10"
+          },
+          "want": null
+        },
+        {
+          "at": 60000,
+          "event": {
+            "answer": {
+              "rev": 9,
+              "mode": "active",
+              "target": null,
+              "reason": "none",
+              "agent": "",
+              "session": "",
+              "since": null,
+              "state": "",
+              "readiness": "none",
+              "paused": false
+            },
+            "running": false
+          },
+          "want": {
+            "waiting": true
+          }
+        }
+      ]
+    },
+    {
+      "name": "nothing to follow and nothing shown",
+      "mode": "active",
+      "steps": [
+        {
+          "at": 0,
+          "event": {
+            "answer": {
+              "rev": 9,
+              "mode": "active",
+              "target": null,
+              "reason": "none",
+              "agent": "",
+              "session": "",
+              "since": null,
+              "state": "",
+              "readiness": "none",
+              "paused": false
+            },
+            "running": false
+          },
+          "want": {
+            "waiting": true
+          }
+        }
+      ]
+    },
+    {
+      "name": "manual: a pick goes there without dwell, and pauses following",
+      "mode": "active",
+      "steps": [
+        {
+          "at": 0,
+          "event": {
+            "answer": {
+              "rev": 7,
+              "mode": "active",
+              "target": "avd:Pixel_10",
+              "reason": "claim",
+              "agent": "claude",
+              "session": "0f6c2b1e-6a34-4c58-9d0b-52d1f0a7c911",
+              "since": "2026-12-29T10:04:00Z",
+              "state": "up",
+              "readiness": "ready",
+              "paused": false
+            },
+            "running": false
+          },
+          "want": {
+            "switch": "avd:Pixel_10"
+          }
+        },
+        {
+          "at": 400,
+          "event": {
+            "switched": "avd:Pixel_10"
+          },
+          "want": null
+        },
+        {
+          "at": 1000,
+          "event": {
+            "picked": "39061FDJH00B7K"
+          },
+          "want": {
+            "switch": "39061FDJH00B7K"
+          }
+        },
+        {
+          "at": 1300,
+          "event": {
+            "switched": "39061FDJH00B7K"
+          },
+          "want": null
+        },
+        {
+          "at": 60000,
+          "event": {
+            "answer": {
+              "rev": 8,
+              "mode": "active",
+              "target": "sim:5E0B7C1A-3D52-4F7E-9C38-A1D6E4F20B97",
+              "reason": "claim",
+              "agent": "codex",
+              "session": "7b91d3aa-20c4-4e0f-8f3e-c1a4be5d6620",
+              "since": "2026-12-29T10:06:30Z",
+              "state": "up",
+              "readiness": "ready",
+              "paused": false
+            },
+            "running": true
+          },
+          "want": null
+        },
+        {
+          "at": 80000,
+          "event": {
+            "tick": true
+          },
+          "want": null
+        }
+      ]
+    },
+    {
+      "name": "manual: resume goes to the latest answer at once",
+      "mode": "active",
+      "steps": [
+        {
+          "at": 0,
+          "event": {
+            "answer": {
+              "rev": 7,
+              "mode": "active",
+              "target": "avd:Pixel_10",
+              "reason": "claim",
+              "agent": "claude",
+              "session": "0f6c2b1e-6a34-4c58-9d0b-52d1f0a7c911",
+              "since": "2026-12-29T10:04:00Z",
+              "state": "up",
+              "readiness": "ready",
+              "paused": false
+            },
+            "running": false
+          },
+          "want": {
+            "switch": "avd:Pixel_10"
+          }
+        },
+        {
+          "at": 400,
+          "event": {
+            "switched": "avd:Pixel_10"
+          },
+          "want": null
+        },
+        {
+          "at": 1000,
+          "event": {
+            "picked": "39061FDJH00B7K"
+          },
+          "want": {
+            "switch": "39061FDJH00B7K"
+          }
+        },
+        {
+          "at": 1300,
+          "event": {
+            "switched": "39061FDJH00B7K"
+          },
+          "want": null
+        },
+        {
+          "at": 1500,
+          "event": {
+            "answer": {
+              "rev": 8,
+              "mode": "active",
+              "target": "sim:5E0B7C1A-3D52-4F7E-9C38-A1D6E4F20B97",
+              "reason": "claim",
+              "agent": "codex",
+              "session": "7b91d3aa-20c4-4e0f-8f3e-c1a4be5d6620",
+              "since": "2026-12-29T10:06:30Z",
+              "state": "up",
+              "readiness": "ready",
+              "paused": false
+            },
+            "running": true
+          },
+          "want": null
+        },
+        {
+          "at": 1600,
+          "event": {
+            "resumed": true
+          },
+          "want": {
+            "switch": "sim:5E0B7C1A-3D52-4F7E-9C38-A1D6E4F20B97"
+          }
+        }
+      ]
+    },
+    {
+      "name": "one switch at a time: a pick during a switch waits for it",
+      "mode": "active",
+      "steps": [
+        {
+          "at": 0,
+          "event": {
+            "answer": {
+              "rev": 7,
+              "mode": "active",
+              "target": "avd:Pixel_10",
+              "reason": "claim",
+              "agent": "claude",
+              "session": "0f6c2b1e-6a34-4c58-9d0b-52d1f0a7c911",
+              "since": "2026-12-29T10:04:00Z",
+              "state": "up",
+              "readiness": "ready",
+              "paused": false
+            },
+            "running": false
+          },
+          "want": {
+            "switch": "avd:Pixel_10"
+          }
+        },
+        {
+          "at": 100,
+          "event": {
+            "picked": "39061FDJH00B7K"
+          },
+          "want": null
+        },
+        {
+          "at": 400,
+          "event": {
+            "switched": "avd:Pixel_10"
+          },
+          "want": {
+            "switch": "39061FDJH00B7K"
+          }
+        }
+      ]
+    },
+    {
+      "name": "one switch at a time: only the last of two picks is taken",
+      "mode": "active",
+      "steps": [
+        {
+          "at": 0,
+          "event": {
+            "answer": {
+              "rev": 7,
+              "mode": "active",
+              "target": "avd:Pixel_10",
+              "reason": "claim",
+              "agent": "claude",
+              "session": "0f6c2b1e-6a34-4c58-9d0b-52d1f0a7c911",
+              "since": "2026-12-29T10:04:00Z",
+              "state": "up",
+              "readiness": "ready",
+              "paused": false
+            },
+            "running": false
+          },
+          "want": {
+            "switch": "avd:Pixel_10"
+          }
+        },
+        {
+          "at": 100,
+          "event": {
+            "picked": "39061FDJH00B7K"
+          },
+          "want": null
+        },
+        {
+          "at": 200,
+          "event": {
+            "picked": "sim:5E0B7C1A-3D52-4F7E-9C38-A1D6E4F20B97"
+          },
+          "want": null
+        },
+        {
+          "at": 400,
+          "event": {
+            "switched": "avd:Pixel_10"
+          },
+          "want": {
+            "switch": "sim:5E0B7C1A-3D52-4F7E-9C38-A1D6E4F20B97"
+          }
+        }
+      ]
+    },
+    {
+      "name": "a blocked target is shown as blocked, not streamed",
+      "mode": "active",
+      "steps": [
+        {
+          "at": 0,
+          "event": {
+            "answer": {
+              "rev": 1,
+              "mode": "active",
+              "target": "ios:00008140-000A1C2E3F80801C",
+              "reason": "claim",
+              "agent": "claude",
+              "session": "0f6c2b1e-6a34-4c58-9d0b-52d1f0a7c911",
+              "since": "2026-12-29T10:04:00Z",
+              "state": "up",
+              "readiness": "blocked",
+              "paused": false
+            },
+            "running": false
+          },
+          "want": {
+            "blocked": "ios:00008140-000A1C2E3F80801C"
+          }
+        }
+      ]
+    }
+  ]
+}

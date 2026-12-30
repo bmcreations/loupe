@@ -234,20 +234,6 @@ func remoteHost(r *http.Request) string {
 	return r.RemoteAddr
 }
 
-// PairingRequest is POST /api/pairings' body.
-type PairingRequest struct {
-	// Target is the targets the paired device should open, carried to the
-	// pairing link. Not secret, and not a restriction.
-	Target []string `json:"target,omitempty"`
-	// Label names the device the code is for. The redeemer's own label wins.
-	Label string `json:"label,omitempty"`
-	// CanPair lets the session the code is redeemed for mint codes itself.
-	CanPair bool `json:"canPair,omitempty"`
-	// Agent marks the session the code is redeemed for as an AI agent's
-	// token, so clients can list agents apart from paired devices.
-	Agent bool `json:"agent,omitempty"`
-}
-
 // PairingResponse is a freshly minted code. Code is returned here and never
 // again.
 type PairingResponse struct {
@@ -387,6 +373,12 @@ func (s *Server) handlePairings(w http.ResponseWriter, r *http.Request) {
 	var req PairingRequest
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
 		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: "body: " + err.Error()})
+		return
+	}
+	// Until codes can be held to an embedded view, refuse the ask: minting an
+	// ordinary code instead would sign its holder in with a wider session.
+	if req.EmbedOnly || req.TTLSeconds != 0 {
+		writeJSON(w, http.StatusNotImplemented, ErrorResponse{Error: "this loupe cannot mint embed-only codes or set a code's lifetime"})
 		return
 	}
 	code, raw, err := s.pairing.Mint(pairing.MintRequest{Target: req.Target, Label: req.Label, CanPair: req.CanPair, Agent: req.Agent, Parent: c.parent()})

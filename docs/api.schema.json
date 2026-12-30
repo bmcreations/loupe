@@ -192,6 +192,12 @@
     "GET /api/flags/listeners": {
       "$ref": "#/$defs/httpapi.FlagListenersResponse"
     },
+    "GET /api/follow": {
+      "$ref": "#/$defs/httpapi.FollowResponse"
+    },
+    "GET /api/follow 501": {
+      "$ref": "#/$defs/httpapi.ErrorResponse"
+    },
     "GET /api/frame": {
       "$ref": "#/$defs/target.DeviceFrame"
     },
@@ -529,6 +535,9 @@
       "$ref": "#/$defs/httpapi.PairingResponse"
     },
     "POST /api/pairings 403": {
+      "$ref": "#/$defs/httpapi.ErrorResponse"
+    },
+    "POST /api/pairings 501": {
       "$ref": "#/$defs/httpapi.ErrorResponse"
     },
     "POST /api/pairings request": {
@@ -2942,6 +2951,68 @@
       "required": [
         "rev",
         "flags"
+      ],
+      "type": "object"
+    },
+    "httpapi.FollowResponse": {
+      "properties": {
+        "agent": {
+          "type": "string"
+        },
+        "mode": {
+          "type": "string"
+        },
+        "paused": {
+          "type": "boolean"
+        },
+        "readiness": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "rev": {
+          "type": "integer"
+        },
+        "session": {
+          "type": "string"
+        },
+        "since": {
+          "anyOf": [
+            {
+              "format": "date-time",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "state": {
+          "type": "string"
+        },
+        "target": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "rev",
+        "mode",
+        "target",
+        "reason",
+        "agent",
+        "session",
+        "since",
+        "state",
+        "readiness",
+        "paused"
       ],
       "type": "object"
     },
@@ -6659,6 +6730,9 @@
         "canPair": {
           "type": "boolean"
         },
+        "embedOnly": {
+          "type": "boolean"
+        },
         "label": {
           "type": "string"
         },
@@ -6667,6 +6741,9 @@
             "type": "string"
           },
           "type": "array"
+        },
+        "ttlSeconds": {
+          "type": "integer"
         }
       },
       "type": "object"

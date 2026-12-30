@@ -63,6 +63,10 @@ const (
 	// exists so its browser code and agent token are its children, and one
 	// revoke of it ends the whole share.
 	KindShare = "share"
+	// KindEmbed is a view inside another app's webview. Like a browser it
+	// holds its session in a cookie, but its own one, which a cross-site
+	// iframe may send.
+	KindEmbed = "embed"
 )
 
 // Shares: one device, one permission, an absolute deadline.
@@ -221,6 +225,8 @@ type Code struct {
 	Parent    string    `json:"parent"`
 	CreatedAt time.Time `json:"createdAt"`
 	ExpiresAt time.Time `json:"expiresAt"`
+	// EmbedOnly holds the code to a KindEmbed session. Nothing sets it yet.
+	EmbedOnly bool `json:"embedOnly,omitempty"`
 	// Scope is set on a share's browser code and passed to the session it
 	// is redeemed for. Scoped codes live in shares.json.
 	Scope *Scope `json:"scope,omitempty"`

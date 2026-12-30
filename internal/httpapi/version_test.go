@@ -51,6 +51,10 @@ func TestVersionCarriesTheContract(t *testing.T) {
 		}
 	}
 	want := []string{"apksim", "camfeed", "claims", "ext-pages", "extensions", "launch-inject", "managed-extensions", "overlays", "snapshots"}
+	// The embedded view's names come and go with their own features;
+	// TestEmbedCapabilitiesMatchTheirRoutes holds them to it.
+	embed := []string{CapEmbed, CapFollow, CapEmbedOnlyCodes, CapAutostart}
+	got.Capabilities = slices.DeleteFunc(got.Capabilities, func(c string) bool { return slices.Contains(embed, c) })
 	if !slices.Equal(got.Capabilities, want) {
 		t.Fatalf("capabilities = %v, want %v", got.Capabilities, want)
 	}
