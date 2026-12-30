@@ -539,8 +539,8 @@ with 9001, "Remote control requires iOS 27.0".
   running and can take them, and otherwise launches without them. See
   Launch-time injection in `docs/extensions.md`.
 - **App files** are `PUT` and `GET /api/app-file`: one file in an app's data
-  container, through devicectl. 1 MiB took about 0.6s each way over Wi-Fi
-  (`docs/agent-api.md`).
+  container. PUT and one-off reads use devicectl. Repeated reads of small
+  files can reuse a connection to the app's container (`docs/agent-api.md`).
 - **`/api/ui`** reads the frontmost app's tree over a cable through
   `simcap-bridge`, which `make simcap` builds beside simcap (Rust, from
   simcap's `bridge` target). Over Wi-Fi it

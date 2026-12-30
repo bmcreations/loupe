@@ -352,15 +352,15 @@ func (d *Device) readFromApp(ctx context.Context, bundle, rel string) ([]byte, e
 	}
 	defer os.RemoveAll(dir)
 	dst := filepath.Join(dir, "f")
-	if err := d.copyFromApp(ctx, bundle, rel, dst); err != nil {
+	if err := d.copyFromAppDevicectl(ctx, bundle, rel, dst); err != nil {
 		return nil, err
 	}
 	return os.ReadFile(dst)
 }
 
-// copyFromApp copies rel out of bundle's data container to the local file
+// copyFromAppDevicectl copies rel out of bundle's data container to the local file
 // dst.
-func (d *Device) copyFromApp(ctx context.Context, bundle, rel, dst string) error {
+func (d *Device) copyFromAppDevicectl(ctx context.Context, bundle, rel, dst string) error {
 	b, err := devicectl(ctx, nil, "device", "copy", "from",
 		"--device", d.device(), "--domain-type", "appDataContainer", "--domain-identifier", bundle,
 		"--source", rel, "--destination", dst)

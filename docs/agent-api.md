@@ -886,11 +886,10 @@ the list could not be read.
 ### `PUT /api/app-file?target=<id>&package=<bundle>&path=<path>`, `GET` the same
 
 Writes the request body to one file in a physical iPhone app's data
-container, or reads one back, through `devicectl device copy`. `path` is
-relative to the container, such as `Library/myext/state.json`. It is held to
-the same rules as an extension's `files[].dst` in
-[extensions.md](extensions.md#what-loupe-checks), so loupe's camera files are
-off limits. The app can be running or not.
+container, or reads one back. `path` is relative to the container, such as
+`Library/myext/state.json`. It follows the same rules as an extension's
+[`files[].dst`](extensions.md#what-loupe-checks), so loupe's camera files
+are off limits. The app can be running or not.
 
 ```
 PUT /api/app-file?target=ios:<udid>&package=com.example.app&path=Library/myext/state.json
@@ -899,11 +898,15 @@ PUT /api/app-file?target=ios:<udid>&package=com.example.app&path=Library/myext/s
 {"path":"Library/myext/state.json","bytes":2048}
 ```
 
-`GET` answers the file's bytes as `application/octet-stream`, with no size
-cap: devicectl has copied the whole file to the Mac before loupe knows its
-size. A PUT body is at most 64 MiB, and devicectl makes the folders `path`
-names. The route needs the token but no claim, since it doesn't drive the
-screen. The trace records `app-file-put` or `app-file-get` with the package,
+`GET` returns the file's bytes as `application/octet-stream` with no size
+cap. A one-off read uses `devicectl device copy`. If you poll the same app,
+loupe can reuse a connection to its container for regular files up to 4 MiB.
+Each GET reads the file again. Larger files and failed direct reads go
+through devicectl.
+
+A PUT body is at most 64 MiB. PUT uses devicectl, which makes the folders
+`path` names. The route needs the token but no claim, since it doesn't drive
+the screen. The trace records `app-file-put` or `app-file-get` with the package,
 path, size and time, never the bytes, and with the error for every refusal
 once the target is found. Loupe neither signs what it writes nor deletes
 anything.

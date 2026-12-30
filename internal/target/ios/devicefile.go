@@ -81,7 +81,7 @@ func (d *Device) OpenDeviceFile(ctx context.Context, bundle, rel string) (*targe
 	if name == "." || name == "/" {
 		name = "container"
 	}
-	if err := d.copyFromApp(ctx, bundle, src, filepath.Join(dir, name)); err != nil {
+	if err := d.copyFromAppDevicectl(ctx, bundle, src, filepath.Join(dir, name)); err != nil {
 		cleanup()
 		return nil, err
 	}

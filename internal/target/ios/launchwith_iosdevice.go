@@ -161,6 +161,7 @@ func (d *Device) noteInstall(bundle, team string) {
 	d.camMu.Lock()
 	c.team, c.home, c.libs, c.url = team, "", "", ""
 	d.camMu.Unlock()
+	d.forgetContainer(bundle)
 }
 
 // forgetApp drops what loupe knows of bundle's container and team, so the
@@ -168,6 +169,7 @@ func (d *Device) noteInstall(bundle, team string) {
 // container or change the team, and dyld skips a library that is gone or
 // signed by another team without a word.
 func (d *Device) forgetApp(bundle string) {
+	d.forgetContainer(bundle)
 	c := d.cam(bundle)
 	d.camMu.Lock()
 	c.team, c.home, c.libs, c.url = "", "", "", ""
