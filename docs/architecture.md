@@ -135,7 +135,8 @@ are in [getting-started.md](getting-started.md#4-run-it-as-a-service).
 
 - **`make build` is the deploy.** The supervisor runs a copy of `./loupe` from
   `.run/`, because macOS returns ETXTBSY on a write to a running executable. It
-  polls `./loupe`'s sha256 every 2s and restarts onto a new build.
+  checks `./loupe`'s metadata every 2s. When the file changes, the supervisor
+  compares SHA-256 hashes and restarts only if the contents differ.
 - **TLS is served directly**, not through `tailscale serve`, because that
   proxies TCP only and cannot carry HTTP/3 (trap 4).
 - **Tailscale is an assumption of the supervisor, not the server.** The

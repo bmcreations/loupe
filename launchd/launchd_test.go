@@ -247,7 +247,7 @@ func TestAgentInstallReplacesItsOwnAgent(t *testing.T) {
 // writes "<pid> <args>" to mark when it starts, until stop returns. The
 // stubs log each call to state/calls. The returned stop sends TERM to the
 // supervisor this test started, by its pid, and returns what it logged.
-func supervisor(t *testing.T, listeners string) (root, mark, state string, stop func() string) {
+func supervisor(t *testing.T, listeners string, setup ...string) (root, mark, state string, stop func() string) {
 	t.Helper()
 	for _, tool := range []string{"bash", "shasum"} {
 		if _, err := exec.LookPath(tool); err != nil {
@@ -270,7 +270,8 @@ func supervisor(t *testing.T, listeners string) (root, mark, state string, stop 
 	write(t, filepath.Join(root, "test.ts.net.key"), "")
 
 	var out bytes.Buffer
-	cmd := exec.Command("bash", filepath.Join(root, "loupe-supervisor.sh"))
+	cmd := exec.Command("bash", "-c", strings.Join(setup, "\n")+`
+source "$1"`, "bash", filepath.Join(root, "loupe-supervisor.sh"))
 	cmd.Env = env(bin, t.TempDir(), state, "LOUPE_TS_HOSTNAME=test.ts.net", "MARK="+mark)
 	cmd.Stdout, cmd.Stderr = &out, &out
 	if err := cmd.Start(); err != nil {
@@ -375,4 +376,43 @@ func lsofCalls(t *testing.T, state string) int {
 		}
 	}
 	return n
+}
+
+// Replace loupe with identical bytes on the second poll, and fail that poll's
+// hash. The third poll should hash it again, no later one should, and the
+// child should stay up.
+func TestSupervisorHashesOnlyWhenTheFileChanges(t *testing.T) {
+	_, _, state, stop := supervisor(t, "", `
+poll=0
+sleep() {
+  if [ "$1" = "$POLL" ]; then
+    poll=$((poll+1))
+    if [ "$poll" = 2 ]; then cp loupe new && mv new loupe; fi
+    if [ "$poll" = 5 ]; then touch "$STUB/done"; fi
+  fi
+  command sleep "$1"
+}
+shasum() {
+  echo "$poll" >> "$STUB/hashes"
+  if [ "$poll" = 2 ]; then return 1; fi
+  command shasum "$@"
+}`)
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		if _, err := os.Stat(filepath.Join(state, "done")); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("supervisor did not finish polling:\n%s", stop())
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	log := stop()
+	hashes, err := os.ReadFile(filepath.Join(state, "hashes"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(hashes) != "0\n0\n2\n3\n" || strings.Count(log, "starting ") != 1 {
+		t.Errorf("hashes at polls %q, want two at startup, one at poll 2 and one at poll 3 with no restart:\n%s", hashes, log)
+	}
 }
