@@ -295,6 +295,7 @@ func main() {
 		emuWindowFlag  = flag.Bool("emulator-window", def.EmulatorWindow, "open the emulator's window when booting an AVD; off runs it headless with no audio")
 		tracePath      = flag.String("trace", "", "write a JSON-lines trace of per-second stream metrics to this file")
 		t3Projects     = flag.String("t3-projects", "", "comma-separated T3 Code project paths whose threads a flag can be sent to")
+		embedAncestors = flag.String("embed-ancestors", config.DefaultEmbedAncestors, "comma-separated schemes or origins that may show the embedded view (/?embed=1) in a frame")
 		feedbackRelay  = flag.Bool("feedback-relay", false, "send agents' loupe feedback reports to loupe's maintainer (default: on, or off when LOUPE_FEEDBACK=0 or another app bundles loupe)")
 		tlsCert        = flag.String("tls-cert", "", "TLS certificate; serve HTTPS directly instead of behind a proxy")
 		tlsKey         = flag.String("tls-key", "", "TLS private key, required with -tls-cert")
@@ -408,6 +409,9 @@ func main() {
 	}
 	if !pinned["t3Projects"] {
 		*t3Projects = cfg.T3Projects
+	}
+	if !pinned["embedAncestors"] {
+		*embedAncestors = cfg.EmbedAncestors
 	}
 	// Unset until the person sets it, in the file or with the flag; the
 	// environment decides in the meantime (config.ResolveFeedbackRelay).
@@ -741,6 +745,7 @@ func main() {
 		Bonjour:              *bonjourFlag,
 		TracePath:            *tracePath,
 		T3Projects:           *t3Projects,
+		EmbedAncestors:       *embedAncestors,
 		FeedbackRelay:        relaySetting,
 	}
 

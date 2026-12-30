@@ -533,6 +533,7 @@ func (w *statusRecorder) Write(b []byte) (int, error) {
 func (s *Server) handleRoot(w http.ResponseWriter, r *http.Request) {
 	rec := &statusRecorder{ResponseWriter: w}
 	setNoStore(rec)
+	rec.Header().Set("Content-Security-Policy", s.frameAncestors(r))
 
 	switch {
 	case s.indexHTML != nil && (r.URL.Path == "/" || r.URL.Path == "/index.html"):

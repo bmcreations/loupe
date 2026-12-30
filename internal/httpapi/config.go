@@ -66,6 +66,17 @@ func (s *ConfigStore) FeedbackRelay() config.FeedbackRelayState {
 	return config.ResolveFeedbackRelay(setting, s.feedbackEnv)
 }
 
+// EmbedAncestors is the embedAncestors list in force: the flag's when one
+// pinned it, else the file's.
+func (s *ConfigStore) EmbedAncestors() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.pinned["embedAncestors"] {
+		return s.startup.EmbedAncestorList()
+	}
+	return s.cur.EmbedAncestorList()
+}
+
 // Path is where the configuration is persisted.
 func (s *ConfigStore) Path() string { return s.path }
 

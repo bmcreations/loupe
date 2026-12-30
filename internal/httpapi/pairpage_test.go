@@ -125,6 +125,11 @@ func TestCodePageScript(t *testing.T) {
 	redeem := func(keep string) string {
 		return `["fetch","/api/pair","POST",{"code":"K7QM-4XHT","kind":"browser","keepSession":` + keep + `}]`
 	}
+	rec := httptest.NewRecorder()
+	(&Server{}).handlePairPage(rec, httptest.NewRequest(http.MethodGet, "/pair?embed=1", nil))
+	_, embed, _ := strings.Cut(rec.Body.String(), "<script>")
+	embed, _, _ = strings.Cut(embed, "</script>")
+	const redeemEmbed = `["fetch","/api/pair","POST",{"code":"K7QM-4XHT","kind":"embed","keepSession":true}]`
 	for _, c := range []struct {
 		name, script, url string
 		status            int
@@ -140,6 +145,12 @@ func TestCodePageScript(t *testing.T) {
 		{"spent", page(nil, true), "http://h/pair#code=K7QM-4XHT", 401, `[["clear","/pair"],` + redeem("true") + `]`, "signed in to a share"},
 		{"spent share", page([]string{"a"}, false), "http://h/share#code=K7QM-4XHT", 401, `[["clear","/share"],` + redeem("false") + `]`, "already used"},
 		{"limited", page(nil, true), "http://h/pair#code=K7QM-4XHT", 429, `[["clear","/pair"],` + redeem("true") + `]`, "Too many"},
+		{"embed", embed, "http://h/pair?embed=1&follow=active&target=avd:a%26b&target=second#code=K7QM-4XHT", 204,
+			`[["clear","/pair?embed=1&follow=active&target=avd:a%26b&target=second"],` + redeemEmbed + `,["open","/?embed=1&follow=active&target=avd%3Aa%26b"]]`, ""},
+		{"embed, no target", embed, "http://h/pair?embed=1&follow=session:x%26target%3Dy#code=K7QM-4XHT", 204,
+			`[["clear","/pair?embed=1&follow=session:x%26target%3Dy"],` + redeemEmbed + `,["open","/?embed=1&follow=session%3Ax%26target%3Dy"]]`, ""},
+		{"embed, spent", embed, "http://h/pair?embed=1#code=K7QM-4XHT", 401, `[["clear","/pair?embed=1"],` + redeemEmbed + `]`, "Open the view again"},
+		{"embed, no code", embed, "http://h/pair?embed=1&target=a", 204, `[["clear","/pair?embed=1&target=a"]]`, "no code"},
 		{"down", page(nil, true), "http://h/pair#code=K7QM-4XHT", 0, `[["clear","/pair"],` + redeem("true") + `]`, "Could not reach"},
 	} {
 		t.Run(c.name, func(t *testing.T) {

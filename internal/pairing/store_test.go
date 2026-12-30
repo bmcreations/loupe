@@ -417,3 +417,105 @@ func TestASessionOutlivingItsParentTakesTheGrandparent(t *testing.T) {
 		t.Errorf("parent = %q, want %q", rows[0].Parent, ParentMaster)
 	}
 }
+
+func TestAnEmbedOnlyCodeRedeemsAsNothingElse(t *testing.T) {
+	s, _ := openAt(t, "")
+	code := mint(t, s, MintRequest{EmbedOnly: true, Label: "view:claude:1"})
+	for _, kind := range []string{KindBrowser, KindBearer, KindPeer} {
+		if _, tok, _, err := s.Redeem(code, RedeemRequest{Kind: kind}); err != ErrBadCode || tok != "" {
+			t.Errorf("redeemed as %s: token %v, %v; want ErrBadCode", kind, tok != "", err)
+		}
+	}
+	row, tok, _, err := s.Redeem(code, RedeemRequest{Kind: KindEmbed, Label: "renamed"})
+	if err != nil {
+		t.Fatalf("the refused kinds spent the code: %v", err)
+	}
+	if row.Kind != KindEmbed || row.Label != "view:claude:1" || row.CanPair || row.Agent {
+		t.Errorf("session = %+v, want kind embed, the code's label, no canPair or agent", row)
+	}
+	if _, ok := s.Authenticate(tok); !ok {
+		t.Error("the embed's session does not authenticate")
+	}
+	if _, _, _, err := s.Redeem(code, RedeemRequest{Kind: KindEmbed}); err != ErrBadCode {
+		t.Errorf("the code redeemed twice: %v", err)
+	}
+}
+
+// An ordinary code can sign a view in too, and what it could have passed on
+// stops there.
+func TestAnEmbedSessionNeverMints(t *testing.T) {
+	s, _ := openAt(t, "")
+	row, _, _, err := s.Redeem(mint(t, s, MintRequest{CanPair: true, Agent: true}), RedeemRequest{Kind: KindEmbed, Label: "phone"})
+	if err != nil || row.CanPair || row.Agent || row.Label != "phone" {
+		t.Errorf("session = %+v, %v; want the redeemer's label, no canPair or agent", row, err)
+	}
+}
+
+func TestACodesOwnLifetime(t *testing.T) {
+	s, c := openAt(t, "")
+	short := mint(t, s, MintRequest{EmbedOnly: true, TTL: 120 * time.Second})
+	c.add(119 * time.Second)
+	if _, _, _, err := s.Redeem(short, RedeemRequest{Kind: KindEmbed}); err != nil {
+		t.Errorf("at 119 s of 120: %v", err)
+	}
+	short = mint(t, s, MintRequest{EmbedOnly: true, TTL: 120 * time.Second})
+	c.add(121 * time.Second)
+	if _, _, _, err := s.Redeem(short, RedeemRequest{Kind: KindEmbed}); err != ErrBadCode {
+		t.Errorf("at 121 s of 120: %v, want ErrBadCode", err)
+	}
+}
+
+// A loupe from before embed-only codes reads the codes array and knows no
+// other: a code it could find there would sign its holder in as anything.
+func TestAnOlderLoupeNeverSeesAnEmbedOnlyCode(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "sessions.json")
+	s, _ := openAt(t, path)
+	code := mint(t, s, MintRequest{EmbedOnly: true, Label: "vscode:1"})
+	mint(t, s, MintRequest{Label: "phone"})
+
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var old struct {
+		Codes []struct {
+			Label string `json:"label"`
+		} `json:"codes"`
+	}
+	if err := json.Unmarshal(raw, &old); err != nil {
+		t.Fatal(err)
+	}
+	if len(old.Codes) != 1 || old.Codes[0].Label != "phone" {
+		t.Errorf("an older loupe reads codes %+v, want only the ordinary one", old.Codes)
+	}
+
+	again, _ := openAt(t, path)
+	if n := len(again.Codes()); n != 2 {
+		t.Errorf("%d codes after a restart, want 2", n)
+	}
+	if _, _, _, err := again.Redeem(code, RedeemRequest{Kind: KindBrowser}); err != ErrBadCode {
+		t.Errorf("redeemed as a browser after a restart: %v", err)
+	}
+	if _, _, _, err := again.Redeem(code, RedeemRequest{Kind: KindEmbed}); err != nil {
+		t.Errorf("redeemed as an embed after a restart: %v", err)
+	}
+}
+
+func TestRevokingAMinterEndsItsEmbeds(t *testing.T) {
+	s, _ := openAt(t, "")
+	host, _ := redeem(t, s, mint(t, s, MintRequest{CanPair: true}))
+	_, tok, _, err := s.Redeem(mint(t, s, MintRequest{Parent: host.ID, EmbedOnly: true}), RedeemRequest{Kind: KindEmbed})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pending := mint(t, s, MintRequest{Parent: host.ID, EmbedOnly: true})
+	if _, _, err := s.Revoke(host.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := s.Authenticate(tok); ok {
+		t.Error("the view outlived the session that opened it")
+	}
+	if _, _, _, err := s.Redeem(pending, RedeemRequest{Kind: KindEmbed}); err != ErrBadCode {
+		t.Errorf("its unused code still redeems: %v", err)
+	}
+}

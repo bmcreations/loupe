@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 
@@ -84,6 +85,9 @@ type Config struct {
 	Bonjour              bool   `json:"bonjour"`
 	TracePath            string `json:"tracePath"`
 	T3Projects           string `json:"t3Projects"`
+	// EmbedAncestors is who may frame an embedded view (/?embed=1), as
+	// comma-separated CSP sources. See EmbedAncestorList.
+	EmbedAncestors string `json:"embedAncestors"`
 	// APKSim lists the apksim platform: apps run natively on this Mac by the
 	// android CLI's apksim engine. Off by default, and a no-op until the
 	// installed CLI has the apksim command (GET /api/android/cli,
@@ -98,6 +102,10 @@ type Config struct {
 	// whoever wrote it: builds before this one saved false on first run.
 	FeedbackRelay *bool `json:"feedbackRelay,omitempty"`
 }
+
+// DefaultEmbedAncestors lets a VS Code webview, and the editor window around
+// it, frame an embedded view.
+const DefaultEmbedAncestors = "vscode-webview:,vscode-file:"
 
 // Default is the configuration a first run gets. These match the flag defaults
 // in cmd/loupe, which remain the fallback when no file exists.
@@ -117,6 +125,7 @@ func Default() Config {
 		SimulatorShutdownSec: DefaultSimulatorShutdownSec,
 		Bonjour:              true,
 		Addr:                 ":8080",
+		EmbedAncestors:       DefaultEmbedAncestors,
 	}
 }
 
@@ -182,6 +191,7 @@ func Fields() []Field {
 		{"bonjour", AppliesRestart, "Advertise _loupe._tcp on the local network when serving TLS on a non-loopback address.", "bonjour"},
 		{"tracePath", AppliesRestart, "Where to write the per-second NDJSON metrics trace. Empty disables it.", "trace"},
 		{"t3Projects", AppliesNow, "T3 Code projects a flag can be sent to, as comma-separated paths. The flag card lists each one's open threads and offers a new thread in it. Empty offers none.", "t3-projects"},
+		{"embedAncestors", AppliesNow, "Apps and sites that may show loupe's embedded view (/?embed=1) in a frame, as comma-separated schemes (vscode-webview:) or origins (https://example.com). Empty allows only loupe's own pages.", "embed-ancestors"},
 		{"apksim", AppliesNow, "Offer apksim devices, which run one Android app natively on this Mac with no emulator. Off by default. Nothing is offered until the installed android CLI has the apksim command (apksimSupported in GET /api/android/cli), and its engine pack is a separate download of about 277 MB.", "apksim"},
 		{"apksimGlos", AppliesNow, "Offer aglose's apksim (apksim.dev) devices: one row per .apk in apksim-apps/ beside the config file, each run by the apksim binary with no emulator. Off by default, and nothing is offered until apksim is installed. Not the same program as the android CLI's apksim above.", "apksim-glos"},
 		{"feedbackRelay", AppliesNow, "Send agents' loupe feedback reports to loupe's maintainer, who gets them as issues and in Slack. A report carries its title, problem, repro, proposed fix, tool and loupe's version; never the device, screenshots or local paths. Unset, LOUPE_FEEDBACK=1 or 0 decides; then off when another app bundles loupe (LOUPE_INSTALL_SOURCE), else on. null clears it. A feedback entry in destinations.json takes precedence.", "feedback-relay"},
@@ -233,6 +243,11 @@ func (c Config) Validate() error {
 			return fmt.Errorf("t3Projects %q: want absolute paths", p)
 		}
 	}
+	for _, a := range c.EmbedAncestorList() {
+		if err := validEmbedAncestor(a); err != nil {
+			return err
+		}
+	}
 	if (c.TLSCert == "") != (c.TLSKey == "") {
 		return fmt.Errorf("tlsCert and tlsKey: set both or neither")
 	}
@@ -248,6 +263,36 @@ func (c Config) T3ProjectList() []string {
 		}
 	}
 	return out
+}
+
+// EmbedAncestorList is EmbedAncestors split on commas, blanks dropped.
+func (c Config) EmbedAncestorList() []string {
+	var out []string
+	for _, a := range strings.Split(c.EmbedAncestors, ",") {
+		if a = strings.TrimSpace(a); a != "" {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+// embedAncestor is a scheme on its own, or an origin. The list is written
+// into a Content-Security-Policy header, so nothing that could end a source
+// or a directive gets through.
+var embedAncestor = regexp.MustCompile(`^([a-z][a-z0-9+.-]*):(//[A-Za-z0-9.-]+(:[0-9]+)?)?$`)
+
+func validEmbedAncestor(a string) error {
+	m := embedAncestor.FindStringSubmatch(a)
+	if m == nil {
+		return fmt.Errorf("embedAncestors %q: want a scheme such as vscode-webview: or an origin such as https://example.com", a)
+	}
+	if m[2] == "" {
+		switch m[1] {
+		case "http", "https", "ws", "wss", "data", "blob", "file":
+			return fmt.Errorf("embedAncestors %q: any page could frame loupe; name an origin such as https://example.com", a)
+		}
+	}
+	return nil
 }
 
 // Load reads the config at path. A missing file is not an error: it reports

@@ -408,3 +408,33 @@ func TestSimulatorIdlePair(t *testing.T) {
 		}
 	}
 }
+
+func TestEmbedAncestors(t *testing.T) {
+	if got := Default().EmbedAncestorList(); !slices.Equal(got, []string{"vscode-webview:", "vscode-file:"}) {
+		t.Errorf("default = %v", got)
+	}
+	if name, ok := FieldForFlag("embed-ancestors"); !ok || name != "embedAncestors" {
+		t.Errorf("FieldForFlag(embed-ancestors) = %q, %v", name, ok)
+	}
+	for list, want := range map[string][]string{
+		"":                                nil,
+		" , ":                             nil,
+		"vscode-webview:":                 {"vscode-webview:"},
+		"https://a.example, http://b:80 ": {"https://a.example", "http://b:80"},
+	} {
+		c := Default()
+		c.EmbedAncestors = list
+		if err := c.Validate(); err != nil || !slices.Equal(c.EmbedAncestorList(), want) {
+			t.Errorf("%q = %v, %v; want %v", list, c.EmbedAncestorList(), err, want)
+		}
+	}
+	// Each would widen the header past what its reader meant, or end it.
+	for _, bad := range []string{"*", "https:", "http:", "data:", "https://*", "https://a.example/x", "'none'", "vscode-webview",
+		"vscode-webview:; script-src *", "vscode-webview: *", "a:\nX-Evil: 1"} {
+		c := Default()
+		c.EmbedAncestors = "vscode-file:," + bad + ",vscode-webview:"
+		if err := c.Validate(); err == nil {
+			t.Errorf("%q was accepted", bad)
+		}
+	}
+}

@@ -353,9 +353,8 @@ var endpoints = []endpoint{
 	{"POST /api/pairings 201", dirResponse, httpapi.PairingResponse{}},
 	// 403: the caller is a session without canPair.
 	{"POST /api/pairings 403", dirResponse, httpapi.ErrorResponse{}},
-	// 501: embedOnly or ttlSeconds, while the server's capabilities lack
-	// "embedOnlyCodes".
-	{"POST /api/pairings 501", dirResponse, httpapi.ErrorResponse{}},
+	// 400: ttlSeconds outside 1 to 300, or embedOnly with canPair or agent.
+	{"POST /api/pairings 400", dirResponse, httpapi.ErrorResponse{}},
 	{"GET /api/pairings/approval", dirResponse, httpapi.ApprovalInfo{}},
 	{"POST /api/pairings/approval request", dirRequest, httpapi.ApprovalRequest{}},
 	{"POST /api/pairings/approval", dirResponse, httpapi.ApprovalEvent{}},
@@ -483,9 +482,8 @@ var marshalerSchemas = map[reflect.Type]map[string]any{
 //     ever called.
 //   - "scale" is above 0, which handleInput checks before calling the
 //     Pincher.
-//   - "ttlSeconds" is httpapi.PairingTTLMin/PairingTTLMax. It is the one
-//     entry ahead of its handler: handlePairings answers 501 to any value
-//     until it can set a code's lifetime.
+//   - "ttlSeconds" is httpapi.PairingTTLMin/PairingTTLMax, the range
+//     handlePairings answers 400 outside of.
 //
 // InputRequest's "action" field carries no entry: since inputActionSchemas
 // (below) gives POST /api/input's request body one oneOf variant per

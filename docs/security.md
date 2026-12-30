@@ -25,6 +25,11 @@ the server.
   `X-Forwarded-Proto: https`, loupe treats the request as HTTPS for both the
   `Secure` cookie flag and the Origin check. `X-Forwarded-Proto` from any
   non-loopback peer is ignored.
+- **An embedded view has a weaker cookie and stricter checks.** A view inside
+  another app's webview needs a `SameSite=None` cookie, which any site's
+  request can carry. loupe accepts it only when the browser says the request
+  came from loupe's own page, or is a plain navigation to a viewer page. See
+  [Embedded views](#embedded-views).
 - **The token stays out of logs and history.** A `?token=` link redirects to
   strip it, every response sends `Referrer-Policy: no-referrer`, and traces
   redact `token=`, `code=` and `ticket=`. Under launchd the startup banner
@@ -165,23 +170,31 @@ A paired device holds a session instead of the master token, so one device
 can be signed out without re-keying every other. The master token, the
 `loupe_token` cookie and `?token=` keep working.
 
-- `POST /api/pairings {"target": [...], "label", "canPair"}` mints a
+- `POST /api/pairings {"target": [...], "label", "canPair", "embedOnly",
+  "ttlSeconds"}` mints a
   one-time code, `XXXX-XXXX-XXXX` from a 32-letter alphabet with no `0 O 1 I`,
-  good for 5 minutes. 201 `{"id", "code", "expiresAt"}`. Only the master
+  good for `ttlSeconds` (1 to 300, 400 outside that; 300 when absent). An
+  `embedOnly` code redeems only as kind `embed`, and can't also be `canPair`
+  or `agent` (400). Check `GET /api/version` for the `embedOnlyCodes`
+  capability before sending either field: a loupe that predates them ignores
+  both and mints an ordinary code. 201 `{"id", "code", "expiresAt"}`. Only the master
   token or a session paired with `canPair` may call it (403 otherwise), and
   the caller decides whether the redeemed session gets `canPair`. The code
   records who minted it as `parent`: a session id, or `master`.
 - `GET /api/pairings` lists pending codes without the code itself;
   `DELETE /api/pairings/{id}` withdraws one. Same 403 rule.
-- `POST /api/pair {"code", "kind": "browser"|"bearer"|"peer", "label",
+- `POST /api/pair {"code", "kind": "browser"|"embed"|"bearer"|"peer", "label",
   "keepSession"}` is the one write route that takes no credential. `browser`
-  answers 204 and sets `loupe_session`. With `keepSession`, a caller that
+  answers 204 and sets `loupe_session`; `embed` answers 204 and sets
+  `loupe_embed`. With `keepSession`, a caller that
   already has more than a share's session gets the 204 with no cookie, whatever
-  the code, and the code isn't spent. `bearer` and `peer` answer 201
+  the code, and the code isn't spent. An embed's session doesn't count toward
+  that for a `browser` exchange. `bearer` and `peer` answer 201
   `{"id", "token", "expiresAt"}` with an `lsn_` token shown once. Dashes,
   spaces and case in the code are ignored. An unknown, expired, spent or
-  orphaned code is otherwise the same 401. Failures are limited to 5 a minute per
-  remote address, 429 past that. A `browser` exchange runs the Origin check.
+  orphaned code, or an `embedOnly` one redeemed as another kind, is otherwise
+  the same 401. Failures are limited to 5 a minute per
+  remote address, 429 past that. A `browser` or `embed` exchange runs the Origin check.
 - `GET /pair?target=<id>#code=<code>` is a page that redeems a `browser`
   code and opens loupe on the targets, if any. It takes no credential and
   holds nothing secret. The code stays in the fragment, which browsers don't
@@ -209,8 +222,8 @@ can be signed out without re-keying every other. The master token, the
 **Revoking cascades.** A revoke also revokes every session paired through a
 code the revoked one minted, and so on down, and drops its pending codes. A
 code whose minter is no longer a live `canPair` session will not redeem. For
-an ordinary session, a revoke does not yet close a stream that is already
-open. For a share and its sessions it does ([Sharing one
+an ordinary or embed session, a revoke ends HTTP access at once but does not
+yet close a stream that is already open. For a share and its sessions it does ([Sharing one
 device](#sharing-one-device)).
 
 **Sessions slide.** One expires 30 days after its last use. Revoked rows stay
@@ -222,7 +235,57 @@ own), mode 0600, and holds hashes of tokens and codes, never the secrets. If it
 does not parse, pairing is off until it is fixed and only the master token
 works; loupe does not overwrite it.
 
-**From the shell**, with the master token from the token file as `loupe mcp`
+### Embedded views
+
+An editor or agent app can show loupe in a webview. It mints an `embedOnly`
+code and opens `/pair?embed=1&follow=<mode>&target=<id>#code=<code>`. That
+page redeems the code as kind `embed`, clears the fragment and goes to
+`/?embed=1&follow=<mode>&target=<id>`. `follow` and `target` are optional, and
+only the first target is kept. The master token never enters the webview.
+
+The session has kind `embed` and keeps the label its code was minted with, so
+`loupe sessions` shows who opened it. It can reach every target, like any
+paired session, but can't pair others. Its token works only in the
+`loupe_embed` cookie, not as a Bearer token or as `loupe_session`.
+
+That cookie is `Secure; HttpOnly; SameSite=None; Partitioned`. Partitioning
+isn't enough to keep pages apart, because webviews in one editor share a
+partition. So the cookie counts only when all of these hold:
+
+- An `Origin` header, if there is one, names loupe. Another origin gets 403.
+- The browser sent `Sec-Fetch-Site`, `-Mode` and `-Dest`. Without them the
+  request gets 401.
+- `Sec-Fetch-Site` is `same-origin`, or the request is a `GET` navigation of a
+  window or iframe to a viewer page. A cross-site navigation to `/api/` gets
+  401.
+
+A `/ws` upgrade is the one exception, because editor webviews send no
+`Sec-Fetch-*` headers on it. It must carry an `Origin` that names loupe; an
+upgrade with no `Origin` gets 401. `/wt` never accepts the cookie, so an
+embedded view streams over WebSocket.
+
+Only some pages can be framed, through `frame-ancestors`:
+
+| Page | Who may frame it |
+|---|---|
+| `/?embed=1`, `/pair?embed=1` | loupe, and the `embedAncestors` setting |
+| other viewer pages | loupe |
+| `/pair` | nobody |
+
+`embedAncestors` (flag `-embed-ancestors`) is `vscode-webview:,vscode-file:` by
+default. It takes schemes and full origins. It refuses `*` and bare `https:`,
+which would let any website frame a signed-in view.
+
+An embedded view needs HTTPS or a localhost address. Over plain HTTP to a LAN
+address, browsers don't store a `Secure` cookie or send `Sec-Fetch-*`.
+
+Codes waiting to be redeemed are saved in `sessions.json` under `embedCodes`,
+apart from ordinary ones. An older loupe started on the same file doesn't see
+them, so it can't redeem one as a full browser session.
+
+### Pairing from the shell
+
+With the master token from the token file as `loupe mcp`
 reads it:
 
 ```sh
