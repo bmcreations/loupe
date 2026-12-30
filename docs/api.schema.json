@@ -721,7 +721,10 @@
           "type": "boolean"
         },
         "embedAncestors": {
-          "type": "string"
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         },
         "emulatorKeepState": {
           "type": "boolean"

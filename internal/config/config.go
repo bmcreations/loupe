@@ -18,6 +18,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 
@@ -85,9 +86,8 @@ type Config struct {
 	Bonjour              bool   `json:"bonjour"`
 	TracePath            string `json:"tracePath"`
 	T3Projects           string `json:"t3Projects"`
-	// EmbedAncestors is who may frame an embedded view (/?embed=1), as
-	// comma-separated CSP sources. See EmbedAncestorList.
-	EmbedAncestors string `json:"embedAncestors"`
+	// EmbedAncestors is who may frame an embedded view (/?embed=1).
+	EmbedAncestors Ancestors `json:"embedAncestors"`
 	// APKSim lists the apksim platform: apps run natively on this Mac by the
 	// android CLI's apksim engine. Off by default, and a no-op until the
 	// installed CLI has the apksim command (GET /api/android/cli,
@@ -102,10 +102,6 @@ type Config struct {
 	// whoever wrote it: builds before this one saved false on first run.
 	FeedbackRelay *bool `json:"feedbackRelay,omitempty"`
 }
-
-// DefaultEmbedAncestors lets a VS Code webview, and the editor window around
-// it, frame an embedded view.
-const DefaultEmbedAncestors = "vscode-webview:,vscode-file:"
 
 // Default is the configuration a first run gets. These match the flag defaults
 // in cmd/loupe, which remain the fallback when no file exists.
@@ -125,8 +121,21 @@ func Default() Config {
 		SimulatorShutdownSec: DefaultSimulatorShutdownSec,
 		Bonjour:              true,
 		Addr:                 ":8080",
-		EmbedAncestors:       DefaultEmbedAncestors,
+		// A VS Code webview, and the editor window around it.
+		EmbedAncestors: Ancestors{"vscode-webview:", "vscode-file:"},
 	}
+}
+
+// Clone copies c along with what its fields point to, so a change to one is
+// not seen in the other. The copy's EmbedAncestors is never nil, which JSON
+// would write as null.
+func (c Config) Clone() Config {
+	c.EmbedAncestors = append(Ancestors{}, c.EmbedAncestors...)
+	if c.FeedbackRelay != nil {
+		on := *c.FeedbackRelay
+		c.FeedbackRelay = &on
+	}
+	return c
 }
 
 // Apply says when a change to a field takes effect.
@@ -191,7 +200,7 @@ func Fields() []Field {
 		{"bonjour", AppliesRestart, "Advertise _loupe._tcp on the local network when serving TLS on a non-loopback address.", "bonjour"},
 		{"tracePath", AppliesRestart, "Where to write the per-second NDJSON metrics trace. Empty disables it.", "trace"},
 		{"t3Projects", AppliesNow, "T3 Code projects a flag can be sent to, as comma-separated paths. The flag card lists each one's open threads and offers a new thread in it. Empty offers none.", "t3-projects"},
-		{"embedAncestors", AppliesNow, "Apps and sites that may show loupe's embedded view (/?embed=1) in a frame, as comma-separated schemes (vscode-webview:) or origins (https://example.com). Empty allows only loupe's own pages.", "embed-ancestors"},
+		{"embedAncestors", AppliesNow, "Apps and sites that may show loupe's embedded view (/?embed=1) in a frame, as a list of schemes (vscode-webview:) or origins (https://example.com). An empty list allows only loupe's own pages.", "embed-ancestors"},
 		{"apksim", AppliesNow, "Offer apksim devices, which run one Android app natively on this Mac with no emulator. Off by default. Nothing is offered until the installed android CLI has the apksim command (apksimSupported in GET /api/android/cli), and its engine pack is a separate download of about 277 MB.", "apksim"},
 		{"apksimGlos", AppliesNow, "Offer aglose's apksim (apksim.dev) devices: one row per .apk in apksim-apps/ beside the config file, each run by the apksim binary with no emulator. Off by default, and nothing is offered until apksim is installed. Not the same program as the android CLI's apksim above.", "apksim-glos"},
 		{"feedbackRelay", AppliesNow, "Send agents' loupe feedback reports to loupe's maintainer, who gets them as issues and in Slack. A report carries its title, problem, repro, proposed fix, tool and loupe's version; never the device, screenshots or local paths. Unset, LOUPE_FEEDBACK=1 or 0 decides; then off when another app bundles loupe (LOUPE_INSTALL_SOURCE), else on. null clears it. A feedback entry in destinations.json takes precedence.", "feedback-relay"},
@@ -243,10 +252,8 @@ func (c Config) Validate() error {
 			return fmt.Errorf("t3Projects %q: want absolute paths", p)
 		}
 	}
-	for _, a := range c.EmbedAncestorList() {
-		if err := validEmbedAncestor(a); err != nil {
-			return err
-		}
+	if err := c.EmbedAncestors.Validate(); err != nil {
+		return err
 	}
 	if (c.TLSCert == "") != (c.TLSKey == "") {
 		return fmt.Errorf("tlsCert and tlsKey: set both or neither")
@@ -265,15 +272,46 @@ func (c Config) T3ProjectList() []string {
 	return out
 }
 
-// EmbedAncestorList is EmbedAncestors split on commas, blanks dropped.
-func (c Config) EmbedAncestorList() []string {
-	var out []string
-	for _, a := range strings.Split(c.EmbedAncestors, ",") {
+// Ancestors is a list of CSP sources: each a scheme on its own, or an origin.
+type Ancestors []string
+
+// ParseAncestors reads the comma-separated form the -embed-ancestors flag
+// takes, blanks dropped. The settings file and the API take a JSON array.
+func ParseAncestors(csv string) Ancestors {
+	out := Ancestors{}
+	for _, a := range strings.Split(csv, ",") {
 		if a = strings.TrimSpace(a); a != "" {
 			out = append(out, a)
 		}
 	}
 	return out
+}
+
+// UnmarshalJSON takes only an array of strings. A plain []string decoded over
+// the defaults would leave a default entry in place of a null one.
+func (a *Ancestors) UnmarshalJSON(b []byte) error {
+	var list []*string
+	if err := json.Unmarshal(b, &list); err != nil || list == nil || slices.Contains(list, nil) {
+		return fmt.Errorf(`embedAncestors: want an array of strings, such as ["vscode-webview:"]`)
+	}
+	out := make(Ancestors, len(list))
+	for i, s := range list {
+		out[i] = *s
+	}
+	*a = out
+	return nil
+}
+
+// Validate reports the first entry that may not frame loupe. The server runs
+// with the flag's list when one is given, so the caller checks the list in
+// force, not only the file's.
+func (a Ancestors) Validate() error {
+	for _, s := range a {
+		if err := validEmbedAncestor(s); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // embedAncestor is a scheme on its own, or an origin. The list is written
@@ -389,7 +427,7 @@ func Merge(base Config, patch []byte) (Config, []string, error) {
 
 	// Re-marshal base and overlay the patch, so each key is decoded by the
 	// struct's own tags and types rather than by hand.
-	cur, err := json.Marshal(base)
+	cur, err := json.Marshal(base.Clone())
 	if err != nil {
 		return base, nil, err
 	}
@@ -417,9 +455,6 @@ func Merge(base Config, patch []byte) (Config, []string, error) {
 // changedFields names the settings that differ between two configs, by their
 // API names.
 func changedFields(a, b Config) []string {
-	if a == b {
-		return nil
-	}
 	ja, _ := json.Marshal(a)
 	jb, _ := json.Marshal(b)
 	var ma, mb map[string]json.RawMessage

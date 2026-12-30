@@ -7,6 +7,7 @@ import (
 
 	"github.com/bmcreations/loupe/internal/config"
 	"github.com/bmcreations/loupe/internal/pairing"
+	"github.com/bmcreations/loupe/internal/wsx"
 )
 
 // embedCookie holds the session of a view inside another app's webview. It is
@@ -33,11 +34,14 @@ const (
 
 // embedCheck decides whether a request may use the embed cookie. The browser
 // must say, in Fetch Metadata, that the page asking is loupe's own, or that
-// this is a plain navigation to a viewer page, which only shows something.
+// this is a plain navigation to a viewer page, which only shows something. An
+// API path is no viewer page, so only loupe's own page may navigate to one.
 //
 // A WebSocket upgrade is the one request that may come without Fetch Metadata,
 // because an editor's webview sends none there. It must name loupe's origin
-// instead: sameOrigin alone passes a request with no Origin at all.
+// instead: sameOrigin alone passes a request with no Origin at all. It must
+// also be an upgrade wsx.Upgrade would complete, because handleWS acquires the
+// target, which can boot it, before it upgrades.
 //
 // /wt never takes the cookie. An embed streams over /ws.
 func embedCheck(r *http.Request) embedVerdict {
@@ -49,8 +53,8 @@ func embedCheck(r *http.Request) embedVerdict {
 	}
 	site := r.Header.Get("Sec-Fetch-Site")
 	if r.URL.Path == "/ws" {
-		if r.Header.Get("Origin") != "" && strings.EqualFold(r.Header.Get("Upgrade"), "websocket") &&
-			(site == "" || site == "same-origin") {
+		if r.Header.Get("Origin") != "" && (site == "" || site == "same-origin") &&
+			wsx.CheckHandshake(r) == nil {
 			return embedAccepted
 		}
 		return embedIgnored
@@ -116,7 +120,7 @@ func embedRequested(u *url.URL) bool { return u.Query().Get("embed") == "1" }
 // embedAncestors lists who besides loupe itself may frame an embedded view.
 func (s *Server) embedAncestors() []string {
 	if s.cfg == nil {
-		return config.Default().EmbedAncestorList()
+		return config.Default().EmbedAncestors
 	}
 	return s.cfg.EmbedAncestors()
 }

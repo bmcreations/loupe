@@ -256,12 +256,15 @@ partition. So the cookie counts only when all of these hold:
 - The browser sent `Sec-Fetch-Site`, `-Mode` and `-Dest`. Without them the
   request gets 401.
 - `Sec-Fetch-Site` is `same-origin`, or the request is a `GET` navigation of a
-  window or iframe to a viewer page. A cross-site navigation to `/api/` gets
-  401.
+  window or iframe to a viewer page. `/api/` is not a viewer page: another
+  site's iframe pointed at it gets 401, and so does a typed address. An iframe
+  that loupe's own page points at it is `same-origin`, so it is allowed.
 
 A `/ws` upgrade is the one exception, because editor webviews send no
-`Sec-Fetch-*` headers on it. It must carry an `Origin` that names loupe; an
-upgrade with no `Origin` gets 401. `/wt` never accepts the cookie, so an
+`Sec-Fetch-*` headers on it. It must carry an `Origin` that names loupe and be
+a complete WebSocket handshake: `GET`, `Upgrade`, `Connection`, version 13 and
+a valid key. Anything less gets 401 before loupe opens the device, which could
+boot it. `/wt` never accepts the cookie, so an
 embedded view streams over WebSocket.
 
 Only some pages can be framed, through `frame-ancestors`:
@@ -272,9 +275,14 @@ Only some pages can be framed, through `frame-ancestors`:
 | other viewer pages | loupe |
 | `/pair` | nobody |
 
-`embedAncestors` (flag `-embed-ancestors`) is `vscode-webview:,vscode-file:` by
-default. It takes schemes and full origins. It refuses `*` and bare `https:`,
-which would let any website frame a signed-in view.
+`embedAncestors` is a JSON array of schemes and full origins, by default
+`["vscode-webview:", "vscode-file:"]`. The `-embed-ancestors` flag takes the
+same entries separated by commas. `*` and bare `https:` are refused, because
+they would let any website frame a signed-in view. A settings update with a
+refused entry gets 400, and loupe exits at startup when the list it would use,
+from the flag or the file, has one. If the settings file can't be read, or
+`embedAncestors` in it isn't an array of strings, loupe starts with default
+settings but lets only its own pages frame a view, unless the flag is given.
 
 An embedded view needs HTTPS or a localhost address. Over plain HTTP to a LAN
 address, browsers don't store a `Secure` cookie or send `Sec-Fetch-*`.

@@ -135,7 +135,8 @@ func TestEmbedCookieRequests(t *testing.T) {
 	const in, out, foreign = http.StatusTeapot, http.StatusUnauthorized, http.StatusForbidden
 	const evil = "https://evil.example"
 	ws := func(h map[string]string) map[string]string {
-		m := map[string]string{"Upgrade": "websocket", "Connection": "Upgrade"}
+		m := map[string]string{"Upgrade": "websocket", "Connection": "Upgrade",
+			"Sec-WebSocket-Version": "13", "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ=="}
 		for k, v := range h {
 			m[k] = v
 		}
@@ -159,7 +160,9 @@ func TestEmbedCookieRequests(t *testing.T) {
 		{"another port", "POST", "/api/input", ownOrigin + ":3000", fetchMeta("same-site", "cors", "empty"), foreign},
 		{"foreign form POST, no origin", "POST", "/", "", fetchMeta("cross-site", "navigate", "document"), out},
 		{"foreign fetch, no origin", "GET", "/api/targets", "", fetchMeta("cross-site", "no-cors", "image"), out},
+		// The API is no viewer page: only loupe's own page may open it in a frame.
 		{"foreign frame on the API", "GET", "/api/targets", "", fetchMeta("cross-site", "navigate", "iframe"), out},
+		{"own frame on the API", "GET", "/api/targets", "", fetchMeta("same-origin", "navigate", "iframe"), in},
 		{"typed API address", "GET", "/api/targets", "", fetchMeta("none", "navigate", "document"), out},
 		{"foreign object element", "GET", "/?embed=1", "", fetchMeta("cross-site", "navigate", "object"), out},
 		{"same site, not same origin", "GET", "/api/targets", "", fetchMeta("same-site", "cors", "empty"), out},
@@ -175,7 +178,14 @@ func TestEmbedCookieRequests(t *testing.T) {
 		{"socket, no origin, metadata", "GET", "/ws", "", ws(fetchMeta("same-origin", "websocket", "empty")), out},
 		{"socket, foreign", "GET", "/ws", evil, ws(nil), foreign},
 		{"socket, foreign, metadata", "GET", "/ws", evil, ws(fetchMeta("cross-site", "websocket", "empty")), foreign},
+		{"socket, cross-site metadata", "GET", "/ws", ownOrigin, ws(fetchMeta("cross-site", "websocket", "empty")), out},
 		{"socket path, no upgrade", "GET", "/ws", ownOrigin, nil, out},
+		{"socket, other upgrade", "GET", "/ws", ownOrigin, ws(map[string]string{"Upgrade": "h2c"}), out},
+		{"socket, no connection", "GET", "/ws", ownOrigin, ws(map[string]string{"Connection": "keep-alive"}), out},
+		{"socket, old version", "GET", "/ws", ownOrigin, ws(map[string]string{"Sec-WebSocket-Version": "8"}), out},
+		{"socket, no key", "GET", "/ws", ownOrigin, ws(map[string]string{"Sec-WebSocket-Key": ""}), out},
+		{"socket, short key", "GET", "/ws", ownOrigin, ws(map[string]string{"Sec-WebSocket-Key": "c2hvcnQ="}), out},
+		{"socket, POST", "POST", "/ws", ownOrigin, ws(nil), out},
 		{"socket headers elsewhere", "GET", "/api/targets", ownOrigin, ws(nil), out},
 
 		{"webtransport", "CONNECT", "/wt", ownOrigin, pageFetch, out},
@@ -187,6 +197,32 @@ func TestEmbedCookieRequests(t *testing.T) {
 				t.Errorf("%s %s = %d, want %d", tc.method, tc.path, rec.Code, tc.want)
 			}
 		})
+	}
+}
+
+// handleWS acquires the target before it upgrades, and acquiring can boot a
+// device, so the cookie must not get a request that cannot upgrade that far.
+func TestEmbedCookieNeedsAWholeUpgradeBeforeAcquiring(t *testing.T) {
+	s, h := pairingServer(t)
+	s.mgr.Register(&describingTarget{id: "avd:ws"})
+	c := openEmbed(t, h, "v")
+	open := func(drop string) (code, sessions int) {
+		header := map[string]string{"Upgrade": "websocket", "Connection": "Upgrade",
+			"Sec-WebSocket-Version": "13", "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ=="}
+		delete(header, drop)
+		code = pdo(h, call{method: http.MethodGet, path: "/ws?target=avd:ws", origin: ownOrigin, header: header, cookie: c}).Code
+		s.mgr.mu.Lock()
+		defer s.mgr.mu.Unlock()
+		return code, len(s.mgr.sessions)
+	}
+	for _, drop := range []string{"Upgrade", "Connection", "Sec-WebSocket-Version", "Sec-WebSocket-Key"} {
+		if code, n := open(drop); code != http.StatusUnauthorized || n != 0 {
+			t.Errorf("without %s = %d with %d sessions, want 401 with none", drop, code, n)
+		}
+	}
+	// The whole upgrade does reach the target, so the counts above mean something.
+	if _, n := open(""); n != 1 {
+		t.Errorf("a whole upgrade left %d sessions, want 1", n)
 	}
 }
 
@@ -290,12 +326,12 @@ func TestFraming(t *testing.T) {
 	check("/pair?embed=1", "", editors)
 
 	cfg := config.Default()
-	cfg.EmbedAncestors = "https://editor.example"
+	cfg.EmbedAncestors = config.Ancestors{"https://editor.example"}
 	s.cfg = NewConfigStore(filepath.Join(t.TempDir(), "config.json"), cfg, nil, cfg, func(config.Config) {})
 	check("/?embed=1", master, own+" https://editor.example")
 	check("/pair?embed=1", "", own+" https://editor.example")
 	check("/", master, own)
-	cfg.EmbedAncestors = ""
+	cfg.EmbedAncestors = config.Ancestors{}
 	s.cfg = NewConfigStore(filepath.Join(t.TempDir(), "config.json"), cfg, nil, cfg, func(config.Config) {})
 	check("/?embed=1", master, own)
 }

@@ -4,13 +4,14 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"reflect"
 	"sync"
 
 	"github.com/bmcreations/loupe/internal/config"
 )
 
-// maxConfigBody bounds a PUT. The document has nine scalar fields; anything
-// larger is a mistake or an attempt at one.
+// maxConfigBody bounds a PUT. The document is a short list of settings;
+// anything larger is a mistake or an attempt at one.
 const maxConfigBody = 64 << 10
 
 // ConfigStore is the server's half of the settings contract: it owns the file,
@@ -45,7 +46,7 @@ func NewConfigStore(path string, cur config.Config, pinned map[string]bool, star
 	if apply == nil {
 		apply = func(config.Config) {}
 	}
-	return &ConfigStore{path: path, pinned: pinned, apply: apply, cur: cur, startup: startup}
+	return &ConfigStore{path: path, pinned: pinned, apply: apply, cur: cur.Clone(), startup: startup.Clone()}
 }
 
 // WithFeedbackEnv sets what the server's environment says about feedback,
@@ -72,9 +73,9 @@ func (s *ConfigStore) EmbedAncestors() []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.pinned["embedAncestors"] {
-		return s.startup.EmbedAncestorList()
+		return s.startup.Clone().EmbedAncestors
 	}
-	return s.cur.EmbedAncestorList()
+	return s.cur.Clone().EmbedAncestors
 }
 
 // Path is where the configuration is persisted.
@@ -84,7 +85,7 @@ func (s *ConfigStore) Path() string { return s.path }
 func (s *ConfigStore) Current() config.Config {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.cur
+	return s.cur.Clone()
 }
 
 // inForce is cur with each pinned setting put back to the value the command
@@ -186,7 +187,7 @@ func (s *ConfigStore) fields() []configField {
 		switch {
 		case s.pinned[f.Name]:
 			source = "flag"
-		case values[f.Name] != def[f.Name]:
+		case !reflect.DeepEqual(values[f.Name], def[f.Name]):
 			source = "file"
 		}
 		// A pinned setting keeps the value the command line gave it for the

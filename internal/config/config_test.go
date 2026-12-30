@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -27,7 +28,7 @@ func TestLoadMissingFileReturnsDefaults(t *testing.T) {
 	if existed {
 		t.Fatal("reported a file that is not there")
 	}
-	if c != Default() {
+	if !reflect.DeepEqual(c, Default()) {
 		t.Fatalf("missing file should give defaults, got %+v", c)
 	}
 }
@@ -66,7 +67,7 @@ func TestSaveCreatesTheDirectoryAndRoundTrips(t *testing.T) {
 	if err != nil || !existed {
 		t.Fatalf("Load after Save: %v existed=%v", err, existed)
 	}
-	if got != c {
+	if !reflect.DeepEqual(got, c) {
 		t.Fatalf("round trip lost data:\n got %+v\nwant %+v", got, c)
 	}
 }
@@ -410,31 +411,103 @@ func TestSimulatorIdlePair(t *testing.T) {
 }
 
 func TestEmbedAncestors(t *testing.T) {
-	if got := Default().EmbedAncestorList(); !slices.Equal(got, []string{"vscode-webview:", "vscode-file:"}) {
+	if got := Default().EmbedAncestors; !slices.Equal(got, Ancestors{"vscode-webview:", "vscode-file:"}) {
 		t.Errorf("default = %v", got)
 	}
 	if name, ok := FieldForFlag("embed-ancestors"); !ok || name != "embedAncestors" {
 		t.Errorf("FieldForFlag(embed-ancestors) = %q, %v", name, ok)
 	}
-	for list, want := range map[string][]string{
-		"":                                nil,
-		" , ":                             nil,
-		"vscode-webview:":                 {"vscode-webview:"},
-		"https://a.example, http://b:80 ": {"https://a.example", "http://b:80"},
-	} {
+	for _, list := range []Ancestors{nil, {}, {"vscode-webview:"}, {"https://a.example", "http://b:80"}} {
 		c := Default()
 		c.EmbedAncestors = list
-		if err := c.Validate(); err != nil || !slices.Equal(c.EmbedAncestorList(), want) {
-			t.Errorf("%q = %v, %v; want %v", list, c.EmbedAncestorList(), err, want)
+		if err := c.Validate(); err != nil {
+			t.Errorf("%v: %v", list, err)
 		}
 	}
 	// Each would widen the header past what its reader meant, or end it.
-	for _, bad := range []string{"*", "https:", "http:", "data:", "https://*", "https://a.example/x", "'none'", "vscode-webview",
-		"vscode-webview:; script-src *", "vscode-webview: *", "a:\nX-Evil: 1"} {
+	for _, bad := range []string{"", "*", "https:", "http:", "data:", "https://*", "https://a.example/x", "'none'", "vscode-webview",
+		"vscode-webview:; script-src *", "vscode-webview: *", "vscode-webview:,vscode-file:", " vscode-webview:", "a:\nX-Evil: 1"} {
 		c := Default()
-		c.EmbedAncestors = "vscode-file:," + bad + ",vscode-webview:"
+		c.EmbedAncestors = Ancestors{"vscode-file:", bad, "vscode-webview:"}
 		if err := c.Validate(); err == nil {
 			t.Errorf("%q was accepted", bad)
 		}
+	}
+}
+
+// The flag is the only place the list is comma-separated.
+func TestParseAncestors(t *testing.T) {
+	for csv, want := range map[string]Ancestors{
+		"":                                {},
+		" , ":                             {},
+		"vscode-webview:":                 {"vscode-webview:"},
+		"https://a.example, http://b:80 ": {"https://a.example", "http://b:80"},
+	} {
+		if got := ParseAncestors(csv); !reflect.DeepEqual(got, want) {
+			t.Errorf("%q = %#v, want %#v", csv, got, want)
+		}
+	}
+}
+
+func TestEmbedAncestorsInTheFileAreAnArray(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "config.json")
+	for _, list := range []Ancestors{{}, {"https://a.example"}, {"a:", "b:", "c:"}} {
+		c := Default()
+		c.EmbedAncestors = list
+		if err := Save(p, c); err != nil {
+			t.Fatal(err)
+		}
+		if got, _, err := Load(p); err != nil || !reflect.DeepEqual(got.EmbedAncestors, list) {
+			t.Errorf("round trip of %v = %#v, %v", list, got.EmbedAncestors, err)
+		}
+	}
+	// A null decoded over the defaults would leave a default in its place.
+	for _, bad := range []string{`"vscode-webview:"`, `null`, `[null]`, `["https://a.example",null]`, `[1]`, `{}`} {
+		if err := os.WriteFile(p, []byte(`{"embedAncestors":`+bad+`}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got, _, err := Load(p); err == nil {
+			t.Errorf("Load took %s as %v", bad, got.EmbedAncestors)
+		}
+		if got, _, err := Merge(Default(), []byte(`{"embedAncestors":`+bad+`}`)); err == nil {
+			t.Errorf("Merge took %s as %v", bad, got.EmbedAncestors)
+		}
+	}
+}
+
+func TestMergeEmbedAncestors(t *testing.T) {
+	base := Default()
+	got, changed, err := Merge(base, []byte(`{"embedAncestors":["https://a.example"]}`))
+	if err != nil || !slices.Equal(changed, []string{"embedAncestors"}) || !slices.Equal(got.EmbedAncestors, Ancestors{"https://a.example"}) {
+		t.Errorf("Merge = %v, changed %v, %v", got.EmbedAncestors, changed, err)
+	}
+	if !reflect.DeepEqual(base, Default()) {
+		t.Errorf("Merge changed its base to %v", base.EmbedAncestors)
+	}
+	if _, changed, err = Merge(base, []byte(`{"embedAncestors":["vscode-webview:","vscode-file:"]}`)); err != nil || len(changed) != 0 {
+		t.Errorf("the same list: changed %v, %v", changed, err)
+	}
+	if _, _, err = Merge(base, []byte(`{"embedAncestors":["https:"]}`)); err == nil {
+		t.Error("Merge took https:")
+	}
+}
+
+func TestCloneSharesNothing(t *testing.T) {
+	on := true
+	a := Default()
+	a.FeedbackRelay = &on
+	b := a.Clone()
+	if !reflect.DeepEqual(a, b) {
+		t.Fatalf("Clone = %+v, want %+v", b, a)
+	}
+	b.EmbedAncestors[0], *b.FeedbackRelay = "https:", false
+	if a.EmbedAncestors[0] != "vscode-webview:" || !on {
+		t.Error("a change to the copy reached the original")
+	}
+	if Default().EmbedAncestors[0] != "vscode-webview:" {
+		t.Error("Default hands out one shared list")
+	}
+	if got := (Config{}).Clone().EmbedAncestors; got == nil {
+		t.Error("a nil list stayed nil, which JSON writes as null")
 	}
 }
