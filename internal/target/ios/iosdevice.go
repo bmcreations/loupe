@@ -221,6 +221,10 @@ type Device struct {
 	info   DeviceInfo
 	simcap string
 
+	// Failed app-file reads by bundle ("" for the phone), guarded by mu.
+	appFileFailures   map[string]appFileFailure
+	appFileGeneration uint64
+
 	// in is the input process, made on first use for the identifier it
 	// was made with; phoneInput is whether simcap has -phone-input, asked
 	// once per simcap.
@@ -402,6 +406,7 @@ func (d *Device) Launch(ctx context.Context, bundle, activity string) (*target.L
 		}
 		return nil, fmt.Errorf("devicectl launch %s: %w: %s", bundle, err, strings.TrimSpace(string(out)))
 	}
+	d.ClearAppFileFailures()
 	return &target.LaunchResult{}, nil
 }
 
@@ -434,6 +439,7 @@ func (d *Device) Screenshot(ctx context.Context) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("devicectl screenshot: %v: %s", err, strings.TrimSpace(string(out)))
 	}
+	d.ClearAppFileFailures()
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err

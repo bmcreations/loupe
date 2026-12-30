@@ -157,6 +157,7 @@ func (d *Device) LaunchWithBudget() time.Duration { return 4 * time.Minute }
 // noteInstall records an install of bundle through loupe: team signed it,
 // and the reinstall moved its container.
 func (d *Device) noteInstall(bundle, team string) {
+	d.ClearAppFileFailures()
 	c := d.cam(bundle)
 	d.camMu.Lock()
 	c.team, c.home, c.libs, c.url = team, "", "", ""
@@ -370,6 +371,7 @@ func (d *Device) listedApps(ctx context.Context, extra ...string) ([]byte, error
 	if b, err := devicectl(ctx, nil, append(args, "-j", path)...); err != nil {
 		return nil, fmt.Errorf("devicectl apps: %v: %s", err, strings.TrimSpace(string(b)))
 	}
+	d.ClearAppFileFailures()
 	return os.ReadFile(path)
 }
 
@@ -723,6 +725,7 @@ func (d *Device) appLaunch(ctx context.Context, bundle string, l phoneLaunch) (p
 		}
 		return r, fmt.Errorf("devicectl launch %s: %w: %s", bundle, err, strings.TrimSpace(string(out)))
 	}
+	d.ClearAppFileFailures()
 	raw, _ := os.ReadFile(js)
 	r.pid = launchPid(raw)
 

@@ -306,6 +306,7 @@ func (d *Device) phoneHome(ctx context.Context, bundle string) (string, error) {
 		return true
 	}, "device", "process", "launch", "--device", d.device(), "--terminate-existing", "--console", bundle)
 	if home != "" {
+		d.ClearAppFileFailures()
 		return home, nil
 	}
 	if err != nil && said.Len() == 0 {
@@ -341,6 +342,7 @@ func (d *Device) copyToApp(ctx context.Context, bundle, src, rel string) error {
 	if err != nil {
 		return copyError("to", bundle, rel, b, err)
 	}
+	d.ClearAppFileFailures()
 	return nil
 }
 
@@ -367,6 +369,7 @@ func (d *Device) copyFromApp(ctx context.Context, bundle, rel, dst string) error
 	if err != nil {
 		return copyError("from", bundle, rel, b, err)
 	}
+	d.ClearAppFileFailures()
 	return nil
 }
 
@@ -424,6 +427,7 @@ func (d *Device) processes(ctx context.Context) ([]phoneProc, error) {
 	if err != nil {
 		return nil, err
 	}
+	d.ClearAppFileFailures()
 	return parseProcesses(raw), nil
 }
 

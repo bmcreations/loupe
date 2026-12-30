@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/bmcreations/loupe/internal/target"
+	"github.com/bmcreations/loupe/internal/target/ios"
 )
 
 // maxAppFileBytes bounds a PUT /api/app-file body.
@@ -46,9 +47,13 @@ func (s *Server) handleAppFile(w http.ResponseWriter, r *http.Request) {
 	app, rel := q.Get("package"), q.Get("path")
 	start := time.Now()
 	trace := func(n int64, err error) {
-		s.traceInputWith(r, t.ID(), action, inputCaller{}, err, map[string]any{
+		extra := map[string]any{
 			"package": app, "path": rel, "bytes": n, "ms": time.Since(start).Milliseconds(),
-		})
+		}
+		if _, cached := errors.AsType[ios.CachedAppFileError](err); cached {
+			extra["cached"] = true
+		}
+		s.traceInputWith(r, t.ID(), action, inputCaller{}, err, extra)
 	}
 	// refuse traces a refusal and answers it, so every one is in the trace,
 	// not only the device's failures.

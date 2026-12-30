@@ -192,6 +192,7 @@ func (d *Device) crashFiles(ctx context.Context) ([]phoneFile, error) {
 	if err != nil {
 		return nil, fmt.Errorf("devicectl info files: %v: %s", err, strings.TrimSpace(string(b)))
 	}
+	d.ClearAppFileFailures()
 	raw, err := os.ReadFile(out)
 	if err != nil {
 		return nil, err
@@ -210,6 +211,7 @@ func (d *Device) copyCrash(ctx context.Context, rel, dst string) error {
 	if err != nil {
 		return fmt.Errorf("devicectl copy %s: %v: %s", rel, err, strings.TrimSpace(string(b)))
 	}
+	d.ClearAppFileFailures()
 	return os.Rename(tmp, dst)
 }
 

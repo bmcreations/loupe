@@ -699,6 +699,9 @@ func (m *Manager) SyncIOSDevices(devs []ios.DeviceInfo) {
 					"kind": "target-state", "target": id, "transport": info.Transport, "was": was.Transport,
 				})
 			}
+			if m.presence[id] == "missing" || (!was.Reachable() && info.Reachable()) {
+				cur.ClearAppFileFailures()
+			}
 			cur.Update(info)
 		} else {
 			d := ios.NewDevice(info)

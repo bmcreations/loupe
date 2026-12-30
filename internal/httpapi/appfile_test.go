@@ -10,10 +10,13 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 
 	"github.com/bmcreations/loupe/internal/target"
+	"github.com/bmcreations/loupe/internal/target/ios"
 	"github.com/bmcreations/loupe/internal/trace"
 )
 
@@ -238,4 +241,60 @@ func TestAppFileTracesRefusals(t *testing.T) {
 	if strings.Join(refused, ",") != strings.Join(want, ",") {
 		t.Errorf("traced refusals %q, want %q", refused, want)
 	}
+}
+
+func TestAppFileCachedTraceAndReturn(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "xcrun"), []byte("#!/bin/sh\necho 'ERROR: This device is not currently reachable.'\nexit 1\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir)
+	synctest.Test(t, func(t *testing.T) {
+		path := filepath.Join(dir, "trace")
+		tw, err := trace.Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tw.Close()
+		s := &Server{mgr: NewManager(target.Options{}), token: "secret", trace: tw}
+		info := ios.DeviceInfo{UDID: "fake"}
+		get := func() *httptest.ResponseRecorder {
+			return serveOn(s, http.MethodGet, "/api/app-file?target=ios:fake&package=com.x&path=a", "", nil)
+		}
+		s.mgr.SyncIOSDevices([]ios.DeviceInfo{info})
+		first := get()
+		if first.Code != 502 || !strings.Contains(first.Body.String(), "not currently reachable") {
+			t.Fatal(first.Code, first.Body)
+		}
+		again := get()
+		if again.Code != first.Code || again.Body.String() != first.Body.String() {
+			t.Fatal(again.Code, again.Body)
+		}
+		info.Transport = "localNetwork"
+		s.mgr.SyncIOSDevices([]ios.DeviceInfo{info})
+		get()
+		s.mgr.SyncIOSDevices(nil)
+		s.mgr.SyncIOSDevices([]ios.DeviceInfo{info})
+		get()
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var hits []bool
+		for _, line := range bytes.Split(bytes.TrimSpace(raw), []byte("\n")) {
+			var row struct {
+				Action string
+				Cached bool
+			}
+			if err := json.Unmarshal(line, &row); err != nil {
+				t.Fatal(err)
+			}
+			if row.Action == "app-file-get" {
+				hits = append(hits, row.Cached)
+			}
+		}
+		if !slices.Equal(hits, []bool{false, true, false, false}) {
+			t.Fatalf("cached = %v", hits)
+		}
+	})
 }

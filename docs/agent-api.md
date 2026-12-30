@@ -908,6 +908,16 @@ path, size and time, never the bytes, and with the error for every refusal
 once the target is found. Loupe neither signs what it writes nor deletes
 anything.
 
+GET can repeat two errors for up to five seconds, even if the phone has
+since come back or the app was installed outside loupe. A 404 for an
+uninstalled app applies to that bundle on that phone. A 502 for an
+unreachable phone applies to all its bundles. The trace marks repeated
+answers with `cached: true`.
+
+Loupe clears both errors when it sees the phone return or a devicectl
+call on that phone succeeds, including an install or PUT. PUT bypasses
+the cache. GET always retries a missing file.
+
 | Status | Meaning |
 |---|---|
 | 400 | `package` or `path` fails its check, the target isn't a physical iPhone (`app files are not supported on <kind>`), or a GET's `path` is a folder. |
