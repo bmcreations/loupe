@@ -202,11 +202,30 @@ func TestContactsSecondScreen(t *testing.T) {
 		"sliding in over the app":     screen(" ", title, "Ask contacts", "Select Contacts", "Share All 6 Contacts"),
 		"no number in the count":      screen(" ", title, "Select Contacts", "Share All My Contacts"),
 		"the picker it opens":         screen(" ", "John Appleseed", "Select Contacts", "Continue"),
+		"another prompt's buttons":    screen(" ", title, "Select Photos", "Allow"),
 		"an app's own copy":           screen("Notes", title, "Select Contacts", "Share All 6 Contacts"),
 	} {
 		if p := promptOf(cat, ui); p != nil {
 			t.Errorf("%s: read as %+v", name, p)
 		}
+	}
+}
+
+// While a prompt animates out, hit tests find the app's elements under the
+// system's root.
+func TestProbedScreenIsOnlyTheContactsScreen(t *testing.T) {
+	cat, err := loadPromptCatalogue(promptRoot(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	own := screen(" ", "Allow “Notes” to access your contacts?", "Don’t Allow", "Allow")
+	second := screen(" ", "How do you want to share contacts?", "Select Contacts", "Share All 6 Contacts")
+	own.Probed, second.Probed = true, true
+	if p := promptOf(cat, own); p != nil {
+		t.Errorf("an alert found by hit tests read as %+v", p)
+	}
+	if promptOf(cat, second) == nil {
+		t.Error("the contacts screen was not found")
 	}
 }
 

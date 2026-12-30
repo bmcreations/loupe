@@ -158,6 +158,10 @@ type promptCatalogue struct {
 // prompt is the second check: a text on screen that is one of the system's
 // permission titles. The title with the most text of its own wins, since a
 // short one in another language can match around a long "app name".
+//
+// Every prompt but the contacts one's second screen is in the tree, so on a
+// probed screen only that one counts: the rest can be an app's own alert, seen
+// under the system's root while a prompt animates out.
 func (c *promptCatalogue) prompt(ui *target.UI) *target.Prompt {
 	texts, buttons := promptParts(ui.Root)
 	var (
@@ -167,6 +171,9 @@ func (c *promptCatalogue) prompt(ui *target.UI) *target.Prompt {
 	)
 	for _, t := range texts {
 		for _, pt := range c.titles {
+			if ui.Probed && pt.whole == "" {
+				continue
+			}
 			name, ok := pt.match(t.Text)
 			if !ok {
 				continue
@@ -234,19 +241,16 @@ var promptButtonKeys = []struct{ key, name string }{
 	// Contacts asks in two steps: Continue leads to a second screen, which
 	// only answers hit tests (bareScreen) and has no button to refuse with.
 	{"REQUEST_ACCESS_LEARN_MORE_kTCCServiceAddressBook_LEARN_MORE", "continue"},
-	{"GET_STARTED_SELECT_CONTACTS_BUTTON", "allowLimited"},
-	{"GET_STARTED_ALLOW_FULL_ACCESS_BUTTON", "allow"},
 }
 
-// promptCountedKeys are the button strings with a number in them.
-var promptCountedKeys = []struct{ key, name string }{
-	{"GET_STARTED_ALLOW_FULL_ACCESS_WITH_COUNT_BUTTON %lld", "allow"},
-}
-
-// promptWholeTitles are the titles that name no app, and what they ask for.
-var promptWholeTitles = []struct{ key, permission string }{
-	{"GET_STARTED_TITLE", "contacts"},
-}
+// The contacts prompt's second screen. Its title names no app, so it counts
+// only with its own buttons, never with another prompt's.
+const (
+	contactsAccessTitle   = "GET_STARTED_TITLE"
+	contactsAccessLimited = "GET_STARTED_SELECT_CONTACTS_BUTTON"
+	contactsAccessAll     = "GET_STARTED_ALLOW_FULL_ACCESS_BUTTON"
+	contactsAccessAllN    = "GET_STARTED_ALLOW_FULL_ACCESS_WITH_COUNT_BUTTON %lld"
+)
 
 // promptButtonPrefixes covers the buttons a service has of its own, tried
 // after promptButtonKeys.
@@ -406,17 +410,18 @@ func (c *promptCatalogue) add(table map[string]string) {
 		}
 	}
 
-	var counted []countedButton
-	for _, b := range promptCountedKeys {
-		label := strings.NewReplacer("%lld", "%@", "%1$lld", "%@").Replace(table[b.key])
+	if whole := strings.TrimSpace(table[contactsAccessTitle]); whole != "" {
+		t := promptTitle{whole: whole, permission: "contacts", buttons: map[string]string{}}
+		for _, b := range []struct{ key, name string }{{contactsAccessLimited, "allowLimited"}, {contactsAccessAll, "allow"}} {
+			if label := strings.TrimSpace(table[b.key]); label != "" {
+				t.buttons[label] = b.name
+			}
+		}
+		label := strings.NewReplacer("%lld", "%@", "%1$lld", "%@").Replace(table[contactsAccessAllN])
 		if text, ok := target.ParsePromptText(label); ok {
-			counted = append(counted, countedButton{text, b.name})
+			t.counted = []countedButton{{text, "allow"}}
 		}
-	}
-	for _, t := range promptWholeTitles {
-		if whole := strings.TrimSpace(table[t.key]); whole != "" {
-			c.titles = append(c.titles, promptTitle{whole: whole, permission: t.permission, buttons: buttons, counted: counted})
-		}
+		c.titles = append(c.titles, t)
 	}
 
 	// Several services share one title. The plain service sorts before its

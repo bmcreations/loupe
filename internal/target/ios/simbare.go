@@ -47,13 +47,18 @@ func (s *Simulator) fillScreen(ctx context.Context, ui *target.UI) {
 
 // fillScreenByHit adds what answers below the status bar to the root, from the
 // top down. Each row is tried at its middle, then at either side, where a
-// short line of text can sit.
+// short line of text can sit, unless the text or button just found reaches it.
 func fillScreenByHit(ui *target.UI, hit func(x, y int) (*target.Node, error)) error {
+	ui.Probed = true
 	seen := map[nodeKey]bool{keyOf(ui.Root): true}
 	step := max(1, int(bareStepPt*ui.Scale))
 	budget := bareMaxProbes
 	for y := int(barePt * ui.Scale); y < ui.Height; y += step {
+		var last *target.Node
 		for _, x := range []int{ui.Width / 2, ui.Width / 4, ui.Width * 3 / 4} {
+			if last != nil && x >= last.Bounds[0] && x < last.Bounds[2] {
+				continue
+			}
 			if budget--; budget < 0 {
 				return nil
 			}
@@ -68,9 +73,9 @@ func fillScreenByHit(ui *target.UI, hit func(x, y int) (*target.Node, error)) er
 				seen[k] = true
 				ui.Root.Children = append(ui.Root.Children, n)
 			}
-			// A container can hold more at its sides, a text or a button not.
-			if n.Text != "" || n.Value != "" {
-				break
+			// Anything else can be a container with more at its sides.
+			if n.Class == "StaticText" || n.Class == "Button" {
+				last = n
 			}
 		}
 	}

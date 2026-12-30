@@ -49,6 +49,8 @@ func TestFillScreenByHit(t *testing.T) {
 		at("StaticText", "Short", 126, 1400, 400, 1481),
 		at("StaticText", "Hank M. Zakroff", 0, 2300, 1158, 2591),
 		at("Group", "", 132, 428, 1074, 959),
+		at("StaticText", "Left of centre", 126, 1100, 540, 1181),
+		at("Group", "Card", 60, 1000, 1146, 1300),
 	}
 	hits := 0
 	hit := func(x, y int) (*target.Node, error) {
@@ -64,6 +66,9 @@ func TestFillScreenByHit(t *testing.T) {
 	ui := bareUI(at("StaticText", "10:47 PM", 155, 67, 289, 128))
 	if err := fillScreenByHit(ui, hit); err != nil {
 		t.Fatal(err)
+	}
+	if !ui.Probed {
+		t.Error("the tree is not marked as found by hit tests")
 	}
 	got := map[string]int{}
 	for _, n := range ui.Root.Children[1:] {

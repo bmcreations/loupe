@@ -23,6 +23,9 @@ type UI struct {
 	Root     *Node `json:"root"`
 	// Scale is pixels per point on an iOS simulator, 0 elsewhere.
 	Scale float64 `json:"-"`
+	// Probed is set when the tree listed nothing and Root's children came from
+	// hit tests. They can be a mix of two screens while one replaces another.
+	Probed bool `json:"-"`
 	// Prompt is the permission prompt a peer's owner found in this tree. It is
 	// nil on a tree read here, where Prompter.PromptIn finds one.
 	Prompt *Prompt `json:"-"`

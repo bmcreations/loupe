@@ -601,7 +601,7 @@ fails or exceeds 3 seconds, ordinary input can still go through on a simulator
 or emulator. A physical phone refuses it with 409 `promptBlocked` and no
 `prompt`. The second
 screen after `continue` on iOS contacts is missing from the accessibility
-tree. Loupe cannot report or guard it. Use a screenshot to check that screen.
+tree. Loupe finds it with hit tests and guards it like any other prompt.
 
 #### Permission prompt policy
 
