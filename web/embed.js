@@ -125,7 +125,8 @@ export function followStart(mode) {
     // The switch that has not finished, and a pick made while it runs.
     inFlight: null,
     next: null,
-    // The latest answer, and whether the shown device is still up.
+    // The latest answer, and whether the shown device is still up. A switch
+    // starts it as up, and only an answer changes that.
     answer: null,
     running: false,
     // The claim the shown device was followed for. Null once it has ended.
@@ -143,7 +144,10 @@ export function followStart(mode) {
 // {state, action}. The state is followStep's own; callers only pass it back.
 //
 // Events, one key each:
-//   {answer: FollowResponse, running}  running: the shown target is still up
+//   {answer: FollowResponse, running, claim}
+//                   running: the shown target is still up. claim: the claim
+//                   GET /api/targets has on it, null for none, and left out
+//                   when that is not known
 //   {picked: id}    the person chose a target: go there and pause following
 //   {resumed: true} the person pressed Resume
 //   {switched: id}  the switch asked for has finished
@@ -159,6 +163,8 @@ export function followStart(mode) {
 // A newer claim switches once 3 s have passed since the last {switched}. When the
 // followed claim is seen to end, the view stays 10 s from that answer, even if
 // a newer claim arrives meanwhile, then switches to the latest answer's target.
+// That includes a claim that ends after a newer one has passed it, which only
+// the event's claim shows: the answer names the newer one either way.
 // A new claim on the shown target ends the hold.
 // A waiting target gets its {switch} from the first answer that says it is
 // ready, and only one.
@@ -169,7 +175,7 @@ export function followStep(state, now, event) {
   if ('answer' in event) {
     s.answer = event.answer;
     s.running = !!event.running;
-    noteClaim(s, now);
+    noteClaim(s, now, event.claim);
   } else if ('picked' in event) {
     s.paused = true;
     s.hurry = false;
@@ -191,7 +197,6 @@ export function followStep(state, now, event) {
     if (event.switched !== s.inFlight) return { state: s, action: null };
     s.inFlight = null;
     s.switchedAt = now;
-    s.running = true;
     if (s.next) {
       const id = s.next;
       s.next = null;
@@ -205,6 +210,7 @@ function goTo(s, id) {
   s.inFlight = id;
   s.view = 'target';
   s.shown = id;
+  s.running = true;
   s.followed = null;
   s.holdUntil = -Infinity;
   s.due = null;
@@ -212,8 +218,8 @@ function goTo(s, id) {
 }
 
 // noteClaim keeps the followed claim in step with the latest answer, and
-// starts the hold when that claim has ended.
-function noteClaim(s, now) {
+// starts the hold when that claim has ended. claim is the event's.
+function noteClaim(s, now, claim) {
   const a = s.answer;
   if (!a || s.view !== 'target') return;
   if (a.target === s.shown) {
@@ -221,7 +227,7 @@ function noteClaim(s, now) {
     s.holdUntil = -Infinity;
     return;
   }
-  if (!s.followed || !claimEnded(s.followed, a)) return;
+  if (!s.followed || !(claimEnded(s.followed, a) || claimGone(s.followed, claim))) return;
   s.followed = null;
   s.holdUntil = now + ENDED_HOLD_MS;
 }
@@ -235,6 +241,16 @@ function claimEnded(followed, a) {
   if (!a.target || is < was) return true;
   if (is > was) return false;
   return !(Date.parse(a.since) > Date.parse(followed.since));
+}
+
+// claimGone reports whether the shown device no longer has the claim it was
+// followed for: it has none, or one taken since.
+function claimGone(followed, claim) {
+  if (followed.reason !== 'claim' || claim === undefined) return false;
+  return !claim
+    || (claim.agent || '') !== (followed.agent || '')
+    || (claim.session || '') !== (followed.session || '')
+    || Date.parse(claim.since) !== Date.parse(followed.since);
 }
 
 function decide(s, now) {
@@ -380,7 +396,7 @@ export function mount(win, deps) {
   let mode = mayFollow ? parseFollowMode(new URLSearchParams(search).get('follow')) : null;
   let state = followStart(mode);
   let rows = [];
-  // An answer that came while the page could not draw.
+  // {answer, listed} from while the page could not draw.
   let held = null;
   // The server has no follow route.
   let unsupported = false;
@@ -498,11 +514,15 @@ export function mount(win, deps) {
   };
 
   function take(answer, listed) {
-    // A list that could not be read says nothing about the shown device.
-    const running = state.view === 'target' && (!listed || isUp(state.shown));
-    if (hidden()) { held = answer; return; }
+    if (hidden()) { held = { answer, listed }; return; }
     held = null;
-    step({ answer, running });
+    const event = { answer, running: state.view === 'target' && state.running };
+    // A list that could not be read says nothing about the shown device.
+    if (listed && state.view === 'target') {
+      event.running = isUp(state.shown);
+      event.claim = (rows.find((t) => t.id === state.shown) || {}).claim || null;
+    }
+    step(event);
   }
 
   // pollGen ends a poll loop: a new mode starts another, and stop() none.
@@ -555,18 +575,18 @@ export function mount(win, deps) {
     }
   }
 
-  // setMode is the host asking to follow. It is a person's choice there, so it
-  // ends a pause here, and the shown device stays until the first answer.
+  // setMode is the host asking to follow. A new mode ends a pause, and the
+  // shown device stays until the first answer. The mode already followed
+  // changes nothing: a host sends it whenever the view says it is ready, which
+  // can be after the person picked a device. Only Resume ends that pause.
   function setMode(next) {
-    if (next === mode) {
-      if (state.paused) step({ resumed: true });
-      return;
-    }
+    if (next === mode) return;
     const shown = mode ? state.shown : deps.currentTarget();
     state = {
       ...followStart(next),
       view: mode ? state.view : shown ? 'target' : null,
       shown,
+      running: mode ? state.running : !!shown,
       inFlight: state.inFlight,
       switchedAt: state.switchedAt,
     };
@@ -595,7 +615,7 @@ export function mount(win, deps) {
     // The page can draw again.
     wake() {
       if (stopped || !mode || hidden()) return;
-      if (held) take(held, true);
+      if (held) take(held.answer, held.listed);
       else step({ tick: true });
     },
     // The rows or the shown device changed outside a follow answer.

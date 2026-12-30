@@ -152,6 +152,22 @@ await test('Resume during a switch waits for it, then goes without a dwell', () 
   assert.deepEqual(got.slice(2), [{ switch: D }, null, null, { switch: S }]);
 });
 
+await test('a device lost while the switch to it runs is not shown once the switch finishes', () => {
+  const none = (running) => ({ answer: ans(null, { rev: 2 }), running });
+  const first = START[0];
+  assert.deepEqual(run([first, [100, none(false)], [400, { switched: P }]]).slice(1), [null, { waiting: true }]);
+  // The newest answer counts, whichever way it went.
+  assert.deepEqual(run([first, [100, none(false)], [200, none(true)], [400, { switched: P }]]).slice(1), [null, null, null]);
+  assert.deepEqual(run([first, [100, none(true)], [200, none(false)], [400, { switched: P }]]).slice(1), [null, null, { waiting: true }]);
+  // Lost after the switch finished.
+  assert.deepEqual(run([...START, [500, none(false)]]).slice(1), [null, { waiting: true }]);
+  // With another device to follow there is nothing to dwell on.
+  assert.deepEqual(run([first, [100, { answer: ans(S), running: false }], [400, { switched: P }]]).slice(1), [null, { switch: S }]);
+  // What was seen of one device says nothing about the next.
+  assert.deepEqual(run([first, [100, { picked: D }], [200, none(false)], [400, { switched: P }], [700, { switched: D }], [800, { resumed: true }]]).slice(1),
+    [null, null, { switch: D }, null, null]);
+});
+
 // ---------------------------------------------------------------------------
 // mount
 // ---------------------------------------------------------------------------
@@ -227,6 +243,10 @@ function harness(search, { rows = [], framed, hidden = false, slow = false, star
   return h;
 }
 const row = (id, extra = {}) => ({ id, label: `Label ${id}`, available: true, ...extra });
+// A row whose claim is the one ans(id) follows.
+const claimed = (id, extra = {}) => row(id, {
+  claim: { target: id, agent: 'claude', session: `s-${id}`, since: id === S ? '2026-12-29T10:06:30Z' : '2026-12-29T10:04:00Z', ...extra },
+});
 const hello = { type: 'loupe.hello', v: 1, nonce: 'n1' };
 
 await test('outside an embedded view mount touches nothing but the query', () => {
@@ -306,7 +326,7 @@ await test('a pick during a switch waits for it', async () => {
 });
 
 await test('the dwell runs on a timer, not on the next answer', async () => {
-  const h = harness('?embed=1&follow=active', { rows: [row(P), row(S)] });
+  const h = harness('?embed=1&follow=active', { rows: [claimed(P), claimed(S)] });
   await settle();
   await h.answer(ans(P));
   await h.advance(1000);
@@ -330,6 +350,115 @@ await test('a pick pauses, and Resume goes back to the followed device', async (
   await settle();
   assert.equal(h.shown, P);
   assert.equal(h.views.at(-1).paused, false);
+  h.embed.stop();
+});
+
+await test('the claim on the shown device ending while a newer claim waits holds the view for 10 s', async () => {
+  const newer = ans(S, { rev: 2, since: '2026-12-29T10:06:30Z' });
+  // Opens P, then S is claimed at 1 s. next is what happens at 2 s.
+  async function waiting(next) {
+    const h = harness('?embed=1&follow=active', { rows: [claimed(P), row(S)] });
+    await settle();
+    await h.answer(ans(P));
+    await h.advance(1000);
+    h.rows = [claimed(P), claimed(S)];
+    await h.answer(newer);
+    await h.advance(1000);
+    await next(h);
+    return h;
+  }
+  async function switchesAt(h, at) {
+    await h.advance(at - 1 - h.win.clock);
+    assert.equal(h.shown, P, `before ${at}`);
+    await h.advance(1);
+    assert.equal(h.shown, S, `at ${at}`);
+    h.embed.stop();
+  }
+  const again = { ...newer, rev: 3 };
+
+  await switchesAt(await waiting(async (h) => { h.rows = [row(P), claimed(S)]; await h.answer(again); }), 12000);
+  // Another session took P over, so the claim that was followed ended too.
+  await switchesAt(await waiting(async (h) => { h.rows = [claimed(P, { session: 'other' }), claimed(S)]; await h.answer(again); }), 12000);
+  // A later answer does not start the 10 s again.
+  await switchesAt(await waiting(async (h) => {
+    h.rows = [row(P), claimed(S)];
+    await h.answer(again);
+    await h.advance(3000);
+    await h.answer({ ...newer, rev: 4 });
+  }), 12000);
+  // Still claimed: 3 s, however the time is written and however idle it is.
+  await switchesAt(await waiting(async (h) => {
+    h.rows = [claimed(P, { since: '2026-12-29T12:04:00+02:00', idleMs: 900 }), claimed(S)];
+    await h.answer(again);
+  }), 3000);
+  // A list that could not be read shows nothing about the claim.
+  await switchesAt(await waiting(async (h) => { h.rows = null; await h.answer(again); }), 3000);
+});
+
+await test('a list that failed while hidden is not read as the claim ending', async () => {
+  const h = harness('?embed=1&follow=active', { rows: [claimed(P)] });
+  await settle();
+  await h.answer(ans(P));
+  await h.advance(5000);
+  h.hidden = true;
+  h.embed.noteRows([row(P)]);
+  h.rows = null;
+  await h.answer(ans(S, { rev: 2, since: '2026-12-29T10:06:30Z' }));
+  h.hidden = false;
+  h.embed.wake();
+  await settle();
+  assert.equal(h.shown, S);
+  h.embed.stop();
+});
+
+await test('a device lost during the switch to it leaves no stream, even if the next list fails', async () => {
+  for (const failsNext of [false, true]) {
+    const h = harness('?embed=1&follow=active', { slow: true, rows: [claimed(P)] });
+    await settle();
+    await h.answer(ans(P));
+    h.rows = [];
+    await h.answer(ans(null, { rev: 2 }));
+    if (failsNext) { h.rows = null; await h.answer(ans(null, { rev: 3 })); }
+    await h.switches[0].done();
+    assert.equal(h.views.at(-1).view, 'waiting');
+    assert.deepEqual(h.switches.map((s) => s.id), [P]);
+    h.embed.stop();
+  }
+});
+
+await test('a failed list after a mode change does not lose the shown device', async () => {
+  const h = harness('?embed=1&follow=active', { rows: [claimed(P)] });
+  h.say(hello);
+  await settle();
+  await h.answer(ans(P));
+  h.say({ type: 'loupe.follow', mode: 'session:abc' });
+  await settle();
+  h.rows = null;
+  await h.answer(ans(null, { rev: 2, mode: 'session:abc' }));
+  assert.deepEqual([h.views.at(-1).view, h.views.at(-1).target], ['target', P]);
+  h.embed.stop();
+});
+
+await test('the host asking for the mode already followed leaves a pause alone', async () => {
+  const h = harness('?embed=1&follow=active', { rows: [claimed(P), row(D)] });
+  await settle();
+  await h.answer(ans(P));
+  h.embed.picked(D);
+  await settle();
+  // The VS Code webview sends the URL's mode once the view says it is ready,
+  // which can be after the person has picked.
+  h.say(hello);
+  await settle();
+  const polls = h.polls.length;
+  h.say({ type: 'loupe.follow', mode: 'active' });
+  await settle();
+  assert.equal(h.shown, D);
+  assert.equal(h.views.at(-1).paused, true);
+  assert.equal(h.states().at(-1).paused, true);
+  assert.equal(h.polls.length, polls);
+  h.embed.resume();
+  await settle();
+  assert.equal(h.shown, P);
   h.embed.stop();
 });
 
