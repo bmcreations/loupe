@@ -471,6 +471,7 @@ var routes = []route{
 	{"/api/version", []string{http.MethodGet}, (*Server).handleVersion, ""},
 	{"/api/pair", []string{http.MethodPost}, (*Server).handlePair, ""},
 	{"/api/pairings", []string{http.MethodGet, http.MethodPost}, (*Server).handlePairings, ""},
+	{"/api/pairings/scoped", []string{http.MethodPost}, (*Server).handleScopedPairing, ""},
 	{"/api/pairings/approval", []string{http.MethodGet, http.MethodPost}, (*Server).handleApproval, ""},
 	{"/api/pairings/", []string{http.MethodDelete}, (*Server).handlePairingItem, ""},
 	{"/api/sessions", []string{http.MethodGet, http.MethodDelete}, (*Server).handleSessions, ""},
@@ -707,7 +708,7 @@ func (s *Server) handleTargets(w http.ResponseWriter, r *http.Request) {
 	if sc := credOf(r).scope(); sc != nil {
 		kept := targets[:0:0]
 		for _, t := range targets {
-			if t.ID == sc.Target {
+			if sc.Matches(t.ID) {
 				kept = append(kept, t)
 			}
 		}

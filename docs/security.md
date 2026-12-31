@@ -43,7 +43,7 @@ the server.
 
 ## What it does not do
 
-- **Scopes exist only for a share.** The master token and ordinary paired
+- **Ordinary pairing grants access to all devices.** The master token and ordinary paired
   sessions have access to every target. Some [hardware sharing](agent-api.md#get-apihardwaretargetid-and-post-apihardwaretargetid)
   actions also require a paired bearer session that is not marked as an
   agent's, including physical iPhone biometric tests, checkout confirmations
@@ -51,10 +51,9 @@ the server.
   not a boundary against the master token, which can mint and redeem such a
   pairing. None of these actions can answer a system Face ID, Touch ID or
   fingerprint prompt on a physical device.
-  The one scoped kind is a share ([Sharing one
-  device](#sharing-one-device)): one target, view or control, with a
-  deadline. There is no scope for a subset of targets, for extensions, or
-  for admin routes on an ordinary session.
+  Use a [scoped token](#scoped-agent-and-peer-tokens) for an agent or hub
+  that needs only some devices. A [share](#sharing-one-device) still gives
+  view or control of one device.
 - **A link with no token does not grant access.** The GitHub preview action
   (`action/README.md`) posts `https://<server>/?target=<id>` without the
   token, so it opens only in a browser that already holds loupe's cookie.
@@ -206,7 +205,8 @@ can be signed out without re-keying every other. The master token, the
 - `GET /api/auth` answers any caller with `{"method":
   "master"|"session"|"none", "session", "pairing", "canPair"}`, plus
   `"scope": {"target", "perm", "notAfter", "share"}` when the caller's
-  session belongs to a share. A server
+  session belongs to a share. Scoped pairings use `targets` and `prefixes`
+  in place of `target` and can include `noInstall`. A server
   older than this answers 404, which is how a client tells them apart.
   `pairing` is false when `sessions.json` could not be read at startup;
   every pairing route then answers 404 and only the master token works.
@@ -226,7 +226,7 @@ an ordinary or embed session, a revoke ends HTTP access at once but does not
 yet close a stream that is already open. For a share and its sessions it does ([Sharing one
 device](#sharing-one-device)).
 
-**Sessions slide.** One expires 30 days after its last use. Revoked rows stay
+**Ordinary sessions slide.** One expires 30 days after its last use. Revoked rows stay
 7 days so `loupe sessions` can show them, then go.
 
 **`sessions.json`** sits beside `config.json` (by default
@@ -234,6 +234,32 @@ device](#sharing-one-device)).
 own), mode 0600, and holds hashes of tokens and codes, never the secrets. If it
 does not parse, pairing is off until it is fixed and only the master token
 works; loupe does not overwrite it.
+
+### Scoped agent and peer tokens
+
+Use [loupe pair](cli.md#pair-an-agent-or-a-peer) to restrict an agent or a
+peer hub to named local devices. A prefix includes future matches, so use
+an exact ID to keep new devices out. Mint a separate token for each agent.
+Two callers with the same token share a claim and can both drive the device.
+
+`view` reads the screen. `control` adds screen input and claims. `develop`
+adds boot, shutdown without saving, settings, recordings, logs and app
+installation and removal. Set `noInstall` to withhold installation and
+removal. Even `develop` cannot call launch or terminate, including launch
+after install. A tap can still open an app or change data on screen.
+
+A `develop` token can list, download, stop and delete recordings for any
+device in its scope. This includes recordings other sessions made before
+you minted the token.
+
+**Handset sensors need an unscoped peer.** A scoped peer gets 403 on
+`/api/hardware/relay`. Pairing a scoped peer leaves existing peers unchanged.
+
+The deadline runs from minting, even with continuous use. Expiry or
+revocation ends streams and releases claims. Codes and tokens are stored
+as hashes in `scopes.json` (0600) beside `sessions.json`. An older binary
+ignores that file and refuses the token. See the [API contract](agent-api.md#scoped-pairing)
+for selectors, deadlines and the pairing exchange.
 
 ### Embedded views
 

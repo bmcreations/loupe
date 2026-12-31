@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"text/tabwriter"
@@ -178,19 +179,36 @@ func (s *stringList) Set(v string) error { *s = append(*s, v); return nil }
 func runPair(args []string) int {
 	fs := flag.NewFlagSet("loupe pair", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
-	var targets stringList
+	var targets, prefixes stringList
+	fs.Var(&prefixes, "prefix", "allowed target prefix (repeatable)")
 	fs.Var(&targets, "target", "a target the paired device should open (repeatable)")
 	var (
-		addr    = fs.String("url", "https://localhost:18456", "the loupe server")
-		token   = fs.String("token", "", "master token (default: LOUPE_TOKEN, then the server's token file)")
-		label   = fs.String("label", "", "a name for the paired device, shown in `loupe sessions`")
-		canPair = fs.Bool("can-pair", false, "let the paired device mint pairing codes of its own")
-		bearerF = fs.Bool("bearer", false, "redeem the code here and print a bearer session token instead")
-		linkF   = fs.Bool("link", false, "also print a link and QR code for the app (not released yet)")
-		hostF   = fs.String("host", "", "the name a phone reaches the server by, for the link (default: the name on its certificate)")
-		pngF    = fs.String("png", "", "also write the link's QR code to this PNG file; implies -link")
+		addr      = fs.String("url", "https://localhost:18456", "the loupe server")
+		token     = fs.String("token", "", "master token (default: LOUPE_TOKEN, then the server's token file)")
+		label     = fs.String("label", "", "a name for the paired device, shown in `loupe sessions`")
+		canPair   = fs.Bool("can-pair", false, "let the paired device mint pairing codes of its own")
+		agent     = fs.Bool("agent", false, "mint a scoped agent token")
+		peer      = fs.Bool("peer", false, "mint a scoped peer pairing code")
+		perm      = fs.String("perm", "", "view, control or develop")
+		ttl       = fs.Duration("ttl", 0, "fixed token lifetime, at most 720h")
+		noInstall = fs.Bool("no-install", false, "deny install and uninstall")
+		bearerF   = fs.Bool("bearer", false, "redeem the code here and print a bearer session token instead")
+		linkF     = fs.Bool("link", false, "also print a link and QR code for the app (not released yet)")
+		hostF     = fs.String("host", "", "the name a phone reaches the server by, for the link (default: the name on its certificate)")
+		pngF      = fs.String("png", "", "also write the link's QR code to this PNG file; implies -link")
 	)
 	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	scoped := *agent || *peer
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "agent", "peer", "perm", "prefix", "ttl", "no-install":
+			scoped = true
+		}
+	})
+	if fs.NArg() != 0 || scoped && (*agent == *peer || *perm == "" || len(targets)+len(prefixes) == 0 || *canPair || *linkF || *pngF != "" || *bearerF || *ttl < 0 || *ttl%time.Second != 0) {
+		fmt.Fprintln(os.Stderr, "use --agent or --peer with --perm and at least one --target or --prefix. Give --ttl in whole seconds.")
 		return 2
 	}
 	c, err := newAdminClient(*addr, *token)
@@ -199,11 +217,36 @@ func runPair(args []string) int {
 		return 1
 	}
 	var code httpapi.PairingResponse
-	if err := c.do(http.MethodPost, "/api/pairings", httpapi.PairingRequest{Target: targets, Label: *label, CanPair: *canPair, Agent: *bearerF}, &code); err != nil {
+	if scoped {
+		var version httpapi.VersionResponse
+		if err := c.do(http.MethodGet, "/api/version", nil, &version); err != nil || !slices.Contains(version.Capabilities, "scoped-tokens") {
+			fmt.Fprintln(os.Stderr, "loupe pair: could not confirm scoped-tokens support. Update the server before pairing.")
+			return 1
+		}
+		kind := "agent"
+		if *peer {
+			kind = "peer"
+		}
+		req := httpapi.ScopedPairingRequest{Kind: kind, Targets: targets, Prefixes: prefixes, Label: *label, Perm: *perm, NoInstall: *noInstall, TTLSeconds: int(*ttl / time.Second)}
+		if err := c.do(http.MethodPost, "/api/pairings/scoped", req, &code); err != nil {
+			fmt.Fprintln(os.Stderr, "loupe pair:", err)
+			return 1
+		}
+		if code.Scope == nil || code.Code == "" {
+			fmt.Fprintln(os.Stderr, "loupe pair: missing scoped code")
+			return 1
+		}
+		if *peer {
+			fmt.Fprintln(os.Stderr, code.Warning)
+			fmt.Fprintf(os.Stderr, "redeem as peer by %s. Session ends %s.\n", code.ExpiresAt.Format(time.RFC3339), code.Scope.NotAfter.Format(time.RFC3339))
+			fmt.Println(code.Code)
+			return 0
+		}
+	} else if err := c.do(http.MethodPost, "/api/pairings", httpapi.PairingRequest{Target: targets, Label: *label, CanPair: *canPair, Agent: *bearerF}, &code); err != nil {
 		fmt.Fprintln(os.Stderr, "loupe pair:", err)
 		return 1
 	}
-	if *bearerF {
+	if *bearerF || *agent {
 		var sess httpapi.PairResponse
 		if err := c.do(http.MethodPost, "/api/pair", httpapi.PairRequest{Code: code.Code, Kind: "bearer", Label: *label}, &sess); err != nil {
 			fmt.Fprintln(os.Stderr, "loupe pair:", err)
@@ -211,7 +254,11 @@ func runPair(args []string) int {
 		}
 		// The token alone on stdout, so it can be captured; the rest is for
 		// the person reading.
-		fmt.Fprintf(os.Stderr, "session %s; send it as Authorization: Bearer <token>. It expires 30 days after its last use.\n", sess.ID)
+		if *agent {
+			fmt.Fprintf(os.Stderr, "session %s expires %s\n", sess.ID, sess.ExpiresAt.Format(time.RFC3339))
+		} else {
+			fmt.Fprintf(os.Stderr, "session %s; send it as Authorization: Bearer <token>. It expires 30 days after its last use.\n", sess.ID)
+		}
 		fmt.Println(sess.Token)
 		return 0
 	}
@@ -351,7 +398,17 @@ func sessionScope(sc *httpapi.ScopeInfo) string {
 	if sc == nil {
 		return "all"
 	}
-	return sc.Perm + " " + sc.Target
+	if sc.Target != "" {
+		return sc.Perm + " " + sc.Target
+	}
+	selectors := slices.Clone(sc.Targets)
+	for _, p := range sc.Prefixes {
+		selectors = append(selectors, p+"*")
+	}
+	if sc.NoInstall {
+		selectors = append(selectors, "noInstall")
+	}
+	return sc.Perm + " " + strings.Join(selectors, ",")
 }
 
 func dash(s string) string {
