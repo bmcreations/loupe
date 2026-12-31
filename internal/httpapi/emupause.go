@@ -283,6 +283,16 @@ func (m *Manager) stopIdle(ctx context.Context, e idleStopper, idle time.Duratio
 	}()
 	sctx, cancel := context.WithTimeout(ctx, deviceLifeTimeout)
 	defer cancel()
+	m.mu.Lock()
+	before := m.beforeIdleStop
+	m.mu.Unlock()
+	if before != nil {
+		unlock, err := before(id)
+		if err != nil {
+			return
+		}
+		defer unlock()
+	}
 	// StopIfIdle checks again under the lock a wake takes.
 	if stopped, err := e.StopIfIdle(sctx, idle); stopped && err == nil {
 		m.clearLastErr(id)

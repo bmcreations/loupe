@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"os"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -1321,5 +1322,55 @@ func TestApplySettingsWrapsErrDeviceUnreachableWhenNotReady(t *testing.T) {
 	_, _, err := notReadyTarget().ApplySettings(context.Background(), map[string]any{"darkMode": true})
 	if !errors.Is(err, target.ErrDeviceUnreachable) {
 		t.Fatalf("ApplySettings() err = %v, want errors.Is(err, ErrDeviceUnreachable)", err)
+	}
+}
+
+func TestAndroidClaimScopedDisplay(t *testing.T) {
+	for _, dev := range []any{new(Device), new(Emulator)} {
+		cs, ok := dev.(target.ClaimScopedSettings)
+		if !ok {
+			t.Errorf("%T has no claim-scoped settings", dev)
+			continue
+		}
+		for _, id := range []string{"darkMode", "fontScale", "reduceMotion", "layoutBounds", "talkBack", "appLanguage"} {
+			if !slices.Contains(cs.ClaimScopedSettings(), id) {
+				t.Errorf("%T missing %s", dev, id)
+			}
+		}
+	}
+}
+
+func TestRestoreRawAndroidDisplay(t *testing.T) {
+	for _, test := range []struct {
+		id            string
+		now, original []string
+		last          any
+		want          []string
+	}{
+		{"darkMode", []string{"yes"}, []string{"auto"}, true, []string{"cmd uimode night 'auto'"}},
+		{"darkMode", []string{"auto"}, []string{"yes"}, false, nil},
+		{"fontScale", []string{"1.3"}, []string{"null"}, 1.3, []string{"settings delete system font_scale"}},
+		{"reduceMotion", []string{"0", "0", "0"}, []string{"0.5", "null", "1"}, true, []string{"settings put global window_animation_scale '0.5'", "settings delete global transition_animation_scale", "settings put global animator_duration_scale '1'"}},
+		{"reduceMotion", []string{"0.5", "1", "1"}, []string{"0", "0", "0"}, false, nil},
+	} {
+		sh := &fakeShell{}
+		err := restoreRawSetting(t.Context(), sh.run, target.Setting{ID: test.id, RestoreRaw: test.now}, test.original, test.last)
+		if err != nil || !slices.Equal(sh.calls, test.want) {
+			t.Errorf("%s: calls %v, err %v", test.id, sh.calls, err)
+		}
+	}
+}
+
+func TestClaimLanguageUsesTheOriginalPackage(t *testing.T) {
+	f := &fakeAppLanguage{}
+	if _, err := usableAppLanguage(WithSettingsPackage(t.Context(), "com.other"), f.sh); err == nil {
+		t.Fatal("would have written another package")
+	}
+	for _, lang := range []string{"it-IT", "it-IT,fr-FR"} {
+		sh := &fakeShell{answers: map[string]string{"cmd locale get-app-locales 'com.example.app'": "Locales for com.example.app for user 0 are [" + lang + "]"}}
+		ok, err := restoreAppLanguage(t.Context(), sh.run, "com.example.app", []string{"en-US,fr-FR"}, "it-IT")
+		if err != nil || ok != (lang == "it-IT") || ok != slices.Contains(sh.calls, "cmd locale set-app-locales 'com.example.app' --locales 'en-US,fr-FR'") {
+			t.Fatalf("language %s: %v, %v", lang, sh.calls, err)
+		}
 	}
 }

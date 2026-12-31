@@ -230,7 +230,19 @@ func (s *Server) deviceLife(w http.ResponseWriter, r *http.Request, action strin
 	defer cancel()
 	var err error
 	saved := false
-	if action == "save" {
+	if !booting && (action == "save" || action == "shutdown") {
+		var unlock func()
+		unlock, err = s.settleSettingsFor(id, true)
+		if err == nil {
+			defer unlock()
+		} else {
+			err = fmt.Errorf("settings restore failed, device left running without saving: %w", err)
+		}
+	}
+	switch {
+	case err != nil:
+	// Report the failure below and lift the reopen guard.
+	case action == "save":
 		// Unlike a keep-state save, this one was asked for: if it fails,
 		// the device stays up rather than shutting down without it.
 		if ws, ok := t.(target.WarmSaver); !ok {
@@ -245,13 +257,13 @@ func (s *Server) deviceLife(w http.ResponseWriter, r *http.Request, action strin
 				}
 			}
 		}
-	} else if action == "reset" {
+	case action == "reset":
 		if rs, ok := t.(target.Resetter); !ok {
 			err = fmt.Errorf("%s has no saved state to reset", id)
 		} else {
 			err = rs.ResetState(ctx)
 		}
-	} else if action == "delete" {
+	case action == "delete":
 		// Delete stops the device first, on both platforms.
 		if d, ok := t.(target.Deleter); !ok {
 			err = fmt.Errorf("%s cannot be deleted", id)
@@ -261,9 +273,12 @@ func (s *Server) deviceLife(w http.ResponseWriter, r *http.Request, action strin
 			s.txns.drop(id)
 			s.desk.drop(id)
 		}
-	} else if st, ok := t.(target.Stopper); !ok {
-		err = fmt.Errorf("%s cannot be shut down", id)
-	} else {
+	default:
+		st, ok := t.(target.Stopper)
+		if !ok {
+			err = fmt.Errorf("%s cannot be shut down", id)
+			break
+		}
 		// Only a shutdown keeps state: a delete has nothing to resume. A
 		// failed save is traced by the target and does not stop the
 		// shutdown, which is what was asked for.

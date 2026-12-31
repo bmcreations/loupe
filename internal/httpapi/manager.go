@@ -61,7 +61,8 @@ type Manager struct {
 	// returned release runs; see claimBook.reserveStop. Nil reserves nothing,
 	// for a Manager with no claims. Called without mu held: the book's lock
 	// comes after the Manager's, never before.
-	stopReserver func(id string) (release func(), err error)
+	stopReserver   func(id string) (release func(), err error)
+	beforeIdleStop func(string) (func(), error)
 	// stopping reports whether a server on the machine, this one included,
 	// holds a stop reservation on a target (claimBook.isStopping). Acquire
 	// refuses to open one: another server's shutdown or delete arms no guard

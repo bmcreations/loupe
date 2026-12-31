@@ -12,6 +12,15 @@ not know (at most every 2 seconds), so an AVD made with `avdmanager` or Android
 Studio appears and boots without a restart. A removed AVD stays listed until
 a restart; delete through `DELETE /api/devices`.
 
+### Display settings under a claim
+
+An agent’s Android display changes revert on release or lapse. For example,
+`{"changes":{"darkMode":true},"keep":["darkMode"]}` leaves dark mode on.
+See [Settings under a claim](agent-api.md#settings-under-a-claim) for the
+full list. Loupe restores these settings before saving `loupe-warm`, even
+when the caller still holds the claim. If it can't restore them, the
+shutdown leaves the emulator running and the previous snapshot intact.
+
 ### Running emulators
 
 A running emulator is its AVD, matched by name, never by port. An emulator

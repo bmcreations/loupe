@@ -71,8 +71,12 @@ type Setting struct {
 	Package string `json:"package,omitempty"`
 	// Supported is false when the setting cannot be changed on this device
 	// (TalkBack not installed, so far the only case), and Reason says why.
-	Supported bool   `json:"supported"`
-	Reason    string `json:"reason,omitempty"`
+	Supported bool `json:"supported"`
+	// Restores reports the default for a claim holder. RestoreRaw keeps
+	// state a bool or a single language can't express off the wire.
+	Restores   bool     `json:"restores"`
+	RestoreRaw []string `json:"-"`
+	Reason     string   `json:"reason,omitempty"`
 	// Applies is always "immediately": every setting here is a live device
 	// toggle, not a stream parameter queued for the next session the way
 	// config.go's maxFps and bitRate are.
@@ -101,6 +105,17 @@ type DeviceSettings interface {
 // ends, each one goes back to what it was before the claim first changed it.
 type ClaimScopedSettings interface {
 	ClaimScopedSettings() []string
+}
+
+// RawSettingRestorer restores display values the wire type rounds away.
+type RawSettingRestorer interface {
+	RestoreRawSetting(context.Context, Setting, []string, any) error
+}
+
+// AppLanguageRestorer checks and restores the original app even after
+// another one has come to the front.
+type AppLanguageRestorer interface {
+	RestoreAppLanguage(context.Context, string, []string, any) (bool, error)
 }
 
 func ptr(f float64) *float64 { return &f }

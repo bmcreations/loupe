@@ -8788,6 +8788,12 @@
           "additionalProperties": {},
           "minProperties": 1,
           "type": "object"
+        },
+        "keep": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         }
       },
       "required": [
@@ -10443,6 +10449,9 @@
         "reason": {
           "type": "string"
         },
+        "restores": {
+          "type": "boolean"
+        },
         "step": {
           "anyOf": [
             {
@@ -10466,6 +10475,7 @@
         "type",
         "value",
         "supported",
+        "restores",
         "applies"
       ],
       "type": "object"

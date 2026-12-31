@@ -2,6 +2,10 @@ package httpapi
 
 import (
 	"context"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"maps"
 	"net/http"
 	"reflect"
 	"slices"
@@ -11,38 +15,42 @@ import (
 	"github.com/bmcreations/loupe/internal/target"
 )
 
-// settingsRestoreTimeout bounds putting a claim's settings back. It runs
-// detached from any request: a lapse has none, and a release whose caller
-// hangs up must still not leave its settings behind.
 const settingsRestoreTimeout = 15 * time.Second
+const settingsGoneTTL = 7 * 24 * time.Hour
 
-// settingsLedger remembers, per target, what each claim-scoped setting was
-// before the claim holding the target first changed it, and what the claim
-// last set it to. The zero value is ready to use.
+// The ledger lives beside the shared claims file. Like claims it uses the
+// lock beside the file and a synced, 0600 replacement. Without a path (an
+// embedded server) it keeps the same records in memory.
 type settingsLedger struct {
-	mu sync.Mutex
-	// locks serialize, per target, one claim's settings change with putting
-	// another claim's back, so neither reads the device while the other
-	// writes it.
+	path    string
+	mu      sync.Mutex
 	locks   map[string]*sync.Mutex
-	entries map[string]*settingsEntry
+	entries map[string]settingsEntry
 }
 
-// settingsEntry is one target's record. holder is the callerKey of the
-// claim that changed the rows.
 type settingsEntry struct {
-	holder string
-	rows   map[string]*settingsRow
+	Holder  string                 `json:"holder"`
+	Since   time.Time              `json:"since"`
+	Updated time.Time              `json:"updated"`
+	Rows    map[string]settingsRow `json:"rows"`
 }
 
-// settingsRow is one setting: before is its value when the claim first
-// changed it, last is the value the claim last set.
 type settingsRow struct {
-	before, last any
+	ID      string   `json:"id"`
+	Package string   `json:"package,omitempty"`
+	Before  any      `json:"before"`
+	Raw     []string `json:"raw,omitempty"`
+	Last    any      `json:"last"`
 }
 
-// lock takes id's lock and returns its unlock.
-func (l *settingsLedger) lock(id string) func() {
+// lock serializes the device read, ledger update and device write across
+// servers. The file-wide lock is held only for the short read/modify/write
+// in store. A slow device must not hold up releases on other targets.
+func (l *settingsLedger) lock(id string) (func(), error) {
+	if l.path != "" {
+		file := claimFile{path: fmt.Sprintf("%s.%x", l.path, sha256.Sum256([]byte(id)))}
+		return file.lock(settingsRestoreTimeout)
+	}
 	l.mu.Lock()
 	if l.locks == nil {
 		l.locks = map[string]*sync.Mutex{}
@@ -54,182 +62,299 @@ func (l *settingsLedger) lock(id string) func() {
 	}
 	l.mu.Unlock()
 	m.Lock()
-	return m.Unlock
+	return m.Unlock, nil
 }
 
-func (l *settingsLedger) entry(id string) *settingsEntry {
+// Atomic replacement makes a read without the file-wide lock safe. Callers
+// change only their own target, under its lock.
+func (l *settingsLedger) read() (map[string]settingsEntry, error) {
+	if l.path == "" {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		return maps.Clone(l.entries), nil
+	}
+	all := map[string]settingsEntry{}
+	if err := readJSONFile(l.path, &all); err != nil {
+		return nil, err
+	}
+	if all == nil {
+		return nil, errors.New("invalid settings restore ledger")
+	}
+	return all, nil
+}
+
+func (l *settingsLedger) store(id string, e settingsEntry) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return l.entries[id]
+	all := l.entries
+	if l.path != "" {
+		f := claimFile{path: l.path}
+		unlock, err := f.lock(claimLockWait)
+		if err != nil {
+			return err
+		}
+		defer unlock()
+		all, err = l.read()
+		if err != nil {
+			return err
+		}
+	}
+	if all == nil {
+		all = map[string]settingsEntry{}
+	}
+	if len(e.Rows) == 0 {
+		delete(all, id)
+	} else {
+		all[id] = e
+	}
+	if l.path != "" {
+		return writeJSONFile(l.path, all)
+	}
+	l.entries = all
+	return nil
 }
 
-// setEntry records e for id; nil forgets id.
-func (l *settingsLedger) setEntry(id string, e *settingsEntry) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if e == nil {
-		delete(l.entries, id)
-		return
+func (s *Server) startSettingsRestore() error {
+	all, err := s.restores.read()
+	if err != nil {
+		return err
 	}
-	if l.entries == nil {
-		l.entries = map[string]*settingsEntry{}
+	for id := range all {
+		if !s.claims.held(id) {
+			s.settleSettings(id)
+		}
 	}
-	l.entries[id] = e
+	return nil
 }
 
-// settleSettings puts id's claim-scoped settings back when the claim that
-// changed them no longer holds id. A release and a new claim call it before
-// answering, so the next holder never starts from the last one's settings.
+// A lapse or a drop calls this under the claims lock. Never take a ledger
+// lock there, since a settings write checks its claim under the ledger lock.
+func (s *Server) settleSettingsLater(id string) { go s.settleSettings(id) }
+
 func (s *Server) settleSettings(id string) {
-	unlock := s.restores.lock(id)
-	defer unlock()
-	s.settleSettingsLocked(id)
+	_, err := s.settleSettingsFor(id, false)
+	if err != nil {
+		s.trace.Record(map[string]any{"action": "settingsRestoreFailed", "target": id, "err": err.Error()})
+	}
 }
 
-// settleSettingsLater is the claim book's ended hook for a lapse or a
-// dropped target. The book calls it with its lock held, so the restore,
-// which talks to the device, runs on its own goroutine.
-func (s *Server) settleSettingsLater(id string) {
-	if s.restores.entry(id) == nil {
-		return
+// Before a save the current claim's settings must come back too. Keep the
+// target locked through the save so a concurrent PUT cannot enter the image.
+func (s *Server) settleSettingsFor(id string, shutdown bool) (func(), error) {
+	unlock, err := s.restores.lock(id)
+	if err != nil {
+		return nil, err
 	}
-	go s.settleSettings(id)
+	_, err = s.settleSettingsLocked(id, shutdown)
+	if err != nil || !shutdown {
+		unlock()
+		return nil, err
+	}
+	return unlock, nil
 }
 
-// settleSettingsLocked is settleSettings with id's ledger lock held.
-func (s *Server) settleSettingsLocked(id string) {
-	e := s.restores.entry(id)
-	if e == nil {
-		return
+func (s *Server) settleSettingsLocked(id string, force bool) (settingsEntry, error) {
+	all, err := s.restores.read()
+	if err != nil {
+		return settingsEntry{}, err
 	}
-	if key, ok := s.claimHolderKey(id); ok && key == e.holder {
-		return
-	}
-	s.restores.setEntry(id, nil)
-	s.restoreSettings(id, e)
-}
-
-// claimHolderKey is the callerKey of id's claim, or ok false when nobody
-// holds it.
-func (s *Server) claimHolderKey(id string) (string, bool) {
-	if s.claims == nil {
-		return "", false
-	}
-	agent, session, ok := s.claims.holderOf(id)
+	e, ok := all[id]
 	if !ok {
-		return "", false
+		return settingsEntry{}, nil
 	}
-	return callerKey(agent, session), true
+	if since, live := s.claims.heldSince(id, e.Holder); !force && live && since.Equal(e.Since) {
+		return e, nil
+	}
+	t, listed := s.mgr.RegisteredTarget(id)
+	if !listed {
+		if time.Since(e.Updated) < settingsGoneTTL {
+			return e, fmt.Errorf("%s is gone", id)
+		}
+		return settingsEntry{}, s.restores.store(id, settingsEntry{})
+	}
+	ds, ok := t.(target.DeviceSettings)
+	if !ok {
+		return e, fmt.Errorf("%s has no device settings", id)
+	}
+	return settingsEntry{}, s.restoreSettings(id, ds, e)
 }
 
-// restoreSettings writes back each of e's rows the device still shows at the
-// value the claim last set. A row changed since, by a person in the viewer
-// or the Simulator's own Settings, is left as it is.
-func (s *Server) restoreSettings(id string, e *settingsEntry) {
-	rec := map[string]any{"action": "settingsRestore", "target": id, "holder": e.holder}
-	defer func() { s.trace.Record(rec) }()
-	// Not Target: id's ledger lock is held, and a sim: id that is gone would
-	// list simctl, up to 5s, before answering.
-	t, listed := s.mgr.RegisteredTarget(id)
-	ds, ok := t.(target.DeviceSettings)
-	if !listed || !ok {
-		rec["err"] = "the target is gone"
-		return
-	}
+func rowKey(id, pkg string) string { return id + "@" + pkg }
+
+// A lapse has no request, and a disconnected release must still restore.
+// Keep failed rows for a later attempt. A different value belongs to the
+// person who changed it, even when another row still needs restoring.
+func (s *Server) restoreSettings(id string, ds target.DeviceSettings, e settingsEntry) (err error) {
+	rec := map[string]any{"action": "settingsRestore", "target": id, "holder": e.Holder}
+	defer func() {
+		if err != nil {
+			rec["err"] = err.Error()
+		}
+		s.trace.Record(rec)
+	}()
 	ctx, cancel := context.WithTimeout(context.Background(), settingsRestoreTimeout)
 	defer cancel()
 	cur, err := ds.Settings(ctx)
 	if err != nil {
-		rec["err"] = err.Error()
-		return
+		return err
 	}
-	changes := map[string]any{}
-	var restored, changedSince []string
-	for _, row := range cur {
-		r := e.rows[row.ID]
-		if r == nil {
+	e.Rows = maps.Clone(e.Rows)
+	var restored, changed []string
+	var errs []error
+	for key, r := range e.Rows {
+		var row target.Setting
+		for _, v := range cur {
+			if v.ID == r.ID && v.Package == r.Package {
+				row = v
+				break
+			}
+		}
+		if r.Package != "" {
+			app, ok := ds.(target.AppLanguageRestorer)
+			if !ok || r.ID != "appLanguage" {
+				continue
+			}
+			applied, err := app.RestoreAppLanguage(ctx, r.Package, r.Raw, r.Last)
+			if err != nil {
+				errs = append(errs, err)
+				continue
+			}
+			if applied {
+				restored = append(restored, r.ID)
+			} else {
+				changed = append(changed, r.ID)
+			}
+		} else if !row.Supported {
 			continue
-		}
-		if row.Supported && reflect.DeepEqual(row.Value, r.last) {
-			changes[row.ID] = r.before
-			restored = append(restored, row.ID)
+		} else if !reflect.DeepEqual(row.Value, r.Last) {
+			changed = append(changed, r.ID)
 		} else {
-			changedSince = append(changedSince, row.ID)
+			var err error
+			if raw, ok := ds.(target.RawSettingRestorer); ok && len(r.Raw) > 0 {
+				err = raw.RestoreRawSetting(ctx, row, r.Raw, r.Last)
+			} else {
+				_, _, err = ds.ApplySettings(ctx, map[string]any{r.ID: r.Before})
+			}
+			if err != nil {
+				errs = append(errs, err)
+				continue
+			}
+			restored = append(restored, r.ID)
 		}
+		delete(e.Rows, key)
 	}
-	if len(changedSince) > 0 {
-		rec["changedSince"] = changedSince
+	rec["restored"], rec["changedSince"] = restored, changed
+	if len(e.Rows) > 0 {
+		errs = append(errs, fmt.Errorf("%s: %d settings not restored", id, len(e.Rows)))
 	}
-	if len(changes) == 0 {
-		return
+	return errors.Join(append(errs, s.restores.store(id, e))...)
+}
+
+func scopedSettings(ds target.DeviceSettings) []string {
+	if cs, ok := ds.(target.ClaimScopedSettings); ok {
+		return cs.ClaimScopedSettings()
 	}
-	rec["restored"] = restored
-	if failed, notRestored, err := ds.ApplySettings(ctx, changes); err != nil {
-		rec["err"], rec["failed"], rec["notRestored"] = err.Error(), failed, notRestored
+	return nil
+}
+
+func markRestores(ds target.DeviceSettings, rows []target.Setting) {
+	ids := scopedSettings(ds)
+	for i := range rows {
+		rows[i].Restores = rows[i].Supported && slices.Contains(ids, rows[i].ID)
 	}
 }
 
-// claimSettings starts a settings change on a target with claim-scoped
-// settings. It first puts back any settings a claim that no longer holds the
-// target left, then, when the caller holds the target's claim, reads what
-// each scoped setting it changes for the first time is now. note records the
-// change once it has taken; done ends the change and must always run.
-func (s *Server) claimSettings(ctx context.Context, r *http.Request, id string, ds target.DeviceSettings, changes map[string]any) (note, done func()) {
-	cs, ok := ds.(target.ClaimScopedSettings)
-	if !ok {
-		return func() {}, func() {}
+type settingsChange struct {
+	unlock   func()
+	rollback func([]string) error
+	pkg      string
+}
+
+// Stage originals before the first device write. On failure ApplySettings
+// rolls changes back, except for the ids it explicitly names in notRestored.
+func (s *Server) claimSettings(ctx context.Context, r *http.Request, id string, ds target.DeviceSettings, changes map[string]any, keep []string) (change settingsChange, err error) {
+	scoped := scopedSettings(ds)
+	change.unlock = func() {}
+	if !slices.ContainsFunc(scoped, func(sid string) bool { _, ok := changes[sid]; return ok }) {
+		return
 	}
-	done = s.restores.lock(id)
-	s.settleSettingsLocked(id)
-	note = func() {}
-	key, held := s.claimHolderKey(id)
-	caller := callerKey(agentName(r.Header.Get(HeaderAgent)), agentName(r.Header.Get(HeaderSession)))
-	if !held || key != caller {
-		return note, done
+	unlock, err := s.restores.lock(id)
+	if err != nil {
+		return change, err
 	}
-	e := s.restores.entry(id)
-	if e == nil {
-		e = &settingsEntry{holder: key, rows: map[string]*settingsRow{}}
+	change.unlock = unlock
+	prev, err := s.settleSettingsLocked(id, false)
+	if err != nil {
+		return change, err
 	}
-	scoped := cs.ClaimScopedSettings()
-	var fresh []string
+	c := s.inputCaller(r, id)
+	key := callerKey(c.agent, c.session)
+	since, held := s.claims.heldSince(id, key)
+	agent := held && !c.person && c.viewer == 0
+	if !agent && len(prev.Rows) == 0 {
+		return
+	}
+	cur, err := ds.Settings(ctx)
+	if err != nil {
+		return change, err
+	}
+	e := settingsEntry{Holder: prev.Holder, Since: prev.Since, Updated: time.Now(), Rows: maps.Clone(prev.Rows)}
+	if e.Rows == nil {
+		e.Holder, e.Since, e.Rows = key, since, map[string]settingsRow{}
+	}
+	touched := map[string]string{}
+	for _, v := range cur {
+		value, ok := changes[v.ID]
+		if !ok || !slices.Contains(scoped, v.ID) {
+			continue
+		}
+		if !v.Supported {
+			return change, fmt.Errorf("%w: %s: %s", target.ErrInvalidSetting, v.ID, v.Reason)
+		}
+		if v.ID == "appLanguage" {
+			if v.Package == "" || len(v.RestoreRaw) != 1 {
+				return change, errors.New("cannot read the original app language")
+			}
+			change.pkg = v.Package
+		}
+		k := rowKey(v.ID, v.Package)
+		touched[k] = v.ID
+		if !agent || slices.Contains(keep, v.ID) {
+			delete(e.Rows, k)
+			continue
+		}
+		row, exists := e.Rows[k]
+		if !exists || !reflect.DeepEqual(row.Last, v.Value) {
+			row = settingsRow{ID: v.ID, Package: v.Package, Before: v.Value, Raw: v.RestoreRaw}
+		}
+		row.Last = value
+		e.Rows[k] = row
+	}
 	for _, sid := range scoped {
-		if _, changing := changes[sid]; changing && e.rows[sid] == nil {
-			fresh = append(fresh, sid)
+		if _, changing := changes[sid]; changing && !slices.ContainsFunc(cur, func(v target.Setting) bool { return v.ID == sid }) {
+			return change, fmt.Errorf("%w: no %s setting on this target", target.ErrInvalidSetting, sid)
 		}
 	}
-	before := map[string]any{}
-	if len(fresh) > 0 {
-		// A read that fails leaves these rows out: the change still runs,
-		// and the claim's end leaves them as they are.
-		if cur, err := ds.Settings(ctx); err == nil {
-			for _, row := range cur {
-				if row.Supported && slices.Contains(fresh, row.ID) {
-					before[row.ID] = row.Value
+	if err = s.restores.store(id, e); err != nil {
+		return
+	}
+	change.rollback = func(notRestored []string) error {
+		rollback := prev
+		rollback.Rows = maps.Clone(prev.Rows)
+		if rollback.Rows == nil {
+			rollback = e
+			rollback.Rows = map[string]settingsRow{}
+		}
+		for k, sid := range touched {
+			if slices.Contains(notRestored, sid) {
+				if row, ok := e.Rows[k]; ok {
+					rollback.Rows[k] = row
+				} else {
+					delete(rollback.Rows, k)
 				}
 			}
 		}
+		return s.restores.store(id, rollback)
 	}
-	note = func() {
-		for _, sid := range scoped {
-			v, changing := changes[sid]
-			if !changing {
-				continue
-			}
-			row := e.rows[sid]
-			if row == nil {
-				b, ok := before[sid]
-				if !ok {
-					continue
-				}
-				row = &settingsRow{before: b}
-				e.rows[sid] = row
-			}
-			row.last = v
-		}
-		if len(e.rows) > 0 {
-			s.restores.setEntry(id, e)
-		}
-	}
-	return note, done
+	return
 }

@@ -477,6 +477,16 @@ func (a *androidSettings) Settings(ctx context.Context) ([]target.Setting, error
 			ID: f.id, Type: f.typ, Value: values[f.id],
 			Supported: supported[f.id], Reason: reasons[f.id], Applies: "immediately",
 		}
+		switch f.id {
+		case "darkMode":
+			s.RestoreRaw = []string{nightModeRaw(nightMode)}
+		case "fontScale":
+			s.RestoreRaw = []string{strings.TrimSpace(fontScale)}
+		case "reduceMotion":
+			s.RestoreRaw = []string{strings.TrimSpace(windowAnim), strings.TrimSpace(transitionAnim), strings.TrimSpace(animatorDur)}
+		case "layoutBounds":
+			s.RestoreRaw = []string{strings.TrimSpace(layoutBounds)}
+		}
 		if f.typ == target.SettingRange {
 			s.Min, s.Max, s.Step = ptr(f.min), ptr(f.max), ptr(f.step)
 		}
@@ -501,7 +511,11 @@ func (a *androidSettings) Settings(ctx context.Context) ([]target.Setting, error
 			}
 		}
 	}
-	out2 = append(out2, appLanguageSetting(parseAppLanguage(sec[8], sec[9], sec[10])))
+	lang := appLanguageSetting(parseAppLanguage(sec[8], sec[9], sec[10]))
+	if raw := appLocalesRe.FindStringSubmatch(strings.TrimSpace(sec[10])); lang.Supported && raw != nil && raw[1] == lang.Package {
+		lang.RestoreRaw = []string{raw[2]}
+	}
+	out2 = append(out2, lang)
 	if withPosture {
 		out2 = append(out2, locationSetting(a.lastFix()))
 	}
@@ -797,17 +811,8 @@ func readRestoreReduceMotion(ctx context.Context, sh shellFunc) (func(ctx contex
 	}, nil
 }
 
-// writeReduceMotion, off, sets 1 rather than restoring whatever the three
-// keys read before this setting was turned on. Remembering the prior values
-// for that purpose would mean keeping state somewhere that survives a server
-// restart, and it would not: the server holds nothing across a restart, so
-// "restore the prior values" would silently become "restore 1" anyway the
-// first time the process restarted between an on and an off. 1 is also the
-// Android default for all three keys, so writing it unconditionally is what
-// a device that had never had this setting touched already reads as. (This
-// is a property of the write, not of rollback: readRestoreReduceMotion above
-// keeps the real prior values for ApplySettings' own rollback, which runs
-// within one request and has no restart to lose them to.)
+// Turning reduce motion off sets all three keys to 1. The rollback and
+// claim restore paths put back the individual scales they read.
 func writeReduceMotion(ctx context.Context, sh shellFunc, value any) error {
 	on := value.(bool)
 	scale := "1"

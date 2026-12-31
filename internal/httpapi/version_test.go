@@ -50,7 +50,7 @@ func TestVersionCarriesTheContract(t *testing.T) {
 			t.Errorf("%s = %s, want a JSON integer: %v", k, raw[k], err)
 		}
 	}
-	want := []string{"apksim", "camfeed", "claims", "ext-pages", "extensions", "launch-inject", "launch-ready", "managed-extensions", "overlays", "snapshots"}
+	want := []string{"apksim", "camfeed", "claims", "ext-pages", "extensions", "launch-inject", "launch-ready", "managed-extensions", "overlays", "settings-restore", "snapshots"}
 	// The embedded view's names come and go with their own features;
 	// TestEmbedCapabilitiesMatchTheirRoutes holds them to it.
 	embed := []string{CapEmbed, CapFollow, CapEmbedOnlyCodes, CapAutostart}
