@@ -755,10 +755,14 @@ loupe ext call metro 'reload?target=sim:UDID&wait=20' -method POST
 {"name": "metro", "method": "POST", "path": "reload?target=avd:Pixel_10&page=PAGE_ID&wait=20&project=/path/to/app"}
 ```
 
-The answer is `{"reloaded", "next", "ready"}`. `next` is the log cursor from
+A response can look like `{"reloaded":true,"next":12,"ready":false}`.
+`reloaded` means the extension sent the command. Even if the app gives no
+answer within 3 seconds, the command may have reached it. `next` is the log cursor from
 before the reload, so `logs?after=<next>` shows everything since. `ready` says
 whether the app logged React Native's `Running "…"` line within `wait` (default
-10 s, at most 30 s).
+10 s, at most 30 s). A start line from an overlapping reload can satisfy this
+check. Wait for one reload to finish before sending the next. To check for a
+specific screen, read the UI.
 
 Fast Refresh has no route and reports no success. Save the file, then read
 `logs?after=<next>&wait=20`. A failed build can appear as a `bundler` entry if
@@ -811,6 +815,12 @@ restart of the extension loses them all. `dropped` counts the entries that are
 gone from between your `after` and `next`. One answer holds at most 60,000
 bytes, so keep reading with `after=<next>`; `after=0` starts at the oldest
 entry. Without `after` you get the newest ones.
+
+The queue before symbolication holds up to 4,096 events or 8 MiB of event
+parameters per connection. An empty queue admits one larger event. If the
+queue fills, new events count toward `dropped`, even if the app disconnects
+before another entry arrives. A long poll may wait until its deadline if
+nothing but the drop count changes.
 
 An entry is at most 16 KiB: text is cut at 4 KiB and stacks at 8 frames, and
 `truncated: true` marks a shortened entry. `buffered: true` marks one replayed
