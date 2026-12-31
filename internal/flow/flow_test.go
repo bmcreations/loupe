@@ -138,3 +138,45 @@ func TestLimits(t *testing.T) {
 		}
 	}
 }
+
+func TestSyntaxErrorLine(t *testing.T) {
+	const prefix = "version: 1\nsteps:\n - text: ok\n"
+	for _, tc := range []struct {
+		source string
+		line   int
+	}{
+		{prefix + "  bad: 1", 4},
+		{prefix + "\t- text: a", 4},
+		{prefix + " - tap: {id: a\n - text: b", 4},
+		{prefix + "---\n: : [", 5},
+		{prefix + " - text: \xff", 4},
+		{prefix + " - text: ok\n - text: \x01", 5},
+		{"version: 1\nname: 'see *zz'\nsteps:\n - text: ok\n - text: *zz", 5},
+		{prefix + " # *zz\n - &zzz {text: ok}\n - *zzz\n - text: *zz\n", 7},
+	} {
+		_, err := parse(strings.NewReader(tc.source))
+		if err == nil || err.Error() != fmt.Sprintf("line %d: invalid YAML", tc.line) {
+			t.Errorf("%q: got %v, want line %d", tc.source, err, tc.line)
+		}
+	}
+}
+
+func TestTapWarnings(t *testing.T) {
+	for _, tc := range []struct {
+		steps string
+		warn  bool
+	}{
+		{" - tap: {id: a}\n - sleep: 100\n - expect: Home", true},
+		{" - retry: {times: 2, steps: [{expect: Home}, {tap: {id: a}}]}", true},
+		{" - retry: {times: 1, steps: [{expect: Home}, {tap: {id: a}}]}", false},
+		{" - tap: {id: a}\n - scroll: {direction: down, find: {text: Home}}", false},
+	} {
+		f, err := parse(strings.NewReader("version: 1\nsteps:\n" + tc.steps))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if (len(f.Warnings) == 1) != tc.warn {
+			t.Errorf("%s: warnings %v", tc.steps, f.Warnings)
+		}
+	}
+}

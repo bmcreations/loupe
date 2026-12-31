@@ -8,6 +8,7 @@ import (
 	"os"
 	"regexp"
 	"slices"
+	"sort"
 	"strings"
 
 	"go.yaml.in/yaml/v3"
@@ -114,18 +115,27 @@ func parse(r io.Reader) (*Flow, error) {
 	return &p.flow, nil
 }
 
-// Never forward a decoder error. It can quote source text or an anchor name.
-func syntaxError(data []byte, err error) error {
-	line := 1
-	if name, ok := strings.CutPrefix(err.Error(), "yaml: unknown anchor '"); ok {
-		name = strings.TrimSuffix(name, "' referenced")
-		if pos := bytes.Index(data, []byte("*"+name)); pos >= 0 {
-			line += bytes.Count(data[:pos], []byte("\n"))
+// The decoder can report the start of a surrounding block, omit the
+// line entirely, or quote an anchor name. Locate the failure by replaying
+// line prefixes, keeping the decoder's message private. Binary search
+// bounds the extra parses even for a file of mostly blank lines.
+func syntaxError(data []byte, cause error) error {
+	var ends []int
+	for i, b := range data {
+		if b == '\n' || (b == '\r' && (i+1 == len(data) || data[i+1] != '\n')) {
+			ends = append(ends, i+1)
 		}
-	} else {
-		fmt.Sscanf(err.Error(), "yaml: line %d:", &line)
 	}
-	return fmt.Errorf("line %d: invalid YAML", line)
+	line := sort.Search(len(ends), func(i int) bool {
+		dec := yaml.NewDecoder(bytes.NewReader(data[:ends[i]]))
+		var doc yaml.Node
+		err := dec.Decode(&doc)
+		if err == nil {
+			err = dec.Decode(&doc)
+		}
+		return err != nil && err.Error() == cause.Error()
+	})
+	return fmt.Errorf("line %d: invalid YAML", line+1)
 }
 
 func at(n *yaml.Node, message string) error { return fmt.Errorf("line %d: %s", n.Line, message) }

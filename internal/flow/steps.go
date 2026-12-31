@@ -16,6 +16,19 @@ func (p *parser) steps(list *yaml.Node, times int) ([]Step, error) {
 	if list.Kind != yaml.SequenceNode || len(list.Content) == 0 {
 		return nil, at(list, "expected a nonempty list of steps")
 	}
+	// An attempt can start on the screen left by the previous one.
+	if times > 1 {
+		for _, item := range slices.Backward(list.Content) {
+			if item.Kind != yaml.MappingNode || len(item.Content) != 2 {
+				break
+			}
+			action := item.Content[0].Value
+			if action != "sleep" {
+				p.afterTap = p.afterTap || action == "tap"
+				break
+			}
+		}
+	}
 	var steps []Step
 	for _, item := range list.Content {
 		if item.Kind != yaml.MappingNode || len(item.Content) != 2 {
@@ -50,7 +63,9 @@ func (p *parser) steps(list *yaml.Node, times int) ([]Step, error) {
 			if err := p.compile(&step, action, arg); err != nil {
 				return nil, err
 			}
-			p.afterTap = action.Value == "tap"
+			if action.Value != "sleep" {
+				p.afterTap = action.Value == "tap"
+			}
 		}
 		steps = append(steps, step)
 	}
