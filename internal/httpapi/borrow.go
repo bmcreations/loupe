@@ -56,13 +56,13 @@ type BorrowInfo struct {
 // Since distinguishes the original lease from a new claim by the same session.
 type borrowRow struct {
 	BorrowInfo
-	Request                            BorrowRequest
-	Agent, Session, Via                string
-	Name, Created                      string
-	Since, Deadline, Finished, RetryAt time.Time
-	Booted, Creating                   bool
-	Attempts                           int
-	Outcome                            string
+	Request                              BorrowRequest
+	Agent, Session, Via                  string
+	Name, Created                        string
+	Since, Deadline, Finished, RetryAt   time.Time
+	Booted, Creating                     bool
+	Attempts                             int
+	Outcome, FailureCode, FailureMessage string
 }
 
 func (b borrowRow) live(s *Server) bool {

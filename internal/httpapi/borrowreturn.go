@@ -66,7 +66,14 @@ func (s *Server) cleanupBorrow(b *borrowRow) error {
 	if err := s.saveBorrow(*b); err != nil {
 		return err
 	}
-	if err := s.endBorrow(b); err != nil {
+	err := s.endBorrow(b)
+	// A new lease takes over an existing device. A delayed stop could
+	// otherwise shut down a device the new holder decided to keep running.
+	if !b.Disposable && errors.Is(err, errTargetClaimed) {
+		b.Kept = append(b.Kept, "claimed by another lease: "+b.Target)
+		err = nil
+	}
+	if err != nil {
 		b.Code, b.Error = "cleanupPending", err.Error()
 		// A new holder can legitimately keep a device for hours. Wait
 		// for its lease without exhausting the failed-delete retries.
@@ -81,7 +88,7 @@ func (s *Server) cleanupBorrow(b *borrowRow) error {
 	} else {
 		switch b.Outcome {
 		case "failed":
-			b.finish("failed", b.Code, b.Error)
+			b.finish("failed", b.FailureCode, b.FailureMessage)
 		case "expired":
 			b.finish("expired", "claimLapsed", "borrow ended before return")
 		default:

@@ -97,7 +97,7 @@ var toolRoutes = []toolRoute{
 
 // Targeted is the one field every device tool takes.
 type Targeted struct {
-	Target string `json:"target,omitempty" jsonschema:"id (omit for default/only running one)"`
+	Target string `json:"target,omitempty" jsonschema:"target id"`
 }
 
 type uiIn struct {

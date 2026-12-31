@@ -280,3 +280,36 @@ func TestBorrowQueueTimeoutAndFailure(t *testing.T) {
 	b := borrowCall(t, s, "a", "POST", "borrow", `{"target":"sim:AAAA-1111"}`, 202)
 	waitBorrow(t, s, "a", b.ID, "failed")
 }
+
+func TestBorrowExistingDeviceChangesHands(t *testing.T) {
+	s, lt := borrowServer(t, t.TempDir())
+	lt.boots = true
+	b := borrowCall(t, s, "a", "POST", "borrow", `{"target":"sim:AAAA-1111"}`, 202)
+	waitBorrow(t, s, "a", b.ID, "ready")
+	s.claims.release(lt.ID(), "test", "a", false)
+	if got, _, err := s.claims.take(lt.ID(), "test", "next", ""); err != nil || got == nil {
+		t.Fatal(got, err)
+	}
+	s.sweepBorrows()
+	s.borrowWork.Wait()
+	r := borrowCall(t, s, "a", "GET", "borrow?id="+b.ID, "", 200)
+	if r.State != "expired" || !s.claims.heldBy(lt.ID(), "test", "next") || lt.stops.Load() != 0 {
+		t.Fatal(r)
+	}
+}
+
+func TestBorrowCleanupRetryKeepsFailure(t *testing.T) {
+	s, lt := borrowServer(t, t.TempDir())
+	b := borrowRow{BorrowInfo: BorrowInfo{ID: "bor_failure", Target: lt.ID(), Disposable: true}, Name: "loupe-borrow-1234abcd", Created: "AAAA-1111", Agent: "test", Session: "a", Request: BorrowRequest{Create: &BorrowSpec{Platform: "ios"}}}
+	if err := s.editBorrows(func(rows *[]borrowRow) bool { *rows = append(*rows, b); return true }); err != nil {
+		t.Fatal(err)
+	}
+	lt.deleteErr = errors.New("busy")
+	if err := s.failBorrow(&b, "bootFailed", "boot interrupted"); err != nil || b.Code != "cleanupPending" {
+		t.Fatal(b, err)
+	}
+	lt.deleteErr = nil
+	if err := s.runBorrow(&b, false); err != nil || b.State != "failed" || b.Code != "bootFailed" || b.Error != "boot interrupted" {
+		t.Fatal(b, err)
+	}
+}

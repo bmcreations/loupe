@@ -266,7 +266,7 @@ func (s *Server) runBorrow(b *borrowRow, fresh bool) error {
 }
 
 func (s *Server) failBorrow(b *borrowRow, code, msg string) error {
-	b.Outcome, b.Error, b.Code = "failed", msg, code
+	b.Outcome, b.FailureCode, b.FailureMessage = "failed", code, msg
 	return s.cleanupBorrow(b)
 }
 
