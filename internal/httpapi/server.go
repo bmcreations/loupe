@@ -457,6 +457,7 @@ var routes = []route{
 	{"/api/devices", []string{http.MethodPost, http.MethodDelete}, (*Server).handleDevices, ""},
 	{"/api/devices/handsoff", []string{http.MethodPost}, (*Server).handleHandsOff, ""},
 	{"/api/claims", []string{http.MethodGet, http.MethodPost, http.MethodDelete}, (*Server).handleClaims, ""},
+	{"/api/arbitrate", []string{http.MethodPost}, (*Server).handleArbitrate, ""},
 	{"/api/follow", []string{http.MethodGet}, (*Server).handleFollow, ""},
 	{"/api/transactions", []string{http.MethodGet, http.MethodPost, http.MethodDelete}, (*Server).handleTransactions, ""},
 	{"/api/agents", []string{http.MethodGet}, (*Server).handleAgents, ""},

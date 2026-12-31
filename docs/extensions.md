@@ -40,6 +40,14 @@ checks the device claim against them, so the claim stays with the agent
 that made it. An extension does not hold claims of its own. The claim
 rules are in [agent-api.md](agent-api.md).
 
+An action that reaches the app without going through loupe, such as a reload
+sent to Metro, skips those checks. Before each one, call
+`POST /api/claims?target=<id>` and then `POST /api/arbitrate?target=<id>`, both
+with the agent's two headers and without `X-Loupe-Viewer`. Act only when the
+second answers 200 with `"allowed": true`; pass a 409 back to the agent, and
+treat anything else, a timeout or a 404 from an older loupe included, as a
+refusal ([agent-api.md](agent-api.md#arbitration-for-extensions)).
+
 To draw an agent the way the viewer does, ask `GET /api/agents?agent=<id>` for
 its display name and cursor colour rather than copying the palette
 ([agent-api.md](agent-api.md#get-apiagentsagentid)). A transaction carries the

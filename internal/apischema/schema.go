@@ -309,6 +309,14 @@ var endpoints = []endpoint{
 	// 409 with code "claimedBy": another agent holds it, `claim` says who.
 	{"POST /api/claims 409", dirResponse, httpapi.ErrorResponse{}},
 	{"DELETE /api/claims 409", dirResponse, httpapi.ErrorResponse{}},
+	// 400 with no usable X-Loupe-Agent or X-Loupe-Session; 409 with the code
+	// a tap would get: "handsOff", "claimedBy", "claimLapsed", "interrupted"
+	// or "humanHeld". 502 when a peer target's owner gave no answer.
+	{"POST /api/arbitrate 200", dirResponse, httpapi.ArbitrationResponse{}},
+	{"POST /api/arbitrate 400", dirResponse, httpapi.ErrorResponse{}},
+	{"POST /api/arbitrate 404", dirResponse, httpapi.ErrorResponse{}},
+	{"POST /api/arbitrate 409", dirResponse, httpapi.ErrorResponse{}},
+	{"POST /api/arbitrate 502", dirResponse, httpapi.ErrorResponse{}},
 	// ?mode=active|session:<id>&after=<rev>&waitMs=: held until rev differs
 	// from after, or waitMs (at most 30000) ends. 501 while the server's
 	// capabilities lack "follow".

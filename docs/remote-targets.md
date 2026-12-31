@@ -148,6 +148,7 @@ matching route. The response carries the hub's ID.
 | `GET /api/frame`, `/api/frame/asset` (device frames) | yes |
 | `/api/clipboard` | yes, forwarded to the owner |
 | `/api/claims`, `/api/devices/handsoff` | yes, the owner arbitrates (see Claims) |
+| `POST /api/arbitrate` | yes; a person at the hub's viewers refuses it there, then the owner decides. An owner without the route answers 404 |
 | `POST` / `GET /api/devices/boot` | yes; rewrites `id`/`server` and triggers an immediate peer poll |
 | `POST /api/devices/shutdown[&save=1]` | yes; ends hub streams before calling the owner so `save=1` does not hit `409 busy` |
 | `POST` / `DELETE /api/install` | yes; streams raw and `multipart/form-data` bodies up to 1 GiB without hub buffering |

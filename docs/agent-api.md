@@ -84,6 +84,7 @@ Common refusals on routes that change a device:
 | `GET`, `POST /api/extensions` | Extension registry and proxy |
 | `POST`, `DELETE /api/extensions/managed` | Add or remove an extension loupe runs itself |
 | `GET`, `POST`, `DELETE /api/claims` | Claims |
+| `POST /api/arbitrate` | Whether the calling agent may act on a target now, for extensions ([arbitration](#arbitration-for-extensions)) |
 | `GET`, `POST`, `DELETE /api/transactions` | Say what an agent is in the middle of on a target, and wait for it to change ([transactions](#agent-transactions)) |
 | `POST /api/devices/handsoff` | Hands-off marker |
 | `GET`, `POST /api/shares`, `DELETE /api/shares/{id}`, `POST /api/shares/{id}/codes` | One-device shares, master token only ([shares](#shares-and-scoped-sessions)) |
@@ -2877,6 +2878,38 @@ agent's claim, but not by the human hold. Other reads are never refused.
 When more than one applies, an agent is told hands off first, then another
 agent's claim, then the human hold. None of them refuses a person: a live
 `X-Loupe-Viewer` id for any session is the picker acting for them.
+
+### Arbitration for extensions
+
+An extension that changes an app without going through loupe, such as one that
+reloads JavaScript over Metro, passes none of the checks above.
+`POST /api/arbitrate?target=` runs them for it. It answers what the agent's tap
+would get at that moment, and does nothing to the device. The body is ignored.
+
+| Answer | When |
+|---|---|
+| 200 `{"target":"<id>","allowed":true}` | The agent may act now. |
+| 409 | It may not. `code` is `handsOff`, `claimedBy`, `claimLapsed`, `interrupted` or `humanHeld`, with the body and `Retry-After` an input refusal has. |
+| 400 | No `target`, neither `X-Loupe-Agent` nor `X-Loupe-Session`, or one of them over 64 characters or not printable ASCII. |
+| 404 | No such target, or a server from before this route, which answers plain text. |
+| 502 | The target is on another loupe server that is down or did not answer the question. |
+
+Only a 200 with `allowed: true` is leave to act. Treat every other answer, a
+timeout included, as a refusal.
+
+- The caller is `X-Loupe-Agent` and `X-Loupe-Session`, as on input, so another
+  session of the same agent is refused as `claimedBy`. `X-Loupe-Viewer` is not
+  read: a live viewer id neither gets past a refusal nor starts a hold.
+- It takes no claim. An unclaimed target answers 200, as a tap on it would, so
+  an extension claims with `POST /api/claims` first. A 200 to the claim's
+  holder renews the lease, as input does.
+- The answer reserves nothing. A person can touch the device right after it, so
+  ask before each action, and act with no other call in between.
+- A refusal shows the agent as waiting in viewers, as a refused tap does. A 200
+  clears that and does not show it as driving.
+- On another loupe server's target, a person at this server's viewers refuses
+  it here, and the owner decides the rest.
+- A share's token gets 403.
 
 ### In the picker
 

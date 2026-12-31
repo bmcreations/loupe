@@ -333,6 +333,21 @@
     "POST /api/android/cli/upgrade 409": {
       "$ref": "#/$defs/httpapi.ErrorResponse"
     },
+    "POST /api/arbitrate 200": {
+      "$ref": "#/$defs/httpapi.ArbitrationResponse"
+    },
+    "POST /api/arbitrate 400": {
+      "$ref": "#/$defs/httpapi.ErrorResponse"
+    },
+    "POST /api/arbitrate 404": {
+      "$ref": "#/$defs/httpapi.ErrorResponse"
+    },
+    "POST /api/arbitrate 409": {
+      "$ref": "#/$defs/httpapi.ErrorResponse"
+    },
+    "POST /api/arbitrate 502": {
+      "$ref": "#/$defs/httpapi.ErrorResponse"
+    },
     "POST /api/avds 202": {
       "$ref": "#/$defs/httpapi.CreateAVDResponse"
     },
@@ -1625,6 +1640,21 @@
       },
       "required": [
         "apps"
+      ],
+      "type": "object"
+    },
+    "httpapi.ArbitrationResponse": {
+      "properties": {
+        "allowed": {
+          "type": "boolean"
+        },
+        "target": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "target",
+        "allowed"
       ],
       "type": "object"
     },
