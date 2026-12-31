@@ -369,15 +369,25 @@ Without it, run **MCP: Open User Configuration** and add:
 Approve the server when VS Code asks.
 
 The extension shows the device your agent is using in the secondary side bar.
-It is a viewer: it doesn't register the MCP server. No release or extension
-marketplace ships it yet, so package it from the clone, with Node.js:
+It is a viewer: it doesn't register the MCP server.
+
+Releases after v0.17.0 attach it as `loupe-vscode-<version>.vsix`, with its
+SHA-256 in `loupe-vscode-<version>.vsix.sha256`. Download both from
+[GitHub releases](https://github.com/bmcreations/loupe/releases), then check and
+install the file:
 
 ```sh
-dir=$(mktemp -d)
-cp editors/vscode/*.js editors/vscode/package.json LICENSE "$dir"
-(cd "$dir" && npx -y @vscode/vsce package --no-dependencies -o ~/Downloads/loupe.vsix)
+cd ~/Downloads
+version=X.Y.Z    # the release you downloaded, without the v
+shasum -a 256 -c "loupe-vscode-$version.vsix.sha256" &&
+  code --install-extension "loupe-vscode-$version.vsix"
+```
+
+To package it from a clone instead, with Node.js 22 or later:
+
+```sh
+(cd editors/vscode && npx -y @vscode/vsce package --no-dependencies -o ~/Downloads/loupe.vsix)
 code --install-extension ~/Downloads/loupe.vsix
-rm -r -- "${dir:?}"    # the temporary directory made above
 ```
 
 Without the `code` command, run **Extensions: Install from VSIX…** and pick the

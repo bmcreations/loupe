@@ -54,7 +54,8 @@ your work:
 
 - **T3 Code** opens the viewer in its browser panel, and takes flags into its
   threads ([setup](docs/getting-started.md#t3-code)).
-- **VS Code** has an extension that shows the device in the side bar
+- **VS Code** has an extension that shows the device in the side bar. Releases
+  after v0.17.0 attach it as a `.vsix` with a SHA-256 checksum
   ([setup](docs/getting-started.md#vs-code)).
 - **[Claude Code](docs/getting-started.md#claude-code),
   [Claude Desktop](docs/getting-started.md#claude-desktop),

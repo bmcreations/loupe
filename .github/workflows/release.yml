@@ -61,3 +61,58 @@ jobs:
           tar -czf simcap_darwin_arm64_cd26.tar.gz -C dist-simcap simcap simcap-ref.txt
           shasum -a 256 simcap_darwin_arm64_cd26.tar.gz > simcap_checksums.txt
           gh release upload "$TAG" simcap_darwin_arm64_cd26.tar.gz simcap_checksums.txt --clobber
+
+  vsix:
+    needs: release
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Test and package the VS Code extension
+        id: package
+        run: |
+          set -euo pipefail
+          VERSION=${TAG#v}
+          VSIX="loupe-vscode-${VERSION}.vsix"
+          npm pkg set --prefix editors/vscode version="$VERSION"
+          node editors/vscode/test/run.mjs
+          (cd editors/vscode && npx --yes @vscode/vsce@4.1.1 package --no-dependencies --out "../../$VSIX")
+          shasum -a 256 "$VSIX" > "$VSIX.sha256"
+          echo "VSIX=$VSIX" >> "$GITHUB_ENV"
+          # Marketplace requires a numeric version. Keep suffixed tags on GitHub only.
+          if [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "stable=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Attach VSIX and checksum
+        id: upload
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "$TAG" "$VSIX" "$VSIX.sha256" --clobber
+
+      - name: Publish to Visual Studio Marketplace
+        if: steps.package.outputs.stable == 'true'
+        env:
+          VSCE_PAT: ${{ secrets.VSCE_PAT }}
+        run: |
+          if [[ -n "$VSCE_PAT" ]]; then
+            npx --yes @vscode/vsce@4.1.1 publish --packagePath "$VSIX" --skip-duplicate
+          fi
+
+      - name: Publish to Open VSX
+        # A Marketplace failure should not prevent publishing to Open VSX.
+        if: "!cancelled() && steps.upload.outcome == 'success' && steps.package.outputs.stable == 'true'"
+        env:
+          OVSX_PAT: ${{ secrets.OVSX_PAT }}
+        run: |
+          if [[ -n "$OVSX_PAT" ]]; then
+            npx --yes ovsx@1.5.0 publish --packagePath "$VSIX" --skip-duplicate
+          fi
