@@ -125,6 +125,12 @@ zips it before the upload, or an `.ipa`:
 loupe install "sim:<udid>" build/Demo.app -launch
 ```
 
+To measure installation without launching the app, run
+`loupe install "$ID" app.apk --timings`. On success, `clientMs` reports
+the time spent preparing and sending the build. A server that supports
+[install timings](agent-api.md#post-apiinstalltargetid) also returns `spans` for the work it did.
+An install with a readiness wait includes these timings automatically.
+
 Add `--expect` to `launch`, or to `install --launch`, to wait until the app is
 in front, its tree has stopped changing and the tree holds your text:
 
