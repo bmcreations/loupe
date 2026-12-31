@@ -405,7 +405,13 @@ func (w *launchWait) run(ctx context.Context, launched time.Time, out launchOutc
 		}
 		sample.Alive = err == nil
 
-		front, err := bounded(rctx, w.host.FrontApp)
+		// A USB phone identifies the app from the same dump Inspect returns.
+		// Keep that pair local to this sample, even across concurrent waits.
+		host := w.host
+		if h, ok := host.(interface{ ReadySample() target.ReadyHost }); ok {
+			host = h.ReadySample()
+		}
+		front, err := bounded(rctx, host.FrontApp)
 		if err == nil {
 			sample.front = front
 			sample.Foreground = front != "" && front == w.pkg
@@ -413,7 +419,7 @@ func (w *launchWait) run(ctx context.Context, launched time.Time, out launchOutc
 
 		// A tree that cannot be read, "no frontmost application" included,
 		// fails the sample and not the wait.
-		ui, err := bounded(rctx, w.host.Inspect)
+		ui, err := bounded(rctx, host.Inspect)
 		key = ""
 		if err == nil && ui != nil {
 			sample.Tree = treeShown(ui.Root)

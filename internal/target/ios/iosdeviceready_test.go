@@ -7,9 +7,12 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/bmcreations/loupe/internal/target"
 )
 
 const (
@@ -197,10 +200,11 @@ func TestPhoneFrontApp(t *testing.T) {
 func TestPhoneReadySampleDumpsOnce(t *testing.T) {
 	p := newReadyPhone(t)
 	ctx := sample(t)
-	if _, err := p.FrontApp(ctx); err != nil {
+	host := p.ReadySample()
+	if _, err := host.FrontApp(ctx); err != nil {
 		t.Fatal(err)
 	}
-	ui, err := p.Inspect(ctx)
+	ui, err := host.Inspect(ctx)
 	if err != nil || ui.Width != 1206 || ui.Height != 2622 || len(ui.Root.Children) == 0 {
 		t.Fatalf("Inspect in the sample = %+v, %v", ui, err)
 	}
@@ -208,22 +212,53 @@ func TestPhoneReadySampleDumpsOnce(t *testing.T) {
 		t.Fatalf("one sample took %d dumps", n)
 	}
 
-	// The kept tree is handed out once, and only to the context it was
-	// taken under.
+	// A missing or already consumed dump must fail closed, even when an
+	// ordinary Inspect could read a fresh tree.
+	for _, h := range []target.ReadyHost{host, p.ReadySample()} {
+		if ui, err := h.Inspect(ctx); ui != nil || err == nil || p.dumps(t) != 1 {
+			t.Fatalf("Inspect without a dump = %v, %v after %d dumps", ui, err, p.dumps(t))
+		}
+	}
 	if _, err := p.Inspect(ctx); err != nil || p.dumps(t) != 2 {
-		t.Fatalf("a second Inspect: %v, %d dumps; want its own", err, p.dumps(t))
+		t.Fatalf("ordinary Inspect: %v, %d dumps; want its own", err, p.dumps(t))
 	}
-	if _, err := p.FrontApp(ctx); err != nil {
+}
+
+// Pause one sample after its dump. A second wait on the same phone fails
+// its dump before the first can inspect the tree it identified.
+func TestPhoneReadyOverlappingSamples(t *testing.T) {
+	p := newReadyPhone(t)
+	p.info.OSVersion = "26.1"
+	a, b := p.ReadySample(), p.ReadySample()
+	first, second := sample(t), sample(t)
+	dumped, resume := make(chan struct{}), make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		front, err := a.FrontApp(first)
+		close(dumped)
+		<-resume
+		if front != "com.example.porchlight" || err != nil {
+			t.Errorf("first FrontApp = %q, %v", front, err)
+		}
+		if ui, err := a.Inspect(first); err != nil || ui == nil || ui.Width != 1206 {
+			t.Errorf("first Inspect = %v, %v", ui, err)
+		}
+	}()
+	<-dumped
+	if err := os.Remove(filepath.Join(p.dir, "frames")); err != nil {
+		close(resume)
+		<-done
 		t.Fatal(err)
 	}
-	if _, err := p.Inspect(sample(t)); err != nil || p.dumps(t) != 4 {
-		t.Fatalf("Inspect under another context: %v, %d dumps; want its own", err, p.dumps(t))
+	_, failed := b.FrontApp(second)
+	close(resume)
+	<-done
+	if ui, err := b.Inspect(second); failed == nil || ui != nil || err != failed {
+		t.Fatalf("second FrontApp error = %v, Inspect = %v, %v", failed, ui, err)
 	}
-	if _, err := p.FrontApp(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := p.Inspect(context.Background()); err != nil || p.dumps(t) != 6 {
-		t.Fatalf("Inspect under a context that cannot end: %v, %d dumps; want its own", err, p.dumps(t))
+	if n := p.dumps(t); n != 2 {
+		t.Fatalf("two samples took %d dumps", n)
 	}
 }
 
@@ -233,8 +268,9 @@ func TestPhoneReadyFailedDumpIsNotRetried(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx := sample(t)
-	_, first := p.FrontApp(ctx)
-	_, second := p.Inspect(ctx)
+	host := p.ReadySample()
+	_, first := host.FrontApp(ctx)
+	_, second := host.Inspect(ctx)
 	if first == nil || second != first || p.dumps(t) != 1 || p.procLists != 0 {
 		t.Fatalf("FrontApp = %v, Inspect = %v after %d dumps and %d process lists", first, second, p.dumps(t), p.procLists)
 	}
@@ -349,12 +385,99 @@ func TestPhoneReadyLeavesTheRunnerAlone(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx := sample(t)
-	if got, err := p.FrontApp(ctx); err != nil || got != "com.example.porchlight" {
+	host := p.ReadySample()
+	if got, err := host.FrontApp(ctx); err != nil || got != "com.example.porchlight" {
 		t.Fatalf("FrontApp = %q, %v", got, err)
 	}
-	if ui, err := p.Inspect(ctx); err != nil || ui.Width != 1206 {
+	if ui, err := host.Inspect(ctx); err != nil || ui.Width != 1206 {
 		t.Fatalf("Inspect = %+v, %v", ui, err)
 	}
+}
+
+// Use the controllable simcap script in phone mode. The capability check
+// has already succeeded, as it would have in CheckReady.
+func readySizePhone(t *testing.T) (*Device, readySim) {
+	t.Helper()
+	r := newReadySim(t)
+	d := phoneUnderTest(t, r.simcap)
+	d.phoneInput = new(true)
+	d.info.OSVersion = "26.1"
+	return d, r
+}
+
+func TestPhoneReadySizeCanceledDuringRoute(t *testing.T) {
+	d, r := readySizePhone(t)
+	r.set(t, "route-hang", "")
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := d.readySize(ctx)
+		done <- err
+	}()
+	r.awaitSent(t, "route")
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("size during route = %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("size kept waiting for route after cancellation")
+	}
+	r.unset(t, "route-hang")
+	if w, _, err := d.readySize(t.Context()); err != nil || w != 1206 {
+		t.Fatalf("next size = %d, %v", w, err)
+	}
+	if got := r.sent(t); !slices.Equal(got, []string{"route", "route", "size"}) {
+		t.Fatalf("commands = %v", got)
+	}
+}
+
+func TestPhoneReadySizeCanceledBehindInput(t *testing.T) {
+	d, r := readySizePhone(t)
+	in, err := d.input(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	swiped := make(chan error, 1)
+	go func() {
+		_, err := in.do(t.Context(), time.Minute, "swipe 1 1 2 2 100")
+		swiped <- err
+	}()
+	defer func() {
+		r.set(t, "release", "")
+		if err := <-swiped; err != nil {
+			t.Errorf("swipe = %v", err)
+		}
+	}()
+	r.awaitSent(t, "swipe_1_1_2_2_100")
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := d.readySize(ctx)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("queued size = %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("size kept waiting for the swipe after its deadline")
+	}
+	if got := r.sent(t); !slices.Equal(got, []string{"route", "swipe_1_1_2_2_100"}) {
+		t.Fatalf("commands = %v", got)
+	}
+}
+
+func TestPhoneReleaseStillSentWithCanceledContext(t *testing.T) {
+	d, r := readySizePhone(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, _ = d.do(ctx, 0, "keyup 4")
+	r.awaitSent(t, "keyup_4")
 }
 
 func TestPhoneFrontPid(t *testing.T) {

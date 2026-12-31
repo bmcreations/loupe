@@ -34,13 +34,7 @@ const maxAXFrame = 64 << 20
 //
 // The phone's own path is untouched: ScreenSize and Tap still go through
 // simcap and CoreDevice; only the tree is new.
-//
-// In a ready wait, FrontApp has already dumped the tree under this ctx, and
-// Inspect returns that one rather than dumping again.
 func (d *Device) Inspect(ctx context.Context) (*target.UI, error) {
-	if r := d.takeReadyTree(ctx); r != nil {
-		return r.ui, r.err
-	}
 	ui, _, err := d.phoneTree(ctx, d.ScreenSize)
 	return ui, err
 }

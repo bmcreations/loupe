@@ -253,10 +253,8 @@ type Device struct {
 	frameModel string
 	frameType  string
 
-	// ready is the tree FrontApp dumped, held for the Inspect of the same
-	// sample. readyApps is each bundle's app bundle URL as last listed, for
+	// readyApps is each bundle's app bundle URL as last listed, for
 	// telling which app a process belongs to. Guarded by mu.
-	ready     *readyTree
 	readyApps map[string]string
 }
 

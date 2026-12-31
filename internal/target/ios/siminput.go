@@ -345,10 +345,10 @@ func (p *simInputProc) stop(grace time.Duration) <-chan struct{} {
 // in.mu after its simctl shutdown, so a command that waited for that
 // shutdown while holding in.mu would stall it until the wait gave up.
 //
-// A simulator read (see isRead) gives up when ctx ends wherever it is
-// waiting. Input waits for in.mu and the route answer regardless: a release
-// sent after its context ended still has to arrive, or the finger or
-// modifier stays held.
+// Reads give up when ctx ends, even in the queue or during route.
+// Input waits for in.mu and the route answer regardless: a release sent
+// after its context ended still has to arrive, or the finger or modifier
+// stays held.
 func (in *simInput) do(ctx context.Context, budget time.Duration, format string, a ...any) (string, error) {
 	line := fmt.Sprintf(format, a...)
 	if in.mode != "-phone-input" {
@@ -401,11 +401,11 @@ func (in *simInput) do(ctx context.Context, budget time.Duration, format string,
 	return reply, err
 }
 
-// isRead reports whether line only asks a simulator's helper something, so
-// that dropping it loses nothing. A phone's helper is left as it was.
+// isRead reports whether dropping a command loses no input. Both phone
+// and simulator helpers answer size, including during a ready wait.
 func (in *simInput) isRead(line string) bool {
 	if in.mode == "-phone-input" {
-		return false
+		return line == "size"
 	}
 	return line == "ui" || line == "front" || line == "size" || strings.HasPrefix(line, "hit ")
 }

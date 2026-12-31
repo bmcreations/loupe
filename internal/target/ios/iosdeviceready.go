@@ -17,11 +17,30 @@ import (
 
 var _ target.ReadyHost = (*Device)(nil)
 
-// readyTree is one dump and the sample context it was taken under.
-type readyTree struct {
-	ctx context.Context
+// ReadySample binds FrontApp and Inspect to one USB dump. The sampler
+// calls them in order and drops the sample even if a deadline cuts it short.
+func (d *Device) ReadySample() target.ReadyHost {
+	return &phoneReadySample{Device: d}
+}
+
+type phoneReadySample struct {
+	*Device
 	ui  *target.UI
 	err error
+}
+
+// Inspect must never fall back to Device.Inspect. A fresh dump could belong
+// to another app, and ScreenSize below iOS 27 could launch the test runner.
+func (s *phoneReadySample) Inspect(ctx context.Context) (*target.UI, error) {
+	ui, err := s.ui, s.err
+	s.ui, s.err = nil, nil
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if ui == nil && err == nil {
+		return nil, errors.New("no accessibility dump for this ready sample")
+	}
+	return ui, err
 }
 
 // CheckReady implements target.ReadyHost. The tree and the screen size both
@@ -49,17 +68,20 @@ func (d *Device) CheckReady(ctx context.Context) error {
 
 // FrontApp implements target.ReadyHost: the bundle id of the app whose
 // process the tree's root names, or "" when the tree names none or the
-// process's executable is not inside exactly one listed app. The dump it
-// takes is kept for the Inspect of the same ctx.
+// process's executable is not inside exactly one listed app.
 func (d *Device) FrontApp(ctx context.Context) (string, error) {
-	ui, pid, err := d.phoneTree(ctx, d.readySize)
-	d.keepReadyTree(ctx, ui, err)
+	return d.ReadySample().FrontApp(ctx)
+}
+
+func (s *phoneReadySample) FrontApp(ctx context.Context) (string, error) {
+	ui, pid, err := s.phoneTree(ctx, s.readySize)
+	s.ui, s.err = ui, err
 	if err != nil || pid == 0 {
 		return "", err
 	}
 	// Listed after the dump, never reused from AppAlive, so the pid is not
 	// looked up among processes from before the tree.
-	procs, err := d.readyProcesses(ctx)
+	procs, err := s.readyProcesses(ctx)
 	if err != nil {
 		return "", err
 	}
@@ -74,7 +96,7 @@ func (d *Device) FrontApp(ctx context.Context) (string, error) {
 		return "", nil
 	}
 	var owners []string
-	err = d.matchApps(ctx, func(apps map[string]string) bool {
+	err = s.matchApps(ctx, func(apps map[string]string) bool {
 		owners = owners[:0]
 		for bundle, url := range apps {
 			if mainExecutable(url, exe) {
@@ -137,29 +159,6 @@ func (d *Device) readySize(ctx context.Context) (int, int, error) {
 		return 0, 0, fmt.Errorf("simcap size: unexpected reply %q", out)
 	}
 	return w, h, nil
-}
-
-func (d *Device) keepReadyTree(ctx context.Context, ui *target.UI, err error) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	d.ready = nil
-	// A context that cannot end is shared between callers, so a tree kept
-	// under it could be handed out much later.
-	if ctx.Done() != nil {
-		d.ready = &readyTree{ctx: ctx, ui: ui, err: err}
-	}
-}
-
-// takeReadyTree is the tree kept under ctx, once, or nil.
-func (d *Device) takeReadyTree(ctx context.Context) *readyTree {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	r := d.ready
-	if r == nil || r.ctx != ctx {
-		return nil
-	}
-	d.ready = nil
-	return r
 }
 
 // readyProcesses is the phone's process list. An empty one is output that did
