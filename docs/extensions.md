@@ -687,8 +687,14 @@ and physical devices pass them `page=` as well.
 simulator whose name no other booted simulator has. **On Android, use
 `page=`.** Metro names an Android page after the model, release and API level,
 which matches neither the serial nor the AVD name, and two emulators of one
-image look the same. Physical devices need `page=` too. A reload can change a
-page's id, so read `pages` again when an id stops working.
+image look the same. Physical devices need `page=` too.
+
+Before a reload or exclusive attach, check the page's app id and device
+name against your target. The extension rejects an unknown target and
+requires an Android page name ending in ` - API <number>` for Android targets.
+It cannot tell which of two identical Android devices owns a page. If you
+can't tell either, disconnect the other app from Metro before proceeding.
+A reload can change the page id. Read `pages` again if the old id stops working.
 
 Metro can reuse a page id. Before reconnecting, the extension checks the
 project root, app id, device name and logical device id. Opening a session for
