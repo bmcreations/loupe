@@ -2670,11 +2670,27 @@ func stageAPK(src io.Reader, dir string, i int) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if _, err := io.Copy(f, br); err != nil {
+	if err := copyStaged(f, br); err != nil {
 		f.Close()
 		return "", err
 	}
 	return p, f.Close()
+}
+
+// stageWriteChunk is how much of an upload goes to the disk in one write. An
+// upload arrives a few KiB at a time, and each write call can stall for
+// milliseconds on a busy disk.
+const stageWriteChunk = 1 << 20
+
+// copyStaged copies an upload to dst, stageWriteChunk at a time.
+func copyStaged(dst io.Writer, src io.Reader) error {
+	// Only Write: given a file's ReadFrom, w would hand it src and buffer
+	// nothing.
+	w := bufio.NewWriterSize(struct{ io.Writer }{dst}, stageWriteChunk)
+	if _, err := io.Copy(w, src); err != nil {
+		return err
+	}
+	return w.Flush()
 }
 
 // countingReader counts what an upload delivered, for the trace and the
