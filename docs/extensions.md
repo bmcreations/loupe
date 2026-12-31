@@ -212,6 +212,36 @@ extension's.
 | `/api/ext/{name}` with no trailing slash | 301 to `/api/ext/{name}/` |
 | The extension doesn't answer | 502 `{"error": "extension <name> is not answering: ..."}`, and the entry is removed until the extension registers again |
 
+## Settings an app's repo keeps
+
+An extension that needs settings for each app, such as which screens to stay
+out of, should read them from the app's repo, so they are reviewed and shared
+with the code they describe. Keep them in one file per extension:
+
+```
+.loupe/<extension>.json
+```
+
+`<extension>` is the name it registers under. A repo can build more than one
+app, so put the bundle IDs or package names inside the file rather than in
+its name.
+
+loupe never reads these files. The extension finds the repo from the request:
+
+- **`X-Loupe-Cwd`** is the directory `loupe ext call` ran in. Look for
+  `.loupe/` there and in each folder above it, and stop at the one that holds
+  `.git`.
+- **A field in the request body** with a full path covers everything else. The
+  `call_extension` MCP tool and most plain HTTP clients send no `X-Loupe-Cwd`.
+
+Say in the response which file was used, so a caller can tell when none was
+found.
+
+Settings that belong to a person rather than a repo go in
+`~/Library/Application Support/loupe/<extension>/`. Don't keep them in the
+`-data-dir` loupe passes: `loupe ext remove` deletes it
+([Where it lives](#where-it-lives)).
+
 ## Launch-time injection
 
 An extension registered with `"launch": true` can load its own code into an
