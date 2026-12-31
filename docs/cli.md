@@ -154,9 +154,13 @@ launched, so read the screen (`loupe ui "$ID"`) rather than launching again:
 the app was launched and left as it is
 ```
 
-`readyUnsupported` means nothing was installed or launched. `loupe` also checks
-that the server lists `launch-ready` before it sends the launch, and fails when
-the answer lacks a valid `ready`; in the second case the launch has been sent.
+| If you see | What happened | What to do |
+|---|---|---|
+| `readyUnsupported` | The target could not perform the wait. Nothing was installed or launched. | Check [target support](agent-api.md#what-each-target-proves). |
+| `no "launch-ready"` or `could not check` | The client could not confirm support through `/api/version`. It sent no claim, install or launch. | Check the connection and server version. Update the server or omit the wait. |
+| `without showing the app is ready` | The server returned success without the requested evidence. The client sent the call once. Later steps in a sequence may have run. | Read the screen before retrying. |
+| `installed, but the launch failed` | Installation succeeded. The wait never started. | Check the launch error before trying to open the installed app again. |
+
 A `sequence` launch step takes `"ready":{"expect":"Sign in","ms":20000}`. What
 each target can tell, and every code, is in
 [Waiting for a launched app](agent-api.md#waiting-for-a-launched-app).
