@@ -1,0 +1,16 @@
+version: 1
+name: sign in
+app: dev.example.app
+vars: {email: a@b.co}
+secrets: [FLOW_PASSWORD]
+steps:
+  - launch: {expect: "Sign in"}
+  - tap: {id: email}
+  - text: ${email}
+  - tap: {id: password}
+  - text: ${FLOW_PASSWORD}
+  - retry:
+      times: 2
+      steps:
+        - tap: {text: Sign in}
+        - expect: {id: inbox}

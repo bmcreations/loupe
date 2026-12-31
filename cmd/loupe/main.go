@@ -220,6 +220,9 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == "sessions" {
 		os.Exit(runSessions(os.Args[2:]))
 	}
+	if len(os.Args) > 1 && os.Args[1] == "flow" {
+		os.Exit(runFlow(os.Args[2:], os.Stdout, os.Stderr))
+	}
 	// `loupe likely-source` searches this directory and talks to no server.
 	if len(os.Args) > 1 && os.Args[1] == "likely-source" {
 		os.Exit(runLikelySource(os.Args[2:], os.Stdin, os.Stdout, os.Stderr))
