@@ -268,7 +268,7 @@ func extensionCallFailed(res *mcp.CallToolResult) bool {
 // are read first, since the client needs -server and -token before it can
 // list the tools whose schemas parse the rest.
 func cliSession(ctx context.Context, cmd cliCommand, g *cliGlobals, argv []string, starters []autostart.Starter) (*mcp.Tool, *mcp.ClientSession, func(), error) {
-	preparseGlobals(argv, g)
+	preparseGlobals(cmd, argv, g)
 	if !g.help && (cmd.tool == "borrow" || cmd.tool == "return") && g.session == "" {
 		return nil, nil, nil, fmt.Errorf("set LOUPE_SESSION or -session")
 	}
@@ -320,13 +320,13 @@ func cliSession(ctx context.Context, cmd cliCommand, g *cliGlobals, argv []strin
 
 // preparseGlobals picks the global flags out of argv so the client can be
 // built; parseCLIArgs reads them again and rejects anything else unknown.
-func preparseGlobals(argv []string, g *cliGlobals) {
+func preparseGlobals(cmd cliCommand, argv []string, g *cliGlobals) {
 	for i := 0; i < len(argv); i++ {
 		name, val, hasVal := splitFlag(argv[i])
 		if name == "" {
 			continue
 		}
-		if p := g.ptr(name); p != nil {
+		if p := g.globalFlag(cmd, name, argv[i:]); p != nil {
 			if !hasVal && i+1 < len(argv) {
 				i++
 				val = argv[i]
@@ -336,6 +336,20 @@ func preparseGlobals(argv []string, g *cliGlobals) {
 			g.help = true
 		}
 	}
+}
+
+// A URL selects the hub as usual. Only borrow also takes a peer name.
+func (g *cliGlobals) globalFlag(cmd cliCommand, name string, args []string) *string {
+	if cmd.tool == "borrow" && name == "server" {
+		_, val, inline := splitFlag(args[0])
+		if !inline && len(args) > 1 {
+			val = args[1]
+		}
+		if !strings.Contains(val, "://") {
+			return nil
+		}
+	}
+	return g.ptr(name)
 }
 
 func (g *cliGlobals) ptr(name string) *string {
@@ -392,7 +406,7 @@ func parseCLIArgs(cmd cliCommand, tool *mcp.Tool, argv []string, g *cliGlobals) 
 			g.help = true
 			continue
 		}
-		if g.ptr(name) != nil {
+		if g.globalFlag(cmd, name, argv[i:]) != nil {
 			if !hasVal {
 				i++
 			}
@@ -426,6 +440,9 @@ func parseCLIArgs(cmd cliCommand, tool *mcp.Tool, argv []string, g *cliGlobals) 
 			}
 			i++
 			val = argv[i]
+		}
+		if cmd.tool == "borrow" && name == "server" && val == "" {
+			return nil, fmt.Errorf("--server needs a peer name")
 		}
 		if err := setField(in, name, typ, val); err != nil {
 			return nil, err

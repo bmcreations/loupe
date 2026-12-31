@@ -17,6 +17,8 @@ const APIProtocol = 1
 // client that speaks protocol p proceeds when APIMinProtocol <= p <= APIProtocol.
 const APIMinProtocol = 1
 
+const capBorrow = "borrow"
+
 // Capabilities names each feature a client may need to switch on, sorted. A
 // name is added in the change that adds its feature and is never reused for
 // another. It is the same for every run of one build: whether a feature is on
@@ -24,7 +26,7 @@ const APIMinProtocol = 1
 // answer, not this list's.
 var Capabilities = []string{
 	"apksim",
-	"borrow",
+	capBorrow,
 	"camfeed",
 	"claims",
 	"ext-pages",

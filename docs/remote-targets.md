@@ -147,6 +147,7 @@ matching route. The response carries the hub's ID.
 | `GET /api/screenshot` | yes |
 | `GET /api/frame`, `/api/frame/asset` (device frames) | yes |
 | `/api/clipboard` | yes, forwarded to the owner |
+| `/api/borrow`, `/api/return` | yes, with a [named owner](#borrowing) |
 | `/api/claims`, `/api/devices/handsoff` | yes, the owner arbitrates (see Claims) |
 | `POST /api/arbitrate` | yes; the hub's own unread interrupt or a person at its viewers refuses it there, then the owner decides. An owner without the route is a 404, as JSON |
 | `POST` / `GET /api/devices/boot` | yes; rewrites `id`/`server` and triggers an immediate peer poll |
@@ -208,9 +209,16 @@ recordings and pacing work unchanged.
 
 ### Borrowing
 
-[Borrow and return](agent-api.md#borrow-and-return) runs on the local
-server. Matching never falls back to a peer. A peer target or a nonempty
-`server` cannot start a local borrow.
+Choose a peer with `loupe borrow --server mini --platform ios` or
+`"server":"mini"` in [the request body](agent-api.md#borrow-and-return).
+Matching stays on that server. Leaving out the name keeps the job local.
+There is no `any` option.
+
+The hub checks for `borrow` in the owner's capabilities before forwarding.
+An older owner gets a 501 with “update loupe there” before a claim is taken.
+An unreachable peer returns 502. If the connection drops, list your jobs
+with `GET /api/borrow?server=mini` before starting another one. You can
+poll a job by its `mini/bor_…` id even before it has a target.
 
 ### Claims
 

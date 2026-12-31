@@ -228,11 +228,13 @@ the picker asks first.
 
 ### Disposable devices
 
-[Borrow and return](agent-api.md#borrow-and-return) can create a local
+[Borrow and return](agent-api.md#borrow-and-return) can create an
 AVD or simulator named `loupe-borrow-<8 hex digits>`. The claim pill
 warns that Loupe will delete it on return. Renaming it keeps it.
 A matching name alone never makes an existing device disposable.
-Borrowing respects `emulatorSlim` and `simulatorSlim` without changing them.
+On a [paired server](remote-targets.md#borrowing), the owner creates and
+deletes the device. Its four-device limit and its `emulatorSlim` and
+`simulatorSlim` settings apply. Borrowing leaves those settings unchanged.
 
 ### New device
 

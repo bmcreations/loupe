@@ -439,13 +439,15 @@ an agent acting on a flag needs no search to edit, then read `ui` to check.
 
 ## Borrow and return
 
-`borrow` waits for a local simulator or AVD to be ready. Pass `target`
+`borrow` waits for a simulator or AVD to be ready. Pass `target`
 or match by `platform` with optional `os` and `device`. Set `wait` to
 queue for a busy device. With `disposable: true`, supply all three
 platform fields to create a device that will be deleted on return or
 claim expiry. A named `snapshot` replaces the device state.
 
-Call `return` with the resulting `id` or `target`. Driving tools still
+Set `server` to a paired server name to borrow there. Omit it to stay
+local. Call `return` with the resulting `id` or `target`, including any
+server prefix. Driving tools still
 auto-claim as usual. See [Borrow and return](agent-api.md#borrow-and-return).
 
 ## Claims and refusals

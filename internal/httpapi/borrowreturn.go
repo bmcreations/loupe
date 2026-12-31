@@ -2,7 +2,6 @@ package httpapi
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -13,12 +12,7 @@ import (
 	"github.com/bmcreations/loupe/internal/target/android"
 )
 
-func (s *Server) returnBorrow(w http.ResponseWriter, r *http.Request, session string) {
-	var q ReturnRequest
-	if json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&q) != nil || (q.ID == "") == (q.Target == "") {
-		writeJSON(w, 400, ErrorResponse{Error: "return requires one id or target"})
-		return
-	}
+func (s *Server) returnBorrow(w http.ResponseWriter, q ReturnRequest, session string) {
 	var b borrowRow
 	find := func(rows *[]borrowRow) bool {
 		for _, row := range *rows {

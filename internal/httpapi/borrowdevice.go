@@ -198,7 +198,7 @@ func (s *Server) runBorrow(b *borrowRow, fresh bool) error {
 	// Holding the job lock in an in-flight state means the previous worker
 	// exited. Never repeat a create or a snapshot load with an unknown result.
 	if !fresh && (b.State != "creating" || b.Creating || b.Created != "") {
-		if b.State != "returning" && b.live(s) {
+		if b.State == "ready" && b.live(s) {
 			return nil
 		}
 		if b.Outcome == "" {
