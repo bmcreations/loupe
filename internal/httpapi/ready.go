@@ -358,6 +358,20 @@ type readySample struct {
 	prompt *target.Prompt
 }
 
+// androidTreeFrom checks every node because ParseUI merges windows, and
+// any of them can supply the expected text while pkg stays top-resumed.
+func androidTreeFrom(n *target.Node, pkg string) bool {
+	if n == nil || n.AndroidPackage == "" || n.AndroidPackage != pkg {
+		return false
+	}
+	for _, child := range n.Children {
+		if !androidTreeFrom(child, pkg) {
+			return false
+		}
+	}
+	return true
+}
+
 // run waits for the launch out made, which returned at launched. ctx is the
 // request's: a caller that goes away ends the wait.
 func (w *launchWait) run(ctx context.Context, launched time.Time, out launchOutcome) readyResult {
@@ -426,7 +440,11 @@ func (w *launchWait) run(ctx context.Context, launched time.Time, out launchOutc
 		ui, err := bounded(rctx, host.Inspect)
 		key = ""
 		if err == nil && ui != nil {
-			sample.Tree = treeShown(ui.Root)
+			// A permission controller can own the tree. Still check it for
+			// prompts even when it cannot count toward readiness.
+			kind := w.t.Kind()
+			android := kind == target.KindDevice || kind == target.KindEmulator
+			sample.Tree = (!android || androidTreeFrom(ui.Root, w.pkg)) && treeShown(ui.Root)
 			if sample.Tree {
 				key = treeSignature(ui)
 			}

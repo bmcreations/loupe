@@ -94,7 +94,7 @@ func (f *readyFake) Inspect(context.Context) (*target.UI, error) {
 }
 
 func readyUI(text string) *target.UI {
-	return &target.UI{Width: 100, Height: 200, Root: &target.Node{Class: "FrameLayout", Bounds: [4]int{0, 0, 100, 200}, Text: text}}
+	return &target.UI{Width: 100, Height: 200, Root: &target.Node{AndroidPackage: readyPkg, Class: "FrameLayout", Bounds: [4]int{0, 0, 100, 200}, Text: text}}
 }
 
 // drawnFake is a readyFake with a frame source.
@@ -262,6 +262,75 @@ func TestLaunchWaitsForExpectedText(t *testing.T) {
 	}
 }
 
+type emulatorReadyFake struct{ *readyFake }
+
+func (emulatorReadyFake) Kind() target.Kind { return target.KindEmulator }
+
+func TestAndroidReadyRequiresTheLaunchedAppsTree(t *testing.T) {
+	const app = `<node package="` + readyPkg + `" bounds="[0,0][100,200]" />`
+	// The activity stays top-resumed. Even the resource id and expected text
+	// look right, but the window belongs to another package.
+	const overlay = `<node package="com.example.overlay" resource-id="` + readyPkg + `:id/title" text="Login" bounds="[0,0][100,200]" />`
+	for _, tc := range []struct{ name, nodes string }{
+		{"overlay", overlay},
+		{"overlay above app", app + overlay},
+		{"overlay behind app", overlay + app},
+		{"foreign child", `<node package="` + readyPkg + `">` + overlay + `</node>`},
+		{"unknown package", `<node resource-id="` + readyPkg + `:id/title" text="Login" bounds="[0,0][100,200]" />`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ui, err := target.ParseUI([]byte(`<hierarchy>` + tc.nodes + `</hierarchy>`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			f := newReadyFake()
+			f.tree = func(int) (*target.UI, error) { return ui, nil }
+			for _, tg := range []target.Target{f, emulatorReadyFake{f}} {
+				s := newReadyServer(t, tg)
+				for _, q := range []string{`{"ms":500}`, `{"ms":500,"expect":"Login"}`} {
+					a := launchReady(t, s, q)
+					if a.status != http.StatusGatewayTimeout || a.failed.Code != ErrCodeNoTree {
+						t.Errorf("%s %s: got %d %q, want noTree", tg.Kind(), q, a.status, a.failed.Code)
+						continue
+					}
+					sig := a.failed.Signals
+					if sig == nil || !sig.Foreground || sig.Tree || sig.Settled || (sig.Text != nil && *sig.Text) {
+						t.Errorf("%s %s: signals = %+v", tg.Kind(), q, sig)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestAndroidReadyStartsTheHoldOverAfterAnOverlay(t *testing.T) {
+	// The package is the only difference. It must break the readiness hold
+	// without changing the ordinary UI response or its settle signature.
+	parse := func(pkg string) *target.UI {
+		t.Helper()
+		ui, err := target.ParseUI([]byte(`<hierarchy><node package="` + pkg + `" resource-id="android:id/content" bounds="[0,0][100,200]" text="Login" /></hierarchy>`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ui
+	}
+	app, overlay := parse(readyPkg), parse("com.example.overlay")
+	if treeSignature(app) != treeSignature(overlay) {
+		t.Fatal("package leaked into the UI JSON")
+	}
+	f := newReadyFake()
+	f.tree = func(n int) (*target.UI, error) {
+		if n == 3 {
+			return overlay, nil
+		}
+		return app, nil
+	}
+	a := installReadyQuery(t, newReadyServer(t, emulatorReadyFake{f}), "&launch=1&expect=Login")
+	if a.status != http.StatusOK || a.ready == nil || a.ready.SettledMs < (3*matchPollEvery+previewHold).Milliseconds() {
+		t.Fatalf("status %d, ready = %+v, want a full hold from sample 4", a.status, a.ready)
+	}
+}
+
 func TestAWaitThatFailsSaysWhy(t *testing.T) {
 	changing := func(n int) (*target.UI, error) { return readyUI(strconv.Itoa(n)), nil }
 	for _, c := range []struct {
@@ -312,6 +381,7 @@ func TestAWaitThatFailsSaysWhy(t *testing.T) {
 			f.tree = func(n int) (*target.UI, error) {
 				ui := readyUI("Allow?")
 				if n >= 2 {
+					ui.Root.AndroidPackage = "com.android.permissioncontroller"
 					ui.Prompt = &target.Prompt{ID: "p_1", Permission: "contacts", Choices: []target.PromptChoice{{Name: "allow"}, {Name: "deny"}}}
 				}
 				return ui, nil
@@ -437,7 +507,14 @@ func TestDrawnSignal(t *testing.T) {
 			return &drawnFake{readyFake: f, cold: true, noSource: true}
 		}, nil, "noFrameSource"},
 		{"android without the adapter", func(f *readyFake) target.Target { return f }, nil, "noFrameSource"},
-		{"simulator", func(f *readyFake) target.Target { return simReadyFake{f} }, nil, ""},
+		{"simulator", func(f *readyFake) target.Target {
+			f.tree = func(int) (*target.UI, error) {
+				ui := readyUI("Welcome")
+				ui.Root.AndroidPackage = ""
+				return ui, nil
+			}
+			return simReadyFake{f}
+		}, nil, ""},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			a := launchReady(t, newReadyServer(t, c.tg(newReadyFake())), `{}`)
