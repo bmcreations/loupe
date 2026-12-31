@@ -640,11 +640,11 @@ Over MCP, the same requests go through `call_extension`:
 ```
 
 ```json
-{"name": "metro", "path": "logs?after=1&wait=20&page=PAGE_ID"}
+{"name": "metro", "path": "logs?after=1&wait=20&page=PAGE_ID&project=/path/to/app"}
 ```
 
 ```json
-{"name": "metro", "method": "POST", "path": "attach?page=PAGE_ID"}
+{"name": "metro", "method": "POST", "path": "attach?page=PAGE_ID&project=/path/to/app"}
 ```
 
 `ext call` sends the directory it runs in, so the extension refuses a dev
@@ -689,6 +689,12 @@ simulator whose name no other booted simulator has. **On Android, use
 which matches neither the serial nor the AVD name, and two emulators of one
 image look the same. Physical devices need `page=` too. A reload can change a
 page's id, so read `pages` again when an id stops working.
+
+Metro can reuse a page id. Before reconnecting, the extension checks the
+project root, app id, device name and logical device id. Opening a session for
+a different app or device under the same page id discards the previous log.
+If the app exits, you can still read its buffered entries by page id while
+Metro answers the page list and the session remains open.
 
 ### Sources
 
