@@ -77,11 +77,11 @@ type srcFile struct {
 func findSource(root string, nodes []httpapi.FlagNode) []sourceHit {
 	start := time.Now()
 	// Two thirds of the budget for reading, the rest for matching.
-	out, _, _ := searchSource(root, nodes, start.Add(sourceBudget*2/3), start.Add(sourceBudget))
-	if len(out) > sourceMaxHits {
-		out = out[:sourceMaxHits]
+	out, defs, _, _ := searchSource(root, nodes, start.Add(sourceBudget*2/3), start.Add(sourceBudget))
+	if len(out) >= sourceMaxHits {
+		return out[:sourceMaxHits]
 	}
-	return out
+	return append(out, defs[:min(len(defs), sourceMaxHits-len(out))]...)
 }
 
 // searchRoot is root with its links resolved. The whole disk and the home
@@ -126,10 +126,10 @@ func idNeedles(id string) []string {
 // at readBy and matching at matchBy, naming what it found so far. It also
 // returns the files it read, and whether the time or file limit cut the search
 // short.
-func searchSource(root string, nodes []httpapi.FlagNode, readBy, matchBy time.Time) (out []sourceHit, files []srcFile, partial bool) {
+func searchSource(root string, nodes []httpapi.FlagNode, readBy, matchBy time.Time) (out, defs []sourceHit, files []srcFile, partial bool) {
 	root, ok := searchRoot(root)
 	if !ok {
-		return nil, nil, false
+		return nil, nil, nil, false
 	}
 	var texts, needles []string // texts: as shown; needles: code tokens
 	for _, n := range nodes {
@@ -141,7 +141,7 @@ func searchSource(root string, nodes []httpapi.FlagNode, readBy, matchBy time.Ti
 		needles = append(needles, idNeedles(n.ID)...)
 	}
 	if len(texts) == 0 && len(needles) == 0 {
-		return nil, nil, false
+		return nil, nil, nil, false
 	}
 	files, partial = readSources(root, readBy)
 	// late says matching is out of time. It is asked every 64 lines, so one
@@ -156,7 +156,7 @@ func searchSource(root string, nodes []httpapi.FlagNode, readBy, matchBy time.Ti
 
 	// Each line is listed once, and sorted into its list as it is found, so
 	// that nothing walks every hit again after the time is up.
-	var strong, rest, defs []sourceHit
+	var strong, rest []sourceHit
 	type at struct {
 		path string
 		line int
@@ -257,7 +257,7 @@ func searchSource(root string, nodes []httpapi.FlagNode, readBy, matchBy time.Ti
 	if len(strong) == 0 {
 		strong = rest
 	}
-	return append(strong, defs...), files, partial
+	return strong, defs, files, partial
 }
 
 // weak is 1 for a hit in a test file or on a comment line.

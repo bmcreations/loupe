@@ -3,7 +3,6 @@ package mcpserver
 import (
 	"iter"
 	"path/filepath"
-	"slices"
 	"time"
 
 	"github.com/bmcreations/loupe/internal/httpapi"
@@ -45,12 +44,22 @@ func LikelySource(root string, q LikelyQuery) LikelyResult {
 	// ordering the hits has the last sixth.
 	start := time.Now()
 	deadline := start.Add(sourceBudget)
-	found, files, partial := searchSource(root, []httpapi.FlagNode{{ID: q.ID, Text: q.Text, Desc: q.Desc}},
+	code, defs, files, partial := searchSource(root, []httpapi.FlagNode{{ID: q.ID, Text: q.Text, Desc: q.Desc}},
 		start.Add(sourceBudget*2/3), start.Add(sourceBudget*5/6))
 
+	// Iterate both lists without copying all definitions after matching expires.
+	hits := func(yield func(sourceHit) bool) {
+		for _, group := range [][]sourceHit{code, defs} {
+			for _, hit := range group {
+				if !yield(hit) {
+					return
+				}
+			}
+		}
+	}
 	late := func() bool { return time.Now().After(deadline) }
-	inParentFile, parentCut := filesNaming(files, slices.Values(found), idNeedles(q.ParentID), late)
-	found, short := bestHits(slices.Values(found), idNeedles(q.ID), inParentFile, sourceMaxHits, late)
+	inParentFile, parentCut := filesNaming(files, hits, idNeedles(q.ParentID), late)
+	found, short := bestHits(hits, idNeedles(q.ID), inParentFile, sourceMaxHits, late)
 	res := LikelyResult{Hits: []LikelyHit{}, Partial: partial || parentCut || short}
 	for _, h := range found {
 		res.Hits = append(res.Hits, LikelyHit{File: filepath.ToSlash(h.Path), Line: h.Line, Why: h.Why})

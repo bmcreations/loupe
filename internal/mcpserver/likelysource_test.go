@@ -92,9 +92,9 @@ func TestLikelySourceKeepsToItsTime(t *testing.T) {
 	later := time.Now().Add(time.Minute)
 
 	// Matching out of time: the files are read, and the list says it is short.
-	found, files, partial := searchSource(root, []httpapi.FlagNode{{Text: "Save"}}, later, past)
-	if len(found) != 0 || len(files) != 1 || !partial {
-		t.Errorf("matching: %d hits, %d files, partial %v", len(found), len(files), partial)
+	found, defs, files, partial := searchSource(root, []httpapi.FlagNode{{Text: "Save"}}, later, past)
+	if len(found)+len(defs) != 0 || len(files) != 1 || !partial {
+		t.Errorf("matching: %d hits, %d files, partial %v", len(found)+len(defs), len(files), partial)
 	}
 
 	hits := []sourceHit{{Path: "a.kt", Code: "x"}, {Path: "b.kt", Code: "R.id.send"}}
@@ -257,9 +257,9 @@ func TestSearchSourceListsALineOnce(t *testing.T) {
 		"en.lproj/Localizable.strings": "\"save\" = \"Save\";\n",
 	})
 	later := time.Now().Add(time.Minute)
-	found, _, _ := searchSource(root, []httpapi.FlagNode{{ID: "save_button", Text: "Save", Desc: "Save"}}, later, later)
+	found, defs, _, _ := searchSource(root, []httpapi.FlagNode{{ID: "save_button", Text: "Save", Desc: "Save"}}, later, later)
 	var got []string
-	for _, h := range found {
+	for _, h := range append(found, defs...) {
 		got = append(got, fmt.Sprintf("%s:%d %s", filepath.ToSlash(h.Path), h.Line, h.Why))
 	}
 	want := []string{`App.swift:1 "Save"`, `en.lproj/Localizable.strings:1 "Save"`}
