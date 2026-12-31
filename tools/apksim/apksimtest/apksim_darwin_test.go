@@ -700,7 +700,7 @@ type stream struct {
 	err     error
 }
 
-func readStream(r io.Reader) stream {
+func readStream(r io.Reader, firstFrame chan<- struct{}) stream {
 	var s stream
 	br := bufio.NewReader(r)
 	s.header, s.err = scrcpy.ReadStreamHeader(br)
@@ -725,19 +725,24 @@ func readStream(r io.Reader) stream {
 		h264.SplitAnnexB(payload, func(nal []byte) { p.nals = append(p.nals, h264.Type(nal)) })
 		p.sps = h264.FindSPS(payload)
 		s.packets = append(s.packets, p)
+		if firstFrame != nil && !p.Config {
+			close(firstFrame)
+			firstFrame = nil
+		}
 	}
 }
 
 type encoder struct {
-	cmd    *exec.Cmd
-	stdin  io.WriteCloser
-	stderr bytes.Buffer
-	done   chan stream
+	cmd        *exec.Cmd
+	stdin      io.WriteCloser
+	stderr     bytes.Buffer
+	done       chan stream
+	firstFrame chan struct{}
 }
 
 func startEncoder(t *testing.T, dir string, args ...string) *encoder {
 	t.Helper()
-	e := &encoder{done: make(chan stream, 1)}
+	e := &encoder{done: make(chan stream, 1), firstFrame: make(chan struct{})}
 	e.cmd = exec.Command(built.enc, append([]string{"-ring", dir}, args...)...)
 	e.cmd.Stderr = &e.stderr
 	var err error
@@ -751,7 +756,7 @@ func startEncoder(t *testing.T, dir string, args ...string) *encoder {
 	if err := e.cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	go func() { e.done <- readStream(stdout) }()
+	go func() { e.done <- readStream(stdout, e.firstFrame) }()
 	t.Cleanup(func() {
 		if e.cmd.ProcessState == nil {
 			e.cmd.Process.Kill()
@@ -1013,6 +1018,13 @@ func TestStreamIdleWithoutEngine(t *testing.T) {
 	build(t)
 	dir, _ := instance(t)
 	e := startEncoder(t, dir, "-idle", "1080x2400", "-maxsize", "1280")
+	// Measure repeats once the encoder is producing pictures. Starting the
+	// process and opening a VideoToolbox session can take most of a second.
+	select {
+	case <-e.firstFrame:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no idle frame within 5 seconds")
+	}
 	time.Sleep(time.Second)
 	e.stdin.Close()
 	s, code := e.finish(t, 5*time.Second)
