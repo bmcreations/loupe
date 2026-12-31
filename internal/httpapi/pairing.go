@@ -247,23 +247,26 @@ func remoteHost(r *http.Request) string {
 // PairingResponse is a freshly minted code. Code is returned here and never
 // again.
 type PairingResponse struct {
-	ID        string    `json:"id"`
-	Code      string    `json:"code"`
-	ExpiresAt time.Time `json:"expiresAt"`
+	Scope     *ScopeInfo `json:"scope,omitempty"`
+	Warning   string     `json:"warning,omitempty"`
+	ID        string     `json:"id"`
+	Code      string     `json:"code"`
+	ExpiresAt time.Time  `json:"expiresAt"`
 }
 
 // PairingInfo is a pending code as GET /api/pairings lists it, without the
 // code.
 type PairingInfo struct {
-	ID        string    `json:"id"`
-	Target    []string  `json:"target,omitempty"`
-	Label     string    `json:"label,omitempty"`
-	CanPair   bool      `json:"canPair,omitempty"`
-	Agent     bool      `json:"agent,omitempty"`
-	EmbedOnly bool      `json:"embedOnly,omitempty"`
-	Parent    string    `json:"parent"`
-	CreatedAt time.Time `json:"createdAt"`
-	ExpiresAt time.Time `json:"expiresAt"`
+	Scope     *ScopeInfo `json:"scope,omitempty"`
+	ID        string     `json:"id"`
+	Target    []string   `json:"target,omitempty"`
+	Label     string     `json:"label,omitempty"`
+	CanPair   bool       `json:"canPair,omitempty"`
+	Agent     bool       `json:"agent,omitempty"`
+	EmbedOnly bool       `json:"embedOnly,omitempty"`
+	Parent    string     `json:"parent"`
+	CreatedAt time.Time  `json:"createdAt"`
+	ExpiresAt time.Time  `json:"expiresAt"`
 }
 
 // PairRequest is POST /api/pair's body.
@@ -379,7 +382,7 @@ func (s *Server) handlePairings(w http.ResponseWriter, r *http.Request) {
 		codes := s.pairing.Codes()
 		out := make([]PairingInfo, 0, len(codes))
 		for _, p := range codes {
-			out = append(out, PairingInfo{ID: p.ID, Target: p.Target, Label: p.Label, CanPair: p.CanPair, Agent: p.Agent, EmbedOnly: p.EmbedOnly, Parent: p.Parent, CreatedAt: p.CreatedAt, ExpiresAt: p.ExpiresAt})
+			out = append(out, PairingInfo{Scope: scopeInfo(p.Scope), ID: p.ID, Target: p.Target, Label: p.Label, CanPair: p.CanPair, Agent: p.Agent, EmbedOnly: p.EmbedOnly, Parent: p.Parent, CreatedAt: p.CreatedAt, ExpiresAt: p.ExpiresAt})
 		}
 		writeJSON(w, http.StatusOK, out)
 		return

@@ -56,6 +56,9 @@ func addDeviceTools(s *mcp.Server, c *Client) {
 		Description: "Stop a running AVD or iOS simulator. save (AVD) saves loupe-warm for later boots. Refused (409 recording) while recording. Claims target.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in shutdownIn) (*mcp.CallToolResult, any, error) {
 		q := url.Values{"target": {in.Target}}
+		if in.Save && c.scope != nil {
+			return errResult(fmt.Errorf("scoped tokens cannot save on shutdown")), nil, nil
+		}
 		if in.Save {
 			q.Set("save", "1")
 		}

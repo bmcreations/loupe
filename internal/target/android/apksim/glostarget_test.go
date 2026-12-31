@@ -237,3 +237,10 @@ func TestParseGlosTree(t *testing.T) {
 		}
 	}
 }
+
+func TestScopedReadCannotStartGlos(t *testing.T) {
+	g := NewGlosTarget("test", "missing.apk", "/missing/launcher")
+	if _, err := g.ctl(target.WithRunningOnly(t.Context())); err != target.ErrNotRunning {
+		t.Fatalf("stopped control: %v", err)
+	}
+}

@@ -54,6 +54,16 @@ func (s *Server) handleRecord(w http.ResponseWriter, r *http.Request) {
 	began := time.Now()
 	if r.Method != http.MethodPost {
 		list := RecordListResponse(s.recordings.List())
+		if sc := credOf(r).scope(); sc != nil {
+			matches := s.scopeMatcher(sc)
+			kept := RecordListResponse{}
+			for _, m := range list {
+				if matches(m.Target) {
+					kept = append(kept, m)
+				}
+			}
+			list = kept
+		}
 		if list == nil {
 			list = RecordListResponse{}
 		}
@@ -176,6 +186,14 @@ func (s *Server) handleRecordItem(w http.ResponseWriter, r *http.Request) {
 	default:
 		notFound(w)
 		return
+	}
+	if sc := credOf(r).scope(); sc != nil {
+		matches := s.scopeMatcher(sc)
+		m, err := s.recordings.Get(id)
+		if err != nil || !matches(m.Target) {
+			s.outsideScope(w, r, sc)
+			return
+		}
 	}
 	allowed := map[string][]string{
 		"mp4":    {http.MethodGet},

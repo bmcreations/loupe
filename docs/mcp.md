@@ -343,6 +343,16 @@ One is for the agent a share was given to, the other for the owner who
 starts shares from a session. [security.md](security.md#sharing-one-device)
 says what a share does and does not guarantee.
 
+### Running with a paired agent token
+
+Set `LOUPE_TOKEN` to the output of [loupe pair --agent](cli.md#pair-an-agent-or-a-peer).
+The view and control tools are the same as for a share. A `develop` token
+also lists boot, boot status, shutdown, logcat, settings, recording tools,
+`borrow` and `return`. With `disposableOnly`, use `borrow` with
+`disposable: true` on the issuing server before choosing a target.
+Install and uninstall appear only without `noInstall`. Launch and terminate
+remain unavailable. Use `targets` to choose a device from the filtered list.
+
 ### Running with a share's token
 
 An agent given a share's setup lines runs `loupe mcp -url <public url>

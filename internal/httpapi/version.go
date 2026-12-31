@@ -35,6 +35,8 @@ var Capabilities = []string{
 	"launch-ready",
 	"managed-extensions",
 	"overlays",
+	"scoped-disposable",
+	"scoped-tokens",
 	"snapshots",
 }
 

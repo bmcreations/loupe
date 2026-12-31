@@ -219,8 +219,9 @@ another app uses the `loupe_embed` cookie, under the stricter checks in
 [security.md](security.md#embedded-views). `GET /api/auth`
 reports which credential was accepted; `POST /api/pairings` allows only the
 master token or a `canPair` session; `POST /api/pair` and `GET /api/auth` are
-open. An ordinary session carries the master token's full authority; only a share's
-sessions are scoped ([security.md](security.md#sharing-one-device)). A browser paired this way cannot open `/wt` yet, so the web client still
+open. An ordinary session carries the master token's full authority.
+[Shares](security.md#sharing-one-device) and [scoped agent and peer
+tokens](security.md#scoped-agent-and-peer-tokens) restrict access. A browser paired this way cannot open `/wt` yet, so the web client still
 uses the master token. Routes are in [security.md](security.md).
 
 ### Configuration
@@ -383,7 +384,7 @@ Server-side records worth knowing:
 
 ## Known gaps
 
-- **Auth is one shared token, and only a share is scoped.** Everyone who has
+- **The master token grants full access.** Everyone who has
   the token or an ordinary paired session can drive every target, and the
   trace cannot tell two such holders apart. A share
   ([security.md](security.md#sharing-one-device)) limits one session to one

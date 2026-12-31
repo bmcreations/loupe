@@ -350,3 +350,110 @@ func TestAShareRootCannotBePresented(t *testing.T) {
 		t.Fatal("a share root authenticated")
 	}
 }
+
+func TestPairedScopeSurvivesRestartAndStaysOutOfLegacyFiles(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "sessions.json")
+	s, c := openAt(t, path)
+	share(t, s, ShareRequest{Target: "dev", Perm: PermControl})
+	if _, err := s.CreateShare(ShareRequest{Target: "dev", Perm: PermDevelop}); err != ErrBadScope {
+		t.Fatal("develop must not widen legacy shares")
+	}
+	sc := Scope{Targets: []string{"dev", "other"}, Prefixes: []string{"avd:Test"}, Perm: PermDevelop, NoInstall: true}
+	code, raw, err := s.MintScoped("agent", "ci", sc, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sc.Targets[0] = "changed"
+	code.Scope.Prefixes[0] = "avd:"
+	if len(s.Codes()) != 2 {
+		t.Fatal("pending code missing")
+	}
+	for _, kind := range []string{KindBrowser, KindEmbed, KindPeer} {
+		if _, _, _, err := s.Redeem(raw, RedeemRequest{Kind: kind}); err != ErrBadCode {
+			t.Fatal("redeemed as", kind)
+		}
+	}
+	row, token, _, err := s.Redeem(raw, RedeemRequest{Kind: KindBearer})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := s.Redeem(raw, RedeemRequest{Kind: KindBearer}); err != ErrBadCode {
+		t.Fatal("code reused")
+	}
+	pending, _, err := s.MintScoped(KindPeer, "hub", sc, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"sessions.json", "shares.json", "scopes.json"} {
+		file := filepath.Join(dir, name)
+		b, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		info, err := os.Stat(file)
+		if err != nil || info.Mode().Perm() != 0600 || strings.Contains(string(b), token) {
+			t.Fatalf("unsafe %s", name)
+		}
+		for _, hash := range []string{row.Hash, pending.Hash} {
+			if strings.Contains(string(b), hash) != (name == "scopes.json") {
+				t.Errorf("wrong credentials in %s", name)
+			}
+		}
+	}
+	s, err = Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.SetClock(c.now)
+	c.add(59 * time.Minute)
+	got, ok := s.Authenticate(token)
+	if !ok || !got.Scope.NoInstall || !got.Scope.Matches("dev") || got.Scope.Matches("avd:other") || !got.ExpiresAt.Equal(code.Scope.NotAfter) {
+		t.Fatal("scope changed")
+	}
+	c.add(time.Minute)
+	if _, ok := s.Authenticate(token); ok || s.ScopedLive(row.ID) {
+		t.Fatal("expiry slid")
+	}
+}
+
+func TestDisposableOnlyDowngrade(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "sessions.json")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sc := Scope{Perm: PermDevelop, Prefixes: []string{"sim:"}, DisposableOnly: true}
+	code, raw, err := s.MintScoped("agent", "ci", sc, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	row, token, _, err := s.Redeem(raw, RedeemRequest{Kind: KindBearer})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The previous reader requires scp_ for both codes and sessions.
+	if strings.HasPrefix(code.Scope.Share, ScopedPrefix) || strings.HasPrefix(row.ID, ScopedPrefix) {
+		t.Fatal("old reader can ignore disposableOnly")
+	}
+	pending, raw, err := s.MintScoped("agent", "ci", sc, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err = Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := s.Authenticate(token); !ok || !got.Scope.DisposableOnly {
+		t.Fatal("lost restriction on reopen")
+	}
+	// Simulate an older binary rewriting the file without the new field.
+	s.byID[row.ID].Scope.DisposableOnly = false
+	s.codes[pending.Hash].Scope.DisposableOnly = false
+	if _, ok := s.Authenticate(token); ok {
+		t.Fatal("loaded a wider token")
+	}
+	if _, _, _, err := s.Redeem(raw, RedeemRequest{Kind: KindBearer}); err != ErrBadCode {
+		t.Fatal("redeemed a wider code", err)
+	}
+}

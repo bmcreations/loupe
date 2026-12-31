@@ -22,6 +22,22 @@ import (
 // /api/input too, but the server refuses those actions for a share, so they
 // are not listed. Every other tool is removed from a scoped server.
 var scopedTools = map[string]string{
+	"borrow":        pairing.PermDevelop,
+	"return":        pairing.PermDevelop,
+	"boot":          pairing.PermDevelop,
+	"boot_status":   pairing.PermDevelop,
+	"shutdown":      pairing.PermDevelop,
+	"install":       pairing.PermDevelop,
+	"uninstall":     pairing.PermDevelop,
+	"logcat":        pairing.PermDevelop,
+	"settings":      pairing.PermDevelop,
+	"record_start":  pairing.PermDevelop,
+	"record_stop":   pairing.PermDevelop,
+	"record_save":   pairing.PermDevelop,
+	"recordings":    pairing.PermDevelop,
+	"record_frames": pairing.PermDevelop,
+	"record_delete": pairing.PermDevelop,
+
 	"targets":    pairing.PermView,
 	"ui":         pairing.PermView,
 	"screenshot": pairing.PermView,
@@ -41,8 +57,8 @@ var scopedTools = map[string]string{
 // ScopedToolNames lists the tools a scope with perm allows, sorted.
 func ScopedToolNames(perm string) []string {
 	var names []string
-	for name, need := range scopedTools {
-		if need == pairing.PermView || perm == pairing.PermControl {
+	for name := range scopedTools {
+		if scopeAllows(&httpapi.ScopeInfo{Perm: perm}, name) {
 			names = append(names, name)
 		}
 	}
@@ -53,7 +69,11 @@ func ScopedToolNames(perm string) []string {
 // scopeAllows reports whether a scoped server keeps the tool name.
 func scopeAllows(sc *httpapi.ScopeInfo, name string) bool {
 	need, ok := scopedTools[name]
-	return ok && (need == pairing.PermView || sc.Perm == pairing.PermControl)
+	if sc.NoInstall && (name == "install" || name == "uninstall") {
+		return false
+	}
+	scope := pairing.Scope(*sc)
+	return ok && scope.Allows(need)
 }
 
 // Scope is the share scope LoadScope read, nil for an unscoped token.
@@ -99,7 +119,8 @@ func (c *Client) LoadScope(ctx context.Context) error {
 		return nil
 	}
 	sc := *resp.Scope
-	if sc.Target == "" || (sc.Perm != pairing.PermView && sc.Perm != pairing.PermControl) {
+	legacy := sc.Target != "" && len(sc.Targets)+len(sc.Prefixes) == 0 && (sc.Perm == pairing.PermView || sc.Perm == pairing.PermControl)
+	if !legacy && (!pairing.Scope(sc).ValidSelectors() || sc.Share == "") {
 		return fmt.Errorf("the server sent a scope this loupe mcp does not understand: target %q, perm %q", sc.Target, sc.Perm)
 	}
 	c.applyScope(&sc)
@@ -112,7 +133,9 @@ func (c *Client) LoadScope(ctx context.Context) error {
 // are not polled, since a share cannot read them.
 func (c *Client) applyScope(sc *httpapi.ScopeInfo) {
 	c.scope = sc
-	c.defaultTarget = sc.Target
+	if sc.Target != "" || c.defaultTarget == "" {
+		c.defaultTarget = pairing.Scope(*sc).DefaultTarget()
+	}
 	c.session, c.shared = sc.Share, false
 	c.noPush = true
 }
@@ -135,6 +158,12 @@ func removeOutOfScope(s *mcp.Server, c *Client, registered []string) {
 // scopedInstructions replace the usual instructions for a share's token:
 // flags, recording, files and installs are outside every share.
 func scopedInstructions(sc *httpapi.ScopeInfo) string {
+	if sc.Target == "" {
+		if sc.DisposableOnly {
+			return fmt.Sprintf("This token expires at %s. Borrow with disposable: true on this server. Only devices this token creates are available. Return them when done. Never launch or terminate apps, open URLs, answer prompts, or save on shutdown.", sc.NotAfter.Local().Format(time.RFC3339))
+		}
+		return fmt.Sprintf("This %s token expires at %s. Use targets to list allowed devices. Only the listed tools are available. Never launch or terminate apps, open URLs, answer prompts, or save on shutdown.", sc.Perm, sc.NotAfter.Local().Format(time.RFC3339))
+	}
 	what := "read its screen (ui, screenshot) and drive it (tap, swipe, type_text, key, button, scroll, sequence)"
 	if sc.Perm != pairing.PermControl {
 		what = "read its screen (ui, screenshot); this share is view-only, so no input"

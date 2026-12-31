@@ -148,8 +148,21 @@ func scopedRoute(method, path string) (perm string, ok bool) {
 		return pairing.PermView, get
 	case "/api/input", "/api/sequence", "/api/control/release":
 		return pairing.PermControl, method == http.MethodPost
+	case "/api/devices/boot", "/api/record", "/api/borrow":
+		return pairing.PermDevelop, get || method == http.MethodPost
+	case "/api/devices/shutdown", "/api/return":
+		return pairing.PermDevelop, method == http.MethodPost
+	case "/api/install":
+		return pairing.PermDevelop, method == http.MethodPost || method == http.MethodDelete
+	case "/api/logcat":
+		return pairing.PermDevelop, get
+	case "/api/settings":
+		return pairing.PermDevelop, get || method == http.MethodPut
 	case "/api/claims":
 		return pairing.PermControl, get || method == http.MethodPost || method == http.MethodDelete
+	}
+	if strings.HasPrefix(path, "/api/record/") {
+		return pairing.PermDevelop, get || method == http.MethodPost || method == http.MethodDelete
 	}
 	// The static client: index, scripts, styles, icons. None of it is
 	// secret, and the manifest carries a token only to a master caller.
@@ -163,7 +176,8 @@ func scopedRoute(method, path string) (perm string, ok bool) {
 func scopedTargetRoute(path string) bool {
 	switch path {
 	case "/ws", "/wt", "/api/screenshot", "/api/ui", "/api/frame", "/api/frame/asset",
-		"/api/input", "/api/sequence", "/api/control/release", "/api/claims", "/api/preview":
+		"/api/input", "/api/sequence", "/api/control/release", "/api/claims", "/api/preview",
+		"/api/devices/boot", "/api/devices/shutdown", "/api/record", "/api/logcat", "/api/settings", "/api/install":
 		return true
 	}
 	return false
@@ -186,7 +200,7 @@ func (s *Server) serveScoped(w http.ResponseWriter, r *http.Request, next http.H
 	c := credOf(r)
 	sc := c.scope()
 	perm, ok := scopedRoute(r.Method, r.URL.Path)
-	if !ok || (perm != "" && !sc.Allows(perm)) {
+	if !ok || (perm != "" && !sc.Allows(perm)) || (sc.Target == "" && r.URL.Path == "/api/pair") {
 		s.outsideScope(w, r, sc)
 		return
 	}
@@ -211,16 +225,24 @@ func (s *Server) serveScoped(w http.ResponseWriter, r *http.Request, next http.H
 		}
 	}
 	r = r.Clone(ctx)
-	if scopedTargetRoute(r.URL.Path) {
+	// A HEAD on a read/write route must take its read branch.
+	if r.Method == http.MethodHead {
+		r.Method = http.MethodGet
+	}
+	list := r.Method == http.MethodGet && (r.URL.Path == "/api/claims" || r.URL.Path == "/api/record") && !r.URL.Query().Has("target")
+	if scopedTargetRoute(r.URL.Path) && !(list && sc.Target == "") {
 		q := r.URL.Query()
-		switch vals := q["target"]; {
-		case len(vals) == 0, len(vals) == 1 && vals[0] == "":
-			// A missing target is the scoped one.
-			q.Set("target", sc.Target)
-		case len(vals) == 1 && vals[0] == sc.Target:
-		default:
+		id, allowed := s.scopedTarget(ctx, sc, q.Get("target"))
+		if len(q["target"]) > 1 || !allowed || changesAPKSim(r, id, sc.NoInstall) ||
+			(r.URL.Path == "/api/install" && (sc.NoInstall || q.Get("launch") == "1")) ||
+			(r.URL.Path == "/api/devices/shutdown" && q.Get("save") == "1") {
 			s.outsideScope(w, r, sc)
 			return
+		}
+		q.Set("target", id)
+		// Some APK simulators boot on a read, which launches the APK.
+		if r.URL.Path != "/api/devices/boot" && (r.URL.Path != "/api/record" || strings.HasPrefix(id, "glos:")) {
+			r = r.WithContext(target.WithRunningOnly(r.Context()))
 		}
 		// start=1 lifts the guard on a target its owner just shut down,
 		// and force=1 releases another caller's claim: neither is a
@@ -239,7 +261,7 @@ func (s *Server) serveScoped(w http.ResponseWriter, r *http.Request, next http.H
 	// viewer streaming through this share.
 	if v := r.Header.Get(HeaderViewer); v != "" {
 		id, err := strconv.ParseUint(v, 10, 64)
-		if err != nil || !s.shares.ownsViewer(sc.Share, sc.Target, id) {
+		if err != nil || !s.shares.ownsViewer(sc.Share, r.URL.Query().Get("target"), id) {
 			s.outsideScope(w, r, sc)
 			return
 		}
@@ -269,19 +291,9 @@ func (s *Server) outsideScope(w http.ResponseWriter, r *http.Request, sc *pairin
 }
 
 // ScopeInfo is a session's scope on the wire.
-type ScopeInfo struct {
-	Target   string    `json:"target"`
-	Perm     string    `json:"perm"`
-	NotAfter time.Time `json:"notAfter"`
-	Share    string    `json:"share"`
-}
+type ScopeInfo pairing.Scope
 
-func scopeInfo(sc *pairing.Scope) *ScopeInfo {
-	if sc == nil {
-		return nil
-	}
-	return &ScopeInfo{Target: sc.Target, Perm: sc.Perm, NotAfter: sc.NotAfter, Share: sc.Share}
-}
+func scopeInfo(sc *pairing.Scope) *ScopeInfo { return (*ScopeInfo)(sc) }
 
 // ShareRequest is POST /api/shares' body.
 type ShareRequest struct {
@@ -695,13 +707,16 @@ func (s *Server) armLiveShares() {
 	s.revokeHeldShares()
 	now := time.Now()
 	live := map[string]bool{}
-	for _, root := range s.pairing.Shares() {
-		if root.Scope != nil && root.Live(now) {
+	for _, root := range s.pairing.Sessions() {
+		if root.Scope != nil && root.ID == root.Scope.Share && root.Live(now) {
 			live[root.ID] = true
 			s.armShare(root.ID, root.Scope.NotAfter)
 		}
 	}
-	for _, share := range s.claims.sessionsHereWithPrefix(pairing.SharePrefix) {
+	ids := s.claims.sessionsHereWithPrefix(pairing.SharePrefix)
+	ids = append(ids, s.claims.sessionsHereWithPrefix(pairing.ScopedPrefix)...)
+	ids = append(ids, s.claims.sessionsHereWithPrefix(pairing.DisposablePrefix)...)
+	for _, share := range ids {
 		if live[share] {
 			continue
 		}
@@ -741,7 +756,7 @@ func (s *Server) endRevoked(ids []string) {
 	s.shares.cancelWhere(func(sess, share string) bool { return set[sess] || set[share] })
 	s.shares.endWhere(func(c *shareConn) bool { return set[c.session] || set[c.share] }, session.EndedShareEnded)
 	for _, id := range ids {
-		if strings.HasPrefix(id, pairing.SharePrefix) {
+		if strings.HasPrefix(id, pairing.SharePrefix) || strings.HasPrefix(id, pairing.ScopedPrefix) || strings.HasPrefix(id, pairing.DisposablePrefix) {
 			s.endShare(id, "revoke")
 		}
 	}
@@ -935,7 +950,7 @@ func (s *Server) serveViewerFor(cred credential, targetID string, sess *session.
 		hc.end(session.EndedShareEnded)
 	}
 	id := cred.session.ID
-	alive := func() bool { return s.pairing != nil && s.pairing.ScopedLive(id) }
+	alive := func() bool { return s.pairing != nil && s.pairing.ScopedLive(id) && s.scopeMatcher(sc)(targetID) }
 	s.serveViewerEnd(targetID, sess, conn, opts, &viewerScope{conn: hc, control: sc.Allows(pairing.PermControl), alive: alive}, cred)
 }
 

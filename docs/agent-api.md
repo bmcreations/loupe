@@ -8,7 +8,7 @@ a device between agents and a person. Request and response shapes are in
 
 ## Conventions
 
-- Every request needs the shared token (`Authorization: Bearer`, cookie or
+- Authenticate with a paired session or the shared token (`Authorization: Bearer`, cookie or
   `?token=`).
 - A route that touches a device takes `?target=<id>`. A process can drive
   a target while a person watches the same session.
@@ -2723,9 +2723,9 @@ that answers on its port, whoever installed it:
 
 ```json
 {"version": "0.12.0", "protocol": 1, "minProtocol": 1,
- "capabilities": ["apksim", "camfeed", "claims", "ext-pages", "extensions",
+ "capabilities": ["apksim", "borrow", "camfeed", "claims", "ext-pages", "extensions",
                   "launch-inject", "launch-ready", "managed-extensions", "overlays",
-                  "snapshots"],
+                  "scoped-disposable", "scoped-tokens", "snapshots"],
  "distribution": "app"}
 ```
 
@@ -3393,9 +3393,58 @@ A share's deadline is absolute: neither its cookie nor its sessions slide
 past it. Redeeming a share's code through `POST /api/pair` always gives a
 `browser` session, and works only while the share is live.
 
-### What a scoped session may call
+### Scoped pairing
 
-A scoped caller is a share's browser session or agent token. `GET
+Check for `scoped-tokens` in `GET /api/version` before minting. Only the
+master token can call `POST /api/pairings/scoped`. Never send restrictions
+to `POST /api/pairings`. Older servers ignore them there.
+
+```json
+{"kind":"agent","label":"ci","targets":["avd:Pixel_7"],
+ "prefixes":["avd:Handset_"],"perm":"develop","noInstall":true,"ttlSeconds":86400}
+```
+
+- Use 1 to 32 exact local IDs and prefixes combined. IDs resolve through
+  the manager, so an emulator serial grants its current AVD. Prefixes are
+  case-sensitive and accept `sim:`, `ios:`, `avd:` or `avd:` followed by at
+  least three AVD name characters. A single exact ID is the default.
+  Otherwise pass `target` on device calls.
+- 201 returns `id`, `code`, `expiresAt` (the code deadline), and `scope`.
+  Exchange the code once at `POST /api/pair` within five minutes or before
+  `scope.notAfter`, whichever comes first. Use `kind: "bearer"` for an
+  agent and `kind: "peer"` for a peer. The peer response warns that the
+  hardware relay is unavailable. The default lifetime is 24 hours for
+  agents and 30 days for peers. The maximum is 30 days.
+- List pending codes with `GET /api/pairings`. Revoke the resulting session
+  with `DELETE /api/sessions/{id}`. Each token has one claim identity.
+  `GET /api/auth` reports it as `scope.share`, alongside `perm`, `notAfter`,
+  and any `targets`, `prefixes`, `noInstall` and `disposableOnly`.
+- `view` and `control` have the share permissions below, except that
+  paired tokens cannot redeem codes. `develop` adds `GET` and `POST`
+  `/api/devices/boot`, `POST /api/devices/shutdown` without saving,
+  `GET /api/logcat`, `GET` and `PUT /api/settings`, [recordings](recording.md),
+  and `POST` and `DELETE /api/install` without `launch=1`. Recording IDs
+  and lists are restricted to matching targets.
+- With `scoped-disposable` in the capabilities, `develop` also allows
+  [borrow and return](#borrow-and-return) on the issuing server. A named
+  target must match the scope. A `match` job skips devices outside it.
+  A `create` needs a prefix covering the generated ID, for example
+  `sim:` or `avd:loupe-borrow-`. Scoped requests cannot set `snapshot`
+  or forward a job to another server.
+- To limit a token to its own disposable devices, mint it with
+  `"perm":"develop","prefixes":["sim:"],"disposableOnly":true` for iOS,
+  or use `avd:` for Android. Only `create` is allowed. Poll by job ID until
+  `ready`. Device access ends when return starts or the lease ends.
+  Other tokens' jobs are omitted from the list and answer 404 by ID.
+- `noInstall` blocks both install methods. It also blocks boot, shutdown,
+  settings writes and recording starts on APK simulators. Booting a
+  `glos:` device launches its APK, so every scope refuses that boot.
+  No scope permits preview installs, drops, files, snapshots, extensions,
+  hardware relay, direct device creation, reset or deletion.
+
+### What a share session may call
+
+A share issues a browser session or agent token. `GET
 /api/auth` answers it with a `scope` of `{"target", "perm", "notAfter",
 "share"}`. A request outside the table below answers 403 `{"error":
 "outside this share's scope"}`.

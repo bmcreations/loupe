@@ -738,6 +738,12 @@ func (s *Server) serveViewerEnd(targetID string, sess *session.Session, conn Con
 				}
 
 			case <-stats.C:
+				// A disposable lease can end before token expiry. Use the
+				// usual end path so the client receives the close reason.
+				if sc := cred.scope(); vs != nil && sc != nil && sc.DisposableOnly && !vs.live() {
+					vs.conn.end(session.EndedShareEnded)
+					continue
+				}
 				body, rec, err := runStatsTick(targetID, counters, healthTrack, pacer, conn, rttSource, flowStats(flow), local)
 				if err != nil {
 					continue

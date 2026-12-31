@@ -258,7 +258,10 @@ Input is arbitrated on both servers, each for what it can see:
 
 ## Limits
 
-- A peer's token opens everything on the peer. Scoped tokens are not built.
+- A [scoped peer token](security.md#scoped-agent-and-peer-tokens) limits
+  the whole hub to its scope. All callers through that pairing share one
+  claim identity. With `disposableOnly`, only devices that pairing creates
+  through borrow appear on the hub.
 - Streams need UDP between hub and owner. Over TCP only, listing and driving
   work and streaming may not.
 - Adaptive bitrate does not run on the hub for peer targets.
