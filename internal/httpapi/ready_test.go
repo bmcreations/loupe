@@ -956,3 +956,21 @@ func TestAPeerInstallSuccessNeedsAValidReady(t *testing.T) {
 		t.Errorf("without ready: %d %s", w.Code, w.Body)
 	}
 }
+
+// Six samples through 250 ms establish a still tree. Only 1 ms remains
+// when the seventh starts, so the deadline interrupts its tree read.
+func TestReadyMissingTextAtInterruptedRead(t *testing.T) {
+	f := newReadyFake()
+	release := make(chan struct{})
+	defer close(release)
+	f.tree = func(n int) (*target.UI, error) {
+		if n >= 7 {
+			<-release
+		}
+		return readyUI("Welcome"), nil
+	}
+	a := launchReady(t, newReadyServer(t, f), `{"expect":"Missing","ms":301}`)
+	if a.status != http.StatusGatewayTimeout || a.failed.Code != ErrCodeExpectMissing || a.failed.Samples != 7 {
+		t.Fatalf("interrupted read after a settled tree: %d %+v", a.status, a.failed)
+	}
+}

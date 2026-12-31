@@ -494,6 +494,8 @@ func (w *launchWait) run(ctx context.Context, launched time.Time, out launchOutc
 		// auto is every signal but the text, over one tree. Only a run of it
 		// that held lets a deadline blame the text, as in /api/preview.
 		switch auto := sample.Alive && sample.Foreground && sample.Tree && (!drawnRequired || drawn); {
+		case cut:
+			// The deadline cut the reads: they say nothing about the screen.
 		case !auto:
 			autoHolding, autoProved = false, false
 		case !autoHolding || key != autoKey:
