@@ -82,8 +82,10 @@ app. `install` takes Android APKs or an `.aab`, and on a `sim:` or `ios:`
 target one `.app` directory (the tool zips it), an `.ipa` or a zipped `.app`,
 and returns the bundle ID as `package`. Set `timings: true` to measure an install
 without a readiness wait. A readiness request includes timings automatically.
-Both include the server's `spans` and the client's `clientMs` in the
-response and the MCP server's stderr log. The client measures `zip`,
+On success, both options include `clientMs` and, on servers that support
+timings, `spans` in the response and the MCP server's stderr log. A refusal
+or failed wait returns a tool error. Check stderr for client timings and
+any server timings available. The client measures `zip`,
 `claim`, `request` (from upload to the last response byte) and `total`
 in milliseconds.
 
