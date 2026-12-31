@@ -234,7 +234,7 @@ func (*readyDevice) FrontApp(context.Context) (string, error) {
 }
 func (*readyDevice) AppAlive(context.Context, string, int) (bool, error) { return true, nil }
 func (*readyDevice) Inspect(context.Context) (*target.UI, error) {
-	return &target.UI{Width: 100, Height: 200, Root: &target.Node{Text: "Welcome", Bounds: [4]int{0, 0, 100, 200}}}, nil
+	return &target.UI{Width: 100, Height: 200, Root: &target.Node{AndroidPackage: "com.example.app", Text: "Welcome", Bounds: [4]int{0, 0, 100, 200}}}, nil
 }
 func (d *readyDevice) Tap(context.Context, int, int) error                { d.taps.Add(1); return nil }
 func (*readyDevice) Swipe(context.Context, int, int, int, int, int) error { return nil }
