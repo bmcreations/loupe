@@ -204,7 +204,7 @@ func (s *Simulator) displaySettings(ctx context.Context) ([]target.Setting, erro
 				row.Value, row.Supported = v, true
 			} else {
 				row.Reason = fmt.Sprintf("simctl reports %q", raw)
-				row.Unread = raw == "unknown" || raw == ""
+				row.Unread = raw != "unsupported"
 			}
 		}
 		out = append(out, row)

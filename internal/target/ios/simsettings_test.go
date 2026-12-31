@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/bmcreations/loupe/internal/target"
 )
@@ -223,7 +224,7 @@ func TestPhoneSimulatorReportsAFailedReadOnItsRowOnly(t *testing.T) {
 // "unsupported" when the runtime has no such setting. Only the first is
 // worth reading again.
 func TestPhoneSimulatorTellsAnUnknownValueFromAnUnsupportedSetting(t *testing.T) {
-	for word, unread := range map[string]bool{"unknown": true, "": true, "unsupported": false} {
+	for word, unread := range map[string]bool{"unknown": true, "unrecognized response": true, "": true, "unsupported": false} {
 		t.Run("simctl prints "+strconv.Quote(word), func(t *testing.T) {
 			f := stubSimUI(t)
 			f.appearance, f.contentSize = word, word
@@ -252,5 +253,93 @@ func TestShutDownPhoneSimulatorHasNoSettings(t *testing.T) {
 	}
 	if _, _, err := s.ApplySettings(t.Context(), map[string]any{"darkMode": true}); !errors.Is(err, target.ErrInvalidSetting) {
 		t.Fatalf("darkMode on a shut-down simulator = %v, want ErrInvalidSetting", err)
+	}
+}
+
+func TestSettingsRestoreRetriesLeaveSimulatorIdle(t *testing.T) {
+	for _, mode := range []string{"unread", "write failed", "viewer"} {
+		t.Run(mode, func(t *testing.T) {
+			newFakeProcs(t, twoSims()...)
+			readyToFreeze(t, udidA, 100)
+			f := stubSimUI(t)
+			s := NewSimulator(SimInfo{UDID: udidA, Name: "iPhone 17", State: "Booted"}, "")
+			ctx := target.WithSettingsRestore(t.Context())
+			f.appearance = "unknown"
+			if mode != "unread" {
+				f.appearance = "dark"
+				f.fail["appearance"] = 4
+			}
+			for i := 0; i < 2; i++ {
+				rows, err := s.Settings(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				dark, _ := settingByID(rows, "darkMode")
+				if mode == "unread" {
+					if !dark.Unread {
+						t.Fatal("expected failed read")
+					}
+				} else {
+					if _, _, err := s.ApplySettings(ctx, map[string]any{"darkMode": false}); err == nil {
+						t.Fatal("write unexpectedly succeeded")
+					}
+				}
+				if mode == "viewer" && i == 0 {
+					if _, err := s.Settings(t.Context()); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			elapsed, ok := s.IdleFor(time.Now())
+			if !ok || (elapsed < time.Minute) != (mode == "viewer") {
+				t.Fatalf("after two retries idle=%v, ok=%v", elapsed, ok)
+			}
+			if mode != "viewer" {
+				mustFreeze(t, udidA, minute)
+				if _, err := s.Settings(ctx); !errors.Is(err, ErrNotThawed) || !s.Paused() {
+					t.Fatalf("retry on frozen simulator: %v", err)
+				}
+				unlock, err := lockSim(t.Context(), udidA)
+				if err != nil {
+					t.Fatal(err)
+				}
+				release, _, ok, err := reserveStop(t.Context(), udidA, minute)
+				unlock()
+				if !ok || err != nil {
+					t.Fatalf("idle shutdown reservation: %v, %v", ok, err)
+				}
+				release()
+			}
+		})
+	}
+}
+
+func TestConcurrentViewerStampSurvivesSettingsRestore(t *testing.T) {
+	readyToFreeze(t, udidA, 100)
+	f := stubSimUI(t)
+	s := NewSimulator(SimInfo{UDID: udidA, Name: "iPhone 17", State: "Booted"}, "")
+	reading, resume := make(chan struct{}), make(chan struct{})
+	simctl = func(ctx context.Context, args ...string) ([]byte, error) {
+		if target.RestoringSettings(ctx) && args[2] == "appearance" {
+			close(reading)
+			<-resume
+		}
+		return f.run(ctx, args...)
+	}
+	done := make(chan error, 1)
+	go func() { _, err := s.Settings(target.WithSettingsRestore(t.Context())); done <- err }()
+	select {
+	case <-reading:
+		// The viewer's own call stamps use while the retry is in flight.
+		s.MarkUsed()
+	case err := <-done:
+		t.Fatalf("restore missed the display read: %v", err)
+	}
+	close(resume)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if elapsed, ok := s.IdleFor(time.Now()); !ok || elapsed >= time.Minute {
+		t.Fatalf("viewer stamp lost: %v, %v", elapsed, ok)
 	}
 }

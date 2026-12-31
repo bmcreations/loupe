@@ -660,3 +660,52 @@ func TestRestoreAfterOfflineRestart(t *testing.T) {
 		})
 	}
 }
+
+type sleepingTarget struct {
+	*scopedSim
+	paused  atomic.Bool
+	checked atomic.Bool
+}
+
+func (d *sleepingTarget) Paused() bool { d.checked.Store(true); return d.paused.Load() }
+
+func TestSettingsRetryDoesNotWakeAnIdleGuest(t *testing.T) {
+	s, dev, _ := restoreServer(t)
+	d := &sleepingTarget{scopedSim: dev}
+	s.mgr.Register(d)
+	d.paused.Store(true)
+	dev.set("darkMode", true)
+	if err := s.restores.store("sim1", orphanEntry()); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.startSettingsRestore(); err != nil {
+		t.Fatal(err)
+	}
+	// The retry must leave paused guests alone until the next real wake.
+	if !d.checked.Load() || dev.get("darkMode") != true || len(pendingRows(t, s)) != 1 {
+		t.Fatal("paused guest was touched")
+	}
+	d.paused.Store(false)
+	s.settingsReady("sim1")
+	if dev.get("darkMode") != false || len(pendingRows(t, s)) != 0 {
+		t.Fatal("no retry on wake")
+	}
+}
+
+func TestSecondClaimDuringUnreadRestore(t *testing.T) {
+	s, d := unreadServer(t, "darkMode")
+	mustRelease(t, s, holderA)
+	mustClaim(t, s, holderB)
+	if code := putScoped(t, s, holderB, `{"contentSize":"small"}`); code != 200 {
+		t.Fatal(code)
+	}
+	d.unread.Store(false)
+	s.settleSettings("sim1")
+	if d.get("contentSize") != "small" || len(pendingRows(t, s)) != 2 {
+		t.Fatal("retry disturbed second claim")
+	}
+	mustRelease(t, s, holderB)
+	if d.get("darkMode") != false || d.get("contentSize") != "large" || len(pendingRows(t, s)) != 0 {
+		t.Fatal("originals lost on second release")
+	}
+}

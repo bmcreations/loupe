@@ -478,6 +478,10 @@ func (a *androidSettings) Settings(ctx context.Context) ([]target.Setting, error
 			Supported: supported[f.id], Reason: reasons[f.id], Applies: "immediately",
 		}
 		switch f.id {
+		case "talkBack":
+			if !talkBackOK && target.RestoringSettings(ctx) && !talkBackAbsent(ctx, a.sh) {
+				s.Unread, s.Reason = true, "could not verify TalkBack installation"
+			}
 		case "darkMode":
 			s.RestoreRaw = []string{nightModeRaw(nightMode)}
 		case "fontScale":
@@ -558,6 +562,9 @@ func (a *androidSettings) ApplySettings(ctx context.Context, changes map[string]
 				return nil, nil, fmt.Errorf("%w: talkBack: %w", target.ErrDeviceUnreachable, terr)
 			}
 			if !ok {
+				if target.RestoringSettings(ctx) && !talkBackAbsent(ctx, a.sh) {
+					return nil, nil, fmt.Errorf("%w: could not verify TalkBack installation", target.ErrDeviceUnreachable)
+				}
 				return nil, nil, fmt.Errorf("%w: talkBack: %s", target.ErrInvalidSetting, reason)
 			}
 		}
@@ -907,6 +914,15 @@ func talkBackSupported(ctx context.Context, sh shellFunc) (supported bool, reaso
 	}
 	supported, reason = parseTalkBackSupported(sec[0])
 	return supported, reason, nil
+}
+
+// A failed pm path can mean the package manager is still starting.
+// Discard a saved original only if a second read finds the system
+// package and no TalkBack. Keep ordinary settings reads at one call.
+func talkBackAbsent(ctx context.Context, sh shellFunc) bool {
+	out, err := sh(ctx, "pm", "list", "packages")
+	packages := strings.Fields(out)
+	return err == nil && slices.Contains(packages, "package:android") && !slices.Contains(packages, "package:"+talkBackPackage)
 }
 
 func parseTalkBackSupported(pmPathOut string) (bool, string) {

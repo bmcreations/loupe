@@ -1387,3 +1387,43 @@ func TestRestoreAppLanguageUninstalledOrUnreachable(t *testing.T) {
 		}
 	}
 }
+
+func TestRestoreTalkBackNeedsConfirmedAbsence(t *testing.T) {
+	for _, tc := range []struct {
+		name, path, packages string
+		unread               bool
+	}{
+		{"package service starting", "Error: Can't find service: package", "", true},
+		{"empty path", "", "package:android\npackage:" + talkBackPackage, true},
+		{"no response", "", "", true},
+		{"removed", "", "package:android\npackage:other", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := fullFakeAnswers()
+			a["pm path "+talkBackPackage] = tc.path
+			a["pm list packages"] = tc.packages
+			sh := &fakeShell{answers: a}
+			ctx := target.WithSettingsRestore(t.Context())
+			rows, err := newFakeSettings(sh).Settings(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var found bool
+			for _, r := range rows {
+				if r.ID == "talkBack" {
+					found = true
+					if r.Supported || r.Unread != tc.unread {
+						t.Errorf("restore read: %+v", r)
+					}
+				}
+			}
+			if !found {
+				t.Fatal("missing row")
+			}
+			_, _, err = newFakeSettings(sh).ApplySettings(ctx, map[string]any{"talkBack": false})
+			if err == nil || errors.Is(err, target.ErrInvalidSetting) == tc.unread {
+				t.Errorf("write preflight: %v", err)
+			}
+		})
+	}
+}

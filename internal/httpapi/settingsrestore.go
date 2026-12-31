@@ -128,6 +128,11 @@ func (s *Server) startSettingsRestore() error {
 		if b, ok := t.(target.Booter); ok && b.BootsOnOpen() {
 			continue
 		}
+		// The idle tick just paused idle guests. A background retry must
+		// not immediately resume them. Boot, open and shutdown retry too.
+		if p, ok := t.(interface{ Paused() bool }); ok && p.Paused() {
+			continue
+		}
 		if !s.claims.held(id) {
 			s.settleSettingsLater(id)
 		}
@@ -217,7 +222,7 @@ func (s *Server) restoreSettings(id string, ds target.DeviceSettings, e settings
 		}
 		s.trace.Record(rec)
 	}()
-	ctx, cancel := context.WithTimeout(context.Background(), settingsRestoreTimeout)
+	ctx, cancel := context.WithTimeout(target.WithSettingsRestore(context.Background()), settingsRestoreTimeout)
 	defer cancel()
 	if emu, ok := ds.(*android.Emulator); ok {
 		device, done, err := emu.SettingsForRestore(ctx)

@@ -212,6 +212,11 @@ func (s *Simulator) Settings(ctx context.Context) ([]target.Setting, error) {
 	if !s.HasSettings(ctx) {
 		return nil, nil
 	}
+	// Only display values are claim-scoped. Probing the panels through
+	// simInput would count an automatic retry as a person's activity.
+	if target.RestoringSettings(ctx) {
+		return s.displaySettings(ctx)
+	}
 	var out []target.Setting
 	two, err := s.hasTwoPanels(ctx)
 	if err != nil {
@@ -302,6 +307,9 @@ func (s *Simulator) ApplySettings(ctx context.Context, changes map[string]any) (
 		}
 	}
 	if !s.HasSettings(ctx) {
+		if target.RestoringSettings(ctx) {
+			return nil, nil, fmt.Errorf("%w: %s shut down during restore", target.ErrDeviceUnreachable, s.Label())
+		}
 		return nil, nil, fmt.Errorf("%w: %s is not booted", target.ErrInvalidSetting, s.Label())
 	}
 	moveHinge := want != "" || hinge >= 0

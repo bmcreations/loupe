@@ -136,3 +136,16 @@ func RejectPostureWithHinge(changes map[string]any) error {
 	}
 	return nil
 }
+
+type settingsRestoreKey struct{}
+
+// WithSettingsRestore marks maintenance calls made by the restore ledger.
+// A viewer's concurrent request keeps its own context and activity clock.
+func WithSettingsRestore(ctx context.Context) context.Context {
+	return context.WithValue(ctx, settingsRestoreKey{}, true)
+}
+
+// RestoringSettings reports whether this call is retrying a saved original.
+func RestoringSettings(ctx context.Context) bool {
+	return ctx.Value(settingsRestoreKey{}) == true
+}
