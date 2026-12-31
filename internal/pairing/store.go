@@ -100,10 +100,11 @@ var ErrNoShare = errors.New("pairing: no live share with that id")
 // A nil Scope is an unscoped session, with the master token's authority.
 type Scope struct {
 	// Target is the one target id the session may reach.
-	Target    string   `json:"target,omitempty"`
-	Targets   []string `json:"targets,omitempty"`
-	Prefixes  []string `json:"prefixes,omitempty"`
-	NoInstall bool     `json:"noInstall,omitempty"`
+	Target         string   `json:"target,omitempty"`
+	Targets        []string `json:"targets,omitempty"`
+	Prefixes       []string `json:"prefixes,omitempty"`
+	NoInstall      bool     `json:"noInstall,omitempty"`
+	DisposableOnly bool     `json:"disposableOnly,omitempty"`
 	// Perm is view, control or develop.
 	Perm string `json:"perm"`
 	// NotAfter is absolute. Authenticate never slides past it.
@@ -474,7 +475,7 @@ func (s *Store) Redeem(code string, req RedeemRequest) (Session, string, Code, e
 	}
 	switch {
 	case c.Scope != nil && c.Scope.Target == "":
-		if req.Share != "" || c.Parent != ParentMaster || !c.Scope.ValidSelectors() || !strings.HasPrefix(c.Scope.Share, ScopedPrefix) ||
+		if req.Share != "" || c.Parent != ParentMaster || !c.Scope.ValidSelectors() || !strings.HasPrefix(c.Scope.Share, c.Scope.sessionPrefix()) ||
 			!now.Before(c.Scope.NotAfter) || (c.Agent && req.Kind != KindBearer) || (!c.Agent && req.Kind != KindPeer) {
 			return Session{}, "", Code{}, ErrBadCode
 		}

@@ -416,3 +416,44 @@ func TestPairedScopeSurvivesRestartAndStaysOutOfLegacyFiles(t *testing.T) {
 		t.Fatal("expiry slid")
 	}
 }
+
+func TestDisposableOnlyDowngrade(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "sessions.json")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sc := Scope{Perm: PermDevelop, Prefixes: []string{"sim:"}, DisposableOnly: true}
+	code, raw, err := s.MintScoped("agent", "ci", sc, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	row, token, _, err := s.Redeem(raw, RedeemRequest{Kind: KindBearer})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The previous reader requires scp_ for both codes and sessions.
+	if strings.HasPrefix(code.Scope.Share, ScopedPrefix) || strings.HasPrefix(row.ID, ScopedPrefix) {
+		t.Fatal("old reader can ignore disposableOnly")
+	}
+	pending, raw, err := s.MintScoped("agent", "ci", sc, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err = Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := s.Authenticate(token); !ok || !got.Scope.DisposableOnly {
+		t.Fatal("lost restriction on reopen")
+	}
+	// Simulate an older binary rewriting the file without the new field.
+	s.byID[row.ID].Scope.DisposableOnly = false
+	s.codes[pending.Hash].Scope.DisposableOnly = false
+	if _, ok := s.Authenticate(token); ok {
+		t.Fatal("loaded a wider token")
+	}
+	if _, _, _, err := s.Redeem(raw, RedeemRequest{Kind: KindBearer}); err != ErrBadCode {
+		t.Fatal("redeemed a wider code", err)
+	}
+}

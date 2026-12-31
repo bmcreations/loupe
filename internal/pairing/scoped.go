@@ -10,16 +10,29 @@ import (
 const (
 	PermDevelop  = "develop"
 	ScopedPrefix = "scp_"
-	MaxSelectors = 32
-	MaxScopeTTL  = 30 * 24 * time.Hour
+	// Readers that ignore disposableOnly require scp_ on both redemption
+	// and authentication. Give them an identity they will reject.
+	DisposablePrefix = "dsp_"
+	MaxSelectors     = 32
+	MaxScopeTTL      = 30 * 24 * time.Hour
 )
 
 var avdPrefix = regexp.MustCompile(`^avd:[A-Za-z0-9._-]{3,64}$`)
+
+func (sc Scope) sessionPrefix() string {
+	if sc.DisposableOnly {
+		return DisposablePrefix
+	}
+	return ScopedPrefix
+}
 
 // ValidSelectors checks a paired token's target set. Exact ids have already
 // been resolved by the manager. A peer's targets are never delegated.
 func (sc Scope) ValidSelectors() bool {
 	n := len(sc.Targets) + len(sc.Prefixes)
+	if sc.DisposableOnly && sc.Perm != PermDevelop {
+		return false
+	}
 	if sc.Target != "" || n == 0 || n > MaxSelectors || permRank(sc.Perm) == 0 {
 		return false
 	}
@@ -84,7 +97,7 @@ func (s *Store) MintScoped(kind, label string, sc Scope, ttl time.Duration) (Cod
 	defer s.mu.Unlock()
 	now := s.now()
 	sc.NotAfter = now.Add(ttl)
-	sc.Share = ScopedPrefix + newID()
+	sc.Share = sc.sessionPrefix() + newID()
 	raw := newCode()
 	c := &Code{ID: newID(), Hash: hashString(raw), Parent: ParentMaster, Label: label, Agent: kind == "agent", Scope: sc.clone(), CreatedAt: now, ExpiresAt: now.Add(min(ttl, CodeTTL))}
 	s.codes[c.Hash] = c
@@ -100,5 +113,5 @@ func (s *Store) scopeLiveLocked(row *Session, now time.Time) bool {
 	if sc.Target != "" {
 		return s.shareHoldsLocked(sc.Share, *sc, now)
 	}
-	return row.Parent == ParentMaster && row.ID == sc.Share && strings.HasPrefix(row.ID, ScopedPrefix) && sc.ValidSelectors()
+	return row.Parent == ParentMaster && row.ID == sc.Share && strings.HasPrefix(row.ID, sc.sessionPrefix()) && sc.ValidSelectors()
 }

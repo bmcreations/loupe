@@ -561,8 +561,9 @@ func (s *Server) handleInput(w http.ResponseWriter, r *http.Request) {
 	// A share drives the screen as a person would, and nothing past it:
 	// no launch, terminate, openURL or reclaim, and so no extensions. Every
 	// /api/sequence step comes through here too.
-	if credOf(r).scope() != nil && !scopedInputActions[req.Action] {
-		s.outsideScope(w, r, credOf(r).scope())
+	if sc := credOf(r).scope(); sc != nil && (!scopedInputActions[req.Action] ||
+		(sc.DisposableOnly && r.URL.Path == "/api/sequence" && !s.scopeMatcher(sc)(r.URL.Query().Get("target")))) {
+		s.outsideScope(w, r, sc)
 		return
 	}
 

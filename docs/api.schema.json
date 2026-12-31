@@ -8695,6 +8695,9 @@
     },
     "httpapi.ScopeInfo": {
       "properties": {
+        "disposableOnly": {
+          "type": "boolean"
+        },
         "noInstall": {
           "type": "boolean"
         },

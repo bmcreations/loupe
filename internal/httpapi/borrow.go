@@ -176,6 +176,11 @@ func (s *Server) handleBorrow(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	sc := credOf(r).scope()
+	if sc != nil && !s.scopedBorrow(r, sc, &q, ret) {
+		s.outsideScope(w, r, sc)
+		return
+	}
 	if s.forwardBorrow(w, r, q, ret) {
 		return
 	}
@@ -184,7 +189,7 @@ func (s *Server) handleBorrow(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.URL.Path == "/api/return" {
-		s.returnBorrow(w, ret, session)
+		s.returnBorrow(w, ret, session, sc)
 		return
 	}
 	if r.Method == "GET" {
@@ -196,6 +201,9 @@ func (s *Server) handleBorrow(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	b := borrowRow{BorrowInfo: BorrowInfo{ID: "bor_" + rand.Text(), State: "queued", Disposable: q.Create != nil, Kept: []string{}, NotRestored: []string{}}, Agent: agent, Session: session, Via: s.claims.self, Request: q}
+	if sc != nil {
+		b.Via = scopedBorrowVia + b.Via
+	}
 	if wait > 0 {
 		b.Deadline = time.Now().Add(wait)
 	}
@@ -230,7 +238,7 @@ func (s *Server) pollBorrows(w http.ResponseWriter, r *http.Request, session str
 		list := []BorrowInfo{}
 		err := s.editBorrows(func(rows *[]borrowRow) bool {
 			for _, b := range *rows {
-				if b.Session == session && (id == "" || id == b.ID) {
+				if b.belongsTo(session, credOf(r).scope()) && (id == "" || id == b.ID) {
 					list = append(list, b.BorrowInfo)
 				}
 			}
@@ -320,7 +328,7 @@ func (s *Server) sweepBorrows() {
 			if !b.Finished.IsZero() || b.Attempts >= 10 || time.Now().Before(b.RetryAt) {
 				continue
 			}
-			if b.State == "creating" && !b.Creating && b.Created == "" && b.Via != s.claims.self {
+			if b.State == "creating" && !b.Creating && b.Created == "" && strings.TrimPrefix(b.Via, scopedBorrowVia) != s.claims.self {
 				continue
 			}
 			if b.State == "ready" && b.live(s) {
@@ -332,7 +340,7 @@ func (s *Server) sweepBorrows() {
 					b.Position = position
 					dirty = true
 				}
-				if b.Via != s.claims.self && (b.Deadline.IsZero() || time.Now().Before(b.Deadline)) {
+				if strings.TrimPrefix(b.Via, scopedBorrowVia) != s.claims.self && (b.Deadline.IsZero() || time.Now().Before(b.Deadline)) {
 					continue
 				}
 			}
@@ -342,7 +350,9 @@ func (s *Server) sweepBorrows() {
 				continue
 			}
 			if b.State == "queued" {
-				if !b.Deadline.IsZero() && time.Now().After(b.Deadline) {
+				if _, ok := s.borrowScope(b); !ok {
+					b.finish("expired", "scopeEnded", "borrow scope ended")
+				} else if !b.Deadline.IsZero() && time.Now().After(b.Deadline) {
 					b.finish("expired", "waitExpired", "borrow wait expired")
 				} else if b.Disposable {
 					if used >= disposableLimit {

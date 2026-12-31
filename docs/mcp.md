@@ -347,7 +347,9 @@ says what a share does and does not guarantee.
 
 Set `LOUPE_TOKEN` to the output of [loupe pair --agent](cli.md#pair-an-agent-or-a-peer).
 The view and control tools are the same as for a share. A `develop` token
-also lists boot, boot status, shutdown, logcat, settings and recording tools.
+also lists boot, boot status, shutdown, logcat, settings, recording tools,
+`borrow` and `return`. With `disposableOnly`, use `borrow` with
+`disposable: true` on the issuing server before choosing a target.
 Install and uninstall appear only without `noInstall`. Launch and terminate
 remain unavailable. Use `targets` to choose a device from the filtered list.
 

@@ -1726,9 +1726,10 @@ func (s *Server) handleClaims(w http.ResponseWriter, r *http.Request) {
 		list := s.claims.list()
 		// A share sees the claim on its own target only.
 		if sc := credOf(r).scope(); sc != nil {
+			matches := s.scopeMatcher(sc)
 			kept := []ClaimInfo{}
 			for _, c := range list {
-				if sc.Matches(c.Target) {
+				if matches(c.Target) {
 					kept = append(kept, c)
 				}
 			}

@@ -68,12 +68,12 @@ func TestScopedPairUsesDedicatedRoute(t *testing.T) {
 		srv := httptest.NewServer(withHealth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch r.URL.Path {
 			case "/api/version":
-				_, _ = w.Write([]byte(`{"capabilities":["scoped-tokens"]}`))
+				_, _ = w.Write([]byte(`{"capabilities":["scoped-tokens","scoped-disposable"]}`))
 			case "/api/pairings/scoped":
 				if err := json.NewDecoder(r.Body).Decode(&minted); err != nil {
 					t.Error(err)
 				}
-				_, _ = w.Write([]byte(`{"code":"test","scope":{"perm":"develop","targets":["dev"]}}`))
+				_, _ = w.Write([]byte(`{"code":"test","scope":{"disposableOnly":true,"perm":"develop","targets":["dev"]}}`))
 			case "/api/pair":
 				var p httpapi.PairRequest
 				if err := json.NewDecoder(r.Body).Decode(&p); err != nil {
@@ -85,10 +85,23 @@ func TestScopedPairUsesDedicatedRoute(t *testing.T) {
 				t.Errorf("unexpected request to %s", r.URL.Path)
 			}
 		})))
-		exit := runPair([]string{"--url", srv.URL, "--token", "test", "--" + kind, "--target", "dev", "--prefix", "sim:", "--perm", "develop", "--no-install", "--ttl", "2h"})
+		exit := runPair([]string{"--url", srv.URL, "--token", "test", "--" + kind, "--target", "dev", "--prefix", "sim:", "--perm", "develop", "--no-install", "--disposable-only", "--ttl", "2h"})
 		srv.Close()
-		if exit != 0 || minted.Kind != kind || minted.Perm != "develop" || !minted.NoInstall || minted.TTLSeconds != 7200 || len(minted.Targets) != 1 || len(minted.Prefixes) != 1 || redeemed != (kind == "agent") {
+		if exit != 0 || minted.Kind != kind || minted.Perm != "develop" || !minted.NoInstall || !minted.DisposableOnly || minted.TTLSeconds != 7200 || len(minted.Targets) != 1 || len(minted.Prefixes) != 1 || redeemed != (kind == "agent") {
 			t.Errorf("%s: exit %d, request %+v, redeemed %t", kind, exit, minted, redeemed)
 		}
+	}
+}
+
+func TestDisposablePairStopsBeforeMintOnScopedOnlyServer(t *testing.T) {
+	srv := httptest.NewServer(withHealth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/version" {
+			t.Errorf("unexpected %s", r.URL.Path)
+		}
+		_, _ = w.Write([]byte(`{"capabilities":["borrow","scoped-tokens"]}`))
+	})))
+	defer srv.Close()
+	if exit := runPair([]string{"--url", srv.URL, "--token", "test", "--agent", "--prefix", "sim:", "--perm", "develop", "--disposable-only"}); exit != 1 {
+		t.Fatal(exit)
 	}
 }

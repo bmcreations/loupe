@@ -148,9 +148,9 @@ func scopedRoute(method, path string) (perm string, ok bool) {
 		return pairing.PermView, get
 	case "/api/input", "/api/sequence", "/api/control/release":
 		return pairing.PermControl, method == http.MethodPost
-	case "/api/devices/boot", "/api/record":
+	case "/api/devices/boot", "/api/record", "/api/borrow":
 		return pairing.PermDevelop, get || method == http.MethodPost
-	case "/api/devices/shutdown":
+	case "/api/devices/shutdown", "/api/return":
 		return pairing.PermDevelop, method == http.MethodPost
 	case "/api/install":
 		return pairing.PermDevelop, method == http.MethodPost || method == http.MethodDelete
@@ -713,7 +713,10 @@ func (s *Server) armLiveShares() {
 			s.armShare(root.ID, root.Scope.NotAfter)
 		}
 	}
-	for _, share := range append(s.claims.sessionsHereWithPrefix(pairing.SharePrefix), s.claims.sessionsHereWithPrefix(pairing.ScopedPrefix)...) {
+	ids := s.claims.sessionsHereWithPrefix(pairing.SharePrefix)
+	ids = append(ids, s.claims.sessionsHereWithPrefix(pairing.ScopedPrefix)...)
+	ids = append(ids, s.claims.sessionsHereWithPrefix(pairing.DisposablePrefix)...)
+	for _, share := range ids {
 		if live[share] {
 			continue
 		}
@@ -753,7 +756,7 @@ func (s *Server) endRevoked(ids []string) {
 	s.shares.cancelWhere(func(sess, share string) bool { return set[sess] || set[share] })
 	s.shares.endWhere(func(c *shareConn) bool { return set[c.session] || set[c.share] }, session.EndedShareEnded)
 	for _, id := range ids {
-		if strings.HasPrefix(id, pairing.SharePrefix) || strings.HasPrefix(id, pairing.ScopedPrefix) {
+		if strings.HasPrefix(id, pairing.SharePrefix) || strings.HasPrefix(id, pairing.ScopedPrefix) || strings.HasPrefix(id, pairing.DisposablePrefix) {
 			s.endShare(id, "revoke")
 		}
 	}
@@ -947,7 +950,7 @@ func (s *Server) serveViewerFor(cred credential, targetID string, sess *session.
 		hc.end(session.EndedShareEnded)
 	}
 	id := cred.session.ID
-	alive := func() bool { return s.pairing != nil && s.pairing.ScopedLive(id) }
+	alive := func() bool { return s.pairing != nil && s.pairing.ScopedLive(id) && s.scopeMatcher(sc)(targetID) }
 	s.serveViewerEnd(targetID, sess, conn, opts, &viewerScope{conn: hc, control: sc.Allows(pairing.PermControl), alive: alive}, cred)
 }
 

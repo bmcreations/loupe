@@ -401,12 +401,18 @@ command for its **Find likely source** button.
 ```sh
 loupe pair --agent --target avd:Pixel_7 --perm develop --no-install --ttl 8h
 loupe pair --peer --prefix avd:Handset_ --perm view --label lab
+loupe pair --agent --prefix sim: --perm develop --disposable-only --no-install
 ```
 
 `--agent` prints a bearer token for `LOUPE_TOKEN`. `--peer` prints a one-use
 code to [add the server to a hub](remote-targets.md#adding-a-server).
 A scoped peer cannot relay Handset sensors. Both commands require the master
 token and stop before minting if the server lacks `scoped-tokens`.
+
+The last example starts with an empty device list. Use the token with
+[`loupe borrow --disposable`](#borrow-a-device) to create a simulator,
+then `loupe return` to delete it. For an AVD use `--prefix avd:`.
+`--disposable-only` requires `develop` and the `scoped-disposable` capability.
 
 Repeat `--target` and `--prefix` to combine devices. Choose `view`,
 `control` or `develop` and give `--ttl` in whole seconds or longer, up to

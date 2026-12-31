@@ -22,6 +22,8 @@ import (
 // /api/input too, but the server refuses those actions for a share, so they
 // are not listed. Every other tool is removed from a scoped server.
 var scopedTools = map[string]string{
+	"borrow":        pairing.PermDevelop,
+	"return":        pairing.PermDevelop,
 	"boot":          pairing.PermDevelop,
 	"boot_status":   pairing.PermDevelop,
 	"shutdown":      pairing.PermDevelop,
@@ -157,6 +159,9 @@ func removeOutOfScope(s *mcp.Server, c *Client, registered []string) {
 // flags, recording, files and installs are outside every share.
 func scopedInstructions(sc *httpapi.ScopeInfo) string {
 	if sc.Target == "" {
+		if sc.DisposableOnly {
+			return fmt.Sprintf("This token expires at %s. Borrow with disposable: true on this server. Only devices this token creates are available. Return them when done. Never launch or terminate apps, open URLs, answer prompts, or save on shutdown.", sc.NotAfter.Local().Format(time.RFC3339))
+		}
 		return fmt.Sprintf("This %s token expires at %s. Use targets to list allowed devices. Only the listed tools are available. Never launch or terminate apps, open URLs, answer prompts, or save on shutdown.", sc.Perm, sc.NotAfter.Local().Format(time.RFC3339))
 	}
 	what := "read its screen (ui, screenshot) and drive it (tap, swipe, type_text, key, button, scroll, sequence)"

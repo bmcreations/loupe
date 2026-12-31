@@ -2723,9 +2723,9 @@ that answers on its port, whoever installed it:
 
 ```json
 {"version": "0.12.0", "protocol": 1, "minProtocol": 1,
- "capabilities": ["apksim", "camfeed", "claims", "ext-pages", "extensions",
+ "capabilities": ["apksim", "borrow", "camfeed", "claims", "ext-pages", "extensions",
                   "launch-inject", "launch-ready", "managed-extensions", "overlays",
-                  "scoped-tokens", "snapshots"],
+                  "scoped-disposable", "scoped-tokens", "snapshots"],
  "distribution": "app"}
 ```
 
@@ -3418,18 +3418,29 @@ to `POST /api/pairings`. Older servers ignore them there.
 - List pending codes with `GET /api/pairings`. Revoke the resulting session
   with `DELETE /api/sessions/{id}`. Each token has one claim identity.
   `GET /api/auth` reports it as `scope.share`, alongside `perm`, `notAfter`,
-  and any `targets`, `prefixes` and `noInstall`.
+  and any `targets`, `prefixes`, `noInstall` and `disposableOnly`.
 - `view` and `control` have the share permissions below, except that
   paired tokens cannot redeem codes. `develop` adds `GET` and `POST`
   `/api/devices/boot`, `POST /api/devices/shutdown` without saving,
   `GET /api/logcat`, `GET` and `PUT /api/settings`, [recordings](recording.md),
   and `POST` and `DELETE /api/install` without `launch=1`. Recording IDs
   and lists are restricted to matching targets.
+- With `scoped-disposable` in the capabilities, `develop` also allows
+  [borrow and return](#borrow-and-return) on the issuing server. A named
+  target must match the scope. A `match` job skips devices outside it.
+  A `create` needs a prefix covering the generated ID, for example
+  `sim:` or `avd:loupe-borrow-`. Scoped requests cannot set `snapshot`
+  or forward a job to another server.
+- To limit a token to its own disposable devices, mint it with
+  `"perm":"develop","prefixes":["sim:"],"disposableOnly":true` for iOS,
+  or use `avd:` for Android. Only `create` is allowed. Poll by job ID until
+  `ready`. Device access ends when return starts or the lease ends.
+  Other tokens' jobs are omitted from the list and answer 404 by ID.
 - `noInstall` blocks both install methods. It also blocks boot, shutdown,
   settings writes and recording starts on APK simulators. Booting a
   `glos:` device launches its APK, so every scope refuses that boot.
   No scope permits preview installs, drops, files, snapshots, extensions,
-  hardware relay, device creation, reset or deletion.
+  hardware relay, direct device creation, reset or deletion.
 
 ### What a share session may call
 

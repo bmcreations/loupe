@@ -38,14 +38,14 @@ func (s *Server) handleScopedPairing(w http.ResponseWriter, r *http.Request) {
 	var req ScopedPairingRequest
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10))
 	dec.DisallowUnknownFields()
-	if dec.Decode(&req) != nil || dec.Decode(new(any)) != io.EOF || req.DisposableOnly ||
+	if dec.Decode(&req) != nil || dec.Decode(new(any)) != io.EOF ||
 		req.TTLSeconds < 0 || req.TTLSeconds > int(pairing.MaxScopeTTL/time.Second) {
 		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: "invalid scoped pairing request or unsupported restriction"})
 		return
 	}
-	sc := pairing.Scope{Targets: req.Targets, Prefixes: req.Prefixes, Perm: req.Perm, NoInstall: req.NoInstall}
+	sc := pairing.Scope{Targets: req.Targets, Prefixes: req.Prefixes, Perm: req.Perm, NoInstall: req.NoInstall, DisposableOnly: req.DisposableOnly}
 	if !sc.ValidSelectors() {
-		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: "use view, control or develop with 1 to 32 local targets or valid prefixes"})
+		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: "use view, control or develop with 1 to 32 local targets or valid prefixes. disposableOnly requires develop"})
 		return
 	}
 	for i, id := range sc.Targets {
@@ -95,7 +95,7 @@ func (s *Server) scopedTarget(ctx context.Context, sc *pairing.Scope, id string)
 	if _, peer := t.(*target.PeerTarget); peer {
 		return "", false
 	}
-	return t.ID(), sc.Matches(t.ID())
+	return t.ID(), s.scopeMatcher(sc)(t.ID())
 }
 
 // A stopped APK simulator can install a build on boot, including when

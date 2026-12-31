@@ -738,6 +738,9 @@ func (s *Server) serveViewerEnd(targetID string, sess *session.Session, conn Con
 				}
 
 			case <-stats.C:
+				if vs != nil && !vs.live() {
+					return
+				}
 				body, rec, err := runStatsTick(targetID, counters, healthTrack, pacer, conn, rttSource, flowStats(flow), local)
 				if err != nil {
 					continue

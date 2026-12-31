@@ -248,6 +248,13 @@ installation and removal. Set `noInstall` to withhold installation and
 removal. Even `develop` cannot call launch or terminate, including launch
 after install. A tap can still open an app or change data on screen.
 
+A `develop` token can [borrow and return](agent-api.md#borrow-and-return)
+devices in its scope. For a test job that needs a fresh device, pair it
+with `disposableOnly` and a platform prefix. It can use only devices it
+creates through borrow, from handover until return or lease expiry. A
+matching name or another token's claim grants no access. The server checks
+the borrow registry and lease on each device request.
+
 A `develop` token can list, download, stop and delete recordings for any
 device in its scope. This includes recordings other sessions made before
 you minted the token.

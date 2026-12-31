@@ -55,9 +55,10 @@ func (s *Server) handleRecord(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		list := RecordListResponse(s.recordings.List())
 		if sc := credOf(r).scope(); sc != nil {
+			matches := s.scopeMatcher(sc)
 			kept := RecordListResponse{}
 			for _, m := range list {
-				if sc.Matches(m.Target) {
+				if matches(m.Target) {
 					kept = append(kept, m)
 				}
 			}
@@ -187,8 +188,9 @@ func (s *Server) handleRecordItem(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if sc := credOf(r).scope(); sc != nil {
+		matches := s.scopeMatcher(sc)
 		m, err := s.recordings.Get(id)
-		if err != nil || !sc.Matches(m.Target) {
+		if err != nil || !matches(m.Target) {
 			s.outsideScope(w, r, sc)
 			return
 		}

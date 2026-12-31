@@ -8,15 +8,17 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/bmcreations/loupe/internal/pairing"
 	"github.com/bmcreations/loupe/internal/target"
 	"github.com/bmcreations/loupe/internal/target/android"
 )
 
-func (s *Server) returnBorrow(w http.ResponseWriter, q ReturnRequest, session string) {
+func (s *Server) returnBorrow(w http.ResponseWriter, q ReturnRequest, session string, sc *pairing.Scope) {
 	var b borrowRow
 	find := func(rows *[]borrowRow) bool {
+		b = borrowRow{}
 		for _, row := range *rows {
-			if row.Session == session && (q.ID != "" && q.ID == row.ID || q.Target != "" && q.Target == row.Target && row.Finished.IsZero()) {
+			if row.belongsTo(session, sc) && (q.ID != "" && q.ID == row.ID || q.Target != "" && q.Target == row.Target && row.Finished.IsZero()) {
 				b = row
 			}
 		}
@@ -39,6 +41,10 @@ func (s *Server) returnBorrow(w http.ResponseWriter, q ReturnRequest, session st
 	defer unlock()
 	if err := s.editBorrows(find); err != nil {
 		writeJSON(w, 500, ErrorResponse{Error: err.Error()})
+		return
+	}
+	if b.ID == "" {
+		writeJSON(w, 404, ErrorResponse{Error: "unknown borrow"})
 		return
 	}
 	if b.Finished.IsZero() {

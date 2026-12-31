@@ -109,11 +109,18 @@ func (b borrowRow) request() *http.Request {
 }
 
 func (s *Server) assignBorrow(b *borrowRow, reserved map[string]bool) bool {
+	sc, ok := s.borrowScope(b)
+	if !ok {
+		return false
+	}
 	ids := []string{b.Target}
 	if b.Target == "" {
 		ids = s.borrowCandidates(b.Request)
 	}
 	for _, id := range ids {
+		if sc != nil && !sc.Matches(id) {
+			continue
+		}
 		if reserved[id] || !localBorrowID(id) || s.claims.isHandsOff(id) || s.lifeInFlight(id) {
 			continue
 		}
@@ -205,6 +212,9 @@ func (s *Server) runBorrow(b *borrowRow, fresh bool) error {
 			b.Outcome = "expired"
 		}
 		return s.cleanupBorrow(b)
+	}
+	if _, ok := s.borrowScope(b); !ok {
+		return s.failBorrow(b, "scopeEnded", "borrow scope ended")
 	}
 	if b.State == "creating" {
 		if s.devs != nil {

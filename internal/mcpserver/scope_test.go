@@ -308,7 +308,7 @@ func TestScopedDevelopTools(t *testing.T) {
 		if c.defaultTarget != "dev" {
 			t.Fatal(c.defaultTarget)
 		}
-		for _, name := range []string{"targets", "screenshot", "tap", "settings", "logcat", "record_start", "boot", "shutdown", "install", "uninstall", "launch", "terminate", "answer_prompt", "open_url", "files", "share"} {
+		for _, name := range []string{"targets", "screenshot", "tap", "settings", "logcat", "record_start", "borrow", "return", "boot", "shutdown", "install", "uninstall", "launch", "terminate", "answer_prompt", "open_url", "files", "share"} {
 			want := true
 			switch name {
 			case "install", "uninstall":

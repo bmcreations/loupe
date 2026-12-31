@@ -706,9 +706,10 @@ func (s *Server) handleTargets(w http.ResponseWriter, r *http.Request) {
 	targets := s.decorateCloud(s.revyl.decorate(s.remote.decorate(s.slot.withCreation(rows(r.Context())))))
 	// A share sees its one target and nothing else.
 	if sc := credOf(r).scope(); sc != nil {
+		matches := s.scopeMatcher(sc)
 		kept := targets[:0:0]
 		for _, t := range targets {
-			if sc.Matches(t.ID) {
+			if matches(t.ID) {
 				kept = append(kept, t)
 			}
 		}

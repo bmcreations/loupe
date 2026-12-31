@@ -183,19 +183,20 @@ func runPair(args []string) int {
 	fs.Var(&prefixes, "prefix", "allowed target prefix (repeatable)")
 	fs.Var(&targets, "target", "a target the paired device should open (repeatable)")
 	var (
-		addr      = fs.String("url", "https://localhost:18456", "the loupe server")
-		token     = fs.String("token", "", "master token (default: LOUPE_TOKEN, then the server's token file)")
-		label     = fs.String("label", "", "a name for the paired device, shown in `loupe sessions`")
-		canPair   = fs.Bool("can-pair", false, "let the paired device mint pairing codes of its own")
-		agent     = fs.Bool("agent", false, "mint a scoped agent token")
-		peer      = fs.Bool("peer", false, "mint a scoped peer pairing code")
-		perm      = fs.String("perm", "", "view, control or develop")
-		ttl       = fs.Duration("ttl", 0, "fixed token lifetime, at most 720h")
-		noInstall = fs.Bool("no-install", false, "deny install and uninstall")
-		bearerF   = fs.Bool("bearer", false, "redeem the code here and print a bearer session token instead")
-		linkF     = fs.Bool("link", false, "also print a link and QR code for the app (not released yet)")
-		hostF     = fs.String("host", "", "the name a phone reaches the server by, for the link (default: the name on its certificate)")
-		pngF      = fs.String("png", "", "also write the link's QR code to this PNG file; implies -link")
+		addr           = fs.String("url", "https://localhost:18456", "the loupe server")
+		token          = fs.String("token", "", "master token (default: LOUPE_TOKEN, then the server's token file)")
+		label          = fs.String("label", "", "a name for the paired device, shown in `loupe sessions`")
+		canPair        = fs.Bool("can-pair", false, "let the paired device mint pairing codes of its own")
+		agent          = fs.Bool("agent", false, "mint a scoped agent token")
+		peer           = fs.Bool("peer", false, "mint a scoped peer pairing code")
+		perm           = fs.String("perm", "", "view, control or develop")
+		ttl            = fs.Duration("ttl", 0, "fixed token lifetime, at most 720h")
+		disposableOnly = fs.Bool("disposable-only", false, "restrict develop to devices this token creates through borrow")
+		noInstall      = fs.Bool("no-install", false, "deny install and uninstall")
+		bearerF        = fs.Bool("bearer", false, "redeem the code here and print a bearer session token instead")
+		linkF          = fs.Bool("link", false, "also print a link and QR code for the app (not released yet)")
+		hostF          = fs.String("host", "", "the name a phone reaches the server by, for the link (default: the name on its certificate)")
+		pngF           = fs.String("png", "", "also write the link's QR code to this PNG file; implies -link")
 	)
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -203,7 +204,7 @@ func runPair(args []string) int {
 	scoped := *agent || *peer
 	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {
-		case "agent", "peer", "perm", "prefix", "ttl", "no-install":
+		case "agent", "peer", "perm", "prefix", "ttl", "no-install", "disposable-only":
 			scoped = true
 		}
 	})
@@ -223,16 +224,20 @@ func runPair(args []string) int {
 			fmt.Fprintln(os.Stderr, "loupe pair: could not confirm scoped-tokens support. Update the server before pairing.")
 			return 1
 		}
+		if *disposableOnly && !slices.Contains(version.Capabilities, "scoped-disposable") {
+			fmt.Fprintln(os.Stderr, "loupe pair: update the server to use --disposable-only")
+			return 1
+		}
 		kind := "agent"
 		if *peer {
 			kind = "peer"
 		}
-		req := httpapi.ScopedPairingRequest{Kind: kind, Targets: targets, Prefixes: prefixes, Label: *label, Perm: *perm, NoInstall: *noInstall, TTLSeconds: int(*ttl / time.Second)}
+		req := httpapi.ScopedPairingRequest{Kind: kind, Targets: targets, Prefixes: prefixes, Label: *label, Perm: *perm, NoInstall: *noInstall, DisposableOnly: *disposableOnly, TTLSeconds: int(*ttl / time.Second)}
 		if err := c.do(http.MethodPost, "/api/pairings/scoped", req, &code); err != nil {
 			fmt.Fprintln(os.Stderr, "loupe pair:", err)
 			return 1
 		}
-		if code.Scope == nil || code.Code == "" {
+		if code.Scope == nil || code.Code == "" || *disposableOnly && !code.Scope.DisposableOnly {
 			fmt.Fprintln(os.Stderr, "loupe pair: missing scoped code")
 			return 1
 		}
@@ -404,6 +409,9 @@ func sessionScope(sc *httpapi.ScopeInfo) string {
 	selectors := slices.Clone(sc.Targets)
 	for _, p := range sc.Prefixes {
 		selectors = append(selectors, p+"*")
+	}
+	if sc.DisposableOnly {
+		selectors = append(selectors, "disposableOnly")
 	}
 	if sc.NoInstall {
 		selectors = append(selectors, "noInstall")

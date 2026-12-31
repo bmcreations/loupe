@@ -32,6 +32,7 @@ func scopedPair(t *testing.T, f *shareFixture, kind, perm, fields string) PairRe
 func TestScopedTokenRoutes(t *testing.T) {
 	f := newShareFixture(t)
 	develop := map[string]bool{
+		"GET /api/borrow": true, "POST /api/borrow": true, "POST /api/return": true,
 		"GET /api/devices/boot": true, "POST /api/devices/boot": true, "POST /api/devices/shutdown": true,
 		"GET /api/logcat": true, "GET /api/settings": true, "PUT /api/settings": true,
 		"POST /api/record": true, "GET /api/record": true, "GET /api/record/": true, "DELETE /api/record/": true, "POST /api/record/": true,
