@@ -1307,8 +1307,10 @@ stays the install's**: the APK is on the device whatever the launch says. The
 exception is a `ready` wait that fails
 ([Waiting for a launched app](#waiting-for-a-launched-app)).
 
-A 200, and a 422 from the package manager, `simctl` or `devicectl`, carry
-`spans`, in milliseconds: `stage` (reading and writing the upload), `unpack`
+Request `timings=1` to see where an install spent time without waiting for
+readiness. A readiness request includes timings automatically. In either
+case, a 200 or an installer refusal (422) includes `spans` in milliseconds.
+The fields are `stage` (reading and writing the upload), `unpack`
 (an iOS archive, or an `.aab`'s APKs), `install`, `gap` (from the install to
 the launch) and `launch`. They are consecutive from the start of the request,
 and the server's log names any over 2 seconds. For a successful wait, add

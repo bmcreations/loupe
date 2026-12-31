@@ -193,6 +193,9 @@ func TestLaunchWithoutReadyIsUnchanged(t *testing.T) {
 		if a.status != http.StatusOK {
 			t.Errorf("%s: status %d: %v", name, a.status, a.raw)
 		}
+		if _, ok := a.raw["spans"]; ok {
+			t.Errorf("%s: answered timings unasked", name)
+		}
 		if _, ok := a.raw["ready"]; ok {
 			t.Errorf("%s: answered ready unasked", name)
 		}

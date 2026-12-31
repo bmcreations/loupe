@@ -2043,6 +2043,16 @@ type installClock struct {
 	began, staged, unpacked, installed time.Time
 }
 
+// Keep the original install response for callers that requested neither
+// readiness nor timings. Slow phases are still logged.
+func (c installClock) responseSpans(r *http.Request, wait *launchWait, id string, launching, done time.Time) *InstallSpans {
+	spans := c.spans(id, launching, done)
+	if wait == nil && r.URL.Query().Get("timings") != "1" {
+		return nil
+	}
+	return spans
+}
+
 // spans closes the clock and logs any slow span. launching and done are the
 // same instant when nothing was launched. Each span is a difference of
 // offsets from began, so rounding does not lose time between them.
@@ -2225,7 +2235,7 @@ func (s *Server) handleInstall(w http.ResponseWriter, r *http.Request) {
 		resp.Output, resp.Code, resp.Reason = refused.Output, refused.Code, refused.Reason
 		resp.Hint = installHint(refused.Code, opts.Downgrade, splits != nil)
 		now := time.Now()
-		resp.Spans = clock.spans(t.ID(), now, now)
+		resp.Spans = clock.responseSpans(r, wait, t.ID(), now, now)
 		writeJSON(w, http.StatusUnprocessableEntity, resp)
 	default:
 		rec["outcome"], rec["err"] = "error", err.Error()
@@ -2451,7 +2461,7 @@ func (s *Server) installIOS(w http.ResponseWriter, r *http.Request, t target.Tar
 		s.trace.Record(rec)
 		resp.Output, resp.Code, resp.Reason = refused.Output, refused.Code, refused.Reason
 		now := time.Now()
-		resp.Spans = clock.spans(t.ID(), now, now)
+		resp.Spans = clock.responseSpans(r, wait, t.ID(), now, now)
 		writeJSON(w, http.StatusUnprocessableEntity, resp)
 	default:
 		rec["outcome"], rec["err"] = "error", err.Error()
@@ -2519,7 +2529,7 @@ func (s *Server) writeInstalled(w http.ResponseWriter, r *http.Request, t target
 			resp.Ready = ready.ok
 		}
 	}
-	resp.Spans = clock.spans(t.ID(), launching, done)
+	resp.Spans = clock.responseSpans(r, wait, t.ID(), launching, done)
 	writeJSON(w, http.StatusOK, resp)
 }
 
@@ -3092,7 +3102,7 @@ func (s *Server) peerInstall(w http.ResponseWriter, r *http.Request, pt *target.
 	s.awake.Touch(agentAwake)
 
 	q := url.Values{"target": {pt.OwnerID()}}
-	for _, key := range []string{"allowTest", "downgrade", "launch", "package"} {
+	for _, key := range []string{"allowTest", "downgrade", "launch", "package", "timings"} {
 		if v := r.URL.Query().Get(key); v != "" {
 			q.Set(key, v)
 		}

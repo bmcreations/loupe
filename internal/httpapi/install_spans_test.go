@@ -51,7 +51,7 @@ func TestInstallReportsSpansAndTracesTheRequest(t *testing.T) {
 	m := NewManager(target.Options{})
 	m.Register(&slowIOSTarget{iosTarget{id: "ios:phone"}})
 	s := &Server{mgr: m, token: "secret", trace: tw}
-	r := httptest.NewRequest(http.MethodPost, "/api/install?target=ios:phone", strings.NewReader(ipa))
+	r := httptest.NewRequest(http.MethodPost, "/api/install?target=ios:phone&timings=1", strings.NewReader(ipa))
 	r.Header.Set("Authorization", "Bearer secret")
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, r)

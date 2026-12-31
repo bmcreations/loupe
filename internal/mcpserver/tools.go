@@ -322,6 +322,7 @@ type applyPresetIn struct {
 
 type installIn struct {
 	Targeted
+	Timings   bool     `json:"timings,omitempty" jsonschema:"include install timings"`
 	Paths     []string `json:"paths" jsonschema:"local APK(s) or .aab (Android); one .app dir, .ipa or .zip (iOS)"`
 	AllowTest bool     `json:"allowTest,omitempty" jsonschema:"allow testOnly APK"`
 	Launch    bool     `json:"launch,omitempty" jsonschema:"launch after install"`
@@ -534,7 +535,7 @@ func addTools(s *mcp.Server, c *Client) {
 
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "install",
-		Description: "Install a local build. Android: APK(s) (base + splits) or one .aab. iOS (sim:/ios:): one .app directory (zipped here), .ipa, or zipped .app. Returns package (the bundle ID on iOS). On Android version downgrade, retry with downgrade (debuggable) or uninstall first. With launch: claims target; takes ready/expect as launch does.",
+		Description: "Install a local build. Returns package (iOS bundle ID). Android downgrade requires a debuggable build or uninstall first. Launch claims the target. Use ready to wait and expect for known text.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in installIn) (*mcp.CallToolResult, any, error) {
 		if len(in.Paths) == 0 {
 			return errResult(fmt.Errorf("paths: at least one APK, .aab, .ipa or .app")), nil, nil
@@ -551,6 +552,9 @@ func addTools(s *mcp.Server, c *Client) {
 			return errResult(err), nil, nil
 		}
 		q := url.Values{"target": {in.Target}}
+		if in.Timings {
+			q.Set("timings", "1")
+		}
 		if in.AllowTest {
 			q.Set("allowTest", "1")
 		}
@@ -600,7 +604,10 @@ func addTools(s *mcp.Server, c *Client) {
 		if err != nil {
 			return errResult(err), nil, nil
 		}
-		return textResult(string(withClientMs(b, ms))), nil, nil
+		if in.Timings || ready != nil {
+			b = withClientMs(b, ms)
+		}
+		return textResult(string(b)), nil, nil
 	})
 
 	mcp.AddTool(s, &mcp.Tool{

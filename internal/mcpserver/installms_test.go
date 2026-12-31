@@ -26,6 +26,10 @@ func TestInstallResultCarriesClientSpans(t *testing.T) {
 			time.Sleep(30 * time.Millisecond)
 			return false
 		case r.URL.Path == "/api/install":
+			if r.URL.Query().Get("timings") != "1" {
+				io.WriteString(w, `{"ok":true}`)
+				return true
+			}
 			time.Sleep(50 * time.Millisecond)
 			io.WriteString(w, answer+"\n")
 			return true
@@ -50,7 +54,11 @@ func TestInstallResultCarriesClientSpans(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	res := call(t, cs, "install", map[string]any{"target": "sim:ABC", "paths": []string{demoApp(t)}, "launch": true})
+	plain := call(t, cs, "install", map[string]any{"target": "sim:ABC", "paths": []string{demoApp(t)}})
+	if plain.IsError || strings.TrimSpace(text(plain)) != `{"ok":true}` {
+		t.Errorf("unexpected default response %s", text(plain))
+	}
+	res := call(t, cs, "install", map[string]any{"target": "sim:ABC", "paths": []string{demoApp(t)}, "launch": true, "timings": true})
 	cs.Close()
 	cancel()
 	<-done
