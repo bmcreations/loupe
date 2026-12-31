@@ -34,7 +34,7 @@ Memory policy:
 Contexts: 2 (stopped = 1)
 CPU Caches:
   Glyph Cache: 60.30 KB (1 entry)
-  Glyph Count: 25 
+  Glyph Count: 25
 Total CPU memory usage:
   61749 bytes, 60.30 KB (0.00 bytes is purgeable)
 GPU Caches:
@@ -105,4 +105,3 @@ View hierarchy:
 Total ViewRootImpl   : 1
 Total attached Views : 11
 Total RenderNode     : 18.37 kB (used) / 54.65 kB (capacity)
-
