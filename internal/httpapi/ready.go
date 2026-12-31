@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -239,6 +240,53 @@ func checkPeerReady(w http.ResponseWriter, ctx context.Context, pt *target.PeerT
 	return true
 }
 
+// checkAnswer holds the ready a peer's owner sent with a success to what a
+// wait that got there says. A nil q asked for no wait and takes anything.
+func (q *ReadyRequest) checkAnswer(got *LaunchReady, kind target.Kind) error {
+	if q == nil {
+		return nil
+	}
+	if got == nil {
+		return errors.New("without ready, so it did not wait")
+	}
+	sig := got.Signals
+	readiness, textOK := "auto", sig.Text == nil && got.ExpectMs == nil
+	if q.Expect != nil {
+		readiness, textOK = "text", sig.Text != nil && *sig.Text && got.ExpectMs != nil
+	}
+	var drawnOK bool
+	if sig.Drawn != nil {
+		drawnOK = *sig.Drawn && got.DrawnOmitted == ""
+	} else {
+		// Android says why it reports no draw.
+		android := kind == target.KindEmulator || kind == target.KindDevice
+		drawnOK = got.DrawnMs == nil && (!android || got.DrawnOmitted != "")
+	}
+	if got.Readiness != readiness || !textOK || !drawnOK || got.Samples < 1 ||
+		!sig.Alive || !sig.Foreground || !sig.Tree || !sig.Settled {
+		return errors.New("with a ready that does not show the launch got there")
+	}
+	return nil
+}
+
+// checkInstalled is checkAnswer on a peer owner's 200 for an install. A launch
+// that failed had nothing to wait for, and carries no ready.
+func (q *ReadyRequest) checkInstalled(body []byte, kind target.Kind) error {
+	var got InstallResponse
+	if err := json.Unmarshal(body, &got); err != nil {
+		return fmt.Errorf("with an invalid install response: %w", err)
+	}
+	switch {
+	case !got.OK || got.Launch == nil:
+		return errors.New("without saying it installed and launched")
+	case got.Launch.OK:
+		return q.checkAnswer(got.Ready, kind)
+	case got.Ready != nil:
+		return errors.New("with a ready for a launch that failed")
+	}
+	return nil
+}
+
 // launchWait is one launch's wait on a target of this server, from before the
 // launch is sent until it is answered.
 type launchWait struct {
@@ -284,7 +332,12 @@ func (w *launchWait) drawn(relaunched bool) (fresh func(context.Context, int) (b
 		}
 		return nil, false, ""
 	}
-	if w.watchErr != nil || w.watch.Fresh == nil {
+	if err := w.watchErr; err != nil {
+		// Nothing says whether the app was running or whether its frames can
+		// be read, so the draw stays required and is never shown.
+		return func(context.Context, int) (bool, error) { return false, err }, true, ""
+	}
+	if w.watch.Fresh == nil {
 		return nil, false, "noFrameSource"
 	}
 	if w.watch.Cold || relaunched {
@@ -388,7 +441,9 @@ func (w *launchWait) run(ctx context.Context, launched time.Time, out launchOutc
 			sample.Drawn = &d
 		}
 
-		pass := sample.Alive && sample.Foreground && sample.Tree &&
+		// A read the context ended proves nothing, the prompt probe least: it
+		// finds no prompt when it is cut off.
+		pass := rctx.Err() == nil && sample.Alive && sample.Foreground && sample.Tree &&
 			(!drawnRequired || drawn) && (sample.Text == nil || *sample.Text)
 		return sampled{pass: pass, key: key}
 	}
@@ -486,7 +541,11 @@ func (w *launchWait) run(ctx context.Context, launched time.Time, out launchOutc
 	case !sawTree:
 		return fail(http.StatusGatewayTimeout, ErrCodeNoTree, "no view tree with a shown node was read "+within, last)
 	case drawnRequired && !drawn:
-		return fail(http.StatusGatewayTimeout, ErrCodeNotDrawn, "the app completed no new frame "+within, last)
+		msg := "the app completed no new frame " + within
+		if w.watchErr != nil {
+			msg = "the frame baseline could not be read before the launch, so no new frame was shown " + within
+		}
+		return fail(http.StatusGatewayTimeout, ErrCodeNotDrawn, msg, last)
 	case w.expect != nil && autoProved && expectAt < 0:
 		return fail(http.StatusGatewayTimeout, ErrCodeExpectMissing, "the app held still, but its tree never held the expected text", last)
 	}

@@ -61,7 +61,10 @@ type ReadyHost interface {
 type DrawnHost interface {
 	ReadyHost
 	// WatchDraw is called just before the launch is sent, to record on the
-	// device's clock what a later frame must be newer than.
+	// device's clock what a later frame must be newer than. An error, a
+	// timeout included, means it could not tell: the launch still has to draw,
+	// no draw can be shown without the baseline, and the wait ends notDrawn at
+	// its deadline.
 	WatchDraw(ctx context.Context, pkg string) (DrawWatch, error)
 }
 
@@ -71,6 +74,9 @@ type DrawWatch struct {
 	Cold bool
 	// Fresh reports whether a window owned by the launched package completed
 	// a frame after WatchDraw. It does not count frames of a process stopped
-	// since. Nil when no frame source can be read on this device.
+	// since. An error from it counts as no new frame. Nil, with a nil error
+	// from WatchDraw, only where this device or this app's renderer is shown to
+	// have no frame source to read: drawn is then omitted as noFrameSource. A
+	// read that failed is WatchDraw's error, never a nil Fresh.
 	Fresh func(ctx context.Context, pid int) (bool, error)
 }

@@ -1054,8 +1054,10 @@ func (s *Server) handleInput(w http.ResponseWriter, r *http.Request) {
 					err = fmt.Errorf("%s answered /api/input without ok", pt.Server())
 				} else if ir.PID < 0 {
 					err = fmt.Errorf("%s answered /api/input with invalid pid %d", pt.Server(), ir.PID)
-				} else if req.Ready != nil && *ir.OK && ir.Ready == nil {
-					err = fmt.Errorf("%s answered /api/input without ready, so it did not wait", pt.Server())
+				} else if req.Ready != nil && !*ir.OK {
+					err = fmt.Errorf("%s answered /api/input with ok false, so it did not wait", pt.Server())
+				} else if cerr := req.Ready.checkAnswer(ir.Ready, pt.Kind()); cerr != nil {
+					err = fmt.Errorf("%s answered /api/input %w", pt.Server(), cerr)
 				} else {
 					peerReady = ir.Ready
 					launchOK = *ir.OK
@@ -3074,14 +3076,27 @@ func (s *Server) peerInstall(w http.ResponseWriter, r *http.Request, pt *target.
 		writeJSON(w, http.StatusBadGateway, ErrorResponse{Error: rerr.Error(), Code: ErrCodeServerDown})
 		return
 	}
-	outcome := "ok"
-	if resp.StatusCode != http.StatusOK {
-		outcome = "error"
+	var unwaited error
+	if ready != nil && resp.StatusCode == http.StatusOK {
+		unwaited = ready.checkInstalled(respBody, pt.Kind())
 	}
-	s.trace.Record(map[string]any{
+	record := map[string]any{
 		"kind": "agent", "target": pt.ID(), "action": "install", "ua": r.UserAgent(),
-		"bytes": body.n, "tookMs": time.Since(began).Milliseconds(), "outcome": outcome,
-	})
+		"bytes": body.n, "tookMs": time.Since(began).Milliseconds(), "outcome": "ok",
+	}
+	if resp.StatusCode != http.StatusOK || unwaited != nil {
+		record["outcome"] = "error"
+	}
+	if unwaited != nil {
+		record["err"] = unwaited.Error()
+	}
+	s.trace.Record(record)
+	if unwaited != nil {
+		writeJSON(w, http.StatusBadGateway, ErrorResponse{Error: fmt.Sprintf(
+			"%s answered /api/install %v: the app may be installed and launched, so read the screen before trying again",
+			pt.Server(), unwaited)})
+		return
+	}
 	ct := resp.Header.Get("Content-Type")
 	if ct == "" {
 		ct = "application/json"

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -435,9 +436,6 @@ func TestDrawnSignal(t *testing.T) {
 		{"no frame source", func(f *readyFake) target.Target {
 			return &drawnFake{readyFake: f, cold: true, noSource: true}
 		}, nil, "noFrameSource"},
-		{"baseline failed", func(f *readyFake) target.Target {
-			return &drawnFake{readyFake: f, watchErr: errors.New("no gfxinfo")}
-		}, nil, "noFrameSource"},
 		{"android without the adapter", func(f *readyFake) target.Target { return f }, nil, "noFrameSource"},
 		{"simulator", func(f *readyFake) target.Target { return simReadyFake{f} }, nil, ""},
 	} {
@@ -601,5 +599,283 @@ func TestAnOlderOwnerIsNotSentReady(t *testing.T) {
 		if a := decodeReady(t, w); a.status != http.StatusNotImplemented || a.failed.Code != ErrCodeReadyUnsupported {
 			t.Errorf("%s: answer = %d: %v", name, a.status, a.raw)
 		}
+	}
+}
+
+// relaunchFake is a drawnFake that stops a running app before it launches it.
+type relaunchFake struct{ *drawnFake }
+
+func (f relaunchFake) CheckLaunchOptions(o target.LaunchOptions) error { return o.Check() }
+
+func (f relaunchFake) LaunchWithOptions(ctx context.Context, pkg, activity string, _ target.LaunchOptions) (*target.LaunchResult, bool, error) {
+	res, err := f.Launch(ctx, pkg, activity)
+	return res, true, err
+}
+
+// A baseline that could not be read says nothing about the app or the device:
+// the app may have started cold, and the next read may have a frame source.
+// The draw stays required and unproven, however still the tree is.
+func TestAFailedFrameBaselineNeverWaivesTheDraw(t *testing.T) {
+	for name, c := range map[string]struct {
+		err  error
+		body string
+	}{
+		"error":      {errors.New("no gfxinfo"), ""},
+		"timeout":    {context.DeadlineExceeded, ""},
+		"relaunched": {errors.New("no gfxinfo"), `,"relaunch":true`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			tg := relaunchFake{&drawnFake{readyFake: newReadyFake(), watchErr: c.err}}
+			a := decodeReady(t, serveOn(newReadyServer(t, tg), http.MethodPost, "/api/input?target=dev1",
+				`{"action":"launch","package":"`+readyPkg+`","ready":{"ms":600}`+c.body+`}`, nil))
+			if a.status != http.StatusGatewayTimeout || a.failed.Code != ErrCodeNotDrawn {
+				t.Fatalf("answer = %d: %v", a.status, a.raw)
+			}
+			sig := a.failed.Signals
+			if sig == nil || !sig.Foreground || !sig.Tree || sig.Drawn == nil || *sig.Drawn {
+				t.Errorf("signals = %+v, want a shown tree in front and drawn false", sig)
+			}
+		})
+	}
+}
+
+// promptCanceler's prompt probe, on sample at, outlives the request.
+type promptCanceler struct {
+	*readyFake
+	at     int
+	cancel context.CancelFunc
+}
+
+func (f *promptCanceler) PromptIn(context.Context, *target.UI) *target.Prompt {
+	if f.sample() == f.at {
+		f.cancel()
+	}
+	return nil
+}
+
+func (f *promptCanceler) FindPrompt(context.Context) (*target.Prompt, error) { return nil, nil }
+
+// A canceled probe did not rule a prompt out, so the sample it decides must
+// not be the one that settles.
+func TestCancelDuringTheDecidingPromptProbeIsNotReady(t *testing.T) {
+	// Which sample settles an app that was ready from the first.
+	settling := launchReady(t, newReadyServer(t, &promptCanceler{readyFake: newReadyFake()}), `{}`)
+	if settling.status != http.StatusOK || settling.ready == nil {
+		t.Fatalf("answer = %d: %v", settling.status, settling.raw)
+	}
+	for name, c := range map[string]struct{ path, body string }{
+		"input":   {"/api/input?target=dev1", `{"action":"launch","package":"` + readyPkg + `","ready":{}}`},
+		"install": {"/api/install?target=dev1&launch=1&ready=1", apk},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			s := newReadyServer(t, &promptCanceler{readyFake: newReadyFake(), at: settling.ready.Samples, cancel: cancel})
+			r := httptest.NewRequest(http.MethodPost, c.path, strings.NewReader(c.body)).WithContext(ctx)
+			r.Header.Set("Authorization", "Bearer secret")
+			w := httptest.NewRecorder()
+			s.Handler().ServeHTTP(w, r)
+			a := decodeReady(t, w)
+			if a.status != http.StatusConflict || a.failed.Code != ErrCodeCanceled || !a.failed.Launched {
+				t.Errorf("answer = %d: %v", a.status, a.raw)
+			}
+		})
+	}
+}
+
+// peerReadyCases are successes an owner might send for a launch with ready,
+// each made from the one a wait that got there sends. A nil edit removes ready.
+var peerReadyCases = []struct {
+	name   string
+	expect bool
+	edit   func(ready map[string]any) any
+}{
+	{"no ready", false, nil},
+	{"null", false, func(map[string]any) any { return nil }},
+	{"empty", false, func(map[string]any) any { return map[string]any{} }},
+	{"not an object", false, func(map[string]any) any { return true }},
+	{"no samples", false, set("samples", 0)},
+	{"another readiness", false, set("readiness", "text")},
+	{"text unasked", false, signal("text", true)},
+	{"auto for expect", true, set("readiness", "auto")},
+	{"text not read", true, signal("text", false)},
+	{"no expectMs", true, set("expectMs", nil)},
+	{"not alive", false, signal("alive", false)},
+	{"not in front", false, signal("foreground", false)},
+	{"no tree", false, signal("tree", false)},
+	{"not settled", false, signal("settled", false)},
+	{"not drawn", false, signal("drawn", false)},
+	{"drawn and omitted", false, signal("drawn", true)},
+	{"neither drawn nor omitted", false, set("drawnOmitted", nil)},
+	{"drawnMs without drawn", false, set("drawnMs", 10)},
+}
+
+// set is an edit that puts v at key, or removes key for a nil v.
+func set(key string, v any) func(map[string]any) any {
+	return func(m map[string]any) any {
+		if v == nil {
+			delete(m, key)
+		} else {
+			m[key] = v
+		}
+		return m
+	}
+}
+
+func signal(key string, v bool) func(map[string]any) any {
+	return func(m map[string]any) any {
+		m["signals"].(map[string]any)[key] = v
+		return m
+	}
+}
+
+// peerAnswer is an owner's 200 for a launch: answer with the ready of a wait
+// that got there, on an Android target with no frame source, after edit.
+func peerAnswer(answer map[string]any, expect bool, edit func(map[string]any) any) []byte {
+	ready := map[string]any{
+		"readiness": "auto", "drawnOmitted": "noFrameSource",
+		"signals": map[string]any{"alive": true, "foreground": true, "tree": true, "settled": true},
+		"samples": 6, "tookMs": 250, "foregroundMs": 0, "settledMs": 250,
+	}
+	if expect {
+		ready["readiness"], ready["expectMs"] = "text", 0
+		ready["signals"].(map[string]any)["text"] = true
+	}
+	if edit != nil {
+		answer["ready"] = edit(ready)
+	}
+	b, _ := json.Marshal(answer)
+	return b
+}
+
+// An owner that says it can wait and then answers success without evidence
+// that it did must not pass for one that did.
+func TestAPeersLaunchSuccessNeedsAValidReady(t *testing.T) {
+	var body []byte
+	owner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/version" {
+			writeJSON(w, http.StatusOK, VersionResponse{Capabilities: []string{capLaunchReady}})
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(body)
+	})
+	var seen []string
+	hub := peerOf(owner, &seen)
+	launch := func(expect bool) (input, sequence *httptest.ResponseRecorder) {
+		ready := `{}`
+		if expect {
+			ready = `{"expect":"Welcome"}`
+		}
+		step := `{"action":"launch","package":"` + readyPkg + `","ready":` + ready + `}`
+		return serveOn(hub, http.MethodPost, "/api/input?target=mb/dev1", step, nil),
+			serveOn(hub, http.MethodPost, "/api/sequence?target=mb/dev1", `{"steps":[`+step+`]}`, nil)
+	}
+	for _, expect := range []bool{false, true} {
+		body = peerAnswer(map[string]any{"ok": true, "pid": 4242}, expect, func(m map[string]any) any { return m })
+		input, sequence := launch(expect)
+		if a := decodeReady(t, input); a.status != http.StatusOK || a.ready == nil {
+			t.Fatalf("a valid ready, expect %v: %d %v", expect, a.status, a.raw)
+		}
+		if sequence.Code != http.StatusOK {
+			t.Fatalf("a valid ready in a sequence, expect %v: %d %s", expect, sequence.Code, sequence.Body)
+		}
+	}
+	for _, c := range peerReadyCases {
+		t.Run(c.name, func(t *testing.T) {
+			body = peerAnswer(map[string]any{"ok": true, "pid": 4242}, c.expect, c.edit)
+			input, sequence := launch(c.expect)
+			if input.Code != http.StatusBadGateway {
+				t.Errorf("input = %d %s", input.Code, input.Body)
+			}
+			if sequence.Code != http.StatusBadGateway {
+				t.Errorf("sequence = %d %s", sequence.Code, sequence.Body)
+			}
+		})
+	}
+	t.Run("not launched", func(t *testing.T) {
+		body = []byte(`{"ok":false}`)
+		input, sequence := launch(false)
+		if input.Code != http.StatusBadGateway || sequence.Code != http.StatusBadGateway {
+			t.Errorf("input = %d %s; sequence = %d %s", input.Code, input.Body, sequence.Code, sequence.Body)
+		}
+	})
+}
+
+// peerInstallHub is a hub with the server owner added as mb.
+func peerInstallHub(t *testing.T, owner http.Handler) *hub {
+	t.Helper()
+	ts := startTLS(t, "", testCert(t), owner)
+	h := newHub(t)
+	if w := h.add(t, "mb", ts.URL, "secret"); w.Code != http.StatusCreated {
+		t.Fatalf("add = %d %s", w.Code, w.Body)
+	}
+	eventually(t, "mb/dev1 listed", func() bool { return find(h.targets(t, ""), "mb/dev1") != nil })
+	return h
+}
+
+func TestAPeerInstallIsWaitedOnByItsOwner(t *testing.T) {
+	h := peerInstallHub(t, newReadyServer(t, newReadyFake()).Handler())
+	for query, readiness := range map[string]string{"&ready=1": "auto", "&expect=Welcome": "text"} {
+		a := decodeReady(t, h.do(http.MethodPost, "/api/install?target=mb/dev1&launch=1"+query, apk))
+		if a.status != http.StatusOK || a.ready == nil || a.ready.Readiness != readiness || !a.ready.Signals.Settled {
+			t.Errorf("%s: answer = %d: %v", query, a.status, a.raw)
+		}
+	}
+}
+
+func TestAPeerInstallSuccessNeedsAValidReady(t *testing.T) {
+	var body []byte
+	real := newReadyServer(t, newReadyFake()).Handler()
+	h := peerInstallHub(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/install" {
+			real.ServeHTTP(w, r)
+			return
+		}
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(body)
+	}))
+	install := func(query string) *httptest.ResponseRecorder {
+		return h.do(http.MethodPost, "/api/install?target=mb/dev1"+query, apk)
+	}
+	answer := func(launched bool) map[string]any {
+		return map[string]any{"target": "dev1", "ok": true, "launch": map[string]any{"ok": launched, "tookMs": 1}}
+	}
+	valid := func(m map[string]any) any { return m }
+
+	for _, c := range peerReadyCases {
+		t.Run(c.name, func(t *testing.T) {
+			body = peerAnswer(answer(true), c.expect, c.edit)
+			query := "&launch=1&ready=1"
+			if c.expect {
+				query += "&expect=Welcome"
+			}
+			if w := install(query); w.Code != http.StatusBadGateway {
+				t.Errorf("answer = %d %s", w.Code, w.Body)
+			}
+		})
+	}
+	for name, b := range map[string][]byte{
+		"not JSON":                   []byte("ok"),
+		"no launch":                  []byte(`{"target":"dev1","ok":true}`),
+		"not installed":              []byte(`{"target":"dev1","ok":false,"launch":{"ok":false}}`),
+		"ready for a failed launch":  peerAnswer(answer(false), false, valid),
+		"ready for an unsent launch": peerAnswer(map[string]any{"target": "dev1", "ok": true}, false, valid),
+	} {
+		body = b
+		if w := install("&launch=1&ready=1"); w.Code != http.StatusBadGateway {
+			t.Errorf("%s: answer = %d %s", name, w.Code, w.Body)
+		}
+	}
+
+	// A launch that failed had nothing to wait for, as on this server.
+	body = peerAnswer(answer(false), false, nil)
+	if a := decodeReady(t, install("&launch=1&ready=1")); a.status != http.StatusOK || a.ready != nil {
+		t.Errorf("failed launch: %d %v", a.status, a.raw)
+	}
+	// Without ready nothing is asked of the answer.
+	if w := install("&launch=1"); w.Code != http.StatusOK {
+		t.Errorf("without ready: %d %s", w.Code, w.Body)
 	}
 }
