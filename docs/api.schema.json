@@ -120,6 +120,15 @@
     "GET /api/avds/profiles": {
       "$ref": "#/$defs/httpapi.AVDProfilesResponse"
     },
+    "GET /api/borrow": {
+      "items": {
+        "$ref": "#/$defs/httpapi.BorrowInfo"
+      },
+      "type": "array"
+    },
+    "GET /api/borrow by id": {
+      "$ref": "#/$defs/httpapi.BorrowInfo"
+    },
     "GET /api/camera/sources": {
       "$ref": "#/$defs/httpapi.CameraSourcesResponse"
     },
@@ -353,6 +362,12 @@
     },
     "POST /api/avds request": {
       "$ref": "#/$defs/httpapi.CreateAVDRequest"
+    },
+    "POST /api/borrow 202": {
+      "$ref": "#/$defs/httpapi.BorrowInfo"
+    },
+    "POST /api/borrow request": {
+      "$ref": "#/$defs/httpapi.BorrowRequest"
     },
     "POST /api/camera 200": {
       "$ref": "#/$defs/httpapi.CameraResponse"
@@ -623,6 +638,12 @@
     },
     "POST /api/remote/extend request": {
       "$ref": "#/$defs/httpapi.ExtendRemoteRequest"
+    },
+    "POST /api/return 200": {
+      "$ref": "#/$defs/httpapi.BorrowInfo"
+    },
+    "POST /api/return request": {
+      "$ref": "#/$defs/httpapi.ReturnRequest"
     },
     "POST /api/revyl 202": {
       "$ref": "#/$defs/httpapi.StartRevylResponse"
@@ -1703,6 +1724,113 @@
       ],
       "type": "object"
     },
+    "httpapi.BorrowInfo": {
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "disposable": {
+          "type": "boolean"
+        },
+        "error": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "kept": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "notRestored": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "position": {
+          "type": "integer"
+        },
+        "slim": {
+          "type": "boolean"
+        },
+        "state": {
+          "type": "string"
+        },
+        "target": {
+          "type": "string"
+        },
+        "warning": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "state",
+        "target",
+        "disposable",
+        "slim",
+        "notRestored",
+        "kept"
+      ],
+      "type": "object"
+    },
+    "httpapi.BorrowRequest": {
+      "properties": {
+        "create": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/httpapi.BorrowSpec"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "link": {
+          "type": "string"
+        },
+        "match": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/httpapi.BorrowSpec"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "server": {
+          "type": "string"
+        },
+        "snapshot": {
+          "type": "string"
+        },
+        "target": {
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "httpapi.BorrowSpec": {
+      "properties": {
+        "device": {
+          "type": "string"
+        },
+        "os": {
+          "type": "string"
+        },
+        "platform": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "platform"
+      ],
+      "type": "object"
+    },
     "httpapi.CameraHelperRequest": {
       "properties": {
         "path": {
@@ -1796,6 +1924,9 @@
       "properties": {
         "agent": {
           "type": "string"
+        },
+        "disposable": {
+          "type": "boolean"
         },
         "idleMs": {
           "type": "integer"
@@ -8236,6 +8367,17 @@
         "key",
         "id"
       ],
+      "type": "object"
+    },
+    "httpapi.ReturnRequest": {
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "target": {
+          "type": "string"
+        }
+      },
       "type": "object"
     },
     "httpapi.RevokeResponse": {

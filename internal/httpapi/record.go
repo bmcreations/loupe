@@ -88,6 +88,7 @@ func (s *Server) handleRecord(w http.ResponseWriter, r *http.Request) {
 	meta, err := s.recordings.Start(sess, id, func(m record.Meta) {
 		release()
 		s.mgr.Release(id)
+		s.recordingOwners.Delete(m.ID)
 		s.traceRecordEnd(m)
 	})
 	if err != nil {
@@ -113,6 +114,12 @@ func (s *Server) handleRecord(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, status, ErrorResponse{Error: err.Error()})
 		return
+	}
+	if session := agentName(r.Header.Get(HeaderSession)); session != "" {
+		s.recordingOwners.Store(meta.ID, session)
+		if m, active := s.recordings.ActiveFor(id); !active || m.ID != meta.ID {
+			s.recordingOwners.Delete(meta.ID)
+		}
 	}
 	rec := map[string]any{"kind": "record", "action": "start", "target": id, "id": meta.ID,
 		"tookMs": time.Since(began).Milliseconds()}

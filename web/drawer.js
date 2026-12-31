@@ -244,7 +244,7 @@ export function agentLine(t) {
     // Agents in line for the claim (POST /api/claims?wait=), so the person
     // can see a long hold is keeping someone out.
     const n = Array.isArray(claim.waiters) ? claim.waiters.length : 0;
-    const line = n ? ` · ${n} waiting` : '';
+    const line = (claim.disposable ? ' · borrowed, deleted on return' : '') + (n ? ` · ${n} waiting` : '');
     return { agent: (driver ? `${who} is driving` : `Claimed by ${who}`) + line, agentTone: driver ? 'driving' : 'claimed', agentLink: link };
   }
   if (driver) return { agent: `${driver} is driving`, agentTone: 'driving', agentLink: '' };

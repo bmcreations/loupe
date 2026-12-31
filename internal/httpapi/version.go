@@ -24,6 +24,7 @@ const APIMinProtocol = 1
 // answer, not this list's.
 var Capabilities = []string{
 	"apksim",
+	"borrow",
 	"camfeed",
 	"claims",
 	"ext-pages",

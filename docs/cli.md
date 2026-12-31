@@ -56,6 +56,7 @@ claim before input, and requests. Routes, parameters and errors are in
 | `ls` | `list_files` | target [path], `-package` and `-limit` optional |
 | `drop` | `drop` | target x y path |
 | `push` | `push` | target package payload |
+| `borrow`, `return` | `borrow`, `return` | optional target for borrow, target or borrow id for return |
 | `boot`, `claim`, `release` | `boot`, `claim`, `release` | target |
 | `boot-status` | `boot_status` | target |
 | `view` | `view` | |
@@ -512,6 +513,23 @@ prints `revoked <ids>`.
 | `-session` | `LOUPE_SESSION` | none |
 
 The certificate is not checked on a loopback host, as with `loupe mcp`.
+
+## Borrow a local device
+
+```sh
+export LOUPE_SESSION=build-42
+T=$(loupe borrow --platform ios --os 27.1 --device "iPhone 17 Pro" --wait 10m) || exit 1
+trap 'loupe return "$T"' EXIT
+loupe ui "$T"
+```
+
+`borrow` waits for the boot and prints the target id. Add `--json` for
+the full response. Pass an existing id as the argument to borrow that
+device, or add `--disposable` to the platform, OS and device options to
+create one that Loupe deletes on return or expiry. `--snapshot name`
+replaces its current state. Both commands require `LOUPE_SESSION` or
+`-session`. `return` also accepts a borrow id. See
+[Borrow and return](agent-api.md#borrow-and-return).
 
 ## Claims last between commands
 

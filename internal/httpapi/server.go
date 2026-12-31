@@ -37,8 +37,10 @@ import (
 
 // Server wires the manager to HTTP routes and serves the browser client.
 type Server struct {
-	mgr      *Manager
-	hardware hardwareLeases
+	borrowWork      sync.WaitGroup
+	recordingOwners sync.Map
+	mgr             *Manager
+	hardware        hardwareLeases
 	// inputs remembers when each target last took input, for the settle
 	// gate before a match tap (settle.go).
 	inputs lastInputs
@@ -457,6 +459,8 @@ var routes = []route{
 	{"/api/snapshots/", []string{http.MethodPost, http.MethodDelete}, (*Server).handleSnapshotItem, ""},
 	{"/api/devices", []string{http.MethodPost, http.MethodDelete}, (*Server).handleDevices, ""},
 	{"/api/devices/handsoff", []string{http.MethodPost}, (*Server).handleHandsOff, ""},
+	{"/api/borrow", []string{http.MethodGet, http.MethodPost}, (*Server).handleBorrow, ""},
+	{"/api/return", []string{http.MethodPost}, (*Server).handleBorrow, ""},
 	{"/api/claims", []string{http.MethodGet, http.MethodPost, http.MethodDelete}, (*Server).handleClaims, ""},
 	{"/api/arbitrate", []string{http.MethodPost}, (*Server).handleArbitrate, ""},
 	{"/api/follow", []string{http.MethodGet}, (*Server).handleFollow, ""},
@@ -519,6 +523,9 @@ func (s *Server) Handler() http.Handler {
 					writeJSON(w, http.StatusMethodNotAllowed, ErrorResponse{Error: "method not allowed"})
 				}
 				return
+			}
+			if session := agentName(req.Header.Get(HeaderSession)); session != "" && s.claims != nil {
+				s.claims.renewBorrows(session)
 			}
 			s.traceRequest(r.path, w, req, func(w http.ResponseWriter) { r.handler(s, w, req) })
 		})

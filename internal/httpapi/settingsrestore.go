@@ -125,7 +125,12 @@ func (s *Server) claimHolderKey(id string) (string, bool) {
 // restoreSettings writes back each of e's rows the device still shows at the
 // value the claim last set. A row changed since, by a person in the viewer
 // or the Simulator's own Settings, is left as it is.
-func (s *Server) restoreSettings(id string, e *settingsEntry) {
+func (s *Server) restoreSettings(id string, e *settingsEntry) []string {
+	var missing []string
+	for id := range e.rows {
+		missing = append(missing, id)
+	}
+	slices.Sort(missing)
 	rec := map[string]any{"action": "settingsRestore", "target": id, "holder": e.holder}
 	defer func() { s.trace.Record(rec) }()
 	// Not Target: id's ledger lock is held, and a sim: id that is gone would
@@ -134,14 +139,14 @@ func (s *Server) restoreSettings(id string, e *settingsEntry) {
 	ds, ok := t.(target.DeviceSettings)
 	if !listed || !ok {
 		rec["err"] = "the target is gone"
-		return
+		return missing
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), settingsRestoreTimeout)
 	defer cancel()
 	cur, err := ds.Settings(ctx)
 	if err != nil {
 		rec["err"] = err.Error()
-		return
+		return missing
 	}
 	changes := map[string]any{}
 	var restored, changedSince []string
@@ -149,6 +154,9 @@ func (s *Server) restoreSettings(id string, e *settingsEntry) {
 		r := e.rows[row.ID]
 		if r == nil {
 			continue
+		}
+		if row.Supported {
+			missing = slices.DeleteFunc(missing, func(id string) bool { return id == row.ID })
 		}
 		if row.Supported && reflect.DeepEqual(row.Value, r.last) {
 			changes[row.ID] = r.before
@@ -161,12 +169,14 @@ func (s *Server) restoreSettings(id string, e *settingsEntry) {
 		rec["changedSince"] = changedSince
 	}
 	if len(changes) == 0 {
-		return
+		return missing
 	}
 	rec["restored"] = restored
 	if failed, notRestored, err := ds.ApplySettings(ctx, changes); err != nil {
 		rec["err"], rec["failed"], rec["notRestored"] = err.Error(), failed, notRestored
+		missing = append(missing, restored...)
 	}
+	return missing
 }
 
 // claimSettings starts a settings change on a target with claim-scoped

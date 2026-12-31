@@ -86,11 +86,12 @@ const claimSaveEvery = time.Minute
 // it. Agent and Session are what the holder sent; Link, when present, is an
 // https URL the holder says leads back to it.
 type ClaimInfo struct {
-	Target  string    `json:"target"`
-	Agent   string    `json:"agent,omitempty"`
-	Session string    `json:"session,omitempty"`
-	Link    string    `json:"link,omitempty"`
-	Since   time.Time `json:"since"`
+	Disposable bool      `json:"disposable,omitempty"`
+	Target     string    `json:"target"`
+	Agent      string    `json:"agent,omitempty"`
+	Session    string    `json:"session,omitempty"`
+	Link       string    `json:"link,omitempty"`
+	Since      time.Time `json:"since"`
 	// IdleMs is how long since the holder's last call; the claim lapses at
 	// claimLease.
 	IdleMs int64 `json:"idleMs"`
@@ -157,6 +158,7 @@ const claimWaitGrace = 10 * time.Second
 var claimWaitTick = time.Second
 
 type claim struct {
+	borrowed, disposable bool
 	agent, session, link string
 	since, seen          time.Time
 	// saved is the seen last written to or read from the file.
@@ -530,6 +532,7 @@ func (b *claimBook) fold(f *claimFile, d claimData) {
 		} else if c.agent != sc.Agent {
 			b.follow.notify()
 		}
+		c.borrowed, c.disposable = sc.Borrowed, sc.Disposable
 		c.agent, c.link, c.saved, c.holdUntil, c.via = sc.Agent, sc.Link, sc.Seen, sc.HoldUntil, sc.Via
 		if sc.Seen.After(c.seen) {
 			// The holder renewed it through another server.
@@ -750,7 +753,7 @@ func (b *claimBook) write() {
 		for id, c := range b.claims {
 			if b.fileFor(id) == f {
 				d.Claims = append(d.Claims, savedClaim{
-					Target: id, Agent: c.agent, Session: c.session, Link: c.link,
+					Target: id, Agent: c.agent, Session: c.session, Link: c.link, Borrowed: c.borrowed, Disposable: c.disposable,
 					Since: c.since, Seen: c.seen, HoldUntil: c.holdUntil, Via: c.via,
 				})
 			}
@@ -894,7 +897,8 @@ func (b *claimBook) info(id string, c *claim) *ClaimInfo {
 		idle, expires = 0, now.Add(claimLease)
 	}
 	return &ClaimInfo{
-		Target: id, Agent: c.agent, Session: c.session, Link: c.link,
+		Disposable: c.disposable,
+		Target:     id, Agent: c.agent, Session: c.session, Link: c.link,
 		Since: c.since, IdleMs: idle.Milliseconds(), LeaseExpiresAt: expires,
 		Waiters: b.waiters(id),
 	}
@@ -920,6 +924,10 @@ func (b *claimBook) trace(rec map[string]any) {
 // server stops the target (reserveStop) it fails with errTargetStopping,
 // granting nothing; the holder's renewal still passes.
 func (b *claimBook) take(id, agent, session, link string) (got, holder *ClaimInfo, err error) {
+	return b.takeAvailable(id, agent, session, link, false)
+}
+
+func (b *claimBook) takeAvailable(id, agent, session, link string, freeOnly bool) (got, holder *ClaimInfo, err error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.barred[session] {
@@ -935,6 +943,9 @@ func (b *claimBook) take(id, agent, session, link string) (got, holder *ClaimInf
 		// be stopped.
 		if b.stoppingNow(id) && (c == nil || c.key() != key) {
 			stopping = true
+			return false
+		}
+		if freeOnly && (c != nil || b.handsOff[id]) {
 			return false
 		}
 		if c != nil {
@@ -981,6 +992,10 @@ func (b *claimBook) take(id, agent, session, link string) (got, holder *ClaimInf
 // with the claim. It fails with errClaimLockBusy, ending nothing, as take
 // does.
 func (b *claimBook) release(id, agent, session string, force bool) (holder *ClaimInfo, gone string, released bool, err error) {
+	return b.releaseSince(id, agent, session, force, time.Time{})
+}
+
+func (b *claimBook) releaseSince(id, agent, session string, force bool, since time.Time) (holder *ClaimInfo, gone string, released bool, err error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	err = b.update(claimLockWait, func() bool {
@@ -988,7 +1003,7 @@ func (b *claimBook) release(id, agent, session string, force bool) (holder *Clai
 		if c == nil {
 			return false
 		}
-		if !force && c.key() != callerKey(agent, session) {
+		if !force && (c.key() != callerKey(agent, session) || !since.IsZero() && !c.since.Equal(since)) {
 			holder = b.info(id, c)
 			return false
 		}

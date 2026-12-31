@@ -674,3 +674,32 @@ func TestAVersionDowngradeRefusalReachesTheAgentWithItsHint(t *testing.T) {
 		}
 	}
 }
+
+func TestBorrowPollsAndReturnsByID(t *testing.T) {
+	f := &fakeLoupe{handle: func(w http.ResponseWriter, r *http.Request) bool {
+		switch r.URL.Path {
+		case "/api/borrow":
+			if r.Method == "POST" {
+				io.WriteString(w, `{"id":"bor_test","state":"queued"}`)
+			} else {
+				io.WriteString(w, `{"id":"bor_test","state":"ready","target":"sim:test"}`)
+			}
+		case "/api/return":
+			io.WriteString(w, `{"state":"returned","target":"sim:test"}`)
+		default:
+			return false
+		}
+		return true
+	}}
+	cs, stop := connect(t, f)
+	defer stop()
+	if res := call(t, cs, "borrow", map[string]any{"target": "sim:test"}); res.IsError || !strings.Contains(text(res), "sim:test") {
+		t.Fatal(res)
+	}
+	if res := call(t, cs, "return", map[string]any{"id": "bor_test"}); res.IsError {
+		t.Fatal(res)
+	}
+	if got := strings.Join(f.requests(), " "); got != "POST /api/borrow GET /api/borrow?id=bor_test&wait=25s POST /api/return" {
+		t.Fatal(got)
+	}
+}

@@ -1074,6 +1074,7 @@ func main() {
 		extMgr.Start(ctx)
 	}
 
+	go api.RunBorrows(ctx)
 	go func() {
 		banner{
 			addr:         *addr,

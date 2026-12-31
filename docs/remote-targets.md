@@ -206,6 +206,12 @@ recordings and pacing work unchanged.
   reconnects as it does after any target's session fails. The hub does not
   reconnect underneath a live session.
 
+### Borrowing
+
+[Borrow and return](agent-api.md#borrow-and-return) runs on the local
+server. Matching never falls back to a peer. A peer target or a nonempty
+`server` cannot start a local borrow.
+
 ### Claims
 
 Claims are held by the owner. The hub forwards `/api/claims` for a peer

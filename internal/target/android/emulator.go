@@ -764,3 +764,6 @@ func probePort(ctx context.Context, port int) portState {
 		return portUnsure
 	}
 }
+
+// SlimEnabled reports the current boot policy without changing it.
+func (e *Emulator) SlimEnabled() bool { return e.cfg.Slim != nil && e.cfg.Slim() }

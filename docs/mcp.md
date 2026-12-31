@@ -72,7 +72,7 @@ come through, and so does a `glos:` row's `limitations`; see [agent-api.md](agen
 `preview_start`, `preview`, `preview_status`,
 `shutdown`, `clipboard`, `settings`, `presets`, `add_media`, `camera_sources`,
 `record_start`, `record_stop`, `record_save`, `recordings`, `record_frames`, `record_delete`,
-`claim`, `release`, `view`, `flags`, `flag`, `submit_feedback`, `list_extensions` and `call_extension`, plus
+`borrow`, `return`, `claim`, `release`, `view`, `flags`, `flag`, `submit_feedback`, `list_extensions` and `call_extension`, plus
 `edit_source` with `-edit` (MCP only; see [Editing source](#editing-source)) and `share` with `-share`
 (see [Scoped tokens and the share tool](#scoped-tokens-and-the-share-tool)). `logcat` takes `tag` and
 `text` as `/api/logcat` does
@@ -436,6 +436,17 @@ why. One call can change several places in a file and several files.
 Claude Code defers MCP tools behind its tool search; With `-edit`, `edit_source`
 and `ui` are marked `anthropic/alwaysLoad`, so they load with the session and
 an agent acting on a flag needs no search to edit, then read `ui` to check.
+
+## Borrow and return
+
+`borrow` waits for a local simulator or AVD to be ready. Pass `target`
+or match by `platform` with optional `os` and `device`. Set `wait` to
+queue for a busy device. With `disposable: true`, supply all three
+platform fields to create a device that will be deleted on return or
+claim expiry. A named `snapshot` replaces the device state.
+
+Call `return` with the resulting `id` or `target`. Driving tools still
+auto-claim as usual. See [Borrow and return](agent-api.md#borrow-and-return).
 
 ## Claims and refusals
 
