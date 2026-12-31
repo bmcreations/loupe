@@ -596,7 +596,7 @@ func addTools(s *mcp.Server, c *Client) {
 			err = checkInstallReady(b, ready.Expect != nil)
 		}
 		ms.Total = time.Since(began).Milliseconds()
-		c.logInstall(in.Target, ms, b)
+		c.logInstall(in.Target, ms, b, err)
 		if err != nil {
 			return errResult(err), nil, nil
 		}

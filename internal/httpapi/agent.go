@@ -2512,6 +2512,7 @@ func (s *Server) writeInstalled(w http.ResponseWriter, r *http.Request, t target
 		if ready != nil {
 			done = launching.Add(time.Duration(launch.TookMs) * time.Millisecond)
 			if ready.ok == nil {
+				clock.spans(t.ID(), launching, done)
 				ready.writeFailed(w, launch)
 				return
 			}

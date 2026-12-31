@@ -3,6 +3,7 @@ package mcpserver
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 
 	"github.com/bmcreations/loupe/internal/httpapi"
@@ -42,10 +43,14 @@ func withClientMs(b json.RawMessage, ms installClientMs) json.RawMessage {
 }
 
 // logInstall writes an install call's spans to the log, the server's beside
-// this process's, and names the slow ones. b is nil when the call failed.
-func (c *Client) logInstall(target string, ms installClientMs, b json.RawMessage) {
+// this process's, and names the slow ones. Only extract timing fields from errors.
+func (c *Client) logInstall(target string, ms installClientMs, b json.RawMessage, err error) {
 	if c.Log == nil {
 		return
+	}
+	var apiErr *APIError
+	if errors.As(err, &apiErr) {
+		b = json.RawMessage(apiErr.Raw)
 	}
 	var answer struct {
 		Spans *httpapi.InstallSpans `json:"spans,omitempty"`

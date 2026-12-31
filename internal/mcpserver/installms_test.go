@@ -80,7 +80,7 @@ func TestInstallResultCarriesClientSpans(t *testing.T) {
 func TestLogInstallNamesSlowSpans(t *testing.T) {
 	var logged bytes.Buffer
 	c := &Client{Log: log.New(&logged, "", 0)}
-	c.logInstall("sim:x", installClientMs{Zip: 2001, Claim: 2000, Request: 12, Total: 4013}, nil)
+	c.logInstall("sim:x", installClientMs{Zip: 2001, Claim: 2000, Request: 12, Total: 4013}, nil, nil)
 	if s := logged.String(); !strings.Contains(s, "install sim:x: zip took 2001 ms") || strings.Contains(s, "claim took") || strings.Contains(s, "request took") {
 		t.Errorf("log %q", s)
 	}
@@ -96,5 +96,14 @@ func TestWithClientMsLeavesAnAnswerThatIsNotAnObject(t *testing.T) {
 		if got := string(withClientMs(json.RawMessage(in), ms)); got != want {
 			t.Errorf("withClientMs(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+func TestRefusedInstallLogsOnlyTimingFields(t *testing.T) {
+	var logged bytes.Buffer
+	c := &Client{Log: log.New(&logged, "", 0)}
+	c.logInstall("sim:x", installClientMs{}, nil, &APIError{Status: 422, Raw: `{"error":"sensitive","spans":{"install":3050}}`})
+	if s := logged.String(); !strings.Contains(s, `"install":3050`) || strings.Contains(s, "sensitive") {
+		t.Fatalf("log %q", s)
 	}
 }

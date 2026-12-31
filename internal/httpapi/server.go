@@ -546,9 +546,6 @@ func (s *Server) traceRequest(path string, w http.ResponseWriter, r *http.Reques
 		"start": began.Format(time.RFC3339Nano), "tookMs": time.Since(began).Milliseconds(),
 		"status": cmp.Or(rec.status, http.StatusOK),
 	}
-	if target := r.URL.Query().Get("target"); target != "" {
-		line["target"] = target
-	}
 	s.trace.Record(line)
 }
 

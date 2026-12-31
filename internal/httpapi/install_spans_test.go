@@ -78,7 +78,7 @@ func TestInstallReportsSpansAndTracesTheRequest(t *testing.T) {
 		if rec["kind"] != "request" {
 			continue
 		}
-		if rec["path"] != "/api/install" || rec["method"] != "POST" || rec["status"] != float64(200) || rec["target"] != "ios:phone" {
+		if rec["path"] != "/api/install" || rec["method"] != "POST" || rec["status"] != float64(200) || rec["target"] != nil {
 			t.Errorf("request record = %v", rec)
 		}
 		if took, _ := rec["tookMs"].(float64); int64(took) < resp.TookMs {
