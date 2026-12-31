@@ -140,8 +140,8 @@ instead. [security.md](docs/security.md) covers what is protected and what isn't
   running as a service
 - [CLI](docs/cli.md), [MCP](docs/mcp.md) and [HTTP API](docs/agent-api.md)
 - [Waiting for a launched app](docs/agent-api.md#waiting-for-a-launched-app):
-  the `ready` option on launch and install, which no target in this build
-  answers yet
+  the `ready` option on launch and install, and
+  [what it means on each platform](docs/agent-api.md#waiting-for-a-launched-app)
 - [Android](docs/targets.md) and [iOS](docs/ios.md) devices
 - [Flags and settings](docs/running.md)
 - [Everything else](docs/README.md)

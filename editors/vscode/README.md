@@ -10,10 +10,13 @@ You need VS Code 1.90 or later. A
 [Loupe release](https://github.com/bmcreations/loupe/releases) that includes the
 extension attaches `loupe-vscode-<version>.vsix` and
 `loupe-vscode-<version>.vsix.sha256`. Download both, then in that folder check
-the file and install it. Set `version` to the number in the file name:
+the file and install it. The commands use 0.18.0; set `version` to the number
+in your file names. This installs the extension only:
+[likely source](#likely-source) also needs a Loupe server and command newer than
+v0.18.0.
 
 ```sh
-version=<version>
+version=0.18.0
 shasum -a 256 -c "loupe-vscode-$version.vsix.sha256" &&
   code --install-extension "loupe-vscode-$version.vsix"
 ```
@@ -85,9 +88,10 @@ workspace too.
 
 **Find likely source** appears on a node that has no **source** row and has an
 identifier, text or description to search for. It finds things such as a SwiftUI
-`accessibilityIdentifier`, `Text("…")` or an Android string resource. A text
-field is searched by its identifier only, so what was typed stays out. Without
-an identifier it has no button.
+`accessibilityIdentifier`, `Text("…")` or an Android string resource. A password
+node, a text input Loupe recognizes, and any node inside either send identifiers
+only, so what was typed stays out. Such a node has no button unless it has an
+identifier of its own.
 
 The button needs all of these:
 
@@ -115,11 +119,13 @@ incomplete.
   pairing code, not the token.
 - **Find likely source** sends the node's identifier, text, description and
   parent identifier to the local `loupe` command, which searches on this
-  machine. Password fields and the text inputs Loupe recognizes send
-  identifiers only.
-- **Copy flag for agent** puts the flag's note, its UI nodes (including their
-  text) and a screenshot link on your clipboard. Read it before you paste it
-  into a chat.
+  machine. Password nodes, the text inputs Loupe recognizes and the nodes inside
+  them send identifiers only.
+- **Copy flag for agent** is separate, and those limits don't apply to it. It
+  puts the flag's note, its UI nodes (including their text and descriptions) and
+  a screenshot link on your clipboard. These may hold sensitive text from the
+  screen, so don't assume any of it is masked. Read it before you paste it into
+  a chat.
 
 [Security: the VS Code extension](https://github.com/bmcreations/loupe/blob/main/docs/security.md#the-vs-code-extension)
 has the details.

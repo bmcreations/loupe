@@ -291,14 +291,16 @@ The view and its host talk over `postMessage`. One message carries words from
 the device's screen. A host whose hello says `likelySource` gets a **Find
 likely source** button in the inspector, and pressing it sends the node's
 identifier, text, description and nearest ancestor's identifier to the host.
-Nothing is sent before the press. A node's value is never sent. A password node
-and a node that takes typing send no text or description, only identifiers: an
+Nothing is sent before the press. A node's value is never sent. A password node,
+a node that takes typing and every node inside either send no text or
+description, only identifiers. A node takes typing if it is an
 `EditText`, `AutoCompleteTextView`, `SearchAutoComplete`, `TextField`,
 `TextArea`, `SearchField` or `ComboBox`, and on iOS a `TextView`. Text is also
 left out of a node whose text is its value. An input that reports some other
-class, with no password flag or matching value, sends its text. A field over
-512 characters or holding a control character is dropped, and a node with no
-identifier, text or description left has no button. The VS Code extension gives
+class, with no password flag or matching value, sends its text, and so can the
+nodes inside it. A field over 512 characters or holding a control character is
+dropped. A node with no identifier of its own, text or description left has no
+button. The VS Code extension gives
 the four to `loupe likely-source` on stdin and does not log them.
 
 Codes waiting to be redeemed are saved in `sessions.json` under `embedCodes`,
@@ -321,10 +323,12 @@ Loupe does is sent the token.
 
 A likely-source search runs `loupe likely-source` on this machine in each local
 workspace folder, which needs no server and no token. **Loupe: Copy flag for
-agent** puts a flag's note, region, UI nodes (class, identifier, text,
-description and bounds) and screenshot link on the clipboard. That text comes
-from the device's screen, so read it before you paste it somewhere else. The
-screenshot link needs Loupe authentication.
+agent** is separate: the limits above on what a likely-source search is sent
+don't apply to it. It puts a flag's note, region, UI nodes (class, identifier,
+text, description and bounds) and screenshot link on the clipboard. The node
+text and descriptions come from the device's screen and may be sensitive, so
+don't assume any of it is masked, and read it before you paste it somewhere
+else. The screenshot link needs Loupe authentication.
 
 ### Pairing from the shell
 
