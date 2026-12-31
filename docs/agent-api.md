@@ -623,7 +623,7 @@ the launch's own answer.
 | 409 | `canceled` | The request was canceled during the wait. | Read the screen. |
 | 504 | `notForeground` | The app was not in front in the last sample. `front` names what was, where the platform says. | Read the screen: a browser, a dialog or the home screen may be there. |
 | 504 | `noTree` | No sample read a tree with a shown node. | Take a screenshot. Raise `ms` if the target reads trees slowly. |
-| 504 | `notDrawn` | An Android app that had to draw completed no frame that could be seen. | Take a screenshot (see [What each target proves](#what-each-target-proves)). |
+| 504 | `notDrawn` | Loupe could not confirm a new Android frame. This also covers a failed baseline read before launch. | Take a screenshot (see [What each target proves](#what-each-target-proves)). |
 | 504 | `expectMissing` | The app held still and its tree never held the text. | Read the tree and check the string and its case. |
 | 504 | `unsettled` | Anything else: the signals did not hold together over one unchanging tree for 250 ms. | Read the screen; raise `ms` if it was still loading. |
 
@@ -634,6 +634,12 @@ These are answered before anything waits:
 | 400 | `expectInvalid` | `expect` is empty or over 256 bytes. |
 | 400 | | `ms` or `readyMs` is out of range, `ready` is on an action other than `launch`, the install's `ready` is not `1` or `0`, or it has no `launch=1`. |
 | 501 | `readyUnsupported` | The target cannot wait, or the peer that owns it is too old. Nothing was installed or launched. |
+
+For a peer target, the hub checks the owner's `launch-ready` capability before
+forwarding the request. If the owner then reports success with missing or
+inconsistent readiness evidence, the hub returns 502. The launch may have
+run. Inspect the device before repeating the request, especially after a
+sequence whose later steps may already have run.
 
 A launch that fails, or that a hold or a claim refuses, answers as it does
 without `ready`, and nothing is waited for. The trace record of the launch
@@ -663,9 +669,11 @@ own view renderer, so an app that draws outside it (a `SurfaceView` or a
 `NativeActivity`, as games and some frameworks use) may draw and still answer
 `notDrawn`.
 
-On a phone, each sample is slow enough to matter: one tree read and process
-list took 1.2 to 2.3 s on the one iPhone measured. A success needs at least
-two samples, so keep the default deadline or a longer one.
+On a USB iPhone each sample reads the process list twice and the
+accessibility tree once. Loupe matches the tree's root process to an
+installed app by executable path. If the match is missing or ambiguous,
+the sample cannot establish which app is in front. Allow time for at least
+two samples.
 
 ##### Older servers and peers
 
