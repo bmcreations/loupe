@@ -23,6 +23,7 @@ import (
 // step, matched node and even an unrecognised code may include a secret.
 type FlowFailure struct {
 	Step, Line int
+	Batch      bool // The server did not identify a failed step.
 	Code       string
 	Exit       int
 	retry      bool
@@ -196,6 +197,11 @@ func (c *Client) flowSequence(ctx context.Context, id string, steps []flow.Step,
 	failure := func(i int, code string) *FlowFailure {
 		return &FlowFailure{Step: number + i, Line: steps[i].Line, Code: code, Exit: 3}
 	}
+	batchFailure := func(code string) *FlowFailure {
+		f := failure(0, code)
+		f.Batch = true
+		return f
+	}
 	for i, input := range inputs {
 		if input["ready"] != nil {
 			if err := c.needLaunchReady(ctx); err != nil {
@@ -206,18 +212,22 @@ func (c *Client) flowSequence(ctx context.Context, id string, steps []flow.Step,
 	}
 	data, err := json.Marshal(map[string]any{"steps": inputs})
 	if err != nil {
-		return failure(0, "invalidSequence")
+		return batchFailure("invalidSequence")
 	}
 	status, _, raw, err := c.send(ctx, c.noFollow, http.MethodPost, "/api/sequence", url.Values{"target": {id}}, "application/json", bytes.NewReader(data), 0)
 	if err != nil {
-		return failure(0, flowError(err))
+		return batchFailure(flowError(err))
 	}
 	var seq httpapi.SequenceResponse
 	if json.Unmarshal(raw, &seq) != nil || len(seq.Steps) > len(steps) {
-		return failure(0, "invalidSequence")
+		return batchFailure("invalidSequence")
 	}
 	if len(seq.Steps) == 0 {
-		return failure(0, flowCode(seq.Code, status))
+		f := batchFailure(flowCode(seq.Code, status))
+		if status == http.StatusBadRequest {
+			f.Exit = 1
+		}
+		return f
 	}
 	for i, reply := range seq.Steps {
 		if reply.Status == 200 {
@@ -240,17 +250,23 @@ func (c *Client) flowSequence(ctx context.Context, id string, steps []flow.Step,
 		f.retry = (status == 404 && seq.Code == httpapi.ErrCodeNoMatch) ||
 			(status == 504 && seq.Code == httpapi.ErrCodeExpectMissing) ||
 			(status == 409 && seq.Code == httpapi.ErrCodeExpectMismatch)
-		if f.retry {
-			f.Exit = 1
-		}
+
+		// Whether a block can be retried and whether another file can
+		// run are independent. Most rejected inputs fail this file only.
 		switch seq.Code {
-		case "ambiguous", "touchRejected", "notInstalled", "noLaunchActivity", "noSuchActivity", "noHandler", "notForeground", "noTree", "unsettled", "notDrawn", "exited":
+		case "claimedBy", "claimLapsed", "claimLockBusy", "handsOff", "humanHeld", "hubHeld", "busy",
+			"interrupted", "unreadInterrupt", "canceled", "serverDown", "peerAuthFailed", "phoneUnreachable", "phoneDeliveryUnknown":
+		case "notForeground", "noTree", "unsettled", "notDrawn", "exited", "notSupported", "readyUnsupported":
 			f.Exit = 1
+		default:
+			if f.retry || (status >= 400 && status < 500 && status != 401 && status != 403 && status != 408) || status == 501 {
+				f.Exit = 1
+			}
 		}
 		return f
 	}
 	if !seq.OK || status != 200 || seq.Failed != nil || len(seq.Steps) != len(steps) {
-		return failure(0, "invalidSequence")
+		return batchFailure("invalidSequence")
 	}
 	return nil
 }

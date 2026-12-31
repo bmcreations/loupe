@@ -12,12 +12,15 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/bmcreations/loupe/internal/httpapi"
 )
 
 type flowServer struct {
 	calls                       []string
+	limit                       time.Duration
+	foreign, leaked             bool
 	batches                     []int
 	inputs                      []map[string]any
 	refuse, held, recordingBusy bool
@@ -28,6 +31,15 @@ type flowServer struct {
 }
 
 func (s *flowServer) serve(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/healthz" || r.URL.Path == "/api/auth" || s.foreign {
+		s.leaked = s.leaked || r.Header.Get("Authorization") != ""
+		if s.foreign {
+			w.WriteHeader(404)
+		} else {
+			fmt.Fprint(w, `{"ok":true}`)
+		}
+		return
+	}
 	if r.Header.Get("X-Loupe-Session") != "flow-test" || r.Header.Get("X-Loupe-Agent") != "tester" || r.Header.Get("Authorization") != "Bearer token" {
 		w.WriteHeader(401)
 		return
@@ -74,6 +86,10 @@ func (s *flowServer) serve(w http.ResponseWriter, r *http.Request) {
 		for i, step := range req.Steps {
 			s.inputs = append(s.inputs, step)
 			if len(s.inputs) == s.fail {
+				if s.limit != 0 {
+					<-r.Context().Done()
+					return
+				}
 				seq.Failed, seq.OK, seq.Code = &i, false, s.code
 				body, _ := json.Marshal(map[string]string{"error": "secretValue", "code": s.code})
 				if !s.malformed {
@@ -102,7 +118,15 @@ func (s *flowServer) run(t *testing.T, files []string, flags ...string) (int, st
 	args := append([]string{"run"}, files...)
 	args = append(args, "--target", "avd:demo")
 	var out bytes.Buffer
-	exit := runFlow(append(args, flags...), &out, &out)
+	var exit int
+	if s.limit != 0 {
+		exit = runFlowFilesWithLimit(append(args[1:], flags...), &out, &out, s.limit)
+	} else {
+		exit = runFlow(append(args, flags...), &out, &out)
+	}
+	if s.leaked {
+		t.Fatal("token sent before endpoint probe")
+	}
 	if strings.Contains(out.String(), "secretValue") {
 		t.Fatal("secret in output")
 	}
@@ -238,5 +262,47 @@ func TestFlowRunSecretOverrideAndLaunchEvidence(t *testing.T) {
 	file = flowFile(t, dir, "launch", "app: dev.example\nsteps:\n - retry: {times: 2, steps: [{launch: {expect: ready}}]}")
 	if exit, out := s.run(t, []string{file}, "--no-video"); exit != 3 || len(s.inputs) != 1 || !strings.Contains(out, "unconfirmedLaunch") {
 		t.Fatal(exit, out, s.calls)
+	}
+}
+
+func TestFlowRunContinuesAfterFileFailure(t *testing.T) {
+	dir := t.TempDir()
+	a := flowFile(t, dir, "first", "steps:\n - sleep: 1\n - button: home")
+	b := flowFile(t, dir, "next", "steps:\n - sleep: 1")
+	for _, tc := range []struct {
+		status int
+		code   string
+		limit  time.Duration
+	}{
+		{409, "promptBlocked", 0}, {400, "", 0}, {422, "notSupported", 0}, {409, "appNotRunning", 0}, {0, "timeout", 200 * time.Millisecond},
+	} {
+		t.Run(tc.code, func(t *testing.T) {
+			s := &flowServer{fail: 2, status: tc.status, code: tc.code, limit: tc.limit}
+			report := filepath.Join(dir, "report.xml")
+			exit, out := s.run(t, []string{a, b}, "--no-video", "--junit", report)
+			xml, err := os.ReadFile(report)
+			if err != nil || exit != 1 || len(s.inputs) != 3 || !strings.Contains(out, "next.yaml: ok") || !strings.Contains(string(xml), `failures="1" errors="0"`) {
+				t.Fatal(err, exit, out, string(xml))
+			}
+			if tc.limit != 0 && !strings.Contains(string(xml), "batch starting at step 1, line 3: timeout") {
+				t.Fatal(string(xml))
+			}
+		})
+	}
+}
+
+func TestFlowRunReportDirectoryAndForeignListener(t *testing.T) {
+	dir := t.TempDir()
+	file := flowFile(t, dir, "pass", "steps: [{sleep: 1}]")
+	s := &flowServer{foreign: true}
+	if exit, _ := s.run(t, []string{file}); exit != 3 || len(s.calls) > 0 {
+		t.Fatal(exit, s.calls)
+	}
+	s.foreign = false
+	dst := filepath.Join(dir, "failures")
+	report := filepath.Join(dst, "report.xml")
+	exit, out := s.run(t, []string{file}, "--out", dst, "--junit", report)
+	if _, err := os.Stat(report); err != nil || exit != 0 {
+		t.Fatal(err, exit, out)
 	}
 }

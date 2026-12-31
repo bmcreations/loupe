@@ -96,6 +96,10 @@ type flowProblem struct {
 func flowSeconds(start time.Time) string { return fmt.Sprintf("%.3f", time.Since(start).Seconds()) }
 
 func runFlowFiles(args []string, out, diag io.Writer) int {
+	return runFlowFilesWithLimit(args, out, diag, 10*time.Minute)
+}
+
+func runFlowFilesWithLimit(args []string, out, diag io.Writer, limit time.Duration) int {
 	if len(args) == 1 && (args[0] == "--help" || args[0] == "-h") {
 		fmt.Fprintln(out, flowRunUsage)
 		return 0
@@ -142,7 +146,7 @@ func runFlowFiles(args []string, out, diag io.Writer) int {
 				dst = filepath.Join(opts.out, fmt.Sprintf("%s-%d.mp4", stem, n))
 			}
 			videos[dst] = true
-			fail = opts.runFile(ctx, client, f, dst, diag)
+			fail = opts.runFile(ctx, client, f, dst, diag, limit)
 		}
 		tc.Time = flowSeconds(began)
 		if fail == nil {
@@ -151,6 +155,9 @@ func runFlowFiles(args []string, out, diag io.Writer) int {
 			where := phase
 			if fail.Step > 0 {
 				where = fmt.Sprintf("step %d, line %d", fail.Step, fail.Line)
+				if fail.Batch {
+					where = "batch starting at " + where
+				}
 			}
 			safeCode := f.Redact(fail.Code)
 			problem := &flowProblem{Code: safeCode, Message: where + ": " + safeCode}
@@ -180,7 +187,7 @@ func runFlowFiles(args []string, out, diag io.Writer) int {
 	if opts.junit != "" {
 		suite.Time = flowSeconds(start)
 		data, err := xml.MarshalIndent(suite, "", "  ")
-		if err != nil || os.WriteFile(opts.junit, append(data, '\n'), 0600) != nil {
+		if err != nil || os.MkdirAll(filepath.Dir(opts.junit), 0700) != nil || os.WriteFile(opts.junit, append(data, '\n'), 0600) != nil {
 			fmt.Fprintln(diag, "could not write JUnit report")
 			return 3
 		}
@@ -189,11 +196,11 @@ func runFlowFiles(args []string, out, diag io.Writer) int {
 }
 
 func (o flowOptions) claim(ctx context.Context) (*mcpserver.Client, func(context.Context) error, string) {
-	token, err := mcpToken(o.token)
+	addr, token, err := clientEndpoint(ctx, o.server, o.token, nil)
 	if err != nil {
-		return nil, nil, "missingToken"
+		return nil, nil, "endpointUnavailable"
 	}
-	client, err := mcpserver.NewClient(o.server, token, o.agent)
+	client, err := mcpserver.NewClient(addr, token, o.agent)
 	if err != nil {
 		return nil, nil, "invalidServer"
 	}
@@ -204,8 +211,8 @@ func (o flowOptions) claim(ctx context.Context) (*mcpserver.Client, func(context
 	return client, release, code
 }
 
-func (o flowOptions) runFile(ctx context.Context, client *mcpserver.Client, f *flow.Flow, dst string, diag io.Writer) *mcpserver.FlowFailure {
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
+func (o flowOptions) runFile(ctx context.Context, client *mcpserver.Client, f *flow.Flow, dst string, diag io.Writer, limit time.Duration) *mcpserver.FlowFailure {
+	ctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
 	var finish func(string) error
 	if !o.noVideo {
@@ -215,6 +222,10 @@ func (o flowOptions) runFile(ctx context.Context, client *mcpserver.Client, f *f
 		}
 	}
 	fail := client.RunFlow(ctx, o.target, f.Steps)
+	// A file deadline ends this file. Canceling the parent stops the suite.
+	if fail != nil && ctx.Err() == context.DeadlineExceeded {
+		fail.Code, fail.Exit = "timeout", 1
+	}
 	if finish != nil {
 		if fail == nil {
 			dst = ""

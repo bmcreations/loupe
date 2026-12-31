@@ -57,8 +57,9 @@ Only a `retry` block can repeat actions. The entire block runs again if
 a selector misses (`noMatch`), the app never shows the expected text
 (`expectMissing`), or an expectation mismatches (`expectMismatch`).
 Earlier steps in that block may already have succeeded. Keep actions
-you can only perform once outside the block. Loupe stops on a refusal
-or uncertain delivery.
+you can only perform once outside the block. Loupe never retries a refusal
+or uncertain delivery. A blocked prompt or the ten-minute deadline fails
+that file. Losing the claim or connection stops the run.
 
 ### Results
 
@@ -70,8 +71,9 @@ or uncertain delivery.
 | 3 | Loupe could not run or finish the job, for example because another session holds the target. | `error` for affected files |
 
 `--junit` writes one suite with one case per file. Step diagnostics give
-the one-based action number, YAML line and server code when known. Retry
-attempts keep the same numbers. The report uses file paths because a
+the one-based action number, YAML line and server code when known. If the
+connection drops before a reply, Loupe identifies the start of the batch.
+Retry attempts keep the same numbers. The report uses file paths because a
 flow name can contain a secret.
 
 By default each file starts a recording. A pass deletes the recording.
