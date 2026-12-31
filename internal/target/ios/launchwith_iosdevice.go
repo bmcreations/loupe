@@ -44,6 +44,10 @@ import (
 var devicectl = func(ctx context.Context, env []string, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, "xcrun", append([]string{"devicectl"}, args...)...)
 	cmd.Env = append(os.Environ(), env...)
+	// A child can keep CombinedOutput's pipe open past the readiness deadline.
+	cmd.SysProcAttr = target.ProcGroupAttr()
+	cmd.Cancel = func() error { return target.SignalGroup(cmd.Process.Pid, syscall.SIGKILL) }
+	cmd.WaitDelay = 2 * time.Second
 	return cmd.CombinedOutput()
 }
 
