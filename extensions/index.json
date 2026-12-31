@@ -1,3 +1,4 @@
 {
-  "liveswap": {"url": "https://github.com/bmcreations/liveswap", "ref": "1831ae723989501e44251d3f2a231de62ae04108", "port": 18492}
+  "liveswap": {"url": "https://github.com/bmcreations/liveswap", "ref": "1831ae723989501e44251d3f2a231de62ae04108", "port": 18492},
+  "metro": {"url": "https://github.com/bmcreations/metrobridge", "ref": "7fe4732f4808f343c2531eec481d8cdcf292f5bf", "port": 18493}
 }
