@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -94,7 +95,7 @@ var toolRoutes = []toolRoute{
 
 // Targeted is the one field every device tool takes.
 type Targeted struct {
-	Target string `json:"target,omitempty" jsonschema:"id (omit for default or sole running device)"`
+	Target string `json:"target,omitempty" jsonschema:"id (omit for default/only running one)"`
 }
 
 type uiIn struct {
@@ -177,6 +178,13 @@ type stepIn struct {
 	Until     string        `json:"until,omitempty" jsonschema:"scroll: edge"`
 	Find      *target.Match `json:"find,omitempty" jsonschema:"scroll: find node"`
 	Max       *int          `json:"max,omitempty" jsonschema:"scroll: max strokes"`
+	Ready     *stepReady    `json:"ready,omitempty" jsonschema:"launch: {} waits until usable"`
+}
+
+// stepReady is a launch step's "ready", httpapi.ReadyRequest with a schema.
+type stepReady struct {
+	Expect string `json:"expect,omitempty" jsonschema:"text to await"`
+	Ms     int    `json:"ms,omitempty"`
 }
 
 type sequenceIn struct {
@@ -431,7 +439,7 @@ func addTools(s *mcp.Server, c *Client) {
 		func(in buttonIn) (string, httpapi.InputRequest) {
 			return in.Target, httpapi.InputRequest{Action: "button", Button: in.Button}
 		})
-	addInput(s, c, "launch", "Launch app (returns pid, relaunched, with). Brings running app to front unless relaunch/args/env is set. Send ready to wait until it is usable, and expect if you know the screen."+driving,
+	addInput(s, c, "launch", "Launch app (returns pid, relaunched, with). Brings running app to front unless relaunch/args/env is set. ready waits until usable; add expect for a known screen."+driving,
 		func(in launchIn) (string, httpapi.InputRequest) {
 			req := httpapi.InputRequest{Action: "launch", Package: in.Package, Activity: in.Activity, Args: in.Args, Env: in.Env, Relaunch: in.Relaunch, Ready: in.readyRequest()}
 			// Left out stays left out; an empty list is an explicit none.
@@ -526,7 +534,7 @@ func addTools(s *mcp.Server, c *Client) {
 
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "install",
-		Description: "Install a local build. Android: APK(s) (base + splits) or one .aab. iOS (sim:/ios:): one .app directory (zipped here), .ipa, or zipped .app. Returns package (the bundle ID on iOS). On Android version downgrade, retry with downgrade (debuggable) or uninstall first. Claims target when launch is true; then send ready and expect as for launch.",
+		Description: "Install a local build. Android: APK(s) (base + splits) or one .aab. iOS (sim:/ios:): one .app directory (zipped here), .ipa, or zipped .app. Returns package (the bundle ID on iOS). On Android version downgrade, retry with downgrade (debuggable) or uninstall first. With launch: claims target; takes ready/expect as launch does.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in installIn) (*mcp.CallToolResult, any, error) {
 		if len(in.Paths) == 0 {
 			return errResult(fmt.Errorf("paths: at least one APK, .aab, .ipa or .app")), nil, nil
@@ -555,6 +563,11 @@ func addTools(s *mcp.Server, c *Client) {
 				q.Set("readyMs", strconv.Itoa(*ready.Ms))
 			}
 		}
+		if ready != nil {
+			if err := c.needLaunchReady(ctx); err != nil {
+				return errResult(err), nil, nil
+			}
+		}
 		send := func() (json.RawMessage, error) {
 			b, _, err := c.do(ctx, http.MethodPost, "/api/install", q, ct, bytes.NewReader(body))
 			return b, err
@@ -563,7 +576,11 @@ func addTools(s *mcp.Server, c *Client) {
 			return jsonResult(send())
 		}
 		q.Set("launch", "1")
-		return jsonResult(c.drive(ctx, in.Target, send))
+		b, err := c.drive(ctx, in.Target, send)
+		if err == nil && ready != nil {
+			err = checkInstallReady(b, ready.Expect != nil)
+		}
+		return jsonResult(b, err)
 	})
 
 	mcp.AddTool(s, &mcp.Tool{
@@ -648,13 +665,21 @@ func addTools(s *mcp.Server, c *Client) {
 
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "sequence",
-		Description: "Run 1-50 ordered input steps in one call (stops on first error with step details). On success returns the ending compact screen (or ok with noScreen: true). Batch predictable flows and end with wait/scroll find." + driving,
+		Description: "Run input steps in one call; an error reports the failing step. Returns the ending compact screen (ok with noScreen). Batch predictable flows and end with wait/scroll find." + driving,
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in sequenceIn) (*mcp.CallToolResult, any, error) {
+		if slices.ContainsFunc(in.Steps, func(s stepIn) bool { return s.Ready != nil }) {
+			if err := c.needLaunchReady(ctx); err != nil {
+				return errResult(err), nil, nil
+			}
+		}
 		b, err := c.drive(ctx, in.Target, func() (json.RawMessage, error) {
 			return c.postJSON(ctx, "/api/sequence", url.Values{"target": {in.Target}}, struct {
 				Steps []stepIn `json:"steps"`
 			}{in.Steps})
 		})
+		if err == nil {
+			err = checkSequenceReady(in.Steps, b)
+		}
 		if err != nil {
 			res := errResult(err)
 			if !in.NoScreen {
@@ -770,6 +795,11 @@ func addInput[In any](s *mcp.Server, c *Client, name, desc string, build func(In
 		func(ctx context.Context, _ *mcp.CallToolRequest, in In) (*mcp.CallToolResult, any, error) {
 			t, req := build(in)
 			q := url.Values{"target": {t}}
+			if req.Ready != nil {
+				if err := c.needLaunchReady(ctx); err != nil {
+					return errResult(err), nil, nil
+				}
+			}
 			b, err := c.drive(ctx, t, func() (json.RawMessage, error) {
 				// A tap naming a node has no point yet; the server points
 				// once it has found one.
@@ -782,6 +812,9 @@ func addInput[In any](s *mcp.Server, c *Client, name, desc string, build func(In
 				}
 				return c.postJSON(ctx, "/api/input", q, inputBody(req))
 			})
+			if err == nil && req.Ready != nil {
+				err = checkReady(b, req.Ready.Expect != nil)
+			}
 			if err != nil {
 				return errResult(err), nil, nil
 			}

@@ -187,12 +187,7 @@ func (e *APIError) Error() string {
 	}
 	// A wait that failed did not undo the launch: say so, or the retry
 	// reinstalls or relaunches an app that is already running.
-	var wait struct {
-		Stage    string `json:"stage"`
-		Launched bool   `json:"launched"`
-		Front    string `json:"front"`
-	}
-	if json.Unmarshal([]byte(e.Raw), &wait) == nil && wait.Stage == "ready" && wait.Launched {
+	if wait := failedWait([]byte(e.Raw)); wait.Stage == "ready" && wait.Launched {
 		b.WriteString("\nthe app was launched and left as it is")
 		if wait.Front != "" {
 			fmt.Fprintf(&b, "; in front: %s", wait.Front)
@@ -202,6 +197,30 @@ func (e *APIError) Error() string {
 		b.WriteString("\n" + compactPrompt(e.Body.Prompt))
 	}
 	return b.String()
+}
+
+// readyWait is what a launch's failed wait says about the app.
+type readyWait struct {
+	Stage    string `json:"stage"`
+	Launched bool   `json:"launched"`
+	Front    string `json:"front"`
+}
+
+// failedWait reads raw's failed wait: the body itself, or for a sequence the
+// body of the step that stopped it.
+func failedWait(raw []byte) readyWait {
+	var seq struct {
+		Failed *int                   `json:"failed"`
+		Steps  []httpapi.SequenceStep `json:"steps"`
+	}
+	if json.Unmarshal(raw, &seq) == nil && seq.Failed != nil && *seq.Failed >= 0 && *seq.Failed < len(seq.Steps) {
+		raw = seq.Steps[*seq.Failed].Body
+	}
+	var w readyWait
+	if json.Unmarshal(raw, &w) != nil {
+		return readyWait{}
+	}
+	return w
 }
 
 // do sends one request and returns the body of a 2xx answer, and its headers.

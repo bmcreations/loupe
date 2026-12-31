@@ -18,6 +18,9 @@ import (
 func TestLaunchSendsReadyOnlyWhenAsked(t *testing.T) {
 	var bodies []httpapi.InputRequest
 	fake := &fakeLoupe{handle: func(w http.ResponseWriter, r *http.Request) bool {
+		if answerVersion(w, r, "launch-ready") {
+			return true
+		}
 		if r.URL.Path != "/api/input" {
 			return false
 		}
@@ -26,7 +29,11 @@ func TestLaunchSendsReadyOnlyWhenAsked(t *testing.T) {
 			t.Error(err)
 		}
 		bodies = append(bodies, in)
-		io.WriteString(w, `{"ok":true}`)
+		ready := readyAuto
+		if in.Ready != nil && in.Ready.Expect != nil {
+			ready = readyText
+		}
+		io.WriteString(w, `{"ok":true,"ready":`+ready+`}`)
 		return true
 	}}
 	cs, stop := connect(t, fake)
@@ -67,11 +74,18 @@ func TestInstallSendsReadyInTheQuery(t *testing.T) {
 	}
 	var queries []url.Values
 	fake := &fakeLoupe{handle: func(w http.ResponseWriter, r *http.Request) bool {
+		if answerVersion(w, r, "launch-ready") {
+			return true
+		}
 		if r.URL.Path != "/api/install" {
 			return false
 		}
 		queries = append(queries, r.URL.Query())
-		io.WriteString(w, `{"ok":true}`)
+		ready := readyAuto
+		if r.URL.Query().Has("expect") {
+			ready = readyText
+		}
+		io.WriteString(w, `{"ok":true,"launch":{"ok":true},"ready":`+ready+`}`)
 		return true
 	}}
 	cs, stop := connect(t, fake)
@@ -115,6 +129,9 @@ func TestInstallSendsReadyInTheQuery(t *testing.T) {
 // it retries.
 func TestAFailedReadyWaitSaysTheAppWasLaunched(t *testing.T) {
 	fake := &fakeLoupe{handle: func(w http.ResponseWriter, r *http.Request) bool {
+		if answerVersion(w, r, "launch-ready") {
+			return true
+		}
 		if r.URL.Path != "/api/input" {
 			return false
 		}
