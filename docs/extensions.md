@@ -570,7 +570,7 @@ is a good default.
 
 ## Metro (React Native) logs
 
-The `metro` extension reads a running app's JavaScript console through Metro,
+[Metrobridge](https://github.com/bmcreations/metrobridge) reads a running app's JavaScript console through Metro,
 with symbolicated `file:line` sources. It can also reload the app, find the
 component at a point on the screen, and list an Expo Router project's route
 files. Use it when device logs show a JavaScript error without the line in
@@ -579,12 +579,16 @@ your code.
 ### Install and read the first log
 
 It needs a Metro dev server on the same machine as loupe, and a development
-build on Hermes connected to it. If your index lists Metro, run
-`loupe ext add metro`. Otherwise use the repository URL.
+build on Hermes connected to it. Install the revision pinned in Loupe's
+extension index.
 
 ```sh
-loupe ext add metro -url https://github.com/bmcreations/metrobridge
+loupe ext add metro
 ```
+
+Loupe v0.18.0 can install Metrobridge from the public index and read logs.
+Reload and exclusive attach require a newer server with `POST /api/arbitrate`.
+The inspector also needs a Metrobridge version that serves `GET /sources`.
 
 loupe builds and runs it as a [managed extension](#managed-extensions). Its
 code runs on your machine with loupe's token, and the CLI says so when you add

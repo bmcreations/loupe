@@ -124,8 +124,10 @@ can't do.
 - **Works in CI:** GitHub Actions [link a PR to a device](action/README.md)
   running its APK, or [start a device on a hosted runner](docs/ci.md).
 - **Runs extensions:** [liveswap](docs/getting-started.md#6-add-liveswap)
-  swaps a code edit into a running debug app, or
-  [write your own](docs/extensions.md).
+  swaps a code edit into a running debug app.
+  [Metrobridge](docs/extensions.md#metro-react-native-logs) reads React Native
+  logs and finds component definitions in Hermes development builds.
+  Install it with `loupe ext add metro`, or [write your own extension](docs/extensions.md).
 
 ## Security
 
