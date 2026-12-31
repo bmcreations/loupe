@@ -78,7 +78,12 @@ func (s *Server) borrowCandidates(q BorrowRequest) []string {
 				continue
 			}
 		case *android.Emulator:
-			a := avds[v.AVD()]
+			// A different server can delete an AVD after discovery. The
+			// picker retains that id until restart. Don't try to boot it.
+			a, installed := avds[v.AVD()]
+			if !installed && v.BootsOnOpen() {
+				continue
+			}
 			if spec.Platform != "android" || spec.OS != "" && spec.OS != strconv.Itoa(a.APILevel) || spec.Device != "" && spec.Device != a.Device {
 				continue
 			}

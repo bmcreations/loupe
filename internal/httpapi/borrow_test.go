@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -312,4 +313,58 @@ func TestBorrowCleanupRetryKeepsFailure(t *testing.T) {
 	if err := s.runBorrow(&b, false); err != nil || b.State != "failed" || b.Code != "bootFailed" || b.Error != "boot interrupted" {
 		t.Fatal(b, err)
 	}
+}
+
+func TestBorrowSkipsAVDDeletedByAnotherServer(t *testing.T) {
+	s, _ := borrowServer(t, t.TempDir())
+	s.devs.cfg.AVDHome = t.TempDir()
+	s.mgr.Register(newAVD("gone"))
+	if ids := s.borrowCandidates(BorrowRequest{Match: &BorrowSpec{Platform: "android"}}); len(ids) != 0 {
+		t.Fatal(ids)
+	}
+}
+
+func TestBorrowCompetingSpareSweep(t *testing.T) {
+	dir := t.TempDir()
+	a, ta := borrowServer(t, dir)
+	b, tb := borrowServer(t, dir)
+	b.claims.self = "other"
+	row := borrowRow{BorrowInfo: BorrowInfo{ID: "bor_concurrent", State: "returning", Disposable: true, Target: ta.ID()}, Request: BorrowRequest{Create: &BorrowSpec{Platform: "ios"}}, Name: "loupe-borrow-1234abcd", Created: "AAAA-1111", Agent: "test", Session: "a", Outcome: "returned"}
+	if err := writeJSONFile(filepath.Join(dir, "borrows.json"), []borrowRow{row}); err != nil {
+		t.Fatal(err)
+	}
+	var w sync.WaitGroup
+	for _, s := range []*Server{a, b} {
+		w.Go(func() { s.sweepBorrows(); s.borrowWork.Wait() })
+	}
+	w.Wait()
+	if ta.deletes.Load()+tb.deletes.Load() != 1 {
+		t.Fatal("delete count", ta.deletes.Load(), tb.deletes.Load())
+	}
+	result := borrowCall(t, b, "a", "GET", "borrow?id="+row.ID, "", 200)
+	if result.State != "returned" {
+		t.Fatal(result)
+	}
+}
+
+func TestBorrowUnrelatedRequestRenews(t *testing.T) {
+	s, lt := borrowServer(t, t.TempDir())
+	now := time.Now()
+	s.claims.now = func() time.Time { return now }
+	row := borrowCall(t, s, "a", "POST", "borrow", `{"target":"sim:AAAA-1111"}`, 202)
+	s.borrowWork.Wait()
+	waitBorrow(t, s, "a", row.ID, "ready")
+	moveClock(s, &now, 9*time.Minute)
+	borrowCall(t, s, "a", "GET", "version", "", 200)
+	moveClock(s, &now, 3*time.Minute)
+	if !s.claims.heldBy(lt.ID(), "test", "a") {
+		t.Fatal("lost renewed lease")
+	}
+	moveClock(s, &now, 8*time.Minute)
+	if s.claims.held(lt.ID()) {
+		t.Fatal("borrow did not lapse")
+	}
+	s.sweepBorrows()
+	s.borrowWork.Wait()
+	waitBorrow(t, s, "a", row.ID, "expired")
 }
