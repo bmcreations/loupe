@@ -20,6 +20,17 @@ with contents write on `bmcreations/homebrew-tap`, the same one trace's
 release uses. `v1` is the GitHub Action's moving tag and does not match
 the workflow's pattern.
 
+The `vsix` job attaches the VS Code extension and its SHA-256 checksum
+to the GitHub release. For a stable tag such as `v0.19.0`, it also publishes
+that VSIX to Visual Studio Marketplace through GitHub Actions OIDC.
+The Marketplace trust policy names `bmcreations/loupe` and `release.yml`.
+
+Until the publisher signs the Open VSX agreement, leave the `OVSX_PAT`
+repository secret unset. The job logs a notice and skips Open VSX.
+Adding the token enables Open VSX on subsequent stable tags. A failed
+publish then fails the job. To publish a skipped version later, use
+the VSIX and checksum from that GitHub release.
+
 Try a release without publishing it on macOS. Run `make apksim` first so
 GoReleaser can verify and pack the helpers from `.build/` (the tag workflow
 runs `make apksim SIGN_ID=` automatically):

@@ -113,8 +113,8 @@ jobs:
         run: |
           set -euo pipefail
           if [[ -z "$OVSX_PAT" ]]; then
-            echo "::error::Set the OVSX_PAT repository secret to publish to Open VSX."
-            exit 1
+            echo "::notice::Skipping Open VSX because OVSX_PAT is unset. Set the repository secret to enable publishing."
+            exit 0
           fi
           status=$(curl -sS -o /dev/null -w '%{http_code}' https://open-vsx.org/api/bmcreations)
           case "$status" in
