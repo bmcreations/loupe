@@ -394,6 +394,9 @@ func compactSequenceNote(b json.RawMessage) string {
 		if in.AtEdge {
 			notes = append(notes, "atEdge")
 		}
+		if in.Ready != nil {
+			notes = append(notes, "ready")
+		}
 	}
 	if len(notes) == 0 {
 		return ""

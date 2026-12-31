@@ -220,6 +220,10 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == "sessions" {
 		os.Exit(runSessions(os.Args[2:]))
 	}
+	// `loupe likely-source` searches this directory and talks to no server.
+	if len(os.Args) > 1 && os.Args[1] == "likely-source" {
+		os.Exit(runLikelySource(os.Args[2:], os.Stdin, os.Stdout, os.Stderr))
+	}
 	// `loupe ext add` and `loupe ext remove` take the master token too: they
 	// change what loupe runs on this Mac.
 	if len(os.Args) > 2 && os.Args[1] == "ext" && os.Args[2] == "add" {

@@ -287,9 +287,48 @@ settings but lets only its own pages frame a view, unless the flag is given.
 An embedded view needs HTTPS or a localhost address. Over plain HTTP to a LAN
 address, browsers don't store a `Secure` cookie or send `Sec-Fetch-*`.
 
+The view and its host talk over `postMessage`. One message carries words from
+the device's screen. A host whose hello says `likelySource` gets a **Find
+likely source** button in the inspector, and pressing it sends the node's
+identifier, text, description and nearest ancestor's identifier to the host.
+Nothing is sent before the press. A node's value is never sent. A password node,
+a node that takes typing and every node inside either send no text or
+description, only identifiers. A node takes typing if it is an
+`EditText`, `AutoCompleteTextView`, `SearchAutoComplete`, `TextField`,
+`TextArea`, `SearchField` or `ComboBox`, and on iOS a `TextView`. Text is also
+left out of a node whose text is its value. An input that reports some other
+class, with no password flag or matching value, sends its text, and so can the
+nodes inside it. A field over 512 characters or holding a control character is
+dropped. A node with no identifier of its own, text or description left has no
+button. The VS Code extension gives
+the four to `loupe likely-source` on stdin and does not log them.
+
 Codes waiting to be redeemed are saved in `sessions.json` under `embedCodes`,
 apart from ordinary ones. An older loupe started on the same file doesn't see
 them, so it can't redeem one as a full browser session.
+
+### The VS Code extension
+
+The extension is the host of an embedded view. It reads the token from
+`LOUPE_TOKEN` or the `loupe.tokenFile` setting and sends it as a Bearer token to
+one server: the one `loupe.url` names, or else the one that answers
+`/healthz` on port 18456 of this machine. It checks `/healthz` without the token,
+never follows a redirect, and accepts plain HTTP only for `localhost`,
+`127.0.0.1` and `[::1]`. `loupe.url` and `loupe.tokenFile` are machine settings,
+so a workspace's `.vscode/settings.json` can't change them. **Start Loupe** runs
+`loupe start` for a local address only.
+
+With no `loupe.url`, whatever local process answers `/healthz` on that port as
+Loupe does is sent the token.
+
+A likely-source search runs `loupe likely-source` on this machine in each local
+workspace folder, which needs no server and no token. **Loupe: Copy flag for
+agent** is separate: the limits above on what a likely-source search is sent
+don't apply to it. It puts a flag's note, region, UI nodes (class, identifier,
+text, description and bounds) and screenshot link on the clipboard. The node
+text and descriptions come from the device's screen and may be sensitive, so
+don't assume any of it is masked, and read it before you paste it somewhere
+else. The screenshot link needs Loupe authentication.
 
 ### Pairing from the shell
 
@@ -302,8 +341,9 @@ loupe pair -link -label "phone"           # also a link and a QR code, for an ap
 loupe pair -can-pair -label "desktop"     # the paired device may pair others
 loupe pair -bearer -label "mcp on ci"     # mints and redeems for an agent; prints only the lsn_ token on stdout
 loupe sessions                            # table of sessions
-loupe sessions revoke <id>                # one, and its descendants
-loupe sessions revoke -all
+# To revoke one session and its descendants, set SESSION_ID from the table.
+loupe sessions revoke "${SESSION_ID:?Set SESSION_ID first}"
+# To revoke every session instead, run: loupe sessions revoke -all
 ```
 
 Each takes `-url` (default `https://localhost:18456`) and `-token`. The

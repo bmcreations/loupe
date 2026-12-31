@@ -125,6 +125,52 @@ zips it before the upload, or an `.ipa`:
 loupe install "sim:<udid>" build/Demo.app -launch
 ```
 
+To measure installation without launching the app, run
+`loupe install "$ID" app.apk --timings`. On success, `clientMs` reports
+the time spent preparing and sending the build. A server that supports
+[install timings](agent-api.md#post-apiinstalltargetid) also returns `spans` for the work it did.
+An install with a readiness wait includes these timings automatically.
+
+Add `--expect` to `launch`, or to `install --launch`, to wait until the app is
+in front, its tree has stopped changing and the tree holds your text:
+
+```sh
+loupe launch "$ID" com.example.app --expect "Sign in"
+loupe install "$ID" app.apk --launch --expect "Sign in"
+```
+
+| Flag | Effect | Default |
+|---|---|---|
+| `--ready` | Wait for the app. | no wait |
+| `--expect TEXT` | Also require the text, 1 to 256 bytes, case-sensitive. Implies `--ready`. | none |
+| `--ready_ms N` | Deadline in milliseconds, at most 120000. Implies `--ready`. | 10000 |
+
+On `install`, all three need `--launch`. An empty `--expect` and `--ready_ms 0`
+count as not set. A success prints the answer with `ready` in it and exits 0:
+
+```
+{"ok":true,"pid":4242,"ready":{"readiness":"text","signals":{"alive":true,"foreground":true,"tree":true,"settled":true,"text":true},"samples":6,"tookMs":255,"foregroundMs":0,"settledMs":255,"expectMs":0}}
+```
+
+A wait that fails prints the status and `code` and exits 1. The app stays
+launched, so read the screen (`loupe ui "$ID"`) rather than launching again:
+
+```
+504: the app held still, but its tree never held the expected text (code expectMissing)
+the app was launched and left as it is
+```
+
+| If you see | What happened | What to do |
+|---|---|---|
+| `readyUnsupported` | The target could not perform the wait. Nothing was installed or launched. | Check [target support](agent-api.md#what-each-target-proves). |
+| `no "launch-ready"` or `could not check` | The client could not confirm support through `/api/version`. It sent no claim, install or launch. | Check the connection and server version. Update the server or omit the wait. |
+| `without showing the app is ready` | The server returned success without the requested evidence. The client sent the call once. Later steps in a sequence may have run. | Read the screen before retrying. |
+| `installed, but the launch failed` | Installation succeeded. The wait never started. | Check the launch error before trying to open the installed app again. |
+
+A `sequence` launch step takes `"ready":{"expect":"Sign in","ms":20000}`. What
+each target can tell, and every code, is in
+[Waiting for a launched app](agent-api.md#waiting-for-a-launched-app).
+
 A flag whose field is a node match, `--expect` on `tap` and `--find` on
 `scroll`, takes it as JSON, inline, `-` for stdin or `@path`:
 
@@ -321,6 +367,33 @@ that would fix each one. So does running without a terminal. Both ways it exits
 0 when the service answers and Android or iOS works, and 1 otherwise. Bad
 arguments exit 2, as does a `-url` that is not a loopback address. `-token` is
 the master token, as for `loupe pair`.
+
+## Guess where a node is drawn
+
+`likely-source` searches the current directory for the lines that likely draw
+one UI node. It reads the node from stdin, talks to no server and needs no
+token:
+
+```sh
+echo '{"id":"","text":"Tap me","desc":"","parentId":""}' | loupe likely-source
+```
+
+```json
+{"hits":[{"file":"App.swift","line":20,"why":"\"Tap me\""}],"partial":false}
+```
+
+`id`, `text` and `desc` are the node's, as `ui` reports them, and at least one
+must be set. `parentId`, the nearest ancestor's id, only orders the hits. Each
+field is at most 2048 bytes. The answer lists up to four lines, with paths
+relative to the current directory; `partial` is true when there were more, or
+the search ran out of its 300 ms or its file limit. No hits is exit status 0,
+and input it cannot read is exit status 2. It searches as `loupe mcp` does for
+a flag ([mcp.md](mcp.md)), so it refuses `/` and the home directory.
+
+A hit is a guess. It names a line that holds the node's identifier or words,
+not the line that built the view: text that comes from data matches nothing,
+and two views with the same words both match. The VS Code extension runs this
+command for its **Find likely source** button.
 
 ## Share one device
 

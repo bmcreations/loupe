@@ -326,6 +326,35 @@ func TestExtCallExitsOneOnAnErrorStatus(t *testing.T) {
 	}
 }
 
+// A server that cannot wait for a launch ignores ready and answers 200, so
+// the command exits 1 before it claims or drives anything.
+func TestCLIReadyNeedsAServerThatCanWait(t *testing.T) {
+	srv := httptest.NewServer(withHealth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/version" {
+			t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{}`)
+	})))
+	defer srv.Close()
+	t.Setenv("LOUPE_URL", srv.URL)
+	t.Setenv("LOUPE_TOKEN", "tok")
+	t.Setenv("LOUPE_AGENT", "")
+	t.Setenv("LOUPE_SESSION", "")
+
+	for name, args := range map[string][]string{
+		"launch":   {"--target", "avd:P", "--package", "com.example", "--ready", "{}"},
+		"sequence": {"avd:P", `[{"action":"launch","package":"com.example","ready":{}}]`},
+	} {
+		cmd, _ := findCLICommand(name)
+		var code int
+		stderr := captureStderr(t, func() { code = runCLI(cmd, args) })
+		if code != 1 || !strings.Contains(stderr, `no "launch-ready" in /api/version`) {
+			t.Errorf("%s: exit %d stderr %q, want exit 1 naming launch-ready", name, code, stderr)
+		}
+	}
+}
+
 func captureStdout(t *testing.T, f func() int) (int, string) {
 	t.Helper()
 	r, w, err := os.Pipe()

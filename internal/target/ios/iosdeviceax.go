@@ -91,6 +91,11 @@ type phoneNode struct {
 	hasLabel bool
 	hasFrame bool
 	hasKids  bool
+	// pid and app are the element's process and whether it is that
+	// process's application element; pidClash is one node naming two.
+	pid      uint64
+	app      bool
+	pidClash bool
 }
 
 type keyedArchive struct {
@@ -239,11 +244,18 @@ func decodePhoneAXNodes(raw []byte) (map[uint64]*phoneNode, error) {
 			if t, _ := asUint(a.field(entry, "associatedRequestType")); t != axReqAttributes {
 				continue
 			}
-			id, ok := a.objectID(a.field(entry, "associatedTranslationObject"))
+			object := a.field(entry, "associatedTranslationObject")
+			id, ok := a.objectID(object)
 			if !ok {
 				continue
 			}
-			nodes[id] = a.attrNode(a.field(entry, "resultData"))
+			n := a.attrNode(a.field(entry, "resultData"))
+			n.pid, _ = asUint(a.field(object, "pid"))
+			n.app, _ = a.field(object, "isApplicationElement").(bool)
+			if cur, ok := nodes[id]; ok && cur.pid != n.pid {
+				n.pidClash = true
+			}
+			nodes[id] = n
 		}
 	}
 	if len(nodes) == 0 {
@@ -306,6 +318,28 @@ func mergePhoneNode(dst, src *phoneNode) {
 	if src.hasKids {
 		dst.childIDs, dst.hasKids = src.childIDs, true
 	}
+	if src.pid != 0 {
+		dst.pidClash = dst.pidClash || (dst.pid != 0 && dst.pid != src.pid)
+		dst.pid = src.pid
+	}
+	dst.app = dst.app || src.app
+	dst.pidClash = dst.pidClash || src.pidClash
+}
+
+// phoneFrontPid is the process of the app in front: the tree root's, when the
+// dump marks the root as that process's application element and no other
+// parentless application element belongs to another process. Otherwise 0.
+func phoneFrontPid(all map[uint64]*phoneNode, referenced map[uint64]bool, rootID uint64) int {
+	root := all[rootID]
+	if !root.app || root.pidClash || root.pid > math.MaxInt32 {
+		return 0
+	}
+	for id, n := range all {
+		if !referenced[id] && n.app && n.pid != root.pid {
+			return 0
+		}
+	}
+	return int(root.pid)
 }
 
 // decodePhoneAX decodes a single dump into an axNode tree.
@@ -315,6 +349,13 @@ func decodePhoneAX(raw []byte) (*axNode, error) {
 
 // decodePhoneAXMerged unions several dumps by objectID; later dumps win.
 func decodePhoneAXMerged(raws ...[]byte) (*axNode, error) {
+	root, _, err := decodePhoneAXFront(raws...)
+	return root, err
+}
+
+// decodePhoneAXFront is decodePhoneAXMerged with the pid of the app in front,
+// or 0 when the dumps do not name one (see phoneFrontPid).
+func decodePhoneAXFront(raws ...[]byte) (*axNode, int, error) {
 	all := map[uint64]*phoneNode{}
 	for _, raw := range raws {
 		nodes, err := decodePhoneAXNodes(raw)
@@ -325,7 +366,7 @@ func decodePhoneAXMerged(raws ...[]byte) (*axNode, error) {
 			continue
 		}
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		for id, n := range nodes {
 			if cur, ok := all[id]; ok {
@@ -336,7 +377,7 @@ func decodePhoneAXMerged(raws ...[]byte) (*axNode, error) {
 		}
 	}
 	if len(all) == 0 {
-		return nil, errPhoneAXEmpty
+		return nil, 0, errPhoneAXEmpty
 	}
 
 	referenced := map[uint64]bool{}
@@ -356,7 +397,7 @@ func decodePhoneAXMerged(raws ...[]byte) (*axNode, error) {
 		}
 	}
 	if !found {
-		return nil, errors.New("phone accessibility dump has no root (cycle)")
+		return nil, 0, errors.New("phone accessibility dump has no root (cycle)")
 	}
 
 	seen := map[uint64]bool{}
@@ -373,7 +414,7 @@ func decodePhoneAXMerged(raws ...[]byte) (*axNode, error) {
 		}
 		return out
 	}
-	return build(rootID), nil
+	return build(rootID), phoneFrontPid(all, referenced, rootID), nil
 }
 
 func phoneArea(n *phoneNode) float64 {

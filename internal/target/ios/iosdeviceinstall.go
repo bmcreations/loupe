@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/bmcreations/loupe/internal/target"
 )
@@ -21,6 +22,7 @@ func (d *Device) InstallApp(ctx context.Context, archive string) (*target.AppIns
 		return nil, err
 	}
 	defer os.RemoveAll(dir)
+	began := time.Now()
 	app, err := UnpackApp(archive, dir)
 	if err != nil {
 		return nil, err
@@ -29,6 +31,7 @@ func (d *Device) InstallApp(ctx context.Context, archive string) (*target.AppIns
 	if err != nil {
 		return nil, err
 	}
+	unpack := time.Since(began)
 	team := codesignTeam(ctx, app)
 	js := filepath.Join(dir, "result.json")
 	out, runErr := devicectlInstall(ctx, d.device(), app, js)
@@ -36,7 +39,7 @@ func (d *Device) InstallApp(ctx context.Context, archive string) (*target.AppIns
 		// A launch with extensions needs the team, and the install moved
 		// the app's container.
 		d.noteInstall(bundle, team)
-		return &target.AppInstallResult{BundleID: bundle, Output: strings.TrimSpace(string(out))}, nil
+		return &target.AppInstallResult{BundleID: bundle, Output: strings.TrimSpace(string(out)), Unpack: unpack}, nil
 	}
 	if ctx.Err() != nil {
 		return nil, fmt.Errorf("devicectl install: %w", ctx.Err())

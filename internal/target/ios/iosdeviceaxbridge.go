@@ -9,6 +9,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
+	"time"
 
 	"github.com/bmcreations/loupe/internal/target"
 )
@@ -33,28 +35,39 @@ const maxAXFrame = 64 << 20
 // The phone's own path is untouched: ScreenSize and Tap still go through
 // simcap and CoreDevice; only the tree is new.
 func (d *Device) Inspect(ctx context.Context) (*target.UI, error) {
+	ui, _, err := d.phoneTree(ctx, d.ScreenSize)
+	return ui, err
+}
+
+// phoneTree dumps the tree once, in the device pixels size reports, with the
+// pid of the app in front, or 0.
+func (d *Device) phoneTree(ctx context.Context, size func(context.Context) (int, int, error)) (*target.UI, int, error) {
 	d.mu.Lock()
 	info, bin := d.info, d.simcap
 	d.mu.Unlock()
 	if bin == "" {
-		return nil, fmt.Errorf("simcap is not built (make simcap); it is what reaches a physical iPhone")
+		return nil, 0, fmt.Errorf("simcap is not built (make simcap); it is what reaches a physical iPhone")
 	}
 	if info.Transport != "wired" {
-		return nil, fmt.Errorf("%w: the accessibility tree comes over USB", ErrIOSStreamNeedsCable)
+		return nil, 0, fmt.Errorf("%w: the accessibility tree comes over USB", ErrIOSStreamNeedsCable)
 	}
-	w, h, err := d.ScreenSize(ctx)
+	w, h, err := size(ctx)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	frames, err := axBridgeDump(ctx, bin, info.UDID)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	root, err := decodePhoneAXMerged(frames...)
+	root, pid, err := decodePhoneAXFront(frames...)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	return phoneAXToUI(root, w, h)
+	ui, err := phoneAXToUI(root, w, h)
+	if err != nil {
+		return nil, 0, err
+	}
+	return ui, pid, nil
 }
 
 // axBridgeDump runs simcap-bridge for one tree dump and returns the raw dump
@@ -62,6 +75,11 @@ func (d *Device) Inspect(ctx context.Context) (*target.UI, error) {
 func axBridgeDump(ctx context.Context, simcapBin, udid string) ([][]byte, error) {
 	bridge := filepath.Join(filepath.Dir(simcapBin), simcapBridgeName)
 	cmd := exec.CommandContext(ctx, bridge, udid)
+	// A child of the bridge could hold stdout open after the bridge is
+	// killed, which would outlast ctx, so the whole process group goes.
+	cmd.SysProcAttr = target.ProcGroupAttr()
+	cmd.Cancel = func() error { return target.SignalGroup(cmd.Process.Pid, syscall.SIGKILL) }
+	cmd.WaitDelay = 2 * time.Second
 	var stderr strings.Builder
 	cmd.Stderr = &stderr
 	stdout, err := cmd.StdoutPipe()
@@ -76,6 +94,9 @@ func axBridgeDump(ctx context.Context, simcapBin, udid string) ([][]byte, error)
 	// then reap it.
 	_, _ = io.Copy(io.Discard, stdout)
 	waitErr := cmd.Wait()
+	if ctx.Err() != nil {
+		return nil, fmt.Errorf("%s: %w", simcapBridgeName, ctx.Err())
+	}
 	if waitErr != nil {
 		return nil, fmt.Errorf("%s: %v: %s", simcapBridgeName, waitErr, strings.TrimSpace(stderr.String()))
 	}

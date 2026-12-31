@@ -253,6 +253,8 @@ one on a ⇧⌘-drag, or from "Stop agent & flag" on the driving banner.
 - When nobody held the target, every agent is refused until one reads it. A
   holder that claimed through another loupe server counts as nobody here, as
   for `claimedBy`.
+- On [another server's target](remote-targets.md#claims), it stops agents that
+  drive the target through the server it was raised on, and is read there.
 - `loupe mcp` pushes the interrupt only to the session in `for`
   ([Routes](#routes)). Who is refused does not depend on who was told.
 - An interrupt with `to` stops that session instead, whoever holds the target. A

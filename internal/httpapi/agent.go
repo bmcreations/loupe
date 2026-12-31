@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"mime"
 	"mime/multipart"
 	"net/http"
@@ -136,6 +137,9 @@ type UIResponse struct {
 	// back, with ComposeError saying why it carries no names.
 	Composables  []*composetree.Composable `json:"composables,omitempty"`
 	ComposeError string                    `json:"composeError,omitempty"`
+	// ReactError is set only for ?react=1, and like ComposeError says why
+	// the tree carries no component names.
+	ReactError string `json:"reactError,omitempty"`
 }
 
 // handleUI reports the on-screen view hierarchy.
@@ -155,6 +159,11 @@ func (s *Server) handleUI(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotImplemented, ErrorResponse{
 			Error: fmt.Sprintf("target %q has no view hierarchy", t.ID()),
 		})
+		return
+	}
+	react, wantReact, err := parseReactQuery(r.URL.Query())
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: err.Error()})
 		return
 	}
 
@@ -177,6 +186,10 @@ func (s *Server) handleUI(w http.ResponseWriter, r *http.Request) {
 		// Before pruning: Prune copies nodes, so names set afterwards would
 		// land on the full tree and never reach an interactive=1 caller.
 		resp.Composables, resp.ComposeError = composables(ctx, t, ui.Root)
+	}
+	if wantReact {
+		// After compose, whose names it leaves alone, and before pruning.
+		resp.ReactError = s.reactNames(ctx, r, t, ui, react)
 	}
 	// Full tree by default. A hierarchy is mostly layout containers, so the
 	// pruned form is the one worth reading, but defaulting to it would make
@@ -409,6 +422,9 @@ type InputRequest struct {
 	// is refused unless that prompt is up.
 	Prompt string `json:"prompt,omitempty"`
 	Choice string `json:"choice,omitempty"`
+	// Ready makes the launch action wait until the app is ready before it
+	// answers. {} waits for the signals alone.
+	Ready *ReadyRequest `json:"ready,omitempty"`
 }
 
 // InputResponse is POST /api/input's 200. Matched is the node a tap with a
@@ -434,6 +450,9 @@ type InputResponse struct {
 	// Prompt is a different permission prompt that came up in place of the
 	// one an answer closed.
 	Prompt *PromptInfo `json:"prompt,omitempty"`
+	// Ready is a launch's wait when it got there; a wait that did not is a
+	// ReadyFailed with its own status.
+	Ready *LaunchReady `json:"ready,omitempty"`
 }
 
 // validateInputRequest checks that body -- the raw request bytes, decoded
@@ -555,18 +574,37 @@ func (s *Server) handleInput(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: err.Error()})
 		return
 	}
+	var readyDeadline time.Duration
+	if req.Ready != nil {
+		if req.Action != "launch" {
+			writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: "ready is only for the launch action"})
+			return
+		}
+		d, bad := req.Ready.limits("ready.expect", "ready.ms")
+		if bad != nil {
+			writeJSON(w, http.StatusBadRequest, bad)
+			return
+		}
+		readyDeadline = d
+	}
+	// wait is set for a launch with ready on a target of this server; a
+	// peer's owner does its own waiting.
+	var wait *launchWait
 	// A launch the target cannot do, or one naming something that is not
 	// a package, is answered before arbitration: under a hold it would
 	// otherwise be a 409 that no retry can turn into a launch. So are the
 	// extensions it names, for the same reason.
 	var launchExts []*registeredExtension
 	if req.Action == "launch" {
-		if _, isPeer := t.(*target.PeerTarget); isPeer {
+		if pt, isPeer := t.(*target.PeerTarget); isPeer {
 			if req.With != nil && len(*req.With) > 0 {
 				writeJSON(w, http.StatusNotImplemented, ErrorResponse{
 					Error: "launch extensions are local to a server and cannot run on a peer target",
 					Code:  ErrCodeNotSupported,
 				})
+				return
+			}
+			if req.Ready != nil && !checkPeerReady(w, r.Context(), pt) {
 				return
 			}
 		} else {
@@ -614,6 +652,12 @@ func (s *Server) handleInput(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 				launchExts = exts
+			}
+			if req.Ready != nil {
+				if wait, ok = s.newWait(w, r.Context(), t, req.Ready, readyDeadline); !ok {
+					return
+				}
+				wait.pkg = req.Package
 			}
 		}
 	}
@@ -770,6 +814,11 @@ func (s *Server) handleInput(w http.ResponseWriter, r *http.Request) {
 	if lb, ok := t.(target.LaunchBudgeter); ok && req.Action == "launch" {
 		timeout = max(timeout, lb.LaunchBudget())
 	}
+	// A peer's owner waits inside the forwarded call, so it gets the deadline
+	// on top of the launch.
+	if _, isPeer := t.(*target.PeerTarget); isPeer && req.Ready != nil {
+		timeout += readyDeadline
+	}
 	// A hold spends its ms waiting, so the round trips get agentTimeout on
 	// top of it.
 	if req.Action == "longPress" {
@@ -806,6 +855,11 @@ func (s *Server) handleInput(w http.ResponseWriter, r *http.Request) {
 	// launchedWith is each extension's part in a launch, skips included.
 	var launchedWith []target.LaunchedExtension
 	var answer promptAnswer
+	// out and launched are a local launch and when its launcher returned, and
+	// peerReady the wait a peer's owner ran.
+	var out launchOutcome
+	var launched time.Time
+	var peerReady *LaunchReady
 	switch req.Action {
 	case "tap", "swipe", "text", "key", "button":
 		// All five need an Actuator: tap/swipe/text/key run one of its
@@ -992,6 +1046,12 @@ func (s *Server) handleInput(w http.ResponseWriter, r *http.Request) {
 			status, rawOut, retry, err = pt.Forward(ctx, http.MethodPost, "/api/input", nil, body)
 			if err == nil && status != http.StatusOK {
 				err = &target.PeerError{Status: status, Body: rawOut, RetryAfter: retry}
+				// A wait that failed is still a launch that reached the device.
+				var failed ReadyFailed
+				if req.Ready != nil && json.Unmarshal(rawOut, &failed) == nil && failed.Launched {
+					acted = true
+					s.agentActed(t.ID(), req.Action, c)
+				}
 			}
 			if err == nil {
 				var ir struct {
@@ -999,6 +1059,7 @@ func (s *Server) handleInput(w http.ResponseWriter, r *http.Request) {
 					PID        int                        `json:"pid"`
 					Relaunched bool                       `json:"relaunched"`
 					With       []target.LaunchedExtension `json:"with"`
+					Ready      *LaunchReady               `json:"ready"`
 				}
 				if uerr := json.Unmarshal(rawOut, &ir); uerr != nil {
 					err = fmt.Errorf("%s answered /api/input with invalid launch response: %w", pt.Server(), uerr)
@@ -1006,7 +1067,12 @@ func (s *Server) handleInput(w http.ResponseWriter, r *http.Request) {
 					err = fmt.Errorf("%s answered /api/input without ok", pt.Server())
 				} else if ir.PID < 0 {
 					err = fmt.Errorf("%s answered /api/input with invalid pid %d", pt.Server(), ir.PID)
+				} else if req.Ready != nil && !*ir.OK {
+					err = fmt.Errorf("%s answered /api/input with ok false, so it did not wait", pt.Server())
+				} else if cerr := req.Ready.checkAnswer(ir.Ready, pt.Kind()); cerr != nil {
+					err = fmt.Errorf("%s answered /api/input %w", pt.Server(), cerr)
 				} else {
+					peerReady = ir.Ready
 					launchOK = *ir.OK
 					launchPID = ir.PID
 					relaunched = ir.Relaunched
@@ -1018,10 +1084,10 @@ func (s *Server) handleInput(w http.ResponseWriter, r *http.Request) {
 			launchWithTrace(extra, launchedWith)
 			break
 		}
-		var out launchOutcome
 		// Another app in front of a prepared build makes it stale.
 		end := s.previews.outside(t.ID())
-		out, err = s.launchApp(base, t, req, launchExts, timeout)
+		out, err = s.launchApp(base, t, req, launchExts, timeout, wait.beforeLaunch)
+		launched = s.previews.clock()
 		end("launch", req.Package, err == nil)
 		if out.Result != nil {
 			launchPID = out.Result.PID
@@ -1160,7 +1226,6 @@ func (s *Server) handleInput(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadGateway, ErrorResponse{Error: safeErr.Error()})
 		return
 	}
-	s.traceInputWith(r, t.ID(), req.Action, c, nil, extra)
 	if launchOK && !acted {
 		acted = true
 		switch {
@@ -1171,7 +1236,24 @@ func (s *Server) handleInput(w http.ResponseWriter, r *http.Request) {
 		}
 		s.agentActed(t.ID(), req.Action, c)
 	}
-	resp := InputResponse{OK: launchOK, Matched: matched, PID: launchPID, Relaunched: relaunched, With: launchedWith, Prompt: answer.next}
+	resp := InputResponse{OK: launchOK, Matched: matched, PID: launchPID, Relaunched: relaunched, With: launchedWith, Prompt: answer.next, Ready: peerReady}
+	if peerReady != nil {
+		extra["ready"] = peerReady
+	}
+	// The wait sends the device nothing. It runs on the request's context, not
+	// the launch's: it has a deadline of its own.
+	if wait != nil {
+		wait.c = c
+		got := wait.run(r.Context(), launched, out)
+		extra["ready"] = got.record()
+		if got.ok == nil {
+			s.traceInputWith(r, t.ID(), req.Action, c, nil, extra)
+			got.writeFailed(w, resp)
+			return
+		}
+		resp.Ready = got.ok
+	}
+	s.traceInputWith(r, t.ID(), req.Action, c, nil, extra)
 	writeJSON(w, http.StatusOK, resp)
 }
 
@@ -1928,6 +2010,70 @@ type InstallResponse struct {
 	// Launch is present when ?launch=1 asked to open the app. It is a
 	// separate verdict: the install above stands whatever it says.
 	Launch *LaunchResponse `json:"launch,omitempty"`
+	// Ready is present when ?ready=1 waited for that launch and the app got
+	// there. A wait that did not is a ReadyFailed with its own status.
+	Ready *LaunchReady `json:"ready,omitempty"`
+	// Spans says where the request's time went.
+	Spans *InstallSpans `json:"spans,omitempty"`
+}
+
+// InstallSpans splits an install request into consecutive spans in
+// milliseconds, counted from the handler's start. What the request takes
+// after the last one, writing the response and removing the staged upload, is
+// in the trace's request record.
+type InstallSpans struct {
+	// StageMs is reading the body and writing it to disk.
+	StageMs int64 `json:"stage"`
+	// UnpackMs is unpacking an iOS archive, or building APKs from an .aab. It
+	// is 0 for an APK, and for a refused iOS install, whose InstallMs holds it.
+	UnpackMs int64 `json:"unpack"`
+	// InstallMs is the package manager, simctl or devicectl.
+	InstallMs int64 `json:"install"`
+	// GapMs is from the install to the launch, or to the response when there
+	// is no launch.
+	GapMs    int64 `json:"gap"`
+	LaunchMs int64 `json:"launch"`
+}
+
+// slowInstallSpan is how long a span takes before the log names it.
+const slowInstallSpan = 2 * time.Second
+
+// installClock holds an install's boundaries between spans.
+type installClock struct {
+	began, staged, unpacked, installed time.Time
+}
+
+// Keep the original install response for callers that requested neither
+// readiness nor timings. Slow phases are still logged.
+func (c installClock) responseSpans(r *http.Request, wait *launchWait, id string, launching, done time.Time) *InstallSpans {
+	spans := c.spans(id, launching, done)
+	if wait == nil && r.URL.Query().Get("timings") != "1" {
+		return nil
+	}
+	return spans
+}
+
+// spans closes the clock and logs any slow span. launching and done are the
+// same instant when nothing was launched. Each span is a difference of
+// offsets from began, so rounding does not lose time between them.
+func (c installClock) spans(target string, launching, done time.Time) *InstallSpans {
+	at := func(t time.Time) int64 { return t.Sub(c.began).Milliseconds() }
+	sp := &InstallSpans{
+		StageMs:   at(c.staged),
+		UnpackMs:  at(c.unpacked) - at(c.staged),
+		InstallMs: at(c.installed) - at(c.unpacked),
+		GapMs:     at(launching) - at(c.installed),
+		LaunchMs:  at(done) - at(launching),
+	}
+	for _, s := range []struct {
+		name string
+		ms   int64
+	}{{"stage", sp.StageMs}, {"unpack", sp.UnpackMs}, {"install", sp.InstallMs}, {"gap", sp.GapMs}, {"launch", sp.LaunchMs}} {
+		if s.ms > slowInstallSpan.Milliseconds() {
+			log.Printf("install %s: %s took %d ms", target, s.name, s.ms)
+		}
+	}
+	return sp
 }
 
 // LaunchResponse is the outcome of ?launch=1 on /api/install. Code is
@@ -1987,6 +2133,12 @@ func (s *Server) handleInstall(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	// A target that cannot say when an app is ready refuses ?ready= here,
+	// before anything is staged or installed.
+	wait, ok := s.installWait(w, r, t)
+	if !ok {
+		return
+	}
 	// A declared length past the limit is refused before a byte is staged.
 	// A chunked body has none, and MaxBytesReader catches it mid-copy.
 	if r.ContentLength > maxInstallBytes {
@@ -2030,12 +2182,13 @@ func (s *Server) handleInstall(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 
 	if isIOS {
-		s.installIOS(w, r, t, appInst, ctx, apks[0], body.n, began)
+		s.installIOS(w, r, t, appInst, ctx, apks[0], body.n, began, wait)
 		return
 	}
 	// An .aab is a zip like an APK, so staging let it through, and adb would
 	// take it for an APK and fail on its manifest. bundletool builds the APKs
 	// this device takes from it, and those install like any base and splits.
+	clock := installClock{began: began, staged: time.Now()}
 	var splits []string
 	if slices.ContainsFunc(apks, android.IsBundle) {
 		if apks, ok = s.bundleAPKs(w, r, t, ctx, apks, dir, body.n, began); !ok {
@@ -2045,12 +2198,14 @@ func (s *Server) handleInstall(w http.ResponseWriter, r *http.Request) {
 			splits = append(splits, filepath.Base(p))
 		}
 	}
+	clock.unpacked = time.Now()
 	opts := target.InstallOptions{AllowTest: r.URL.Query().Get("allowTest") == "1", Downgrade: downgrade}
 	// An install outside the preview leaves its prepared build stale.
 	end := s.previews.outside(t.ID())
 	res, err := inst.Install(ctx, apks, opts)
+	clock.installed = time.Now()
 	end("install", "", err == nil)
-	resp := InstallResponse{Target: t.ID(), Bytes: body.n, TookMs: time.Since(began).Milliseconds(), Splits: splits}
+	resp := InstallResponse{Target: t.ID(), Bytes: body.n, TookMs: clock.installed.Sub(began).Milliseconds(), Splits: splits}
 	rec := map[string]any{
 		"kind": "agent", "target": t.ID(), "action": "install",
 		"ua": r.UserAgent(), "bytes": body.n, "apks": len(apks), "tookMs": resp.TookMs,
@@ -2073,15 +2228,14 @@ func (s *Server) handleInstall(w http.ResponseWriter, r *http.Request) {
 			rec["package"] = resp.Package
 		}
 		s.trace.Record(rec)
-		if r.URL.Query().Get("launch") == "1" {
-			resp.Launch = s.launchInstalled(r, t, resp.Package, resp.PackageError)
-		}
-		writeJSON(w, http.StatusOK, resp)
+		s.writeInstalled(w, r, t, resp, resp.PackageError, wait, clock)
 	case isRefused:
 		rec["outcome"], rec["code"] = "refused", refused.Code
 		s.trace.Record(rec)
 		resp.Output, resp.Code, resp.Reason = refused.Output, refused.Code, refused.Reason
 		resp.Hint = installHint(refused.Code, opts.Downgrade, splits != nil)
+		now := time.Now()
+		resp.Spans = clock.responseSpans(r, wait, t.ID(), now, now)
 		writeJSON(w, http.StatusUnprocessableEntity, resp)
 	default:
 		rec["outcome"], rec["err"] = "error", err.Error()
@@ -2274,9 +2428,15 @@ func (s *Server) handleUninstall(w http.ResponseWriter, r *http.Request) {
 // to over ios.maxAppBytes is a 413, as an upload over maxInstallBytes is;
 // the device refusing an app, a 422 naming CoreDevice's or simctl's error.
 func (s *Server) installIOS(w http.ResponseWriter, r *http.Request, t target.Target, inst target.AppInstaller,
-	ctx context.Context, archive string, n int64, began time.Time) {
+	ctx context.Context, archive string, n int64, began time.Time, wait *launchWait) {
+	clock := installClock{began: began, staged: time.Now()}
 	res, err := inst.InstallApp(ctx, archive)
-	resp := InstallResponse{Target: t.ID(), Bytes: n, TookMs: time.Since(began).Milliseconds()}
+	clock.installed = time.Now()
+	clock.unpacked = clock.staged
+	if res != nil {
+		clock.unpacked = clock.staged.Add(res.Unpack)
+	}
+	resp := InstallResponse{Target: t.ID(), Bytes: n, TookMs: clock.installed.Sub(began).Milliseconds()}
 	rec := map[string]any{
 		"kind": "agent", "target": t.ID(), "action": "install",
 		"ua": r.UserAgent(), "bytes": n, "tookMs": resp.TookMs,
@@ -2287,10 +2447,7 @@ func (s *Server) installIOS(w http.ResponseWriter, r *http.Request, t target.Tar
 		rec["outcome"], rec["package"] = "ok", res.BundleID
 		s.trace.Record(rec)
 		resp.OK, resp.Output, resp.Package = true, res.Output, res.BundleID
-		if r.URL.Query().Get("launch") == "1" {
-			resp.Launch = s.launchInstalled(r, t, resp.Package, "")
-		}
-		writeJSON(w, http.StatusOK, resp)
+		s.writeInstalled(w, r, t, resp, "", wait, clock)
 	case errors.Is(err, ios.ErrAppTooLarge):
 		rec["outcome"] = "tooLarge"
 		s.trace.Record(rec)
@@ -2303,6 +2460,8 @@ func (s *Server) installIOS(w http.ResponseWriter, r *http.Request, t target.Tar
 		rec["outcome"], rec["code"] = "refused", refused.Code
 		s.trace.Record(rec)
 		resp.Output, resp.Code, resp.Reason = refused.Output, refused.Code, refused.Reason
+		now := time.Now()
+		resp.Spans = clock.responseSpans(r, wait, t.ID(), now, now)
 		writeJSON(w, http.StatusUnprocessableEntity, resp)
 	default:
 		rec["outcome"], rec["err"] = "error", err.Error()
@@ -2351,24 +2510,55 @@ func (s *Server) installedPackage(ctx context.Context, r *http.Request, apks []s
 	return "", err.Error()
 }
 
+// writeInstalled answers an install that went through, after ?launch=1 and
+// its ?ready= wait when they were asked for.
+func (s *Server) writeInstalled(w http.ResponseWriter, r *http.Request, t target.Target, resp InstallResponse, pkgErr string, wait *launchWait, clock installClock) {
+	launching := time.Now()
+	done := launching
+	if r.URL.Query().Get("launch") == "1" {
+		launch, ready := s.launchInstalled(r, t, resp.Package, pkgErr, wait)
+		resp.Launch = launch
+		done = time.Now()
+		if ready != nil {
+			done = launching.Add(time.Duration(launch.TookMs) * time.Millisecond)
+			if ready.ok == nil {
+				clock.spans(t.ID(), launching, done)
+				ready.writeFailed(w, launch)
+				return
+			}
+			resp.Ready = ready.ok
+		}
+	}
+	resp.Spans = clock.responseSpans(r, wait, t.ID(), launching, done)
+	writeJSON(w, http.StatusOK, resp)
+}
+
 // launchInstalled is ?launch=1: the launch action of /api/input, arbitrated
 // and traced the same way, against the package the install just put there.
-func (s *Server) launchInstalled(r *http.Request, t target.Target, pkg, pkgErr string) *LaunchResponse {
+// wait, when not nil, then waits for the app; a launch that failed has none.
+func (s *Server) launchInstalled(r *http.Request, t target.Target, pkg, pkgErr string, wait *launchWait) (out *LaunchResponse, ready *readyResult) {
 	began := time.Now()
-	out := &LaunchResponse{}
-	defer func() { out.TookMs = time.Since(began).Milliseconds() }()
+	out = &LaunchResponse{}
+	// TookMs is the launch's: the wait after it is not part of it.
+	var returned time.Time
+	defer func() {
+		if returned.IsZero() {
+			returned = time.Now()
+		}
+		out.TookMs = returned.Sub(began).Milliseconds()
+	}()
 	if pkg == "" || pkgErr != "" {
 		out.Error = "not launched: " + pkgErr
-		return out
+		return out, nil
 	}
 	if _, ok := t.(target.Launcher); !ok {
 		out.Error = fmt.Sprintf("target %q cannot launch an app", t.ID())
-		return out
+		return out, nil
 	}
 	c := s.inputCaller(r, t.ID())
 	if refused := s.mayAct(r, t.ID(), "launch", c); refused != nil {
 		out.Error, out.Code, out.RetryAfterMs = refused.Error, refused.Code, refused.RetryAfterMs
-		return out
+		return out, nil
 	}
 	timeout := launchTimeout
 	if lb, ok := t.(target.LaunchBudgeter); ok {
@@ -2376,18 +2566,24 @@ func (s *Server) launchInstalled(r *http.Request, t target.Target, pkg, pkgErr s
 	}
 	// The launch POST /api/input runs with no with: every launch extension
 	// that can serve it, the rest skipped.
+	var before func(context.Context) context.Context
+	if wait != nil {
+		wait.pkg, wait.c = pkg, c
+		before = wait.beforeLaunch
+	}
 	end := s.previews.outside(t.ID())
-	res, err := s.launchApp(r.Context(), t, InputRequest{Action: "launch", Package: pkg}, nil, timeout)
+	res, err := s.launchApp(r.Context(), t, InputRequest{Action: "launch", Package: pkg}, nil, timeout, before)
+	launched := s.previews.clock()
 	end("launch", pkg, err == nil)
 	extra := launchTrace(pkg, "", res.Result, began)
 	launchWithTrace(extra, res.With)
-	s.traceInputWith(r, t.ID(), "launch", c, err, extra)
 	out.With = res.With
 	if err != nil {
+		s.traceInputWith(r, t.ID(), "launch", c, err, extra)
 		s.agentFailed(t.ID(), "launch", c)
 		out.Error = err.Error()
 		out.Code, _, _ = launchErrCode(err)
-		return out
+		return out, nil
 	}
 	s.inputs.touch(t.ID(), time.Now())
 	s.agentActed(t.ID(), "launch", c)
@@ -2395,7 +2591,13 @@ func (s *Server) launchInstalled(r *http.Request, t target.Target, pkg, pkgErr s
 	if res.Result != nil {
 		out.Activity, out.PID = res.Result.Activity, res.Result.PID
 	}
-	return out
+	returned = time.Now()
+	if wait != nil {
+		got := wait.run(r.Context(), launched, res)
+		ready, extra["ready"] = &got, got.record()
+	}
+	s.traceInputWith(r, t.ID(), "launch", c, nil, extra)
+	return out, ready
 }
 
 // stageAPKs writes the upload into dir and returns the paths, in the order
@@ -2468,11 +2670,27 @@ func stageAPK(src io.Reader, dir string, i int) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if _, err := io.Copy(f, br); err != nil {
+	if err := copyStaged(f, br); err != nil {
 		f.Close()
 		return "", err
 	}
 	return p, f.Close()
+}
+
+// stageWriteChunk is how much of an upload goes to the disk in one write. An
+// upload arrives a few KiB at a time, and each write call can stall for
+// milliseconds on a busy disk.
+const stageWriteChunk = 1 << 20
+
+// copyStaged copies an upload to dst, stageWriteChunk at a time.
+func copyStaged(dst io.Writer, src io.Reader) error {
+	// Only Write: given a file's ReadFrom, w would hand it src and buffer
+	// nothing.
+	w := bufio.NewWriterSize(struct{ io.Writer }{dst}, stageWriteChunk)
+	if _, err := io.Copy(w, src); err != nil {
+		return err
+	}
+	return w.Flush()
 }
 
 // countingReader counts what an upload delivered, for the trace and the
@@ -2887,12 +3105,31 @@ func (s *Server) peerInstall(w http.ResponseWriter, r *http.Request, pt *target.
 		})
 		return
 	}
+	// The owner waits; this server refuses what it could not forward before
+	// it reads the body.
+	ready, readyDeadline, bad := installReady(r.URL.Query())
+	if bad != nil {
+		writeJSON(w, http.StatusBadRequest, bad)
+		return
+	}
+	if ready != nil && !checkPeerReady(w, r.Context(), pt) {
+		return
+	}
 	s.awake.Touch(agentAwake)
 
 	q := url.Values{"target": {pt.OwnerID()}}
-	for _, key := range []string{"allowTest", "downgrade", "launch", "package"} {
+	for _, key := range []string{"allowTest", "downgrade", "launch", "package", "timings"} {
 		if v := r.URL.Query().Get(key); v != "" {
 			q.Set(key, v)
+		}
+	}
+	if ready != nil {
+		q.Set("ready", "1")
+		if ready.Expect != nil {
+			q.Set("expect", *ready.Expect)
+		}
+		if ready.Ms != nil {
+			q.Set("readyMs", strconv.Itoa(*ready.Ms))
 		}
 	}
 	c := s.inputCaller(r, pt.ID())
@@ -2902,7 +3139,7 @@ func (s *Server) peerInstall(w http.ResponseWriter, r *http.Request, pt *target.
 	}
 
 	body := &countingReader{r: http.MaxBytesReader(w, r.Body, maxInstallBytes)}
-	ctx, cancel := context.WithTimeout(r.Context(), installTimeout+30*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), installTimeout+30*time.Second+readyDeadline)
 	defer cancel()
 	resp, err := s.peerStream(ctx, pt, http.MethodPost, "/api/install?"+q.Encode(), hdr, body, r.ContentLength)
 	if err != nil {
@@ -2948,14 +3185,27 @@ func (s *Server) peerInstall(w http.ResponseWriter, r *http.Request, pt *target.
 		writeJSON(w, http.StatusBadGateway, ErrorResponse{Error: rerr.Error(), Code: ErrCodeServerDown})
 		return
 	}
-	outcome := "ok"
-	if resp.StatusCode != http.StatusOK {
-		outcome = "error"
+	var unwaited error
+	if ready != nil && resp.StatusCode == http.StatusOK {
+		unwaited = ready.checkInstalled(respBody, pt.Kind())
 	}
-	s.trace.Record(map[string]any{
+	record := map[string]any{
 		"kind": "agent", "target": pt.ID(), "action": "install", "ua": r.UserAgent(),
-		"bytes": body.n, "tookMs": time.Since(began).Milliseconds(), "outcome": outcome,
-	})
+		"bytes": body.n, "tookMs": time.Since(began).Milliseconds(), "outcome": "ok",
+	}
+	if resp.StatusCode != http.StatusOK || unwaited != nil {
+		record["outcome"] = "error"
+	}
+	if unwaited != nil {
+		record["err"] = unwaited.Error()
+	}
+	s.trace.Record(record)
+	if unwaited != nil {
+		writeJSON(w, http.StatusBadGateway, ErrorResponse{Error: fmt.Sprintf(
+			"%s answered /api/install %v: the app may be installed and launched, so read the screen before trying again",
+			pt.Server(), unwaited)})
+		return
+	}
 	ct := resp.Header.Get("Content-Type")
 	if ct == "" {
 		ct = "application/json"

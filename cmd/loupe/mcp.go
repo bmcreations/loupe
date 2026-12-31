@@ -71,6 +71,7 @@ func runMCP(args []string) int {
 		logger.Print(err)
 		return 1
 	}
+	c.Log = logger
 	var share *mcpShare
 	if sc := c.Scope(); sc != nil {
 		if f.target != "" && f.target != sc.Target {

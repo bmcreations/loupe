@@ -2,6 +2,7 @@ package ios
 
 import (
 	"archive/zip"
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -138,6 +139,7 @@ func extract(rt *os.Root, zr *zip.ReadCloser, bundle, root string) error {
 	// re-check its d parents. One stays a directory: nothing here replaces a
 	// directory, and a link is only made where nothing was.
 	dirs := map[string]struct{}{}
+	w := bufio.NewWriterSize(nil, writeChunk)
 	for _, f := range zr.File {
 		name := filepath.ToSlash(f.Name)
 		if name != bundle+"/" && !strings.HasPrefix(name, bundle+"/") || macMetadata(name) {
@@ -164,7 +166,7 @@ func extract(rt *os.Root, zr *zip.ReadCloser, bundle, root string) error {
 		if strings.Count(filepath.ToSlash(rel), "/") >= maxAppDepth {
 			return fmt.Errorf("%w: %s is nested over %d directories deep", ErrNotIOSApp, f.Name, maxAppDepth)
 		}
-		if err := unpackEntry(rt, f, root, rel, dirs, &left); err != nil {
+		if err := unpackEntry(rt, f, root, rel, dirs, w, &left); err != nil {
 			return err
 		}
 	}
@@ -222,7 +224,7 @@ func within(root, p string) bool {
 // not by an error loupe can tell from a failed write. So the parents are
 // checked first, and each must be a directory this unpack made: an entry
 // stored under a link is refused, however the link ends up resolving.
-func unpackEntry(rt *os.Root, f *zip.File, root, rel string, dirs map[string]struct{}, left *int64) error {
+func unpackEntry(rt *os.Root, f *zip.File, root, rel string, dirs map[string]struct{}, w *bufio.Writer, left *int64) error {
 	mode := f.Mode()
 	parts := strings.Split(filepath.ToSlash(rel), "/")
 	last := len(parts) - 1
@@ -300,7 +302,7 @@ func unpackEntry(rt *os.Root, f *zip.File, root, rel string, dirs map[string]str
 	if err != nil {
 		return err
 	}
-	if err := copyCapped(out, rc, left); err != nil {
+	if err := copyEntry(w, out, rc, left); err != nil {
 		out.Close()
 		var sr srcReadError
 		if errors.As(err, &sr) {
@@ -429,6 +431,23 @@ func resolveLink(rt *os.Root, p string, steps *int) linkResult {
 		todo = append(strings.Split(to, "/"), todo...)
 	}
 	return linkInside
+}
+
+// writeChunk is how much of an entry goes to the disk in one write. A write
+// call can stall for milliseconds on a busy disk, and a decompressor hands
+// out a few KiB a time, so writing as it reads turns a 70 MB framework into
+// thousands of chances to stall.
+const writeChunk = 1 << 20
+
+// copyEntry is copyCapped into out, a chunk of w at a time.
+func copyEntry(w *bufio.Writer, out io.Writer, src io.Reader, left *int64) error {
+	// Only Write: given a file's ReadFrom, w would hand it src and buffer
+	// nothing.
+	w.Reset(struct{ io.Writer }{out})
+	if err := copyCapped(w, src, left); err != nil {
+		return err
+	}
+	return w.Flush()
 }
 
 // srcReadError marks a failure from reading the archive entry rather than

@@ -80,8 +80,17 @@ come through, and so does a `glos:` row's `limitations`; see [agent-api.md](agen
 `package` narrows only to Expo Go, `tag: "ReactNativeJS"` narrows to the
 app. `install` takes Android APKs or an `.aab`, and on a `sim:` or `ios:`
 target one `.app` directory (the tool zips it), an `.ipa` or a zipped `.app`,
-and returns the bundle ID as `package`. Its `downgrade`, as `/api/install`
-takes it, and `uninstall`, which takes `package`, are Android only. `boot` takes `wait` as `/api/devices/boot` does
+and returns the bundle ID as `package`. Set `timings: true` to measure an install
+without a readiness wait. A readiness request includes timings automatically.
+On success, both options include `clientMs` and, on servers that support
+timings, `spans` in the response and the MCP server's stderr log. A refusal
+or failed wait returns a tool error. Check stderr for client timings and
+any server timings available. The client measures `zip`,
+`claim`, `request` (from upload to the last response byte) and `total`
+in milliseconds.
+
+Only Android supports `downgrade` and the `uninstall` tool, which takes
+`package`. `boot` takes `wait` as `/api/devices/boot` does
 (`10m`, or `0` to return at once), and `boot_status` reports on an AVD's or a
 simulator's boot still running; it reads only and claims nothing. Once it says
 `up` on a simulator, `boot` again before driving it (see
@@ -100,6 +109,41 @@ at stage `ready`, the signals of the last sample. Both claim the target.
 that can serve the launch and lists the rest as skipped; `[]` or `["none"]`
 loads none; names load exactly those or fail. The answer's `with` names each
 extension loaded or skipped, and why.
+
+`launch` and `install` can wait until the app is usable
+([Waiting for a launched app](agent-api.md#waiting-for-a-launched-app)). Ask
+for a screen by its text:
+
+```json
+{"target":"<id>","package":"com.example.app","expect":"Sign in"}
+```
+
+```json
+{"target":"<id>","paths":["/path/to/app.apk"],"launch":true,"expect":"Sign in"}
+```
+
+The first is `launch`, the second `install`. `ready: true` waits for the app to
+be in front with a tree that has stopped changing. `expect` also requires that
+text, 1 to 256 bytes, case-sensitive. `ready_ms` is the deadline, 10000 by
+default and at most 120000. `expect` or `ready_ms` implies `ready`, and on
+`install` all three need `launch`. A launch step of `sequence` takes
+`"ready":{"expect":"Sign in","ms":20000}`.
+
+A settled tree does not say which screen is up, and `signals.drawn` (Android
+only) says a frame completed, not what it shows. `expect` is what tells screens
+apart.
+
+A wait that fails is an error with its `code` (`exited`, `promptBlocked`,
+`canceled`, `notForeground`, `noTree`, `notDrawn`, `expectMissing` or
+`unsettled`) that says the app was launched and left as it is. Read the screen
+with `ui` rather than launching again.
+
+| If you see | What happened | What to do |
+|---|---|---|
+| `readyUnsupported` | The target could not perform the wait. Nothing was installed or launched. | Check [target support](agent-api.md#what-each-target-proves). |
+| `no "launch-ready"` or `could not check` | The client could not confirm support through `/api/version`. It sent no claim, install or launch. | Check the connection and server version. Update the server or omit the wait. |
+| `without showing the app is ready` | The server returned success without the requested evidence. The client sent the call once. Later steps in a sequence may have run. | Read the screen before retrying. |
+| `installed, but the launch failed` | Installation succeeded. The wait never started. | Check the launch error before trying to open the installed app again. |
 
 `answer_prompt` answers a system permission prompt on an Android phone, an
 emulator or an iOS simulator. `ui` puts the prompt on its own line under the
@@ -475,14 +519,14 @@ session's agent name is `claude`.
   `loupe mcp` searches its working directory (never `/` or the home
   directory) for each node's text or desc as a string literal, and for its
   id: an Android view id as `R.id.<name>` or `@+id/<name>`, another id as a
-  quoted string. Text kept in a resource is followed to the code that reads
+  quoted string, each as a whole word. Text kept in a resource is followed to the code that reads
   it: an Android `<string name="k">` (escapes such as `\'` undone) to
   `R.string.k`, `Res.string.k` (Compose Multiplatform) and `@string/k`, an
   iOS `.strings` or `.xcstrings` key to the quoted key. App code comes
   first, then the resource line; tests and comments only when nothing else
   matches. Text that comes from data matches nothing, and the message then
-  names no source. The search skips hidden and build directories and stops
-  after 300 ms. With `-edit`, the message also quotes the numbered lines
+  names no source. The search skips hidden and build directories and
+  symlinks, and stops after 300 ms. With `-edit`, the message also quotes the numbered lines
   around the first match, so an agent can change them with `edit_source`
   without reading the file.
 - Flags already on the server when `loupe mcp` starts are not sent.

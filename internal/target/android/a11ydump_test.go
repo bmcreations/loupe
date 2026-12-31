@@ -69,6 +69,9 @@ func TestInspectReadsScrollActionsFromTheA11yDump(t *testing.T) {
 	if list == nil || list.ScrollBackward == nil || list.ScrollForward == nil {
 		t.Fatalf("scrollable node = %+v; want both scroll actions set", list)
 	}
+	if ui.Root.AndroidPackage != "p" || list.AndroidPackage != "p" {
+		t.Fatalf("a11y root package = %q, list package = %q, want p", ui.Root.AndroidPackage, list.AndroidPackage)
+	}
 	if *list.ScrollBackward || !*list.ScrollForward {
 		t.Fatalf("backward = %v, forward = %v; want false, true (a list at its top)", *list.ScrollBackward, *list.ScrollForward)
 	}
@@ -97,7 +100,7 @@ func TestInspectFallsBackToUIAutomatorWhenTheA11yDumpFails(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ui.Root.ID != "p:id/list" || ui.Root.ScrollBackward != nil {
+	if ui.Root.AndroidPackage != "p" || ui.Root.ID != "p:id/list" || ui.Root.ScrollBackward != nil {
 		t.Fatalf("root = %+v; want uiautomator's tree, with no scroll actions", ui.Root)
 	}
 }

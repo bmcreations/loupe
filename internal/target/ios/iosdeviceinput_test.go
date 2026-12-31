@@ -532,6 +532,25 @@ func TestAssembleRepliesFoldsOnlyIntoAnErrAndNeverCountsAContinuation(t *testing
 // raced the shim's start (a fresh script can take over 200ms to exec when the
 // machine is busy), so the wake sometimes timed out before the shim ran at all.
 func TestPhoneInputARealWakeThatHangsIsBounded(t *testing.T) {
+	shrink(t, &iosWakeTimeout, time.Minute)
+	testDeviceCtlCancellation(t, "devicectl device info details --device CORE-ID", func(ctx context.Context) error {
+		err := wakeIOSDevice(ctx, "CORE-ID")
+		if ctx.Err() != nil && err != nil && !strings.Contains(err.Error(), "timed out") && !strings.Contains(err.Error(), "cancelled") {
+			t.Errorf("wake = %v; want an error saying it was cut short", err)
+		}
+		return err
+	})
+}
+
+func TestReadyDeviceCtlCancellation(t *testing.T) {
+	testDeviceCtlCancellation(t, "devicectl device info processes --device CORE-ID", func(ctx context.Context) error {
+		_, err := devicectl(ctx, nil, "device", "info", "processes", "--device", "CORE-ID")
+		return err
+	})
+}
+
+func testDeviceCtlCancellation(t *testing.T, wantArgs string, run func(context.Context) error) {
+	t.Helper()
 	shim := t.TempDir()
 	argsPath := filepath.Join(shim, "args")
 	pidPath := filepath.Join(shim, "pids")
@@ -543,12 +562,10 @@ func TestPhoneInputARealWakeThatHangsIsBounded(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", shim+string(os.PathListSeparator)+os.Getenv("PATH"))
-	shrink(t, &iosWakeTimeout, time.Minute)
-
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	done := make(chan error, 1)
-	go func() { done <- wakeIOSDevice(ctx, "CORE-ID") }()
+	go func() { done <- run(ctx) }()
 
 	var shell, sleeper int
 	ready := time.After(20 * time.Second)
@@ -556,9 +573,9 @@ func TestPhoneInputARealWakeThatHangsIsBounded(t *testing.T) {
 		select {
 		case err := <-done:
 			if errors.Is(err, syscall.EPERM) {
-				t.Skipf("this environment forbids the wake's setpgid: %v", err)
+				t.Skipf("this environment forbids devicectl setpgid: %v", err)
 			}
-			t.Fatalf("the wake ended before the shim was running: %v", err)
+			t.Fatalf("devicectl ended before the shim was running: %v", err)
 		case <-ready:
 			t.Fatal("the shim never recorded its pids")
 		case <-time.After(10 * time.Millisecond):
@@ -576,17 +593,17 @@ func TestPhoneInputARealWakeThatHangsIsBounded(t *testing.T) {
 	case err := <-done:
 		// The WaitDelay backstop is 2s; a group kill returns well before it.
 		if took := time.Since(began); took > 1500*time.Millisecond {
-			t.Errorf("the wake took %v to end after its context did; the group kill did not reach the grandchild", took)
+			t.Errorf("devicectl took %v to end after its context did; the group kill did not reach the grandchild", took)
 		}
-		if err == nil || !strings.Contains(err.Error(), "timed out") && !strings.Contains(err.Error(), "cancelled") {
-			t.Errorf("wake = %v; want an error saying it was cut short", err)
+		if err == nil {
+			t.Error("devicectl succeeded after cancellation")
 		}
 	case <-time.After(5 * time.Second):
 		_ = target.SignalGroup(shell, syscall.SIGKILL)
-		t.Fatal("the wake did not return after its context ended")
+		t.Fatal("devicectl did not return after its context ended")
 	}
 
-	if got := readTrim(t, argsPath); got != "devicectl device info details --device CORE-ID" {
+	if got := readTrim(t, argsPath); got != wantArgs {
 		t.Errorf("xcrun args = %q", got)
 	}
 	// The group id is the shim's pid: both the shell and its sleep must be gone.
@@ -597,7 +614,7 @@ func TestPhoneInputARealWakeThatHangsIsBounded(t *testing.T) {
 		}
 		if time.Now().After(deadline) {
 			_ = target.SignalGroup(shell, syscall.SIGKILL)
-			t.Fatalf("process group %d (shell %d, sleep %d) outlived the wake", shell, shell, sleeper)
+			t.Fatalf("process group %d (shell %d, sleep %d) outlived devicectl", shell, shell, sleeper)
 		}
 		time.Sleep(20 * time.Millisecond)
 	}

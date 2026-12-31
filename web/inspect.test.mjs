@@ -778,6 +778,237 @@ test('no composeError leaves the note hidden', async () => {
   assert.equal(sheet.querySelector('.inspectComposeError').hidden, true);
 });
 
+// --- React sources (/api/ui?react=1) -----------------------------------
+
+const tipCard = {
+  class: 'Other', component: 'TipCard', source: 'src/components/TipCard.tsx:12',
+  bounds: [48, 300, 1158, 700], center: [603, 500], children: [],
+};
+
+test('a node a React component rendered is named after it, with its source', () => {
+  assert.equal(rowLabel(tipCard).cls, 'TipCard');
+  const lines = describeNode(tipCard);
+  const at = lines.indexOf('class: Other');
+  assert.deepEqual(lines.slice(at, at + 3), ['class: Other', 'component: TipCard', 'source: src/components/TipCard.tsx:12']);
+});
+
+// reactSheet mounts the sheet on a target the test can change, with Metro
+// answering pages and /api/ui answering ui(url).
+function reactSheet(target, { pages = [{ id: 'p-1', identity: 'first', deviceName: 'iPhone 17', appId: 'com.example' }], pagesStatus = 200, ui = () => ({}) } = {}) {
+  installFakeDom();
+  const urls = [];
+  const opened = [];
+  const state = { target, pages, pagesStatus };
+  const layer = document.createElement('div');
+  const sheet = document.createElement('div');
+  const m = mount(layer, {
+    targetId: () => state.target,
+    screenRect: () => ({ left: 0, top: 0, width: 1206, height: 2622 }),
+    fetchImpl: async (url) => {
+      urls.push(url);
+      if (url === '/api/ext/metro/pages') {
+        return jsonResponse(state.pagesStatus, state.pagesStatus === 200 ? { pages: state.pages } : { error: 'metroUnreachable', message: 'No Metro on port 8081.' });
+      }
+      const root = { class: 'Application', bounds: [0, 0, 1206, 2622], children: [url.includes('react=1') ? tipCard : { ...tipCard, component: undefined, source: undefined }] };
+      return jsonResponse(200, { width: 1206, height: 2622, rotation: 0, nodes: [root], ...ui(url) });
+    },
+    sheet, openSource: (n) => opened.push(n.source),
+  });
+  const btn = sheet.querySelector('.inspectReact');
+  const pick = sheet.querySelector('.inspectReactPage');
+  const note = sheet.querySelector('.inspectReactError');
+  return { m, sheet, layer, urls, opened, state, btn, pick, note, asked: () => urls.filter((u) => u.includes('react=1')) };
+}
+
+test('a simulator asks for React sources once the toggle is on, and the source opens', async () => {
+  const t = reactSheet('sim:A');
+  t.m.run();
+  await tick(3);
+  assert.deepEqual(t.urls, ['/api/ui?target=sim%3AA']);
+  t.btn.dispatch('click');
+  await tick(6);
+  assert.equal(t.btn.getAttribute('aria-pressed'), 'true');
+  assert.deepEqual(t.urls.slice(1), ['/api/ext/metro/pages', '/api/ui?target=sim%3AA&react=1']);
+  t.layer.dispatch('click', { clientX: 603, clientY: 500 });
+  const link = t.sheet.querySelector('.inspectSource');
+  assert.equal(link.textContent, 'src/components/TipCard.tsx:12');
+  link.dispatch('click');
+  assert.deepEqual(t.opened, ['src/components/TipCard.tsx:12']);
+  t.btn.dispatch('click');
+  await tick(3);
+  assert.equal(t.btn.getAttribute('aria-pressed'), 'false');
+  assert.equal(t.urls.at(-1), '/api/ui?target=sim%3AA');
+});
+
+test('any other device asks for nothing until its app is picked', async () => {
+  const t = reactSheet('emulator-5554', { pages: [{ id: 'p&1', identity: 'chosen', deviceName: 'Pixel 9', appId: 'com.example' }, { id: 'p-2', identity: 'second', deviceName: 'Pixel 9', appId: 'com.example' }] });
+  t.m.run();
+  await tick(3);
+  t.btn.dispatch('click');
+  await tick(6);
+  assert.equal(t.pick.hidden, false);
+  assert.deepEqual(t.pick.children.map((o) => o.textContent), ['Choose the app', 'Pixel 9 · com.example (p&1)', 'Pixel 9 · com.example (p-2)']);
+  t.sheet.querySelector('.inspectHeaderBtn').dispatch('click');
+  await tick(3);
+  assert.deepEqual(t.asked(), []);
+  t.pick.value = 'p&1';
+  t.pick.dispatch('change');
+  await tick(3);
+  assert.deepEqual(t.asked(), ['/api/ui?target=emulator-5554&react=1&page=p%261&pageIdentity=chosen']);
+});
+
+test('a reused page turns React off even if the next list looks unchanged, with no simulator fallback', async () => {
+  let changed = false;
+  const t = reactSheet('sim:A', { ui: () => changed ? { reactError: 'metro: pageChanged: choose again' } : {} });
+  t.m.run();
+  await tick(3);
+  t.btn.dispatch('click');
+  await tick(6);
+  t.pick.value = 'p-1';
+  t.pick.dispatch('change');
+  await tick(3);
+  changed = true;
+  const refresh = t.sheet.querySelector('.inspectHeaderBtn');
+  refresh.dispatch('click');
+  await tick(6);
+  assert.equal(t.asked().at(-1), '/api/ui?target=sim%3AA&react=1&page=p-1&pageIdentity=first');
+  assert.equal(t.btn.getAttribute('aria-pressed'), 'false');
+  assert.equal(t.pick.hidden, true);
+  assert.match(t.note.textContent, /choose an app/);
+  changed = false;
+  t.state.pages = [{ ...t.state.pages[0], identity: 'replacement' }];
+  refresh.dispatch('click');
+  await tick(3);
+  t.btn.dispatch('click');
+  await tick(6);
+  refresh.dispatch('click');
+  await tick(3);
+  assert.equal(t.asked().length, 3, 'must choose the app again, even on a simulator');
+  t.pick.value = 'p-1';
+  t.pick.dispatch('change');
+  await tick(3);
+  assert.equal(t.asked().at(-1), '/api/ui?target=sim%3AA&react=1&page=p-1&pageIdentity=replacement');
+});
+
+test('relisting after a source error cannot replace the selected identity', async () => {
+  const t = reactSheet('emulator-5554', { ui: (url) => url.includes('react=1') ? { reactError: 'no views' } : {} });
+  t.m.run();
+  await tick(3);
+  t.btn.dispatch('click');
+  await tick(6);
+  t.state.pages = [{ ...t.state.pages[0], identity: 'other' }];
+  t.pick.value = 'p-1';
+  t.pick.dispatch('change');
+  await tick(6);
+  assert.equal(t.btn.getAttribute('aria-pressed'), 'false');
+  t.sheet.querySelector('.inspectHeaderBtn').dispatch('click');
+  await tick(3);
+  assert.equal(t.asked().length, 1);
+});
+
+test('an older extension allows simulator name matching but no explicit selection', async () => {
+  for (const target of ['emulator-5554', 'sim:A']) {
+    const t = reactSheet(target, { pages: [{ id: 'old' }] });
+    t.m.run();
+    await tick(3);
+    t.btn.dispatch('click');
+    await tick(6);
+    if (target === 'sim:A') {
+      assert.deepEqual(t.asked(), ['/api/ui?target=sim%3AA&react=1']);
+      assert.equal(t.pick.hidden, true);
+    } else {
+      assert.equal(t.btn.getAttribute('aria-pressed'), 'false');
+      assert.match(t.note.textContent, /identity/);
+      assert.deepEqual(t.asked(), []);
+    }
+  }
+});
+
+test('closing Inspect forgets React consent even when the original target returns', async () => {
+  const t = reactSheet('sim:A');
+  t.m.run();
+  await tick(3);
+  t.btn.dispatch('click');
+  await tick(6);
+  t.m.off();
+  t.state.target = 'sim:B';
+  t.m.off();
+  t.state.target = 'sim:A';
+  t.m.run();
+  await tick(3);
+  assert.equal(t.asked().length, 1);
+  assert.equal(t.btn.getAttribute('aria-pressed'), 'false');
+  assert.equal(t.pick.hidden, true);
+});
+
+test('switching device turns React sources off', async () => {
+  const t = reactSheet('sim:A');
+  t.m.run();
+  await tick(3);
+  t.btn.dispatch('click');
+  await tick(6);
+  t.m.off();
+  t.state.target = 'sim:B';
+  t.m.run();
+  await tick(3);
+  assert.equal(t.btn.getAttribute('aria-pressed'), 'false');
+  assert.equal(t.urls.at(-1), '/api/ui?target=sim%3AB');
+  // Nor does going back turn it on again.
+  t.m.off();
+  t.state.target = 'sim:A';
+  t.m.run();
+  await tick(3);
+  assert.equal(t.asked().length, 1);
+});
+
+test('a device switched to while the apps are listed is not asked', async () => {
+  const t = reactSheet('sim:A');
+  t.m.run();
+  await tick(3);
+  t.btn.dispatch('click');
+  t.state.target = 'sim:B';
+  await tick(6);
+  assert.deepEqual(t.asked(), []);
+});
+
+test('React sources stays off, and says why, when Metro cannot be asked', async () => {
+  for (const [opts, want] of [
+    [{ pagesStatus: 404 }, 'The Metro extension is not running.'],
+    [{ pagesStatus: 502 }, 'No Metro on port 8081.'],
+    [{ pages: [] }, 'Metro has no app connected.'],
+  ]) {
+    const t = reactSheet('sim:A', opts);
+    t.m.run();
+    await tick(3);
+    t.btn.dispatch('click');
+    await tick(6);
+    assert.equal(t.note.textContent, want);
+    assert.equal(t.note.hidden, false);
+    assert.equal(t.btn.getAttribute('aria-pressed'), 'false');
+    assert.deepEqual(t.asked(), []);
+  }
+});
+
+test('a reactError shows, keeps the tree, and lists the apps again', async () => {
+  const t = reactSheet('sim:A', { ui: (url) => (url.includes('react=1') ? { reactError: 'metro: unknownPage: gone' } : {}) });
+  t.m.run();
+  await tick(3);
+  t.btn.dispatch('click');
+  await tick(6);
+  t.state.pages = [{ id: 'p-9', deviceName: 'iPhone 17', appId: 'com.example' }];
+  t.pick.value = 'p-1';
+  t.pick.dispatch('change');
+  await tick(6);
+  assert.match(t.note.textContent, /selected app disconnected/);
+  assert.ok(t.sheet.querySelectorAll('.inspectRow').length > 0);
+  assert.equal(t.pick.hidden, true);
+  assert.equal(t.btn.getAttribute('aria-pressed'), 'false');
+  t.sheet.querySelector('.inspectHeaderBtn').dispatch('click');
+  await tick(3);
+  assert.equal(t.urls.at(-1), '/api/ui?target=sim%3AA');
+  assert.equal(t.asked().length, 2, 'listing the apps again does not read again');
+});
+
 await Promise.all(pending);
 console.log(failures ? `\n${failures} failing` : '\nall passing');
 process.exit(failures ? 1 : 0);

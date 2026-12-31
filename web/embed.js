@@ -6,7 +6,8 @@
 //
 // The helpers are pure; mount() owns the window. An embedded view never sizes
 // its window, never posts to an origin that has not said hello, and never puts
-// a token, code or cookie in a message.
+// a token, code or cookie in a message. One message carries what is on the
+// screen: loupe.likelySource, which the person sends by asking for it.
 
 const PARAM = 'embed';
 const VERSION = 1;
@@ -25,9 +26,15 @@ const SWITCH_MAX_MS = 10000;
 // Below this many CSS px there is no stream, only a request to widen the panel.
 const MIN_WIDTH = 240;
 
+// The longest id, text or desc a loupe.likelySource carries.
+const LIKELY_MAX = 512;
+
 const isObject = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
 const isText = (v) => typeof v === 'string' && v !== '';
 const isLine = (v) => Number.isInteger(v) && v > 0;
+// A field too long or with a control character is left empty: a source file
+// has no such literal.
+const likelyField = (v) => (typeof v === 'string' && v.length <= LIKELY_MAX && !/[\x00-\x1f]/.test(v) ? v : '');
 
 // isEmbed reports whether a query string asks for the embedded view.
 // index.html's prepaint keeps the same rule by hand.
@@ -48,7 +55,10 @@ export function parseHostMessage(data) {
   if (!isObject(data)) return null;
   if (data.type === 'loupe.hello') {
     if (data.v !== VERSION || !isText(data.nonce)) return null;
-    return { type: data.type, v: VERSION, nonce: data.nonce };
+    const msg = { type: data.type, v: VERSION, nonce: data.nonce };
+    // A host that can search its project for a node says so.
+    if (data.likelySource === true) msg.likelySource = true;
+    return msg;
   }
   if (data.type === 'loupe.follow') {
     const mode = parseFollowMode(data.mode);
@@ -71,9 +81,10 @@ export function acceptsHostEvent(event, { parent, self, hostOrigin }) {
   return hostOrigin ? event.origin === hostOrigin : msg.type === 'loupe.hello';
 }
 
-// viewMessage builds a loupe.ready, loupe.state, loupe.openSource or
-// loupe.flagRaised from fields, dropping any field the bridge does not define.
-// It is null for another type, or a source the host must not open.
+// viewMessage builds a loupe.ready, loupe.state, loupe.openSource,
+// loupe.likelySource or loupe.flagRaised from fields, dropping any field the
+// bridge does not define. It is null for another type, a source the host must
+// not open, or a node with nothing to search for.
 export function viewMessage(type, fields) {
   const f = fields || {};
   switch (type) {
@@ -92,6 +103,10 @@ export function viewMessage(type, fields) {
     case 'loupe.openSource':
       if (!isRelativeFile(f.file) || !isLine(f.line)) return null;
       return { type, file: f.file, line: f.line };
+    case 'loupe.likelySource': {
+      const msg = { type, id: likelyField(f.id), text: likelyField(f.text), desc: likelyField(f.desc), parentId: likelyField(f.parentId) };
+      return msg.id || msg.text || msg.desc ? msg : null;
+    }
     case 'loupe.flagRaised':
       return { type, flagId: f.flagId, target: f.target };
     default:
@@ -392,7 +407,8 @@ export function viewState(v, { rows, listed = true, narrow = false, pick = true 
 //                         whenever one changes (optional)
 //   now()                 milliseconds (optional)
 // It returns {active, following(), view(), picked(id), resume(), wake(),
-// noteRows(rows), flagRaised(flagId, target), openSource(node), stop()}, which app.js calls and
+// noteRows(rows), flagRaised(flagId, target), openSource(node),
+// offersLikelySource(), likelySource(query), stop()}, which app.js calls and
 // does nothing outside an embedded view.
 export function mount(win, deps) {
   const search = win.location.search;
@@ -401,6 +417,7 @@ export function mount(win, deps) {
     return {
       active: false, following: () => false, view: () => null,
       picked: idle, resume: idle, wake: idle, noteRows: idle, flagRaised: idle, openSource: idle, stop: idle,
+      offersLikelySource: () => false, likelySource: idle,
     };
   }
 
@@ -421,6 +438,7 @@ export function mount(win, deps) {
   // ---- Bridge ----
   let hostOrigin = null;
   let ready = false;
+  let hostFinds = false;
   let lastState = '';
 
   function post(type, fields) {
@@ -444,6 +462,7 @@ export function mount(win, deps) {
     const msg = parseHostMessage(event.data);
     if (msg.type === 'loupe.hello') {
       hostOrigin = event.origin;
+      hostFinds = msg.likelySource === true;
       sayReady(msg.nonce);
     } else if (mayFollow) {
       setMode(msg.mode);
@@ -641,6 +660,9 @@ export function mount(win, deps) {
       const at = parseSource(node && node.source);
       if (at) post('loupe.openSource', at);
     },
+    // Whether the host's hello offered to search for a node's source.
+    offersLikelySource: () => ready && hostFinds,
+    likelySource(query) { if (hostFinds) post('loupe.likelySource', query); },
     stop() {
       stopped = true;
       pollGen++;

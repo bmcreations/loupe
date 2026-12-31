@@ -147,8 +147,9 @@ func (s *Server) arbitrateWith(w http.ResponseWriter, r *http.Request, targetID,
 
 // mayAct is arbitrate without the response: it records the caller with the
 // arbiter, traces a refusal, and returns the refusal, or nil when the action
-// may go ahead. Hands-off comes first, then another agent's claim, then the
-// human hold, so an agent learns the reason that will outlast the others.
+// may go ahead. Hands-off comes first, then another agent's claim, then an
+// interrupt the agent has not read, then the human hold, so an agent learns
+// the reason that will outlast the others.
 // /api/install?launch=1 uses it directly, because a launch refused there
 // follows an install that did happen.
 func (s *Server) mayAct(r *http.Request, targetID, action string, c inputCaller) *ErrorResponse {
@@ -163,22 +164,25 @@ func (s *Server) mayActWith(r *http.Request, targetID, action string, c inputCal
 		}
 		c.annotate(rec)
 	}
-	// A peer target's claims and hands-off are the owner's: the forwarded
-	// call reaches its arbiter, and this server's book has nothing under a
-	// namespaced id.
-	if _, peer := s.mgr.peerTarget(targetID); c.viewer == 0 && !c.person && arbitrated(action) && !peer {
-		if refused := s.claims.refusal(targetID, c.agent, c.session); refused != nil {
-			rec := map[string]any{
-				"kind": "agent", "target": targetID, "action": action,
-				"ua": r.UserAgent(), "refused": refused.Code,
+	if c.viewer == 0 && !c.person && arbitrated(action) {
+		// A peer target's claims and hands-off are the owner's: the forwarded
+		// call reaches its arbiter, and this server's book has nothing under a
+		// namespaced id. An interrupt stays on the server it was raised on, so
+		// one raised here is checked here: the owner never hears of it.
+		if _, peer := s.mgr.peerTarget(targetID); !peer {
+			if refused := s.claims.refusal(targetID, c.agent, c.session); refused != nil {
+				rec := map[string]any{
+					"kind": "agent", "target": targetID, "action": action,
+					"ua": r.UserAgent(), "refused": refused.Code,
+				}
+				if refused.Claim != nil {
+					rec["claimedBy"] = refused.Claim.Agent
+				}
+				annotate(rec)
+				s.trace.Record(rec)
+				s.noteRefusal(targetID, action, c, refused.Code)
+				return refused
 			}
-			if refused.Claim != nil {
-				rec["claimedBy"] = refused.Claim.Agent
-			}
-			annotate(rec)
-			s.trace.Record(rec)
-			s.noteRefusal(targetID, action, c, refused.Code)
-			return refused
 		}
 		if id, stopped := s.flags.interrupted(targetID, callerKey(c.agent, c.session)); stopped && held(action) {
 			rec := map[string]any{
@@ -206,7 +210,7 @@ func (s *Server) mayActWith(r *http.Request, targetID, action string, c inputCal
 	if !held(action) {
 		return nil
 	}
-	ok, retry, holder := sess.AgentInput(c.agent)
+	ok, retry, holder := sess.AgentInput(c.agent, c.session)
 	if ok {
 		return nil
 	}
@@ -248,7 +252,7 @@ func (s *Server) agentActed(targetID, action string, c inputCaller) {
 	}
 	s.claims.acted(targetID, c.agent)
 	if sess, ok := s.mgr.Session(targetID); ok {
-		sess.AgentActed(c.agent)
+		sess.AgentActed(c.agent, c.session)
 	}
 }
 
@@ -262,6 +266,16 @@ func (s *Server) agentFailed(targetID, action string, c inputCaller) {
 	}
 	if sess, ok := s.mgr.Session(targetID); ok {
 		sess.AgentFailed()
+	}
+}
+
+// agentAllowed settles an agent told it may act when no action of its follows
+// here: it is no longer waiting, on the picker or on a viewer's banner, and
+// nothing shows it driving. Another caller still waiting is left alone.
+func (s *Server) agentAllowed(targetID string, c inputCaller) {
+	s.claims.allowed(targetID, c.agent, c.session)
+	if sess, ok := s.mgr.Session(targetID); ok {
+		sess.AgentAllowed(c.agent, c.session)
 	}
 }
 

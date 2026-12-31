@@ -139,6 +139,10 @@ var endpoints = []endpoint{
 	{"POST /api/install 422", dirResponse, httpapi.InstallResponse{}},
 	{"DELETE /api/install 200", dirResponse, httpapi.UninstallResponse{}},
 	{"DELETE /api/install 422", dirResponse, httpapi.UninstallResponse{}},
+	// A launch asked to wait (ready) that never got there answers ReadyFailed
+	// with 504, or 409 when a permission prompt is in the way.
+	{"POST /api/input ready failed", dirResponse, httpapi.ReadyFailed{}},
+	{"POST /api/install ready failed", dirResponse, httpapi.ReadyFailed{}},
 	{"POST /api/preview/start 200", dirResponse, httpapi.PreviewStartResponse{}},
 	{"POST /api/preview 200", dirResponse, httpapi.PreviewReady{}},
 	// A preview that did not reach ready answers PreviewFailed with the
@@ -309,6 +313,14 @@ var endpoints = []endpoint{
 	// 409 with code "claimedBy": another agent holds it, `claim` says who.
 	{"POST /api/claims 409", dirResponse, httpapi.ErrorResponse{}},
 	{"DELETE /api/claims 409", dirResponse, httpapi.ErrorResponse{}},
+	// 400 with no usable X-Loupe-Agent or X-Loupe-Session; 409 with the code
+	// a tap would get: "handsOff", "claimedBy", "claimLapsed", "interrupted"
+	// or "humanHeld". 502 when a peer target's owner gave no answer.
+	{"POST /api/arbitrate 200", dirResponse, httpapi.ArbitrationResponse{}},
+	{"POST /api/arbitrate 400", dirResponse, httpapi.ErrorResponse{}},
+	{"POST /api/arbitrate 404", dirResponse, httpapi.ErrorResponse{}},
+	{"POST /api/arbitrate 409", dirResponse, httpapi.ErrorResponse{}},
+	{"POST /api/arbitrate 502", dirResponse, httpapi.ErrorResponse{}},
 	// ?mode=active|session:<id>&after=<rev>&waitMs=: held until rev differs
 	// from after, or waitMs (at most 30000) ends. 501 while the server's
 	// capabilities lack "follow".

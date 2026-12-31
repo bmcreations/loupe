@@ -841,7 +841,7 @@ func (s *Server) previewPost(w http.ResponseWriter, r *http.Request) {
 	if lb, ok := t.(target.LaunchBudgeter); ok {
 		timeout = max(timeout, lb.LaunchBudget())
 	}
-	_, err = s.launchApp(ctx, t, InputRequest{Action: "launch", Package: run.pkg}, nil, timeout)
+	_, err = s.launchApp(ctx, t, InputRequest{Action: "launch", Package: run.pkg}, nil, timeout, nil)
 	run.took.Launch = time.Since(at).Milliseconds()
 	if err != nil {
 		if fail = run.classify("launch", err); fail == nil {
@@ -1201,36 +1201,42 @@ func (r sampleResult) annotate(rec map[string]any) {
 
 // sampleReadiness samples every 25 ms until the readiness rule has held for
 // 250 ms or the deadline passes. See "How readiness is decided" in
-// docs/agent-api.md.
+// docs/agent-api.md. The run and its hold are settleLoop's.
 func sampleReadiness(ctx context.Context, p previewProbe, o sampleOpts) sampleResult {
 	res := sampleResult{firstShown: -1, firstDrawn: -1, settled: -1, expectAt: -1}
-	began := o.now()
-	// holdAt and autoAt are when the first sample of the current run of
-	// passes, and of passes but for expect, completed. autoProved is set
-	// when a run of the second kind held for 250 ms inside the deadline,
-	// with one engine and a clean log on its deciding sample, and cleared
-	// when that run ends: only then may a deadline blame the text.
-	var holdAt, autoAt, fatalAt time.Time
-	holding, autoHolding, autoProved, passed := false, false, false, false
+	// autoAt is when the first sample of the current run of passes but for
+	// expect completed. autoProved is set when such a run held for 250 ms
+	// inside the deadline, with one engine and a clean log on its deciding
+	// sample, and cleared when that run ends: only then may a deadline blame
+	// the text.
+	var autoAt, fatalAt time.Time
+	autoHolding, autoProved := false, false
 	lastDraws := 0
-	var last PreviewSignals
+	var sig, last PreviewSignals
+	// logged is the deciding log read: a completing sample settles only on one
+	// that succeeded and found no FATAL EXCEPTION.
+	logged, autoDeciding := false, false
 	// Engine reads outlive a canceled run: the checkpoint ends it, and a
 	// dropped request must not drop the control connection.
 	rctx := context.WithoutCancel(ctx)
-	for {
-		if f := o.check(); f != nil {
-			res.fail = f
-			return res
-		}
+	loop := &settleLoop{
+		interval: previewInterval, hold: previewHold, deadline: o.deadline, fromStart: true,
+		now: o.now, sleep: o.sleep,
+		stop: func() bool {
+			f := o.check()
+			if f != nil {
+				res.fail = f
+			}
+			return f != nil
+		},
+	}
+	sample := func(now time.Time) sampled {
 		res.samples++
-		now := o.now()
-		sig := PreviewSignals{}
+		sig = PreviewSignals{}
 		if o.expect != nil {
 			sig.Text = new(bool)
 		}
-		// logged is the deciding log read: a completing sample settles only
-		// on one that succeeded and found no FATAL EXCEPTION.
-		logged, autoDeciding := false, false
+		logged, autoDeciding = false, false
 		pass := func() bool {
 			fatalLogged := func() bool {
 				fatalAt = now
@@ -1244,13 +1250,13 @@ func sampleReadiness(ctx context.Context, p previewProbe, o sampleOpts) sampleRe
 			}
 			// Until the rule first holds, the log is read on its own clock,
 			// whatever the engine and tree reads do.
-			if !passed && now.Sub(fatalAt) >= previewFatalEvery && fatalLogged() {
+			if !loop.held && now.Sub(fatalAt) >= previewFatalEvery && fatalLogged() {
 				return false
 			}
 			if !p.EngineUp() {
 				return false
 			}
-			completing := holding && now.Sub(holdAt) >= previewHold
+			completing := loop.holding && now.Sub(loop.holdAt) >= previewHold
 			// autoDeciding is the sample that would prove the rule but for
 			// a missing expect. Without expect, completing covers it.
 			autoDeciding = o.expect != nil && !autoProved && autoHolding && now.Sub(autoAt) >= previewHold
@@ -1281,7 +1287,7 @@ func sampleReadiness(ctx context.Context, p previewProbe, o sampleOpts) sampleRe
 			sig.Tree = treeShown(ui.Root)
 			sig.Drawn = win.Shown && win.DrawsFinished > 0
 			if win.DrawsFinished < lastDraws {
-				holding, autoHolding = false, false
+				loop.holding, autoHolding = false, false
 			}
 			lastDraws = win.DrawsFinished
 			if o.expect != nil {
@@ -1298,12 +1304,13 @@ func sampleReadiness(ctx context.Context, p previewProbe, o sampleOpts) sampleRe
 		last = sig
 		if res.fail != nil {
 			res.fail.signals = &last
-			return res
+			return sampled{done: true}
 		}
-		// Times are from when the sample's reads completed, not when it
-		// began.
-		done := o.now()
-		since := done.Sub(began)
+		// A log that could not be read leaves the run going: the next sample
+		// decides.
+		return sampled{pass: pass, blocked: !logged}
+	}
+	read := func(done time.Time, since time.Duration) {
 		if sig.Tree && res.firstShown < 0 {
 			res.firstShown = since
 		}
@@ -1319,49 +1326,31 @@ func sampleReadiness(ctx context.Context, p previewProbe, o sampleOpts) sampleRe
 		case !auto:
 			autoHolding, autoProved = false, false
 		case autoDeciding && logged && since <= o.deadline:
-			// Like the settling case below: the sample began a full hold
-			// after autoAt, its scan listed this run's engine alone, its
-			// log read was clean and its reads ended inside the deadline.
+			// Like the settling sample: it began a full hold after autoAt,
+			// its scan listed this run's engine alone, its log read was
+			// clean and its reads ended inside the deadline.
 			autoProved = true
 		}
-		switch {
-		case pass && holding && now.Sub(holdAt) >= previewHold:
-			// The sample began a full hold after the first pass completed,
-			// and its own reads passed too.
-			if logged && since <= o.deadline {
-				res.settled = since
-				return res
-			}
-			// The log could not be read: the hold goes on, and the next
-			// sample decides.
-		case pass && !holding:
-			holding, holdAt, passed = true, done, true
-		case !pass:
-			holding = false
-		}
-		if since >= o.deadline {
-			code, msg := ErrCodeNotReady, "the app did not render and answer within the deadline"
-			if fatal, err := p.FatalLogged(rctx); err == nil && fatal {
-				last.Fatal = true
-				code, msg = ErrCodeCrashed, "the app logged a FATAL EXCEPTION"
-				res.fail = failAt(http.StatusBadGateway, "ready", code, msg)
-			} else {
-				// An unreadable log here is not a clean one.
-				if err == nil && autoProved && last.Text != nil && !*last.Text {
-					code, msg = ErrCodeExpectMissing, "the app rendered, but its tree never held the expected text"
-				}
-				res.fail = failAt(http.StatusGatewayTimeout, "ready", code, msg)
-			}
-			res.fail.signals = &last
-			return res
-		}
-		if err := o.sleep(ctx, previewInterval); err != nil {
-			if f := o.check(); f != nil {
-				res.fail = f
-				return res
-			}
-		}
 	}
+	switch end, since := loop.run(ctx, sample, read); end {
+	case loopSettled:
+		res.settled = since
+	case loopDeadline:
+		code, msg := ErrCodeNotReady, "the app did not render and answer within the deadline"
+		if fatal, err := p.FatalLogged(rctx); err == nil && fatal {
+			last.Fatal = true
+			code, msg = ErrCodeCrashed, "the app logged a FATAL EXCEPTION"
+			res.fail = failAt(http.StatusBadGateway, "ready", code, msg)
+		} else {
+			// An unreadable log here is not a clean one.
+			if err == nil && autoProved && last.Text != nil && !*last.Text {
+				code, msg = ErrCodeExpectMissing, "the app rendered, but its tree never held the expected text"
+			}
+			res.fail = failAt(http.StatusGatewayTimeout, "ready", code, msg)
+		}
+		res.fail.signals = &last
+	}
+	return res
 }
 
 // sampleOnce is step 3's single sample on the record's engine: every part

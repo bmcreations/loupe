@@ -32,7 +32,9 @@ const (
 // canHit is whether simcap's -caps lists hit. A -caps that gave no answer
 // is not cached, so it is asked again on the next drop.
 func (s *Simulator) canHit(ctx context.Context) bool {
-	s.pbImageMu.Lock()
+	if lockContext(ctx, &s.pbImageMu) != nil {
+		return false
+	}
 	defer s.pbImageMu.Unlock()
 	if s.hitCap == nil {
 		has, err := simcapHas(ctx, s.simcap, "hit")

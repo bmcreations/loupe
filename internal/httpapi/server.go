@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"bytes"
+	"cmp"
 	"compress/gzip"
 	"context"
 	"crypto/rand"
@@ -457,6 +458,7 @@ var routes = []route{
 	{"/api/devices", []string{http.MethodPost, http.MethodDelete}, (*Server).handleDevices, ""},
 	{"/api/devices/handsoff", []string{http.MethodPost}, (*Server).handleHandsOff, ""},
 	{"/api/claims", []string{http.MethodGet, http.MethodPost, http.MethodDelete}, (*Server).handleClaims, ""},
+	{"/api/arbitrate", []string{http.MethodPost}, (*Server).handleArbitrate, ""},
 	{"/api/follow", []string{http.MethodGet}, (*Server).handleFollow, ""},
 	{"/api/transactions", []string{http.MethodGet, http.MethodPost, http.MethodDelete}, (*Server).handleTransactions, ""},
 	{"/api/agents", []string{http.MethodGet}, (*Server).handleAgents, ""},
@@ -518,11 +520,33 @@ func (s *Server) Handler() http.Handler {
 				}
 				return
 			}
-			r.handler(s, w, req)
+			s.traceRequest(r.path, w, req, func(w http.ResponseWriter) { r.handler(s, w, req) })
 		})
 	}
 	mux.HandleFunc("/", s.handleRoot)
 	return s.authed(mux)
+}
+
+// traceRequest serves one request and, for /api, records how long the handler
+// took, its deferred cleanup included, so time a route's own tookMs leaves out
+// shows in the trace. An upgrade or a CONNECT is a stream, and wsx.Upgrade
+// asserts http.Hijacker on the writer itself, so those run unwrapped and
+// unrecorded.
+func (s *Server) traceRequest(path string, w http.ResponseWriter, r *http.Request, serve func(http.ResponseWriter)) {
+	if !strings.HasPrefix(path, "/api/") || r.Method == http.MethodConnect || r.Header.Get("Upgrade") != "" {
+		serve(w)
+		return
+	}
+	began := time.Now()
+	rec := &statusRecorder{ResponseWriter: w}
+	serve(rec)
+	// path is the route's pattern, not the URL, which can carry IDs.
+	line := map[string]any{
+		"kind": "request", "path": path, "method": r.Method,
+		"start": began.Format(time.RFC3339Nano), "tookMs": time.Since(began).Milliseconds(),
+		"status": cmp.Or(rec.status, http.StatusOK),
+	}
+	s.trace.Record(line)
 }
 
 // methodAllowed reports whether method is one methods names, or HEAD

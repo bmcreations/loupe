@@ -56,7 +56,8 @@ your work:
   threads ([setup](docs/getting-started.md#t3-code)).
 - **VS Code** has an extension that shows the device in the side bar. Releases
   after v0.17.0 attach it as a `.vsix` with a SHA-256 checksum
-  ([setup](docs/getting-started.md#vs-code)).
+  ([setup](docs/getting-started.md#vs-code),
+  [extension guide](editors/vscode/README.md)).
 - **[Claude Code](docs/getting-started.md#claude-code),
   [Claude Desktop](docs/getting-started.md#claude-desktop),
   [Codex](docs/getting-started.md#codex),
@@ -123,8 +124,10 @@ can't do.
 - **Works in CI:** GitHub Actions [link a PR to a device](action/README.md)
   running its APK, or [start a device on a hosted runner](docs/ci.md).
 - **Runs extensions:** [liveswap](docs/getting-started.md#6-add-liveswap)
-  swaps a code edit into a running debug app, or
-  [write your own](docs/extensions.md).
+  swaps a code edit into a running debug app.
+  [Metrobridge](docs/extensions.md#metro-react-native-logs) reads React Native
+  logs and finds component definitions in Hermes development builds.
+  Install it with `loupe ext add metro`, or [write your own extension](docs/extensions.md).
 
 ## Security
 
@@ -138,6 +141,9 @@ instead. [security.md](docs/security.md) covers what is protected and what isn't
 - [Getting started](docs/getting-started.md): building from source, your phone,
   running as a service
 - [CLI](docs/cli.md), [MCP](docs/mcp.md) and [HTTP API](docs/agent-api.md)
+- [Waiting for a launched app](docs/agent-api.md#waiting-for-a-launched-app):
+  the `ready` option on launch and install, and
+  [what it means on each platform](docs/agent-api.md#waiting-for-a-launched-app)
 - [Android](docs/targets.md) and [iOS](docs/ios.md) devices
 - [Flags and settings](docs/running.md)
 - [Everything else](docs/README.md)

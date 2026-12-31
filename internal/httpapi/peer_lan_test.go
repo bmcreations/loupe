@@ -501,7 +501,7 @@ func TestPeerInstallStreamingLargeBodyAndUninstall(t *testing.T) {
 	}
 
 	// 1. Raw 40 MiB streaming install (exceeds 32 MiB callMaxBody) + query flags + 200 rewrite.
-	req := httptest.NewRequest(http.MethodPost, "/api/install?target=mb/avd:P&allowTest=1&downgrade=1&launch=1", io.LimitReader(zeroReader{}, largeSize))
+	req := httptest.NewRequest(http.MethodPost, "/api/install?target=mb/avd:P&allowTest=1&downgrade=1&launch=1&timings=1", io.LimitReader(zeroReader{}, largeSize))
 	req.ContentLength = largeSize
 	req.Header.Set("Content-Type", "application/octet-stream")
 	w := httptest.NewRecorder()
@@ -512,7 +512,7 @@ func TestPeerInstallStreamingLargeBodyAndUninstall(t *testing.T) {
 	if seenBytes != largeSize {
 		t.Fatalf("owner received %d bytes, want %d", seenBytes, largeSize)
 	}
-	for _, want := range []string{"target=avd%3AP", "allowTest=1", "downgrade=1", "launch=1"} {
+	for _, want := range []string{"target=avd%3AP", "allowTest=1", "downgrade=1", "launch=1", "timings=1"} {
 		if !strings.Contains(seenQuery, want) {
 			t.Errorf("owner query %q missing %q", seenQuery, want)
 		}

@@ -252,6 +252,10 @@ type Device struct {
 	// looked up for the productType in frameModel. Guarded by mu.
 	frameModel string
 	frameType  string
+
+	// readyApps is each bundle's app bundle URL as last listed, for
+	// telling which app a process belongs to. Guarded by mu.
+	readyApps map[string]string
 }
 
 // NewDevice returns a target for info.

@@ -170,9 +170,10 @@ func failureCause(err error) error {
 type routeResult int
 
 const (
-	routeLegacy  routeResult = iota // an old simcap's err, a write error, or a closed pipe
-	routeHub                        // ok hub
-	routeTimeout                    // no answer in the budget
+	routeLegacy    routeResult = iota // an old simcap's err, a write error, or a closed pipe
+	routeHub                          // ok hub
+	routeTimeout                      // no answer in the budget
+	routeAbandoned                    // ctx ended before an answer
 )
 
 // base is the time a command gets before its own duration is added.
@@ -290,8 +291,9 @@ func assembleReplies(in <-chan string, out chan<- string) {
 // older simcap answers `err`, and anything but "hub" is treated as legacy,
 // which is what every simcap did before CoreDevice. A process that does not
 // answer at all is routeTimeout, not legacy: its late `ok hub` would answer
-// the next command and shift every later reply by one.
-func (p *simInputProc) route(budget time.Duration) routeResult {
+// the next command and shift every later reply by one. The same goes for one
+// still unanswered when ctx ends, which is routeAbandoned.
+func (p *simInputProc) route(ctx context.Context, budget time.Duration) routeResult {
 	if _, err := io.WriteString(p.stdin, "route\n"); err != nil {
 		return routeLegacy
 	}
@@ -305,6 +307,8 @@ func (p *simInputProc) route(budget time.Duration) routeResult {
 			return routeHub
 		}
 		return routeLegacy
+	case <-ctx.Done():
+		return routeAbandoned
 	case <-time.After(budget):
 		return routeTimeout
 	}
@@ -340,6 +344,11 @@ func (p *simInputProc) stop(grace time.Duration) <-chan struct{} {
 // held through the retry below. An idle shutdown closes this helper under
 // in.mu after its simctl shutdown, so a command that waited for that
 // shutdown while holding in.mu would stall it until the wait gave up.
+//
+// Reads give up when ctx ends, even in the queue or during route.
+// Input waits for in.mu and the route answer regardless: a release sent
+// after its context ended still has to arrive, or the finger or modifier
+// stays held.
 func (in *simInput) do(ctx context.Context, budget time.Duration, format string, a ...any) (string, error) {
 	line := fmt.Sprintf(format, a...)
 	if in.mode != "-phone-input" {
@@ -358,7 +367,13 @@ func (in *simInput) do(ctx context.Context, budget time.Duration, format string,
 			return "", fmt.Errorf("%s shut down while this input waited", in.udid)
 		}
 	}
-	in.mu.Lock()
+	if in.isRead(line) {
+		if err := lockContext(ctx, &in.mu); err != nil {
+			return "", &simInputFailure{line: line, cause: fmt.Errorf("waiting for the command before it: %w", err)}
+		}
+	} else {
+		in.mu.Lock()
+	}
 	defer in.mu.Unlock()
 	reply, err := in.send(ctx, budget, line)
 	if !in.staleReply(line, reply, err) {
@@ -384,6 +399,41 @@ func (in *simInput) do(ctx context.Context, budget time.Duration, format string,
 		return "", errSimNoFramebuffer
 	}
 	return reply, err
+}
+
+// isRead reports whether dropping a command loses no input. Both phone
+// and simulator helpers answer size, including during a ready wait.
+func (in *simInput) isRead(line string) bool {
+	if in.mode == "-phone-input" {
+		return line == "size"
+	}
+	return line == "ui" || line == "front" || line == "size" || strings.HasPrefix(line, "hit ")
+}
+
+// lockContext locks mu, or returns ctx's error if it ends first. A waiter
+// that gave up still queues for mu and unlocks it on its turn.
+func lockContext(ctx context.Context, mu *sync.Mutex) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if mu.TryLock() {
+		return nil
+	}
+	locked := make(chan struct{})
+	go func() {
+		mu.Lock()
+		select {
+		case locked <- struct{}{}:
+		case <-ctx.Done():
+			mu.Unlock()
+		}
+	}()
+	select {
+	case <-locked:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // staleReply reports whether a simulator helper's reply to line says it has no
@@ -426,7 +476,14 @@ func (in *simInput) send(ctx context.Context, budget time.Duration, line string)
 		if err != nil {
 			return "", err
 		}
-		switch p.route(simInputRouteBudget) {
+		routeCtx := context.Background()
+		if in.isRead(line) {
+			routeCtx = ctx
+		}
+		switch p.route(routeCtx, simInputRouteBudget) {
+		case routeAbandoned:
+			in.gone = p.stop(simInputStopGrace)
+			return "", &simInputFailure{line: line, stderr: p.stderr.suffix(), cause: ctx.Err()}
 		case routeTimeout:
 			in.gone = p.stop(simInputStopGrace)
 			return "", &simInputFailure{
@@ -1165,6 +1222,11 @@ func (s *Simulator) springBoardPid(ctx context.Context) string {
 	if err != nil {
 		return ""
 	}
+	return springBoardIn(list)
+}
+
+// springBoardIn is SpringBoard's pid in a `launchctl list`, or "".
+func springBoardIn(list string) string {
 	for _, line := range strings.Split(list, "\n") {
 		if f := strings.Fields(line); len(f) == 3 && f[2] == "com.apple.SpringBoard" && f[0] != "-" {
 			return f[0]

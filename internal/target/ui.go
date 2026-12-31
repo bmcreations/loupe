@@ -34,6 +34,9 @@ type UI struct {
 // Node is one view. Fields that are empty or false are omitted, because a
 // hierarchy is mostly layout containers and the defaults carry no information.
 type Node struct {
+	// AndroidPackage is the dump's package attribute. Resource IDs can
+	// name a different package, such as android:id/content in an app.
+	AndroidPackage string `json:"-"`
 	// Class is the last segment of the view's class name: "FrameLayout", not
 	// "android.widget.FrameLayout".
 	Class string `json:"class,omitempty"`
@@ -90,7 +93,12 @@ type Node struct {
 	// Composable and Source name the composable that drew this node, from
 	// the Compose inspector, and its call site ("MessageList.kt:661"). Only
 	// /api/ui?compose=1 sets them. See AnnotateComposables.
+	//
+	// /api/ui?react=1 sets Component, the React component that rendered this
+	// node, and puts the line that component is defined on in Source
+	// ("src/TipCard.tsx:12"). It never touches a node Compose has named.
 	Composable string `json:"composable,omitempty"`
+	Component  string `json:"component,omitempty"`
 	Source     string `json:"source,omitempty"`
 
 	Children []*Node `json:"children,omitempty"`
@@ -134,6 +142,7 @@ type xmlHierarchy struct {
 }
 
 type xmlNode struct {
+	Package    string    `xml:"package,attr"`
 	Class      string    `xml:"class,attr"`
 	ResID      string    `xml:"resource-id,attr"`
 	Text       string    `xml:"text,attr"`
@@ -183,19 +192,20 @@ func ParseUI(b []byte) (*UI, error) {
 
 func convert(x xmlNode) *Node {
 	n := &Node{
-		Class:      shortClass(x.Class),
-		ID:         x.ResID,
-		Text:       x.Text,
-		Desc:       x.Desc,
-		Bounds:     parseBounds(x.Bounds),
-		Clickable:  x.Clickable == "true",
-		Scrollable: x.Scrollable == "true",
-		Checkable:  x.Checkable == "true",
-		Checked:    x.Checked == "true",
-		Selected:   x.Selected == "true",
-		Focused:    x.Focused == "true",
-		Password:   x.Password == "true",
-		Disabled:   x.Enabled == "false",
+		AndroidPackage: x.Package,
+		Class:          shortClass(x.Class),
+		ID:             x.ResID,
+		Text:           x.Text,
+		Desc:           x.Desc,
+		Bounds:         parseBounds(x.Bounds),
+		Clickable:      x.Clickable == "true",
+		Scrollable:     x.Scrollable == "true",
+		Checkable:      x.Checkable == "true",
+		Checked:        x.Checked == "true",
+		Selected:       x.Selected == "true",
+		Focused:        x.Focused == "true",
+		Password:       x.Password == "true",
+		Disabled:       x.Enabled == "false",
 	}
 	n.ScrollBackward = xmlFlag(x.ScrollBack)
 	n.ScrollForward = xmlFlag(x.ScrollFwd)

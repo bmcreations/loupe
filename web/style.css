@@ -1025,7 +1025,8 @@ html.inspecting #cornerMore { display: none; }
 .inspectTab[aria-selected="true"] { background: var(--background-secondary); font-weight: 600; }
 .inspectTab:disabled { color: var(--label-secondary); opacity: 0.6; }
 
-/* Compose names: a toggle under the tabs, and the reason it found none. */
+/* Compose names and React sources: toggles under the tabs, and the reason
+   either found none. */
 .inspectComposeBar {
   flex: none;
   display: flex;
@@ -1035,6 +1036,7 @@ html.inspecting #cornerMore { display: none; }
   margin: 0 16px 8px;
 }
 .inspectComposeBar[hidden] { display: none; }
+.inspectNames { display: flex; flex-wrap: wrap; gap: 8px; }
 .inspectCompose {
   border: 1px solid var(--separator);
   border-radius: 7px;
@@ -1044,6 +1046,18 @@ html.inspecting #cornerMore { display: none; }
   font-size: var(--text-footnote); line-height: var(--leading-footnote); letter-spacing: var(--tracking-footnote);
 }
 .inspectCompose[aria-pressed="true"] { background: var(--background-tertiary); font-weight: 600; }
+.inspectReactPage {
+  max-width: 100%;
+  padding: 4px 6px;
+  border: 1px solid var(--separator);
+  border-radius: 7px;
+  background: transparent;
+  color: var(--label-primary);
+  /* 16px keeps iOS from zooming the page on focus. */
+  font: inherit;
+  font-size: var(--text-callout); line-height: var(--leading-callout); letter-spacing: var(--tracking-callout);
+}
+.inspectReactPage[hidden] { display: none; }
 .inspectComposeError {
   margin: 0;
   color: var(--label-secondary);

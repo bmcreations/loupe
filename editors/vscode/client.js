@@ -45,6 +45,27 @@ async function start(binary, url) {
   await execFile(binary, ['start', '-url', url], { timeout: 60000 });
 }
 
+// A binary without the command exits 2, and the view then offers no search.
+async function likelySupport(binary) {
+  try {
+    await execFile(binary, ['likely-source', '-h'], { cwd: os.tmpdir(), timeout: 5000 });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// Search cwd for the lines that likely draw a node. The node goes in on stdin,
+// so the screen's words are not in the process list.
+async function likelySource(binary, cwd, { id, text, desc, parentId }) {
+  const run = execFile(binary, ['likely-source'], { cwd, timeout: 5000 });
+  run.child.stdin.on('error', () => {}); // The exit status reports a binary that never read.
+  run.child.stdin.end(JSON.stringify({ id, text, desc, parentId }));
+  const { hits, partial } = JSON.parse((await run).stdout);
+  if (!Array.isArray(hits)) throw new Error('Invalid likely-source answer');
+  return { hits, partial: partial === true };
+}
+
 async function tokenFrom(file) {
   if (process.env.LOUPE_TOKEN) return process.env.LOUPE_TOKEN.trim();
   if (file.startsWith('~/')) file = path.join(os.homedir(), file.slice(2));
@@ -116,4 +137,4 @@ async function connect(origin, file, signal) {
   };
 }
 
-module.exports = { probe, findBinary, start, connect };
+module.exports = { probe, findBinary, start, connect, likelySupport, likelySource };

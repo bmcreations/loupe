@@ -382,8 +382,8 @@ func TestSignInFlowTokenBudget(t *testing.T) {
 
 // TestMCPMetadataTokenBudget guards against tools/list + instructions bloat.
 // Baseline before trimming was ~13,150 tokens across 46 tools. The three
-// preview tools added about 430, answer_prompt about 165 and prompt_policy
-// about 150.
+// preview tools added about 430, answer_prompt about 165, prompt_policy
+// about 150 and a launch's ready wait about 150, paid for by terser text.
 func TestMCPMetadataTokenBudget(t *testing.T) {
 	cs, stop := connect(t, &fakeLoupe{})
 	defer stop()

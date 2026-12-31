@@ -42,9 +42,14 @@ const wakeBudget = 10 * time.Second
 // call holds off a pause until done, because an install can outlast the
 // idle window and a pause mid-call would hang its adb shell.
 func (e *Emulator) running() (in *Device, done func(), err error) {
+	return e.runningWithin(context.Background())
+}
+
+// runningWithin is running with the resume also cut short by ctx.
+func (e *Emulator) runningWithin(ctx context.Context) (in *Device, done func(), err error) {
 	if in := e.current(); in != nil {
 		release := e.hold()
-		ctx, cancel := context.WithTimeout(context.Background(), wakeBudget)
+		ctx, cancel := context.WithTimeout(ctx, wakeBudget)
 		defer cancel()
 		if err := e.wake(ctx, in.Info().Serial); err != nil {
 			release()

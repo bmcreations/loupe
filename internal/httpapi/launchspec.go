@@ -362,7 +362,16 @@ type launchOutcome struct {
 // extensions go along. An error is a *launchWithError for a launch that
 // carried, or would have carried, extensions, and the target's own error
 // for a plain launch.
-func (s *Server) launchApp(ctx context.Context, t target.Target, req InputRequest, named []*registeredExtension, timeout time.Duration) (launchOutcome, error) {
+//
+// before, when not nil, runs once, just before the launch is sent to the
+// device.
+func (s *Server) launchApp(ctx context.Context, t target.Target, req InputRequest, named []*registeredExtension, timeout time.Duration, before func(context.Context) context.Context) (launchOutcome, error) {
+	dispatch := func() {
+		if before != nil {
+			ctx = before(ctx)
+			before = nil
+		}
+	}
 	var out launchOutcome
 	strict := req.With != nil && len(*req.With) > 0
 	exts := named
@@ -402,6 +411,7 @@ func (s *Server) launchApp(ctx context.Context, t target.Target, req InputReques
 				return out, lerr
 			}
 		}
+		dispatch()
 		res, lerr := launchWith(ctx, t.(target.LaunchInjector), req, specs, max(timeout, launchWithTimeout))
 		if lerr == nil || !lerr.plain || strict {
 			out.Relaunched = stopped
@@ -422,6 +432,7 @@ func (s *Server) launchApp(ctx context.Context, t target.Target, req InputReques
 		}
 	}
 	out.With = byName(skips)
+	dispatch()
 	dctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	var err error

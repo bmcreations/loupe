@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -94,7 +95,7 @@ var toolRoutes = []toolRoute{
 
 // Targeted is the one field every device tool takes.
 type Targeted struct {
-	Target string `json:"target,omitempty" jsonschema:"id (omit for default or sole running device)"`
+	Target string `json:"target,omitempty" jsonschema:"id (omit for default/only running one)"`
 }
 
 type uiIn struct {
@@ -177,6 +178,13 @@ type stepIn struct {
 	Until     string        `json:"until,omitempty" jsonschema:"scroll: edge"`
 	Find      *target.Match `json:"find,omitempty" jsonschema:"scroll: find node"`
 	Max       *int          `json:"max,omitempty" jsonschema:"scroll: max strokes"`
+	Ready     *stepReady    `json:"ready,omitempty" jsonschema:"launch: {} waits until usable"`
+}
+
+// stepReady is a launch step's "ready", httpapi.ReadyRequest with a schema.
+type stepReady struct {
+	Expect string `json:"expect,omitempty" jsonschema:"text to await"`
+	Ms     int    `json:"ms,omitempty"`
 }
 
 type sequenceIn struct {
@@ -229,6 +237,29 @@ type launchIn struct {
 	Env      map[string]string `json:"env,omitempty" jsonschema:"iOS env vars (implies relaunch)"`
 	Relaunch bool              `json:"relaunch,omitempty" jsonschema:"stop running process first"`
 	With     []string          `json:"with,omitempty" jsonschema:"launch extensions: omit=all compatible, []/[\"none\"]=none, or names"`
+	readyFields
+}
+
+// readyFields is the opt-in wait of a launch: any of them asks for it.
+type readyFields struct {
+	Ready   bool   `json:"ready,omitempty"`
+	Expect  string `json:"expect,omitempty" jsonschema:"text to await"`
+	ReadyMs int    `json:"ready_ms,omitempty"`
+}
+
+// readyRequest is the wait in asks for, nil for none.
+func (in readyFields) readyRequest() *httpapi.ReadyRequest {
+	if !in.Ready && in.Expect == "" && in.ReadyMs == 0 {
+		return nil
+	}
+	q := &httpapi.ReadyRequest{}
+	if in.Expect != "" {
+		q.Expect = &in.Expect
+	}
+	if in.ReadyMs != 0 {
+		q.Ms = &in.ReadyMs
+	}
+	return q
 }
 
 type terminateIn struct {
@@ -291,10 +322,12 @@ type applyPresetIn struct {
 
 type installIn struct {
 	Targeted
+	Timings   bool     `json:"timings,omitempty" jsonschema:"include install timings"`
 	Paths     []string `json:"paths" jsonschema:"local APK(s) or .aab (Android); one .app dir, .ipa or .zip (iOS)"`
 	AllowTest bool     `json:"allowTest,omitempty" jsonschema:"allow testOnly APK"`
 	Launch    bool     `json:"launch,omitempty" jsonschema:"launch after install"`
 	Downgrade bool     `json:"downgrade,omitempty" jsonschema:"Android: allow version downgrade (debuggable only)"`
+	readyFields
 }
 
 type uninstallIn struct {
@@ -407,9 +440,9 @@ func addTools(s *mcp.Server, c *Client) {
 		func(in buttonIn) (string, httpapi.InputRequest) {
 			return in.Target, httpapi.InputRequest{Action: "button", Button: in.Button}
 		})
-	addInput(s, c, "launch", "Launch app (returns pid, relaunched, with). Brings running app to front unless relaunch/args/env is set."+driving,
+	addInput(s, c, "launch", "Launch app (returns pid, relaunched, with). Brings running app to front unless relaunch/args/env is set. ready waits until usable; add expect for a known screen."+driving,
 		func(in launchIn) (string, httpapi.InputRequest) {
-			req := httpapi.InputRequest{Action: "launch", Package: in.Package, Activity: in.Activity, Args: in.Args, Env: in.Env, Relaunch: in.Relaunch}
+			req := httpapi.InputRequest{Action: "launch", Package: in.Package, Activity: in.Activity, Args: in.Args, Env: in.Env, Relaunch: in.Relaunch, Ready: in.readyRequest()}
 			// Left out stays left out; an empty list is an explicit none.
 			if in.With != nil {
 				req.With = &in.With
@@ -502,31 +535,79 @@ func addTools(s *mcp.Server, c *Client) {
 
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "install",
-		Description: "Install a local build. Android: APK(s) (base + splits) or one .aab. iOS (sim:/ios:): one .app directory (zipped here), .ipa, or zipped .app. Returns package (the bundle ID on iOS). On Android version downgrade, retry with downgrade (debuggable) or uninstall first. Claims target when launch is true.",
+		Description: "Install a local build. Returns package (iOS bundle ID). Android downgrade requires a debuggable build or uninstall first. Launch claims the target. Use ready to wait and expect for known text.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in installIn) (*mcp.CallToolResult, any, error) {
 		if len(in.Paths) == 0 {
 			return errResult(fmt.Errorf("paths: at least one APK, .aab, .ipa or .app")), nil, nil
 		}
+		ready := in.readyRequest()
+		if ready != nil && !in.Launch {
+			return errResult(fmt.Errorf("ready waits for a launch: set launch")), nil, nil
+		}
+		began := time.Now()
+		var ms installClientMs
 		body, ct, err := installBody(ctx, in)
+		ms.Zip = time.Since(began).Milliseconds()
 		if err != nil {
 			return errResult(err), nil, nil
 		}
 		q := url.Values{"target": {in.Target}}
+		if in.Timings {
+			q.Set("timings", "1")
+		}
 		if in.AllowTest {
 			q.Set("allowTest", "1")
 		}
 		if in.Downgrade {
 			q.Set("downgrade", "1")
 		}
+		if ready != nil {
+			q.Set("ready", "1")
+			if ready.Expect != nil {
+				q.Set("expect", *ready.Expect)
+			}
+			if ready.Ms != nil {
+				q.Set("readyMs", strconv.Itoa(*ready.Ms))
+			}
+		}
+		if ready != nil {
+			if err := c.needLaunchReady(ctx); err != nil {
+				return errResult(err), nil, nil
+			}
+		}
+		var claiming, sending time.Time
 		send := func() (json.RawMessage, error) {
+			sending = time.Now()
 			b, _, err := c.do(ctx, http.MethodPost, "/api/install", q, ct, bytes.NewReader(body))
+			ms.Request = time.Since(sending).Milliseconds()
 			return b, err
 		}
-		if !in.Launch {
-			return jsonResult(send())
+		var b json.RawMessage
+		if in.Launch {
+			q.Set("launch", "1")
+			claiming = time.Now()
+			b, err = c.drive(ctx, in.Target, send)
+			// A refused claim never sends.
+			if sending.IsZero() {
+				ms.Claim = time.Since(claiming).Milliseconds()
+			} else {
+				ms.Claim = sending.Sub(claiming).Milliseconds()
+			}
+		} else {
+			b, err = send()
 		}
-		q.Set("launch", "1")
-		return jsonResult(c.drive(ctx, in.Target, send))
+		if err == nil && ready != nil {
+			err = checkInstallReady(b, ready.Expect != nil)
+		}
+		ms.Total = time.Since(began).Milliseconds()
+		c.logInstall(in.Target, ms, b, err)
+		if err != nil {
+			return errResult(err), nil, nil
+		}
+		if in.Timings || ready != nil {
+			b = withClientMs(b, ms)
+		}
+		return textResult(string(b)), nil, nil
 	})
 
 	mcp.AddTool(s, &mcp.Tool{
@@ -611,13 +692,21 @@ func addTools(s *mcp.Server, c *Client) {
 
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "sequence",
-		Description: "Run 1-50 ordered input steps in one call (stops on first error with step details). On success returns the ending compact screen (or ok with noScreen: true). Batch predictable flows and end with wait/scroll find." + driving,
+		Description: "Run input steps in one call; an error reports the failing step. Returns the ending compact screen (ok with noScreen). Batch predictable flows and end with wait/scroll find." + driving,
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in sequenceIn) (*mcp.CallToolResult, any, error) {
+		if slices.ContainsFunc(in.Steps, func(s stepIn) bool { return s.Ready != nil }) {
+			if err := c.needLaunchReady(ctx); err != nil {
+				return errResult(err), nil, nil
+			}
+		}
 		b, err := c.drive(ctx, in.Target, func() (json.RawMessage, error) {
 			return c.postJSON(ctx, "/api/sequence", url.Values{"target": {in.Target}}, struct {
 				Steps []stepIn `json:"steps"`
 			}{in.Steps})
 		})
+		if err == nil {
+			err = checkSequenceReady(in.Steps, b)
+		}
 		if err != nil {
 			res := errResult(err)
 			if !in.NoScreen {
@@ -733,6 +822,11 @@ func addInput[In any](s *mcp.Server, c *Client, name, desc string, build func(In
 		func(ctx context.Context, _ *mcp.CallToolRequest, in In) (*mcp.CallToolResult, any, error) {
 			t, req := build(in)
 			q := url.Values{"target": {t}}
+			if req.Ready != nil {
+				if err := c.needLaunchReady(ctx); err != nil {
+					return errResult(err), nil, nil
+				}
+			}
 			b, err := c.drive(ctx, t, func() (json.RawMessage, error) {
 				// A tap naming a node has no point yet; the server points
 				// once it has found one.
@@ -745,6 +839,9 @@ func addInput[In any](s *mcp.Server, c *Client, name, desc string, build func(In
 				}
 				return c.postJSON(ctx, "/api/input", q, inputBody(req))
 			})
+			if err == nil && req.Ready != nil {
+				err = checkReady(b, req.Ready.Expect != nil)
+			}
 			if err != nil {
 				return errResult(err), nil, nil
 			}

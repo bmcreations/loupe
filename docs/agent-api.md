@@ -84,6 +84,7 @@ Common refusals on routes that change a device:
 | `GET`, `POST /api/extensions` | Extension registry and proxy |
 | `POST`, `DELETE /api/extensions/managed` | Add or remove an extension loupe runs itself |
 | `GET`, `POST`, `DELETE /api/claims` | Claims |
+| `POST /api/arbitrate` | Whether the calling agent may act on a target now, for extensions ([arbitration](#arbitration-for-extensions)) |
 | `GET`, `POST`, `DELETE /api/transactions` | Say what an agent is in the middle of on a target, and wait for it to change ([transactions](#agent-transactions)) |
 | `POST /api/devices/handsoff` | Hands-off marker |
 | `GET`, `POST /api/shares`, `DELETE /api/shares/{id}`, `POST /api/shares/{id}/codes` | One-device shares, master token only ([shares](#shares-and-scoped-sessions)) |
@@ -108,6 +109,7 @@ has no scroll state.
 |---|---|
 | `interactive=1` | Prunes layout containers. |
 | `compose=1` | Names nodes after the composables that drew them. |
+| `react=1` | Names nodes after the React Native components that rendered them. Takes `page=`, `pageIdentity=` and `metro=` too. |
 
 An Android dump takes about 250ms. It comes from loupe's own reader
 (`internal/a11ydump`), which writes `uiautomator dump`'s XML from the same
@@ -128,6 +130,44 @@ version downloads the Compose inspector for that version from Google's Maven
 into `~/Library/Caches/loupe/compose-inspector/<version>/`. A failure never
 fails the request: the plain tree comes back with `composeError` saying why
 (`app is not debuggable`). It combines with `interactive=1`.
+
+`react=1` works on a React Native development build, through the
+[Metro extension](extensions.md#metro-react-native-logs), which has to be
+registered and to serve `sources`. Nodes gain `component` (`TipCard`) and `source`
+(`src/components/TipCard.tsx:12`), the line where that component is defined,
+not the JSX that uses it.
+
+```sh
+curl -H "Authorization: Bearer $TOKEN" "$URL/api/ui?target=sim:$UDID&react=1"
+curl -H "Authorization: Bearer $TOKEN" "$URL/api/ui?target=avd:Pixel_10&react=1&page=$PAGE_ID&pageIdentity=$PAGE_IDENTITY"
+```
+
+An iOS simulator is matched to its app by name. Any other device needs `page=`,
+the `id` of one of its apps in `GET /api/ext/metro/pages`. Check the app and
+device before choosing. Two Android devices can have the same name. Pass
+`metro=` to both requests if Metro listens on a port other than 8081.
+
+Metro can reuse an id for another app. To keep reading the app you chose,
+send the same entry's `identity` as `pageIdentity=` on every read. If the
+page disappears, changes or has no identity, Loupe returns the plain tree
+with a `reactError`. Choose again from a fresh list. Omitting `pageIdentity`
+keeps the original lookup by id and can attach to whichever app has it now.
+
+- **Reading attaches a debugger to the app**, so ask for it when you need it
+  rather than on every read. An app that allows one debugger at a time answers
+  with an error instead.
+- A node is named when a component's bounds are within 2 px of its own on every
+  edge. Read once the screen is still: mid-scroll the two sets of bounds are
+  taken at different positions.
+- When two different components fit a node equally, it stays unnamed. A node
+  that `compose=1` already named keeps that name.
+- With `interactive=1`, a component whose view is pruned goes with it. Read the
+  full tree to find a container such as a card.
+
+As with Compose, a failure returns the plain tree, with `reactError` saying why
+(`the metro extension is not registered`). A malformed `page`, `pageIdentity` or
+`metro` is a 400. Share links can't read React sources. For a device that
+another loupe server owns, ask that server.
 
 When a system permission prompt covers the app, the response adds `prompt`,
 whatever the parameters:
@@ -422,7 +462,9 @@ It is held like `launch`, since it takes the app off the screen, and like
 `{"action":"launch","package":"com.android.settings"}` opens an installed app.
 `activity` names a specific one (qualified, or starting with `.`); otherwise
 the launcher activity is used. On a simulator `package` is the bundle ID and
-`activity` is a 400. An app already in front is a success.
+`activity` is a 400. An app already in front is a success. The answer comes when the launcher
+returns; `ready` waits for the app itself
+([Waiting for a launched app](#waiting-for-a-launched-app)).
 
 | Status | `code` | Meaning |
 |---|---|---|
@@ -526,6 +568,177 @@ sees them. `"relaunched": true` says a running process was stopped.
 
 The trace record adds `args` (the count), `envKeys`, `relaunch` and
 `relaunched`, never an arg or an env value.
+
+#### Waiting for a launched app
+
+A launcher can return before the app has drawn anything. `ready` makes loupe
+hold the answer until the launched app is in front and its view tree has
+stopped changing. It is opt-in: without it, a launch or an install answers as
+soon as the launch does.
+
+Launch an app and wait for its sign-in screen:
+
+```sh
+curl -H "Authorization: Bearer $TOKEN" "$URL/api/input?target=$ID" \
+  -d '{"action":"launch","package":"com.example.app","ready":{"expect":"Sign in"}}'
+```
+
+```
+{"ok":true,"pid":4242,"ready":{"readiness":"text",
+  "signals":{"alive":true,"foreground":true,"tree":true,"settled":true,"text":true},
+  "samples":6,"tookMs":912,"foregroundMs":140,"settledMs":912,"expectMs":412}}
+```
+
+Install a build, launch it and wait, in one request:
+
+```sh
+curl -H "Authorization: Bearer $TOKEN" --data-binary @app.apk \
+  "$URL/api/install?target=$ID&launch=1&expect=Sign%20in"
+```
+
+The answer is the install's, with `launch` and `ready` beside each other.
+**Check for `ready`, not only the status.** A launch that fails or is refused
+leaves the install's 200, with `launch.ok` false and no `ready`.
+
+##### What the answer tells you
+
+Use the signals in a successful `ready` response to check what Loupe observed.
+
+| Evidence | In the answer | What it says | What it does not say |
+|---|---|---|---|
+| Settled | `signals.settled` | The process was alive, its app was in front and one unchanging view tree was read for 250 ms. | What is on the screen. A splash screen that holds still settles. An animation that changes pixels and not the tree can settle too. |
+| Drawn (Android) | `signals.drawn` | A frame of the app's window completed after the launch was sent. | What the frame shows. It may be a blank window or a splash. |
+| Expected content | `signals.text` | Some node's text, description or value held your `expect`, matched case-sensitively as a substring. | That the node is visible: one that is covered or off screen counts. |
+
+On failure, `signals.settled` stays false. Read the error code to distinguish
+`expectMissing` (the tree held still but the text never appeared) from
+`unsettled` (the full condition did not hold long enough).
+
+Only `expect` tells one screen from another. Send it when you know a string
+the screen you want has and the splash does not. A tree that keeps changing,
+such as one with a running clock in its text, never settles, with or without
+`expect`.
+
+##### Parameters
+
+| `/api/input` `ready` | `/api/install` query | Default | Meaning |
+|---|---|---|---|
+| `{}` | `ready=1` | no wait | Wait for the app. |
+| `ready.expect` | `expect=` | none | Also require this text, 1 to 256 bytes. |
+| `ready.ms` | `readyMs=` | 10000 | Deadline in milliseconds, 1 to 120000, counted from the launcher's return. |
+
+On `/api/install`, `expect` or `readyMs` implies `ready=1`, and all three need
+`launch=1`. A launch step of `/api/sequence` takes the same `ready` object.
+The CLI and MCP names are in [cli.md](cli.md) and [mcp.md](mcp.md).
+
+`readiness` is `auto`, or `text` when `expect` was sent. `foregroundMs`,
+`drawnMs`, `settledMs` and `expectMs` are milliseconds from the launcher's
+return to the first sample that had the signal, or to the settling one.
+`tookMs` covers the wait; `launch.tookMs` does not include it. A signal the
+target cannot report is left out, never `true`.
+
+The wait only reads. It sends no input, opens no URL, answers no prompt and
+never launches again.
+
+##### When the wait fails
+
+A failed wait answers with its own status, on an install too. The launch was
+sent and the app is left as it is. **Read the screen instead of launching
+again:** `GET /api/ui`, or a `wait` action for the node you expect (see
+[Wait](#wait)). After a failed install wait the app is installed, though the
+answer does not carry the install's fields.
+
+```
+{"error":"the app was not in front within 10000 ms of the launch",
+ "code":"notForeground","stage":"ready","launched":true,"launch":{"ok":true,"pid":4242},
+ "signals":{"alive":true,"foreground":false,"tree":true,"settled":false},
+ "front":"com.apple.springboard","samples":21,"tookMs":10004}
+```
+
+`stage: "ready"` with `launched: true` marks this kind of failure. `launch` is
+the launch's own answer.
+
+| Status | `code` | Meaning | What to do |
+|---|---|---|---|
+| 504 | `exited` | The app's process ended during the wait. | Read [crashes](#get-apicrashestargetid) or the log. |
+| 409 | `promptBlocked` | A permission prompt covers the app; `prompt` describes it. | Answer it ([Permission prompts](#permission-prompts)), then read the screen. |
+| 409 | `canceled` | The request was canceled during the wait. | Read the screen. |
+| 504 | `notForeground` | The app was not in front in the last sample. `front` names what was, where the platform says. | Read the screen: a browser, a dialog or the home screen may be there. |
+| 504 | `noTree` | No sample returned a visible tree attributable to the app. | Take a screenshot. Raise `ms` if the target reads trees slowly. |
+| 504 | `notDrawn` | Loupe could not confirm a new Android frame. This also covers a failed baseline read before launch. | Take a screenshot (see [What each target proves](#what-each-target-proves)). |
+| 504 | `expectMissing` | The app held still and its tree never held the text. | Read the tree and check the string and its case. |
+| 504 | `unsettled` | Anything else: the signals did not hold together over one unchanging tree for 250 ms. | Read the screen; raise `ms` if it was still loading. |
+
+These are answered before anything waits:
+
+| Status | `code` | Meaning |
+|---|---|---|
+| 400 | `expectInvalid` | `expect` is empty or over 256 bytes. |
+| 400 | | `ms` or `readyMs` is out of range, `ready` is on an action other than `launch`, the install's `ready` is not `1` or `0`, or it has no `launch=1`. |
+| 501 | `readyUnsupported` | The target cannot wait, or the peer that owns it is too old. Nothing was installed or launched. |
+
+For a peer target, the hub checks the owner's `launch-ready` capability before
+forwarding the request. If the owner then reports success with missing or
+inconsistent readiness evidence, the hub returns 502. The launch may have
+run. Inspect the device before repeating the request, especially after a
+sequence whose later steps may already have run.
+
+A launch that fails, or that a hold or a claim refuses, answers as it does
+without `ready`, and nothing is waited for. The trace record of the launch
+carries `ready`, or the failure's `code`, `signals`, `front`, `samples` and
+`tookMs`.
+
+##### What each target proves
+
+| Target | Signals | `ready` proves | It does not prove |
+|---|---|---|---|
+| Android emulator or device | `alive`, `foreground`, `tree`, `settled`, and `drawn` where it applies | The launched package is top-resumed and its tree held still. With `drawn` true, a frame of its window completed after the launch was sent. | Which screen, unless you sent `expect`. With `drawn` absent, that any frame followed the launch. |
+| iOS simulator | `alive`, `foreground`, `tree`, `settled` | The launched bundle is frontmost and its tree held still. | That a frame was drawn, or which screen, unless you sent `expect`. |
+| iPhone over USB | `alive`, `foreground`, `tree`, `settled` | The launched app is running and frontmost, and its tree held still. | That a frame was drawn, which screen unless you sent `expect`, or that it is the same process the launch started. A system permission prompt is not detected. |
+| iPhone over Wi-Fi | none | Nothing: `readyUnsupported`. | |
+| Any other target, such as an apksim or `glos:` row | none | Nothing: `readyUnsupported`. | |
+
+`foreground` is required on every target that answers `ready`. A tree read
+returns whatever app is in front, so without it another app's still screen
+would pass.
+
+On Android every node in the tree must belong to the launched package.
+If a dialog or overlay adds nodes from another package, the
+sample cannot settle even if the expected text is present. Loupe still
+checks the tree for permission prompts.
+
+On Android API 23 and later, a cold start or a launch that reports
+`relaunched` requires `drawn`. Loupe samples the device clock immediately
+before `am start` and accounts for clock rounding. A frame close to that
+boundary may be too early to confirm. An app that was already running may have nothing new to draw, so the
+wait succeeds without it and says why in `drawnOmitted`: `alreadyRunning`.
+Below API 23, Loupe reports `noFrameSource`. A failed baseline read
+keeps the frame requirement in force even for a running app. Loupe reads frames from Android's
+own view renderer, so an app that draws outside it (a `SurfaceView` or a
+`NativeActivity`, as games and some frameworks use) may draw and still answer
+`notDrawn`.
+
+On a USB iPhone each sample reads the process list twice and the
+accessibility tree once. Loupe matches the tree's root process to an
+installed app by executable path. If the match is missing or ambiguous,
+the sample cannot establish which app is in front. Allow time for at least
+two samples.
+
+##### Older servers and peers
+
+`/api/version` lists `launch-ready` on a server that knows `ready`. It does
+not say that a given target can wait.
+
+- An older server ignores the parameters and answers without waiting. Over
+  HTTP, check `launch-ready` first, or treat a success with no `ready` as not
+  waited for.
+- The CLI and MCP tools check for `launch-ready` before sending a launch that
+  asks for a wait, and fail if the answer comes back without a valid `ready`.
+  In the second case the launch has been sent.
+- A peer's target is waited on by the loupe that owns it, and its answer comes
+  back as it gave it. An owner without `launch-ready` is refused with 501
+  before anything is uploaded or launched. An owner that answers a launch
+  without `ready` anyway is a 502.
 
 #### Open a URL
 
@@ -1066,6 +1279,7 @@ installs debug-signed too.
 | `allowTest=1` | Allows `android:testOnly` APKs, which is what Android Studio's Run produces. Without it: `INSTALL_FAILED_TEST_ONLY`. |
 | `downgrade=1` | Passes `-d`, so an APK with a lower `versionCode` replaces the installed one. The package manager allows it only for a debuggable app; a release build is still refused, and the 422 `hint` says to uninstall first. Android only. |
 | `launch=1` | Launches the installed package afterwards. |
+| `ready=1`, `expect=`, `readyMs=` | With `launch=1`, waits until the app is ready ([Waiting for a launched app](#waiting-for-a-launched-app)). |
 | `package=` | Names the package when `aapt2` is not available. |
 
 | Status | Meaning |
@@ -1089,7 +1303,23 @@ missing, `?package=` stands in. If `aapt2` reads a different name than
 `activity`, `pid`, `with`, `error`, `code`, `retryAfterMs`, `tookMs`). It
 carries every launch extension that can serve it, like a launch that leaves
 out `with`, and `with` lists each one loaded or skipped. **The response status
-stays the install's**: the APK is on the device whatever the launch says.
+stays the install's**: the APK is on the device whatever the launch says. The
+exception is a `ready` wait that fails
+([Waiting for a launched app](#waiting-for-a-launched-app)).
+
+Request `timings=1` to see where an install spent time without waiting for
+readiness. A readiness request includes timings automatically. In either
+case, a 200 or an installer refusal (422) includes `spans` in milliseconds.
+The fields are `stage` (reading and writing the upload), `unpack`
+(an iOS archive, or an `.aab`'s APKs), `install`, `gap` (from the install to
+the launch) and `launch`. They are consecutive from the start of the request,
+and the server's log names any over 2 seconds. For a successful wait, add
+`ready.tookMs` separately. The launch span ends before the wait starts.
+The trace also gets a `request`
+record for every `/api/*` call that is not a stream, with `path`, `method`,
+`start`, `status` and a `tookMs` that covers the whole handler, so writing the
+response and removing the staged upload show as what `spans` do not account
+for.
 
 **On an iPhone or a simulator** the body is one `.ipa`, or a zipped `.app`
 (Finder's Compress, or `ditto -c -k --keepParent Name.app Name.zip`). Two file
@@ -2435,7 +2665,8 @@ that answers on its port, whoever installed it:
 ```json
 {"version": "0.12.0", "protocol": 1, "minProtocol": 1,
  "capabilities": ["apksim", "camfeed", "claims", "ext-pages", "extensions",
-                  "launch-inject", "managed-extensions", "overlays", "snapshots"],
+                  "launch-inject", "launch-ready", "managed-extensions", "overlays",
+                  "snapshots"],
  "distribution": "app"}
 ```
 
@@ -2875,8 +3106,47 @@ as `/api/input`. `GET /api/files` is refused on hands off and on another
 agent's claim, but not by the human hold. Other reads are never refused.
 
 When more than one applies, an agent is told hands off first, then another
-agent's claim, then the human hold. None of them refuses a person: a live
+agent's claim, then an [interrupt](flags.md#interrupts) it has not read, then
+the human hold. None of them refuses a person: a live
 `X-Loupe-Viewer` id for any session is the picker acting for them.
+
+### Arbitration for extensions
+
+An extension that changes an app without going through loupe, such as one that
+reloads JavaScript over Metro, passes none of the checks above.
+`POST /api/arbitrate?target=` runs them for it. It answers what the agent's tap
+would get at that moment, and does nothing to the device. The body is ignored.
+
+| Answer | When |
+|---|---|
+| 200 `{"target":"<id>","allowed":true}` | The agent may act now. |
+| 409 | It may not. `code` is `handsOff`, `claimedBy`, `claimLapsed`, `interrupted` or `humanHeld`, with the body and `Retry-After` an input refusal has. |
+| 400 | No `target`, neither `X-Loupe-Agent` nor `X-Loupe-Session`, or one of them over 64 characters or not printable ASCII. |
+| 404 | No such target, or a server from before this route, which answers plain text. When that server is the target's owner, the 404 is JSON. |
+| 502 | The target is on another loupe server that is down or did not answer the question. |
+
+Only a 200 with `allowed: true` and the `target` you asked about is leave to
+act. Treat every other answer, a timeout included, as a refusal.
+
+- The caller is `X-Loupe-Agent` and `X-Loupe-Session`, as on input, so another
+  session of the same agent is refused as `claimedBy`. `X-Loupe-Viewer` is not
+  read: a live viewer id neither gets past a refusal nor starts a hold.
+- Ask by the target's `id` from `GET /api/targets`. A running emulator's serial
+  finds it too, but the answer names `avd:<name>`: ask about `emulator-5554` and
+  `target` is not the id you sent.
+- It takes no claim. An unclaimed target answers 200, as a tap on it would, so
+  an extension claims with `POST /api/claims` first, and asks only when that
+  answers 200. A 200 to the claim's holder renews the lease, as input does.
+- The answer reserves nothing. A person can touch the device right after it, so
+  ask before each action, and act with no other call in between.
+- A `humanHeld` refusal shows the agent as waiting, in viewers and the picker,
+  as a refused tap does. A 200 clears its own wait, not another agent's, and
+  does not show it as driving.
+- On another loupe server's target, this server refuses for an interrupt raised
+  here that the agent has not read, and for a person at its own viewers. The
+  owner decides the rest. The owner's error keeps its status and `Retry-After`,
+  and one that is not loupe's JSON is replaced by a JSON error.
+- A share's token gets 403.
 
 ### In the picker
 
@@ -2887,8 +3157,9 @@ of `claim.waiters` to the row: "Claimed by claude · 2 waiting".
 Two more fields come from refusals, also with or without an open session:
 
 - `waiting {agent, session, since}`: an agent a person's hold is refusing.
-  `since` is its first refusal in the run. It clears when the agent's next
-  action goes through, or 20 seconds after its last refusal.
+  `since` is its first refusal in the run. It clears when an agent's next
+  action goes through, when `POST /api/arbitrate` allows the same agent and
+  session, or 20 seconds after its last refusal.
 - `refused {agent, code, at}`: the last refusal on the target, any code, for
   a minute.
 

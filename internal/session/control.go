@@ -77,10 +77,10 @@ func (s *Session) UnpinHold() {
 
 // AgentInput asks whether an agent may act now. When it may not, retryAfter
 // is how long the hold has left and holder is the viewer holding it.
-func (s *Session) AgentInput(name string) (ok bool, retryAfter time.Duration, holder uint64) {
+func (s *Session) AgentInput(name, session string) (ok bool, retryAfter time.Duration, holder uint64) {
 	s.control(func(a *Arbiter, now time.Time) []ControlChange {
 		var changes []ControlChange
-		ok, retryAfter, changes = a.Agent(name, now)
+		ok, retryAfter, changes = a.Agent(name, session, now)
 		holder = a.State().Holder
 		return changes
 	})
@@ -89,14 +89,20 @@ func (s *Session) AgentInput(name string) (ok bool, retryAfter time.Duration, ho
 
 // AgentActed records that an agent's action reached the device, which is
 // what shows it driving. AgentInput alone does not: the action can still fail.
-func (s *Session) AgentActed(name string) {
-	s.control(func(a *Arbiter, now time.Time) []ControlChange { return a.AgentActed(name, now) })
+func (s *Session) AgentActed(name, session string) {
+	s.control(func(a *Arbiter, now time.Time) []ControlChange { return a.AgentActed(name, session, now) })
 }
 
 // AgentFailed records that an allowed agent's action did not reach the
 // device, which ends a "waiting" banner without showing it driving.
 func (s *Session) AgentFailed() {
 	s.control(func(a *Arbiter, now time.Time) []ControlChange { return a.AgentFailed(now) })
+}
+
+// AgentAllowed records that one session of the named agent was told it may act,
+// which ends its "waiting" banner and no other's without showing it driving.
+func (s *Session) AgentAllowed(name, session string) {
+	s.control(func(a *Arbiter, now time.Time) []ControlChange { return a.AgentAllowed(name, session, now) })
 }
 
 // AgentGone ends the named agent's "driving" or "waiting" banner at once,

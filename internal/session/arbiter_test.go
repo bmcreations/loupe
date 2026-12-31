@@ -17,7 +17,7 @@ const (
 
 func TestAgentActsOnAFreeTarget(t *testing.T) {
 	a := NewArbiter(5 * time.Second)
-	ok, retry, changes := a.Agent("claude", at(0))
+	ok, retry, changes := a.Agent("claude", "", at(0))
 	if !ok || retry != 0 {
 		t.Fatalf("Agent on a free target = %v, %v; want true, 0", ok, retry)
 	}
@@ -25,14 +25,14 @@ func TestAgentActsOnAFreeTarget(t *testing.T) {
 	if len(changes) != 0 || a.State().Agent != AgentIdle {
 		t.Fatalf("allowed: changes = %+v, state %+v; want nothing yet", changes, a.State())
 	}
-	changes = a.AgentActed("claude", at(300))
+	changes = a.AgentActed("claude", "", at(300))
 	if len(changes) != 1 || changes[0].Agent != AgentDriving || changes[0].AgentName != "claude" {
 		t.Fatalf("changes = %+v, want one driving/claude", changes)
 	}
 	if st := a.State(); st.Held || st.Agent != AgentDriving || st.AgentName != "claude" {
 		t.Fatalf("State = %+v", st)
 	}
-	if c := a.AgentActed("claude", at(600)); len(c) != 0 {
+	if c := a.AgentActed("claude", "", at(600)); len(c) != 0 {
 		t.Errorf("acting again reported %+v", c)
 	}
 }
@@ -43,7 +43,7 @@ func TestHumanInputHoldsForTheWindow(t *testing.T) {
 	if len(changes) != 1 || changes[0].State != "held" || changes[0].Viewer != 3 {
 		t.Fatalf("changes = %+v, want held by 3", changes)
 	}
-	ok, retry, changes := a.Agent("", at(1800))
+	ok, retry, changes := a.Agent("", "", at(1800))
 	if ok {
 		t.Fatal("agent allowed inside the hold window")
 	}
@@ -53,7 +53,7 @@ func TestHumanInputHoldsForTheWindow(t *testing.T) {
 	if len(changes) != 1 || changes[0].Agent != AgentWaiting {
 		t.Errorf("changes = %+v, want waiting", changes)
 	}
-	if ok, _, _ := a.Agent("", at(5000)); !ok {
+	if ok, _, _ := a.Agent("", "", at(5000)); !ok {
 		t.Fatal("agent refused once the window ran out")
 	}
 }
@@ -61,7 +61,7 @@ func TestHumanInputHoldsForTheWindow(t *testing.T) {
 func TestAFingerDownHoldsPastTheWindow(t *testing.T) {
 	a := NewArbiter(5 * time.Second)
 	a.Touch(1, down, 0, at(0))
-	ok, retry, _ := a.Agent("", at(20_000))
+	ok, retry, _ := a.Agent("", "", at(20_000))
 	if ok {
 		t.Fatal("agent allowed while a finger is down")
 	}
@@ -69,10 +69,10 @@ func TestAFingerDownHoldsPastTheWindow(t *testing.T) {
 		t.Errorf("retryAfter with a finger down = %v, want the whole window", retry)
 	}
 	a.Touch(1, up, 0, at(21_000))
-	if ok, _, _ := a.Agent("", at(25_999)); ok {
+	if ok, _, _ := a.Agent("", "", at(25_999)); ok {
 		t.Fatal("agent allowed before the window after the lift")
 	}
-	if ok, _, _ := a.Agent("", at(26_000)); !ok {
+	if ok, _, _ := a.Agent("", "", at(26_000)); !ok {
 		t.Fatal("agent refused after the window after the lift")
 	}
 }
@@ -83,10 +83,10 @@ func TestAStuckFingerStopsHolding(t *testing.T) {
 	if d := a.Deadline(); !d.Equal(at(30_000)) {
 		t.Fatalf("Deadline = %v, want the stuck-pointer cap", d)
 	}
-	if ok, _, _ := a.Agent("", at(29_999)); ok {
+	if ok, _, _ := a.Agent("", "", at(29_999)); ok {
 		t.Fatal("agent allowed before the stuck cap")
 	}
-	if ok, _, _ := a.Agent("", at(30_000)); !ok {
+	if ok, _, _ := a.Agent("", "", at(30_000)); !ok {
 		t.Fatal("a finger with no move for 30s still holds")
 	}
 }
@@ -95,7 +95,7 @@ func TestAMovingFingerIsNotStuck(t *testing.T) {
 	a := NewArbiter(5 * time.Second)
 	a.Touch(1, down, 0, at(0))
 	a.Touch(1, move, 0, at(29_000))
-	if ok, _, _ := a.Agent("", at(40_000)); ok {
+	if ok, _, _ := a.Agent("", "", at(40_000)); ok {
 		t.Fatal("a finger that moved 11s ago was treated as stuck")
 	}
 }
@@ -144,14 +144,14 @@ func TestTheHolderLeavingFreesAtOnce(t *testing.T) {
 	if len(c) != 1 || c[0].State != "free" || c[0].Viewer != 4 {
 		t.Fatalf("changes = %+v, want free by 4", c)
 	}
-	if ok, _, _ := a.Agent("", at(300)); !ok {
+	if ok, _, _ := a.Agent("", "", at(300)); !ok {
 		t.Fatal("agent refused after the holder left")
 	}
 }
 
 func TestTheAgentGoesIdle(t *testing.T) {
 	a := NewArbiter(5 * time.Second)
-	a.AgentActed("claude", at(0))
+	a.AgentActed("claude", "", at(0))
 	if d := a.Deadline(); !d.Equal(at(10_000)) {
 		t.Fatalf("Deadline = %v, want 10s", d)
 	}
@@ -170,12 +170,12 @@ func TestTheAgentGoesIdle(t *testing.T) {
 func TestARefusalThenSuccessIsOneHandover(t *testing.T) {
 	a := NewArbiter(5 * time.Second)
 	a.Human(1, at(0))
-	a.Agent("bot", at(1000))
-	_, _, c := a.Agent("bot", at(2000))
+	a.Agent("bot", "", at(1000))
+	_, _, c := a.Agent("bot", "", at(2000))
 	if len(c) != 0 {
 		t.Errorf("a second refusal reported %+v", c)
 	}
-	ok, _, c := a.Agent("bot", at(6000))
+	ok, _, c := a.Agent("bot", "", at(6000))
 	if !ok {
 		t.Fatal("refused after the window")
 	}
@@ -185,7 +185,7 @@ func TestARefusalThenSuccessIsOneHandover(t *testing.T) {
 	if st := a.State(); st.Agent != AgentWaiting {
 		t.Errorf("allowed, not yet acted: State = %+v; want still waiting", st)
 	}
-	if c := a.AgentActed("bot", at(6200)); len(c) != 1 || c[0].Agent != AgentDriving {
+	if c := a.AgentActed("bot", "", at(6200)); len(c) != 1 || c[0].Agent != AgentDriving {
 		t.Errorf("AgentActed = %+v, want driving", c)
 	}
 }
@@ -196,8 +196,8 @@ func TestARefusalThenSuccessIsOneHandover(t *testing.T) {
 func TestAnAllowedAgentWhoseActionFailsIsNoLongerWaiting(t *testing.T) {
 	a := NewArbiter(5 * time.Second)
 	a.Human(1, at(0))
-	a.Agent("bot", at(1000))
-	ok, _, _ := a.Agent("bot", at(6000))
+	a.Agent("bot", "", at(1000))
+	ok, _, _ := a.Agent("bot", "", at(6000))
 	if !ok {
 		t.Fatal("refused after the window")
 	}
@@ -213,11 +213,58 @@ func TestAnAllowedAgentWhoseActionFailsIsNoLongerWaiting(t *testing.T) {
 	}
 }
 
+// Being told it may act ends only the named agent's wait, and undoes no drive.
+func TestAgentAllowedEndsOnlyItsOwnWait(t *testing.T) {
+	a := NewArbiter(5 * time.Second)
+	a.Human(1, at(0))
+	a.Agent("bot", "", at(1000))
+	if c := a.AgentAllowed("other", "", at(6000)); len(c) != 1 || c[0].State != "free" {
+		t.Errorf("another agent allowed = %+v, want the hold's end alone", c)
+	}
+	if st := a.State(); st.Agent != AgentWaiting || st.AgentName != "bot" {
+		t.Errorf("State = %+v, want bot waiting", st)
+	}
+	if c := a.AgentAllowed("bot", "", at(6100)); len(c) != 1 || c[0].Agent != AgentIdle {
+		t.Errorf("AgentAllowed = %+v, want idle", c)
+	}
+	a.AgentActed("bot", "", at(6200))
+	if c := a.AgentAllowed("bot", "", at(6300)); len(c) != 0 {
+		t.Errorf("AgentAllowed while driving = %+v, want nothing", c)
+	}
+}
+
+// Two sessions of one agent share a name. One being told it may act does not
+// end the other's wait, whether that began with a refusal or a take over.
+func TestAgentAllowedTellsSessionsOfOneAgentApart(t *testing.T) {
+	for name, wait := range map[string]func(a *Arbiter){
+		"refused": func(a *Arbiter) {
+			a.Human(1, at(0))
+			a.Agent("claude", "s1", at(1000))
+		},
+		"taken over": func(a *Arbiter) {
+			a.AgentActed("claude", "s1", at(0))
+			a.TakeOver(1, at(1000))
+		},
+	} {
+		a := NewArbiter(5 * time.Second)
+		wait(a)
+		a.Tick(at(6000))
+		for _, other := range []string{"s2", ""} {
+			if c := a.AgentAllowed("claude", other, at(6100)); len(c) != 0 || a.State().Agent != AgentWaiting {
+				t.Errorf("%s: session %q allowed = %+v, State = %+v; want claude waiting still", name, other, c, a.State())
+			}
+		}
+		if c := a.AgentAllowed("claude", "s1", at(6200)); len(c) != 1 || c[0].Agent != AgentIdle {
+			t.Errorf("%s: s1 allowed = %+v, want idle", name, c)
+		}
+	}
+}
+
 // A failed action does not undo an agent shown driving: its last action that
 // landed did reach the device.
 func TestAFailedActionLeavesAnAgentDriving(t *testing.T) {
 	a := NewArbiter(5 * time.Second)
-	a.AgentActed("bot", at(0))
+	a.AgentActed("bot", "", at(0))
 	if c := a.AgentFailed(at(1000)); len(c) != 0 {
 		t.Errorf("AgentFailed while driving reported %+v", c)
 	}
@@ -227,8 +274,8 @@ func TestAFailedActionLeavesAnAgentDriving(t *testing.T) {
 // reach the device.
 func TestAnAllowedAgentStaysDriving(t *testing.T) {
 	a := NewArbiter(5 * time.Second)
-	a.AgentActed("bot", at(0))
-	if _, _, c := a.Agent("bot", at(1000)); len(c) != 0 {
+	a.AgentActed("bot", "", at(0))
+	if _, _, c := a.Agent("bot", "", at(1000)); len(c) != 0 {
 		t.Errorf("allowed while driving reported %+v", c)
 	}
 	if st := a.State(); st.Agent != AgentDriving {
@@ -246,7 +293,7 @@ func TestEncodeControl(t *testing.T) {
 
 func TestEndReportsWhatWasLeftOpen(t *testing.T) {
 	a := NewArbiter(5 * time.Second)
-	a.AgentActed("claude", at(0))
+	a.AgentActed("claude", "", at(0))
 	a.Human(3, at(1000))
 	changes := a.End(at(2000))
 	if len(changes) != 2 || changes[0].State != "free" || changes[0].HeldMs != 1000 ||
@@ -263,13 +310,13 @@ func TestEndReportsWhatWasLeftOpen(t *testing.T) {
 
 func TestTakingOverHoldsAndSetsADrivingAgentWaiting(t *testing.T) {
 	a := NewArbiter(5 * time.Second)
-	a.AgentActed("claude", at(0))
+	a.AgentActed("claude", "", at(0))
 	changes := a.TakeOver(3, at(1000))
 	if len(changes) != 2 || changes[0].State != "held" || changes[0].Viewer != 3 ||
 		changes[1].Agent != AgentWaiting || changes[1].AgentName != "claude" {
 		t.Fatalf("changes = %+v, want held by 3 then claude waiting", changes)
 	}
-	if ok, _, _ := a.Agent("claude", at(2000)); ok {
+	if ok, _, _ := a.Agent("claude", "", at(2000)); ok {
 		t.Fatal("agent allowed after a take over")
 	}
 }
@@ -287,7 +334,7 @@ func TestTakingOverLeavesAnIdleAgentIdle(t *testing.T) {
 
 func TestAPinHoldsPastTheWindowUntilUnpinned(t *testing.T) {
 	a := NewArbiter(5 * time.Second)
-	a.AgentActed("claude", at(0))
+	a.AgentActed("claude", "", at(0))
 	changes := a.Pin(7, at(600_000), at(100))
 	if st := a.State(); !st.Held || st.Holder != 7 || st.Agent != AgentWaiting {
 		t.Fatalf("after Pin, State = %+v (changes %+v); want held by 7, agent waiting", st, changes)
@@ -295,7 +342,7 @@ func TestAPinHoldsPastTheWindowUntilUnpinned(t *testing.T) {
 	if c := a.Tick(at(60_000)); !a.State().Held {
 		t.Fatalf("Tick a minute in freed a pinned hold: %+v", c)
 	}
-	ok, retry, _ := a.Agent("claude", at(60_000))
+	ok, retry, _ := a.Agent("claude", "", at(60_000))
 	if ok || retry != 540*time.Second {
 		t.Fatalf("Agent while pinned = %v, %v; want refused until the cap, 540s", ok, retry)
 	}
@@ -303,10 +350,10 @@ func TestAPinHoldsPastTheWindowUntilUnpinned(t *testing.T) {
 	if !a.State().Held {
 		t.Fatal("Unpin freed at once; want the window after it")
 	}
-	if ok, _, _ := a.Agent("claude", at(63_000)); ok {
+	if ok, _, _ := a.Agent("claude", "", at(63_000)); ok {
 		t.Fatal("agent allowed 2s after Unpin, inside the window")
 	}
-	if ok, _, _ := a.Agent("claude", at(66_000)); !ok {
+	if ok, _, _ := a.Agent("claude", "", at(66_000)); !ok {
 		t.Fatal("agent refused once the window after Unpin ran out")
 	}
 }
@@ -330,7 +377,7 @@ func TestAPinRunsOutAtItsCap(t *testing.T) {
 func TestReleaseFreesTheHolderAtOnce(t *testing.T) {
 	a := NewArbiter(5 * time.Second)
 	a.Human(3, at(0))
-	a.Agent("claude", at(500)) // refused, shown waiting
+	a.Agent("claude", "", at(500)) // refused, shown waiting
 	changes := a.Release(3, at(1000))
 	if len(changes) != 1 || changes[0].State != "free" || changes[0].Viewer != 3 || changes[0].HeldMs != 1000 {
 		t.Fatalf("changes = %+v, want free of 3 after 1s", changes)
@@ -338,7 +385,7 @@ func TestReleaseFreesTheHolderAtOnce(t *testing.T) {
 	if st := a.State(); st.Held || st.Agent != AgentWaiting {
 		t.Fatalf("State = %+v; want free, agent still waiting until it acts", st)
 	}
-	if ok, _, _ := a.Agent("claude", at(1100)); !ok {
+	if ok, _, _ := a.Agent("claude", "", at(1100)); !ok {
 		t.Fatal("agent refused after the hold was handed back")
 	}
 }
@@ -364,7 +411,7 @@ func TestReleaseEndsAPin(t *testing.T) {
 		t.Fatalf("pinned State = %+v; want pinnedUntil and holdMs", st)
 	}
 	a.Release(3, at(1000))
-	if ok, _, _ := a.Agent("claude", at(1100)); !ok {
+	if ok, _, _ := a.Agent("claude", "", at(1100)); !ok {
 		t.Fatal("agent refused after a pinned hold was handed back")
 	}
 	if st := a.State(); st.PinnedUntil != 0 || st.HoldMs != 0 {

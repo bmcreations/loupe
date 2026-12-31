@@ -166,6 +166,36 @@ Setting `label` and `button: true` without `ExcludeSemantics` is not enough:
 the button and sent the message.
 A cabled iPhone reads its tree another way and was not checked.
 
+### Waiting for a launched app
+
+`ready` on a launch or an install
+([agent-api.md](agent-api.md#waiting-for-a-launched-app)) waits until the app
+is frontmost and its tree has stopped changing:
+
+```sh
+loupe launch "sim:<udid>" com.example.app --expect "Sign in"
+loupe install "ios:<udid>" build/Demo.app --launch --expect "Sign in"
+```
+
+| Target | `ready` proves | It does not prove |
+|---|---|---|
+| Simulator | The launched bundle is frontmost and its tree held still. | That a frame was drawn, or which screen. A splash with a still tree passes. |
+| iPhone over USB | The launched app is running and frontmost, and its tree held still. | That a frame was drawn, which screen, or that it is the same process the launch started. A system permission prompt is not detected. |
+| iPhone over Wi-Fi | Nothing: refused with `readyUnsupported`, before anything is installed or launched. | |
+
+iOS reports no `drawn` timestamp. Send `expect` to wait for a particular
+screen. If Loupe cannot identify the frontmost app, a stable tree alone
+cannot satisfy the wait. It could belong to another app.
+
+Start with the default 10-second deadline. A USB wait needs at least two
+samples. In ten cold launches of one test app on an iPhone 16 Pro running
+iOS 27.2.1, the median wait after launch was 3.5 seconds and the longest
+was 5.4 seconds. These times exclude installation and launch. If your app
+needs longer, set `--ready_ms` in milliseconds.
+
+The failure codes are `exited`, `canceled`, `notForeground`, `noTree`,
+`expectMissing` and `unsettled`, and on a simulator `promptBlocked`.
+
 ### Boot with fewer background daemons
 
 `-simulator-slim` (config `simulatorSlim`) boots a simulator with 168

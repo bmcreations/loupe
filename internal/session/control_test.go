@@ -54,7 +54,7 @@ func TestAViewerTouchHoldsAndEveryViewerHears(t *testing.T) {
 			t.Errorf("state = %+v, want held by %d", st, a)
 		}
 	}
-	ok, retry, holder := s.AgentInput("claude")
+	ok, retry, holder := s.AgentInput("claude", "")
 	if ok || holder != a || retry <= 0 {
 		t.Errorf("AgentInput = %v, %v, %d; want refused by %d", ok, retry, holder, a)
 	}
@@ -82,7 +82,7 @@ func TestTheHoldLapsesWithNoFurtherInput(t *testing.T) {
 	if st := nextState(t, ch); st.Held {
 		t.Fatalf("state = %+v, want free once the window lapsed", st)
 	}
-	if ok, _, _ := s.AgentInput(""); !ok {
+	if ok, _, _ := s.AgentInput("", ""); !ok {
 		t.Error("agent refused after the hold lapsed")
 	}
 	mu.Lock()
@@ -114,7 +114,7 @@ func TestHumanInputNeedsAnAttachedViewer(t *testing.T) {
 	if !s.HumanInput(id) {
 		t.Fatal("HumanInput refused an attached viewer")
 	}
-	if ok, _, _ := s.AgentInput(""); ok {
+	if ok, _, _ := s.AgentInput("", ""); ok {
 		t.Error("agent allowed after a viewer's /api/input")
 	}
 }
@@ -123,7 +123,7 @@ func TestTheSessionEndingRecordsTheAgentIdle(t *testing.T) {
 	s := controlSession()
 	var changes []ControlChange
 	s.SetControlObserver(func(c ControlChange) { changes = append(changes, c) })
-	s.AgentActed("claude")
+	s.AgentActed("claude", "")
 	s.stopControl()
 	if n := len(changes); n != 2 || changes[1].Agent != AgentIdle || changes[1].AgentName != "claude" {
 		t.Fatalf("observed %+v, want driving then idle/claude", changes)
@@ -134,7 +134,7 @@ func TestAViewerTakesOverFromADrivingAgent(t *testing.T) {
 	s := controlSession()
 	id, ch := s.AddViewer()
 	nextState(t, ch)
-	s.AgentActed("claude")
+	s.AgentActed("claude", "")
 	nextState(t, ch)
 
 	if err := s.ViewerTakeOver(id); err != nil {
