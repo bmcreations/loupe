@@ -24,7 +24,7 @@ The top-level `README.md` says what loupe does. Start with
 | --- | --- |
 | [agent-api.md](agent-api.md) | Every device route under `/api/*`, tap by text and `/api/sequence`, claims and the human hold, the `/api/shares` routes and what a scoped session may call |
 | [cli.md](cli.md) | `loupe <command>`: the MCP tools as shell commands, `loupe setup`, `loupe share`, and how claims last between them |
-| [flows.md](flows.md) | Check YAML flows locally with `loupe flow check`, including variables, secrets and retry limits |
+| [flows.md](flows.md) | Check and run YAML flows, set retry limits and collect JUnit reports and failure videos |
 | [mcp.md](mcp.md) | `loupe mcp` and its tools, the `share` tool and scoped tokens, and pushing flags into Claude Code over channels |
 | [flags.md](flags.md) | A person flagging a screen or interrupting an agent, and where a flag can be sent |
 | [recording.md](recording.md) | Recording a target's encoder output to MP4 |

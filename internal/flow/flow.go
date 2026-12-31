@@ -25,12 +25,22 @@ type Flow struct {
 	Name     string
 	Steps    []Step
 	Warnings []string
+	secrets  []string
+}
+
+// Redact removes declared secrets from file labels and diagnostic codes.
+func (f *Flow) Redact(s string) string {
+	for _, value := range f.secrets {
+		s = strings.ReplaceAll(s, value, "•••")
+	}
+	return s
 }
 
 type Step struct {
 	Line int
 	// Input is a sequence action. A map preserves explicit zeros on the wire.
-	Input map[string]any
+	Input      map[string]any
+	InputBytes int
 	// WaitMs is the whole expect deadline, which may span several server waits.
 	WaitMs int
 	// A retry keeps its body intact so only a clean failure can repeat it.
@@ -39,15 +49,24 @@ type Step struct {
 }
 
 func Load(path string) (*Flow, error) {
+	return LoadWithVars(path, nil)
+}
+
+// LoadWithVars applies literal CLI values before resolving references.
+func LoadWithVars(path string, overrides map[string]string) (*Flow, error) {
 	file, err := os.Open(path)
 	if err != nil {
 		return nil, fmt.Errorf("cannot open flow file")
 	}
 	defer file.Close()
-	return parse(file)
+	return parseWithVars(file, overrides)
 }
 
 func parse(r io.Reader) (*Flow, error) {
+	return parseWithVars(r, nil)
+}
+
+func parseWithVars(r io.Reader, overrides map[string]string) (*Flow, error) {
 	data, err := io.ReadAll(io.LimitReader(r, maxBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("cannot read flow file")
@@ -83,7 +102,7 @@ func parse(r io.Reader) (*Flow, error) {
 		return nil, at(version, "expected version 1")
 	}
 	p := parser{}
-	if err := p.variables(fields); err != nil {
+	if err := p.variables(fields, overrides); err != nil {
 		return nil, err
 	}
 	for _, key := range []string{"name", "app", "steps"} {
@@ -200,7 +219,7 @@ type parser struct {
 
 var identifier = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
-func (p *parser) variables(fields map[string]*yaml.Node) error {
+func (p *parser) variables(fields map[string]*yaml.Node, overrides map[string]string) error {
 	p.vars = map[string]*yaml.Node{}
 	p.values = map[string]string{}
 	vars := fields["vars"]
@@ -219,6 +238,12 @@ func (p *parser) variables(fields map[string]*yaml.Node) error {
 			p.vars[key.Value] = value
 		}
 	}
+	for key, value := range overrides {
+		if !identifier.MatchString(key) || value == "" {
+			return fmt.Errorf("invalid --var name or empty value")
+		}
+		p.values[key] = value
+	}
 	if secrets := fields["secrets"]; secrets != nil {
 		if secrets.Kind != yaml.SequenceNode {
 			return at(secrets, "expected a list of environment names")
@@ -236,6 +261,7 @@ func (p *parser) variables(fields map[string]*yaml.Node) error {
 				return at(n, "secret missing from environment")
 			}
 			p.values[n.Value] = value
+			p.flow.secrets = append(p.flow.secrets, value)
 		}
 		if len(secrets.Content) > 0 {
 			p.warn(secrets, "secrets (•••) may be visible in a failure video")

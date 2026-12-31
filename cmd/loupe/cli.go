@@ -684,6 +684,7 @@ usage:
   loupe cloud probe <id>     check a cloud provider (--live starts a billed session)
   loupe ext add | remove     install or remove an extension loupe runs itself
   loupe flow check <file...> check YAML flows without a server or device
+  loupe flow run <file...> --target id  run flows and save failure videos
   loupe likely-source        guess which lines here draw a node given on stdin
 
 commands:
