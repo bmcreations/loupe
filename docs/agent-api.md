@@ -694,7 +694,7 @@ returns whatever app is in front, so without it another app's still screen
 would pass.
 
 On Android every node in the tree must belong to the launched package.
-If a keyboard, dialog or overlay adds nodes from another package, the
+If a dialog or overlay adds nodes from another package, the
 sample cannot settle even if the expected text is present. Loupe still
 checks the tree for permission prompts.
 
