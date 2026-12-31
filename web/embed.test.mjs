@@ -803,22 +803,63 @@ await test('likelyQuery drops what the message to the host would not carry', () 
   assert.deepEqual(likelyQuery({ text: long }, ''), { id: '', text: long, desc: '', parentId: '' });
 });
 
-async function tapLikely(node, offered, { target = P, rootClass = 'View' } = {}) {
+// clickInspector(root, y) mounts the inspector over the tree and clicks the
+// screen at height y.
+async function clickInspector(root, y, offered = true, target = P) {
   const layer = document.createElement('div'), card = document.createElement('div');
   const asked = [];
   const rect = { left: 0, top: 0, width: 100, height: 100 };
-  const box = { bounds: [0, 0, 100, 100], center: [50, 50], children: [] };
-  const tree = { ...box, class: rootClass, id: 'profile.form', children: [{ ...box, class: 'Other', children: [{ ...box, class: 'Button', ...node }] }] };
   const m = mountInspect(layer, {
     targetId: () => target, screenRect: () => rect, card, openSource: () => {},
     likelySource: { offered: () => offered, find: (q) => asked.push(q) },
-    fetchImpl: async () => answered(200, { width: 100, height: 100, nodes: [tree] }),
+    fetchImpl: async () => answered(200, { width: 100, height: 100, nodes: [root] }),
   });
   m.run();
   await tick(2);
-  layer.dispatch('click', { clientX: 50, clientY: 50 });
+  layer.dispatch('click', { clientX: 50, clientY: y });
   return { card, asked, button: card.querySelector('.inspectLikely') };
 }
+
+async function tapLikely(node, offered, { target = P, rootClass = 'View' } = {}) {
+  const box = { bounds: [0, 0, 100, 100], center: [50, 50], children: [] };
+  const tree = { ...box, class: rootClass, id: 'profile.form', children: [{ ...box, class: 'Other', children: [{ ...box, class: 'Button', ...node }] }] };
+  return clickInspector(tree, 50, offered, target);
+}
+
+// What a click on the StaticText inside wrap -> Other sends, or null for no button.
+async function sentFrom(wrap, leaf, rootClass) {
+  const node = (cls, height, more) => ({ class: cls, bounds: [0, 0, 100, height], center: [50, height / 2], children: [], ...more });
+  const inner = node('Other', 30, { children: [node('StaticText', 20, leaf)] });
+  const sibling = node('StaticText', 20, { bounds: [0, 60, 100, 80], center: [50, 70], text: 'Save' });
+  const tree = node(rootClass, 100, { id: 'profile.form', children: [node(wrap.class, 40, { ...wrap, children: [inner] }), sibling] });
+  const send = async (y) => {
+    const { asked, button } = await clickInspector(tree, y);
+    if (!button) return null;
+    button.dispatch('click');
+    return asked[0];
+  };
+  return { child: await send(10), sibling: await send(70) };
+}
+
+await test('the inspector sends identifiers alone for a node inside an input or password node', async () => {
+  const echo = { id: 'field.echo', text: 'hunter2', desc: 'hunter2' };
+  const save = { id: '', text: 'Save', desc: '', parentId: 'profile.form' };
+  for (const [wrap, rootClass] of [
+    [{ class: 'SecureTextField', id: 'profile.secret' }, 'Application'],
+    [{ class: 'TextField', id: 'profile.name' }, 'Application'],
+    [{ class: 'TextView', id: 'profile.notes' }, 'Application'],
+    [{ class: 'EditText', id: 'profile.name' }, 'FrameLayout'],
+    [{ class: 'Other', id: 'profile.pin', password: true }, 'FrameLayout'],
+  ]) {
+    const { child, sibling } = await sentFrom(wrap, echo, rootClass);
+    assert.deepEqual(child, { id: 'field.echo', text: '', desc: '', parentId: wrap.id }, wrap.class);
+    assert.deepEqual(sibling, save, `${wrap.class}: a sibling of the input keeps its text`);
+    assert.equal((await sentFrom(wrap, { text: 'hunter2' }, rootClass)).child, null, `${wrap.class}: no identifier, no button`);
+  }
+  // On Android a TextView is a label, and so is what it holds.
+  const { child } = await sentFrom({ class: 'TextView', id: 'profile.title' }, echo, 'FrameLayout');
+  assert.deepEqual(child, { ...echo, parentId: 'profile.title' });
+});
 
 await test('a node with no source offers a likely-source search, only to a host that has one', async () => {
   const { card, asked, button } = await tapLikely({ text: 'Save' }, true);

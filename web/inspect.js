@@ -150,14 +150,14 @@ const INPUT_CLASS = /(EditText|AutoCompleteTextView|SearchAutoComplete|TextField
 // they would pass gets no button.
 const likelyField = (v) => (typeof v === 'string' && v.length <= 512 && !/[\x00-\x1f]/.test(v) ? v : '');
 
-// likelyQuery(node, parentId, ios) -> what a likely-source search is given for
-// a node, or null when it has nothing to search for. It never carries a value.
-// An input gives its identifier alone, and a password node no text or desc.
-// ios says the tree is an iOS one, where TextView is an input; on Android it is
-// a label.
-export function likelyQuery(node, parentId, ios) {
-  const cls = node.class || '';
-  const hidden = node.password || INPUT_CLASS.test(cls) || (ios && cls === 'TextView');
+// likelyQuery(node, parentId, ios, above) -> what a likely-source search is
+// given for a node, or null when it has nothing to search for. It never carries
+// a value. An input or a password node gives identifiers alone, and so does
+// every node inside one (above holds its ancestors): a child's label can be
+// what was typed. ios says the tree is an iOS one, where TextView is an input;
+// on Android it is a label.
+export function likelyQuery(node, parentId, ios, above = []) {
+  const hidden = [node, ...above].some((n) => n.password || INPUT_CLASS.test(n.class || '') || (ios && n.class === 'TextView'));
   const typed = !!node.value && node.text === node.value;
   const id = likelyField(node.id);
   const text = hidden || typed ? '' : likelyField(node.text);
@@ -744,7 +744,7 @@ export function mount(layer, deps) {
       dl.appendChild(dt);
       dl.appendChild(dd);
     }
-    const query = !node.source && deps.likelySource && deps.likelySource.offered() && likelyQuery(node, ancestorId(node), iosTree());
+    const query = !node.source && deps.likelySource && deps.likelySource.offered() && likelyAt(node);
     if (query) {
       const dt = document.createElement('dt');
       dt.textContent = 'likely source';
@@ -769,10 +769,13 @@ export function mount(layer, deps) {
     return (!!root && root.class === 'Application') || /(^|\/)ios:/.test((deps.targetId && deps.targetId()) || '');
   }
 
-  // The nearest ancestor's identifier, which orders several likely sources.
-  function ancestorId(node) {
-    const above = pathTo(tree ? tree.nodes : null, node).slice(0, -1).reverse().find((e) => e.node.id);
-    return above ? above.node.id : '';
+  // likelyQuery for a node of this tree. Its ancestors say whether it sits
+  // inside an input, and the nearest one with an identifier orders several
+  // likely sources.
+  function likelyAt(node) {
+    const above = pathTo(tree ? tree.nodes : null, node).slice(0, -1).map((e) => e.node);
+    const parent = [...above].reverse().find((n) => n.id);
+    return likelyQuery(node, parent ? parent.id : '', iosTree(), above);
   }
 
   function renderTree() {

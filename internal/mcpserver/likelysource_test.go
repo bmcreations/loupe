@@ -2,6 +2,8 @@ package mcpserver
 
 import (
 	"fmt"
+	"iter"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"slices"
@@ -97,18 +99,20 @@ func TestLikelySourceKeepsToItsTime(t *testing.T) {
 
 	hits := []sourceHit{{Path: "a.kt", Code: "x"}, {Path: "b.kt", Code: "R.id.send"}}
 	src := []srcFile{{"a.kt", []string{"R.id.sheet"}}, {"b.kt", []string{"R.id.sheet"}}}
-	if _, cut := filesNaming(src, hits, []string{"R.id.sheet"}, past); !cut {
+	expired := func() bool { return true }
+	inTime := func() bool { return false }
+	if _, cut := filesNaming(src, slices.Values(hits), []string{"R.id.sheet"}, expired); !cut {
 		t.Error("the parent scan ran past its time")
 	}
 	// With no parent there is nothing to look for, so no file is read.
-	if named, cut := filesNaming(src, hits, nil, past); cut || len(named) != 0 {
+	if named, cut := filesNaming(src, slices.Values(hits), nil, expired); cut || len(named) != 0 {
 		t.Errorf("no parent: %v, cut %v", named, cut)
 	}
-	if !rankHits(hits, []string{"R.id.send"}, nil, past) || hits[0].Path != "a.kt" {
-		t.Errorf("ranking ran past its time: %+v", hits)
+	if best, partial := bestHits(slices.Values(hits), []string{"R.id.send"}, nil, 4, expired); !partial || best[0].Path != "a.kt" {
+		t.Errorf("ranking ran past its time: %+v", best)
 	}
-	if rankHits(hits, []string{"R.id.send"}, nil, later) || hits[0].Path != "b.kt" {
-		t.Errorf("ranking: %+v", hits)
+	if best, partial := bestHits(slices.Values(hits), []string{"R.id.send"}, nil, 4, inTime); partial || best[0].Path != "b.kt" {
+		t.Errorf("ranking: %+v", best)
 	}
 
 	defer func(d time.Duration) { sourceBudget = d }(sourceBudget)
@@ -156,5 +160,136 @@ func TestLikelySourceOnTheSwiftUIFixture(t *testing.T) {
 	}
 	if hits := findSource(root, []httpapi.FlagNode{{Text: "Ready"}}); len(hits) != 1 {
 		t.Errorf("flag search: %+v", hits)
+	}
+}
+
+// counted yields hits, and counts how many were asked for.
+func counted(hits []sourceHit, yielded *int) iter.Seq[sourceHit] {
+	return func(yield func(sourceHit) bool) {
+		for _, h := range hits {
+			if *yielded++; !yield(h) {
+				return
+			}
+		}
+	}
+}
+
+// lateFrom says the time is up from the nth time it is asked.
+func lateFrom(n int) func() bool {
+	return func() bool {
+		n--
+		return n <= 0
+	}
+}
+
+func TestLikelyRankingStopsWhenOutOfTime(t *testing.T) {
+	own := []string{"R.id.send"}
+	hits := make([]sourceHit, 10000)
+	for i := range hits {
+		hits[i] = sourceHit{Path: "a.kt", Line: i + 1, Code: "x"}
+	}
+	hits[10].Code, hits[100].Code = own[0], own[0]
+
+	for _, c := range []struct {
+		name         string
+		from, ranked int // late from the from-th ask, after ranked hits
+		first        int
+	}{
+		{"before it starts", 1, 0, 1},
+		{"part way", 2, 64, 11},
+	} {
+		yielded := 0
+		best, partial := bestHits(counted(hits, &yielded), own, nil, sourceMaxHits, lateFrom(c.from))
+		if !partial || len(best) != sourceMaxHits || best[0].Line != c.first {
+			t.Errorf("%s: partial %v, %+v", c.name, partial, best)
+		}
+		// Only what it takes to fill the list is read after the time is up.
+		if most := c.ranked + sourceMaxHits + 1; yielded > most {
+			t.Errorf("%s: read %d hits, want %d at most", c.name, yielded, most)
+		}
+	}
+
+	yielded := 0
+	if _, cut := filesNaming(nil, counted(hits, &yielded), own, lateFrom(1)); !cut || yielded > 1 {
+		t.Errorf("parent files: cut %v after reading %d hits", cut, yielded)
+	}
+}
+
+// bestHits keeps a few hits of each rank. The list is the one that dropping the
+// string resources and sorting every hit would give.
+func TestBestHitsListsWhatAFullSortWould(t *testing.T) {
+	own := []string{"R.id.send"}
+	parent := map[string]bool{"b.kt": true, "res/values/strings.xml": true}
+	paths := []string{"a.kt", "b.kt", "SendTest.kt", "res/values/strings.xml"}
+	codes := []string{"R.id.send", "x", "// R.id.send", `<string name="send">Send</string>`}
+	rank := func(h sourceHit) int {
+		r := 3
+		if namesAny(h.Code, own) {
+			r -= 2
+		}
+		if parent[h.Path] {
+			r--
+		}
+		return r
+	}
+	rng := rand.New(rand.NewPCG(1, 2))
+	for trial := range 2000 {
+		hits := make([]sourceHit, rng.IntN(24))
+		for i := range hits {
+			hits[i] = sourceHit{Path: paths[rng.IntN(len(paths))], Line: i + 1, Code: codes[rng.IntN(len(codes))]}
+		}
+		want := slices.Clone(hits)
+		if slices.ContainsFunc(want, func(h sourceHit) bool { return !definition(h) && weak(h) == 0 }) {
+			want = slices.DeleteFunc(want, definition)
+		}
+		slices.SortStableFunc(want, func(a, b sourceHit) int { return rank(a) - rank(b) })
+
+		best, partial := bestHits(slices.Values(hits), own, parent, 4, lateFrom(1<<30))
+		if !slices.Equal(best, want[:min(4, len(want))]) || partial != (len(want) > 4) {
+			t.Fatalf("trial %d: %+v: got %+v partial %v, want %+v", trial, hits, best, partial, want)
+		}
+	}
+}
+
+func TestSearchSourceListsALineOnce(t *testing.T) {
+	root := writeTree(t, map[string]string{
+		"App.swift":                    "Button(\"Save\").accessibilityIdentifier(\"save_button\")\n// \"Save\"\n",
+		"en.lproj/Localizable.strings": "\"save\" = \"Save\";\n",
+	})
+	later := time.Now().Add(time.Minute)
+	found, _, _ := searchSource(root, []httpapi.FlagNode{{ID: "save_button", Text: "Save", Desc: "Save"}}, later, later)
+	var got []string
+	for _, h := range found {
+		got = append(got, fmt.Sprintf("%s:%d %s", filepath.ToSlash(h.Path), h.Line, h.Why))
+	}
+	want := []string{`App.swift:1 "Save"`, `en.lproj/Localizable.strings:1 "Save"`}
+	if !slices.Equal(got, want) {
+		t.Errorf("got %q, want %q", got, want)
+	}
+}
+
+func BenchmarkLikelyRanking(b *testing.B) {
+	own := []string{"R.id.send"}
+	hits := make([]sourceHit, 100_000)
+	for i := range hits {
+		hits[i] = sourceHit{Path: fmt.Sprintf("app/Screen%d.kt", i%500), Line: i + 1, Code: `Text("Save")`}
+		if i%1000 == 999 {
+			hits[i].Code = `Button(R.id.send) { Text("Save") }`
+		}
+	}
+	for _, c := range []struct {
+		name     string
+		deadline time.Time
+	}{
+		{"in time", time.Now().Add(time.Hour)},
+		{"expired", time.Now().Add(-time.Second)},
+	} {
+		b.Run(c.name, func(b *testing.B) {
+			late := func() bool { return time.Now().After(c.deadline) }
+			b.ReportAllocs()
+			for b.Loop() {
+				bestHits(slices.Values(hits), own, nil, sourceMaxHits, late)
+			}
+		})
 	}
 }

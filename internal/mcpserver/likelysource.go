@@ -1,6 +1,7 @@
 package mcpserver
 
 import (
+	"iter"
 	"path/filepath"
 	"slices"
 	"time"
@@ -47,20 +48,10 @@ func LikelySource(root string, q LikelyQuery) LikelyResult {
 	found, files, partial := searchSource(root, []httpapi.FlagNode{{ID: q.ID, Text: q.Text, Desc: q.Desc}},
 		start.Add(sourceBudget*2/3), start.Add(sourceBudget*5/6))
 
-	// A string resource is where the words are kept, not where the view is:
-	// it is listed only when no code names them.
-	if slices.ContainsFunc(found, func(h sourceHit) bool { return !definition(h) && weak(h) == 0 }) {
-		found = slices.DeleteFunc(found, definition)
-	}
-
-	inParentFile, parentCut := filesNaming(files, found, idNeedles(q.ParentID), deadline)
-	rankCut := rankHits(found, idNeedles(q.ID), inParentFile, deadline)
-	partial = partial || parentCut || rankCut
-
-	if len(found) > sourceMaxHits {
-		found, partial = found[:sourceMaxHits], true
-	}
-	res := LikelyResult{Hits: []LikelyHit{}, Partial: partial}
+	late := func() bool { return time.Now().After(deadline) }
+	inParentFile, parentCut := filesNaming(files, slices.Values(found), idNeedles(q.ParentID), late)
+	found, short := bestHits(slices.Values(found), idNeedles(q.ID), inParentFile, sourceMaxHits, late)
+	res := LikelyResult{Hits: []LikelyHit{}, Partial: partial || parentCut || short}
 	for _, h := range found {
 		res.Hits = append(res.Hits, LikelyHit{File: filepath.ToSlash(h.Path), Line: h.Line, Why: h.Why})
 	}
@@ -79,22 +70,32 @@ func definition(h sourceHit) bool {
 }
 
 // filesNaming returns which of the hits' files name one of the needles, and
-// whether the deadline stopped it first. With no needles it reads nothing.
-func filesNaming(files []srcFile, hits []sourceHit, needles []string, deadline time.Time) (named map[string]bool, cut bool) {
+// whether late stopped it first. With no needles it reads nothing.
+func filesNaming(files []srcFile, hits iter.Seq[sourceHit], needles []string, late func() bool) (named map[string]bool, cut bool) {
 	named = map[string]bool{}
 	if len(needles) == 0 {
 		return named, false
 	}
-	hit := map[string]bool{}
-	for _, h := range hits {
+	hit, i := map[string]bool{}, 0
+	for h := range hits {
+		if i%64 == 0 && late() {
+			return named, true
+		}
+		i++
 		hit[h.Path] = true
 	}
-	for _, f := range files {
+	if len(hit) == 0 {
+		return named, false
+	}
+	for j, f := range files {
+		if j%64 == 0 && late() {
+			return named, true
+		}
 		if !hit[f.rel] {
 			continue
 		}
 		for i, line := range f.lines {
-			if i%64 == 0 && time.Now().After(deadline) {
+			if i%64 == 0 && late() {
 				return named, true
 			}
 			if namesAny(line, needles) {
@@ -106,30 +107,58 @@ func filesNaming(files []srcFile, hits []sourceHit, needles []string, deadline t
 	return named, false
 }
 
-// rankHits puts the lines naming one of own first, then those in a file in
-// inParentFile. It reports whether the deadline left hits unranked: those keep
-// their order, after the ranked ones.
-func rankHits(hits []sourceHit, own []string, inParentFile map[string]bool, deadline time.Time) (cut bool) {
-	type ranked struct {
-		rank int
-		hit  sourceHit
+// shortlist keeps the first n hits of each rank, which is all that a list of n
+// can show, and counts what it was given.
+type shortlist struct {
+	byRank [4][]sourceHit
+	seen   int
+}
+
+func (s *shortlist) add(h sourceHit, rank, n int) {
+	s.seen++
+	if len(s.byRank[rank]) < n {
+		s.byRank[rank] = append(s.byRank[rank], h)
 	}
-	order := make([]ranked, len(hits))
-	for i, h := range hits {
-		order[i] = ranked{3, h}
-		if cut = cut || i%64 == 0 && time.Now().After(deadline); cut {
-			continue
+}
+
+// bestHits returns up to n of hits: the lines naming one of own first, then
+// those in a file in inParentFile, otherwise in the order given. A string
+// resource is where the words are kept, not where the view is: it is listed
+// only when no code names them. partial says hits were left out, or that late
+// stopped the ranking. At most n more are then read, and listed unranked.
+func bestHits(hits iter.Seq[sourceHit], own []string, inParentFile map[string]bool, n int, late func() bool) (best []sourceHit, partial bool) {
+	var all, views shortlist // views leaves out the string resources
+	coded, cut := false, false
+	read, unranked := 0, 0
+	for h := range hits {
+		cut = cut || read%64 == 0 && late()
+		read++
+		rank := 3
+		if cut {
+			if unranked == n {
+				break
+			}
+			unranked++
+		} else {
+			if namesAny(h.Code, own) {
+				rank -= 2
+			}
+			if inParentFile[h.Path] {
+				rank--
+			}
 		}
-		if namesAny(h.Code, own) {
-			order[i].rank -= 2
-		}
-		if inParentFile[h.Path] {
-			order[i].rank--
+		all.add(h, rank, n)
+		if !definition(h) {
+			views.add(h, rank, n)
+			coded = coded || weak(h) == 0
 		}
 	}
-	slices.SortStableFunc(order, func(a, b ranked) int { return a.rank - b.rank })
-	for i, r := range order {
-		hits[i] = r.hit
+	list := &all
+	if coded {
+		list = &views
 	}
-	return cut
+	for _, ranked := range list.byRank {
+		best = append(best, ranked[:min(len(ranked), n-len(best))]...)
+	}
+	return best, cut || list.seen > n
 }

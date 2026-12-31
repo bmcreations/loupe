@@ -154,7 +154,30 @@ func searchSource(root string, nodes []httpapi.FlagNode, readBy, matchBy time.Ti
 		return true
 	}
 
-	var code, defs []sourceHit
+	// Each line is listed once, and sorted into its list as it is found, so
+	// that nothing walks every hit again after the time is up.
+	var strong, rest, defs []sourceHit
+	type at struct {
+		path string
+		line int
+	}
+	inCode, inDefs := map[at]bool{}, map[at]bool{}
+	addCode := func(h sourceHit) {
+		if k := (at{h.Path, h.Line}); !inCode[k] {
+			inCode[k] = true
+			if weak(h) == 0 {
+				strong = append(strong, h)
+			} else {
+				rest = append(rest, h)
+			}
+		}
+	}
+	addDef := func(h sourceHit) {
+		if k := (at{h.Path, h.Line}); !inDefs[k] {
+			inDefs[k] = true
+			defs = append(defs, h)
+		}
+	}
 	keyNeedles := map[string]string{} // code token -> why
 	for _, f := range files {
 		if late(0) {
@@ -182,28 +205,28 @@ func searchSource(root string, nodes []httpapi.FlagNode, readBy, matchBy time.Ti
 				switch {
 				case ext == ".strings":
 					if m := appleStrings.FindStringSubmatch(line); m != nil && strings.Contains(line, `= "`+t+`"`) {
-						defs = append(defs, sourceHit{Path: f.rel, Line: i + 1, Code: line, Why: fmt.Sprintf("%q", t)})
+						addDef(sourceHit{Path: f.rel, Line: i + 1, Code: line, Why: fmt.Sprintf("%q", t)})
 						if m[1] != t {
 							keyNeedles[`"`+m[1]+`"`] = fmt.Sprintf("key %q for %q", m[1], t)
 						}
 					}
 				case ext == ".xml" && strings.Contains(xmlText.Replace(line), ">"+t+"<"):
 					if m := androidString.FindStringSubmatch(line); m != nil {
-						defs = append(defs, sourceHit{Path: f.rel, Line: i + 1, Code: line, Why: fmt.Sprintf("%q", t)})
+						addDef(sourceHit{Path: f.rel, Line: i + 1, Code: line, Why: fmt.Sprintf("%q", t)})
 						why := fmt.Sprintf("string %s for %q", m[1], t)
 						keyNeedles["R.string."+m[1]] = why
 						keyNeedles["Res.string."+m[1]] = why // Compose Multiplatform
 						keyNeedles["@string/"+m[1]] = why
 					} else {
-						code = append(code, sourceHit{Path: f.rel, Line: i + 1, Code: line, Why: fmt.Sprintf("%q", t)})
+						addCode(sourceHit{Path: f.rel, Line: i + 1, Code: line, Why: fmt.Sprintf("%q", t)})
 					}
 				case strings.Contains(line, `"`+t+`"`):
-					code = append(code, sourceHit{Path: f.rel, Line: i + 1, Code: line, Why: fmt.Sprintf("%q", t)})
+					addCode(sourceHit{Path: f.rel, Line: i + 1, Code: line, Why: fmt.Sprintf("%q", t)})
 				}
 			}
 			for _, n := range needles {
 				if ext != ".strings" && names(line, n) {
-					code = append(code, sourceHit{Path: f.rel, Line: i + 1, Code: line, Why: n})
+					addCode(sourceHit{Path: f.rel, Line: i + 1, Code: line, Why: n})
 				}
 			}
 		}
@@ -223,7 +246,7 @@ func searchSource(root string, nodes []httpapi.FlagNode, readBy, matchBy time.Ti
 				}
 				for n, why := range keyNeedles {
 					if names(line, n) && !(ext == ".xml" && androidString.MatchString(line)) {
-						code = append(code, sourceHit{Path: f.rel, Line: i + 1, Code: line, Why: why})
+						addCode(sourceHit{Path: f.rel, Line: i + 1, Code: line, Why: why})
 					}
 				}
 			}
@@ -231,18 +254,10 @@ func searchSource(root string, nodes []httpapi.FlagNode, readBy, matchBy time.Ti
 	}
 	// App code before tests and comments, which name the same text but are
 	// not where the screen gets it: those only when nothing better names it.
-	var strong, rest []sourceHit
-	for _, h := range dedupe(code) {
-		if weak(h) == 0 {
-			strong = append(strong, h)
-		} else {
-			rest = append(rest, h)
-		}
-	}
 	if len(strong) == 0 {
 		strong = rest
 	}
-	return append(strong, dedupe(defs)...), files, partial
+	return append(strong, defs...), files, partial
 }
 
 // weak is 1 for a hit in a test file or on a comment line.
@@ -285,19 +300,6 @@ func wordAfter(s string, i int) bool {
 	}
 	c := s[i]
 	return c == '_' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9'
-}
-
-func dedupe(hs []sourceHit) []sourceHit {
-	seen := map[string]bool{}
-	var out []sourceHit
-	for _, h := range hs {
-		k := fmt.Sprintf("%s:%d", h.Path, h.Line)
-		if !seen[k] {
-			seen[k] = true
-			out = append(out, h)
-		}
-	}
-	return out
 }
 
 // readSources reads the source files under root until the deadline. cut says
