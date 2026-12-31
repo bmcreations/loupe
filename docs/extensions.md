@@ -583,7 +583,7 @@ build on Hermes connected to it. If your index lists Metro, run
 `loupe ext add metro`. Otherwise use the repository URL.
 
 ```sh
-loupe ext add metro -url https://github.com/bmcreations/loupe-metro
+loupe ext add metro -url https://github.com/bmcreations/metrobridge
 ```
 
 loupe builds and runs it as a [managed extension](#managed-extensions). Its
@@ -721,8 +721,16 @@ the app's layout units. On Android add `page=`, and pass the page of that same
 device: nothing checks that the two match. The answer is
 `{"component", "source", "owners"}`, where `component` is the nearest one outside
 `node_modules` when there is one, and each `source` is a **definition**, left out
-when React gives no position. It runs a fixed, read-only function in the app and
-needs a page that allows more than one debugger.
+when React gives no position. It runs a fixed, read-only function through the
+same debugger session as `logs`. On a single-debugger page, first use
+`attach?exclusive=1` if you are willing to disconnect React Native DevTools.
+
+In the [VS Code inspector](../editors/vscode/README.md#react-native-source),
+turn on **React sources** and select the app. Wait for animations to finish,
+then click a node's **source** row. Loupe asks Metrobridge for the screen's
+components in one call. If two different components match the same bounds,
+Loupe leaves the node unnamed. See [the UI API](agent-api.md) for
+`react=1`, page selection and error handling.
 
 ### Expo Router files
 
