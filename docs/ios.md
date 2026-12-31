@@ -183,13 +183,15 @@ loupe install "ios:<udid>" build/Demo.app --launch --expect "Sign in"
 | iPhone over USB | The launched app is running and frontmost, and its tree held still. | That a frame was drawn, which screen, or that it is the same process the launch started. A system permission prompt is not detected. |
 | iPhone over Wi-Fi | Nothing: refused with `readyUnsupported`, before anything is installed or launched. | |
 
-Neither reports `drawn`. Send `expect` to wait for a particular screen. An
-iPhone whose frontmost app cannot be read is never answered from the tree
-alone, since a tree read returns whatever app is in front.
+iOS reports no `drawn` timestamp. Send `expect` to wait for a particular
+screen. If Loupe cannot identify the frontmost app, a stable tree alone
+cannot satisfy the wait. It could belong to another app.
 
-Reading a phone takes longer than reading a simulator: one tree read and
-process list took 1.2 to 2.3 s on the one iPhone measured, and a success needs
-at least two samples. Keep the default 10000 ms deadline or raise it.
+Start with the default 10-second deadline. A USB wait needs at least two
+samples. In ten cold launches of one test app on an iPhone 16 Pro running
+iOS 27.2.1, the median wait after launch was 3.5 seconds and the longest
+was 5.4 seconds. These times exclude installation and launch. If your app
+needs longer, set `--ready_ms` in milliseconds.
 
 The failure codes are `exited`, `canceled`, `notForeground`, `noTree`,
 `expectMissing` and `unsettled`, and on a simulator `promptBlocked`.
