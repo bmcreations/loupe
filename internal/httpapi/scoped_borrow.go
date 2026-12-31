@@ -3,7 +3,6 @@ package httpapi
 import (
 	"net/http"
 	"strings"
-	"time"
 
 	"github.com/bmcreations/loupe/internal/pairing"
 	"github.com/bmcreations/loupe/internal/target/android"
@@ -24,28 +23,44 @@ func (s *Server) scopeMatcher(sc *pairing.Scope) func(string) bool {
 	if !sc.DisposableOnly {
 		return sc.Matches
 	}
+	// Writers replace both files atomically. A viewer need not wait for
+	// the registry writer on every input. Join only the same original
+	// lease across snapshots, never a cached row or a replacement claim.
+	var rows []borrowRow
+	var data claimData
+	path := s.borrowPath()
+	if path == "" || readJSONFile(path, &rows) != nil || readJSONFile(s.claims.shared.path, &data) != nil {
+		return func(string) bool { return false }
+	}
 	allowed := map[string]bool{}
-	err := s.editBorrows(func(rows *[]borrowRow) bool {
-		var data claimData
-		// Read the atomically replaced file directly. The claim book retains
-		// cached claims on read failure, which is unsafe for authorization.
-		if readJSONFile(s.claims.shared.path, &data) != nil {
-			return false
+	for _, b := range rows {
+		if !b.belongsTo(sc.Share, sc) || b.State != "ready" || !b.Finished.IsZero() || b.Created == "" || b.Since.IsZero() || !s.createdTarget(b) {
+			continue
 		}
-		for _, b := range *rows {
-			if !b.belongsTo(sc.Share, sc) || b.State != "ready" || !b.Finished.IsZero() || b.Created == "" || b.Since.IsZero() || !s.createdTarget(b) {
-				continue
-			}
-			for _, c := range data.Claims {
-				if c.Target == b.Target && c.Session == sc.Share && c.Borrowed && c.Disposable &&
-					c.Since.Equal(b.Since) && (time.Since(c.Seen) < claimLease || time.Now().Before(c.HoldUntil)) {
-					allowed[b.Target] = true
-				}
+		for _, c := range data.Claims {
+			if c.Target == b.Target && c.Session == sc.Share && c.Borrowed && c.Disposable &&
+				c.Since.Equal(b.Since) && s.claims.disposableLeaseLive(c) {
+				allowed[b.Target] = true
+				break
 			}
 		}
-		return false
-	})
-	return func(id string) bool { return err == nil && allowed[id] }
+	}
+	return func(id string) bool { return allowed[id] }
+}
+
+// A renewal less than claimSaveEvery after the last write can still be
+// local. Only consult it when the same lease is present on disk but looks
+// expired. Never extend the deadline by a grace period.
+func (book *claimBook) disposableLeaseLive(c savedClaim) bool {
+	now := book.now()
+	if now.Sub(c.Seen) < claimLease || now.Before(c.HoldUntil) {
+		return true
+	}
+	book.mu.Lock()
+	defer book.mu.Unlock()
+	local := book.claims[c.Target]
+	return local != nil && local.session == c.Session && local.since.Equal(c.Since) &&
+		local.borrowed && local.disposable && local.seen.After(c.Seen) && book.now().Sub(local.seen) < claimLease
 }
 
 // A simulator ID includes the UDID. An AVD name can be reused, so also

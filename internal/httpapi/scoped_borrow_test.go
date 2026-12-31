@@ -6,6 +6,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/bmcreations/loupe/internal/pairing"
 
 	"github.com/bmcreations/loupe/internal/target/ios"
 )
@@ -181,5 +184,94 @@ func TestScopedBorrowMatchSkipsOutsideScope(t *testing.T) {
 	}
 	if !s.assignBorrow(&b, nil) || b.Target != "sim:BBBB" || s.claims.held("sim:AAAA") {
 		t.Fatal("wrong match", b)
+	}
+}
+
+func TestDisposableLeaseSnapshot(t *testing.T) {
+	now := time.Now()
+	for _, tc := range []struct {
+		name  string
+		start time.Time
+	}{
+		{"writer lock", now},
+		{"unsaved renewal", now.Add(-claimLease - claimSaveEvery/4)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, lt := borrowServer(t, t.TempDir())
+			at := tc.start
+			s.claims.now = func() time.Time { return at }
+			sc := &pairing.Scope{Share: "dsp_owner", Prefixes: []string{"sim:"}, DisposableOnly: true}
+			b := borrowRow{
+				BorrowInfo: BorrowInfo{Target: lt.ID(), Disposable: true, State: "ready"},
+				Request:    BorrowRequest{Create: &BorrowSpec{Platform: "ios"}},
+				Session:    sc.Share, Created: "AAAA-1111", Via: scopedBorrowVia + "here",
+			}
+			c, _, err := s.claims.take(b.Target, "test", b.Session, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			b.Since = c.Since
+			if err := s.claims.markBorrowed(&b); err != nil {
+				t.Fatal(err)
+			}
+			if err := writeJSONFile(s.borrowPath(), []borrowRow{b}); err != nil {
+				t.Fatal(err)
+			}
+			if tc.start.Equal(now) {
+				registry := claimFile{path: s.borrowPath()}
+				unlock, err := registry.lock(0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer unlock()
+				if !s.scopeMatcher(sc)(b.Target) {
+					t.Fatal("writer lock rejected a live lease")
+				}
+				return
+			}
+			// Model a renewal inside claimSaveEvery, then an idle period long enough
+			// for only the persisted timestamp to reach the deadline.
+			at = at.Add(claimSaveEvery / 2)
+			s.claims.renewBorrows(b.Session)
+			at = now
+			if !s.scopeMatcher(sc)(b.Target) {
+				t.Fatal("lost the renewal before its deadline")
+			}
+			// Leave the renewed lease in memory while another server
+			// replaces, corrupts or removes the persisted claim.
+			path := s.claims.shared.path
+			var data claimData
+			if err := readJSONFile(path, &data); err != nil || len(data.Claims) != 1 {
+				t.Fatal(err, data)
+			}
+			replaced := data.Claims[0]
+			replaced.Since = now
+			replaced.Seen = now
+			if err := writeJSONFile(path, claimData{Claims: []savedClaim{replaced}}); err != nil {
+				t.Fatal(err)
+			}
+			if s.scopeMatcher(sc)(b.Target) {
+				t.Fatal("cached renewal revived a replaced lease")
+			}
+			if err := os.WriteFile(path, []byte("{"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if s.scopeMatcher(sc)(b.Target) {
+				t.Fatal("cached renewal survived unreadable claims")
+			}
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+			if s.scopeMatcher(sc)(b.Target) {
+				t.Fatal("cached renewal survived missing claims")
+			}
+			if err := writeJSONFile(path, data); err != nil {
+				t.Fatal(err)
+			}
+			at = now.Add(claimSaveEvery / 4)
+			if s.scopeMatcher(sc)(b.Target) {
+				t.Fatal("lease outlived its last renewal")
+			}
+		})
 	}
 }
