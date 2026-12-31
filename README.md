@@ -56,7 +56,8 @@ your work:
   threads ([setup](docs/getting-started.md#t3-code)).
 - **VS Code** has an extension that shows the device in the side bar. Releases
   after v0.17.0 attach it as a `.vsix` with a SHA-256 checksum
-  ([setup](docs/getting-started.md#vs-code)).
+  ([setup](docs/getting-started.md#vs-code),
+  [extension guide](editors/vscode/README.md)).
 - **[Claude Code](docs/getting-started.md#claude-code),
   [Claude Desktop](docs/getting-started.md#claude-desktop),
   [Codex](docs/getting-started.md#codex),
@@ -138,6 +139,9 @@ instead. [security.md](docs/security.md) covers what is protected and what isn't
 - [Getting started](docs/getting-started.md): building from source, your phone,
   running as a service
 - [CLI](docs/cli.md), [MCP](docs/mcp.md) and [HTTP API](docs/agent-api.md)
+- [Waiting for a launched app](docs/agent-api.md#waiting-for-a-launched-app):
+  the `ready` option on launch and install, which no target in this build
+  answers yet
 - [Android](docs/targets.md) and [iOS](docs/ios.md) devices
 - [Flags and settings](docs/running.md)
 - [Everything else](docs/README.md)

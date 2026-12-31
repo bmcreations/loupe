@@ -305,6 +305,27 @@ Codes waiting to be redeemed are saved in `sessions.json` under `embedCodes`,
 apart from ordinary ones. An older loupe started on the same file doesn't see
 them, so it can't redeem one as a full browser session.
 
+### The VS Code extension
+
+The extension is the host of an embedded view. It reads the token from
+`LOUPE_TOKEN` or the `loupe.tokenFile` setting and sends it as a Bearer token to
+one server: the one `loupe.url` names, or else the one that answers
+`/healthz` on port 18456 of this machine. It checks `/healthz` without the token,
+never follows a redirect, and accepts plain HTTP only for `localhost`,
+`127.0.0.1` and `[::1]`. `loupe.url` and `loupe.tokenFile` are machine settings,
+so a workspace's `.vscode/settings.json` can't change them. **Start Loupe** runs
+`loupe start` for a local address only.
+
+With no `loupe.url`, whatever local process answers `/healthz` on that port as
+Loupe does is sent the token.
+
+A likely-source search runs `loupe likely-source` on this machine in each local
+workspace folder, which needs no server and no token. **Loupe: Copy flag for
+agent** puts a flag's note, region, UI nodes (class, identifier, text,
+description and bounds) and screenshot link on the clipboard. That text comes
+from the device's screen, so read it before you paste it somewhere else. The
+screenshot link needs Loupe authentication.
+
 ### Pairing from the shell
 
 With the master token from the token file as `loupe mcp`
