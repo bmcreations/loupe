@@ -341,8 +341,9 @@ loupe pair -link -label "phone"           # also a link and a QR code, for an ap
 loupe pair -can-pair -label "desktop"     # the paired device may pair others
 loupe pair -bearer -label "mcp on ci"     # mints and redeems for an agent; prints only the lsn_ token on stdout
 loupe sessions                            # table of sessions
-loupe sessions revoke <id>                # one, and its descendants
-loupe sessions revoke -all
+# To revoke one session and its descendants, set SESSION_ID from the table.
+loupe sessions revoke "${SESSION_ID:?Set SESSION_ID first}"
+# To revoke every session instead, run: loupe sessions revoke -all
 ```
 
 Each takes `-url` (default `https://localhost:18456`) and `-token`. The

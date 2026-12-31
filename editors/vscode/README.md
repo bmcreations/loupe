@@ -11,9 +11,8 @@ You need VS Code 1.90 or later. A
 extension attaches `loupe-vscode-<version>.vsix` and
 `loupe-vscode-<version>.vsix.sha256`. Download both, then in that folder check
 the file and install it. The commands use 0.18.0; set `version` to the number
-in your file names. This installs the extension only:
-[likely source](#likely-source) also needs a Loupe server and command newer than
-v0.18.0.
+in your file names. For [likely source](#likely-source), the extension, Loupe
+server and local `loupe` command must all be newer than v0.18.0.
 
 ```sh
 version=0.18.0
