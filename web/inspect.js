@@ -140,19 +140,29 @@ export function describe(node) {
   return lines;
 }
 
-// A typed field's text is what the person wrote, which no source file holds.
-const TYPED_CLASS = /EditText$|AutoCompleteTextView$/;
+// Classes a person types into, Android's and iOS's. Their text and desc can be
+// what was typed, with no value or password flag to tell: a physical iPhone's
+// tree reports neither.
+const INPUT_CLASS = /(EditText|AutoCompleteTextView|SearchAutoComplete|TextField|TextArea|SearchField|ComboBox)$/;
 
-// likelyQuery(node, parentId) -> what a likely-source search is given for a
-// node, or null when it has nothing to search for. It leaves out a field's
-// contents: its value always, its text when that is what was typed, and a
-// password field's text and desc.
-export function likelyQuery(node, parentId) {
-  const typed = TYPED_CLASS.test(node.class || '') || (!!node.value && node.text === node.value);
-  const id = node.id || '';
-  const text = node.password || typed ? '' : node.text || '';
-  const desc = node.password ? '' : node.desc || '';
-  return id || text || desc ? { id, text, desc, parentId: parentId || '' } : null;
+// A field loupe.likelySource carries: the rule in embed.js and the extension's
+// webview.js, which drop any other. Applied here so that a node with nothing
+// they would pass gets no button.
+const likelyField = (v) => (typeof v === 'string' && v.length <= 512 && !/[\x00-\x1f]/.test(v) ? v : '');
+
+// likelyQuery(node, parentId, ios) -> what a likely-source search is given for
+// a node, or null when it has nothing to search for. It never carries a value.
+// An input gives its identifier alone, and a password node no text or desc.
+// ios says the tree is an iOS one, where TextView is an input; on Android it is
+// a label.
+export function likelyQuery(node, parentId, ios) {
+  const cls = node.class || '';
+  const hidden = node.password || INPUT_CLASS.test(cls) || (ios && cls === 'TextView');
+  const typed = !!node.value && node.text === node.value;
+  const id = likelyField(node.id);
+  const text = hidden || typed ? '' : likelyField(node.text);
+  const desc = hidden ? '' : likelyField(node.desc);
+  return id || text || desc ? { id, text, desc, parentId: likelyField(parentId) } : null;
 }
 
 // errorMessage(res) -> the server's own `error` string when the body is
@@ -734,7 +744,7 @@ export function mount(layer, deps) {
       dl.appendChild(dt);
       dl.appendChild(dd);
     }
-    const query = !node.source && deps.likelySource && deps.likelySource.offered() && likelyQuery(node, ancestorId(node));
+    const query = !node.source && deps.likelySource && deps.likelySource.offered() && likelyQuery(node, ancestorId(node), iosTree());
     if (query) {
       const dt = document.createElement('dt');
       dt.textContent = 'likely source';
@@ -750,6 +760,13 @@ export function mount(layer, deps) {
       dl.appendChild(dd);
     }
     card.appendChild(dl);
+  }
+
+  // An iOS tree's root is its Application, except a physical iPhone's, which
+  // has no class: its target id says so, also behind a peer's "host/" prefix.
+  function iosTree() {
+    const root = tree && tree.nodes && tree.nodes[0];
+    return (!!root && root.class === 'Application') || /(^|\/)ios:/.test((deps.targetId && deps.targetId()) || '');
   }
 
   // The nearest ancestor's identifier, which orders several likely sources.

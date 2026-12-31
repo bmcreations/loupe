@@ -771,28 +771,46 @@ await test('the inspected source opens in the editor, and is plain text without 
   assert.equal((await tapSource(null)).link, null);
 });
 
-await test('likelyQuery leaves out what a field holds', () => {
-  const q = (node) => likelyQuery(node, 'form');
+await test('likelyQuery gives an input its identifier alone', () => {
   const all = { id: 'porch.name', text: 'Porch name', desc: 'The porch', parentId: 'form' };
-  assert.deepEqual(q({ class: 'TextField', id: all.id, text: all.text, desc: all.desc, value: 'Lantern Lane' }), all);
-  // Android puts what was typed in text, and so does a field with no label.
-  for (const node of [{ class: 'EditText' }, { class: 'AppCompatAutoCompleteTextView' }, { class: 'TextArea', value: 'typed' }]) {
-    assert.deepEqual(q({ id: all.id, desc: all.desc, text: 'typed', ...node }), { ...all, text: '' }, node.class);
+  const alone = { ...all, text: '', desc: '' };
+  const node = (more) => ({ id: all.id, text: all.text, desc: all.desc, ...more });
+  // An input's words can be what was typed, with or without a value or a
+  // password flag: a physical iPhone's tree reports neither.
+  for (const cls of ['TextField', 'TextArea', 'SecureTextField', 'SearchField', 'ComboBox', 'EditText',
+    'TextInputEditText', 'AutoCompleteTextView', 'AppCompatAutoCompleteTextView', 'SearchView$SearchAutoComplete']) {
+    for (const ios of [false, true]) {
+      assert.deepEqual(likelyQuery(node({ class: cls }), 'form', ios), alone, cls);
+      assert.deepEqual(likelyQuery(node({ class: cls, value: 'typed' }), 'form', ios), alone, cls);
+      assert.equal(likelyQuery({ class: cls, text: 'typed', desc: 'typed' }, 'form', ios), null, cls);
+    }
   }
-  assert.deepEqual(q({ id: all.id, class: 'SecureTextField', password: true, text: 'hunter2', desc: 'hunter2', value: 'hunter2' }),
-    { ...all, text: '', desc: '' });
-  assert.equal(q({ class: 'EditText', text: 'typed' }), null);
-  assert.equal(q({ class: 'View' }), null);
+  // TextView is an input on iOS and a label, Compose's text among them, on Android.
+  assert.deepEqual(likelyQuery(node({ class: 'TextView' }), 'form', true), alone);
+  assert.deepEqual(likelyQuery(node({ class: 'TextView' }), 'form', false), all);
+  assert.deepEqual(likelyQuery(node({ class: 'View', composable: 'Text' }), 'form', false), all);
+  assert.deepEqual(likelyQuery(node({ class: 'View', password: true }), 'form'), alone);
+  assert.deepEqual(likelyQuery(node({ class: 'Other', value: all.text }), 'form'), { ...all, text: '' });
+  assert.equal(likelyQuery({ class: 'View' }, 'form'), null);
 });
 
-async function tapLikely(node, offered) {
+await test('likelyQuery drops what the message to the host would not carry', () => {
+  for (const bad of ['two\nlines', 'a\ttab', 'x'.repeat(513), 7]) {
+    assert.equal(likelyQuery({ text: bad, desc: bad, id: bad }, 'form'), null);
+    assert.deepEqual(likelyQuery({ id: 'save', text: bad, desc: bad }, bad), { id: 'save', text: '', desc: '', parentId: '' });
+  }
+  const long = 'x'.repeat(512);
+  assert.deepEqual(likelyQuery({ text: long }, ''), { id: '', text: long, desc: '', parentId: '' });
+});
+
+async function tapLikely(node, offered, { target = P, rootClass = 'View' } = {}) {
   const layer = document.createElement('div'), card = document.createElement('div');
   const asked = [];
   const rect = { left: 0, top: 0, width: 100, height: 100 };
   const box = { bounds: [0, 0, 100, 100], center: [50, 50], children: [] };
-  const tree = { ...box, class: 'View', id: 'profile.form', children: [{ ...box, class: 'Other', children: [{ ...box, class: 'Button', ...node }] }] };
+  const tree = { ...box, class: rootClass, id: 'profile.form', children: [{ ...box, class: 'Other', children: [{ ...box, class: 'Button', ...node }] }] };
   const m = mountInspect(layer, {
-    targetId: () => P, screenRect: () => rect, card, openSource: () => {},
+    targetId: () => target, screenRect: () => rect, card, openSource: () => {},
     likelySource: { offered: () => offered, find: (q) => asked.push(q) },
     fetchImpl: async () => answered(200, { width: 100, height: 100, nodes: [tree] }),
   });
@@ -811,6 +829,17 @@ await test('a node with no source offers a likely-source search, only to a host 
   assert.equal((await tapLikely({ text: 'Save' }, false)).button, null);
   assert.equal((await tapLikely({ composable: 'Row', source: 'List.kt:12' }, true)).button, null, 'an exact source needs no guess');
   assert.equal((await tapLikely({}, true)).button, null, 'nothing to search for');
+  for (const text of ['two\nlines', 'x'.repeat(513)]) {
+    assert.equal((await tapLikely({ text }, true)).button, null, 'the host would drop it');
+  }
+});
+
+await test('the inspector treats a TextView as an input on an iOS target only', async () => {
+  const node = { class: 'TextView', text: 'Dear diary' };
+  for (const where of [{ rootClass: 'Application' }, { target: 'ios:phone', rootClass: '' }, { target: 'mini/ios:phone', rootClass: '' }]) {
+    assert.equal((await tapLikely(node, true, where)).button, null, JSON.stringify(where));
+  }
+  assert.ok((await tapLikely(node, true, { rootClass: 'FrameLayout' })).button);
 });
 
 await test('a likely-source message reaches only a host that offered the search', async () => {

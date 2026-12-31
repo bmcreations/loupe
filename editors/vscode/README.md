@@ -37,7 +37,9 @@ chat. The screenshot link requires Loupe authentication.
 Inspect the screen and click a node. A Compose node that knows its own line
 opens it. Any other node with an identifier or a label offers **Find likely
 source**, which searches the local folders of your workspace for those words,
-such as a SwiftUI `accessibilityIdentifier` or `Text("…")`.
+such as a SwiftUI `accessibilityIdentifier` or `Text("…")`. A text field is
+searched by its identifier only, so that what was typed stays out; without one
+it has no button.
 
 It is a guess. One match opens, several are listed, and none says so. Text that
 comes from data, and views from binary dependencies, are not found.

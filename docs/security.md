@@ -291,11 +291,15 @@ The view and its host talk over `postMessage`. One message carries words from
 the device's screen. A host whose hello says `likelySource` gets a **Find
 likely source** button in the inspector, and pressing it sends the node's
 identifier, text, description and nearest ancestor's identifier to the host.
-Nothing is sent before the press. A node's value is never sent, nor a password
-field's text or description. Text is also left out of an `EditText` and of a
-node whose text is its value; a text input that reports neither sends its text.
-The VS Code extension gives the four to `loupe likely-source` on stdin and does
-not log them.
+Nothing is sent before the press. A node's value is never sent. A password node
+and a node that takes typing send no text or description, only identifiers: an
+`EditText`, `AutoCompleteTextView`, `SearchAutoComplete`, `TextField`,
+`TextArea`, `SearchField` or `ComboBox`, and on iOS a `TextView`. Text is also
+left out of a node whose text is its value. An input that reports some other
+class, with no password flag or matching value, sends its text. A field over
+512 characters or holding a control character is dropped, and a node with no
+identifier, text or description left has no button. The VS Code extension gives
+the four to `loupe likely-source` on stdin and does not log them.
 
 Codes waiting to be redeemed are saved in `sessions.json` under `embedCodes`,
 apart from ordinary ones. An older loupe started on the same file doesn't see

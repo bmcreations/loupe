@@ -7,7 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 
@@ -75,7 +75,9 @@ type srcFile struct {
 // findSource searches root for where nodes come from. Code lines come first,
 // resource definitions after; at most sourceMaxHits lines.
 func findSource(root string, nodes []httpapi.FlagNode) []sourceHit {
-	out, _, _ := searchSource(root, nodes)
+	start := time.Now()
+	// Two thirds of the budget for reading, the rest for matching.
+	out, _, _ := searchSource(root, nodes, start.Add(sourceBudget*2/3), start.Add(sourceBudget))
 	if len(out) > sourceMaxHits {
 		out = out[:sourceMaxHits]
 	}
@@ -120,9 +122,11 @@ func idNeedles(id string) []string {
 	return []string{`"` + id + `"`}
 }
 
-// searchSource is findSource before the cut to sourceMaxHits. It also returns
-// the files it read, and whether the time or file limit cut the search short.
-func searchSource(root string, nodes []httpapi.FlagNode) (out []sourceHit, files []srcFile, partial bool) {
+// searchSource is findSource before the cut to sourceMaxHits. It stops reading
+// at readBy and matching at matchBy, naming what it found so far. It also
+// returns the files it read, and whether the time or file limit cut the search
+// short.
+func searchSource(root string, nodes []httpapi.FlagNode, readBy, matchBy time.Time) (out []sourceHit, files []srcFile, partial bool) {
 	root, ok := searchRoot(root)
 	if !ok {
 		return nil, nil, false
@@ -139,22 +143,29 @@ func searchSource(root string, nodes []httpapi.FlagNode) (out []sourceHit, files
 	if len(texts) == 0 && len(needles) == 0 {
 		return nil, nil, false
 	}
-	// Two thirds of the budget for reading, the rest for matching; a
-	// search cut short names what it found so far.
-	start := time.Now()
-	deadline := start.Add(sourceBudget)
-	files, partial = readSources(root, start.Add(sourceBudget*2/3))
+	files, partial = readSources(root, readBy)
+	// late says matching is out of time. It is asked every 64 lines, so one
+	// large file cannot hold the search.
+	late := func(line int) bool {
+		if line%64 != 0 || !time.Now().After(matchBy) {
+			return false
+		}
+		partial = true
+		return true
+	}
 
 	var code, defs []sourceHit
 	keyNeedles := map[string]string{} // code token -> why
 	for _, f := range files {
-		if time.Now().After(deadline) {
-			partial = true
+		if late(0) {
 			break
 		}
 		ext := filepath.Ext(f.rel)
 		if ext == ".xcstrings" {
 			for _, t := range texts {
+				if late(0) { // each text parses the whole catalog
+					break
+				}
 				for _, k := range xcstringsKeys(strings.Join(f.lines, "\n"), t) {
 					if k != t {
 						keyNeedles[`"`+k+`"`] = fmt.Sprintf("key %q for %q", k, t)
@@ -164,6 +175,9 @@ func searchSource(root string, nodes []httpapi.FlagNode) (out []sourceHit, files
 			continue
 		}
 		for i, line := range f.lines {
+			if late(i) {
+				break
+			}
 			for _, t := range texts {
 				switch {
 				case ext == ".strings":
@@ -188,8 +202,7 @@ func searchSource(root string, nodes []httpapi.FlagNode) (out []sourceHit, files
 				}
 			}
 			for _, n := range needles {
-				// R.id.send must not match R.id.send_button.
-				if j := strings.Index(line, n); j >= 0 && !wordAfter(line, j+len(n)) && ext != ".strings" {
+				if ext != ".strings" && names(line, n) {
 					code = append(code, sourceHit{Path: f.rel, Line: i + 1, Code: line, Why: n})
 				}
 			}
@@ -197,8 +210,7 @@ func searchSource(root string, nodes []httpapi.FlagNode) (out []sourceHit, files
 	}
 	if len(keyNeedles) > 0 {
 		for _, f := range files {
-			if time.Now().After(deadline) {
-				partial = true
+			if late(0) {
 				break
 			}
 			ext := filepath.Ext(f.rel)
@@ -206,10 +218,11 @@ func searchSource(root string, nodes []httpapi.FlagNode) (out []sourceHit, files
 				continue
 			}
 			for i, line := range f.lines {
+				if late(i) {
+					break
+				}
 				for n, why := range keyNeedles {
-					// An Android key needs a word boundary: R.string.title
-					// must not match R.string.title_long.
-					if j := strings.Index(line, n); j >= 0 && !wordAfter(line, j+len(n)) && !(ext == ".xml" && androidString.MatchString(line)) {
+					if names(line, n) && !(ext == ".xml" && androidString.MatchString(line)) {
 						code = append(code, sourceHit{Path: f.rel, Line: i + 1, Code: line, Why: why})
 					}
 				}
@@ -217,19 +230,19 @@ func searchSource(root string, nodes []httpapi.FlagNode) (out []sourceHit, files
 		}
 	}
 	// App code before tests and comments, which name the same text but are
-	// not where the screen gets it.
-	// Only when nothing better names it.
-	code = dedupe(code)
-	sort.SliceStable(code, func(i, j int) bool { return weak(code[i]) < weak(code[j]) })
-	if len(code) > 0 && weak(code[0]) == 0 {
-		for i := range code {
-			if weak(code[i]) == 1 {
-				code = code[:i]
-				break
-			}
+	// not where the screen gets it: those only when nothing better names it.
+	var strong, rest []sourceHit
+	for _, h := range dedupe(code) {
+		if weak(h) == 0 {
+			strong = append(strong, h)
+		} else {
+			rest = append(rest, h)
 		}
 	}
-	return append(code, dedupe(defs)...), files, partial
+	if len(strong) == 0 {
+		strong = rest
+	}
+	return append(strong, dedupe(defs)...), files, partial
 }
 
 // weak is 1 for a hit in a test file or on a comment line.
@@ -244,6 +257,26 @@ func weak(h sourceHit) int {
 		return 1
 	}
 	return 0
+}
+
+// namesAny reports whether line holds one of the needles as a whole word.
+func namesAny(line string, needles []string) bool {
+	return slices.ContainsFunc(needles, func(n string) bool { return names(line, n) })
+}
+
+// names reports whether any occurrence of needle in line ends its word:
+// "R.id.send_button, R.id.send" names R.id.send, "R.id.send_button" does not.
+func names(line, needle string) bool {
+	for {
+		j := strings.Index(line, needle)
+		if j < 0 {
+			return false
+		}
+		if !wordAfter(line, j+len(needle)) {
+			return true
+		}
+		line = line[j+1:]
+	}
 }
 
 func wordAfter(s string, i int) bool {

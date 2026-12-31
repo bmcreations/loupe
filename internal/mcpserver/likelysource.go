@@ -3,7 +3,7 @@ package mcpserver
 import (
 	"path/filepath"
 	"slices"
-	"strings"
+	"time"
 
 	"github.com/bmcreations/loupe/internal/httpapi"
 )
@@ -40,7 +40,12 @@ type LikelyResult struct {
 // naming the identifier come first, then those in a file that also names the
 // parent's.
 func LikelySource(root string, q LikelyQuery) LikelyResult {
-	found, files, partial := searchSource(root, []httpapi.FlagNode{{ID: q.ID, Text: q.Text, Desc: q.Desc}})
+	// One budget for the whole answer. Matching stops short of it, so that
+	// ordering the hits has the last sixth.
+	start := time.Now()
+	deadline := start.Add(sourceBudget)
+	found, files, partial := searchSource(root, []httpapi.FlagNode{{ID: q.ID, Text: q.Text, Desc: q.Desc}},
+		start.Add(sourceBudget*2/3), start.Add(sourceBudget*5/6))
 
 	// A string resource is where the words are kept, not where the view is:
 	// it is listed only when no code names them.
@@ -48,24 +53,9 @@ func LikelySource(root string, q LikelyQuery) LikelyResult {
 		found = slices.DeleteFunc(found, definition)
 	}
 
-	own, parent := idNeedles(q.ID), idNeedles(q.ParentID)
-	inParentFile := map[string]bool{}
-	for _, f := range files {
-		if slices.ContainsFunc(f.lines, func(line string) bool { return namesAny(line, parent) }) {
-			inParentFile[f.rel] = true
-		}
-	}
-	rank := func(h sourceHit) int {
-		r := 0
-		if !namesAny(h.Code, own) {
-			r += 2
-		}
-		if !inParentFile[h.Path] {
-			r++
-		}
-		return r
-	}
-	slices.SortStableFunc(found, func(a, b sourceHit) int { return rank(a) - rank(b) })
+	inParentFile, parentCut := filesNaming(files, found, idNeedles(q.ParentID), deadline)
+	rankCut := rankHits(found, idNeedles(q.ID), inParentFile, deadline)
+	partial = partial || parentCut || rankCut
 
 	if len(found) > sourceMaxHits {
 		found, partial = found[:sourceMaxHits], true
@@ -88,10 +78,58 @@ func definition(h sourceHit) bool {
 	return false
 }
 
-// namesAny reports whether line holds one of the needles as a whole word.
-func namesAny(line string, needles []string) bool {
-	return slices.ContainsFunc(needles, func(n string) bool {
-		j := strings.Index(line, n)
-		return j >= 0 && !wordAfter(line, j+len(n))
-	})
+// filesNaming returns which of the hits' files name one of the needles, and
+// whether the deadline stopped it first. With no needles it reads nothing.
+func filesNaming(files []srcFile, hits []sourceHit, needles []string, deadline time.Time) (named map[string]bool, cut bool) {
+	named = map[string]bool{}
+	if len(needles) == 0 {
+		return named, false
+	}
+	hit := map[string]bool{}
+	for _, h := range hits {
+		hit[h.Path] = true
+	}
+	for _, f := range files {
+		if !hit[f.rel] {
+			continue
+		}
+		for i, line := range f.lines {
+			if i%64 == 0 && time.Now().After(deadline) {
+				return named, true
+			}
+			if namesAny(line, needles) {
+				named[f.rel] = true
+				break
+			}
+		}
+	}
+	return named, false
+}
+
+// rankHits puts the lines naming one of own first, then those in a file in
+// inParentFile. It reports whether the deadline left hits unranked: those keep
+// their order, after the ranked ones.
+func rankHits(hits []sourceHit, own []string, inParentFile map[string]bool, deadline time.Time) (cut bool) {
+	type ranked struct {
+		rank int
+		hit  sourceHit
+	}
+	order := make([]ranked, len(hits))
+	for i, h := range hits {
+		order[i] = ranked{3, h}
+		if cut = cut || i%64 == 0 && time.Now().After(deadline); cut {
+			continue
+		}
+		if namesAny(h.Code, own) {
+			order[i].rank -= 2
+		}
+		if inParentFile[h.Path] {
+			order[i].rank--
+		}
+	}
+	slices.SortStableFunc(order, func(a, b ranked) int { return a.rank - b.rank })
+	for i, r := range order {
+		hits[i] = r.hit
+	}
+	return cut
 }

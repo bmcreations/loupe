@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/bmcreations/loupe/internal/httpapi"
 )
@@ -30,6 +31,9 @@ func TestLikelySource(t *testing.T) {
 		"App/en.lproj/Localizable.strings": "\"settings.header\" = \"Account settings\";\n",
 		"App/Settings.swift":               "Text(\"settings.header\")\n",
 		"droid/R.kt":                       "findViewById(R.id.send_button)\nfindViewById(R.id.send)\n",
+		"droid/Wire.kt":                    "bind(R.id.close_all, R.id.close)\n",
+		"droid/A.kt":                       "findViewById(R.id.row)\n",
+		"droid/B.kt":                       "findViewById(R.id.row)\nfindViewById(R.id.sheet_handle, R.id.sheet)\n",
 	})
 	cases := []struct {
 		name string
@@ -43,6 +47,8 @@ func TestLikelySource(t *testing.T) {
 		{"the identifier comes before the label", LikelyQuery{ID: "porch.button", Text: "Save"}, []string{"App/Home.swift:4", "App/Home.swift:3", "App/Profile.swift:1"}},
 		{"the code, not the strings file", LikelyQuery{Text: "Account settings"}, []string{"App/Settings.swift:1"}},
 		{"a whole identifier", LikelyQuery{ID: "com.example:id/send"}, []string{"droid/R.kt:2"}},
+		{"an identifier after a longer one on its line", LikelyQuery{ID: "com.example:id/close"}, []string{"droid/Wire.kt:1"}},
+		{"a parent after a longer one on its line", LikelyQuery{ID: "com.example:id/row", ParentID: "com.example:id/sheet"}, []string{"droid/B.kt:1", "droid/A.kt:1"}},
 		{"no hit", LikelyQuery{ID: "gone", Text: "Hey, are you around?"}, nil},
 		{"nothing to search for", LikelyQuery{ParentID: "profile.form"}, nil},
 	}
@@ -75,6 +81,40 @@ func TestLikelySourceSaysWhenTheListIsCut(t *testing.T) {
 	res = LikelySource(root, LikelyQuery{Text: "Save"})
 	if len(res.Hits) != 1 || !res.Partial {
 		t.Errorf("file limit: %d hits, partial %v", len(res.Hits), res.Partial)
+	}
+}
+
+func TestLikelySourceKeepsToItsTime(t *testing.T) {
+	root := writeTree(t, map[string]string{"App.swift": "Text(\"Save\")\n"})
+	past := time.Now().Add(-time.Second)
+	later := time.Now().Add(time.Minute)
+
+	// Matching out of time: the files are read, and the list says it is short.
+	found, files, partial := searchSource(root, []httpapi.FlagNode{{Text: "Save"}}, later, past)
+	if len(found) != 0 || len(files) != 1 || !partial {
+		t.Errorf("matching: %d hits, %d files, partial %v", len(found), len(files), partial)
+	}
+
+	hits := []sourceHit{{Path: "a.kt", Code: "x"}, {Path: "b.kt", Code: "R.id.send"}}
+	src := []srcFile{{"a.kt", []string{"R.id.sheet"}}, {"b.kt", []string{"R.id.sheet"}}}
+	if _, cut := filesNaming(src, hits, []string{"R.id.sheet"}, past); !cut {
+		t.Error("the parent scan ran past its time")
+	}
+	// With no parent there is nothing to look for, so no file is read.
+	if named, cut := filesNaming(src, hits, nil, past); cut || len(named) != 0 {
+		t.Errorf("no parent: %v, cut %v", named, cut)
+	}
+	if !rankHits(hits, []string{"R.id.send"}, nil, past) || hits[0].Path != "a.kt" {
+		t.Errorf("ranking ran past its time: %+v", hits)
+	}
+	if rankHits(hits, []string{"R.id.send"}, nil, later) || hits[0].Path != "b.kt" {
+		t.Errorf("ranking: %+v", hits)
+	}
+
+	defer func(d time.Duration) { sourceBudget = d }(sourceBudget)
+	sourceBudget = 0
+	if res := LikelySource(root, LikelyQuery{Text: "Save"}); !res.Partial {
+		t.Errorf("no time at all: %+v", res)
 	}
 }
 
