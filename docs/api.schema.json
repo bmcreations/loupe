@@ -6569,6 +6569,16 @@
         "reason": {
           "type": "string"
         },
+        "spans": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/httpapi.InstallSpans"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "splits": {
           "items": {
             "type": "string"
@@ -6588,6 +6598,33 @@
         "output",
         "bytes",
         "tookMs"
+      ],
+      "type": "object"
+    },
+    "httpapi.InstallSpans": {
+      "properties": {
+        "gap": {
+          "type": "integer"
+        },
+        "install": {
+          "type": "integer"
+        },
+        "launch": {
+          "type": "integer"
+        },
+        "stage": {
+          "type": "integer"
+        },
+        "unpack": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "stage",
+        "unpack",
+        "install",
+        "gap",
+        "launch"
       ],
       "type": "object"
     },

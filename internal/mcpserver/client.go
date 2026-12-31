@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"strings"
@@ -59,6 +60,9 @@ type Client struct {
 	shared bool
 	// claimWaitMax caps the claim tool's wait (SetClaimWaitMax).
 	claimWaitMax time.Duration
+	// Log, when set, takes what a tool records about its own timing. `loupe
+	// mcp` sets it to stderr; stdout is the protocol.
+	Log *log.Logger
 
 	probeMu    sync.Mutex
 	needsProbe bool

@@ -80,7 +80,10 @@ come through, and so does a `glos:` row's `limitations`; see [agent-api.md](agen
 `package` narrows only to Expo Go, `tag: "ReactNativeJS"` narrows to the
 app. `install` takes Android APKs or an `.aab`, and on a `sim:` or `ios:`
 target one `.app` directory (the tool zips it), an `.ipa` or a zipped `.app`,
-and returns the bundle ID as `package`. Its `downgrade`, as `/api/install`
+and returns the bundle ID as `package`. Its result adds `clientMs` to the
+server's answer: `zip`, `claim`, `request` (sending the upload to the last byte
+of the answer) and `total`, in milliseconds, also logged to the MCP server's
+stderr with the server's `spans`. Its `downgrade`, as `/api/install`
 takes it, and `uninstall`, which takes `package`, are Android only. `boot` takes `wait` as `/api/devices/boot` does
 (`10m`, or `0` to return at once), and `boot_status` reports on an AVD's or a
 simulator's boot still running; it reads only and claims nothing. Once it says

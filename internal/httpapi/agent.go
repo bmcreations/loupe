@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"mime"
 	"mime/multipart"
 	"net/http"
@@ -2012,6 +2013,57 @@ type InstallResponse struct {
 	// Ready is present when ?ready=1 waited for that launch and the app got
 	// there. A wait that did not is a ReadyFailed with its own status.
 	Ready *LaunchReady `json:"ready,omitempty"`
+	// Spans says where the request's time went.
+	Spans *InstallSpans `json:"spans,omitempty"`
+}
+
+// InstallSpans splits an install request into consecutive spans in
+// milliseconds, counted from the handler's start. What the request takes
+// after the last one, writing the response and removing the staged upload, is
+// in the trace's request record.
+type InstallSpans struct {
+	// StageMs is reading the body and writing it to disk.
+	StageMs int64 `json:"stage"`
+	// UnpackMs is unpacking an iOS archive, or building APKs from an .aab. It
+	// is 0 for an APK, and for a refused iOS install, whose InstallMs holds it.
+	UnpackMs int64 `json:"unpack"`
+	// InstallMs is the package manager, simctl or devicectl.
+	InstallMs int64 `json:"install"`
+	// GapMs is from the install to the launch, or to the response when there
+	// is no launch.
+	GapMs    int64 `json:"gap"`
+	LaunchMs int64 `json:"launch"`
+}
+
+// slowInstallSpan is how long a span takes before the log names it.
+const slowInstallSpan = 2 * time.Second
+
+// installClock holds an install's boundaries between spans.
+type installClock struct {
+	began, staged, unpacked, installed time.Time
+}
+
+// spans closes the clock and logs any slow span. launching and done are the
+// same instant when nothing was launched. Each span is a difference of
+// offsets from began, so rounding does not lose time between them.
+func (c installClock) spans(target string, launching, done time.Time) *InstallSpans {
+	at := func(t time.Time) int64 { return t.Sub(c.began).Milliseconds() }
+	sp := &InstallSpans{
+		StageMs:   at(c.staged),
+		UnpackMs:  at(c.unpacked) - at(c.staged),
+		InstallMs: at(c.installed) - at(c.unpacked),
+		GapMs:     at(launching) - at(c.installed),
+		LaunchMs:  at(done) - at(launching),
+	}
+	for _, s := range []struct {
+		name string
+		ms   int64
+	}{{"stage", sp.StageMs}, {"unpack", sp.UnpackMs}, {"install", sp.InstallMs}, {"gap", sp.GapMs}, {"launch", sp.LaunchMs}} {
+		if s.ms > slowInstallSpan.Milliseconds() {
+			log.Printf("install %s: %s took %d ms", target, s.name, s.ms)
+		}
+	}
+	return sp
 }
 
 // LaunchResponse is the outcome of ?launch=1 on /api/install. Code is
@@ -2126,6 +2178,7 @@ func (s *Server) handleInstall(w http.ResponseWriter, r *http.Request) {
 	// An .aab is a zip like an APK, so staging let it through, and adb would
 	// take it for an APK and fail on its manifest. bundletool builds the APKs
 	// this device takes from it, and those install like any base and splits.
+	clock := installClock{began: began, staged: time.Now()}
 	var splits []string
 	if slices.ContainsFunc(apks, android.IsBundle) {
 		if apks, ok = s.bundleAPKs(w, r, t, ctx, apks, dir, body.n, began); !ok {
@@ -2135,12 +2188,14 @@ func (s *Server) handleInstall(w http.ResponseWriter, r *http.Request) {
 			splits = append(splits, filepath.Base(p))
 		}
 	}
+	clock.unpacked = time.Now()
 	opts := target.InstallOptions{AllowTest: r.URL.Query().Get("allowTest") == "1", Downgrade: downgrade}
 	// An install outside the preview leaves its prepared build stale.
 	end := s.previews.outside(t.ID())
 	res, err := inst.Install(ctx, apks, opts)
+	clock.installed = time.Now()
 	end("install", "", err == nil)
-	resp := InstallResponse{Target: t.ID(), Bytes: body.n, TookMs: time.Since(began).Milliseconds(), Splits: splits}
+	resp := InstallResponse{Target: t.ID(), Bytes: body.n, TookMs: clock.installed.Sub(began).Milliseconds(), Splits: splits}
 	rec := map[string]any{
 		"kind": "agent", "target": t.ID(), "action": "install",
 		"ua": r.UserAgent(), "bytes": body.n, "apks": len(apks), "tookMs": resp.TookMs,
@@ -2163,12 +2218,14 @@ func (s *Server) handleInstall(w http.ResponseWriter, r *http.Request) {
 			rec["package"] = resp.Package
 		}
 		s.trace.Record(rec)
-		s.writeInstalled(w, r, t, resp, resp.PackageError, wait)
+		s.writeInstalled(w, r, t, resp, resp.PackageError, wait, clock)
 	case isRefused:
 		rec["outcome"], rec["code"] = "refused", refused.Code
 		s.trace.Record(rec)
 		resp.Output, resp.Code, resp.Reason = refused.Output, refused.Code, refused.Reason
 		resp.Hint = installHint(refused.Code, opts.Downgrade, splits != nil)
+		now := time.Now()
+		resp.Spans = clock.spans(t.ID(), now, now)
 		writeJSON(w, http.StatusUnprocessableEntity, resp)
 	default:
 		rec["outcome"], rec["err"] = "error", err.Error()
@@ -2362,8 +2419,14 @@ func (s *Server) handleUninstall(w http.ResponseWriter, r *http.Request) {
 // the device refusing an app, a 422 naming CoreDevice's or simctl's error.
 func (s *Server) installIOS(w http.ResponseWriter, r *http.Request, t target.Target, inst target.AppInstaller,
 	ctx context.Context, archive string, n int64, began time.Time, wait *launchWait) {
+	clock := installClock{began: began, staged: time.Now()}
 	res, err := inst.InstallApp(ctx, archive)
-	resp := InstallResponse{Target: t.ID(), Bytes: n, TookMs: time.Since(began).Milliseconds()}
+	clock.installed = time.Now()
+	clock.unpacked = clock.staged
+	if res != nil {
+		clock.unpacked = clock.staged.Add(res.Unpack)
+	}
+	resp := InstallResponse{Target: t.ID(), Bytes: n, TookMs: clock.installed.Sub(began).Milliseconds()}
 	rec := map[string]any{
 		"kind": "agent", "target": t.ID(), "action": "install",
 		"ua": r.UserAgent(), "bytes": n, "tookMs": resp.TookMs,
@@ -2374,7 +2437,7 @@ func (s *Server) installIOS(w http.ResponseWriter, r *http.Request, t target.Tar
 		rec["outcome"], rec["package"] = "ok", res.BundleID
 		s.trace.Record(rec)
 		resp.OK, resp.Output, resp.Package = true, res.Output, res.BundleID
-		s.writeInstalled(w, r, t, resp, "", wait)
+		s.writeInstalled(w, r, t, resp, "", wait, clock)
 	case errors.Is(err, ios.ErrAppTooLarge):
 		rec["outcome"] = "tooLarge"
 		s.trace.Record(rec)
@@ -2387,6 +2450,8 @@ func (s *Server) installIOS(w http.ResponseWriter, r *http.Request, t target.Tar
 		rec["outcome"], rec["code"] = "refused", refused.Code
 		s.trace.Record(rec)
 		resp.Output, resp.Code, resp.Reason = refused.Output, refused.Code, refused.Reason
+		now := time.Now()
+		resp.Spans = clock.spans(t.ID(), now, now)
 		writeJSON(w, http.StatusUnprocessableEntity, resp)
 	default:
 		rec["outcome"], rec["err"] = "error", err.Error()
@@ -2437,11 +2502,15 @@ func (s *Server) installedPackage(ctx context.Context, r *http.Request, apks []s
 
 // writeInstalled answers an install that went through, after ?launch=1 and
 // its ?ready= wait when they were asked for.
-func (s *Server) writeInstalled(w http.ResponseWriter, r *http.Request, t target.Target, resp InstallResponse, pkgErr string, wait *launchWait) {
+func (s *Server) writeInstalled(w http.ResponseWriter, r *http.Request, t target.Target, resp InstallResponse, pkgErr string, wait *launchWait, clock installClock) {
+	launching := time.Now()
+	done := launching
 	if r.URL.Query().Get("launch") == "1" {
 		launch, ready := s.launchInstalled(r, t, resp.Package, pkgErr, wait)
 		resp.Launch = launch
+		done = time.Now()
 		if ready != nil {
+			done = launching.Add(time.Duration(launch.TookMs) * time.Millisecond)
 			if ready.ok == nil {
 				ready.writeFailed(w, launch)
 				return
@@ -2449,6 +2518,7 @@ func (s *Server) writeInstalled(w http.ResponseWriter, r *http.Request, t target
 			resp.Ready = ready.ok
 		}
 	}
+	resp.Spans = clock.spans(t.ID(), launching, done)
 	writeJSON(w, http.StatusOK, resp)
 }
 

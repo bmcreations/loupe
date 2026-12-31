@@ -223,6 +223,14 @@ func TestLaunchWaitsUntilTheAppHoldsStill(t *testing.T) {
 			if a.status != http.StatusOK || a.ready == nil {
 				t.Fatalf("status %d: %v", a.status, a.raw)
 			}
+			if path == "install" {
+				var spans InstallSpans
+				var launch LaunchResponse
+				if json.Unmarshal(a.raw["spans"], &spans) != nil || json.Unmarshal(a.raw["launch"], &launch) != nil ||
+					spans.LaunchMs != launch.TookMs {
+					t.Fatalf("install spans must time the launch separately from ready: %s %s", a.raw["spans"], a.raw["launch"])
+				}
+			}
 			got := *a.ready
 			sig := got.Signals
 			if got.Readiness != "auto" || !sig.Alive || !sig.Foreground || !sig.Tree || !sig.Settled ||

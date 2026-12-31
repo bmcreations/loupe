@@ -2,6 +2,7 @@ package target
 
 import (
 	"context"
+	"time"
 )
 
 // AppInstaller is implemented by the iOS targets: a physical iPhone, through
@@ -21,4 +22,7 @@ type AppInstallResult struct {
 	// BundleID is CFBundleIdentifier from the app's Info.plist.
 	BundleID string
 	Output   string
+	// Unpack is how long unpacking the archive and reading its Info.plist
+	// took, the part of InstallApp before the device is asked.
+	Unpack time.Duration
 }

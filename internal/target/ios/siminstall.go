@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"time"
 
 	"github.com/bmcreations/loupe/internal/target"
 )
@@ -19,6 +20,7 @@ func (s *Simulator) InstallApp(ctx context.Context, archive string) (*target.App
 		return nil, err
 	}
 	defer os.RemoveAll(dir)
+	began := time.Now()
 	app, err := UnpackApp(archive, dir)
 	if err != nil {
 		return nil, err
@@ -27,6 +29,7 @@ func (s *Simulator) InstallApp(ctx context.Context, archive string) (*target.App
 	if err != nil {
 		return nil, err
 	}
+	unpack := time.Since(began)
 	out, err := simctlInstall(ctx, s.UDID(), app)
 	text := strings.TrimSpace(string(out))
 	if err != nil {
@@ -38,7 +41,7 @@ func (s *Simulator) InstallApp(ctx context.Context, archive string) (*target.App
 		}
 		return nil, fmt.Errorf("simctl install: %w", err)
 	}
-	return &target.AppInstallResult{BundleID: bundle, Output: text}, nil
+	return &target.AppInstallResult{BundleID: bundle, Output: text, Unpack: unpack}, nil
 }
 
 // simctlInstall is a var so tests do not run simctl.

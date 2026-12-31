@@ -1307,6 +1307,18 @@ stays the install's**: the APK is on the device whatever the launch says. The
 exception is a `ready` wait that fails
 ([Waiting for a launched app](#waiting-for-a-launched-app)).
 
+A 200, and a 422 from the package manager, `simctl` or `devicectl`, carry
+`spans`, in milliseconds: `stage` (reading and writing the upload), `unpack`
+(an iOS archive, or an `.aab`'s APKs), `install`, `gap` (from the install to
+the launch) and `launch`. They are consecutive from the start of the request,
+and the server's log names any over 2 seconds. For a successful wait, add
+`ready.tookMs` separately. The launch span ends before the wait starts.
+The trace also gets a `request`
+record for every `/api/*` call that is not a stream, with `path`, `method`,
+`start`, `status` and a `tookMs` that covers the whole handler, so writing the
+response and removing the staged upload show as what `spans` do not account
+for.
+
 **On an iPhone or a simulator** the body is one `.ipa`, or a zipped `.app`
 (Finder's Compress, or `ditto -c -k --keepParent Name.app Name.zip`). Two file
 parts are a 400. `package` is the bundle ID from the app's `Info.plist`, so

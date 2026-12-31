@@ -543,7 +543,10 @@ func addTools(s *mcp.Server, c *Client) {
 		if ready != nil && !in.Launch {
 			return errResult(fmt.Errorf("ready waits for a launch: set launch")), nil, nil
 		}
+		began := time.Now()
+		var ms installClientMs
 		body, ct, err := installBody(ctx, in)
+		ms.Zip = time.Since(began).Milliseconds()
 		if err != nil {
 			return errResult(err), nil, nil
 		}
@@ -568,19 +571,36 @@ func addTools(s *mcp.Server, c *Client) {
 				return errResult(err), nil, nil
 			}
 		}
+		var claiming, sending time.Time
 		send := func() (json.RawMessage, error) {
+			sending = time.Now()
 			b, _, err := c.do(ctx, http.MethodPost, "/api/install", q, ct, bytes.NewReader(body))
+			ms.Request = time.Since(sending).Milliseconds()
 			return b, err
 		}
-		if !in.Launch {
-			return jsonResult(send())
+		var b json.RawMessage
+		if in.Launch {
+			q.Set("launch", "1")
+			claiming = time.Now()
+			b, err = c.drive(ctx, in.Target, send)
+			// A refused claim never sends.
+			if sending.IsZero() {
+				ms.Claim = time.Since(claiming).Milliseconds()
+			} else {
+				ms.Claim = sending.Sub(claiming).Milliseconds()
+			}
+		} else {
+			b, err = send()
 		}
-		q.Set("launch", "1")
-		b, err := c.drive(ctx, in.Target, send)
 		if err == nil && ready != nil {
 			err = checkInstallReady(b, ready.Expect != nil)
 		}
-		return jsonResult(b, err)
+		ms.Total = time.Since(began).Milliseconds()
+		c.logInstall(in.Target, ms, b)
+		if err != nil {
+			return errResult(err), nil, nil
+		}
+		return textResult(string(withClientMs(b, ms))), nil, nil
 	})
 
 	mcp.AddTool(s, &mcp.Tool{
