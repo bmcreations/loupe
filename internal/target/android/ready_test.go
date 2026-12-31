@@ -29,10 +29,16 @@ func newReadyDevice(t *testing.T) *readyDevice {
 	dir := t.TempDir()
 	path, argv := fakeADB(t, `[ -f '`+dir+`/broken' ] && . '`+dir+`/broken'
 case "$3" in
-shell) shift 3; PATH='`+dir+`':"$PATH"; export PATH; exec sh -c "$*" ;;
+shell) shift 3; PATH='`+dir+`':"$PATH"; export PATH
+  exec sh -c "$(printf %s "$*" | sed 's|/proc/uptime|`+dir+`/boot|g')" ;;
 emu) printf 'virtual device is running\nOK\n' ;;
 *) echo "unexpected: $*" >&2; exit 1 ;;
 esac`)
+	writeStub(t, dir, "cmd", `[ "$2" = resolve-activity ] || exit 1
+[ ! -f '`+dir+`/dispatch' ] || cp '`+dir+`/dispatch' '`+dir+`/boot'
+echo '`+readyPkg+`/.Main'`)
+	writeStub(t, dir, "am", `[ "$1" = start ] || exit 1
+echo 'Status: ok'`)
 	writeStub(t, dir, "pidof", `[ "$1" = `+readyPkg+` ] || { echo "unexpected pidof $*"; exit 2; }
 [ -s '`+dir+`/pids' ] || exit 1
 cat '`+dir+`/pids'`)
@@ -45,6 +51,7 @@ cat '`+dir+`/pids'`)
 esac`)
 	d := &readyDevice{t: t, dir: dir, adb: ADB{Path: path}, argv: argv}
 	d.set("sdk", "36\n")
+	d.set("boot", "299.00 0.00\n")
 	d.set("clock", clockDump(294000))
 	d.set("frames", readTestdata(t, "gfxinfo/framestats-cold.txt"))
 	return d
@@ -81,8 +88,19 @@ func watch(t *testing.T, host target.DrawnHost) target.DrawWatch {
 	if err != nil {
 		t.Fatalf("WatchDraw: %v", err)
 	}
-	if dw.Fresh == nil {
-		t.Fatal("WatchDraw: Fresh is nil")
+	if dw.Fresh == nil || dw.AtLaunch == nil {
+		t.Fatal("WatchDraw: missing frame reader or dispatch hook")
+	}
+	var reported bool
+	ctx := dw.AtLaunch(t.Context(), func(e error) {
+		reported = true
+		err = e
+	})
+	if _, launchErr := host.(target.Launcher).Launch(ctx, readyPkg, ""); launchErr != nil {
+		t.Fatal(launchErr)
+	}
+	if !reported || err != nil {
+		t.Fatalf("dispatch reported %v, err %v", reported, err)
 	}
 	return dw
 }
@@ -90,7 +108,7 @@ func watch(t *testing.T, host target.DrawnHost) target.DrawWatch {
 // The recorded sample is an emulator's cold launch: three frames completed at
 // 295086, 295119 and 295153 ms of device uptime by pid 8250, dumped at
 // 295175 ms.
-func TestFreshReadsFramesCompletedAfterWatchDraw(t *testing.T) {
+func TestFramesCompletedAfterDispatch(t *testing.T) {
 	recorded := readTestdata(t, "gfxinfo/framestats-cold.txt")
 	edit := func(oldnew ...string) string {
 		out := strings.NewReplacer(oldnew...).Replace(recorded)
@@ -137,11 +155,8 @@ func TestFreshReadsFramesCompletedAfterWatchDraw(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			d := newReadyDevice(t)
-			d.set("clock", clockDump(tc.baseline))
 			d.set("frames", tc.frames)
-			dw := watch(t, d.device())
-
-			got, err := dw.Fresh(context.Background(), tc.pid)
+			got, err := d.device().drewSince(t.Context(), readyPkg, tc.pid, int64(tc.baseline))
 			if (err != nil) != tc.wantErr {
 				t.Fatalf("Fresh: err = %v, want error %v", err, tc.wantErr)
 			}
@@ -149,6 +164,75 @@ func TestFreshReadsFramesCompletedAfterWatchDraw(t *testing.T) {
 				t.Errorf("Fresh = %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestDrawWatchExcludesFramesDuringActivityResolution(t *testing.T) {
+	for _, emulator := range []bool{false, true} {
+		t.Run(fmt.Sprintf("emulator=%v", emulator), func(t *testing.T) {
+			d := newReadyDevice(t)
+			d.set("pids", "8250\n")
+			var host target.DrawnHost = d.device()
+			if emulator {
+				e := NewEmulator(d.adb, EmulatorConfig{AVD: "Pixel_10"}, "", "")
+				e.Attach(DeviceInfo{Serial: "emulator-5554", State: "device", Emulator: true})
+				host = e
+			}
+			// While resolving, boot time advances from 299.00 to 300.15.
+			// The recorded frame at 295153.35 ms is inside the last
+			// centisecond and may predate dispatch. The first two do.
+			d.set("dispatch", "300.15 0.00\n")
+			dw := watch(t, host)
+			if ok, err := dw.Fresh(t.Context(), 8250); err != nil || ok {
+				t.Fatalf("frame during resolution = %v, %v", ok, err)
+			}
+			frames := readTestdata(t, "gfxinfo/framestats-cold.txt")
+			d.set("frames", strings.Replace(frames, "295153349598", "295160999999", 1))
+			if ok, err := dw.Fresh(t.Context(), 8250); err != nil || ok {
+				t.Fatalf("frame in truncated millisecond = %v, %v", ok, err)
+			}
+			d.set("frames", strings.Replace(frames, "295153349598", "295161000001", 1))
+			if ok, err := dw.Fresh(t.Context(), 8250); err != nil || !ok {
+				t.Fatalf("frame after dispatch = %v, %v", ok, err)
+			}
+			var starts int
+			for _, call := range d.calls() {
+				if strings.Contains(call, "am start") {
+					starts++
+					if !strings.Contains(call, readBootTime+"; am start -W -n 'com.example.app/.Main'") {
+						t.Errorf("launch did not read the clock at dispatch: %s", call)
+					}
+				}
+			}
+			if starts != 1 {
+				t.Errorf("got %d starts, want one", starts)
+			}
+		})
+	}
+}
+
+func TestDrawWatchBelongsToOneLaunch(t *testing.T) {
+	d := newReadyDevice(t)
+	host := d.device()
+	first := watch(t, host)
+	d.set("clock", clockDump(295160))
+	second := watch(t, host)
+	// A third, ordinary launch must neither read the clock nor change
+	// what either of the pending waits knows.
+	before := len(d.calls())
+	if _, err := host.Launch(t.Context(), readyPkg, ".Main"); err != nil {
+		t.Fatal(err)
+	}
+	calls := d.calls()[before:]
+	if len(calls) != 2 || calls[0] != "-s emulator-5554 shell am start -W -n 'com.example.app/.Main'" ||
+		calls[1] != "-s emulator-5554 shell pidof 'com.example.app'" {
+		t.Errorf("ordinary launch ran %q", calls)
+	}
+	if ok, err := first.Fresh(t.Context(), 8250); err != nil || !ok {
+		t.Errorf("first launch = %v, %v, want a fresh frame", ok, err)
+	}
+	if ok, err := second.Fresh(t.Context(), 8250); err != nil || ok {
+		t.Errorf("second launch = %v, %v, want no fresh frame", ok, err)
 	}
 }
 

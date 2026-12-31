@@ -173,7 +173,21 @@ func startAndroid(ctx context.Context, sh shellFunc, pkg, activity string, stop 
 	if stop {
 		am = append(am, "-S")
 	}
-	out, err := sh(ctx, append(am, "-n", ShellQuote(component))...)
+	am = append(am, "-n", ShellQuote(component))
+	mark, _ := ctx.Value(dispatchKey{}).(func(string))
+	if mark != nil {
+		// No adb round trip between the clock read and am. Even a failed
+		// clock read must still dispatch the launch exactly once.
+		am = append([]string{readBootTime + ";"}, am...)
+	}
+	out, err := sh(ctx, am...)
+	if mark != nil {
+		line, rest, _ := strings.Cut(out, "\n")
+		mark(line)
+		if strings.HasPrefix(line, "loupe-boot:") {
+			out = rest
+		}
+	}
 	res, err := parseAmStart(component, out, err)
 	if err != nil {
 		return nil, err

@@ -365,10 +365,10 @@ type launchOutcome struct {
 //
 // before, when not nil, runs once, just before the launch is sent to the
 // device.
-func (s *Server) launchApp(ctx context.Context, t target.Target, req InputRequest, named []*registeredExtension, timeout time.Duration, before func(context.Context)) (launchOutcome, error) {
+func (s *Server) launchApp(ctx context.Context, t target.Target, req InputRequest, named []*registeredExtension, timeout time.Duration, before func(context.Context) context.Context) (launchOutcome, error) {
 	dispatch := func() {
 		if before != nil {
-			before(ctx)
+			ctx = before(ctx)
 			before = nil
 		}
 	}

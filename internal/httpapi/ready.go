@@ -305,21 +305,25 @@ type launchWait struct {
 	watchErr error
 }
 
-// beforeLaunch takes the frame baseline. It runs just before the launch is
-// sent, and does nothing on a nil wait or a target with no drawn signal.
-func (w *launchWait) beforeLaunch(ctx context.Context) {
+// beforeLaunch prepares the frame watch and passes it to this launch only.
+func (w *launchWait) beforeLaunch(ctx context.Context) context.Context {
 	if w == nil {
-		return
+		return ctx
 	}
 	d, ok := w.host.(target.DrawnHost)
 	if !ok {
-		return
+		return ctx
 	}
 	cctx, cancel := context.WithTimeout(ctx, agentTimeout)
 	defer cancel()
 	w.watch, w.watchErr = bounded(cctx, func(ctx context.Context) (target.DrawWatch, error) {
 		return d.WatchDraw(ctx, w.pkg)
 	})
+	if w.watchErr != nil || w.watch.AtLaunch == nil {
+		return ctx
+	}
+	w.watchErr = errors.New("no frame baseline at launch dispatch")
+	return w.watch.AtLaunch(ctx, func(err error) { w.watchErr = err })
 }
 
 // drawn is how this launch's drawn signal counts: fresh reads it, nil when

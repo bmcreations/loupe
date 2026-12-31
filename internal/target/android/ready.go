@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"regexp"
 	"slices"
 	"strconv"
@@ -40,6 +41,9 @@ const (
 	// gfxSkippedFrame is HWUI's FrameInfoFlags::SkippedFrame: nothing was
 	// drawn for that row.
 	gfxSkippedFrame = 1 << 3
+	// frameSince converts the next whole millisecond to nanoseconds.
+	maxFrameMillis = math.MaxInt64/1_000_000 - 1
+	bootTickMillis = 10 // /proc/uptime truncates to centiseconds
 )
 
 var (
@@ -89,56 +93,88 @@ func (t *Device) AppAlive(ctx context.Context, pkg string, pid int) (bool, error
 	return slices.Contains(pids, pid), nil
 }
 
-// WatchDraw records whether pkg has a process and the device's uptime, which
-// Fresh then wants a frame to be newer than. A nil Fresh says the device has
-// no framestats. A read that failed is an error instead, with Cold still set
-// when pidof had answered.
+// WatchDraw checks for a cold start and calibrates the dispatch clock.
+// Only the launch itself can take the final reading, after resolution.
 func (t *Device) WatchDraw(ctx context.Context, pkg string) (target.DrawWatch, error) {
-	cold, since, err := t.drawBaseline(ctx, pkg)
-	if err != nil {
-		return target.DrawWatch{Cold: cold}, err
-	}
-	return drawWatch(cold, since, func(ctx context.Context, pid int) (bool, error) {
-		return t.drewSince(ctx, pkg, pid, since)
-	}), nil
+	return t.drawWatch(ctx, pkg, t.drewSince)
 }
 
-func drawWatch(cold bool, since int64, fresh func(context.Context, int) (bool, error)) target.DrawWatch {
-	if since == 0 {
-		return target.DrawWatch{Cold: cold}
+// /proc/uptime includes suspend, FrameCompleted and gfxinfo Uptime do not.
+// Read boot time before gfxinfo. Adding the subsequent boot-time delta to
+// gfxinfo's uptime gives an upper bound on monotonic time at dispatch, even
+// if the device slept in between. This can discard a very early fresh frame.
+const readBootTime = `read -r boot idle < /proc/uptime && echo "loupe-boot:$boot"`
+
+var bootTimeRE = regexp.MustCompile(`^loupe-boot:([0-9]+)\.([0-9]{2})$`)
+
+// bootMillis reads the centiseconds printed by /proc/uptime without
+// rounding them through floating point.
+func bootMillis(line string) (int64, error) {
+	m := bootTimeRE.FindStringSubmatch(strings.TrimSpace(line))
+	if m == nil {
+		return 0, errors.New("missing device boot time")
 	}
-	return target.DrawWatch{Cold: cold, Fresh: fresh}
+	return strconv.ParseInt(m[1]+m[2]+"0", 10, 64)
 }
 
-// drawBaseline reads whether pkg has no process, and the device's uptime in
-// ms, 0 on a release with no framestats. gfxinfo prints no header for a
-// package with no process, so the clock is read off SystemUI's.
-func (t *Device) drawBaseline(ctx context.Context, pkg string) (cold bool, uptimeMs int64, err error) {
+type dispatchKey struct{}
+
+func (t *Device) drawWatch(ctx context.Context, pkg string, read func(context.Context, string, int, int64) (bool, error)) (target.DrawWatch, error) {
+	var watch target.DrawWatch
 	script, err := pidofScript(pkg)
 	if err != nil {
-		return false, 0, err
+		return watch, err
 	}
-	out, err := t.readyShell(ctx, script+"; getprop ro.build.version.sdk; dumpsys gfxinfo com.android.systemui; echo "+readyEnd)
+	// A package with no process has no gfxinfo header. Use SystemUI's.
+	out, err := t.readyShell(ctx, script+"; getprop ro.build.version.sdk; "+readBootTime+"; dumpsys gfxinfo com.android.systemui; echo "+readyEnd)
 	if err != nil {
-		return false, 0, err
+		return watch, err
 	}
 	pids, rest, err := parsePidofStatus(out)
 	if err != nil {
-		return false, 0, err
+		return watch, err
 	}
-	cold = len(pids) == 0
+	watch.Cold = len(pids) == 0
 	dump, ok := strings.CutSuffix(strings.TrimSpace(rest), readyEnd)
 	if !ok {
-		return cold, 0, errors.New("gfxinfo: the read was cut off")
+		return watch, errors.New("gfxinfo: the read was cut off")
 	}
 	sdk, dump, _ := strings.Cut(dump, "\n")
 	if level, err := strconv.Atoi(strings.TrimSpace(sdk)); err == nil && level < framestatsSDK {
-		return cold, 0, nil
+		return watch, nil
 	}
-	if uptimeMs = gfxUptime(dump); uptimeMs == 0 {
-		return cold, 0, errors.New("gfxinfo: SystemUI's dump has no uptime to date frames from")
+	line, dump, _ := strings.Cut(dump, "\n")
+	boot, err := bootMillis(line)
+	if err != nil {
+		return watch, err
 	}
-	return cold, uptimeMs, nil
+	uptime := gfxUptime(dump)
+	if uptime == 0 {
+		return watch, errors.New("gfxinfo: SystemUI's dump has no uptime to date frames from")
+	}
+
+	var since int64
+	watch.AtLaunch = func(ctx context.Context, report func(error)) context.Context {
+		mark := func(line string) {
+			now, err := bootMillis(line)
+			if err != nil || now < boot || now-boot > maxFrameMillis-uptime-bootTickMillis {
+				report(errors.New("invalid boot time at launch dispatch"))
+				return
+			}
+			// /proc/uptime truncates to 10 ms. frameSince also excludes
+			// the entire millisecond truncated by gfxinfo.
+			since = uptime + (now - boot) + bootTickMillis
+			report(nil)
+		}
+		return context.WithValue(ctx, dispatchKey{}, mark)
+	}
+	watch.Fresh = func(ctx context.Context, pid int) (bool, error) {
+		if since == 0 {
+			return false, errors.New("missing frame baseline at dispatch")
+		}
+		return read(ctx, pkg, pid, since)
+	}
+	return watch, nil
 }
 
 // drewSince reports whether pkg's process pid, or any process named pkg when
@@ -214,7 +250,10 @@ func gfxUptime(dump string) int64 {
 	if m == nil {
 		return 0
 	}
-	ms, _ := strconv.ParseInt(m[1], 10, 64)
+	ms, err := strconv.ParseInt(m[1], 10, 64)
+	if err != nil || ms > maxFrameMillis {
+		return 0
+	}
 	return ms
 }
 
@@ -307,16 +346,12 @@ func (e *Emulator) WatchDraw(ctx context.Context, pkg string) (target.DrawWatch,
 		return target.DrawWatch{}, err
 	}
 	defer done()
-	cold, since, err := in.drawBaseline(ctx, pkg)
-	if err != nil {
-		return target.DrawWatch{Cold: cold}, err
-	}
-	return drawWatch(cold, since, func(ctx context.Context, pid int) (bool, error) {
+	return in.drawWatch(ctx, pkg, func(ctx context.Context, pkg string, pid int, since int64) (bool, error) {
 		now, release, err := e.runningWithin(ctx)
 		if err != nil {
 			return false, err
 		}
 		defer release()
 		return now.drewSince(ctx, pkg, pid, since)
-	}), nil
+	})
 }

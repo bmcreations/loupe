@@ -2485,7 +2485,7 @@ func (s *Server) launchInstalled(r *http.Request, t target.Target, pkg, pkgErr s
 	}
 	// The launch POST /api/input runs with no with: every launch extension
 	// that can serve it, the rest skipped.
-	var before func(context.Context)
+	var before func(context.Context) context.Context
 	if wait != nil {
 		wait.pkg, wait.c = pkg, c
 		before = wait.beforeLaunch
