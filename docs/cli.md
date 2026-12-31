@@ -21,12 +21,18 @@ exit status 1; bad arguments exit 2. A note about the answer, such as
 `logcat` saying it cut a dump, also goes to stderr, so piped output holds
 only the answer.
 
-## Check a flow locally
+## Check and run flows
 
 `loupe flow check signin.yaml checkout.yaml` checks each file without
 starting or contacting a server. It prints each passing file on stdout and
 line diagnostics on stderr. Bad files or arguments exit 2. See
 [Flows](flows.md) for the YAML format and a sign-in example.
+
+`loupe flow run signin.yaml --target "$ID" --junit results.xml --out failures`
+runs on an existing target. It keeps a claim you already held and releases
+one it took. Exit 1 means a flow failed, 2 means a bad argument or file,
+and 3 means Loupe could not run or finish the job. See
+[Running flows](flows.md#run-on-a-device) for retries and failure videos.
 
 ## Commands are the MCP tools
 
@@ -525,7 +531,8 @@ The certificate is not checked on a loopback host, as with `loupe mcp`.
 Input commands claim the target first, as the MCP tools do. A claim is a
 lease that every call from its holder renews and that lapses after 10 idle
 minutes (see Claims and the human hold in [agent-api.md](agent-api.md)). `loupe mcp`
-releases its claims when it exits; the CLI does not, because each command is
+releases its claims when it exits. Apart from `flow run`, CLI commands keep
+their claims because each command is
 a new process and the next `tap` has to find the claim still held. End it
 with `loupe release <target>` or let it lapse.
 

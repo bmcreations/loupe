@@ -9,7 +9,10 @@ import (
 )
 
 func runFlow(args []string, out, diag io.Writer) int {
-	const usage = "usage: loupe flow check <file...>"
+	const usage = "usage: loupe flow check <file...>\n       " + flowRunUsage
+	if len(args) > 0 && args[0] == "run" {
+		return runFlowFiles(args[1:], out, diag)
+	}
 	if len(args) > 0 && args[0] == "check" {
 		args = args[1:]
 	} else if len(args) != 1 || (args[0] != "-h" && args[0] != "--help") {

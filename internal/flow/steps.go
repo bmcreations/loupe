@@ -1,6 +1,7 @@
 package flow
 
 import (
+	"encoding/json"
 	"fmt"
 	"regexp"
 	"slices"
@@ -63,6 +64,12 @@ func (p *parser) steps(list *yaml.Node, times int) ([]Step, error) {
 			if err := p.compile(&step, action, arg); err != nil {
 				return nil, err
 			}
+			// The sequence handler passes each encoded action to /api/input.
+			encoded, err := json.Marshal(step.Input)
+			if err != nil || len(encoded) > 64<<10 {
+				return nil, at(action, "encoded input exceeds 64 KiB")
+			}
+			step.InputBytes = len(encoded)
 			if action.Value != "sleep" {
 				p.afterTap = action.Value == "tap"
 			}
