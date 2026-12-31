@@ -136,6 +136,9 @@ type UIResponse struct {
 	// back, with ComposeError saying why it carries no names.
 	Composables  []*composetree.Composable `json:"composables,omitempty"`
 	ComposeError string                    `json:"composeError,omitempty"`
+	// ReactError is set only for ?react=1, and like ComposeError says why
+	// the tree carries no component names.
+	ReactError string `json:"reactError,omitempty"`
 }
 
 // handleUI reports the on-screen view hierarchy.
@@ -155,6 +158,11 @@ func (s *Server) handleUI(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotImplemented, ErrorResponse{
 			Error: fmt.Sprintf("target %q has no view hierarchy", t.ID()),
 		})
+		return
+	}
+	react, wantReact, err := parseReactQuery(r.URL.Query())
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: err.Error()})
 		return
 	}
 
@@ -177,6 +185,10 @@ func (s *Server) handleUI(w http.ResponseWriter, r *http.Request) {
 		// Before pruning: Prune copies nodes, so names set afterwards would
 		// land on the full tree and never reach an interactive=1 caller.
 		resp.Composables, resp.ComposeError = composables(ctx, t, ui.Root)
+	}
+	if wantReact {
+		// After compose, whose names it leaves alone, and before pruning.
+		resp.ReactError = s.reactNames(ctx, r, t, ui, react)
 	}
 	// Full tree by default. A hierarchy is mostly layout containers, so the
 	// pruned form is the one worth reading, but defaulting to it would make

@@ -109,6 +109,7 @@ has no scroll state.
 |---|---|
 | `interactive=1` | Prunes layout containers. |
 | `compose=1` | Names nodes after the composables that drew them. |
+| `react=1` | Names nodes after the React Native components that rendered them. Takes `page=` and `metro=` too. |
 
 An Android dump takes about 250ms. It comes from loupe's own reader
 (`internal/a11ydump`), which writes `uiautomator dump`'s XML from the same
@@ -129,6 +130,38 @@ version downloads the Compose inspector for that version from Google's Maven
 into `~/Library/Caches/loupe/compose-inspector/<version>/`. A failure never
 fails the request: the plain tree comes back with `composeError` saying why
 (`app is not debuggable`). It combines with `interactive=1`.
+
+`react=1` works on a React Native development build, through the
+[Metro extension](extensions.md#metro-react-native-logs), which has to be
+registered and to serve `sources`. Nodes gain `component` (`TipCard`) and `source`
+(`src/components/TipCard.tsx:12`), the line where that component is defined,
+not the JSX that uses it.
+
+```sh
+curl -H "Authorization: Bearer $TOKEN" "$URL/api/ui?target=sim:$UDID&react=1"
+curl -H "Authorization: Bearer $TOKEN" "$URL/api/ui?target=avd:Pixel_10&react=1&page=$PAGE_ID"
+```
+
+An iOS simulator is matched to its app by name. Any other device needs `page=`,
+the `id` of one of its apps in `GET /api/ext/metro/pages`. Nothing checks that
+the page belongs to that device, and a reload can change the id. `metro=` is the
+port Metro listens on when it isn't 8081.
+
+- **Reading attaches a debugger to the app**, so ask for it when you need it
+  rather than on every read. An app that allows one debugger at a time answers
+  with an error instead.
+- A node is named when a component's bounds are within 2 px of its own on every
+  edge. Read once the screen is still: mid-scroll the two sets of bounds are
+  taken at different positions.
+- When two different components fit a node equally, it stays unnamed. A node
+  that `compose=1` already named keeps that name.
+- With `interactive=1`, a component whose view is pruned goes with it. Read the
+  full tree to find a container such as a card.
+
+As with Compose, a failure returns the plain tree, with `reactError` saying why
+(`the metro extension is not registered`). A malformed `page` or `metro` is a
+400. Share links can't read React sources, and for a device that another loupe
+server owns, ask that server.
 
 When a system permission prompt covers the app, the response adds `prompt`,
 whatever the parameters:

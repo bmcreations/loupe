@@ -90,7 +90,12 @@ type Node struct {
 	// Composable and Source name the composable that drew this node, from
 	// the Compose inspector, and its call site ("MessageList.kt:661"). Only
 	// /api/ui?compose=1 sets them. See AnnotateComposables.
+	//
+	// /api/ui?react=1 sets Component, the React component that rendered this
+	// node, and puts the line that component is defined on in Source
+	// ("src/TipCard.tsx:12"). It never touches a node Compose has named.
 	Composable string `json:"composable,omitempty"`
+	Component  string `json:"component,omitempty"`
 	Source     string `json:"source,omitempty"`
 
 	Children []*Node `json:"children,omitempty"`

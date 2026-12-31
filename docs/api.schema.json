@@ -9435,6 +9435,9 @@
             }
           ]
         },
+        "reactError": {
+          "type": "string"
+        },
         "rotation": {
           "type": "integer"
         },
@@ -10236,6 +10239,9 @@
         },
         "clickable": {
           "type": "boolean"
+        },
+        "component": {
+          "type": "string"
         },
         "composable": {
           "type": "string"

@@ -356,6 +356,26 @@ test('source jumps stay in the workspace, offer a pick and open the one-based li
   assert.deepEqual(notices, ['No Foo.kt in this workspace']);
 });
 
+test('a React component\'s path opens at its line, not at a namesake elsewhere', async t => {
+  network(t);
+  const root = mkdtempSync(path.join(tmpdir(), 'loupe-view-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const file = path.join(root, 'src', 'components', 'TipCard.tsx');
+  mkdirSync(path.dirname(file), { recursive: true });
+  writeFileSync(file, '');
+  const { resolve, view, send, workspace, opened } = await editor(t);
+  await resolve();
+  await send({ ...ready, nonce: nonce(view.webview.html) });
+  let glob;
+  workspace.findFiles = pattern => { glob = pattern; return [{ scheme: 'file', fsPath: file }]; };
+  workspace.asRelativePath = item => path.relative(root, item.fsPath);
+  workspace.getWorkspaceFolder = () => ({ uri: { scheme: 'file', fsPath: root } });
+  await send({ type: 'loupe.openSource', file: 'src/components/TipCard.tsx', line: 12 });
+  assert.equal(glob, '**/src/components/TipCard.tsx');
+  assert.equal(opened[0][0].fsPath, file);
+  assert.deepEqual(opened[0][1].selection.coords, [11, 0, 11, 0]);
+});
+
 test('remote source jumps match the workspace URI and search for literal route brackets', async t => {
   network(t);
   const { resolve, view, send, workspace, opened } = await editor(t);

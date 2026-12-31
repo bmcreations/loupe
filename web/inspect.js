@@ -130,6 +130,7 @@ export function describe(node) {
   if (node.desc) lines.push(`desc: ${node.desc}`);
   if (node.class) lines.push(`class: ${node.class}`);
   if (node.composable) lines.push(`composable: ${node.composable}`);
+  if (node.component) lines.push(`component: ${node.component}`);
   if (node.source) lines.push(`source: ${node.source}`);
   if (node.id) lines.push(`id: ${node.id}`);
   const flags = ['clickable', 'scrollable', 'checkable', 'checked', 'selected', 'focused', 'password', 'disabled']
@@ -293,8 +294,9 @@ function childText(node) {
 //
 // A node /api/ui?compose=1 named after its composable shows that name in
 // place of the class: on a Compose screen nearly every class is "View".
+// One ?react=1 matched to a React component shows that name.
 export function rowLabel(node) {
-  const cls = node.composable || node.class || 'View';
+  const cls = node.composable || node.component || node.class || 'View';
   if (node.password) return { cls, text: `"${PASSWORD_MASK}"` };
   if (node.text) return { cls, text: `"${node.text}"` };
   if (node.desc) return { cls, text: node.desc };
@@ -457,6 +459,14 @@ export function mount(layer, deps) {
   let composeOn = false;
   try { composeOn = localStorage.getItem(COMPOSE_KEY) === '1'; } catch { /* no storage */ }
 
+  // The React sources toggle: {target, page} while it is on, null while off.
+  // Reading them attaches a debugger to the app, so unlike Compose names it
+  // is never remembered, and it holds for the one target it was turned on
+  // for. page is '' until one is picked.
+  let reactFor = null;
+  let reactPages = [];
+  let reactPagesError = '';
+
   const ui = deps.sheet ? buildSheet(deps.sheet) : null;
   const card = ui ? ui.card : deps.card;
 
@@ -533,7 +543,18 @@ export function mount(layer, deps) {
     composeBtn.setAttribute('aria-pressed', composeOn ? 'true' : 'false');
     const composeError = el('p', 'inspectComposeError');
     composeError.hidden = true;
-    composeBar.append(composeBtn, composeError);
+    const reactBtn = el('button', 'inspectCompose inspectReact', 'React sources');
+    reactBtn.type = 'button';
+    reactBtn.title = 'Attaches a debugger to the app, through the Metro extension';
+    reactBtn.setAttribute('aria-pressed', 'false');
+    const reactPage = el('select', 'inspectReactPage');
+    reactPage.setAttribute('aria-label', 'App to read React sources from');
+    reactPage.hidden = true;
+    const reactError = el('p', 'inspectComposeError inspectReactError');
+    reactError.hidden = true;
+    const names = el('div', 'inspectNames');
+    names.append(composeBtn, reactBtn);
+    composeBar.append(names, reactPage, composeError, reactError);
 
     root.append(header, tabs, composeBar, list, scene3d, tapped, detail);
 
@@ -542,6 +563,12 @@ export function mount(layer, deps) {
       composeOn = !composeOn;
       composeBtn.setAttribute('aria-pressed', composeOn ? 'true' : 'false');
       try { localStorage.setItem(COMPOSE_KEY, composeOn ? '1' : '0'); } catch { /* private mode */ }
+      if (on) refresh();
+    });
+    reactBtn.addEventListener('click', toggleReact);
+    reactPage.addEventListener('change', () => {
+      if (!reactOn()) return;
+      reactFor.page = reactPage.value;
       if (on) refresh();
     });
     doneBtn.addEventListener('click', () => { if (on) setOn(false); });
@@ -567,7 +594,7 @@ export function mount(layer, deps) {
     resetBtn.addEventListener('click', reset3d);
     wire3d(stage3d);
 
-    return { root, list, tapped, card: tapped, tabBtns, composeBar, composeError, detail, path, flags, geom, tapBtn, copyBtn, scene3d, stage3d, world, slider, resetBtn };
+    return { root, list, tapped, card: tapped, tabBtns, composeBar, composeError, reactBtn, reactPage, reactError, detail, path, flags, geom, tapBtn, copyBtn, scene3d, stage3d, world, slider, resetBtn };
   }
 
   // rowsByKey maps each built row's key to its model, for the list's click.
@@ -849,6 +876,7 @@ export function mount(layer, deps) {
       const ce = tree && tree.composeError;
       ui.composeError.textContent = ce || '';
       ui.composeError.hidden = !ce;
+      renderReact();
       // 3D takes the whole screen (node 7:78); the device is behind it.
       ui.root.classList.toggle('full', tab === '3d');
     }
@@ -927,9 +955,86 @@ export function mount(layer, deps) {
   async function fetchTree() {
     const fetchImpl = deps.fetchImpl || (typeof fetch !== 'undefined' ? fetch : null);
     const compose = composeOn ? '&compose=1' : '';
-    const res = await fetchImpl(`/api/ui?target=${encodeURIComponent(deps.targetId() || '')}${compose}`);
+    const react = reactAsks() ? `&react=1${reactFor.page ? `&page=${encodeURIComponent(reactFor.page)}` : ''}` : '';
+    const res = await fetchImpl(`/api/ui?target=${encodeURIComponent(deps.targetId() || '')}${compose}${react}`);
     if (!res.ok) throw new Error(await errorMessage(res));
     return res.json();
+  }
+
+  // Another target is another app, which nobody has asked to attach to.
+  function reactOn() {
+    if (reactFor && reactFor.target !== deps.targetId()) reactFor = null;
+    return !!reactFor;
+  }
+
+  // Only a simulator's page can be found by the device's name. Everywhere
+  // else nothing is asked until a page is picked.
+  const byName = () => /^sim:/.test(deps.targetId() || '');
+  const reactAsks = () => reactOn() && (!!reactFor.page || byName());
+
+  async function toggleReact() {
+    const turnOn = !reactOn();
+    reactFor = turnOn ? { target: deps.targetId(), page: '' } : null;
+    reactPages = [];
+    reactPagesError = '';
+    renderReact();
+    if (turnOn && !(await loadReactPages())) return;
+    if (on && (!turnOn || reactAsks())) refresh();
+  }
+
+  // loadReactPages lists the apps Metro has connected, which attaches to
+  // none of them. False when the toggle has moved on or could not stay on.
+  async function loadReactPages() {
+    const mine = reactFor;
+    const fetchImpl = deps.fetchImpl || (typeof fetch !== 'undefined' ? fetch : null);
+    let pages = [];
+    let error = '';
+    try {
+      const res = await fetchImpl('/api/ext/metro/pages');
+      const body = await res.json().catch(() => null);
+      if (res.ok && body && Array.isArray(body.pages)) {
+        pages = body.pages.filter((p) => p && typeof p.id === 'string' && p.id);
+        if (!pages.length) error = 'Metro has no app connected.';
+      } else {
+        error = res.status === 404 ? 'The Metro extension is not running.'
+          : (body && (body.message || body.error)) || `metro: ${res.status}`;
+      }
+    } catch (err) {
+      error = err && err.message ? err.message : String(err);
+    }
+    if (!reactOn() || reactFor !== mine) return false;
+    reactPages = pages;
+    reactPagesError = error;
+    if (!pages.length) reactFor = null;
+    else if (!pages.some((p) => p.id === mine.page)) mine.page = '';
+    renderReact();
+    return !!reactFor;
+  }
+
+  function renderReact() {
+    if (!ui) return;
+    const isOn = reactOn();
+    ui.reactBtn.setAttribute('aria-pressed', isOn ? 'true' : 'false');
+    ui.reactPage.hidden = !isOn || !reactPages.length;
+    ui.reactPage.innerHTML = '';
+    const option = (value, text) => {
+      const o = document.createElement('option');
+      o.value = value;
+      o.textContent = text;
+      ui.reactPage.appendChild(o);
+    };
+    if (isOn) {
+      option('', byName() ? 'Match by simulator name' : 'Choose the app');
+      const labels = reactPages.map((p) => [p.deviceName, p.appId].filter(Boolean).join(' · ') || p.id);
+      reactPages.forEach((p, i) => {
+        const twin = labels.indexOf(labels[i]) !== labels.lastIndexOf(labels[i]);
+        option(p.id, twin ? `${labels[i]} (${p.id})` : labels[i]);
+      });
+      ui.reactPage.value = reactFor.page;
+    }
+    const error = reactPagesError || (isOn && tree && tree.reactError) || '';
+    ui.reactError.textContent = error;
+    ui.reactError.hidden = !error;
   }
 
   async function refresh() {
@@ -963,6 +1068,8 @@ export function mount(layer, deps) {
       expanded = initialExpanded(t.nodes);
       if (selected) openPathTo(selected);
       render();
+      // A reload gives the app a new page id, so the list may be out of date.
+      if (t.reactError && reactOn()) loadReactPages();
     } catch (err) {
       if (myGen !== gen) return;
       if (deps.targetId && deps.targetId() !== myTarget) return;
@@ -1067,6 +1174,7 @@ export function mount(layer, deps) {
       expanded = new Set();
       view = { ...DEFAULT_ORBIT };
       spacing = SPACING_DEFAULT;
+      reactPagesError = '';
       if (ui) {
         ui.list.innerHTML = '';
         ui.world.innerHTML = '';

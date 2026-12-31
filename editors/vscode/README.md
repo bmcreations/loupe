@@ -65,11 +65,12 @@ chat. The screenshot link requires Loupe authentication.
 
 Open the folder that holds the app's code. In the view, open **More**, then
 **Inspect**, and click a node on the picture or in the tree. The node's card
-shows at most one of these rows:
+shows at most one of these sources:
 
 | Row | What it means | What you need |
 |---|---|---|
 | **source** | The file and line Compose reports for this node. Click it to open the file. | A debuggable Android app and **Compose names** turned on |
+| **source**, with a **component** row | The file and line where the React component that rendered this node is defined. Click it to open the file. | A React Native development build and **React sources** turned on |
 | **likely source** | A guess. **Find likely source** searches your files for the node's identifier and label. | A local workspace folder |
 
 ### Exact source
@@ -82,6 +83,31 @@ says why, such as `app is not debuggable`.
 Only a node whose bounds match a composable gets a **source** row. If several
 files in the workspace have that name, you pick one. This works in a remote
 workspace too.
+
+### React Native source
+
+**React sources** sits beside **Compose names** and needs all of these:
+
+- A Loupe server newer than v0.18.0.
+- The Metro extension, in a version that serves `sources`, running on the
+  server's machine. [Metro extension](https://github.com/bmcreations/loupe/blob/main/docs/extensions.md#metro-react-native-logs)
+  has the install steps.
+- Metro on port 8081 of that machine, with a development build of the app
+  connected to it.
+
+1. Open the app's project folder, or its repository's root.
+2. In **Inspect**, turn on **React sources**.
+3. On an iOS simulator, leave the list at **Match by simulator name**. On
+   anything else, choose the app from the list. Nothing is read until you do.
+4. Click a node, then its **source** row.
+
+The row opens the component's definition, not the place that uses it. Only
+components from your project count, not ones in `node_modules`. A node gets the
+row when its bounds match one component's, so let scrolling and animations
+finish, then refresh.
+
+While it is on, each refresh attaches a debugger to the app. That is why the
+button starts off every time, and turns off when you switch devices.
 
 ### Likely source
 
@@ -149,7 +175,9 @@ The `LOUPE_TOKEN` environment variable takes precedence over the file.
 | **No `<file>` in this workspace** | Open the folder of the project that built the app. |
 | **No likely source found.** | Open the project folder, not your home folder. The text may come from data or a dependency. |
 | **No likely source found before the search stopped.** | Open a smaller folder, such as the app's module. |
-| No **source** row | Turn on **Compose names**, and check the panel for an error. Only debuggable Android apps report a source. |
+| No **source** row | Turn on **Compose names** (debuggable Android apps) or **React sources** (React Native development builds), and check the panel for an error. |
+| **The Metro extension is not running.** | Install or start it on the Loupe server's machine, then turn on **React sources** again. |
+| **Metro has no app connected.** | Start Metro on port 8081, open the development build, then turn on **React sources** again. |
 | No **Find likely source** button | Check the [requirements](#likely-source), then reload the window. |
 
 Log lines in the **Loupe** output channel:
