@@ -139,6 +139,10 @@ var endpoints = []endpoint{
 	{"POST /api/install 422", dirResponse, httpapi.InstallResponse{}},
 	{"DELETE /api/install 200", dirResponse, httpapi.UninstallResponse{}},
 	{"DELETE /api/install 422", dirResponse, httpapi.UninstallResponse{}},
+	// A launch asked to wait (ready) that never got there answers ReadyFailed
+	// with 504, or 409 when a permission prompt is in the way.
+	{"POST /api/input ready failed", dirResponse, httpapi.ReadyFailed{}},
+	{"POST /api/install ready failed", dirResponse, httpapi.ReadyFailed{}},
 	{"POST /api/preview/start 200", dirResponse, httpapi.PreviewStartResponse{}},
 	{"POST /api/preview 200", dirResponse, httpapi.PreviewReady{}},
 	// A preview that did not reach ready answers PreviewFailed with the

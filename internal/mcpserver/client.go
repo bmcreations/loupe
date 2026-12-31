@@ -185,6 +185,19 @@ func (e *APIError) Error() string {
 		}
 		b.WriteString(")")
 	}
+	// A wait that failed did not undo the launch: say so, or the retry
+	// reinstalls or relaunches an app that is already running.
+	var wait struct {
+		Stage    string `json:"stage"`
+		Launched bool   `json:"launched"`
+		Front    string `json:"front"`
+	}
+	if json.Unmarshal([]byte(e.Raw), &wait) == nil && wait.Stage == "ready" && wait.Launched {
+		b.WriteString("\nthe app was launched and left as it is")
+		if wait.Front != "" {
+			fmt.Fprintf(&b, "; in front: %s", wait.Front)
+		}
+	}
 	if e.Body.Prompt != nil {
 		b.WriteString("\n" + compactPrompt(e.Body.Prompt))
 	}

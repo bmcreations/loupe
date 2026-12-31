@@ -101,6 +101,17 @@ that can serve the launch and lists the rest as skipped; `[]` or `["none"]`
 loads none; names load exactly those or fail. The answer's `with` names each
 extension loaded or skipped, and why.
 
+`launch` and `install` take `ready`, `expect` and `ready_ms`
+([Waiting for a launched app](agent-api.md#waiting-for-a-launched-app)).
+`ready` waits until the app is usable, `expect` also waits for that text, and
+`ready_ms` is the deadline, 10000 by default. Either of the last two implies
+`ready`, and on `install` all three need `launch`. A wait that fails is an
+error with its `code` (`notForeground`, `noTree`, `unsettled`,
+`expectMissing`, `notDrawn`, `exited` or `promptBlocked`) saying the app was
+launched and left as it is, so read the screen rather than launching again.
+`readyUnsupported` means nothing was installed or launched. No target has the
+adapter yet, so every `ready` is answered with it.
+
 `answer_prompt` answers a system permission prompt on an Android phone, an
 emulator or an iOS simulator. `ui` puts the prompt on its own line under the
 header, and a call the prompt blocks fails with `promptBlocked` and the same line:

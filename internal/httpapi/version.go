@@ -29,6 +29,7 @@ var Capabilities = []string{
 	"ext-pages",
 	"extensions",
 	"launch-inject",
+	"launch-ready",
 	"managed-extensions",
 	"overlays",
 	"snapshots",

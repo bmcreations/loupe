@@ -229,6 +229,29 @@ type launchIn struct {
 	Env      map[string]string `json:"env,omitempty" jsonschema:"iOS env vars (implies relaunch)"`
 	Relaunch bool              `json:"relaunch,omitempty" jsonschema:"stop running process first"`
 	With     []string          `json:"with,omitempty" jsonschema:"launch extensions: omit=all compatible, []/[\"none\"]=none, or names"`
+	readyFields
+}
+
+// readyFields is the opt-in wait of a launch: any of them asks for it.
+type readyFields struct {
+	Ready   bool   `json:"ready,omitempty"`
+	Expect  string `json:"expect,omitempty" jsonschema:"text to await"`
+	ReadyMs int    `json:"ready_ms,omitempty"`
+}
+
+// readyRequest is the wait in asks for, nil for none.
+func (in readyFields) readyRequest() *httpapi.ReadyRequest {
+	if !in.Ready && in.Expect == "" && in.ReadyMs == 0 {
+		return nil
+	}
+	q := &httpapi.ReadyRequest{}
+	if in.Expect != "" {
+		q.Expect = &in.Expect
+	}
+	if in.ReadyMs != 0 {
+		q.Ms = &in.ReadyMs
+	}
+	return q
 }
 
 type terminateIn struct {
@@ -295,6 +318,7 @@ type installIn struct {
 	AllowTest bool     `json:"allowTest,omitempty" jsonschema:"allow testOnly APK"`
 	Launch    bool     `json:"launch,omitempty" jsonschema:"launch after install"`
 	Downgrade bool     `json:"downgrade,omitempty" jsonschema:"Android: allow version downgrade (debuggable only)"`
+	readyFields
 }
 
 type uninstallIn struct {
@@ -407,9 +431,9 @@ func addTools(s *mcp.Server, c *Client) {
 		func(in buttonIn) (string, httpapi.InputRequest) {
 			return in.Target, httpapi.InputRequest{Action: "button", Button: in.Button}
 		})
-	addInput(s, c, "launch", "Launch app (returns pid, relaunched, with). Brings running app to front unless relaunch/args/env is set."+driving,
+	addInput(s, c, "launch", "Launch app (returns pid, relaunched, with). Brings running app to front unless relaunch/args/env is set. Send ready to wait until it is usable, and expect if you know the screen."+driving,
 		func(in launchIn) (string, httpapi.InputRequest) {
-			req := httpapi.InputRequest{Action: "launch", Package: in.Package, Activity: in.Activity, Args: in.Args, Env: in.Env, Relaunch: in.Relaunch}
+			req := httpapi.InputRequest{Action: "launch", Package: in.Package, Activity: in.Activity, Args: in.Args, Env: in.Env, Relaunch: in.Relaunch, Ready: in.readyRequest()}
 			// Left out stays left out; an empty list is an explicit none.
 			if in.With != nil {
 				req.With = &in.With
@@ -502,10 +526,14 @@ func addTools(s *mcp.Server, c *Client) {
 
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "install",
-		Description: "Install a local build. Android: APK(s) (base + splits) or one .aab. iOS (sim:/ios:): one .app directory (zipped here), .ipa, or zipped .app. Returns package (the bundle ID on iOS). On Android version downgrade, retry with downgrade (debuggable) or uninstall first. Claims target when launch is true.",
+		Description: "Install a local build. Android: APK(s) (base + splits) or one .aab. iOS (sim:/ios:): one .app directory (zipped here), .ipa, or zipped .app. Returns package (the bundle ID on iOS). On Android version downgrade, retry with downgrade (debuggable) or uninstall first. Claims target when launch is true; then send ready and expect as for launch.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in installIn) (*mcp.CallToolResult, any, error) {
 		if len(in.Paths) == 0 {
 			return errResult(fmt.Errorf("paths: at least one APK, .aab, .ipa or .app")), nil, nil
+		}
+		ready := in.readyRequest()
+		if ready != nil && !in.Launch {
+			return errResult(fmt.Errorf("ready waits for a launch: set launch")), nil, nil
 		}
 		body, ct, err := installBody(ctx, in)
 		if err != nil {
@@ -517,6 +545,15 @@ func addTools(s *mcp.Server, c *Client) {
 		}
 		if in.Downgrade {
 			q.Set("downgrade", "1")
+		}
+		if ready != nil {
+			q.Set("ready", "1")
+			if ready.Expect != nil {
+				q.Set("expect", *ready.Expect)
+			}
+			if ready.Ms != nil {
+				q.Set("readyMs", strconv.Itoa(*ready.Ms))
+			}
 		}
 		send := func() (json.RawMessage, error) {
 			b, _, err := c.do(ctx, http.MethodPost, "/api/install", q, ct, bytes.NewReader(body))

@@ -423,7 +423,9 @@ It is held like `launch`, since it takes the app off the screen, and like
 `{"action":"launch","package":"com.android.settings"}` opens an installed app.
 `activity` names a specific one (qualified, or starting with `.`); otherwise
 the launcher activity is used. On a simulator `package` is the bundle ID and
-`activity` is a 400. An app already in front is a success.
+`activity` is a 400. An app already in front is a success. The answer comes when the launcher
+returns; `ready` waits for the app itself
+([Waiting for a launched app](#waiting-for-a-launched-app)).
 
 | Status | `code` | Meaning |
 |---|---|---|
@@ -527,6 +529,98 @@ sees them. `"relaunched": true` says a running process was stopped.
 
 The trace record adds `args` (the count), `envKeys`, `relaunch` and
 `relaunched`, never an arg or an env value.
+
+#### Waiting for a launched app
+
+A launcher can return before the app has drawn anything. `ready` makes loupe
+sample the target until the app is up and has stopped changing, and then
+answer. It is opt-in: without it, a launch and an install answer as they did.
+
+```
+POST /api/input?target=sim:<udid>
+{"action":"launch","package":"com.example.app","ready":{"expect":"Sign in"}}
+
+POST /api/install?target=sim:<udid>&launch=1&expect=Sign%20in
+```
+
+On `/api/input`, `ready` is an object. `{}` waits for the signals alone.
+`expect` is text the tree's text, description or value must also hold, 1 to
+256 bytes. `ms` is the deadline, counted from the launcher's return: 10000 by
+default, at most 120000. It works on a launch step of `/api/sequence` too, and
+is a 400 on any other action.
+
+On `/api/install`, `ready=1`, `expect=` and `readyMs=` mean the same, and
+`expect` or `readyMs` implies `ready=1`. They wait for a launch, so without
+`launch=1` they are a 400, as is a `ready` other than `1` or `0`.
+
+Each sample asks whether the launched process is alive, whether its app is in
+front, and for the view tree. The app is ready once samples have passed over
+one unchanging tree for 250 ms, by the deadline. A tree that cannot be read
+fails that sample, not the wait. The wait sends the app no input, opens no
+URL, answers no prompt and never launches again.
+
+A success adds `ready`: beside `launch` on an install, in the answer on
+`/api/input`.
+
+```
+{"ok":true,"pid":4242,"ready":{"readiness":"text",
+  "signals":{"alive":true,"foreground":true,"tree":true,"settled":true,"text":true},
+  "samples":3,"tookMs":912,"foregroundMs":140,"expectMs":412,"settledMs":912}}
+```
+
+`readiness` is `auto`, or `text` when `expect` was sent. The times are
+milliseconds from the launcher's return to the first sample that read the
+signal, or to the settling one. The launch's own `tookMs` does not include the
+wait. A signal the target cannot report is left out, never true. On Android,
+an absent `drawn` comes with `drawnOmitted`: `alreadyRunning`, since a still
+screen draws nothing new, or `noFrameSource`.
+
+A wait that fails answers with its own status, on an install too. The launch
+was sent and stays as it is, so read the screen rather than launching again.
+`launch` holds the launch's own answer: the `launch` object of an install, or
+the 200 body of `/api/input`. An install's other fields are not in it, though
+the app is installed.
+
+```
+{"error":"the app was not in front within 10000 ms of the launch",
+ "code":"notForeground","stage":"ready","launched":true,"launch":{"ok":true,"pid":4242},
+ "signals":{"alive":true,"foreground":false,"tree":true,"settled":false},
+ "front":"com.apple.springboard","samples":21,"tookMs":10004}
+```
+
+| Status | `code` | Meaning |
+|---|---|---|
+| 504 | `notForeground` | The app was not in front in the last sample. `front` names what was, where the platform says. |
+| 504 | `noTree` | No sample read a tree with a shown node. |
+| 504 | `unsettled` | The signals did not hold together over one unchanging tree. |
+| 504 | `expectMissing` | The app held still, and its tree never held the text. |
+| 504 | `notDrawn` | An Android app started cold completed no new frame. |
+| 504 | `exited` | The app's process ended during the wait. |
+| 409 | `promptBlocked` | A permission prompt covers the app; `prompt` describes it, and it goes to a person as one that blocks input does. |
+| 501 | `readyUnsupported` | The target cannot say when an app is ready, or it is a peer's and the loupe that owns it is too old to wait. Answered before anything is installed or launched. |
+| 400 | `expectInvalid` | `expect` is empty or over 256 bytes. |
+
+A launch that fails, or that arbitration refuses, answers as it does without
+`ready`, and nothing is waited for. The trace record of the launch carries
+`ready`, or the failure's `code`, `signals`, `front`, `samples` and `tookMs`.
+
+`/api/version` lists `launch-ready` on a server with this wait. An older one
+ignores the parameters and answers without waiting, so a success with no
+`ready` did not wait.
+
+**No target in this build has the adapter the wait needs, so every `ready` is
+answered `readyUnsupported`.** This is what `ready` means on each target once
+it has one:
+
+| Target | Signals | `ready` proves | It does not prove |
+|---|---|---|---|
+| iOS simulator | `alive`, `foreground`, `tree`, `settled` | The launched bundle is frontmost and its tree stopped changing. | That a frame was drawn, or which screen. A splash with a still tree passes. |
+| Android emulator or device | the same, and `drawn` where it can be read | The launched package is top-resumed and its tree stopped changing. With `drawn` true, a frame of its window completed after the launch was sent. | Which screen. With `drawn` absent, that any frame followed the launch. |
+| iPhone over USB | the same as a simulator, only if the app in front can be read | The launched bundle is frontmost and its tree stopped changing. | That a frame was drawn, or which screen. |
+| iPhone over Wi-Fi | none | Nothing: refused with `readyUnsupported`. | |
+
+`foreground` is required wherever `ready` is answered. A tree read returns
+whatever app is in front, so without it another app's still screen would pass.
 
 #### Open a URL
 
@@ -1067,6 +1161,7 @@ installs debug-signed too.
 | `allowTest=1` | Allows `android:testOnly` APKs, which is what Android Studio's Run produces. Without it: `INSTALL_FAILED_TEST_ONLY`. |
 | `downgrade=1` | Passes `-d`, so an APK with a lower `versionCode` replaces the installed one. The package manager allows it only for a debuggable app; a release build is still refused, and the 422 `hint` says to uninstall first. Android only. |
 | `launch=1` | Launches the installed package afterwards. |
+| `ready=1`, `expect=`, `readyMs=` | With `launch=1`, waits until the app is ready ([Waiting for a launched app](#waiting-for-a-launched-app)). |
 | `package=` | Names the package when `aapt2` is not available. |
 
 | Status | Meaning |
@@ -1090,7 +1185,9 @@ missing, `?package=` stands in. If `aapt2` reads a different name than
 `activity`, `pid`, `with`, `error`, `code`, `retryAfterMs`, `tookMs`). It
 carries every launch extension that can serve it, like a launch that leaves
 out `with`, and `with` lists each one loaded or skipped. **The response status
-stays the install's**: the APK is on the device whatever the launch says.
+stays the install's**: the APK is on the device whatever the launch says. The
+exception is a `ready` wait that fails
+([Waiting for a launched app](#waiting-for-a-launched-app)).
 
 **On an iPhone or a simulator** the body is one `.ipa`, or a zipped `.app`
 (Finder's Compress, or `ditto -c -k --keepParent Name.app Name.zip`). Two file
@@ -2436,7 +2533,8 @@ that answers on its port, whoever installed it:
 ```json
 {"version": "0.12.0", "protocol": 1, "minProtocol": 1,
  "capabilities": ["apksim", "camfeed", "claims", "ext-pages", "extensions",
-                  "launch-inject", "managed-extensions", "overlays", "snapshots"],
+                  "launch-inject", "launch-ready", "managed-extensions", "overlays",
+                  "snapshots"],
  "distribution": "app"}
 ```
 

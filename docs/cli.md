@@ -125,6 +125,13 @@ zips it before the upload, or an `.ipa`:
 loupe install "sim:<udid>" build/Demo.app -launch
 ```
 
+`-ready` on `launch`, or on `install -launch`, waits until the app is usable,
+`-expect "Sign in"` also waits for that text, and `-ready_ms 20000` sets the
+deadline ([Waiting for a launched app](agent-api.md#waiting-for-a-launched-app)).
+A wait that fails prints the error with its `code`, exits non-zero and leaves
+the app running. No target has the adapter yet, so today any of these flags is
+answered `readyUnsupported`, with nothing installed or launched.
+
 A flag whose field is a node match, `--expect` on `tap` and `--find` on
 `scroll`, takes it as JSON, inline, `-` for stdin or `@path`:
 

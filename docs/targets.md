@@ -415,6 +415,22 @@ stands, and a new one comes up on a new port. Two things follow:
 
 With no targets at all, the picker shows New device and How to connect a phone.
 
+## Waiting for a launched app
+
+`ready` on a launch or an install
+([agent-api.md](agent-api.md#waiting-for-a-launched-app)) waits until the app
+is up and its tree has stopped changing. No target has the adapter for it yet,
+so every one answers `readyUnsupported`, before anything is installed or
+launched. On an Android emulator or device with one:
+
+| `ready` proves | It does not prove |
+|---|---|
+| The launched package is top-resumed and its tree stopped changing. With `signals.drawn` true, a frame of its window completed after the launch was sent. | Which screen. With `drawn` absent (`drawnOmitted` `alreadyRunning` or `noFrameSource`), that any frame followed the launch. |
+
+The failure codes are `notForeground`, `noTree`, `unsettled`, `expectMissing`,
+`notDrawn`, `exited` and `promptBlocked`. Simulators and iPhones are in
+[ios.md](ios.md#waiting-for-a-launched-app).
+
 ## apksim (aglose) apps
 
 Two programs are called apksim. Everything under "apksim simulators" below is

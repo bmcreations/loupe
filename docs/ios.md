@@ -166,6 +166,25 @@ Setting `label` and `button: true` without `ExcludeSemantics` is not enough:
 the button and sent the message.
 A cabled iPhone reads its tree another way and was not checked.
 
+### Waiting for a launched app
+
+`ready` on a launch or an install
+([agent-api.md](agent-api.md#waiting-for-a-launched-app)) waits until the app
+is up and its tree has stopped changing. Neither a simulator nor an iPhone has
+the adapter for it yet, so both answer `readyUnsupported`, before anything is
+installed or launched. With one, this is what `ready` means:
+
+| Target | `ready` proves | It does not prove |
+|---|---|---|
+| Simulator | The launched bundle is frontmost and its tree stopped changing. | That a frame was drawn, or which screen. A splash with a still tree passes. |
+| iPhone over USB, only if the app in front can be read | The launched bundle is frontmost and its tree stopped changing. | That a frame was drawn, or which screen. |
+| iPhone over Wi-Fi | Nothing: refused with `readyUnsupported`. | |
+
+A tree read returns whatever app is in front, so an iPhone whose frontmost app
+cannot be read is refused rather than answered from another app's screen. The
+failure codes are `notForeground`, `noTree`, `unsettled`, `expectMissing`,
+`exited` and `promptBlocked`.
+
 ### Boot with fewer background daemons
 
 `-simulator-slim` (config `simulatorSlim`) boots a simulator with 168

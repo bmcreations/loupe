@@ -513,6 +513,9 @@
     "POST /api/input 200": {
       "$ref": "#/$defs/httpapi.InputResponse"
     },
+    "POST /api/input ready failed": {
+      "$ref": "#/$defs/httpapi.ReadyFailed"
+    },
     "POST /api/input request": {
       "$ref": "#/$defs/httpapi.InputRequest"
     },
@@ -521,6 +524,9 @@
     },
     "POST /api/install 422": {
       "$ref": "#/$defs/httpapi.InstallResponse"
+    },
+    "POST /api/install ready failed": {
+      "$ref": "#/$defs/httpapi.ReadyFailed"
     },
     "POST /api/media 200": {
       "$ref": "#/$defs/httpapi.MediaResponse"
@@ -3191,6 +3197,16 @@
             "prompt": {
               "type": "string"
             },
+            "ready": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/httpapi.ReadyRequest"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "relaunch": {
               "type": "boolean"
             },
@@ -3349,6 +3365,16 @@
             "prompt": {
               "type": "string"
             },
+            "ready": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/httpapi.ReadyRequest"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "relaunch": {
               "type": "boolean"
             },
@@ -3505,6 +3531,16 @@
             },
             "prompt": {
               "type": "string"
+            },
+            "ready": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/httpapi.ReadyRequest"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             },
             "relaunch": {
               "type": "boolean"
@@ -3666,6 +3702,16 @@
             "prompt": {
               "type": "string"
             },
+            "ready": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/httpapi.ReadyRequest"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "relaunch": {
               "type": "boolean"
             },
@@ -3825,6 +3871,16 @@
             "prompt": {
               "type": "string"
             },
+            "ready": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/httpapi.ReadyRequest"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "relaunch": {
               "type": "boolean"
             },
@@ -3983,6 +4039,16 @@
             "prompt": {
               "type": "string"
             },
+            "ready": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/httpapi.ReadyRequest"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "relaunch": {
               "type": "boolean"
             },
@@ -4139,6 +4205,16 @@
             },
             "prompt": {
               "type": "string"
+            },
+            "ready": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/httpapi.ReadyRequest"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             },
             "relaunch": {
               "type": "boolean"
@@ -4297,6 +4373,16 @@
             "prompt": {
               "type": "string"
             },
+            "ready": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/httpapi.ReadyRequest"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "relaunch": {
               "type": "boolean"
             },
@@ -4453,6 +4539,16 @@
             },
             "prompt": {
               "type": "string"
+            },
+            "ready": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/httpapi.ReadyRequest"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             },
             "relaunch": {
               "type": "boolean"
@@ -4611,6 +4707,16 @@
             "prompt": {
               "type": "string"
             },
+            "ready": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/httpapi.ReadyRequest"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "relaunch": {
               "type": "boolean"
             },
@@ -4767,6 +4873,16 @@
             "prompt": {
               "type": "string"
             },
+            "ready": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/httpapi.ReadyRequest"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "relaunch": {
               "type": "boolean"
             },
@@ -4922,6 +5038,16 @@
             },
             "prompt": {
               "type": "string"
+            },
+            "ready": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/httpapi.ReadyRequest"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             },
             "relaunch": {
               "type": "boolean"
@@ -5080,6 +5206,16 @@
             "prompt": {
               "type": "string"
             },
+            "ready": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/httpapi.ReadyRequest"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "relaunch": {
               "type": "boolean"
             },
@@ -5236,6 +5372,16 @@
             },
             "prompt": {
               "type": "string"
+            },
+            "ready": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/httpapi.ReadyRequest"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             },
             "relaunch": {
               "type": "boolean"
@@ -5394,6 +5540,16 @@
             "prompt": {
               "type": "string"
             },
+            "ready": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/httpapi.ReadyRequest"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "relaunch": {
               "type": "boolean"
             },
@@ -5550,6 +5706,16 @@
             },
             "prompt": {
               "type": "string"
+            },
+            "ready": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/httpapi.ReadyRequest"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             },
             "relaunch": {
               "type": "boolean"
@@ -5709,6 +5875,16 @@
             "prompt": {
               "type": "string"
             },
+            "ready": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/httpapi.ReadyRequest"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "relaunch": {
               "type": "boolean"
             },
@@ -5867,6 +6043,16 @@
             "prompt": {
               "type": "string"
             },
+            "ready": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/httpapi.ReadyRequest"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "relaunch": {
               "type": "boolean"
             },
@@ -6023,6 +6209,16 @@
             },
             "prompt": {
               "type": "string"
+            },
+            "ready": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/httpapi.ReadyRequest"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             },
             "relaunch": {
               "type": "boolean"
@@ -6181,6 +6377,16 @@
             "prompt": {
               "type": "string"
             },
+            "ready": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/httpapi.ReadyRequest"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "relaunch": {
               "type": "boolean"
             },
@@ -6274,6 +6480,16 @@
             }
           ]
         },
+        "ready": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/httpapi.LaunchReady"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "region": {
           "anyOf": [
             {
@@ -6340,6 +6556,16 @@
         "packageError": {
           "type": "string"
         },
+        "ready": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/httpapi.LaunchReady"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "reason": {
           "type": "string"
         },
@@ -6379,6 +6605,60 @@
       },
       "required": [
         "urls"
+      ],
+      "type": "object"
+    },
+    "httpapi.LaunchReady": {
+      "properties": {
+        "drawnMs": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "drawnOmitted": {
+          "type": "string"
+        },
+        "expectMs": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "foregroundMs": {
+          "type": "integer"
+        },
+        "readiness": {
+          "type": "string"
+        },
+        "samples": {
+          "type": "integer"
+        },
+        "settledMs": {
+          "type": "integer"
+        },
+        "signals": {
+          "$ref": "#/$defs/httpapi.ReadySignals"
+        },
+        "tookMs": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "readiness",
+        "signals",
+        "samples",
+        "tookMs",
+        "foregroundMs",
+        "settledMs"
       ],
       "type": "object"
     },
@@ -7487,6 +7767,188 @@
         "restartRequired",
         "pinned",
         "fields"
+      ],
+      "type": "object"
+    },
+    "httpapi.ReadyFailed": {
+      "properties": {
+        "active": {
+          "items": {
+            "$ref": "#/$defs/httpapi.FlagListener"
+          },
+          "type": "array"
+        },
+        "at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/target.Node"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "candidates": {
+          "items": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/target.Node"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "type": "array"
+        },
+        "claim": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/httpapi.ClaimInfo"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "code": {
+          "type": "string"
+        },
+        "error": {
+          "type": "string"
+        },
+        "fingerprint": {
+          "type": "string"
+        },
+        "front": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "launch": {},
+        "launched": {
+          "type": "boolean"
+        },
+        "listeners": {
+          "items": {
+            "$ref": "#/$defs/httpapi.FlagListener"
+          },
+          "type": "array"
+        },
+        "names": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "prompt": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/httpapi.PromptInfo"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "retryAfterMs": {
+          "type": "integer"
+        },
+        "samples": {
+          "type": "integer"
+        },
+        "signals": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/httpapi.ReadySignals"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "stage": {
+          "type": "string"
+        },
+        "tookMs": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "error",
+        "stage",
+        "launched",
+        "samples",
+        "tookMs"
+      ],
+      "type": "object"
+    },
+    "httpapi.ReadyRequest": {
+      "properties": {
+        "expect": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "ms": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "httpapi.ReadySignals": {
+      "properties": {
+        "alive": {
+          "type": "boolean"
+        },
+        "drawn": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "foreground": {
+          "type": "boolean"
+        },
+        "settled": {
+          "type": "boolean"
+        },
+        "text": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "tree": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "alive",
+        "foreground",
+        "tree",
+        "settled"
       ],
       "type": "object"
     },
