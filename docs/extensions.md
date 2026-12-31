@@ -660,7 +660,8 @@ Pass `project=` with the app's absolute path to get the same check.
 | `GET logs` | Log entries; opens a session if the page has none |
 | `POST attach` | Opens a session, or reopens a `displaced` or `lost` one |
 | `POST reload` | Reloads the app's JavaScript |
-| `GET source` | The component at a point, with where it's defined |
+| `GET source` | Component definition at a point |
+| `GET sources` | Component definitions and bounds for a whole screen |
 | `POST detach` | Closes the session and discards its entries |
 | `GET routes` | Expo Router route files |
 
@@ -721,7 +722,7 @@ the app's layout units. On Android add `page=`, and pass the page of that same
 device: nothing checks that the two match. The answer is
 `{"component", "source", "owners"}`, where `component` is the nearest one outside
 `node_modules` when there is one, and each `source` is a **definition**, left out
-when React gives no position. It runs a fixed, read-only function through the
+when React gives no position. It runs a fixed function through the
 same debugger session as `logs`. On a single-debugger page, first use
 `attach?exclusive=1` if you are willing to disconnect React Native DevTools.
 
@@ -731,6 +732,19 @@ then click a node's **source** row. Loupe asks Metrobridge for the screen's
 components in one call. If two different components match the same bounds,
 Loupe leaves the node unnamed. See [the UI API](agent-api.md) for
 `react=1`, page selection and error handling.
+
+To match a whole screen, pass its `width` from `/api/ui` in device pixels.
+
+```sh
+loupe ext call metro 'sources?target=avd:Pixel_10&page=PAGE_ID&width=1080'
+```
+
+Each entry in `nodes` has `component`, `source` and `bounds` (left, top,
+right, bottom). A mounted view can be off screen or behind a modal.
+Use HTTP at `/api/ext/metro/sources` for responses over 64 KiB, where CLI
+and MCP output gets cut off. A walk that exceeds the extension's limits
+returns `treeTooLarge`. Both source requests can cause React to invoke a
+component with hooks disabled to find its definition.
 
 ### Expo Router files
 
