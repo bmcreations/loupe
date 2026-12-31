@@ -488,10 +488,7 @@ func TestLogcatFilteredSinceDumpWidensWhenSinceIsTooFarBack(t *testing.T) {
 	if cut != "" {
 		t.Errorf("Cut %q; want none, the second window was the whole buffer", cut)
 	}
-	want := []string{"-s s exec-out logcat -v threadtime -v year -v zone -t 10000", "-s s exec-out logcat -v threadtime -v year -v zone -t 640000"}
-	if calls := readArgv(t, argv); !reflect.DeepEqual(calls, want) {
-		t.Errorf("adb calls %q; want %q", calls, want)
-	}
+	checkWiderLogRead(t, readArgv(t, argv), "", "-s s exec-out logcat -v threadtime -v year -v zone -t 10000")
 }
 
 // When the deadline stops the widening before it reaches since, the dump
@@ -567,8 +564,26 @@ func TestLogcatSinceDumpWithAPid(t *testing.T) {
 	if cut != "" {
 		t.Errorf("Cut %q; want none, the second window was the whole buffer", cut)
 	}
-	want := []string{sinceArgv(logAt(5000), 42), "-s s exec-out logcat -v threadtime -v year -v zone -t 10000 --pid=42", "-s s exec-out logcat -v threadtime -v year -v zone -t 640000 --pid=42"}
-	if calls := readArgv(t, argv); !reflect.DeepEqual(calls, want) {
-		t.Errorf("adb calls %q; want %q", calls, want)
+	checkWiderLogRead(t, readArgv(t, argv), " --pid=42", sinceArgv(logAt(5000), 42), "-s s exec-out logcat -v threadtime -v year -v zone -t 10000 --pid=42")
+}
+
+// The final window scales with the measured adb throughput. It must cover
+// this 30,000-line fixture, but a slow read can leave less than the cap.
+func checkWiderLogRead(t *testing.T, calls []string, suffix string, first ...string) {
+	t.Helper()
+	if len(calls) != len(first)+1 || !reflect.DeepEqual(calls[:len(first)], first) {
+		t.Fatalf("adb calls %q; want %q followed by one wider read", calls, first)
+	}
+	const prefix = "-s s exec-out logcat -v threadtime -v year -v zone -t "
+	last := calls[len(first)]
+	var n int
+	if _, err := fmt.Sscanf(last, prefix+"%d", &n); err != nil || last != fmt.Sprintf("%s%d%s", prefix, n, suffix) || n < 30000 || n > 640000 {
+		t.Errorf("unexpected wider read %q; want 30000 to 640000 lines with suffix %q", last, suffix)
+	}
+}
+
+func TestLogWindowGrowthCap(t *testing.T) {
+	if got := nextLogWindow(context.Background(), 10000, 10000, time.Millisecond, 2*time.Millisecond); got != 640000 {
+		t.Errorf("unconstrained next window = %d, want 640000", got)
 	}
 }
