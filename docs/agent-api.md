@@ -655,7 +655,7 @@ the launch's own answer.
 | 409 | `promptBlocked` | A permission prompt covers the app; `prompt` describes it. | Answer it ([Permission prompts](#permission-prompts)), then read the screen. |
 | 409 | `canceled` | The request was canceled during the wait. | Read the screen. |
 | 504 | `notForeground` | The app was not in front in the last sample. `front` names what was, where the platform says. | Read the screen: a browser, a dialog or the home screen may be there. |
-| 504 | `noTree` | No sample read a tree with a shown node. | Take a screenshot. Raise `ms` if the target reads trees slowly. |
+| 504 | `noTree` | No sample returned a visible tree attributable to the app. | Take a screenshot. Raise `ms` if the target reads trees slowly. |
 | 504 | `notDrawn` | Loupe could not confirm a new Android frame. This also covers a failed baseline read before launch. | Take a screenshot (see [What each target proves](#what-each-target-proves)). |
 | 504 | `expectMissing` | The app held still and its tree never held the text. | Read the tree and check the string and its case. |
 | 504 | `unsettled` | Anything else: the signals did not hold together over one unchanging tree for 250 ms. | Read the screen; raise `ms` if it was still loading. |
@@ -693,11 +693,18 @@ carries `ready`, or the failure's `code`, `signals`, `front`, `samples` and
 returns whatever app is in front, so without it another app's still screen
 would pass.
 
-On Android, a cold start or a launch that reports `relaunched` requires
-`drawn`. An app that was already running may have nothing new to draw, so the
+On Android every node in the tree must belong to the launched package.
+If a keyboard, dialog or overlay adds nodes from another package, the
+sample cannot settle even if the expected text is present. Loupe still
+checks the tree for permission prompts.
+
+On Android API 23 and later, a cold start or a launch that reports
+`relaunched` requires `drawn`. Loupe samples the device clock immediately
+before `am start` and accounts for clock rounding. A frame close to that
+boundary may be too early to confirm. An app that was already running may have nothing new to draw, so the
 wait succeeds without it and says why in `drawnOmitted`: `alreadyRunning`.
-`noFrameSource` means the device has no way to report frames; a failed read of
-the frames does not drop the requirement. Loupe reads frames from Android's
+Below API 23, Loupe reports `noFrameSource`. A failed baseline read
+keeps the frame requirement in force even for a running app. Loupe reads frames from Android's
 own view renderer, so an app that draws outside it (a `SurfaceView` or a
 `NativeActivity`, as games and some frameworks use) may draw and still answer
 `notDrawn`.
