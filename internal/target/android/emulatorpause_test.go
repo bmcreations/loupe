@@ -56,6 +56,7 @@ case "$*" in
   *"emu avd start"*)
     echo start >> "$log"
     if [ ! -e "$flag" ]; then echo "KO: virtual device already running"; exit 0; fi
+    if [ -e "$flag.startfail" ]; then echo "KO: busy"; exit 0; fi
     rm -f "$flag"; echo OK ;;
   *"emu avd name"*)
     echo name >> "$log"; echo test_avd; echo OK ;;
@@ -685,5 +686,118 @@ func TestRestoreDoesNotPostponeIdleStopOrSaveOnFailure(t *testing.T) {
 	}
 	if calls := f.calls(t); count(calls, "kill") != 1 || count(calls, "save") != 0 {
 		t.Fatalf("calls: %v", calls)
+	}
+}
+
+// pausedAndIdle is an attached emulator this server reads as paused, last
+// used two hours ago. vmPaused false is a VM something else resumed since,
+// which answers the next `avd start` with "already running".
+func pausedAndIdle(t *testing.T, vmPaused bool) (*pauseFake, *Emulator, int64) {
+	t.Helper()
+	f := newPauseFake(t, vmPaused)
+	e := keepingEmulator(f, true)
+	e.pause.paused.Store(true)
+	e.pause.known.Store(true)
+	stale := time.Now().Add(-2 * time.Hour).UnixNano()
+	e.pause.lastUsed.Store(stale)
+	return f, e, stale
+}
+
+// A restore that has to resume a paused guest is maintenance, not use. When
+// the resume restarted the idle clock, the idle shutdown that ran the restore
+// declined to stop the emulator on every pass.
+func TestRestoreResumeOfAPausedGuestIsNotUse(t *testing.T) {
+	for name, vmPaused := range map[string]bool{"paused": true, "resumed elsewhere": false} {
+		t.Run(name, func(t *testing.T) {
+			f, e, stale := pausedAndIdle(t, vmPaused)
+
+			_, done, err := e.SettingsForRestore(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if e.Paused() || !e.InUse() {
+				t.Errorf("during the restore: paused %v, in use %v; want resumed and held", e.Paused(), e.InUse())
+			}
+			done()
+			if n := count(f.calls(t), "start"); n != 1 {
+				t.Fatalf("avd start sent %d times, want 1: %v", n, f.calls(t))
+			}
+			if got := e.pause.lastUsed.Load(); got != stale {
+				t.Errorf("the restore moved the idle clock by %v", time.Duration(got-stale))
+			}
+			if stopped, err := e.StopIfIdle(t.Context(), time.Hour); !stopped || err != nil {
+				t.Fatalf("StopIfIdle after the restore = %v, %v; want stopped", stopped, err)
+			}
+			if n := count(f.calls(t), "kill"); n != 1 {
+				t.Errorf("%d kills, want 1: %v", n, f.calls(t))
+			}
+		})
+	}
+}
+
+// A call that resumes the same guest is use: it restarts the clock and
+// holds off the idle shutdown.
+func TestACallThatResumesAPausedGuestIsStillUse(t *testing.T) {
+	for name, vmPaused := range map[string]bool{"paused": true, "resumed elsewhere": false} {
+		t.Run(name, func(t *testing.T) {
+			f, e, stale := pausedAndIdle(t, vmPaused)
+
+			if err := e.Resume(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if e.Paused() || e.pause.lastUsed.Load() == stale {
+				t.Errorf("after Resume: paused %v, idle clock moved %v", e.Paused(), e.pause.lastUsed.Load() != stale)
+			}
+			if stopped, _ := e.StopIfIdle(t.Context(), time.Hour); stopped {
+				t.Fatal("stopped an emulator a call had just resumed")
+			}
+			if n := count(f.calls(t), "kill"); n != 0 {
+				t.Errorf("%d kills, want none", n)
+			}
+		})
+	}
+}
+
+// A restore that cannot resume the guest reports it, lets go of its hold,
+// and leaves the pause state and the idle clock as they were.
+func TestRestoreThatCannotResumeLeavesThePauseStateAlone(t *testing.T) {
+	cases := map[string]func(*testing.T, *pauseFake, *Emulator) context.Context{
+		"console refuses the start": func(t *testing.T, f *pauseFake, _ *Emulator) context.Context {
+			if err := os.WriteFile(f.flag+".startfail", nil, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			return t.Context()
+		},
+		"cancelled": func(t *testing.T, _ *pauseFake, _ *Emulator) context.Context {
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+			return ctx
+		},
+		"shutting down": func(t *testing.T, _ *pauseFake, e *Emulator) context.Context {
+			e.pause.stopping.Store(true)
+			return t.Context()
+		},
+	}
+	for name, arrange := range cases {
+		t.Run(name, func(t *testing.T) {
+			f, e, stale := pausedAndIdle(t, true)
+			ctx := arrange(t, f, e)
+
+			if _, _, err := e.SettingsForRestore(ctx); err == nil {
+				t.Fatal("SettingsForRestore: want an error")
+			}
+			if e.InUse() {
+				t.Error("still held after the failure")
+			}
+			if !e.Paused() {
+				t.Error("reads resumed after a resume that failed")
+			}
+			if got := e.pause.lastUsed.Load(); got != stale {
+				t.Errorf("the failed restore moved the idle clock by %v", time.Duration(got-stale))
+			}
+			if n := count(f.calls(t), "shell-while-paused"); n != 0 {
+				t.Errorf("reached adbd while paused: %v", f.calls(t))
+			}
+		})
 	}
 }

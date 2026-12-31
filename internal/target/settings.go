@@ -72,6 +72,11 @@ type Setting struct {
 	// Supported is false when the setting cannot be changed on this device
 	// (TalkBack not installed, so far the only case), and Reason says why.
 	Supported bool `json:"supported"`
+	// Unread is set on an unsupported row whose read failed, or answered
+	// that the value is unknown. It says nothing about whether the setting
+	// exists, so a restore keeps the saved original and tries again instead
+	// of dropping it as it does for a setting the device does not have.
+	Unread bool `json:"-"`
 	// Restores reports the default for a claim holder. RestoreRaw keeps
 	// state a bool or a single language can't express off the wire.
 	Restores   bool     `json:"restores"`

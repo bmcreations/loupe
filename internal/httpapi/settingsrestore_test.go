@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -466,10 +467,15 @@ func TestRestoreBeforeShutdownSave(t *testing.T) {
 	}
 }
 
+// retrySim's darkMode can read unsupported or refuse a write. While unread is
+// set, the read of unreadID fails the way a simulator's does when simctl
+// errors: no value, unsupported, marked unread.
 type retrySim struct {
 	*scopedSim
 	unsupported bool
 	refused     bool
+	unreadID    string
+	unread      atomic.Bool
 }
 
 func (d *retrySim) Settings(ctx context.Context) ([]target.Setting, error) {
@@ -477,6 +483,9 @@ func (d *retrySim) Settings(ctx context.Context) ([]target.Setting, error) {
 	for i := range rows {
 		if rows[i].ID == "darkMode" {
 			rows[i].Supported = !d.unsupported
+		}
+		if rows[i].ID == d.unreadID && d.unread.Load() {
+			rows[i] = target.Setting{ID: rows[i].ID, Unread: true, Reason: "simctl ui: exit status 1"}
 		}
 	}
 	return rows, err
@@ -510,6 +519,107 @@ func TestRestoreFailureIsLocalToTheRow(t *testing.T) {
 			mustRelease(t, s, holderB)
 			if dev.get("contentSize") != "large" || dev.get("darkMode") != unsupported {
 				t.Fatal("lost the retry or the new claim's original")
+			}
+		})
+	}
+}
+
+// unreadServer is restoreServer with holder A's claim having set contentSize
+// to medium and darkMode to true, and the read of id failing since.
+func unreadServer(t *testing.T, id string) (*Server, *retrySim) {
+	t.Helper()
+	s, dev, _ := restoreServer(t)
+	d := &retrySim{scopedSim: dev, unreadID: id}
+	s.mgr.Register(d)
+	mustClaim(t, s, holderA)
+	if code := putScoped(t, s, holderA, `{"contentSize":"medium","darkMode":true}`); code != http.StatusOK {
+		t.Fatalf("put = %d", code)
+	}
+	d.unread.Store(true)
+	return s, d
+}
+
+func pendingRows(t *testing.T, s *Server) map[string]settingsRow {
+	t.Helper()
+	all, err := s.restores.read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return all["sim1"].Rows
+}
+
+// A read that fails says nothing about the setting. Its original stays in
+// the ledger for the next pass, and the rows that did read go back now.
+func TestAFailedReadKeepsTheOriginalForRetry(t *testing.T) {
+	s, d := unreadServer(t, "darkMode")
+
+	mustRelease(t, s, holderA)
+
+	if got := d.get("contentSize"); got != "large" {
+		t.Errorf("contentSize = %v, want large: the unread row held back one that read fine", got)
+	}
+	want := settingsRow{ID: "darkMode", Before: false, Last: true}
+	rows := pendingRows(t, s)
+	if got, ok := rows["darkMode@"]; !ok || !reflect.DeepEqual(got, want) || len(rows) != 1 {
+		t.Fatalf("ledger after the failed read = %+v, want only darkMode's original %+v", rows, want)
+	}
+
+	// Still unreadable: an absent value is not a person's change.
+	s.settleSettings("sim1")
+	if got, ok := pendingRows(t, s)["darkMode@"]; !ok || !reflect.DeepEqual(got, want) {
+		t.Fatalf("a second failed read cleared the original: %+v", pendingRows(t, s))
+	}
+	if got := d.get("darkMode"); got != true {
+		t.Fatalf("darkMode = %v before it could be read", got)
+	}
+
+	d.unread.Store(false)
+	s.settleSettings("sim1")
+	if got := d.get("darkMode"); got != false {
+		t.Errorf("darkMode = %v after the read came back, want false, its value before the claim", got)
+	}
+	if rows := pendingRows(t, s); len(rows) != 0 {
+		t.Errorf("ledger after the retry = %+v, want empty", rows)
+	}
+}
+
+// The original a failed read left waiting is put back only if the device
+// still shows what the claim set. A person who changed it meanwhile, on the
+// device or in a viewer, keeps their value.
+func TestAPersonsChangeWhileARestoreWaitsOnAReadIsKept(t *testing.T) {
+	edits := map[string]func(*testing.T, *Server, *retrySim){
+		"on the device": func(_ *testing.T, _ *Server, d *retrySim) {
+			d.set("contentSize", "small")
+		},
+		"in a viewer": func(t *testing.T, s *Server, _ *retrySim) {
+			_, sess, id := heldSession(t)
+			s.mgr.sessions["sim1"] = sess
+			viewer := map[string]string{HeaderViewer: strconv.FormatUint(id, 10)}
+			if code := putScoped(t, s, viewer, `{"contentSize":"small"}`); code != http.StatusOK {
+				t.Fatalf("viewer put = %d", code)
+			}
+		},
+	}
+	for name, edit := range edits {
+		t.Run(name, func(t *testing.T) {
+			s, d := unreadServer(t, "contentSize")
+			mustRelease(t, s, holderA)
+			if _, ok := pendingRows(t, s)["contentSize@"]; !ok || d.get("contentSize") != "medium" {
+				t.Fatalf("contentSize's original is not waiting: %+v, device %v", pendingRows(t, s), d.get("contentSize"))
+			}
+			if got := d.get("darkMode"); got != false {
+				t.Fatalf("darkMode = %v, want false, put back at the release", got)
+			}
+
+			d.unread.Store(false)
+			edit(t, s, d)
+			s.settleSettings("sim1")
+
+			if got := d.get("contentSize"); got != "small" {
+				t.Errorf("contentSize = %v, want small, the person's change", got)
+			}
+			if rows := pendingRows(t, s); len(rows) != 0 {
+				t.Errorf("ledger = %+v, want empty", rows)
 			}
 		})
 	}

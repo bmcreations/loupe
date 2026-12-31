@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -210,9 +211,36 @@ func TestPhoneSimulatorReportsAFailedReadOnItsRowOnly(t *testing.T) {
 	}
 	if row, _ := settingByID(got, "darkMode"); row.Supported || !strings.Contains(row.Reason, "Invalid device state") {
 		t.Errorf("darkMode = %+v, want unsupported with simctl's reason", row)
+	} else if !row.Unread {
+		t.Error("darkMode's failed read is not marked unread, so a restore would drop its original")
 	}
-	if row, _ := settingByID(got, "contentSize"); !row.Supported || row.Value != "large" {
+	if row, _ := settingByID(got, "contentSize"); !row.Supported || row.Value != "large" || row.Unread {
 		t.Errorf("contentSize = %+v", row)
+	}
+}
+
+// simctl prints "unknown" when it could not detect the value and
+// "unsupported" when the runtime has no such setting. Only the first is
+// worth reading again.
+func TestPhoneSimulatorTellsAnUnknownValueFromAnUnsupportedSetting(t *testing.T) {
+	for word, unread := range map[string]bool{"unknown": true, "": true, "unsupported": false} {
+		t.Run("simctl prints "+strconv.Quote(word), func(t *testing.T) {
+			f := stubSimUI(t)
+			f.appearance, f.contentSize = word, word
+			got, err := bootedPhone().Settings(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, id := range []string{"darkMode", "contentSize"} {
+				row, _ := settingByID(got, id)
+				if row.Supported || row.Reason == "" || row.Unread != unread {
+					t.Errorf("%s = %+v, want unsupported with a reason and unread %v", id, row, unread)
+				}
+			}
+			if row, _ := settingByID(got, "pinnedStatusBar"); !row.Supported || row.Unread {
+				t.Errorf("pinnedStatusBar = %+v", row)
+			}
+		})
 	}
 }
 

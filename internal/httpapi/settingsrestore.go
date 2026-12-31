@@ -269,6 +269,12 @@ func restoreSetting(ctx context.Context, ds target.DeviceSettings, cur []target.
 		if row.ID != r.ID || row.Package != r.Package {
 			continue
 		}
+		if row.Unread {
+			// The read failed, which is neither a device without the
+			// setting nor a person's change. Dropping the row here lost the
+			// original for good after one refused simctl read.
+			return false, fmt.Errorf("cannot read %s: %s", r.ID, row.Reason)
+		}
 		if !row.Supported {
 			return false, target.ErrInvalidSetting
 		}

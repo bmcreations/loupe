@@ -116,11 +116,14 @@ func (e *Emulator) pausedNow(ctx context.Context, serial string) bool {
 // one console round trip, about 10ms.
 func (e *Emulator) wake(ctx context.Context, serial string) error {
 	e.MarkUsed()
-	return e.resumeGuest(ctx, serial)
+	return e.resumeGuest(ctx, serial, true)
 }
 
-// SettingsForRestore holds the guest awake without making maintenance
-// count as user activity. Otherwise each failed retry postpones idle stop.
+// SettingsForRestore holds the guest awake, resuming it if it is paused,
+// without making maintenance count as use: the idle clock stays where the
+// last real call left it. A restore that restarted it kept the idle shutdown
+// that ran the restore from ever stopping the emulator, and each failed
+// retry postponed the stop again.
 func (e *Emulator) SettingsForRestore(ctx context.Context) (*Device, func(), error) {
 	in := e.current()
 	if in == nil {
@@ -128,14 +131,18 @@ func (e *Emulator) SettingsForRestore(ctx context.Context) (*Device, func(), err
 	}
 	e.pause.inUse.Add(1)
 	done := func() { e.pause.inUse.Add(-1) }
-	if err := e.resumeGuest(ctx, in.Info().Serial); err != nil {
+	if err := e.resumeGuest(ctx, in.Info().Serial, false); err != nil {
 		done()
 		return nil, nil, err
 	}
 	return in, done, nil
 }
 
-func (e *Emulator) resumeGuest(ctx context.Context, serial string) error {
+// resumeGuest resumes the VM if it is stopped. used says a call is about to
+// reach the device, so a resume restarts the idle clock before wakeMu is
+// released and the idle pass cannot pause it straight after. A restore
+// passes false.
+func (e *Emulator) resumeGuest(ctx context.Context, serial string, used bool) error {
 	e.pause.wakeMu.Lock()
 	defer e.pause.wakeMu.Unlock()
 	if e.pause.stopping.Load() {
@@ -157,7 +164,9 @@ func (e *Emulator) resumeGuest(ctx context.Context, serial string) error {
 		e.traceWith("resume", serial, started, nil, map[string]any{"already": true})
 		e.pause.paused.Store(false)
 		e.pause.known.Store(true)
-		e.MarkUsed()
+		if used {
+			e.MarkUsed()
+		}
 		return nil
 	}
 	if err == nil && !strings.Contains(out, "OK") {
@@ -174,7 +183,9 @@ func (e *Emulator) resumeGuest(ctx context.Context, serial string) error {
 		return fmt.Errorf("resume %s: %w", e.cfg.AVD, err)
 	}
 	e.pause.paused.Store(false)
-	e.MarkUsed()
+	if used {
+		e.MarkUsed()
+	}
 	return nil
 }
 
