@@ -248,6 +248,10 @@ installation and removal. Set `noInstall` to withhold installation and
 removal. Even `develop` cannot call launch or terminate, including launch
 after install. A tap can still open an app or change data on screen.
 
+A `develop` token can list, download, stop and delete recordings for any
+device in its scope. This includes recordings other sessions made before
+you minted the token.
+
 **Handset sensors need an unscoped peer.** A scoped peer gets 403 on
 `/api/hardware/relay`. Pairing a scoped peer leaves existing peers unchanged.
 
