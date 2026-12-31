@@ -144,36 +144,51 @@ func (s *Server) handleBorrow(w http.ResponseWriter, r *http.Request) {
 		bad("X-Loupe-Agent and X-Loupe-Session required")
 		return
 	}
+	var q BorrowRequest
+	var ret ReturnRequest
+	var wait time.Duration
+	var err error
+	if r.URL.Path != "/api/return" {
+		limit := claimWaitMax
+		if r.Method == "GET" {
+			limit = 25 * time.Second
+		}
+		wait, err = parseWait(r.URL.Query().Get("wait"), 0, limit)
+		if err != nil {
+			bad(err.Error())
+			return
+		}
+	}
+	if r.Method == "POST" {
+		if r.URL.Query().Has("server") {
+			bad("set server in the borrow body and use prefixed ids for return")
+			return
+		}
+		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
+		dec.DisallowUnknownFields()
+		if r.URL.Path == "/api/return" {
+			if dec.Decode(&ret) != nil || (ret.ID == "") == (ret.Target == "") {
+				bad("return requires one id or target")
+				return
+			}
+		} else if err := dec.Decode(&q); err != nil {
+			bad(err.Error())
+			return
+		}
+	}
+	if s.forwardBorrow(w, r, q, ret) {
+		return
+	}
 	if s.borrowPath() == "" {
 		writeJSON(w, 501, ErrorResponse{Error: "shared claims unavailable"})
 		return
 	}
 	if r.URL.Path == "/api/return" {
-		s.returnBorrow(w, r, session)
-		return
-	}
-	limit := claimWaitMax
-	if r.Method == "GET" {
-		limit = 25 * time.Second
-	}
-	wait, err := parseWait(r.URL.Query().Get("wait"), 0, limit)
-	if err != nil {
-		bad(err.Error())
+		s.returnBorrow(w, ret, session)
 		return
 	}
 	if r.Method == "GET" {
 		s.pollBorrows(w, r, session, wait)
-		return
-	}
-	var q BorrowRequest
-	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&q); err != nil {
-		bad(err.Error())
-		return
-	}
-	if q.Server != "" {
-		writeJSON(w, 501, ErrorResponse{Error: "only local borrowing is available"})
 		return
 	}
 	if err := s.validateBorrow(r.Context(), &q); err != nil {

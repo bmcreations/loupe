@@ -13,6 +13,7 @@ import (
 )
 
 type borrowIn struct {
+	Server     string `json:"server,omitempty" jsonschema:"name of one paired server (defaults to this Mac)"`
 	Target     string `json:"target,omitempty"`
 	Platform   string `json:"platform,omitempty" jsonschema:"ios or android when matching or creating"`
 	OS         string `json:"os,omitempty"`
@@ -24,14 +25,18 @@ type borrowIn struct {
 }
 
 func addBorrowTools(s *mcp.Server, c *Client) {
-	mcp.AddTool(s, &mcp.Tool{Name: "borrow", Description: "Claim and boot a local simulator or AVD by target or platform. Returns the ready target and borrow ID. Use return when done."}, func(ctx context.Context, _ *mcp.CallToolRequest, in borrowIn) (*mcp.CallToolResult, any, error) {
+	mcp.AddTool(s, &mcp.Tool{Name: "borrow", Description: "Claim and boot a simulator or AVD locally or on a named peer by target or platform. Returns the ready target and borrow ID. Use return when done."}, func(ctx context.Context, _ *mcp.CallToolRequest, in borrowIn) (*mcp.CallToolResult, any, error) {
 		return jsonResult(c.borrow(ctx, in))
 	})
 	mcp.AddTool(s, &mcp.Tool{Name: "return", Description: "End a borrow by target or id. Deletes disposable devices and stops devices the borrow booted."}, func(ctx context.Context, _ *mcp.CallToolRequest, in httpapi.ReturnRequest) (*mcp.CallToolResult, any, error) {
 		if c.session == "" {
 			return errResult(errBorrowSession), nil, nil
 		}
-		if strings.HasPrefix(in.Target, "bor_") && in.ID == "" {
+		id := in.Target
+		if _, local, ok := strings.Cut(id, "/"); ok {
+			id = local
+		}
+		if strings.HasPrefix(id, "bor_") && in.ID == "" {
 			in.ID, in.Target = in.Target, ""
 		}
 		raw, err := c.postJSON(ctx, "/api/return", nil, in)
@@ -51,7 +56,7 @@ func (c *Client) borrow(ctx context.Context, in borrowIn) (json.RawMessage, erro
 	if c.session == "" {
 		return nil, errBorrowSession
 	}
-	req := httpapi.BorrowRequest{Target: in.Target, Snapshot: in.Snapshot, Link: in.Link}
+	req := httpapi.BorrowRequest{Server: in.Server, Target: in.Target, Snapshot: in.Snapshot, Link: in.Link}
 	spec := &httpapi.BorrowSpec{Platform: in.Platform, OS: in.OS, Device: in.Device}
 	if in.Disposable {
 		req.Create = spec

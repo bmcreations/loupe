@@ -76,7 +76,7 @@ func TestCLIGlobalsAreNotFields(t *testing.T) {
 	var g cliGlobals
 	for name, tl := range listTools(t) {
 		for field := range schemaProps(tl) {
-			if g.ptr(field) != nil || field == "h" || field == "help" {
+			if g.globalFlag(cliCommand{tool: name}, field, []string{"--" + field, "value"}) != nil || field == "h" || field == "help" {
 				t.Errorf("tool %s field %q collides with a global flag", name, field)
 			}
 		}
@@ -405,5 +405,20 @@ func TestWriteResultSendsNotesToStderr(t *testing.T) {
 	}
 	if stderr != "loupe cut this log\n" {
 		t.Errorf("stderr = %q; want the note", stderr)
+	}
+}
+
+func TestBorrowPeerCLI(t *testing.T) {
+	cmd, _ := findCLICommand("borrow")
+	tool := listTools(t)["borrow"]
+	g := cliGlobals{server: "https://localhost:18576"}
+	args := []string{"-server=https://other", "--server", "mini", "sim:A"}
+	preparseGlobals(cmd, args, &g)
+	if g.server != "https://other" {
+		t.Fatal(g.server)
+	}
+	in, err := parseCLIArgs(cmd, tool, args, &g)
+	if err != nil || in["server"] != "mini" || in["target"] != "sim:A" {
+		t.Fatal(in, err)
 	}
 }

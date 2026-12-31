@@ -703,3 +703,40 @@ func TestBorrowPollsAndReturnsByID(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+func TestBorrowNamedPeer(t *testing.T) {
+	f := &fakeLoupe{handle: func(w http.ResponseWriter, r *http.Request) bool {
+		switch r.URL.Path {
+		case "/api/borrow":
+			if r.Method == "POST" {
+				var req httpapi.BorrowRequest
+				if json.NewDecoder(r.Body).Decode(&req) != nil || req.Server != "mini" || req.Match == nil || req.Match.Platform != "ios" {
+					t.Errorf("borrow %+v", req)
+				}
+				io.WriteString(w, `{"id":"mini/bor_test","state":"queued"}`)
+			} else {
+				if r.URL.Query().Get("id") != "mini/bor_test" || r.URL.Query().Get("wait") != "25s" {
+					t.Error(r.URL)
+				}
+				io.WriteString(w, `{"id":"mini/bor_test","state":"ready","target":"mini/sim:test"}`)
+			}
+		case "/api/return":
+			var req httpapi.ReturnRequest
+			if json.NewDecoder(r.Body).Decode(&req) != nil || req.ID != "mini/bor_test" || req.Target != "" {
+				t.Errorf("return %+v", req)
+			}
+			io.WriteString(w, `{"state":"returned","target":"mini/sim:test"}`)
+		default:
+			return false
+		}
+		return true
+	}}
+	cs, stop := connect(t, f)
+	defer stop()
+	if res := call(t, cs, "borrow", map[string]any{"server": "mini", "platform": "ios"}); res.IsError || !strings.Contains(text(res), "mini/sim:test") {
+		t.Fatal(res)
+	}
+	if res := call(t, cs, "return", map[string]any{"target": "mini/bor_test"}); res.IsError {
+		t.Fatal(res)
+	}
+}

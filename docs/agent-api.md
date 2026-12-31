@@ -1689,10 +1689,10 @@ This is a sketch and has not been exercised in an app.
 
 ## Borrow and return
 
-Use a borrow to get a free local simulator or AVD, boot it and release it
+Use a borrow to get a free simulator or AVD, boot it and release it
 after a task. Send both `X-Loupe-Agent` and `X-Loupe-Session` on every call.
-The session owns the borrow. Each call renews its ready devices' 10-minute
-claim leases.
+The session owns the borrow. Each call that reaches the owner renews the
+session's ready devices for ten minutes.
 
 ```http
 POST /api/borrow?wait=10m
@@ -1709,6 +1709,14 @@ Choose one selector.
 - `create` requires `platform`, `os` and `device`. Use a compatible pair of
   ids from `GET /api/devices/options`. iOS also accepts the version and
   model name. The device is disposable.
+
+To use a [paired server](remote-targets.md#borrowing), add
+`"server":"mini"` to the body. Omit it to borrow on this Mac. A named
+target may include the matching prefix, as in `mini/sim:<udid>`.
+The owner handles the queue and cleanup. Use the returned ids unchanged,
+including the prefix, for example `GET /api/borrow?id=mini/bor_…&wait=25s`
+and `POST /api/return` with `{"target":"mini/sim:…"}`. To list this
+session's jobs on that server, use `GET /api/borrow?server=mini`.
 
 An optional `link` is the claim's HTTPS link. **Only supply `snapshot` if
 you want to replace the current state.** Loupe loads it before handover

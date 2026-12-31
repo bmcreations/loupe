@@ -514,7 +514,7 @@ prints `revoked <ids>`.
 
 The certificate is not checked on a loopback host, as with `loupe mcp`.
 
-## Borrow a local device
+## Borrow a device
 
 ```sh
 export LOUPE_SESSION=build-42
@@ -530,6 +530,11 @@ create one that Loupe deletes on return or expiry. `--snapshot name`
 replaces its current state. Both commands require `LOUPE_SESSION` or
 `-session`. `return` also accepts a borrow id. See
 [Borrow and return](agent-api.md#borrow-and-return).
+
+Use `loupe borrow --server mini --platform ios` to borrow on a paired
+server. The name selects the peer. A URL still selects the hub, so you
+can combine `-server https://localhost:18456` with `--server mini`.
+Pass the full result to `loupe return`, including the `mini/` prefix.
 
 ## Claims last between commands
 
