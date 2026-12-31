@@ -824,9 +824,11 @@ A response can look like `{"reloaded":true,"next":12,"ready":false}`.
 `reloaded` means the extension sent the command. Even if the app gives no
 answer within 3 seconds, the command may have reached it. `next` is the log cursor from
 before the reload, so `logs?after=<next>` shows everything since. `ready` says
-whether the app logged React Native's `Running "…"` line within `wait` (default
-10 s, at most 30 s). A start line from an overlapping reload can satisfy this
-check. Wait for one reload to finish before sending the next. To check for a
+whether the debugger delivered React Native's `Running "…"` line within
+`wait` (default 10 s, at most 30 s). On Android, the line can appear in
+logcat without reaching the debugger. Check the screen before retrying
+when `ready` is false. A start line from an overlapping reload can satisfy
+this check. Wait for one reload to finish before sending the next. To check for a
 specific screen, read the UI.
 
 Fast Refresh has no route and reports no success. Save the file, then read
