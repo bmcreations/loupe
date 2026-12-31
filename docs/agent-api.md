@@ -533,53 +533,78 @@ The trace record adds `args` (the count), `envKeys`, `relaunch` and
 #### Waiting for a launched app
 
 A launcher can return before the app has drawn anything. `ready` makes loupe
-sample the target until the app is up and has stopped changing, and then
-answer. It is opt-in: without it, a launch and an install answer as they did.
+hold the answer until the launched app is in front and its view tree has
+stopped changing. It is opt-in: without it, a launch or an install answers as
+soon as the launch does.
 
+Launch an app and wait for its sign-in screen:
+
+```sh
+curl -H "Authorization: Bearer $TOKEN" "$URL/api/input?target=$ID" \
+  -d '{"action":"launch","package":"com.example.app","ready":{"expect":"Sign in"}}'
 ```
-POST /api/input?target=sim:<udid>
-{"action":"launch","package":"com.example.app","ready":{"expect":"Sign in"}}
-
-POST /api/install?target=sim:<udid>&launch=1&expect=Sign%20in
-```
-
-On `/api/input`, `ready` is an object. `{}` waits for the signals alone.
-`expect` is text the tree's text, description or value must also hold, 1 to
-256 bytes. `ms` is the deadline, counted from the launcher's return: 10000 by
-default, at most 120000. It works on a launch step of `/api/sequence` too, and
-is a 400 on any other action.
-
-On `/api/install`, `ready=1`, `expect=` and `readyMs=` mean the same, and
-`expect` or `readyMs` implies `ready=1`. They wait for a launch, so without
-`launch=1` they are a 400, as is a `ready` other than `1` or `0`.
-
-Each sample asks whether the launched process is alive, whether its app is in
-front, and for the view tree. The app is ready once samples have passed over
-one unchanging tree for 250 ms, by the deadline. A tree that cannot be read
-fails that sample, not the wait. The wait sends the app no input, opens no
-URL, answers no prompt and never launches again.
-
-A success adds `ready`: beside `launch` on an install, in the answer on
-`/api/input`.
 
 ```
 {"ok":true,"pid":4242,"ready":{"readiness":"text",
   "signals":{"alive":true,"foreground":true,"tree":true,"settled":true,"text":true},
-  "samples":3,"tookMs":912,"foregroundMs":140,"expectMs":412,"settledMs":912}}
+  "samples":6,"tookMs":912,"foregroundMs":140,"settledMs":912,"expectMs":412}}
 ```
 
-`readiness` is `auto`, or `text` when `expect` was sent. The times are
-milliseconds from the launcher's return to the first sample that read the
-signal, or to the settling one. The launch's own `tookMs` does not include the
-wait. A signal the target cannot report is left out, never true. On Android,
-an absent `drawn` comes with `drawnOmitted`: `alreadyRunning`, since a still
-screen draws nothing new, or `noFrameSource`.
+Install a build, launch it and wait, in one request:
 
-A wait that fails answers with its own status, on an install too. The launch
-was sent and stays as it is, so read the screen rather than launching again.
-`launch` holds the launch's own answer: the `launch` object of an install, or
-the 200 body of `/api/input`. An install's other fields are not in it, though
-the app is installed.
+```sh
+curl -H "Authorization: Bearer $TOKEN" --data-binary @app.apk \
+  "$URL/api/install?target=$ID&launch=1&expect=Sign%20in"
+```
+
+The answer is the install's, with `launch` and `ready` beside each other.
+**Check for `ready`, not only the status.** A launch that fails or is refused
+leaves the install's 200, with `launch.ok` false and no `ready`.
+
+##### What the answer tells you
+
+Three different things can be true of a launched app. `ready` reports each one
+apart:
+
+| Evidence | In the answer | What it says | What it does not say |
+|---|---|---|---|
+| Settled | `signals.settled` | The process was alive, its app was in front and one unchanging view tree was read for 250 ms. | What is on the screen. A splash screen that holds still settles. An animation that changes pixels and not the tree can settle too. |
+| Drawn (Android) | `signals.drawn` | A frame of the app's window completed after the launch was sent. | What the frame shows. It may be a blank window or a splash. |
+| Expected content | `signals.text` | Some node's text, description or value held your `expect`, matched case-sensitively as a substring. | That the node is visible: one that is covered or off screen counts. |
+
+Only `expect` tells one screen from another. Send it when you know a string
+the screen you want has and the splash does not. A tree that keeps changing,
+such as one with a running clock in its text, never settles, with or without
+`expect`.
+
+##### Parameters
+
+| `/api/input` `ready` | `/api/install` query | Default | Meaning |
+|---|---|---|---|
+| `{}` | `ready=1` | no wait | Wait for the app. |
+| `ready.expect` | `expect=` | none | Also require this text, 1 to 256 bytes. |
+| `ready.ms` | `readyMs=` | 10000 | Deadline in milliseconds, 1 to 120000, counted from the launcher's return. |
+
+On `/api/install`, `expect` or `readyMs` implies `ready=1`, and all three need
+`launch=1`. A launch step of `/api/sequence` takes the same `ready` object.
+The CLI and MCP names are in [cli.md](cli.md) and [mcp.md](mcp.md).
+
+`readiness` is `auto`, or `text` when `expect` was sent. `foregroundMs`,
+`drawnMs`, `settledMs` and `expectMs` are milliseconds from the launcher's
+return to the first sample that had the signal, or to the settling one.
+`tookMs` covers the wait; `launch.tookMs` does not include it. A signal the
+target cannot report is left out, never `true`.
+
+The wait only reads. It sends no input, opens no URL, answers no prompt and
+never launches again.
+
+##### When the wait fails
+
+A failed wait answers with its own status, on an install too. The launch was
+sent and the app is left as it is. **Read the screen instead of launching
+again:** `GET /api/ui`, or a `wait` action for the node you expect (see
+[Wait](#wait)). After a failed install wait the app is installed, though the
+answer does not carry the install's fields.
 
 ```
 {"error":"the app was not in front within 10000 ms of the launch",
@@ -588,39 +613,75 @@ the app is installed.
  "front":"com.apple.springboard","samples":21,"tookMs":10004}
 ```
 
+`stage: "ready"` with `launched: true` marks this kind of failure. `launch` is
+the launch's own answer.
+
+| Status | `code` | Meaning | What to do |
+|---|---|---|---|
+| 504 | `exited` | The app's process ended during the wait. | Read [crashes](#get-apicrashestargetid) or the log. |
+| 409 | `promptBlocked` | A permission prompt covers the app; `prompt` describes it. | Answer it ([Permission prompts](#permission-prompts)), then read the screen. |
+| 409 | `canceled` | The request was canceled during the wait. | Read the screen. |
+| 504 | `notForeground` | The app was not in front in the last sample. `front` names what was, where the platform says. | Read the screen: a browser, a dialog or the home screen may be there. |
+| 504 | `noTree` | No sample read a tree with a shown node. | Take a screenshot. Raise `ms` if the target reads trees slowly. |
+| 504 | `notDrawn` | An Android app that had to draw completed no frame that could be seen. | Take a screenshot (see [What each target proves](#what-each-target-proves)). |
+| 504 | `expectMissing` | The app held still and its tree never held the text. | Read the tree and check the string and its case. |
+| 504 | `unsettled` | Anything else: the signals did not hold together over one unchanging tree for 250 ms. | Read the screen; raise `ms` if it was still loading. |
+
+These are answered before anything waits:
+
 | Status | `code` | Meaning |
 |---|---|---|
-| 504 | `notForeground` | The app was not in front in the last sample. `front` names what was, where the platform says. |
-| 504 | `noTree` | No sample read a tree with a shown node. |
-| 504 | `unsettled` | The signals did not hold together over one unchanging tree. |
-| 504 | `expectMissing` | The app held still, and its tree never held the text. |
-| 504 | `notDrawn` | An Android app started cold completed no new frame. |
-| 504 | `exited` | The app's process ended during the wait. |
-| 409 | `promptBlocked` | A permission prompt covers the app; `prompt` describes it, and it goes to a person as one that blocks input does. |
-| 501 | `readyUnsupported` | The target cannot say when an app is ready, or it is a peer's and the loupe that owns it is too old to wait. Answered before anything is installed or launched. |
 | 400 | `expectInvalid` | `expect` is empty or over 256 bytes. |
+| 400 | | `ms` or `readyMs` is out of range, `ready` is on an action other than `launch`, the install's `ready` is not `1` or `0`, or it has no `launch=1`. |
+| 501 | `readyUnsupported` | The target cannot wait, or the peer that owns it is too old. Nothing was installed or launched. |
 
-A launch that fails, or that arbitration refuses, answers as it does without
-`ready`, and nothing is waited for. The trace record of the launch carries
-`ready`, or the failure's `code`, `signals`, `front`, `samples` and `tookMs`.
+A launch that fails, or that a hold or a claim refuses, answers as it does
+without `ready`, and nothing is waited for. The trace record of the launch
+carries `ready`, or the failure's `code`, `signals`, `front`, `samples` and
+`tookMs`.
 
-`/api/version` lists `launch-ready` on a server with this wait. An older one
-ignores the parameters and answers without waiting, so a success with no
-`ready` did not wait.
-
-**No target in this build has the adapter the wait needs, so every `ready` is
-answered `readyUnsupported`.** This is what `ready` means on each target once
-it has one:
+##### What each target proves
 
 | Target | Signals | `ready` proves | It does not prove |
 |---|---|---|---|
-| iOS simulator | `alive`, `foreground`, `tree`, `settled` | The launched bundle is frontmost and its tree stopped changing. | That a frame was drawn, or which screen. A splash with a still tree passes. |
-| Android emulator or device | the same, and `drawn` where it can be read | The launched package is top-resumed and its tree stopped changing. With `drawn` true, a frame of its window completed after the launch was sent. | Which screen. With `drawn` absent, that any frame followed the launch. |
-| iPhone over USB | the same as a simulator, only if the app in front can be read | The launched bundle is frontmost and its tree stopped changing. | That a frame was drawn, or which screen. |
-| iPhone over Wi-Fi | none | Nothing: refused with `readyUnsupported`. | |
+| Android emulator or device | `alive`, `foreground`, `tree`, `settled`, and `drawn` where it applies | The launched package is top-resumed and its tree held still. With `drawn` true, a frame of its window completed after the launch was sent. | Which screen, unless you sent `expect`. With `drawn` absent, that any frame followed the launch. |
+| iOS simulator | `alive`, `foreground`, `tree`, `settled` | The launched bundle is frontmost and its tree held still. | That a frame was drawn, or which screen, unless you sent `expect`. |
+| iPhone over USB | `alive`, `foreground`, `tree`, `settled` | The launched app is running and frontmost, and its tree held still. | That a frame was drawn, which screen unless you sent `expect`, or that it is the same process the launch started. A system permission prompt is not detected. |
+| iPhone over Wi-Fi | none | Nothing: `readyUnsupported`. | |
+| Any other target, such as an apksim or `glos:` row | none | Nothing: `readyUnsupported`. | |
 
-`foreground` is required wherever `ready` is answered. A tree read returns
-whatever app is in front, so without it another app's still screen would pass.
+`foreground` is required on every target that answers `ready`. A tree read
+returns whatever app is in front, so without it another app's still screen
+would pass.
+
+On Android, a cold start or a launch that reports `relaunched` requires
+`drawn`. An app that was already running may have nothing new to draw, so the
+wait succeeds without it and says why in `drawnOmitted`: `alreadyRunning`.
+`noFrameSource` means the device has no way to report frames; a failed read of
+the frames does not drop the requirement. Loupe reads frames from Android's
+own view renderer, so an app that draws outside it (a `SurfaceView` or a
+`NativeActivity`, as games and some frameworks use) may draw and still answer
+`notDrawn`.
+
+On a phone, each sample is slow enough to matter: one tree read and process
+list took 1.2 to 2.3 s on the one iPhone measured. A success needs at least
+two samples, so keep the default deadline or a longer one.
+
+##### Older servers and peers
+
+`/api/version` lists `launch-ready` on a server that knows `ready`. It does
+not say that a given target can wait.
+
+- An older server ignores the parameters and answers without waiting. Over
+  HTTP, check `launch-ready` first, or treat a success with no `ready` as not
+  waited for.
+- The CLI and MCP tools check for `launch-ready` before sending a launch that
+  asks for a wait, and fail if the answer comes back without a valid `ready`.
+  In the second case the launch has been sent.
+- A peer's target is waited on by the loupe that owns it, and its answer comes
+  back as it gave it. An owner without `launch-ready` is refused with 501
+  before anything is uploaded or launched. An owner that answers a launch
+  without `ready` anyway is a 502.
 
 #### Open a URL
 

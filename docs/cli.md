@@ -125,12 +125,41 @@ zips it before the upload, or an `.ipa`:
 loupe install "sim:<udid>" build/Demo.app -launch
 ```
 
-`-ready` on `launch`, or on `install -launch`, waits until the app is usable,
-`-expect "Sign in"` also waits for that text, and `-ready_ms 20000` sets the
-deadline ([Waiting for a launched app](agent-api.md#waiting-for-a-launched-app)).
-A wait that fails prints the error with its `code`, exits non-zero and leaves
-the app running. No target has the adapter yet, so today any of these flags is
-answered `readyUnsupported`, with nothing installed or launched.
+Add `--expect` to `launch`, or to `install --launch`, to wait until the app is
+in front, its tree has stopped changing and the tree holds your text:
+
+```sh
+loupe launch "$ID" com.example.app --expect "Sign in"
+loupe install "$ID" app.apk --launch --expect "Sign in"
+```
+
+| Flag | Effect | Default |
+|---|---|---|
+| `--ready` | Wait for the app. | no wait |
+| `--expect TEXT` | Also require the text, 1 to 256 bytes, case-sensitive. Implies `--ready`. | none |
+| `--ready_ms N` | Deadline in milliseconds, at most 120000. Implies `--ready`. | 10000 |
+
+On `install`, all three need `--launch`. An empty `--expect` and `--ready_ms 0`
+count as not set. A success prints the answer with `ready` in it and exits 0:
+
+```
+{"ok":true,"pid":4242,"ready":{"readiness":"text","signals":{"alive":true,"foreground":true,"tree":true,"settled":true,"text":true},"samples":6,"tookMs":255,"foregroundMs":0,"settledMs":255,"expectMs":0}}
+```
+
+A wait that fails prints the status and `code` and exits 1. The app stays
+launched, so read the screen (`loupe ui "$ID"`) rather than launching again:
+
+```
+504: the app held still, but its tree never held the expected text (code expectMissing)
+the app was launched and left as it is
+```
+
+`readyUnsupported` means nothing was installed or launched. `loupe` also checks
+that the server lists `launch-ready` before it sends the launch, and fails when
+the answer lacks a valid `ready`; in the second case the launch has been sent.
+A `sequence` launch step takes `"ready":{"expect":"Sign in","ms":20000}`. What
+each target can tell, and every code, is in
+[Waiting for a launched app](agent-api.md#waiting-for-a-launched-app).
 
 A flag whose field is a node match, `--expect` on `tap` and `--find` on
 `scroll`, takes it as JSON, inline, `-` for stdin or `@path`:

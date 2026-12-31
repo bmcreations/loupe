@@ -170,20 +170,29 @@ A cabled iPhone reads its tree another way and was not checked.
 
 `ready` on a launch or an install
 ([agent-api.md](agent-api.md#waiting-for-a-launched-app)) waits until the app
-is up and its tree has stopped changing. Neither a simulator nor an iPhone has
-the adapter for it yet, so both answer `readyUnsupported`, before anything is
-installed or launched. With one, this is what `ready` means:
+is frontmost and its tree has stopped changing:
+
+```sh
+loupe launch "sim:<udid>" com.example.app --expect "Sign in"
+loupe install "ios:<udid>" build/Demo.app --launch --expect "Sign in"
+```
 
 | Target | `ready` proves | It does not prove |
 |---|---|---|
-| Simulator | The launched bundle is frontmost and its tree stopped changing. | That a frame was drawn, or which screen. A splash with a still tree passes. |
-| iPhone over USB, only if the app in front can be read | The launched bundle is frontmost and its tree stopped changing. | That a frame was drawn, or which screen. |
-| iPhone over Wi-Fi | Nothing: refused with `readyUnsupported`. | |
+| Simulator | The launched bundle is frontmost and its tree held still. | That a frame was drawn, or which screen. A splash with a still tree passes. |
+| iPhone over USB | The launched app is running and frontmost, and its tree held still. | That a frame was drawn, which screen, or that it is the same process the launch started. A system permission prompt is not detected. |
+| iPhone over Wi-Fi | Nothing: refused with `readyUnsupported`, before anything is installed or launched. | |
 
-A tree read returns whatever app is in front, so an iPhone whose frontmost app
-cannot be read is refused rather than answered from another app's screen. The
-failure codes are `notForeground`, `noTree`, `unsettled`, `expectMissing`,
-`exited` and `promptBlocked`.
+Neither reports `drawn`. Send `expect` to wait for a particular screen. An
+iPhone whose frontmost app cannot be read is never answered from the tree
+alone, since a tree read returns whatever app is in front.
+
+Reading a phone takes longer than reading a simulator: one tree read and
+process list took 1.2 to 2.3 s on the one iPhone measured, and a success needs
+at least two samples. Keep the default 10000 ms deadline or raise it.
+
+The failure codes are `exited`, `canceled`, `notForeground`, `noTree`,
+`expectMissing` and `unsettled`, and on a simulator `promptBlocked`.
 
 ### Boot with fewer background daemons
 
