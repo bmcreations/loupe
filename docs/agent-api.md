@@ -109,7 +109,7 @@ has no scroll state.
 |---|---|
 | `interactive=1` | Prunes layout containers. |
 | `compose=1` | Names nodes after the composables that drew them. |
-| `react=1` | Names nodes after the React Native components that rendered them. Takes `page=` and `metro=` too. |
+| `react=1` | Names nodes after the React Native components that rendered them. Takes `page=`, `pageIdentity=` and `metro=` too. |
 
 An Android dump takes about 250ms. It comes from loupe's own reader
 (`internal/a11ydump`), which writes `uiautomator dump`'s XML from the same
@@ -139,13 +139,19 @@ not the JSX that uses it.
 
 ```sh
 curl -H "Authorization: Bearer $TOKEN" "$URL/api/ui?target=sim:$UDID&react=1"
-curl -H "Authorization: Bearer $TOKEN" "$URL/api/ui?target=avd:Pixel_10&react=1&page=$PAGE_ID"
+curl -H "Authorization: Bearer $TOKEN" "$URL/api/ui?target=avd:Pixel_10&react=1&page=$PAGE_ID&pageIdentity=$PAGE_IDENTITY"
 ```
 
 An iOS simulator is matched to its app by name. Any other device needs `page=`,
-the `id` of one of its apps in `GET /api/ext/metro/pages`. Nothing checks that
-the page belongs to that device, and a reload can change the id. `metro=` is the
-port Metro listens on when it isn't 8081.
+the `id` of one of its apps in `GET /api/ext/metro/pages`. Check the app and
+device before choosing. Two Android devices can have the same name. Pass
+`metro=` to both requests if Metro listens on a port other than 8081.
+
+Metro can reuse an id for another app. To keep reading the app you chose,
+send the same entry's `identity` as `pageIdentity=` on every read. If the
+page disappears, changes or has no identity, Loupe returns the plain tree
+with a `reactError`. Choose again from a fresh list. Omitting `pageIdentity`
+keeps the original lookup by id and can attach to whichever app has it now.
 
 - **Reading attaches a debugger to the app**, so ask for it when you need it
   rather than on every read. An app that allows one debugger at a time answers
@@ -159,9 +165,9 @@ port Metro listens on when it isn't 8081.
   full tree to find a container such as a card.
 
 As with Compose, a failure returns the plain tree, with `reactError` saying why
-(`the metro extension is not registered`). A malformed `page` or `metro` is a
-400. Share links can't read React sources, and for a device that another loupe
-server owns, ask that server.
+(`the metro extension is not registered`). A malformed `page`, `pageIdentity` or
+`metro` is a 400. Share links can't read React sources. For a device that
+another loupe server owns, ask that server.
 
 When a system permission prompt covers the app, the response adds `prompt`,
 whatever the parameters:

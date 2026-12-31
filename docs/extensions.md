@@ -656,7 +656,7 @@ Pass `project=` with the app's absolute path to get the same check.
 | Request | What it does |
 |---|---|
 | `GET status` | Dev server kind and project name, listed pages, open sessions |
-| `GET pages` | Listed pages, each with `id`, `deviceName`, `appId`, `multiDebugger` |
+| `GET pages` | Listed pages, with `id`, `deviceName`, `appId`, `multiDebugger` and, when available, `identity` |
 | `GET logs` | Log entries; opens a session if the page has none |
 | `POST attach` | Opens a session, or reopens a `displaced` or `lost` one |
 | `POST reload` | Reloads the app's JavaScript |
@@ -734,9 +734,15 @@ Loupe leaves the node unnamed. See [the UI API](agent-api.md) for
 `react=1`, page selection and error handling.
 
 To match a whole screen, pass its `width` from `/api/ui` in device pixels.
+For repeated reads, take `id` and `identity` from the same entry in `pages`.
+Pass them as `page` and `pageIdentity`. The extension checks the project root,
+page id, app id, device name and logical device id before opening a debugger.
+The opaque identity keeps the root and logical device id out of the response.
+Inspect skips pages without an identity for explicit selection. This happens
+with older extensions or when Metro omits any of those fields.
 
 ```sh
-loupe ext call metro 'sources?target=avd:Pixel_10&page=PAGE_ID&width=1080'
+loupe ext call metro 'sources?target=avd:Pixel_10&page=PAGE_ID&pageIdentity=IDENTITY&width=1080'
 ```
 
 Each entry in `nodes` has `component`, `source` and `bounds` (left, top,
@@ -885,6 +891,7 @@ Errors are JSON with `error` and `message`, and `ambiguousPage` adds
 | 404 `noRouter` | The project has no `expo-router` dependency or router directory, or the server names no project |
 | 409 `wrongProject` | Run from the app's directory, fix `project=`, or pick its `metro=` port |
 | 409 `ambiguousPage` | Pass `page=` from `candidates`; with no page listed, open the app |
+| 409 `pageChanged` | Choose the app again from `pages` and send its new `id` and `identity` |
 | 409 `exclusiveDebugger` | `attach?exclusive=1`, or use a build that allows more than one debugger. After `displaced`, `POST attach` |
 | 409 `handsOff`, `claimedBy`, `interrupted`, `humanHeld` | Loupe refused the reload or attach; see [Claims](#claims-approval-and-release) |
 | 502 `notMetro` | Another program holds the port; pass the right `metro=` |

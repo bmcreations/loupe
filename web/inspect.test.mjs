@@ -794,7 +794,7 @@ test('a node a React component rendered is named after it, with its source', () 
 
 // reactSheet mounts the sheet on a target the test can change, with Metro
 // answering pages and /api/ui answering ui(url).
-function reactSheet(target, { pages = [{ id: 'p-1', deviceName: 'iPhone 17', appId: 'com.example' }], pagesStatus = 200, ui = () => ({}) } = {}) {
+function reactSheet(target, { pages = [{ id: 'p-1', identity: 'first', deviceName: 'iPhone 17', appId: 'com.example' }], pagesStatus = 200, ui = () => ({}) } = {}) {
   installFakeDom();
   const urls = [];
   const opened = [];
@@ -841,7 +841,7 @@ test('a simulator asks for React sources once the toggle is on, and the source o
 });
 
 test('any other device asks for nothing until its app is picked', async () => {
-  const t = reactSheet('emulator-5554', { pages: [{ id: 'p&1', deviceName: 'Pixel 9', appId: 'com.example' }, { id: 'p-2', deviceName: 'Pixel 9', appId: 'com.example' }] });
+  const t = reactSheet('emulator-5554', { pages: [{ id: 'p&1', identity: 'chosen', deviceName: 'Pixel 9', appId: 'com.example' }, { id: 'p-2', identity: 'second', deviceName: 'Pixel 9', appId: 'com.example' }] });
   t.m.run();
   await tick(3);
   t.btn.dispatch('click');
@@ -854,7 +854,74 @@ test('any other device asks for nothing until its app is picked', async () => {
   t.pick.value = 'p&1';
   t.pick.dispatch('change');
   await tick(3);
-  assert.deepEqual(t.asked(), ['/api/ui?target=emulator-5554&react=1&page=p%261']);
+  assert.deepEqual(t.asked(), ['/api/ui?target=emulator-5554&react=1&page=p%261&pageIdentity=chosen']);
+});
+
+test('a reused page turns React off even if the next list looks unchanged, with no simulator fallback', async () => {
+  let changed = false;
+  const t = reactSheet('sim:A', { ui: () => changed ? { reactError: 'metro: pageChanged: choose again' } : {} });
+  t.m.run();
+  await tick(3);
+  t.btn.dispatch('click');
+  await tick(6);
+  t.pick.value = 'p-1';
+  t.pick.dispatch('change');
+  await tick(3);
+  changed = true;
+  const refresh = t.sheet.querySelector('.inspectHeaderBtn');
+  refresh.dispatch('click');
+  await tick(6);
+  assert.equal(t.asked().at(-1), '/api/ui?target=sim%3AA&react=1&page=p-1&pageIdentity=first');
+  assert.equal(t.btn.getAttribute('aria-pressed'), 'false');
+  assert.equal(t.pick.hidden, true);
+  assert.match(t.note.textContent, /choose an app/);
+  changed = false;
+  t.state.pages = [{ ...t.state.pages[0], identity: 'replacement' }];
+  refresh.dispatch('click');
+  await tick(3);
+  t.btn.dispatch('click');
+  await tick(6);
+  refresh.dispatch('click');
+  await tick(3);
+  assert.equal(t.asked().length, 3, 'must choose the app again, even on a simulator');
+  t.pick.value = 'p-1';
+  t.pick.dispatch('change');
+  await tick(3);
+  assert.equal(t.asked().at(-1), '/api/ui?target=sim%3AA&react=1&page=p-1&pageIdentity=replacement');
+});
+
+test('relisting after a source error cannot replace the selected identity', async () => {
+  const t = reactSheet('emulator-5554', { ui: (url) => url.includes('react=1') ? { reactError: 'no views' } : {} });
+  t.m.run();
+  await tick(3);
+  t.btn.dispatch('click');
+  await tick(6);
+  t.state.pages = [{ ...t.state.pages[0], identity: 'other' }];
+  t.pick.value = 'p-1';
+  t.pick.dispatch('change');
+  await tick(6);
+  assert.equal(t.btn.getAttribute('aria-pressed'), 'false');
+  t.sheet.querySelector('.inspectHeaderBtn').dispatch('click');
+  await tick(3);
+  assert.equal(t.asked().length, 1);
+});
+
+test('an older extension allows simulator name matching but no explicit selection', async () => {
+  for (const target of ['emulator-5554', 'sim:A']) {
+    const t = reactSheet(target, { pages: [{ id: 'old' }] });
+    t.m.run();
+    await tick(3);
+    t.btn.dispatch('click');
+    await tick(6);
+    if (target === 'sim:A') {
+      assert.deepEqual(t.asked(), ['/api/ui?target=sim%3AA&react=1']);
+      assert.equal(t.pick.hidden, true);
+    } else {
+      assert.equal(t.btn.getAttribute('aria-pressed'), 'false');
+      assert.match(t.note.textContent, /identity/);
+      assert.deepEqual(t.asked(), []);
+    }
+  }
 });
 
 test('closing Inspect forgets React consent even when the original target returns', async () => {

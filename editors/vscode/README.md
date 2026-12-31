@@ -108,7 +108,10 @@ finish, then refresh.
 
 Refreshing with **React sources** on can attach a debugger to the app.
 Closing **Inspect**, switching devices or losing the selected page turns
-the option off. Turn it on again to choose an app.
+the option off. If Metro reuses the page id for another app, turn **React
+sources** back on and choose the app again, even on a simulator. Choosing
+an app requires a Metro extension that reports page identities. Older
+versions still support **Match by simulator name**.
 
 ### Likely source
 

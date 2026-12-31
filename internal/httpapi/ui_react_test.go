@@ -35,6 +35,7 @@ type metroStub struct {
 	reqs   []*http.Request
 	status int
 	body   string
+	pages  string
 }
 
 func newMetroStub(t *testing.T, body string) *metroStub {
@@ -42,6 +43,10 @@ func newMetroStub(t *testing.T, body string) *metroStub {
 	m := &metroStub{status: http.StatusOK, body: body}
 	m.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		m.reqs = append(m.reqs, r)
+		if r.URL.Path == "/base/pages" {
+			fmt.Fprint(w, m.pages)
+			return
+		}
 		w.WriteHeader(m.status)
 		fmt.Fprint(w, m.body)
 	}))
@@ -148,7 +153,11 @@ func TestUIReactRefusesBeforeAskingTheExtension(t *testing.T) {
 		t.Error("a screen with no width was sent on")
 	}
 	s := reactServer(t, reactSim, tipCardUI(), ext.URL)
-	for _, q := range []string{"&metro=80", "&metro=x", "&metro=70000", "&page=a%0Ab", "&page=" + strings.Repeat("p", maxReactName+1)} {
+	for _, q := range []string{
+		"&metro=80", "&metro=x", "&metro=70000", "&page=a%0Ab", "&page=" + strings.Repeat("p", maxReactName+1),
+		"&pageIdentity=abc", "&page=p&pageIdentity=", "&page=p&pageIdentity=a%0Ab",
+		"&page=p&pageIdentity=a&pageIdentity=b", "&page=p&pageIdentity=" + strings.Repeat("x", maxReactName+1),
+	} {
 		if rec := extDo(s, http.MethodGet, "/api/ui?target="+reactSim+"&react=1"+q, ""); rec.Code != http.StatusBadRequest {
 			t.Errorf("%.20s: status %d, want 400", q, rec.Code)
 		}
@@ -171,6 +180,40 @@ func TestUIReactPassesPageAndMetro(t *testing.T) {
 	}
 	if q := ext.reqs[0].URL.Query(); q.Get("page") != "a&b-1" || q.Get("metro") != "8088" {
 		t.Errorf("query = %s", ext.reqs[0].URL.RawQuery)
+	}
+}
+
+func TestUIReactBindsSelectedPage(t *testing.T) {
+	const query = "&react=1&page=a%26b&metro=8088&pageIdentity=chosen"
+	for _, listing := range []string{
+		`{"pages":[{"id":"a&b","identity":"other"}]}`,
+		`{"pages":[{"id":"other","identity":"chosen"}]}`,
+		`{"pages":[{"id":"a&b"}]}`, // older extension would ignore pageIdentity
+		`{"pages":[]}`,
+	} {
+		ext := newMetroStub(t, sourcesOf(tipCardNode))
+		ext.pages = listing
+		resp, raw := reactUI(t, reactServer(t, reactSim, tipCardUI(), ext.URL+"/base"), reactSim, query)
+		if !strings.Contains(resp.ReactError, "pageChanged") || strings.Contains(raw, `"component"`) ||
+			len(ext.reqs) != 1 || ext.reqs[0].URL.Path != "/base/pages" {
+			t.Errorf("%s: %s, requests %v", listing, raw, ext.reqs)
+		}
+	}
+	ext := newMetroStub(t, sourcesOf(tipCardNode))
+	ext.pages = `{"pages":[{"id":"a&b","identity":"chosen"}]}`
+	s := reactServer(t, reactSim, tipCardUI(), ext.URL+"/base")
+	resp, _ := reactUI(t, s, reactSim, query)
+	if resp.ReactError != "" || len(ext.reqs) != 2 {
+		t.Fatalf("reactError = %q, requests %v", resp.ReactError, ext.reqs)
+	}
+	for _, r := range ext.reqs {
+		if r.URL.Query().Get("metro") != "8088" || r.Header.Get(proxySecretHeader) != metroSecret {
+			t.Errorf("missing port or secret on %s", r.URL.Path)
+		}
+	}
+	req := ext.reqs[1]
+	if q := req.URL.Query(); req.URL.Path != "/base/sources" || q.Get("page") != "a&b" || q.Get("pageIdentity") != "chosen" {
+		t.Errorf("sources request = %s", req.URL)
 	}
 }
 

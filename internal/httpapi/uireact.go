@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -35,20 +36,23 @@ const (
 )
 
 // reactQuery is what /api/ui?react=1 passes on to the extension: the page
-// to read, and the port Metro listens on. Either may be empty.
+// to read, its optional identity and the port Metro listens on.
 type reactQuery struct {
-	page, metro string
+	page, pageIdentity, metro string
 }
 
-// parseReactQuery reads react=1's page and metro parameters. on is false
-// without react=1, and then neither is looked at.
+// parseReactQuery only reads the Metro parameters for react=1.
 func parseReactQuery(q url.Values) (rq reactQuery, on bool, err error) {
 	if q.Get("react") != "1" {
 		return reactQuery{}, false, nil
 	}
-	rq = reactQuery{page: q.Get("page"), metro: q.Get("metro")}
+	rq = reactQuery{page: q.Get("page"), pageIdentity: q.Get("pageIdentity"), metro: q.Get("metro")}
 	if len(rq.page) > maxReactName || strings.ContainsFunc(rq.page, isControl) {
 		return reactQuery{}, false, errors.New("page is not a Metro page id")
+	}
+	if q.Has("pageIdentity") && (rq.page == "" || len(q["pageIdentity"]) != 1 || rq.pageIdentity == "" ||
+		len(rq.pageIdentity) > maxReactName || strings.ContainsFunc(rq.pageIdentity, isControl)) {
+		return reactQuery{}, false, errors.New("pass page= and its pageIdentity from the Metro page list")
 	}
 	if rq.metro != "" {
 		if port, err := strconv.Atoi(rq.metro); err != nil || port < 1024 || port > 65535 {
@@ -116,15 +120,50 @@ func (s *Server) reactNames(ctx context.Context, r *http.Request, t target.Targe
 func fetchReactSources(ctx context.Context, e *registeredExtension, id string, width int, rq reactQuery) ([]reactSource, error) {
 	ctx, cancel := context.WithTimeout(ctx, reactTimeout)
 	defer cancel()
-	q := url.Values{"target": {id}, "width": {strconv.Itoa(width)}}
-	if rq.page != "" {
-		q.Set("page", rq.page)
-	}
+	q := url.Values{}
 	if rq.metro != "" {
 		q.Set("metro", rq.metro)
 	}
+	if rq.pageIdentity != "" {
+		// An older extension would ignore pageIdentity on /sources. Check
+		// this registration supports it, even if it changed since the pick.
+		b, err := metroGet(ctx, e, "/pages", q)
+		if err != nil {
+			return nil, err
+		}
+		type page struct{ ID, Identity string }
+		var list struct {
+			Pages []page
+		}
+		if json.Unmarshal(b, &list) != nil || !slices.ContainsFunc(list.Pages, func(p page) bool {
+			return p.ID == rq.page && p.Identity == rq.pageIdentity
+		}) {
+			return nil, errors.New("metro: pageChanged: choose the app again")
+		}
+		// Metrobridge checks again against the page it will actually use.
+		q.Set("pageIdentity", rq.pageIdentity)
+	}
+	q.Set("target", id)
+	q.Set("width", strconv.Itoa(width))
+	if rq.page != "" {
+		q.Set("page", rq.page)
+	}
+	b, err := metroGet(ctx, e, "/sources", q)
+	if err != nil {
+		return nil, err
+	}
+	var body struct {
+		Nodes *[]reactSource `json:"nodes"`
+	}
+	if json.Unmarshal(b, &body) != nil || body.Nodes == nil {
+		return nil, errors.New("the metro extension's answer is not a list of nodes")
+	}
+	return *body.Nodes, nil
+}
+
+func metroGet(ctx context.Context, e *registeredExtension, path string, q url.Values) ([]byte, error) {
 	u := *e.target
-	u.Path = strings.TrimSuffix(u.Path, "/") + "/sources"
+	u.Path = strings.TrimSuffix(u.Path, "/") + path
 	u.RawPath = ""
 	u.RawQuery = q.Encode()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
@@ -149,13 +188,7 @@ func fetchReactSources(ctx context.Context, e *registeredExtension, id string, w
 	if len(b) > maxSourcesBody {
 		return nil, errors.New("the metro extension's answer is too large")
 	}
-	var body struct {
-		Nodes *[]reactSource `json:"nodes"`
-	}
-	if json.Unmarshal(b, &body) != nil || body.Nodes == nil {
-		return nil, errors.New("the metro extension's answer is not a list of nodes")
-	}
-	return *body.Nodes, nil
+	return b, nil
 }
 
 func noReactAnswer(ctx context.Context) error {

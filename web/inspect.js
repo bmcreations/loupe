@@ -462,8 +462,9 @@ export function mount(layer, deps) {
   // The React sources toggle: {target, page} while it is on, null while off.
   // Reading them attaches a debugger to the app, so unlike Compose names it
   // is never remembered, and it holds for the one target it was turned on
-  // for. page is '' until one is picked.
+  // for. Keep the original page and identity together across refreshes.
   let reactFor = null;
+  let reactNeedsPick = false;
   let reactPages = [];
   let reactPagesError = '';
 
@@ -568,7 +569,14 @@ export function mount(layer, deps) {
     reactBtn.addEventListener('click', toggleReact);
     reactPage.addEventListener('change', () => {
       if (!reactOn()) return;
-      reactFor.page = reactPage.value;
+      const page = reactPages.find((p) => p.id === reactPage.value);
+      if (reactPage.value && !page) {
+        loseReactPage();
+        return;
+      }
+      // A pending list for the previous selection must not change this one.
+      reactFor = { target: reactFor.target, page };
+      if (page) reactNeedsPick = false;
       if (on) refresh();
     });
     doneBtn.addEventListener('click', () => { if (on) setOn(false); });
@@ -955,7 +963,11 @@ export function mount(layer, deps) {
   async function fetchTree() {
     const fetchImpl = deps.fetchImpl || (typeof fetch !== 'undefined' ? fetch : null);
     const compose = composeOn ? '&compose=1' : '';
-    const react = reactAsks() ? `&react=1${reactFor.page ? `&page=${encodeURIComponent(reactFor.page)}` : ''}` : '';
+    let react = reactAsks() ? '&react=1' : '';
+    if (react && reactFor.page) {
+      const { id, identity } = reactFor.page;
+      react += `&page=${encodeURIComponent(id)}&pageIdentity=${encodeURIComponent(identity)}`;
+    }
     const res = await fetchImpl(`/api/ui?target=${encodeURIComponent(deps.targetId() || '')}${compose}${react}`);
     if (!res.ok) throw new Error(await errorMessage(res));
     return res.json();
@@ -967,14 +979,21 @@ export function mount(layer, deps) {
     return !!reactFor;
   }
 
-  // Only a simulator's page can be found by the device's name. Everywhere
-  // else nothing is asked until a page is picked.
-  const byName = () => /^sim:/.test(deps.targetId() || '');
+  function loseReactPage() {
+    reactFor = null;
+    reactPages = [];
+    reactNeedsPick = true;
+    reactPagesError = 'The selected app disconnected or changed. Turn React sources on again to choose an app.';
+    renderReact();
+  }
+
+  // After an explicit selection is lost, even a simulator needs a new pick.
+  const byName = () => !reactNeedsPick && /^sim:/.test(deps.targetId() || '');
   const reactAsks = () => reactOn() && (!!reactFor.page || byName());
 
   async function toggleReact() {
     const turnOn = !reactOn();
-    reactFor = turnOn ? { target: deps.targetId(), page: '' } : null;
+    reactFor = turnOn ? { target: deps.targetId(), page: null } : null;
     reactPages = [];
     reactPagesError = '';
     renderReact();
@@ -1003,14 +1022,18 @@ export function mount(layer, deps) {
       error = err && err.message ? err.message : String(err);
     }
     if (!reactOn() || reactFor !== mine) return false;
-    reactPages = pages;
-    reactPagesError = error;
-    if (!pages.length) reactFor = null;
-    else if (mine.page && !pages.some((p) => p.id === mine.page)) {
-      reactFor = null;
-      reactPages = [];
-      reactPagesError = 'The selected app disconnected. Turn React sources on again to choose an app.';
+    // Older extensions ignore pageIdentity. Only name matching is safe
+    // without it, and never as a fallback for a lost explicit selection.
+    reactPages = pages.filter((p) => typeof p.identity === 'string' && p.identity);
+    if (mine.page && !reactPages.some((p) => p.id === mine.page.id && p.identity === mine.page.identity)) {
+      loseReactPage();
+      return false;
     }
+    if (pages.length && !reactPages.length && !byName()) {
+      error = 'Metro did not provide a page identity. Check the Metro extension version and the app and device details.';
+    }
+    reactPagesError = error;
+    if (error) reactFor = null;
     renderReact();
     return !!reactFor;
   }
@@ -1034,7 +1057,7 @@ export function mount(layer, deps) {
         const twin = labels.indexOf(labels[i]) !== labels.lastIndexOf(labels[i]);
         option(p.id, twin ? `${labels[i]} (${p.id})` : labels[i]);
       });
-      ui.reactPage.value = reactFor.page;
+      ui.reactPage.value = reactFor.page ? reactFor.page.id : '';
     }
     const error = reactPagesError || (isOn && tree && tree.reactError) || '';
     ui.reactError.textContent = error;
@@ -1056,6 +1079,11 @@ export function mount(layer, deps) {
       const t = await fetchTree();
       if (myGen !== gen) return; // superseded by off()/run()/a rotation
       if (deps.targetId && deps.targetId() !== myTarget) return; // superseded by a target switch
+      // A later listing can already show the original app again. The
+      // refusal itself ends consent, even if this tree is stale.
+      if (reactOn() && reactFor.page && /^metro: (pageChanged|ambiguousPage)\b/.test(t.reactError)) {
+        loseReactPage();
+      }
       if (treeIsStale(t, streamW, streamH)) {
         // The device rotated between this request going out and its
         // response landing. Discard rather than store: nothing downstream
@@ -1179,6 +1207,7 @@ export function mount(layer, deps) {
       view = { ...DEFAULT_ORBIT };
       spacing = SPACING_DEFAULT;
       reactFor = null;
+      reactNeedsPick = false;
       reactPages = [];
       reactPagesError = '';
       if (ui) {
