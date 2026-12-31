@@ -259,6 +259,36 @@ await test('a frame still queued when the pane switches target is never acked', 
   assert.deepEqual(call.conn.acks, []);
 });
 
+await test("hasPicture is false from a switch until the new target's first frame is drawn", async () => {
+  const h = harness();
+  const seen = [];
+  const pane = h.make('p1', 'sim:A', { hooks: { onPicture: (p) => seen.push([p.targetId, p.hasPicture]) } });
+  const a = await live(h, pane);
+  assert.equal(pane.hasPicture, false, 'an init alone is a blank canvas');
+  a.opts.onFrame(frame(true, 1000));
+  decoded(h, 1000);
+  assert.equal(pane.hasPicture, false, 'decoded is not drawn');
+  h.setNow(100);
+  present(h); present(h);
+  assert.equal(pane.hasPicture, true);
+
+  const old = h.decoders.at(-1).d;
+  pane.switchTarget('sim:B');
+  assert.equal(pane.hasPicture, false, "A's pixels are not B's picture");
+  await h.runTimers();
+  await tick();
+  const b = h.calls.at(-1);
+  b.opts.onControl(control(MSG_INIT, { ...INIT, track: 'remote' }));
+  const late = { timestamp: 2000, closed: false, close() { this.closed = true; } };
+  old.init.output(late);
+  assert.equal(late.closed, true);
+  assert.equal(pane.hasPicture, false, "A's late frame is dropped");
+  b.opts.onFrame(frame(true, 3000));
+  decoded(h, 3000);
+  assert.equal(pane.hasPicture, true);
+  assert.deepEqual(seen, [['sim:A', true], ['sim:B', false], ['sim:B', true]]);
+});
+
 await test("stats() carries the server's queue numbers only once they arrive", async () => {
   const h = harness();
   const pane = h.make('p1', 'emulator-5554');

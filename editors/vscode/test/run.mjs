@@ -285,24 +285,44 @@ test('auto probes TLS first, allows loopback HTTP and refuses certificate failur
   assert.equal(requests[0].headers, undefined);
 });
 
-test('webview script checks source, origin and hello nonce before forwarding typed messages', async t => {
-  network(t);
-  const follow = bridge.hostToView.find(c => c.want?.mode?.startsWith('session:')).want;
-  const { resolve, view } = await editor(t, { settings: { follow: follow.mode } });
-  await resolve();
-  const { html } = view.webview;
+function runWebview(html) {
   const sent = [], forwarded = [], events = {};
   const listen = (name, fn) => { events[name] = fn; };
+  const colors = {};
+  const picker = {
+    replaceChildren(...options) { this.options = options; },
+    get value() { return this.options[this.selectedIndex].value; },
+    select(index) { this.selectedIndex = index; this.onchange(); },
+  };
   const frame = {
     contentWindow: { postMessage: (...args) => sent.push(args) },
     src: html.match(/<iframe .*?src="([^"]+)"/)[1].replaceAll('&amp;', '&'), addEventListener: listen,
   };
   vm.runInNewContext(html.match(/<script nonce="[^"]+">([\s\S]+)<\/script>/)[1], {
     acquireVsCodeApi: () => ({ postMessage: msg => forwarded.push(msg) }),
-    document: { querySelector: () => frame }, window: { addEventListener: listen },
+    document: { body: {}, documentElement: {}, querySelector: key => key === 'iframe' ? frame : picker },
+    window: { addEventListener: listen },
+    Option: class { constructor(text, value) { Object.assign(this, { text, value }); } },
+    getComputedStyle: () => ({ getPropertyValue: key => colors[key] || '' }),
+    MutationObserver: class {
+      constructor(fn) { this.fn = fn; }
+      observe() { events.theme = this.fn; }
+      disconnect() { delete events.theme; }
+    },
     URL, setInterval: noop, setTimeout: noop,
   });
   events.load();
+  const receive = (data, overrides) => events.message({ origin: server, source: frame.contentWindow, data, ...overrides });
+  return { sent, forwarded, events, frame, receive, picker, colors };
+}
+
+test('webview script checks source, origin and hello nonce before forwarding typed messages', async t => {
+  network(t);
+  const follow = bridge.hostToView.find(c => c.want?.mode?.startsWith('session:')).want;
+  const { resolve, view } = await editor(t, { settings: { follow: follow.mode } });
+  await resolve();
+  const { html } = view.webview;
+  const { sent, forwarded, events, frame } = runWebview(html);
   const hello = { type: 'loupe.hello', v: 1, nonce: nonce(html) };
   assert.deepEqual(structuredClone(sent), [[hello, server]]);
   const event = { origin: server, source: frame.contentWindow, data: { ...ready, nonce: hello.nonce } };
@@ -314,9 +334,121 @@ test('webview script checks source, origin and hello nonce before forwarding typ
   assert.deepEqual(forwarded, []);
   events.message(event);
   events.message(event);
-  assert.deepEqual(structuredClone(sent), [[hello, server], [follow, server]]);
+  assert.deepEqual(structuredClone(sent), [[hello, server], [{ ...follow, v: 1, nonce: hello.nonce }, server]]);
   events.message({ ...event, data: { ...source, token, code } });
   assert.deepEqual(structuredClone(forwarded), [event.data, source]);
+});
+
+test('the webview follows, pins and resumes from one picker and sends VS Code theme changes', async t => {
+  network(t);
+  const { resolve, view } = await editor(t);
+  await resolve();
+  const { html } = view.webview;
+  const { sent, forwarded, picker, colors, receive, events } = runWebview(html);
+  const envelope = { v: 1, nonce: nonce(html) };
+  const state = {
+    type: 'loupe.state', target: 'a', label: 'A', paused: false, follow: 'active', claim: null, state: 'streaming',
+    targets: [{ id: 'a', name: 'Phone' }, { id: 'b', name: '<Tablet>', token }, null, { id: '', name: 'Invalid' }],
+  };
+  receive(state);
+  assert.ok(picker.hidden);
+  colors['--vscode-sideBar-background'] = ' #333 ';
+  colors['--vscode-foreground'] = 'rgb(255, 255, 255)';
+  receive({ ...ready, ...envelope, capabilities: ['follow', 'targets', 'theme'] });
+  const theme = { bg: '#333', fg: 'rgb(255, 255, 255)' };
+  assert.deepEqual(structuredClone(sent.at(-1)), [{ ...envelope, type: 'loupe.theme', theme }, server]);
+  colors['--vscode-sideBar-background'] = '#444';
+  events.theme();
+  assert.deepEqual(structuredClone(sent.at(-1)), [{ ...envelope, type: 'loupe.theme', theme: { ...theme, bg: '#444' } }, server]);
+  receive(state, { origin: 'https://example.org' });
+  assert.ok(picker.hidden);
+  receive(state);
+  assert.ok(!picker.hidden);
+  assert.equal(forwarded.at(-1).targets, undefined);
+  assert.deepEqual(picker.options.map(o => o.text), ['Following · Phone', 'Phone', '<Tablet>']);
+  assert.equal(picker.value, '');
+  picker.select(2);
+  assert.deepEqual(structuredClone(sent.at(-1)), [{ ...envelope, type: 'loupe.selectTarget', target: 'b' }, server]);
+  receive({ ...state, paused: true, target: 'b' });
+  assert.equal(picker.value, 'b');
+  assert.equal(picker.options[0].text, 'Resume following');
+  receive({ ...state, paused: true, targets: [] });
+  assert.ok(!picker.hidden);
+  assert.ok(picker.options[picker.selectedIndex].disabled);
+  picker.select(0);
+  assert.deepEqual(structuredClone(sent.at(-1)), [{ ...envelope, type: 'loupe.selectTarget', target: null }, server]);
+
+  events.load();
+  assert.equal(events.theme, undefined);
+  receive({ ...ready, ...envelope });
+  receive(state);
+  assert.ok(picker.hidden);
+  assert.deepEqual(structuredClone(sent.at(-1)), [{ ...envelope, type: 'loupe.follow', mode: 'active' }, server]);
+
+  events.load();
+  receive({ ...ready, ...envelope, capabilities: ['targets'] });
+  receive(state);
+  assert.equal(sent.at(-1)[0].type, 'loupe.hello');
+  assert.deepEqual(picker.options.map(o => o.value), ['a', 'b']);
+  assert.equal(picker.value, 'a');
+});
+
+test('only a signed-in actions viewer can offer a bounded PNG for an explicit local save', async t => {
+  network(t);
+  const { resolve, view, send, window, workspace, Uri, logs, notices } = await editor(t);
+  await resolve();
+  const { html } = view.webview;
+  const { receive, forwarded, events } = runWebview(html);
+  const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+  const capture = {
+    type: 'loupe.captured', v: 1, nonce: nonce(html), target: '../../private',
+    width: 1, height: 1, dataUrl: 'data:image/png;base64,' + png,
+  };
+  const dialogs = [], saves = [];
+  let choice;
+  Uri.file = fsPath => ({ scheme: 'file', fsPath });
+  window.showSaveDialog = options => { dialogs.push(options); return choice; };
+  workspace.fs = { writeFile: (...args) => saves.push(args) };
+  receive(capture);
+  await send(capture);
+  receive({ ...ready, nonce: capture.nonce });
+  await send(forwarded.at(-1));
+  receive(capture);
+  await send(capture);
+  events.load();
+  receive({ ...ready, nonce: capture.nonce, capabilities: ['actions'] });
+  await send(forwarded.at(-1));
+  receive(capture, { source: {} });
+  receive(capture, { origin: 'https://example.org' });
+  for (const bad of [
+    { nonce: 'wrong' }, { v: 2 }, { width: 0 }, { height: 1.5 }, { width: 1e9 },
+    { dataUrl: 'data:image/jpeg;base64,' + png }, { dataUrl: capture.dataUrl + '!!!!' },
+    { dataUrl: capture.dataUrl + 'A'.repeat(32 * 1024 * 1024) },
+  ]) {
+    receive({ ...capture, ...bad });
+    await send({ ...capture, ...bad });
+  }
+  assert.deepEqual(forwarded.map(m => m.type), ['loupe.ready', 'loupe.ready']);
+  await send({ ...capture, width: 2 });
+  await send({ ...capture, dataUrl: capture.dataUrl.replace('iVBO', 'AAAA') });
+  assert.deepEqual(dialogs, []);
+  receive({ ...capture, token, path: '/tmp/unsolicited.png' });
+  assert.deepEqual(structuredClone(forwarded.at(-1)), capture);
+  await send(forwarded.at(-1));
+  assert.equal(dialogs.length, 1);
+  assert.equal(path.basename(dialogs[0].defaultUri.fsPath), 'loupe.png');
+  choice = { scheme: 'vscode-remote', fsPath: '/remote.png' };
+  await send(capture);
+  choice = Uri.file('/local.txt');
+  await send(capture);
+  assert.deepEqual(saves, []);
+  choice = Uri.file('/chosen.png');
+  await Promise.all([send(capture), send(capture)]);
+  assert.deepEqual(saves, [[choice, Buffer.from(png, 'base64')]]);
+  workspace.fs.writeFile = () => { throw new Error(capture.dataUrl); };
+  await send(capture);
+  assert.equal(notices.at(-1), 'Could not save the Loupe capture.');
+  assert.deepEqual(logs, []);
 });
 
 test('source jumps stay in the workspace, offer a pick and open the one-based line', async t => {
@@ -495,15 +627,7 @@ test('file credentials stay out of the document and an invalid pairing response 
 
 // The hello the webview posts into the frame.
 function helloFrom(html) {
-  const sent = [], events = {};
-  const listen = (name, fn) => { events[name] = fn; };
-  vm.runInNewContext(html.match(/<script nonce="[^"]+">([\s\S]+)<\/script>/)[1], {
-    acquireVsCodeApi: () => ({ postMessage: noop }),
-    document: { querySelector: () => ({ contentWindow: { postMessage: msg => sent.push(msg) }, src: server, addEventListener: listen }) },
-    window: { addEventListener: listen }, URL, setInterval: noop, setTimeout: noop,
-  });
-  events.load();
-  return structuredClone(sent[0]);
+  return runWebview(html).sent[0][0];
 }
 
 test('likely source is offered only for a local folder and a loupe that has the command', async t => {

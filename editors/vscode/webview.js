@@ -23,6 +23,18 @@ function parseViewMessage(data) {
           claim: claim && { agent: claim.agent, session: claim.session } };
       }
       break;
+    case 'loupe.captured': {
+      const { dataUrl, width, height } = data;
+      const prefix = 'data:image/png;base64,';
+      // Limit the encoded payload to 32 MiB before sending it to the extension.
+      if (v === 1 && text(nonce) && nonce && text(target) && target &&
+          positive(width) && positive(height) && width * height <= 32 * 1024 * 1024 &&
+          text(dataUrl) && dataUrl.startsWith(prefix) && dataUrl.length <= prefix.length + 32 * 1024 * 1024 &&
+          (dataUrl.length - prefix.length) % 4 === 0 && /^[a-zA-Z0-9+/]+={0,2}$/.test(dataUrl.slice(prefix.length))) {
+        return { type, v, nonce, target, dataUrl, width, height };
+      }
+      break;
+    }
     case 'loupe.openSource':
       // openSource escapes literal brackets in route names such as [id].tsx.
       if (positive(line) && text(file) && !/[\\:\x00-\x1f*?{}]/.test(file) &&
@@ -50,34 +62,93 @@ function acceptsViewEvent(event, frameWindow, loupeOrigin) {
 function bridge(parse, accepts, nonce, likelySource) {
   const host = acquireVsCodeApi();
   const frame = document.querySelector('iframe');
+  const picker = document.querySelector('select');
   const { origin, searchParams } = new URL(frame.src);
   const mode = searchParams.get('follow');
-  let ready = false;
-  function hello() {
-    frame.contentWindow.postMessage({ type: 'loupe.hello', v: 1, nonce, ...(likelySource && { likelySource }) }, origin);
+  let capabilities, observer;
+  function send(type, fields) {
+    frame.contentWindow.postMessage({ type, v: 1, nonce, ...fields }, origin);
   }
+  function hello() {
+    send('loupe.hello', likelySource && { likelySource });
+  }
+  function theme() {
+    if (!capabilities?.includes('theme')) return;
+    const style = getComputedStyle(document.body);
+    const colors = {};
+    for (const [key, name] of Object.entries({
+      bg: 'sideBar-background', surface: 'dropdown-background', border: 'panel-border',
+      fg: 'foreground', muted: 'descriptionForeground', accent: 'focusBorder',
+    })) {
+      const color = style.getPropertyValue('--vscode-' + name).trim();
+      if (color) colors[key] = color;
+    }
+    send('loupe.theme', { theme: colors });
+  }
+  function updatePicker({ target, label, paused }, rows) {
+    const names = new Map();
+    if (Array.isArray(rows)) {
+      for (const row of rows) {
+        if (typeof row?.id === 'string' && row.id && typeof row.name === 'string') {
+          names.set(row.id, row.name || row.id);
+        }
+      }
+    }
+    const follow = capabilities.includes('follow');
+    const current = names.get(target) || label || target;
+    const options = [];
+    if (follow) {
+      const title = paused ? 'Resume following' : current ? 'Following · ' + current : 'Follow agent';
+      options.push(new Option(title, ''));
+    }
+    if ((paused || !follow) && !names.has(target)) {
+      const missing = new Option(current || 'Select device', '');
+      missing.disabled = true;
+      options.push(missing);
+    }
+    for (const [id, name] of names) options.push(new Option(name, id));
+    picker.replaceChildren(...options);
+    picker.selectedIndex = follow && !paused ? 0 : options.findIndex(o => o.disabled || o.value === target);
+    picker.hidden = !names.size && !(follow && paused);
+  }
+  picker.onchange = () => {
+    if (!picker.hidden && capabilities?.includes('targets') && (picker.value || capabilities.includes('follow'))) {
+      send('loupe.selectTarget', { target: picker.value || null });
+    }
+  };
   frame.addEventListener('load', () => {
-    ready = false;
+    capabilities = null;
+    observer?.disconnect();
+    picker.hidden = true;
     hello();
   });
   window.addEventListener('message', event => {
     if (!accepts(event, frame.contentWindow, origin)) return;
+    if (event.data?.type === 'loupe.captured' &&
+        (!capabilities?.includes('actions') || event.data.nonce !== nonce)) return;
     const msg = parse(event.data);
     if (!msg) return;
     if (msg.type === 'loupe.ready') {
-      if (ready || msg.nonce !== nonce) return;
-      ready = true;
-      if (msg.capabilities.includes('follow')) {
-        frame.contentWindow.postMessage({ type: 'loupe.follow', mode }, origin);
+      if (capabilities || msg.nonce !== nonce) return;
+      capabilities = msg.capabilities;
+      if (capabilities.includes('follow')) send('loupe.follow', { mode });
+      if (capabilities.includes('theme')) {
+        theme();
+        observer = new MutationObserver(theme);
+        for (const node of [document.documentElement, document.body]) {
+          observer.observe(node, { attributes: true, attributeFilter: ['style', 'class', 'data-vscode-theme-id'] });
+        }
       }
     }
-    if (ready) host.postMessage(msg);
+    if (!capabilities) return;
+    if (msg.type === 'loupe.state' && capabilities.includes('targets')) updatePicker(msg, event.data.targets);
+    host.postMessage(msg);
   });
   // The pair page navigates and the viewer mounts asynchronously.
-  const timer = setInterval(() => { if (!ready) hello(); }, 500);
+  const timer = setInterval(() => { if (!capabilities) hello(); }, 500);
   setTimeout(() => {
     clearInterval(timer);
-    if (!ready) host.postMessage({ type: 'timeout', nonce });
+    if (!capabilities) host.postMessage({ type: 'timeout', nonce });
   }, 30000);
 }
 
@@ -99,7 +170,8 @@ function html(state, nonce, url, likelySource = false) {
     error: '<button id="log">Show log</button> <button id="retry">Retry</button>',
   };
   const body = url
-    ? `<iframe title="Loupe" src="${url.href.replaceAll('&', '&amp;')}" referrerpolicy="no-referrer"></iframe>`
+    ? `<select hidden aria-label="Device"></select>
+       <iframe title="Loupe" src="${url.href.replaceAll('&', '&amp;')}" referrerpolicy="no-referrer"></iframe>`
     : `<main><p>${messages[state]}</p>${controls[state] || ''}</main>`;
   const script = url
     ? `(${bridge})(${parseViewMessage}, ${acceptsViewEvent}, "${nonce}", ${likelySource});`
@@ -112,7 +184,12 @@ function html(state, nonce, url, likelySource = false) {
     <style>
       body { padding: 0; margin: 0; }
       main { padding: 12px; }
-      iframe { display: block; border: 0; width: 100%; height: 100vh; }
+      body[data-state="ready"] { display: flex; flex-direction: column; height: 100vh; }
+      select { margin: 4px 8px; min-width: 0; padding: 3px 6px; font: inherit;
+        color: var(--vscode-dropdown-foreground); background: var(--vscode-dropdown-background);
+        border: 1px solid var(--vscode-dropdown-border, transparent); border-radius: 3px; }
+      select:focus { outline: 1px solid var(--vscode-focusBorder); }
+      iframe { flex: 1; min-height: 0; border: 0; width: 100%; }
       button { color: var(--vscode-button-foreground); background: var(--vscode-button-background);
         border: 0; padding: 6px 10px; font: inherit; cursor: pointer; }
       button:hover { background: var(--vscode-button-hoverBackground); }

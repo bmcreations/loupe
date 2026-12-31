@@ -2862,7 +2862,18 @@ html.peek #topbar { display: none; }
    top bar's place and height, so what hangs below the bar still clears it. The
    strip sits over the connecting and can't-stream screens, which would
    otherwise hide Resume and the way to another device. */
-html.embed { --bar-h: 36px; --corner-btn: 46px; }
+html.embed {
+  --bar-h: 36px;
+  /* The dock is the one thing under the device. It is centred, so there is no
+     room for it beside the device: a --corner-w wider than any panel makes
+     fitStage put it below. Both are px literals (see :root). */
+  --corner-h: 42px;
+  --corner-w: 9999px;
+}
+html.embed-hosted { --bar-h: 0px; }
+/* The host chooses the device. */
+html.embed-hosted .ovButton[data-action="pick"],
+html.embed-hosted .ovButton[data-action^="target:"] { display: none; }
 /* The page's blue is under 4.5:1 as text on the light paper and on dark
    buttons, and under white. The embedded view uses one per theme that is not.
    :root is there to outrank the token blocks. */
@@ -2874,6 +2885,7 @@ html.embed .agentPill { --tint: var(--agent-pill-tint); }
 /* The column is held to the panel, or a long device name would widen the page. */
 html.embed body { grid-template-rows: auto minmax(0, 1fr); grid-template-columns: minmax(0, 1fr); }
 html.embed #stage { grid-row: 2; padding: 8px; }
+html.embed.inspecting #stage { padding-bottom: calc(var(--inspect-h) + 10px); }
 .embedBar {
   grid-row: 1;
   position: relative;
@@ -2938,28 +2950,121 @@ html.embed #stage { grid-row: 2; padding: 8px; }
   .embedPick { gap: 2px; }
   .embedPaused { gap: 4px; }
 }
-/* The nav row and the overflow corner share the bottom edge. At full size they
-   meet under 286px, or 340px with the fold button, so the buttons shrink to fit
-   both at 240px. --corner-w stays a px literal (see :root). */
-@media (max-width: 299px) {
-  html.embed { --corner-btn: 34px; --corner-btn-gap: 4px; --corner-h: 34px; --corner-w: 110px; }
+/* The dock (app.js's mountEmbedDock): the embedded view's controls in one pill
+   under the device, in place of the corner clusters. */
+html.embed #cornerNav,
+html.embed #cornerMore { display: none; }
+.embedDock {
+  position: fixed;
+  left: 50%;
+  bottom: calc(var(--corner-gap) + env(safe-area-inset-bottom) + var(--keyboard-h, 0px));
+  transform: translateX(-50%);
+  z-index: 14; /* under .inspectSheet (15) and .overlay (19) */
+  box-sizing: border-box;
+  max-width: calc(100% - 12px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 3px;
+  border: 1px solid var(--separator);
+  border-radius: 21px;
+  background: var(--material-chrome);
+  -webkit-backdrop-filter: blur(20px);
+  backdrop-filter: blur(20px);
 }
+.embedDock[hidden] { display: none; }
+.embedTools { display: flex; gap: 2px; }
+.embedTool {
+  width: 34px; height: 34px;
+  flex: none;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--label-primary);
+  cursor: pointer;
+}
+.embedTool[hidden] { display: none; }
+.embedTool svg {
+  width: 20px; height: 20px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.embedTool:active { background: var(--fill-pressed); }
+.embedTool[aria-pressed="true"] { background: var(--fill-selected); color: var(--tint); }
+.embedTool:disabled { opacity: .35; cursor: default; }
+.embedTool:focus-visible,
+.embedTake:focus-visible { outline: 2px solid var(--tint); outline-offset: 1px; }
+.embedTake,
+.embedDriving {
+  flex: none;
+  height: 34px;
+  line-height: 34px;
+  padding: 0 14px;
+  border: 0;
+  border-radius: 17px;
+  font-size: var(--text-footnote); letter-spacing: var(--tracking-footnote);
+  font-weight: 600;
+  white-space: nowrap;
+}
+.embedTake { background: var(--tint); color: var(--label-on-tint); cursor: pointer; }
+.embedTake[hidden],
+.embedDriving:empty { display: none; }
+.embedDriving { color: var(--status-human-held); }
+/* Quiet until it is wanted. A touch screen has no hover to bring it back, and
+   a mode that is on keeps its button in sight. */
+@media (hover: hover) {
+  .embedTools { opacity: .72; transition: opacity 160ms ease-out; }
+  .embedTool:hover:not(:disabled) { background: var(--fill-pressed); }
+  .embedDock:hover .embedTools,
+  .embedDock:has(:focus-visible) .embedTools,
+  .embedTools:has([aria-pressed="true"]) { opacity: 1; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .embedTools { transition: none; }
+}
+/* Take Over, or who is driving, does not fit beside six buttons here. It floats
+   over the device's bottom edge instead, so the device keeps its size as an
+   agent starts and stops. */
+@media (max-width: 459px) {
+  .embedTake,
+  .embedDriving {
+    position: absolute;
+    left: 50%;
+    bottom: calc(100% + 8px);
+    transform: translateX(-50%);
+  }
+  .embedDriving {
+    height: 32px;
+    line-height: 32px;
+    border: 1px solid var(--separator);
+    background: var(--background-primary);
+  }
+}
+/* Inspect is turned off from the dock too, so it moves above the sheet. */
+html.embed.inspecting .embedDock { bottom: calc(var(--inspect-h) + 10px); }
+/* The flag's note sits above the dock, whose button cancels it. */
+html.embed .flagPanel { bottom: calc(var(--corner-h) + 2 * var(--corner-gap) + env(safe-area-inset-bottom)); }
+/* The dock has Take Over, except where the dock is hidden or, side by side,
+   speaks for the focused device alone. */
+html.embed:not(.immersive):not(.zoomed):not(.multi) .agentPillTakeOver { display: none; }
+html.embed:not(.immersive):not(.zoomed):not(.multi) .agentPill:has(.agentPillTakeOver:not([hidden])) { padding-right: 14px; }
+/* It also says who is driving once this viewer has taken over. */
+html.embed-held:not(.immersive):not(.zoomed):not(.multi) .agentPillSlot { display: none; }
 @media (max-width: 359px) {
   /* Room for the agent's name beside Take over: the glow still says it drives. */
   html.embed .agentPill { max-width: calc(100% - 8px); padding: 4px 10px; gap: 6px; font-size: var(--text-footnote); line-height: var(--leading-footnote); letter-spacing: var(--tracking-footnote); }
-  html.embed .agentPill:has(.agentPillTakeOver:not([hidden])) { padding-right: 4px; }
-  html.embed .agentPill:has(.agentPillTakeOver:not([hidden])) .agentPillMark { display: none; }
+  html.embed:not(.immersive):not(.zoomed):not(.multi) .agentPill:has(.agentPillTakeOver:not([hidden])) { padding-right: 10px; }
+  html.embed:is(.immersive, .zoomed, .multi) .agentPill:has(.agentPillTakeOver:not([hidden])) { padding-right: 4px; }
+  html.embed:is(.immersive, .zoomed, .multi) .agentPill:has(.agentPillTakeOver:not([hidden])) .agentPillMark { display: none; }
   html.embed .agentPillTakeOver { padding: 5px 8px; }
 }
-@media (max-width: 339px) {
-  html.embed.has-fold { --corner-btn: 34px; --corner-btn-gap: 4px; --corner-h: 34px; --corner-w: 148px; }
-  html.embed #cornerNav .foldMenu { left: 0; right: auto; }
-  html.embed.hand-right #cornerNav .foldMenu { left: auto; right: 0; }
-}
-html.embed .cornerBtn { width: var(--corner-btn); height: var(--corner-btn); }
-html.embed #cornerNav { grid-template-columns: repeat(3, var(--corner-btn)); grid-template-rows: var(--corner-btn); }
-html.embed.has-fold #cornerNav { grid-template-columns: repeat(4, var(--corner-btn)); }
-html.embed #cornerMore { height: var(--corner-btn); }
 /* A long device list scrolls inside the overlay rather than off both ends. */
 html.embed .overlay { padding: 16px; overflow-y: auto; }
 html.embed .overlay .ovButton { overflow-wrap: anywhere; border: 1px solid var(--embed-edge); }
@@ -2972,7 +3077,9 @@ html.immersive #cornerMore { display: none; }
 html.immersive #stage { padding: 0; }
 html.embed.immersive body { grid-template-rows: minmax(0, 1fr); }
 html.embed.immersive #stage { grid-row: 1; padding: 0; }
-html.embed.immersive .embedBar { display: none; }
+html.embed.immersive .embedBar,
+html.immersive .embedDock,
+html.zoomed .embedDock { display: none; }
 
 /* A grabber at the top edge, over the video. It is a real button so it takes
    the pointer and the device never sees a hold on it; touch-action and the

@@ -75,6 +75,7 @@ export function collect(doc) {
       pill: rectOf(byId('pill')),
       nav: rectOf(byId('cornerNav')),
       more: rectOf(byId('cornerMore')),
+      embedDock: rectOf(byId('embedDock')),
       stage: rectOf(byId('stage')),
       topbar: rectOf(byId('topbar')),
       handle: rectOf(byId('immersiveHandle')),
@@ -162,6 +163,8 @@ export function check(snap) {
 
   if (nav && intersects(screen, nav)) out.push(`nav: ${fmt(nav)} overlaps screen ${fmt(screen)}`);
   if (more && intersects(screen, more)) out.push(`more: ${fmt(more)} overlaps screen ${fmt(screen)}`);
+  const { embedDock } = snap.rects;
+  if (embedDock && intersects(screen, embedDock)) out.push(`embedDock: ${fmt(embedDock)} overlaps screen ${fmt(screen)}`);
 
   // The top banners go under the top bar, over the top of the device, and
   // under the immersive handle when the bar is gone. Over the bar they
@@ -196,7 +199,7 @@ export function check(snap) {
   // so it meets the stage's edges on one axis and splits the rest evenly.
   if (snap.immersive) {
     const { pill } = snap.rects;
-    const shown = [['pill', pill], ['nav', nav], ['more', more]];
+    const shown = [['pill', pill], ['nav', nav], ['more', more], ['embedDock', embedDock]];
     // Docked, the panels are fixtures beside the device, and full screen
     // hides them with everything else.
     if (snap.docked) {

@@ -23,6 +23,7 @@
 //     postInput(pane, body)           one /api/input as this pane's viewer (inspect)
 //     takeOver(pane)                  sends MsgTakeOver on the pane (control); throws when it cannot
 //     onHeldByOther(pane, on)         optional; another viewer started or stopped holding the pane's device
+//     onHeldBySelf(pane, on)          optional; this viewer started or stopped holding the pane's device
 //     onAgent(pane, state, name)      optional; an agent's state on the pane's target changed
 //                                     ('driving' | 'waiting' | 'idle'), for synced input's gate
 //     onInspectToggle(pane, on)       inspect turned on or off
@@ -40,6 +41,7 @@
 //   onShape(pane, {width, height})    after every init; app.js refits the screen
 //   onStatus(pane, status)            null | 'live' | 'error', as setStatus had them
 //   onStats(pane)                     a fresh MsgStats verdict arrived
+//   onPicture(pane)                   pane.hasPicture changed
 //   onClosed(pane, info)              the current connection closed
 //   onConnectFailed(pane, targetId)   a failed connect or close; app.js asks why
 //   onControlMessage(pane, type, body) every control message the pane does not handle
@@ -117,6 +119,7 @@ export function createPane(deps) {
   const onShape = deps.onShape || noop;
   const onStatus = deps.onStatus || noop;
   const onStats = deps.onStats || noop;
+  const onPicture = deps.onPicture || noop;
   const onClosed = deps.onClosed || noop;
   const onConnectFailed = deps.onConnectFailed || noop;
   const onControlMessage = deps.onControlMessage || noop;
@@ -187,6 +190,14 @@ export function createPane(deps) {
   // it is one flag shared by every connection, and connect() clears it before
   // the old transport's close event has fired.
   let connGen = 0;
+  // Whether the canvas holds a picture of the current target. A switch leaves
+  // the old device's pixels up until the new session's init clears them.
+  let hasPicture = false;
+  function setPicture(on) {
+    if (on === hasPicture) return;
+    hasPicture = on;
+    onPicture(pane);
+  }
 
   // Metrics
   let renderedThisSecond = 0;
@@ -603,6 +614,7 @@ export function createPane(deps) {
     if (changed) {
       el.canvas.width = info.codedWidth;
       el.canvas.height = info.codedHeight;
+      setPicture(false);
     }
     // The pane's own modules read the session's init first: the page's nav
     // row and keyboard ask pane.hasControl(), which the control module answers.
@@ -639,6 +651,8 @@ export function createPane(deps) {
 
     const d = deps.createDecoder({
       output: (frame) => {
+        // A replaced decoder's late frame may be the last target's.
+        if (decoder !== d) { frame.close(); return; }
         decodedThisSecond++;
         // Hand the frame to the jitter buffer rather than drawing it now. See
         // the presentation clock below for why arrival time is the wrong time.
@@ -797,6 +811,7 @@ export function createPane(deps) {
     try {
       ctx.drawImage(frame, 0, 0, el.canvas.width, el.canvas.height);
       renderedThisSecond++;
+      setPicture(true);
     } finally {
       frame.close();
     }
@@ -1242,6 +1257,7 @@ export function createPane(deps) {
     get open() { return !!(ws && ws.open); },
     get connecting() { return connecting; },
     get hasDecoder() { return !!decoder; },
+    get hasPicture() { return hasPicture; },
     get generation() { return connGen; },
     get ended() { return ended; },
     get targetHeadless() { return targetHeadless; },
@@ -1275,6 +1291,7 @@ export function createPane(deps) {
       mods.record.onTargetSwitch(next);
       mods.flag.onTargetSwitch();
       targetId = next;
+      setPicture(false);
       // The old target's turn says nothing about the new one; app.js asks
       // again once the new session's init arrives.
       contentTurn = 0;
@@ -1332,6 +1349,7 @@ export function createPane(deps) {
       report,
       takeOver: () => mdeps.takeOver(pane),
       onHeldByOther: (on) => { if (mdeps.onHeldByOther) mdeps.onHeldByOther(pane, on); },
+      onHeldBySelf: (on) => { if (mdeps.onHeldBySelf) mdeps.onHeldBySelf(pane, on); },
       onAgent: (state, name) => { if (mdeps.onAgent) mdeps.onAgent(pane, state, name); },
       // The motion, the transactions reader and the haptics are on only when
       // the page hands in these; a test that leaves them out gets the pill

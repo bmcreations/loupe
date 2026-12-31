@@ -260,6 +260,7 @@ export function mountOverlay(root, { report, now = () => performance.now() } = {
       b.type = 'button';
       b.className = a.primary ? 'ovButton ovButton--primary' : 'ovButton';
       b.textContent = a.label;
+      b.dataset.action = a.id; // style.css hides the pickers from a hosted view
       b.addEventListener('click', () => {
         if (report) report({ event: 'overlay-action', state: s.key, action: a.id });
         const fn = handlers[a.id];
@@ -569,4 +570,18 @@ export function ownerShare(list, targetId, now = Date.now()) {
     until,
     text: until ? `Shared until ${clockText(until)}` : 'Shared',
   };
+}
+
+// hostHasTool is whether the embedded view's dock leaves a tool to the page
+// around it, which draws its own button for it and sends the command.
+export function hostHasTool(name, hostActions) {
+  return hostActions === true && ['flag', 'inspect', 'capture'].includes(name);
+}
+
+// dockFocus is the tool that takes the focus from a dock button that was just
+// hidden: Capture, or else the first one that can hold it. `tools` maps names
+// to buttons. Null when none can.
+export function dockFocus(tools) {
+  const can = (b) => !!b && !b.hidden && !b.disabled;
+  return can(tools.capture) ? tools.capture : Object.values(tools).find(can) || null;
 }

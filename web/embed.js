@@ -6,11 +6,13 @@
 //
 // The helpers are pure; mount() owns the window. An embedded view never sizes
 // its window, never posts to an origin that has not said hello, and never puts
-// a token, code or cookie in a message. One message carries what is on the
-// screen: loupe.likelySource, which the person sends by asking for it.
+// a token, code or cookie in a message. Screen content leaves the view on a
+// likely-source search or a capture requested from the dock or host.
 
 const PARAM = 'embed';
 const VERSION = 1;
+const ACTIONS = ['flag', 'inspect', 'capture', 'home', 'rotate', 'keyboard', 'takeover'];
+const THEME_KEYS = ['bg', 'surface', 'border', 'fg', 'muted', 'accent'];
 
 // After a switch, the least time before another automatic one.
 const DWELL_MS = 3000;
@@ -31,7 +33,7 @@ const LIKELY_MAX = 512;
 
 const isObject = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
 const isText = (v) => typeof v === 'string' && v !== '';
-const isLine = (v) => Number.isInteger(v) && v > 0;
+const positiveInteger = (v) => Number.isInteger(v) && v > 0;
 // A field too long or with a control character is left empty: a source file
 // has no such literal.
 const likelyField = (v) => (typeof v === 'string' && v.length <= LIKELY_MAX && !/[\x00-\x1f]/.test(v) ? v : '');
@@ -49,49 +51,108 @@ export function parseFollowMode(value) {
   return typeof value === 'string' && /^session:\S+$/.test(value) ? value : null;
 }
 
-// parseHostMessage returns a loupe.hello or loupe.follow with only the fields
-// the bridge defines, and null for any other type, version or shape.
+// Only numeric color components may enter a theme. In particular a CSS
+// variable or nested function must never resolve against the viewer's page.
+const number = /[+-]?(?:\d*\.)?\d+(?:e[+-]?\d+)?/i;
+const channel = new RegExp('^' + number.source + '%?$', 'i');
+const hue = new RegExp('^' + number.source + '(?:deg|grad|rad|turn)?$', 'i');
+function literalColor(value) {
+  if (!isText(value)) return false;
+  if (/^#(?:[\da-f]{3,4}|[\da-f]{6}|[\da-f]{8})$/i.test(value)) return true;
+  const match = /^(rgba?|hsla?|oklch)\(([^()]+)\)$/i.exec(value);
+  if (!match) return false;
+  const fn = match[1].toLowerCase(), body = match[2];
+  const legacy = body.includes(',');
+  let parts, alpha;
+  if (legacy) {
+    if (fn === 'oklch') return false;
+    parts = body.split(',').map((part) => part.trim());
+    if (parts.length === 4) alpha = parts.pop();
+  } else {
+    const split = body.split('/');
+    if (split.length > 2) return false;
+    parts = split[0].trim().split(/\s+/);
+    alpha = split[1]?.trim();
+  }
+  if (parts.length !== 3 || (alpha !== undefined && !channel.test(alpha))) return false;
+  const [a, b, c] = parts;
+  if (fn === 'oklch') return channel.test(a) && channel.test(b) && hue.test(c);
+  if (fn.startsWith('hsl')) return hue.test(a) && channel.test(b) && channel.test(c)
+    && (!legacy || (b.endsWith('%') && c.endsWith('%')));
+  return parts.every((v) => channel.test(v) && (!legacy || v.endsWith('%') === a.endsWith('%')));
+}
+
+// parseHostMessage returns only the fields the bridge defines.
 export function parseHostMessage(data) {
   if (!isObject(data)) return null;
+  // Keep parsing legacy follow messages, but hostMessage requires the envelope.
+  if (data.type === 'loupe.follow' && !('v' in data) && !('nonce' in data)) {
+    const mode = parseFollowMode(data.mode);
+    return mode && { type: data.type, mode };
+  }
+  if (data.v !== VERSION || !isText(data.nonce)) return null;
+  const msg = { type: data.type, v: VERSION, nonce: data.nonce };
   if (data.type === 'loupe.hello') {
-    if (data.v !== VERSION || !isText(data.nonce)) return null;
-    const msg = { type: data.type, v: VERSION, nonce: data.nonce };
     // A host that can search its project for a node says so.
     if (data.likelySource === true) msg.likelySource = true;
+    if (data.hostActions === true) msg.hostActions = true;
     return msg;
   }
   if (data.type === 'loupe.follow') {
     const mode = parseFollowMode(data.mode);
-    return mode && { type: data.type, mode };
+    return mode && { ...msg, mode };
+  }
+  if (data.type === 'loupe.theme' && isObject(data.theme) && Object.getPrototypeOf(data.theme) === Object.prototype) {
+    const theme = {};
+    for (const [key, value] of Object.entries(data.theme)) {
+      if (!THEME_KEYS.includes(key) || !literalColor(value)) return null;
+      theme[key] = value;
+    }
+    return { ...msg, theme };
+  }
+  if (data.type === 'loupe.action' && ACTIONS.includes(data.action)) {
+    return { ...msg, action: data.action };
+  }
+  if (data.type === 'loupe.selectTarget' && (data.target === null || isText(data.target))) {
+    return { ...msg, target: data.target };
   }
   return null;
 }
 
 // acceptsHostEvent reports whether a message event may be acted on.
-// ctx is {parent, self, hostOrigin}: hostOrigin is null until a hello has been
-// taken. Only the parent window may speak; before a hello only a hello counts,
-// and after it only the origin that sent the hello. With no parent (parent is
-// self, a top-level tab) nothing is accepted. An opaque origin ('null') is
-// refused: a reply could not be addressed to that window alone.
-export function acceptsHostEvent(event, { parent, self, hostOrigin }) {
-  if (!parent || parent === self || event.source !== parent) return false;
-  if (!event.origin || event.origin === 'null') return false;
-  const msg = parseHostMessage(event.data);
-  if (!msg) return false;
-  return hostOrigin ? event.origin === hostOrigin : msg.type === 'loupe.hello';
+// Only the parent can establish the origin and nonce. An opaque origin
+// cannot receive a reply addressed to that window alone.
+export function acceptsHostEvent(event, ctx) {
+  return hostMessage(event, ctx) !== null;
 }
 
-// viewMessage builds a loupe.ready, loupe.state, loupe.openSource,
-// loupe.likelySource or loupe.flagRaised from fields, dropping any field the
-// bridge does not define. It is null for another type, a source the host must
-// not open, or a node with nothing to search for.
+function hostMessage(event, { parent, self, hostOrigin, nonce }) {
+  if (!parent || parent === self || event.source !== parent) return null;
+  if (!event.origin || event.origin === 'null' || (hostOrigin && event.origin !== hostOrigin)) return null;
+  const msg = parseHostMessage(event.data);
+  if (!msg || msg.v !== VERSION) return null;
+  if (msg.type !== 'loupe.hello' && (!hostOrigin || msg.nonce !== nonce)) return null;
+  return msg;
+}
+
+// The host's picker needs the agent's name, never the other claims' sessions.
+function targetSummary(row) {
+  const target = { id: row.id, name: row.label || row.name || row.id, claim: null };
+  const platform = row.os || row.platform;
+  if (isText(platform)) target.platform = platform;
+  if (isText(row.state)) target.state = row.state;
+  if (row.claim) target.claim = isText(row.claim.agent) ? { agent: row.claim.agent } : {};
+  return target;
+}
+
+// viewMessage drops any field the bridge does not define.
 export function viewMessage(type, fields) {
   const f = fields || {};
   switch (type) {
     case 'loupe.ready':
       return { type, v: VERSION, nonce: f.nonce, capabilities: (f.capabilities || []).filter(isText) };
-    case 'loupe.state':
-      return {
+    case 'loupe.state': {
+      const msg = {
         type,
         target: f.target || null,
         label: f.label || '',
@@ -100,8 +161,20 @@ export function viewMessage(type, fields) {
         claim: f.claim ? { agent: f.claim.agent || '', session: f.claim.session || '' } : null,
         state: f.state,
       };
+      if (Array.isArray(f.targets)) msg.targets = f.targets.map(targetSummary);
+      for (const key of ['humanHeld', 'inspectActive', 'flagActive']) {
+        if (typeof f[key] === 'boolean') msg[key] = f[key];
+      }
+      return msg;
+    }
+    case 'loupe.captured': {
+      const { nonce, target, dataUrl, width, height } = f;
+      if (!isText(nonce) || !isText(target) || !positiveInteger(width) || !positiveInteger(height)
+        || !isText(dataUrl) || !/^data:image\/png;base64,[a-zA-Z0-9+/]+={0,2}$/.test(dataUrl)) return null;
+      return { type, v: VERSION, nonce, target, dataUrl, width, height };
+    }
     case 'loupe.openSource':
-      if (!isRelativeFile(f.file) || !isLine(f.line)) return null;
+      if (!isRelativeFile(f.file) || !positiveInteger(f.line)) return null;
       return { type, file: f.file, line: f.line };
     case 'loupe.likelySource': {
       const msg = { type, id: likelyField(f.id), text: likelyField(f.text), desc: likelyField(f.desc), parentId: likelyField(f.parentId) };
@@ -124,7 +197,7 @@ function isRelativeFile(file) {
 // It is null without a line, and for an absolute path or one with '..'.
 export function parseSource(source) {
   const m = typeof source === 'string' && /^(.+):(\d+)$/.exec(source);
-  if (!m || !isRelativeFile(m[1]) || !isLine(Number(m[2]))) return null;
+  if (!m || !isRelativeFile(m[1]) || !positiveInteger(Number(m[2]))) return null;
   return { file: m[1], line: Number(m[2]) };
 }
 
@@ -405,9 +478,14 @@ export function viewState(v, { rows, listed = true, narrow = false, pick = true 
 //   follow                false for a page that may not follow (optional)
 //   onView(view)          {view, target, booting, paused, unsupported, mode}
 //                         whenever one changes (optional)
+//   onHosted({hostActions}) whether the host provides Flag, Inspect and Capture,
+//                         on each valid hello (optional)
+//   onTheme(theme)        host palette (optional)
+//   onAction(name)        dock or host action, returns a PNG for capture (optional)
+//   extraState()          {humanHeld, inspectActive, flagActive} (optional)
 //   now()                 milliseconds (optional)
 // It returns {active, following(), view(), picked(id), resume(), wake(),
-// noteRows(rows), flagRaised(flagId, target), openSource(node),
+// noteRows(rows), action(name), notify(), flagRaised(flagId, target), openSource(node),
 // offersLikelySource(), likelySource(query), stop()}, which app.js calls and
 // does nothing outside an embedded view.
 export function mount(win, deps) {
@@ -417,7 +495,7 @@ export function mount(win, deps) {
     return {
       active: false, following: () => false, view: () => null,
       picked: idle, resume: idle, wake: idle, noteRows: idle, flagRaised: idle, openSource: idle, stop: idle,
-      offersLikelySource: () => false, likelySource: idle,
+      offersLikelySource: () => false, likelySource: idle, action: idle, notify: idle,
     };
   }
 
@@ -436,37 +514,75 @@ export function mount(win, deps) {
   let tickTimer = null;
 
   // ---- Bridge ----
+  const parent = win.parent;
   let hostOrigin = null;
-  let ready = false;
-  let hostFinds = false;
+  let handshake = null;
   let lastState = '';
 
   function post(type, fields) {
-    if (stopped || !ready) return;
+    if (stopped || !handshake?.ready) return;
     const msg = viewMessage(type, fields);
-    if (msg) win.parent.postMessage(msg, hostOrigin);
+    if (!msg) return;
+    if (type === 'loupe.state') {
+      const key = JSON.stringify(msg);
+      if (key === lastState) return;
+      lastState = key;
+    }
+    parent.postMessage(msg, hostOrigin);
   }
 
-  async function sayReady(nonce) {
+  async function sayReady(current) {
     let capabilities = [];
     try { capabilities = (await deps.capabilities()) || []; } catch (_) {}
-    if (stopped) return;
-    ready = true;
-    post('loupe.ready', { nonce, capabilities });
+    if (stopped || current !== handshake) return;
+    current.ready = true;
+    post('loupe.ready', { nonce: current.nonce, capabilities: [...new Set([...capabilities, 'theme', 'actions', 'targets'])] });
     lastState = '';
     postState();
   }
 
   function onMessage(event) {
-    if (!acceptsHostEvent(event, { parent: win.parent, self: win, hostOrigin })) return;
-    const msg = parseHostMessage(event.data);
-    if (msg.type === 'loupe.hello') {
-      hostOrigin = event.origin;
-      hostFinds = msg.likelySource === true;
-      sayReady(msg.nonce);
-    } else if (mayFollow) {
-      setMode(msg.mode);
+    const msg = hostMessage(event, { parent, self: win, hostOrigin, nonce: handshake?.nonce });
+    if (!msg) return;
+    switch (msg.type) {
+      case 'loupe.hello':
+        if (!hostOrigin) hostOrigin = event.origin;
+        // A retry keeps its queued captures. A nonce change invalidates them
+        // even if the host later reuses the original nonce.
+        if (msg.nonce !== handshake?.nonce) handshake = { nonce: msg.nonce, ready: false };
+        handshake.finds = msg.likelySource === true;
+        handshake.pending = sayReady(handshake);
+        deps.onHosted?.({ hostActions: msg.hostActions === true });
+        break;
+      case 'loupe.follow':
+        if (mayFollow) setMode(msg.mode);
+        break;
+      case 'loupe.theme':
+        deps.onTheme?.(msg.theme);
+        break;
+      case 'loupe.action':
+        action(msg.action);
+        break;
+      case 'loupe.selectTarget':
+        if (msg.target === null) resume();
+        else if (rows.some((row) => row.id === msg.target)) picked(msg.target);
+        break;
     }
+  }
+
+  function action(name) {
+    if (stopped || !ACTIONS.includes(name)) return;
+    const current = handshake;
+    const capture = deps.onAction?.(name);
+    if (name === 'capture' && capture && current) {
+      // A dock click can arrive while the server's capabilities are loading.
+      const send = () => {
+        if (current === handshake) post('loupe.captured', { ...capture, nonce: current.nonce });
+      };
+      if (current.ready) send();
+      else current.pending.then(send);
+    }
+    postState();
   }
 
   // ---- What is shown ----
@@ -485,20 +601,18 @@ export function mount(win, deps) {
   }
 
   function postState() {
-    if (!ready) return;
+    if (stopped || !handshake?.ready) return;
     const v = view();
     const target = v.target || v.booting;
     const row = rows.find((t) => t.id === target) || {};
     const a = state.answer;
     const claim = a && a.target === target && a.session ? a : row.claim;
-    const fields = {
+    const extra = deps.extraState?.() || {};
+    post('loupe.state', {
       target, label: target ? row.label || target : '', follow: mode, paused: v.paused, claim: target ? claim : null,
       state: v.booting ? 'booting' : v.view === 'target' && target ? 'streaming' : v.view === 'blocked' ? 'blocked' : 'waiting',
-    };
-    const key = JSON.stringify(fields);
-    if (key === lastState) return;
-    lastState = key;
-    post('loupe.state', fields);
+      targets: rows, humanHeld: !!extra.humanHeld, inspectActive: !!extra.inspectActive, flagActive: !!extra.flagActive,
+    });
   }
 
   let lastView = '';
@@ -632,6 +746,15 @@ export function mount(win, deps) {
     poll();
   }
 
+  function picked(id) {
+    if (stopped) return;
+    if (mode) { step({ picked: id }); return; }
+    Promise.resolve(deps.switchTarget(id)).catch(() => {}).then(changed);
+    changed();
+  }
+
+  function resume() { if (mode && !stopped) step({ resumed: true }); }
+
   win.addEventListener('message', onMessage);
   if (mode) poll();
 
@@ -639,14 +762,7 @@ export function mount(win, deps) {
     active: true,
     following: () => !!mode,
     view,
-    // The person chose a device in the view.
-    picked(id) {
-      if (stopped) return;
-      if (mode) { step({ picked: id }); return; }
-      Promise.resolve(deps.switchTarget(id)).catch(() => {}).then(changed);
-      changed();
-    },
-    resume() { if (mode && !stopped) step({ resumed: true }); },
+    picked, resume, action, notify: postState,
     // The page can draw again.
     wake() {
       if (stopped || !mode || hidden()) return;
@@ -661,8 +777,8 @@ export function mount(win, deps) {
       if (at) post('loupe.openSource', at);
     },
     // Whether the host's hello offered to search for a node's source.
-    offersLikelySource: () => ready && hostFinds,
-    likelySource(query) { if (hostFinds) post('loupe.likelySource', query); },
+    offersLikelySource: () => !!handshake?.ready && handshake.finds,
+    likelySource(query) { if (handshake?.finds) post('loupe.likelySource', query); },
     stop() {
       stopped = true;
       pollGen++;
