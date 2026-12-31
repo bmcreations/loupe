@@ -295,6 +295,9 @@ func (a *Target) Open(ctx context.Context, opts target.Options) (target.Stream, 
 		}
 	}()
 	if a.proc.Status().State != "running" {
+		if target.RunningOnly(ctx) {
+			return nil, target.ErrNotRunning
+		}
 		// A viewer that leaves during a first boot leaves the download
 		// running, and the next Open joins it.
 		if err := a.proc.bootDetached(ctx, a.MarkUsed); err != nil {

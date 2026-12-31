@@ -290,3 +290,35 @@ func TestLoadScopeErrorHasNoToken(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 }
+
+func TestScopedDevelopTools(t *testing.T) {
+	for _, deny := range []bool{false, true} {
+		resp := shareAuth("develop")
+		resp.Scope.Target = ""
+		b := `{"targets":["dev"],"perm":"develop","share":"scp_test"}`
+		if deny {
+			b = `{"targets":["dev"],"perm":"develop","share":"scp_test","noInstall":true}`
+		}
+		if err := json.Unmarshal([]byte(b), resp.Scope); err != nil {
+			t.Fatal(err)
+		}
+		c, cs, stop := connectWith(t, authFake(200, resp), "lsn_test", "", nil)
+		defer stop()
+		names := toolNames(t, cs)
+		if c.defaultTarget != "dev" {
+			t.Fatal(c.defaultTarget)
+		}
+		for _, name := range []string{"targets", "screenshot", "tap", "settings", "logcat", "record_start", "boot", "shutdown", "install", "uninstall", "launch", "terminate", "answer_prompt", "open_url", "files", "share"} {
+			want := true
+			switch name {
+			case "install", "uninstall":
+				want = !deny
+			case "launch", "terminate", "answer_prompt", "open_url", "files", "share":
+				want = false
+			}
+			if slices.Contains(names, name) != want {
+				t.Errorf("noInstall %v, %s: %v", deny, name, names)
+			}
+		}
+	}
+}

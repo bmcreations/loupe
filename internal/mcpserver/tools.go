@@ -537,6 +537,9 @@ func addTools(s *mcp.Server, c *Client) {
 		Name:        "install",
 		Description: "Install a local build. Returns package (iOS bundle ID). Android downgrade requires a debuggable build or uninstall first. Launch claims the target. Use ready to wait and expect for known text.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in installIn) (*mcp.CallToolResult, any, error) {
+		if c.scope != nil && in.Launch {
+			return errResult(fmt.Errorf("scoped tokens cannot launch apps")), nil, nil
+		}
 		if len(in.Paths) == 0 {
 			return errResult(fmt.Errorf("paths: at least one APK, .aab, .ipa or .app")), nil, nil
 		}
