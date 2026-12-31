@@ -230,11 +230,23 @@ func (s *Server) deviceLife(w http.ResponseWriter, r *http.Request, action strin
 	defer cancel()
 	var err error
 	saved := false
-	if !booting && (action == "save" || action == "shutdown") {
+	var saveSkipped string
+	if action == "delete" {
+		// Serialize removal with restores and PUTs so neither can put
+		// the old rows back after a new AVD takes this name.
+		var unlock func()
+		unlock, err = s.restores.lock(id)
+		if err == nil {
+			defer unlock()
+		}
+	} else if !booting && (action == "save" || action == "shutdown") {
 		var unlock func()
 		unlock, err = s.settleSettingsFor(id, true)
 		if err == nil {
 			defer unlock()
+		} else if action == "shutdown" {
+			saveSkipped = "settings restore failed, state not saved: " + err.Error()
+			err = nil
 		} else {
 			err = fmt.Errorf("settings restore failed, device left running without saving: %w", err)
 		}
@@ -268,6 +280,9 @@ func (s *Server) deviceLife(w http.ResponseWriter, r *http.Request, action strin
 		if d, ok := t.(target.Deleter); !ok {
 			err = fmt.Errorf("%s cannot be deleted", id)
 		} else if err = d.Delete(ctx); err == nil {
+			if clearErr := s.restores.store(id, settingsEntry{}); clearErr != nil {
+				s.trace.Record(map[string]any{"action": "settingsRestoreFailed", "target": id, "err": clearErr.Error()})
+			}
 			s.mgr.Unregister(id)
 			s.claims.drop(id, "deleted")
 			s.txns.drop(id)
@@ -284,7 +299,7 @@ func (s *Server) deviceLife(w http.ResponseWriter, r *http.Request, action strin
 		// shutdown, which is what was asked for.
 		// A boot that never came up has nothing worth resuming, and
 		// saving it would make the next quickboot resume a half-booted VM.
-		if ss, ok := t.(target.StateSaver); ok && !booting {
+		if ss, ok := t.(target.StateSaver); ok && !booting && saveSkipped == "" {
 			saved, _ = ss.SaveState(ctx)
 		}
 		if err = st.Stop(ctx); err == nil {
@@ -303,7 +318,7 @@ func (s *Server) deviceLife(w http.ResponseWriter, r *http.Request, action strin
 	}
 	s.traceInputWith(r, id, action, c, err, map[string]any{
 		"platform": platform, "tookMs": time.Since(began).Milliseconds(), "outcome": outcome, "saved": saved,
-		"save": action == "save",
+		"save": action == "save", "saveSkipped": saveSkipped,
 	})
 	if errors.Is(err, android.ErrStreamLingering) {
 		writeJSON(w, http.StatusConflict, ErrorResponse{
@@ -324,6 +339,7 @@ func (s *Server) deviceLife(w http.ResponseWriter, r *http.Request, action strin
 	// would otherwise outlive a shutdown and name a pid that is gone.
 	s.mgr.clearLastErr(id)
 	fresh, _ := s.mgr.Info(r.Context(), id)
+	fresh.SaveSkipped = saveSkipped
 	writeJSON(w, http.StatusOK, fresh)
 }
 
@@ -657,6 +673,9 @@ func (s *Server) handleDeviceBoot(w http.ResponseWriter, r *http.Request) {
 		finishBoot = s.mgr.follow.boot(id, c, began)
 	}
 	err := st.Boot(ctx)
+	if err == nil {
+		s.settingsReady(id)
+	}
 	if finishBoot != nil {
 		finishBoot()
 	}
@@ -710,6 +729,7 @@ func (s *Server) bootDetached(r *http.Request, id, platform string, st target.St
 			if err != nil {
 				outcome = "error"
 			} else {
+				s.settingsReady(id)
 				s.mgr.clearLastErr(id)
 			}
 			platform := "android"

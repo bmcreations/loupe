@@ -784,7 +784,7 @@ func main() {
 	// listen address names this server in the file: no two running at once
 	// share one, and a restart keeps it.
 	if err := api.SetClaimsPaths(filepath.Join(filepath.Dir(cfgPath), "claims.json"), filepath.Join(scrcpyserver.DefaultDir(), "claims.json"), *addr); err != nil {
-		fmt.Fprintf(os.Stderr, "warning: claims unreadable, starting with none: %v\n", err)
+		fmt.Fprintf(os.Stderr, "warning: loading claims or settings restore ledger: %v\n", err)
 	}
 	// Paired devices' sessions and pending codes, hashed. Beside hands-off
 	// for the same reason: a spare server keeps its own.

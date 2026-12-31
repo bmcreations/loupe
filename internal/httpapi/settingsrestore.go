@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/bmcreations/loupe/internal/target"
+	"github.com/bmcreations/loupe/internal/target/android"
 )
 
 const settingsRestoreTimeout = 15 * time.Second
@@ -119,12 +120,27 @@ func (s *Server) startSettingsRestore() error {
 	if err != nil {
 		return err
 	}
-	for id := range all {
+	for id, entry := range all {
+		t, listed := s.mgr.RegisteredTarget(id)
+		if !listed && time.Since(entry.Updated) < settingsGoneTTL {
+			continue
+		}
+		if b, ok := t.(target.Booter); ok && b.BootsOnOpen() {
+			continue
+		}
 		if !s.claims.held(id) {
-			s.settleSettings(id)
+			s.settleSettingsLater(id)
 		}
 	}
 	return nil
+}
+
+// A viewer can boot a target that was offline when the server started.
+func (s *Server) settingsReady(id string) {
+	all, err := s.restores.read()
+	if err == nil && len(all[id].Rows) > 0 {
+		s.settleSettings(id)
+	}
 }
 
 // A lapse or a drop calls this under the claims lock. Never take a ledger
@@ -176,10 +192,19 @@ func (s *Server) settleSettingsLocked(id string, force bool) (settingsEntry, err
 	if !ok {
 		return e, fmt.Errorf("%s has no device settings", id)
 	}
-	return settingsEntry{}, s.restoreSettings(id, ds, e)
+	if b, ok := t.(target.Booter); ok && b.BootsOnOpen() {
+		return e, fmt.Errorf("%s is stopped", id)
+	}
+	e.Rows = maps.Clone(e.Rows)
+	err = s.restoreSettings(id, ds, e)
+	return e, err
 }
 
 func rowKey(id, pkg string) string { return id + "@" + pkg }
+
+// A failed row is already on disk. A subsequent PUT may carry it
+// forward, unlike an unreadable device or a failed ledger write.
+type pendingSettings struct{ error }
 
 // A lapse has no request, and a disconnected release must still restore.
 // Keep failed rows for a later attempt. A different value belongs to the
@@ -194,60 +219,70 @@ func (s *Server) restoreSettings(id string, ds target.DeviceSettings, e settings
 	}()
 	ctx, cancel := context.WithTimeout(context.Background(), settingsRestoreTimeout)
 	defer cancel()
+	if emu, ok := ds.(*android.Emulator); ok {
+		device, done, err := emu.SettingsForRestore(ctx)
+		if err != nil {
+			return err
+		}
+		defer done()
+		ds = device
+	}
 	cur, err := ds.Settings(ctx)
 	if err != nil {
 		return err
 	}
-	e.Rows = maps.Clone(e.Rows)
-	var restored, changed []string
+	var restored, changed, dropped []string
 	var errs []error
 	for key, r := range e.Rows {
-		var row target.Setting
-		for _, v := range cur {
-			if v.ID == r.ID && v.Package == r.Package {
-				row = v
-				break
-			}
-		}
-		if r.Package != "" {
-			app, ok := ds.(target.AppLanguageRestorer)
-			if !ok || r.ID != "appLanguage" {
-				continue
-			}
-			applied, err := app.RestoreAppLanguage(ctx, r.Package, r.Raw, r.Last)
-			if err != nil {
-				errs = append(errs, err)
-				continue
-			}
-			if applied {
-				restored = append(restored, r.ID)
-			} else {
-				changed = append(changed, r.ID)
-			}
-		} else if !row.Supported {
+		applied, writeErr := restoreSetting(ctx, ds, cur, r)
+		switch {
+		case errors.Is(writeErr, target.ErrInvalidSetting):
+			dropped = append(dropped, key)
+		case writeErr != nil:
+			errs = append(errs, writeErr)
 			continue
-		} else if !reflect.DeepEqual(row.Value, r.Last) {
-			changed = append(changed, r.ID)
-		} else {
-			var err error
-			if raw, ok := ds.(target.RawSettingRestorer); ok && len(r.Raw) > 0 {
-				err = raw.RestoreRawSetting(ctx, row, r.Raw, r.Last)
-			} else {
-				_, _, err = ds.ApplySettings(ctx, map[string]any{r.ID: r.Before})
-			}
-			if err != nil {
-				errs = append(errs, err)
-				continue
-			}
+		case applied:
 			restored = append(restored, r.ID)
+		default:
+			changed = append(changed, r.ID)
 		}
 		delete(e.Rows, key)
 	}
-	rec["restored"], rec["changedSince"] = restored, changed
-	if len(e.Rows) > 0 {
-		errs = append(errs, fmt.Errorf("%s: %d settings not restored", id, len(e.Rows)))
+	rec["restored"], rec["changedSince"], rec["dropped"] = restored, changed, dropped
+	if err := s.restores.store(id, e); err != nil {
+		return err
 	}
-	return errors.Join(append(errs, s.restores.store(id, e))...)
+	if len(errs) > 0 {
+		return pendingSettings{errors.Join(errs...)}
+	}
+	return nil
+}
+
+func restoreSetting(ctx context.Context, ds target.DeviceSettings, cur []target.Setting, r settingsRow) (bool, error) {
+	if r.Package != "" {
+		if app, ok := ds.(target.AppLanguageRestorer); ok && r.ID == "appLanguage" {
+			return app.RestoreAppLanguage(ctx, r.Package, r.Raw, r.Last)
+		}
+		return false, target.ErrInvalidSetting
+	}
+	for _, row := range cur {
+		if row.ID != r.ID || row.Package != r.Package {
+			continue
+		}
+		if !row.Supported {
+			return false, target.ErrInvalidSetting
+		}
+		if !reflect.DeepEqual(row.Value, r.Last) {
+			return false, nil
+		}
+		if raw, ok := ds.(target.RawSettingRestorer); ok && len(r.Raw) > 0 {
+			return true, raw.RestoreRawSetting(ctx, row, r.Raw, r.Last)
+		}
+		_, _, err := ds.ApplySettings(ctx, map[string]any{r.ID: r.Before})
+		return true, err
+	}
+	// No rows can mean that a simulator shut down during the read.
+	return false, fmt.Errorf("cannot read %s", r.ID)
 }
 
 func scopedSettings(ds target.DeviceSettings) []string {
@@ -284,7 +319,8 @@ func (s *Server) claimSettings(ctx context.Context, r *http.Request, id string, 
 	}
 	change.unlock = unlock
 	prev, err := s.settleSettingsLocked(id, false)
-	if err != nil {
+	var pending pendingSettings
+	if err != nil && !errors.As(err, &pending) {
 		return change, err
 	}
 	c := s.inputCaller(r, id)
@@ -300,7 +336,12 @@ func (s *Server) claimSettings(ctx context.Context, r *http.Request, id string, 
 	}
 	e := settingsEntry{Holder: prev.Holder, Since: prev.Since, Updated: time.Now(), Rows: maps.Clone(prev.Rows)}
 	if e.Rows == nil {
-		e.Holder, e.Since, e.Rows = key, since, map[string]settingsRow{}
+		e.Rows = map[string]settingsRow{}
+	}
+	// Retry any outstanding rows when the new holder releases. Preserve
+	// their originals, even if that holder also changes the same setting.
+	if agent {
+		e.Holder, e.Since = key, since
 	}
 	touched := map[string]string{}
 	for _, v := range cur {
@@ -341,7 +382,7 @@ func (s *Server) claimSettings(ctx context.Context, r *http.Request, id string, 
 	change.rollback = func(notRestored []string) error {
 		rollback := prev
 		rollback.Rows = maps.Clone(prev.Rows)
-		if rollback.Rows == nil {
+		if len(rollback.Rows) == 0 {
 			rollback = e
 			rollback.Rows = map[string]settingsRow{}
 		}

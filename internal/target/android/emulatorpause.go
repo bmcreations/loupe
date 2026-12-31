@@ -116,6 +116,26 @@ func (e *Emulator) pausedNow(ctx context.Context, serial string) bool {
 // one console round trip, about 10ms.
 func (e *Emulator) wake(ctx context.Context, serial string) error {
 	e.MarkUsed()
+	return e.resumeGuest(ctx, serial)
+}
+
+// SettingsForRestore holds the guest awake without making maintenance
+// count as user activity. Otherwise each failed retry postpones idle stop.
+func (e *Emulator) SettingsForRestore(ctx context.Context) (*Device, func(), error) {
+	in := e.current()
+	if in == nil {
+		return nil, nil, fmt.Errorf("%s is not running", e.ID())
+	}
+	e.pause.inUse.Add(1)
+	done := func() { e.pause.inUse.Add(-1) }
+	if err := e.resumeGuest(ctx, in.Info().Serial); err != nil {
+		done()
+		return nil, nil, err
+	}
+	return in, done, nil
+}
+
+func (e *Emulator) resumeGuest(ctx context.Context, serial string) error {
 	e.pause.wakeMu.Lock()
 	defer e.pause.wakeMu.Unlock()
 	if e.pause.stopping.Load() {
@@ -222,6 +242,15 @@ func (e *Emulator) PauseIfIdle(ctx context.Context, idle time.Duration) (bool, e
 // decides that the emulator is one to stop at all, as for PauseIfIdle, and
 // holds the reopen guard so no open boots it during the kill.
 func (e *Emulator) StopIfIdle(ctx context.Context, idle time.Duration) (bool, error) {
+	return e.stopIfIdle(ctx, idle, true)
+}
+
+// StopIfIdleWithoutSave leaves loupe-warm untouched after a restore failure.
+func (e *Emulator) StopIfIdleWithoutSave(ctx context.Context, idle time.Duration) (bool, error) {
+	return e.stopIfIdle(ctx, idle, false)
+}
+
+func (e *Emulator) stopIfIdle(ctx context.Context, idle time.Duration, save bool) (bool, error) {
 	in := e.current()
 	if in == nil {
 		return false, nil
@@ -239,7 +268,10 @@ func (e *Emulator) StopIfIdle(ctx context.Context, idle time.Duration) (bool, er
 	defer e.pause.stopping.Store(false)
 
 	started := time.Now()
-	saved, _ := e.SaveState(ctx)
+	saved := false
+	if save {
+		saved, _ = e.SaveState(ctx)
+	}
 	err := e.Stop(ctx)
 	e.traceWith("shutdown", serial, started, err, map[string]any{
 		"idleMs": idleFor.Milliseconds(),

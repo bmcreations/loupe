@@ -2006,6 +2006,10 @@ func (s *Server) SetClaimsPaths(local, shared, self string) error {
 	if err := s.claims.loadClaims(local, shared); err != nil {
 		return err
 	}
+	s.mgr.mu.Lock()
+	s.mgr.settingsReady = s.settingsReady
+	s.mgr.retrySettings = s.startSettingsRestore
+	s.mgr.mu.Unlock()
 	return s.startSettingsRestore()
 }
 

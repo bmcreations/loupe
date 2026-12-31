@@ -2434,7 +2434,11 @@ Loupe saves the original before the first change. A restart keeps the
 record for a live claim and retries a restore for a claim that ended while
 the server was down. A release and the next claim wait for the restore
 attempt. Loupe notices a lapse on the next call that names the target or
-lists claims. If the device is unreachable, the record stays for a retry.
+lists claims. If the device is unreachable, Loupe retries on boot, when a
+viewer opens it, or when the server detects it running again. A failed
+restore skips the warm snapshot. Plain shutdown still stops the device
+and returns the reason in `saveSkipped`. With `save=1`, the request fails
+with 502 and the emulator stays up.
 Loupe leaves a setting alone if it no longer matches the agent's last write.
 Changes made in a viewer or without a claim stay in place.
 

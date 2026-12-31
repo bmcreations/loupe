@@ -337,6 +337,8 @@ func TestSettingsRestoreAcrossRestart(t *testing.T) {
 					t.Fatal("restart restored a live claim")
 				}
 				mustRelease(t, next, holderA)
+			} else {
+				waitUntil(t, "startup restore", func() bool { all, _ := next.restores.read(); return len(all) == 0 && dev.get("darkMode") == false })
 			}
 			if dev.get("darkMode") != false || dev.get("contentSize") != "small" {
 				t.Fatal("restart lost the original or overwrote a later edit")
@@ -446,7 +448,14 @@ func TestRestoreBeforeShutdownSave(t *testing.T) {
 				s.handleDeviceShutdown(w, r)
 				all, _ := s.restores.read()
 				if fail {
-					if w.Code != 502 || a.darkAtSave != nil || len(all) != 1 || lt.stops.Load() != 0 {
+					wantCode, wantStops := 502, int32(0)
+					if suffix == "" {
+						wantCode, wantStops = 200, 1
+						if !strings.Contains(w.Body.String(), "saveSkipped") {
+							t.Errorf("missing save warning: %s", w.Body.String())
+						}
+					}
+					if w.Code != wantCode || a.darkAtSave != nil || len(all) != 1 || lt.stops.Load() != wantStops {
 						t.Fatalf("failed restore: %d, saved=%v, ledger=%v", w.Code, a.darkAtSave, all)
 					}
 				} else if w.Code != 200 || a.darkAtSave != false || len(all) != 0 {
@@ -454,5 +463,90 @@ func TestRestoreBeforeShutdownSave(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+type retrySim struct {
+	*scopedSim
+	unsupported bool
+	refused     bool
+}
+
+func (d *retrySim) Settings(ctx context.Context) ([]target.Setting, error) {
+	rows, err := d.scopedSim.Settings(ctx)
+	for i := range rows {
+		if rows[i].ID == "darkMode" {
+			rows[i].Supported = !d.unsupported
+		}
+	}
+	return rows, err
+}
+
+func (d *retrySim) ApplySettings(ctx context.Context, changes map[string]any) ([]string, []string, error) {
+	if _, ok := changes["darkMode"]; ok && d.refused {
+		return nil, nil, errors.New("try again")
+	}
+	return d.scopedSim.ApplySettings(ctx, changes)
+}
+
+func TestRestoreFailureIsLocalToTheRow(t *testing.T) {
+	for _, unsupported := range []bool{true, false} {
+		t.Run(fmt.Sprintf("unsupported=%v", unsupported), func(t *testing.T) {
+			s, dev, _ := restoreServer(t)
+			d := &retrySim{scopedSim: dev, unsupported: unsupported, refused: true}
+			s.mgr.Register(d)
+			dev.set("darkMode", true)
+			s.restores.store("sim1", orphanEntry())
+			mustClaim(t, s, holderB)
+			if code := putScoped(t, s, holderB, `{"contentSize":"medium"}`); code != 200 {
+				t.Fatalf("unrelated PUT: %d", code)
+			}
+			all, _ := s.restores.read()
+			_, pending := all["sim1"].Rows["darkMode@"]
+			if pending == unsupported {
+				t.Fatalf("pending=%v, unsupported=%v", pending, unsupported)
+			}
+			d.refused = false
+			mustRelease(t, s, holderB)
+			if dev.get("contentSize") != "large" || dev.get("darkMode") != unsupported {
+				t.Fatal("lost the retry or the new claim's original")
+			}
+		})
+	}
+}
+
+func orphanEntry() settingsEntry {
+	return settingsEntry{Holder: "old", Updated: time.Now(), Rows: map[string]settingsRow{"darkMode@": {ID: "darkMode", Before: false, Last: true}}}
+}
+
+func TestRestoreAfterOfflineRestart(t *testing.T) {
+	for _, action := range []string{"boot", "delete"} {
+		t.Run(action, func(t *testing.T) {
+			s, lt := newLifeServer(t, "avd:a", nil)
+			_, dev, _ := restoreServer(t)
+			dev.set("darkMode", true)
+			lt.boots, lt.bootUp = true, true
+			s.claims = newClaimBook(nil)
+			s.mgr.Register(&settingsAVD{lifeTarget: lt, dev: dev})
+			s.restores.store("avd:a", orphanEntry())
+			if err := s.startSettingsRestore(); err != nil {
+				t.Fatal(err)
+			}
+			if dev.get("darkMode") != true {
+				t.Fatal("read stopped target")
+			}
+			var w *httptest.ResponseRecorder
+			if action == "boot" {
+				w = doRecord(s, http.MethodPost, "/api/devices/boot?target=avd:a", nil)
+				if dev.get("darkMode") != false {
+					t.Errorf("boot did not retry: %s", w.Body.String())
+				}
+			} else {
+				w = doRecord(s, http.MethodDelete, "/api/devices?target=avd:a", nil)
+			}
+			if all, _ := s.restores.read(); len(all) != 0 || w.Code >= 300 {
+				t.Fatalf("%d %s: ledger %v", w.Code, w.Body.String(), all)
+			}
+		})
 	}
 }

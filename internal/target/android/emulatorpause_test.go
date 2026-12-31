@@ -667,3 +667,23 @@ func TestOpenResumesAnExternallyStoppedVM(t *testing.T) {
 		t.Fatalf("adbd reached while paused: %v", calls)
 	}
 }
+
+func TestRestoreDoesNotPostponeIdleStopOrSaveOnFailure(t *testing.T) {
+	f := newPauseFake(t, false)
+	e := keepingEmulator(f, true)
+	e.pause.lastUsed.Store(time.Now().Add(-2 * time.Hour).UnixNano())
+	_, done, err := e.SettingsForRestore(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !e.InUse() {
+		t.Error("guest could pause during restore")
+	}
+	done()
+	if stopped, err := e.StopIfIdleWithoutSave(t.Context(), time.Hour); !stopped || err != nil {
+		t.Fatalf("stop: %v, %v", stopped, err)
+	}
+	if calls := f.calls(t); count(calls, "kill") != 1 || count(calls, "save") != 0 {
+		t.Fatalf("calls: %v", calls)
+	}
+}

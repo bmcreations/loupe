@@ -1374,3 +1374,16 @@ func TestClaimLanguageUsesTheOriginalPackage(t *testing.T) {
 		}
 	}
 }
+
+func TestRestoreAppLanguageUninstalledOrUnreachable(t *testing.T) {
+	for _, offline := range []bool{false, true} {
+		sh := &fakeShell{breakScript: offline, fail: map[string]error{"pm list packages 'com.example.app'": errors.New("offline")}}
+		if !offline {
+			sh.fail = nil
+		}
+		applied, err := restoreAppLanguage(t.Context(), sh.run, "com.example.app", []string{"fr-FR"}, "it-IT")
+		if applied || err == nil || errors.Is(err, target.ErrInvalidSetting) == offline {
+			t.Errorf("offline=%v, err=%v", offline, err)
+		}
+	}
+}

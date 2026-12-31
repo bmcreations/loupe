@@ -63,6 +63,8 @@ type Manager struct {
 	// comes after the Manager's, never before.
 	stopReserver   func(id string) (release func(), err error)
 	beforeIdleStop func(string) (func(), error)
+	settingsReady  func(string)
+	retrySettings  func() error
 	// stopping reports whether a server on the machine, this one included,
 	// holds a stop reservation on a target (claimBook.isStopping). Acquire
 	// refuses to open one: another server's shutdown or delete arms no guard
@@ -950,10 +952,12 @@ var describeTimeout = 2 * time.Second
 // form) sit at the top level of the JSON; a target that cannot describe
 // itself, or has not yet, simply omits them rather than guessing.
 type TargetInfo struct {
-	ID     string `json:"id"`
-	Kind   string `json:"kind"`
-	Label  string `json:"label"`
-	Active bool   `json:"active"`
+	// SaveSkipped explains why a successful shutdown skipped a snapshot.
+	SaveSkipped string `json:"saveSkipped,omitempty"`
+	ID          string `json:"id"`
+	Kind        string `json:"kind"`
+	Label       string `json:"label"`
+	Active      bool   `json:"active"`
 	// Profile is the device profile an apksim simulator was created with,
 	// such as phone or tablet. Omitted for every other kind.
 	Profile string `json:"profile,omitempty"`
@@ -1423,6 +1427,7 @@ func (m *Manager) Acquire(ctx context.Context, targetID string) (*session.Sessio
 			close(ch)
 		}()
 	}
+	ready := m.settingsReady
 	m.mu.Unlock()
 	began := time.Now()
 
@@ -1456,6 +1461,9 @@ func (m *Manager) Acquire(ctx context.Context, targetID string) (*session.Sessio
 	m.mu.Unlock()
 	if err != nil {
 		return nil, err
+	}
+	if ready != nil {
+		ready(targetID)
 	}
 	// Before publishing, so no viewer can join and cache init without it.
 	s.SetClientBuffer(clientBuf)

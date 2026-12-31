@@ -107,6 +107,13 @@ func (m *Manager) PauseIdleEmulators(ctx context.Context) {
 func (m *Manager) idleTick(ctx context.Context, now time.Time) {
 	m.pauseIdle(ctx)
 	m.checkUnready(ctx, now)
+	// This pass also catches devices attached outside a Loupe boot.
+	m.mu.Lock()
+	retry := m.retrySettings
+	m.mu.Unlock()
+	if retry != nil {
+		_ = retry()
+	}
 }
 
 // pauseIdle is one pass. An emulator is paused or shut down only when it
@@ -286,15 +293,19 @@ func (m *Manager) stopIdle(ctx context.Context, e idleStopper, idle time.Duratio
 	m.mu.Lock()
 	before := m.beforeIdleStop
 	m.mu.Unlock()
+	stop := e.StopIfIdle
 	if before != nil {
 		unlock, err := before(id)
 		if err != nil {
-			return
+			if emu, ok := e.(*android.Emulator); ok {
+				stop = emu.StopIfIdleWithoutSave
+			}
+		} else {
+			defer unlock()
 		}
-		defer unlock()
 	}
-	// StopIfIdle checks again under the lock a wake takes.
-	if stopped, err := e.StopIfIdle(sctx, idle); stopped && err == nil {
+	// Both paths recheck under the lock a wake takes.
+	if stopped, err := stop(sctx, idle); stopped && err == nil {
 		m.clearLastErr(id)
 	}
 }

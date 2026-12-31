@@ -25,15 +25,6 @@ func claimScopedIDs() []string {
 func (*Emulator) ClaimScopedSettings() []string { return claimScopedIDs() }
 func (*Device) ClaimScopedSettings() []string   { return claimScopedIDs() }
 
-func (e *Emulator) RestoreRawSetting(ctx context.Context, row target.Setting, raw []string, last any) error {
-	in, done, err := e.runningWithin(ctx)
-	if err != nil {
-		return err
-	}
-	defer done()
-	return in.RestoreRawSetting(ctx, row, raw, last)
-}
-
 func (t *Device) RestoreRawSetting(ctx context.Context, row target.Setting, raw []string, last any) error {
 	t.settingsMu.Lock()
 	defer t.settingsMu.Unlock()
@@ -43,7 +34,7 @@ func (t *Device) RestoreRawSetting(ctx context.Context, row target.Setting, raw 
 var scaleValue = regexp.MustCompile(`^[0-9]+(\.[0-9]+)?$`)
 
 func restoreRawSetting(ctx context.Context, sh shellFunc, row target.Setting, raw []string, last any) error {
-	invalid := fmt.Errorf("invalid saved %s", row.ID)
+	invalid := fmt.Errorf("%w: invalid saved %s", target.ErrInvalidSetting, row.ID)
 	if len(raw) == 0 || len(row.RestoreRaw) != len(raw) {
 		return invalid
 	}
@@ -111,15 +102,6 @@ func restoreRawSetting(ctx context.Context, sh shellFunc, row target.Setting, ra
 	return invalid
 }
 
-func (e *Emulator) RestoreAppLanguage(ctx context.Context, pkg string, raw []string, last any) (bool, error) {
-	in, done, err := e.runningWithin(ctx)
-	if err != nil {
-		return false, err
-	}
-	defer done()
-	return in.RestoreAppLanguage(ctx, pkg, raw, last)
-}
-
 func (t *Device) RestoreAppLanguage(ctx context.Context, pkg string, raw []string, last any) (bool, error) {
 	t.settingsMu.Lock()
 	defer t.settingsMu.Unlock()
@@ -130,14 +112,17 @@ var savedLocales = regexp.MustCompile(`^([a-zA-Z0-9-]+(,[a-zA-Z0-9-]+)*)?$`)
 
 func restoreAppLanguage(ctx context.Context, sh shellFunc, pkg string, raw []string, last any) (bool, error) {
 	if !packageNameRe.MatchString(pkg) || len(raw) != 1 || !savedLocales.MatchString(raw[0]) {
-		return false, fmt.Errorf("invalid saved app language")
+		return false, fmt.Errorf("%w: invalid saved app language", target.ErrInvalidSetting)
 	}
 	out, err := sh(ctx, "cmd", "locale", "get-app-locales", ShellQuote(pkg))
-	if err != nil {
-		return false, err
-	}
 	m := appLocalesRe.FindStringSubmatch(strings.TrimSpace(out))
-	if m == nil || m[1] != pkg {
+	if err != nil || m == nil || m[1] != pkg {
+		// A successful package listing distinguishes an uninstall from
+		// an offline device. A filter can match multiple package names.
+		list, listErr := sh(ctx, "pm", "list", "packages", ShellQuote(pkg))
+		if listErr == nil && !slices.Contains(strings.Fields(list), "package:"+pkg) && (strings.TrimSpace(list) == "" || strings.HasPrefix(list, "package:")) {
+			return false, fmt.Errorf("%w: %s is no longer installed", target.ErrInvalidSetting, pkg)
+		}
 		return false, fmt.Errorf("cannot read locales for %s", pkg)
 	}
 	if m[2] != last {
