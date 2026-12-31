@@ -75,11 +75,57 @@ type srcFile struct {
 // findSource searches root for where nodes come from. Code lines come first,
 // resource definitions after; at most sourceMaxHits lines.
 func findSource(root string, nodes []httpapi.FlagNode) []sourceHit {
-	if root == "" || root == "/" {
+	out, _, _ := searchSource(root, nodes)
+	if len(out) > sourceMaxHits {
+		out = out[:sourceMaxHits]
+	}
+	return out
+}
+
+// searchRoot is root with its links resolved. The whole disk and the home
+// directory are too much to search.
+func searchRoot(root string) (string, bool) {
+	if root == "" {
+		return "", false
+	}
+	abs, err := filepath.Abs(root)
+	if err != nil {
+		return "", false
+	}
+	real, err := filepath.EvalSymlinks(abs)
+	if err != nil || filepath.Dir(real) == real {
+		return "", false
+	}
+	info, err := os.Stat(real)
+	if err != nil || !info.IsDir() {
+		return "", false
+	}
+	if home, _ := os.UserHomeDir(); home != "" {
+		if h, err := os.Stat(home); err == nil && os.SameFile(h, info) {
+			return "", false
+		}
+	}
+	return real, true
+}
+
+// idNeedles is how code names a node's identifier.
+func idNeedles(id string) []string {
+	if i := strings.Index(id, ":id/"); i >= 0 {
+		name := id[i+4:]
+		return []string{"R.id." + name, "@+id/" + name, "@id/" + name}
+	}
+	if id == "" || strings.ContainsAny(id, "\"\n") {
 		return nil
 	}
-	if home, _ := os.UserHomeDir(); home != "" && filepath.Clean(root) == filepath.Clean(home) {
-		return nil
+	return []string{`"` + id + `"`}
+}
+
+// searchSource is findSource before the cut to sourceMaxHits. It also returns
+// the files it read, and whether the time or file limit cut the search short.
+func searchSource(root string, nodes []httpapi.FlagNode) (out []sourceHit, files []srcFile, partial bool) {
+	root, ok := searchRoot(root)
+	if !ok {
+		return nil, nil, false
 	}
 	var texts, needles []string // texts: as shown; needles: code tokens
 	for _, n := range nodes {
@@ -88,28 +134,22 @@ func findSource(root string, nodes []httpapi.FlagNode) []sourceHit {
 				texts = append(texts, t)
 			}
 		}
-		if id := n.ID; id != "" {
-			if i := strings.Index(id, ":id/"); i >= 0 {
-				name := id[i+4:]
-				needles = append(needles, "R.id."+name, "@+id/"+name, "@id/"+name)
-			} else if !strings.ContainsAny(id, "\"\n") {
-				needles = append(needles, `"`+id+`"`)
-			}
-		}
+		needles = append(needles, idNeedles(n.ID)...)
 	}
 	if len(texts) == 0 && len(needles) == 0 {
-		return nil
+		return nil, nil, false
 	}
 	// Two thirds of the budget for reading, the rest for matching; a
 	// search cut short names what it found so far.
 	start := time.Now()
 	deadline := start.Add(sourceBudget)
-	files := readSources(root, start.Add(sourceBudget*2/3))
+	files, partial = readSources(root, start.Add(sourceBudget*2/3))
 
 	var code, defs []sourceHit
 	keyNeedles := map[string]string{} // code token -> why
 	for _, f := range files {
 		if time.Now().After(deadline) {
+			partial = true
 			break
 		}
 		ext := filepath.Ext(f.rel)
@@ -148,7 +188,8 @@ func findSource(root string, nodes []httpapi.FlagNode) []sourceHit {
 				}
 			}
 			for _, n := range needles {
-				if strings.Contains(line, n) && ext != ".strings" {
+				// R.id.send must not match R.id.send_button.
+				if j := strings.Index(line, n); j >= 0 && !wordAfter(line, j+len(n)) && ext != ".strings" {
 					code = append(code, sourceHit{Path: f.rel, Line: i + 1, Code: line, Why: n})
 				}
 			}
@@ -157,6 +198,7 @@ func findSource(root string, nodes []httpapi.FlagNode) []sourceHit {
 	if len(keyNeedles) > 0 {
 		for _, f := range files {
 			if time.Now().After(deadline) {
+				partial = true
 				break
 			}
 			ext := filepath.Ext(f.rel)
@@ -187,11 +229,7 @@ func findSource(root string, nodes []httpapi.FlagNode) []sourceHit {
 			}
 		}
 	}
-	out := append(code, dedupe(defs)...)
-	if len(out) > sourceMaxHits {
-		out = out[:sourceMaxHits]
-	}
-	return out
+	return append(code, dedupe(defs)...), files, partial
 }
 
 // weak is 1 for a hit in a test file or on a comment line.
@@ -229,11 +267,12 @@ func dedupe(hs []sourceHit) []sourceHit {
 	return out
 }
 
-// readSources reads the source files under root until the deadline.
-func readSources(root string, deadline time.Time) []srcFile {
-	var files []srcFile
+// readSources reads the source files under root until the deadline. cut says
+// it stopped before the end. A link is not followed: it can lead out of root.
+func readSources(root string, deadline time.Time) (files []srcFile, cut bool) {
 	filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if time.Now().After(deadline) || len(files) >= sourceMaxFiles {
+			cut = true
 			return fs.SkipAll
 		}
 		if err != nil {
@@ -250,7 +289,7 @@ func readSources(root string, deadline time.Time) []srcFile {
 			}
 			return nil
 		}
-		if !sourceExts[filepath.Ext(name)] {
+		if !d.Type().IsRegular() || !sourceExts[filepath.Ext(name)] {
 			return nil
 		}
 		if info, err := d.Info(); err != nil || info.Size() > sourceMaxBytes {
@@ -264,7 +303,7 @@ func readSources(root string, deadline time.Time) []srcFile {
 		files = append(files, srcFile{rel, strings.Split(string(b), "\n")})
 		return nil
 	})
-	return files
+	return files, cut
 }
 
 // xcstringsKeys returns the keys of a String Catalog whose value in any

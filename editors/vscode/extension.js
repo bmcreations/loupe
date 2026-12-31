@@ -51,6 +51,44 @@ async function openSource(vscode, { file, line }) {
   await window.showTextDocument(picked.uri, { selection: new vscode.Range(line - 1, 0, line - 1, 0) });
 }
 
+const localFolders = workspace => (workspace.workspaceFolders || []).filter(folder => folder.uri.scheme === 'file');
+
+// A likely source is a guess from the node's identifier and label, and every
+// message about one says so. The search runs here because the project is here:
+// the server does not know it.
+async function openLikelySource(vscode, binary, node) {
+  const { workspace, window } = vscode;
+  const choices = new Map();
+  let partial = false;
+  for (const folder of localFolders(workspace)) {
+    const found = await client.likelySource(binary, folder.uri.fsPath, node);
+    partial ||= found.partial;
+    for (const { file, line, why } of found.hits) {
+      // The same path and line rules as an exact source.
+      if (!parseViewMessage({ type: 'loupe.openSource', file, line })) continue;
+      const uri = vscode.Uri.joinPath(folder.uri, ...file.split('/'));
+      if (!await inWorkspace(workspace, uri)) continue;
+      const label = `${workspace.asRelativePath(uri, true)}:${line}`;
+      choices.set(label, { label, description: typeof why === 'string' ? why : '', uri, line });
+    }
+  }
+  const list = [...choices.values()];
+  if (!list.length) {
+    window.showInformationMessage(partial
+      ? 'No likely source found before the search stopped.' : 'No likely source found.');
+    return;
+  }
+  const only = list.length === 1 && !partial;
+  const picked = only ? list[0] : await window.showQuickPick(list, {
+    title: 'Likely source (a guess)',
+    placeHolder: partial ? 'Lines that name this node; the list may be incomplete' : 'Lines that name this node',
+  });
+  if (!picked || !await inWorkspace(workspace, picked.uri)) return;
+  await window.showTextDocument(picked.uri, { selection: new vscode.Range(picked.line - 1, 0, picked.line - 1, 0) });
+  // Not awaited: the notice stays up until it is dismissed.
+  if (only) window.showInformationMessage(`Likely source (a guess): ${picked.label}`);
+}
+
 function flagText(origin, { id, target, note, width, height, region, regionNodes = [], start }) {
   const lines = [`Loupe flag #${id} on ${target}`];
   if (note) lines.push(note);
@@ -121,7 +159,7 @@ class DeviceView {
     this.nonce = randomUUID();
     this.signedIn = false;
     this.view.description = undefined;
-    this.view.webview.html = html(state, this.nonce, url);
+    this.view.webview.html = html(state, this.nonce, url, !!this.finder);
   }
 
   error(reason) {
@@ -139,6 +177,7 @@ class DeviceView {
     const { signal } = this.controller;
     this.flags.clear();
     this.updateBadge();
+    this.finder = undefined;
     const config = this.vscode.workspace.getConfiguration('loupe');
     let reason = 'Check loupe.url and the server certificate.';
     try {
@@ -170,6 +209,12 @@ class DeviceView {
       const mode = config.get('follow');
       this.url.searchParams.set('follow', typeof mode === 'string' && /^session:\S+$/.test(mode) ? mode : 'active');
       this.url.hash = 'code=' + code;
+      // Search needs a project on this machine and a loupe that has the command.
+      if (localFolders(this.vscode.workspace).length) {
+        const binary = await client.findBinary();
+        if (binary && await client.likelySupport(binary)) this.finder = binary;
+        if (signal.aborted) return;
+      }
       this.render('ready', this.url);
       this.poll(api, signal);
     } catch {
@@ -199,6 +244,18 @@ class DeviceView {
     if (msg.type === 'loupe.state') this.view.description = msg.state;
     if (msg.type === 'loupe.openSource') {
       await openSource(this.vscode, msg).catch(() => this.log.appendLine('Could not open the source file.'));
+    }
+    if (msg.type === 'loupe.likelySource' && this.finder && !this.searching) {
+      this.searching = true;
+      try {
+        await openLikelySource(this.vscode, this.finder, msg);
+      } catch {
+        // The exception can carry the node's words.
+        this.log.appendLine('Could not search for the likely source.');
+        this.vscode.window.showInformationMessage('Could not search for the likely source.');
+      } finally {
+        this.searching = false;
+      }
     }
   }
 

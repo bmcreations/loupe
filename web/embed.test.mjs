@@ -744,7 +744,7 @@ await test('a switch to where the view already is finishes at once', async () =>
 });
 
 // ---- What the page's own modules hand the bridge ----
-const { mount: mountInspect } = await import('./inspect.js');
+const { mount: mountInspect, likelyQuery } = await import('./inspect.js');
 const { mount: mountFlag } = await import('./flag.js');
 const answered = (status, body) => ({ ok: status < 300, status, json: async () => body, text: async () => JSON.stringify(body), headers: { get: () => null } });
 
@@ -769,6 +769,63 @@ await test('the inspected source opens in the editor, and is plain text without 
   link.dispatch('click');
   assert.deepEqual(opened, [node.source]);
   assert.equal((await tapSource(null)).link, null);
+});
+
+await test('likelyQuery leaves out what a field holds', () => {
+  const q = (node) => likelyQuery(node, 'form');
+  const all = { id: 'porch.name', text: 'Porch name', desc: 'The porch', parentId: 'form' };
+  assert.deepEqual(q({ class: 'TextField', id: all.id, text: all.text, desc: all.desc, value: 'Lantern Lane' }), all);
+  // Android puts what was typed in text, and so does a field with no label.
+  for (const node of [{ class: 'EditText' }, { class: 'AppCompatAutoCompleteTextView' }, { class: 'TextArea', value: 'typed' }]) {
+    assert.deepEqual(q({ id: all.id, desc: all.desc, text: 'typed', ...node }), { ...all, text: '' }, node.class);
+  }
+  assert.deepEqual(q({ id: all.id, class: 'SecureTextField', password: true, text: 'hunter2', desc: 'hunter2', value: 'hunter2' }),
+    { ...all, text: '', desc: '' });
+  assert.equal(q({ class: 'EditText', text: 'typed' }), null);
+  assert.equal(q({ class: 'View' }), null);
+});
+
+async function tapLikely(node, offered) {
+  const layer = document.createElement('div'), card = document.createElement('div');
+  const asked = [];
+  const rect = { left: 0, top: 0, width: 100, height: 100 };
+  const box = { bounds: [0, 0, 100, 100], center: [50, 50], children: [] };
+  const tree = { ...box, class: 'View', id: 'profile.form', children: [{ ...box, class: 'Other', children: [{ ...box, class: 'Button', ...node }] }] };
+  const m = mountInspect(layer, {
+    targetId: () => P, screenRect: () => rect, card, openSource: () => {},
+    likelySource: { offered: () => offered, find: (q) => asked.push(q) },
+    fetchImpl: async () => answered(200, { width: 100, height: 100, nodes: [tree] }),
+  });
+  m.run();
+  await tick(2);
+  layer.dispatch('click', { clientX: 50, clientY: 50 });
+  return { card, asked, button: card.querySelector('.inspectLikely') };
+}
+
+await test('a node with no source offers a likely-source search, only to a host that has one', async () => {
+  const { card, asked, button } = await tapLikely({ text: 'Save' }, true);
+  assert.ok(card.textContent.includes('likely source'));
+  assert.deepEqual(asked, [], 'nothing is sent before the person asks');
+  button.dispatch('click');
+  assert.deepEqual(asked, [{ id: '', text: 'Save', desc: '', parentId: 'profile.form' }]);
+  assert.equal((await tapLikely({ text: 'Save' }, false)).button, null);
+  assert.equal((await tapLikely({ composable: 'Row', source: 'List.kt:12' }, true)).button, null, 'an exact source needs no guess');
+  assert.equal((await tapLikely({}, true)).button, null, 'nothing to search for');
+});
+
+await test('a likely-source message reaches only a host that offered the search', async () => {
+  for (const offers of [true, false]) {
+    const w = fakeWindow('?embed=1');
+    const view = mount(w.win, { getJSON: async () => ({}), currentTarget: () => P, switchTarget: async () => {}, capabilities: async () => [], targets: async () => [] });
+    assert.equal(view.offersLikelySource(), false, 'before a hello');
+    w.say({ type: 'loupe.hello', v: 1, nonce: 'n', ...(offers && { likelySource: true }) });
+    await settle();
+    assert.equal(view.offersLikelySource(), offers);
+    view.likelySource({ id: '', text: 'Save', desc: '', parentId: '' });
+    const sent = w.posted.map((p) => p.data).filter((msg) => msg.type === 'loupe.likelySource');
+    assert.deepEqual(sent, offers ? [{ type: 'loupe.likelySource', id: '', text: 'Save', desc: '', parentId: '' }] : []);
+    view.stop();
+  }
 });
 
 await test('a filed flag is reported for the target it was filed on, even if the sheet closed first', async () => {

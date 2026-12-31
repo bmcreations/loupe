@@ -683,6 +683,7 @@ usage:
   loupe share [target]       share one device through a temporary public link
   loupe cloud probe <id>     check a cloud provider (--live starts a billed session)
   loupe ext add | remove     install or remove an extension loupe runs itself
+  loupe likely-source        guess which lines here draw a node given on stdin
 
 commands:
 `)

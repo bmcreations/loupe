@@ -140,6 +140,21 @@ export function describe(node) {
   return lines;
 }
 
+// A typed field's text is what the person wrote, which no source file holds.
+const TYPED_CLASS = /EditText$|AutoCompleteTextView$/;
+
+// likelyQuery(node, parentId) -> what a likely-source search is given for a
+// node, or null when it has nothing to search for. It leaves out a field's
+// contents: its value always, its text when that is what was typed, and a
+// password field's text and desc.
+export function likelyQuery(node, parentId) {
+  const typed = TYPED_CLASS.test(node.class || '') || (!!node.value && node.text === node.value);
+  const id = node.id || '';
+  const text = node.password || typed ? '' : node.text || '';
+  const desc = node.password ? '' : node.desc || '';
+  return id || text || desc ? { id, text, desc, parentId: parentId || '' } : null;
+}
+
 // errorMessage(res) -> the server's own `error` string when the body is
 // JSON shaped like every agent-route failure ({"error": "..."} --
 // internal/httpapi/agent.go's writeJSON calls), falling back to a plain
@@ -384,6 +399,9 @@ export function pinchSpacing(start, d0, d1) {
 //   writeClipboard(text) -- defaults to navigator.clipboard.writeText.
 //   openSource(node) -- optional; opens the node's source line in the editor
 //     this page is embedded in. Without it the source is plain text.
+//   likelySource -- optional; {offered(), find(query)}. For a node with no
+//     source, asks the editor to search its project, when offered() says it
+//     can. query is likelyQuery's.
 //   onToggle(on) -- called after inspect turns on or off, so app.js can
 //     refit the device into the space the sheet leaves.
 //   toast -- shown on a failed fetch (no Inspector on this target, or the
@@ -716,7 +734,28 @@ export function mount(layer, deps) {
       dl.appendChild(dt);
       dl.appendChild(dd);
     }
+    const query = !node.source && deps.likelySource && deps.likelySource.offered() && likelyQuery(node, ancestorId(node));
+    if (query) {
+      const dt = document.createElement('dt');
+      dt.textContent = 'likely source';
+      const dd = document.createElement('dd');
+      const find = document.createElement('button');
+      find.type = 'button';
+      find.className = 'inspectSource inspectLikely';
+      find.title = 'A guess from the identifier and label, not an exact mapping';
+      find.textContent = 'Find likely source';
+      find.addEventListener('click', () => deps.likelySource.find(query));
+      dd.appendChild(find);
+      dl.appendChild(dt);
+      dl.appendChild(dd);
+    }
     card.appendChild(dl);
+  }
+
+  // The nearest ancestor's identifier, which orders several likely sources.
+  function ancestorId(node) {
+    const above = pathTo(tree ? tree.nodes : null, node).slice(0, -1).reverse().find((e) => e.node.id);
+    return above ? above.node.id : '';
   }
 
   function renderTree() {

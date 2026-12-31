@@ -301,6 +301,10 @@ function createPaneFor(targetId, id) {
         // Opened in a tab of its own there is no editor to ask, so the source
         // stays plain text.
         openSource: window.parent === window ? null : (node) => { if (embed) embed.openSource(node); },
+        likelySource: window.parent === window ? null : {
+          offered: () => !!embed && embed.offersLikelySource(),
+          find: (query) => { if (embed) embed.likelySource(query); },
+        },
       }),
       eventlog: mountEventLog, record: mountRecord,
       flag: !embedded ? mountFlag : (layer, d) => mountFlag(layer, {

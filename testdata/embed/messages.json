@@ -1,5 +1,5 @@
 {
-  "about": "The postMessage bridge between a host and an embedded view. `hostToView` and `viewToHost`: `want` is what the receiver keeps of `data`, null when it drops the message. `viewAccepts` and `hostAccepts` say whether each side acts on an event. In viewAccepts `established` is the origin that has said hello, null before one. `source` is a node's source and the loupe.openSource body it becomes.",
+  "about": "The postMessage bridge between a host and an embedded view. `hostToView` and `viewToHost`: `want` is what the receiver keeps of `data`, null when it drops the message. `viewAccepts` and `hostAccepts` say whether each side acts on an event. In viewAccepts `established` is the origin that has said hello, null before one. `source` is a node's source and the loupe.openSource body it becomes. A hello with `likelySource` true says the host can search its project; the view then sends loupe.likelySource, whose four strings are what the inspector knows of a node, each empty when too long or holding a control character, and not all of id, text and desc empty.",
   "hostOrigin": "vscode-webview://1k3v0c7m9q2d5s8f4h6j",
   "loupeOrigin": "https://localhost:18456",
   "hostToView": [
@@ -9,6 +9,35 @@
         "type": "loupe.hello",
         "v": 1,
         "nonce": "b7Jx0n2TqY5kLw9RzP3mVg"
+      },
+      "want": {
+        "type": "loupe.hello",
+        "v": 1,
+        "nonce": "b7Jx0n2TqY5kLw9RzP3mVg"
+      }
+    },
+    {
+      "name": "a hello that offers a likely-source search",
+      "data": {
+        "type": "loupe.hello",
+        "v": 1,
+        "nonce": "b7Jx0n2TqY5kLw9RzP3mVg",
+        "likelySource": true
+      },
+      "want": {
+        "type": "loupe.hello",
+        "v": 1,
+        "nonce": "b7Jx0n2TqY5kLw9RzP3mVg",
+        "likelySource": true
+      }
+    },
+    {
+      "name": "a hello whose likelySource is not true",
+      "data": {
+        "type": "loupe.hello",
+        "v": 1,
+        "nonce": "b7Jx0n2TqY5kLw9RzP3mVg",
+        "likelySource": "yes"
       },
       "want": {
         "type": "loupe.hello",
@@ -316,6 +345,76 @@
         "type": "loupe.openSource",
         "file": "/Users/dev/app/MessageList.kt",
         "line": 661
+      },
+      "want": null
+    },
+    {
+      "name": "find a node's likely source",
+      "data": {
+        "type": "loupe.likelySource",
+        "id": "porch.button",
+        "text": "Save",
+        "desc": "",
+        "parentId": "profile.form"
+      },
+      "want": {
+        "type": "loupe.likelySource",
+        "id": "porch.button",
+        "text": "Save",
+        "desc": "",
+        "parentId": "profile.form"
+      }
+    },
+    {
+      "name": "a likely source drops a field's value and other unknown fields",
+      "data": {
+        "type": "loupe.likelySource",
+        "text": "Save",
+        "value": "hunter2",
+        "password": true
+      },
+      "want": {
+        "type": "loupe.likelySource",
+        "id": "",
+        "text": "Save",
+        "desc": "",
+        "parentId": ""
+      }
+    },
+    {
+      "name": "a likely source leaves out a field with a control character",
+      "data": {
+        "type": "loupe.likelySource",
+        "id": "row",
+        "text": "two\nlines"
+      },
+      "want": {
+        "type": "loupe.likelySource",
+        "id": "row",
+        "text": "",
+        "desc": "",
+        "parentId": ""
+      }
+    },
+    {
+      "name": "a likely source with nothing to search for",
+      "data": {
+        "type": "loupe.likelySource",
+        "parentId": "profile.form"
+      },
+      "want": null
+    },
+    {
+      "name": "a likely source whose fields are not strings",
+      "data": {
+        "type": "loupe.likelySource",
+        "id": 7,
+        "text": [
+          "Save"
+        ],
+        "desc": {
+          "a": 1
+        }
       },
       "want": null
     },

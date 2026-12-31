@@ -32,6 +32,19 @@ Set it back to `active` to follow activity again.
 Run **Loupe: Copy flag for agent** and paste the details into your agent's
 chat. The screenshot link requires Loupe authentication.
 
+## Find a node's likely source
+
+Inspect the screen and click a node. A Compose node that knows its own line
+opens it. Any other node with an identifier or a label offers **Find likely
+source**, which searches the local folders of your workspace for those words,
+such as a SwiftUI `accessibilityIdentifier` or `Text("…")`.
+
+It is a guess. One match opens, several are listed, and none says so. Text that
+comes from data, and views from binary dependencies, are not found.
+
+The button needs a server and a local `loupe` command newer than v0.18.0, and a
+workspace folder on this machine; a remote workspace has no button.
+
 ## Connection settings
 
 The extension tries `https://localhost:18456`, then `http://127.0.0.1:18456`.

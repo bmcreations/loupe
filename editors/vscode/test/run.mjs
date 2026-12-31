@@ -2,7 +2,7 @@
 import test from 'node:test';
 import vm from 'node:vm';
 import { setImmediate } from 'node:timers/promises';
-import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import assert from 'node:assert/strict';
@@ -37,12 +37,17 @@ const FIELDS = {
   'loupe.ready': ['capabilities', 'nonce', 'type', 'v'],
   'loupe.state': ['claim', 'follow', 'label', 'paused', 'state', 'target', 'type'],
   'loupe.openSource': ['file', 'line', 'type'],
+  'loupe.likelySource': ['desc', 'id', 'parentId', 'text', 'type'],
   'loupe.flagRaised': ['flagId', 'target', 'type'],
 };
 
 test('every bridge message kept has exactly its defined fields', () => {
   const kept = [...bridge.hostToView, ...bridge.viewToHost].filter((c) => c.want !== null);
-  for (const { name, want } of kept) assert.deepEqual(Object.keys(want).sort(), FIELDS[want.type], name);
+  for (const { name, want } of kept) {
+    // A hello says likelySource only when the host can search.
+    const fields = Object.keys(want).filter((key) => !(want.type === 'loupe.hello' && key === 'likelySource'));
+    assert.deepEqual(fields.sort(), FIELDS[want.type], name);
+  }
   assert.deepEqual([...new Set(kept.map((c) => c.want.type))].sort(), Object.keys(FIELDS).sort());
 });
 
@@ -107,6 +112,7 @@ async function editor(t, options = {}) {
     },
     env: { clipboard: { writeText: text => copied.push(text) } },
     Range: class { constructor(...coords) { this.coords = coords; } },
+    Uri: { joinPath: (base, ...parts) => ({ ...base, fsPath: path.join(base.fsPath, ...parts) }) },
   };
   const subscriptions = [];
   t.after(async () => { for (const sub of subscriptions) await sub.dispose(); });
@@ -466,3 +472,130 @@ test('file credentials stay out of the document and an invalid pairing response 
   assert.match(view.webview.html, /data-state="error"/);
   assert.ok(![view.webview.html, ...logs].join('').includes(token));
 });
+
+// The hello the webview posts into the frame.
+function helloFrom(html) {
+  const sent = [], events = {};
+  const listen = (name, fn) => { events[name] = fn; };
+  vm.runInNewContext(html.match(/<script nonce="[^"]+">([\s\S]+)<\/script>/)[1], {
+    acquireVsCodeApi: () => ({ postMessage: noop }),
+    document: { querySelector: () => ({ contentWindow: { postMessage: msg => sent.push(msg) }, src: server, addEventListener: listen }) },
+    window: { addEventListener: listen }, URL, setInterval: noop, setTimeout: noop,
+  });
+  events.load();
+  return structuredClone(sent[0]);
+}
+
+test('likely source is offered only for a local folder and a loupe that has the command', async t => {
+  network(t);
+  let supported = true;
+  const find = t.mock.method(client, 'findBinary', async () => '/mock/loupe');
+  t.mock.method(client, 'likelySupport', async () => supported);
+  const { resolve, view, workspace } = await editor(t);
+  for (const folders of [undefined, [], [{ uri: { scheme: 'vscode-remote', path: '/project' } }]]) {
+    workspace.workspaceFolders = folders;
+    await resolve();
+    assert.equal(helloFrom(view.webview.html).likelySource, undefined);
+  }
+  assert.equal(find.mock.callCount(), 0);
+  workspace.workspaceFolders = [{ uri: { scheme: 'file', fsPath: tmpdir() } }];
+  await resolve();
+  assert.equal(helloFrom(view.webview.html).likelySource, true);
+  supported = false;
+  await resolve();
+  assert.equal(helloFrom(view.webview.html).likelySource, undefined);
+});
+
+test('likely source opens one hit, lists several, says when there are none and stays in the workspace', async t => {
+  network(t);
+  const root = mkdtempSync(path.join(tmpdir(), 'loupe-likely-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const uri = file => ({ scheme: 'file', fsPath: path.join(root, file) });
+  for (const dir of ['app', 'outside']) {
+    mkdirSync(uri(dir).fsPath);
+    writeFileSync(uri(dir + '/View.swift').fsPath, '');
+  }
+  symlinkSync(uri('outside').fsPath, uri('app/link').fsPath);
+  let answer = { hits: [], partial: false };
+  t.mock.method(client, 'findBinary', async () => '/mock/loupe');
+  t.mock.method(client, 'likelySupport', async () => true);
+  const search = t.mock.method(client, 'likelySource', async () => {
+    if (answer instanceof Error) throw answer;
+    return answer;
+  });
+  const { resolve, view, send, window, workspace, opened, notices, logs } = await editor(t);
+  workspace.workspaceFolders = [{ uri: uri('app') }];
+  workspace.asRelativePath = item => path.relative(root, item.fsPath);
+  workspace.getWorkspaceFolder = () => ({ uri: uri('app') });
+  const picks = [];
+  window.showQuickPick = (choices, options) => { picks.push({ choices, options }); return choices.at(-1); };
+  await resolve();
+
+  const node = { type: 'loupe.likelySource', id: '', text: 'Save', desc: '', parentId: 'form' };
+  await send(node);
+  await send({ ...ready, nonce: nonce(view.webview.html) });
+  await send({ type: 'loupe.likelySource', parentId: 'form' });
+  await send({ type: 'loupe.likelySource', text: ['Save'] });
+  assert.equal(search.mock.callCount(), 0, 'nothing before sign-in, nothing for a malformed message');
+
+  const hit = { file: 'View.swift', line: 12, why: '"Save"' };
+  answer = { hits: [hit], partial: false };
+  await send(node);
+  assert.deepEqual(search.mock.calls[0].arguments, ['/mock/loupe', uri('app').fsPath, node]);
+  assert.deepEqual(opened[0][0], uri('app/View.swift'));
+  assert.deepEqual(opened[0][1].selection.coords, [11, 0, 11, 0]);
+  assert.deepEqual(picks, []);
+  assert.deepEqual(notices, ['Likely source (a guess): app/View.swift:12']);
+
+  answer = { hits: [hit, { ...hit, line: 30 }], partial: false };
+  await send(node);
+  assert.deepEqual(picks[0].choices.map(c => c.label), ['app/View.swift:12', 'app/View.swift:30']);
+  assert.equal(picks[0].options.title, 'Likely source (a guess)');
+  assert.deepEqual(opened[1][1].selection.coords, [29, 0, 29, 0]);
+
+  answer = { hits: [hit], partial: true };
+  window.showQuickPick = noop;
+  await send(node);
+  assert.equal(opened.length, 2, 'one hit of a cut search is asked about, not opened');
+
+  answer = { hits: [], partial: false };
+  await send(node);
+  answer = { hits: [
+    { file: '../outside/View.swift', line: 1 }, { file: uri('outside/View.swift').fsPath, line: 1 },
+    { file: 'link/View.swift', line: 1 }, { file: 'View.swift', line: 0 },
+  ], partial: true };
+  await send(node);
+  assert.equal(opened.length, 2);
+  assert.deepEqual(notices.slice(1), ['No likely source found.', 'No likely source found before the search stopped.']);
+
+  answer = new Error('Save ' + token);
+  await send(node);
+  assert.equal(notices.at(-1), 'Could not search for the likely source.');
+  assert.deepEqual(logs, ['Could not search for the likely source.']);
+});
+
+test('the likely-source client sends the node on stdin and reads a binary without the command as unsupported',
+  { skip: process.platform === 'win32' }, async t => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'loupe-cli-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const script = (name, body) => {
+      const file = path.join(dir, name);
+      writeFileSync(file, '#!/bin/sh\n' + body);
+      chmodSync(file, 0o755);
+      return file;
+    };
+    const current = script('current', `[ "$2" = -h ] && exit 0
+[ "$*" = likely-source ] || exit 3
+cat > stdin.json
+echo '{"hits":[{"file":"View.swift","line":1,"why":"x"}],"partial":true}'
+`);
+    const old = script('old', 'exit 2\n');
+    assert.equal(await client.likelySupport(current), true);
+    assert.equal(await client.likelySupport(old), false);
+    const node = { id: 'save', text: "it's $(x)", desc: '', parentId: '' };
+    assert.deepEqual(await client.likelySource(current, dir, { type: 'loupe.likelySource', ...node }),
+      { hits: [{ file: 'View.swift', line: 1, why: 'x' }], partial: true });
+    assert.deepEqual(JSON.parse(readFileSync(path.join(dir, 'stdin.json'), 'utf8')), node);
+    await assert.rejects(client.likelySource(old, dir, node));
+    await assert.rejects(client.likelySource(script('junk', 'cat >/dev/null\necho "{}"\n'), dir, node));
+  });

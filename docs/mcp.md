@@ -475,14 +475,14 @@ session's agent name is `claude`.
   `loupe mcp` searches its working directory (never `/` or the home
   directory) for each node's text or desc as a string literal, and for its
   id: an Android view id as `R.id.<name>` or `@+id/<name>`, another id as a
-  quoted string. Text kept in a resource is followed to the code that reads
+  quoted string, each as a whole word. Text kept in a resource is followed to the code that reads
   it: an Android `<string name="k">` (escapes such as `\'` undone) to
   `R.string.k`, `Res.string.k` (Compose Multiplatform) and `@string/k`, an
   iOS `.strings` or `.xcstrings` key to the quoted key. App code comes
   first, then the resource line; tests and comments only when nothing else
   matches. Text that comes from data matches nothing, and the message then
-  names no source. The search skips hidden and build directories and stops
-  after 300 ms. With `-edit`, the message also quotes the numbered lines
+  names no source. The search skips hidden and build directories and
+  symlinks, and stops after 300 ms. With `-edit`, the message also quotes the numbered lines
   around the first match, so an agent can change them with `edit_source`
   without reading the file.
 - Flags already on the server when `loupe mcp` starts are not sent.

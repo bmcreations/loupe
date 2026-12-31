@@ -322,6 +322,33 @@ that would fix each one. So does running without a terminal. Both ways it exits
 arguments exit 2, as does a `-url` that is not a loopback address. `-token` is
 the master token, as for `loupe pair`.
 
+## Guess where a node is drawn
+
+`likely-source` searches the current directory for the lines that likely draw
+one UI node. It reads the node from stdin, talks to no server and needs no
+token:
+
+```sh
+echo '{"id":"","text":"Tap me","desc":"","parentId":""}' | loupe likely-source
+```
+
+```json
+{"hits":[{"file":"App.swift","line":20,"why":"\"Tap me\""}],"partial":false}
+```
+
+`id`, `text` and `desc` are the node's, as `ui` reports them, and at least one
+must be set. `parentId`, the nearest ancestor's id, only orders the hits. Each
+field is at most 2048 bytes. The answer lists up to four lines, with paths
+relative to the current directory; `partial` is true when there were more, or
+the search ran out of its 300 ms or its file limit. No hits is exit status 0,
+and input it cannot read is exit status 2. It searches as `loupe mcp` does for
+a flag ([mcp.md](mcp.md)), so it refuses `/` and the home directory.
+
+A hit is a guess. It names a line that holds the node's identifier or words,
+not the line that built the view: text that comes from data matches nothing,
+and two views with the same words both match. The VS Code extension runs this
+command for its **Find likely source** button.
+
 ## Share one device
 
 `loupe share` gives a person a browser link to one device on this Mac, and

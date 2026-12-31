@@ -30,6 +30,12 @@ function parseViewMessage(data) {
         return { type, file, line };
       }
       break;
+    case 'loupe.likelySource': {
+      const field = s => text(s) && s.length <= 512 && !/[\x00-\x1f]/.test(s) ? s : '';
+      const node = { id: field(data.id), text: field(data.text), desc: field(data.desc), parentId: field(data.parentId) };
+      if (node.id || node.text || node.desc) return { type, ...node };
+      break;
+    }
     case 'loupe.flagRaised':
       if (positive(flagId) && text(target) && target) return { type, flagId, target };
       break;
@@ -41,14 +47,14 @@ function acceptsViewEvent(event, frameWindow, loupeOrigin) {
   return !!frameWindow && event.source === frameWindow && event.origin === loupeOrigin;
 }
 
-function bridge(parse, accepts, nonce) {
+function bridge(parse, accepts, nonce, likelySource) {
   const host = acquireVsCodeApi();
   const frame = document.querySelector('iframe');
   const { origin, searchParams } = new URL(frame.src);
   const mode = searchParams.get('follow');
   let ready = false;
   function hello() {
-    frame.contentWindow.postMessage({ type: 'loupe.hello', v: 1, nonce }, origin);
+    frame.contentWindow.postMessage({ type: 'loupe.hello', v: 1, nonce, ...(likelySource && { likelySource }) }, origin);
   }
   frame.addEventListener('load', () => {
     ready = false;
@@ -83,7 +89,7 @@ const messages = {
   error: 'Could not open Loupe.',
 };
 
-function html(state, nonce, url) {
+function html(state, nonce, url, likelySource = false) {
   const scriptNonce = randomBytes(16).toString('base64');
   const origin = url ? url.origin : "'none'";
   const csp = `default-src 'none'; frame-src ${origin}; script-src 'nonce-${scriptNonce}'; style-src 'unsafe-inline'`;
@@ -96,7 +102,7 @@ function html(state, nonce, url) {
     ? `<iframe title="Loupe" src="${url.href.replaceAll('&', '&amp;')}" referrerpolicy="no-referrer"></iframe>`
     : `<main><p>${messages[state]}</p>${controls[state] || ''}</main>`;
   const script = url
-    ? `(${bridge})(${parseViewMessage}, ${acceptsViewEvent}, "${nonce}");`
+    ? `(${bridge})(${parseViewMessage}, ${acceptsViewEvent}, "${nonce}", ${likelySource});`
     : `const host = acquireVsCodeApi();
        for (const button of document.querySelectorAll('button')) {
          button.onclick = () => host.postMessage({ type: button.id, nonce: "${nonce}" });

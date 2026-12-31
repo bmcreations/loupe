@@ -287,6 +287,16 @@ settings but lets only its own pages frame a view, unless the flag is given.
 An embedded view needs HTTPS or a localhost address. Over plain HTTP to a LAN
 address, browsers don't store a `Secure` cookie or send `Sec-Fetch-*`.
 
+The view and its host talk over `postMessage`. One message carries words from
+the device's screen. A host whose hello says `likelySource` gets a **Find
+likely source** button in the inspector, and pressing it sends the node's
+identifier, text, description and nearest ancestor's identifier to the host.
+Nothing is sent before the press. A node's value is never sent, nor a password
+field's text or description. Text is also left out of an `EditText` and of a
+node whose text is its value; a text input that reports neither sends its text.
+The VS Code extension gives the four to `loupe likely-source` on stdin and does
+not log them.
+
 Codes waiting to be redeemed are saved in `sessions.json` under `embedCodes`,
 apart from ordinary ones. An older loupe started on the same file doesn't see
 them, so it can't redeem one as a full browser session.
