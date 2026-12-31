@@ -4,7 +4,8 @@ To use an extension rather than write one, run `loupe ext add <name>`, and
 loupe fetches, builds and runs it. [Managed extensions](#managed-extensions)
 has what loupe does with it from then on, and
 [getting-started.md](getting-started.md#6-add-liveswap) walks through adding
-liveswap.
+liveswap. For React Native console logs and Expo Router files, see
+[Metro (React Native) logs](#metro-react-native-logs).
 
 **Version 0.** This contract may still change, and isn't stable yet.
 
@@ -566,6 +567,304 @@ they don't vet the code.
 
 Keep data an extension writes outside the repo. `~/Library/Caches/loupe/<name>/`
 is a good default.
+
+## Metro (React Native) logs
+
+The `metro` extension reads a running app's JavaScript console through Metro,
+with symbolicated `file:line` sources. It can also reload the app, find the
+component at a point on the screen, and list an Expo Router project's route
+files. Use it when device logs show a JavaScript error without the line in
+your code.
+
+### Install and read the first log
+
+It needs a Metro dev server on the same machine as loupe, and a development
+build on Hermes connected to it. The extension isn't in loupe's index, so add
+it by URL:
+
+```sh
+loupe ext add metro -url https://github.com/bmcreations/loupe-metro
+```
+
+loupe builds and runs it as a [managed extension](#managed-extensions). Its
+code runs on your machine with loupe's token, and the CLI says so when you add
+it.
+
+Start Metro (`npx expo start`, or `npx react-native start`), open the app, and
+run these from the project directory:
+
+```sh
+loupe ext call metro status
+loupe ext call metro logs
+```
+
+`status` should show `"reachable": true` and one or more `pages`. The first
+`logs` opens a debugger session in the app and returns what Hermes replays:
+
+```json
+{
+  "entries": [
+    {
+      "seq": 1,
+      "ts": 1767139200000,
+      "level": "log",
+      "kind": "console",
+      "text": "cart loaded",
+      "source": "src/app/cart.tsx:23",
+      "buffered": true
+    }
+  ],
+  "next": 1,
+  "dropped": 0,
+  "session": {"page": "PAGE_ID", "deviceName": "iPhone 17 Pro", "appId": "com.example.app", "state": "attached", "multiDebugger": true}
+}
+```
+
+To wait for what comes next, pass `next` back as `after`. Reproduce the
+problem, then:
+
+```sh
+loupe ext call metro 'logs?after=1&wait=20'
+```
+
+`wait` holds the request for up to 30 s until a matching entry arrives. Without
+`after`, a request that already has entries returns at once.
+
+### Call it from an agent
+
+Over MCP, the same requests go through `call_extension`:
+
+```json
+{"name": "metro", "path": "logs?level=error&project=/path/to/app"}
+```
+
+```json
+{"name": "metro", "path": "logs?after=1&wait=20&page=PAGE_ID"}
+```
+
+```json
+{"name": "metro", "method": "POST", "path": "attach?page=PAGE_ID"}
+```
+
+`ext call` sends the directory it runs in, so the extension refuses a dev
+server that serves some other project. `call_extension` sends no directory.
+Pass `project=` with the app's absolute path to get the same check.
+
+### Routes
+
+| Request | What it does |
+|---|---|
+| `GET status` | Dev server kind and project name, listed pages, open sessions |
+| `GET pages` | Listed pages, each with `id`, `deviceName`, `appId`, `multiDebugger` |
+| `GET logs` | Log entries; opens a session if the page has none |
+| `POST attach` | Opens a session, or reopens a `displaced` or `lost` one |
+| `POST reload` | Reloads the app's JavaScript |
+| `GET source` | The component at a point, with where it's defined |
+| `POST detach` | Closes the session and discards its entries |
+| `GET routes` | Expo Router route files |
+
+Every route takes `metro=<port>` (default 8081, from 1024 to 65535). `logs`
+also takes:
+
+| Parameter | Value |
+|---|---|
+| `after` | A sequence number; returns entries after it, oldest first |
+| `wait` | Seconds, capped at 30 |
+| `level` | Comma list of `debug`, `log`, `info`, `warn`, `error` |
+| `kind` | Comma list of `console`, `exception`, `host`, `bundler` |
+| `text` | Case-insensitive substring |
+
+### Choose a page
+
+`logs`, `attach`, `detach` and `source` pick a page by `page=<id>`, then
+`target=`, and otherwise take the only page listed. `reload` and
+`attach?exclusive=1` are stricter: they always need `target=`, never fall back to
+the only page, and refuse a page known to belong to another target. On Android
+and physical devices pass them `page=` as well.
+
+`target=` takes a loupe target's id or serial and works only for an iOS
+simulator whose name no other booted simulator has. **On Android, use
+`page=`.** Metro names an Android page after the model, release and API level,
+which matches neither the serial nor the AVD name, and two emulators of one
+image look the same. Physical devices need `page=` too. A reload can change a
+page's id, so read `pages` again when an id stops working.
+
+### Sources
+
+`source` is the first frame outside `node_modules`, as a path relative to the
+project or its repository. For a console call or a throw it names that line.
+A `componentStack` source points inside the component's **definition**, not at
+the JSX that rendered it. Host components have none.
+
+To go from a point on the screen to a component, pass device pixels, as
+`/api/ui` reports them, and `target=`:
+
+```sh
+loupe ext call metro 'source?x=540&y=1200&target=avd:Pixel_10&page=PAGE_ID'
+```
+
+`target=` is required here because loupe's screen size for it converts pixels to
+the app's layout units. On Android add `page=`, and pass the page of that same
+device: nothing checks that the two match. The answer is
+`{"component", "source", "owners"}`, where `component` is the nearest one outside
+`node_modules` when there is one, and each `source` is a **definition**, left out
+when React gives no position. It runs a fixed, read-only function in the app and
+needs a page that allows more than one debugger.
+
+### Expo Router files
+
+`routes` needs Metro running and `expo-router` listed in the project's
+`package.json`. It reads `src/app` if that directory exists, and `app`
+otherwise:
+
+```sh
+loupe ext call metro routes
+```
+
+The answer has `root`, `routes` (each with `file`, `href`, `dynamic` and
+`kind`) and `truncated`. The encoded answer stays under 60,000 bytes: the list
+stops before the first route that would not fit, and `truncated: true` says so.
+It also sets it when the scan stops at 2,000 files or 2,000 directories. It
+reads file names, so it lists what is on disk, not what the app
+has registered. A custom router root (`expo.extra.router.root`) isn't read, and
+platform files such as `.ios.tsx` are skipped.
+
+### Reload and Fast Refresh
+
+A reload restarts the app's JavaScript and loses component state. It needs
+`target=` and loupe's approval:
+
+```sh
+loupe ext call metro 'reload?target=sim:UDID&wait=20' -method POST
+```
+
+```json
+{"name": "metro", "method": "POST", "path": "reload?target=avd:Pixel_10&page=PAGE_ID&wait=20&project=/path/to/app"}
+```
+
+The answer is `{"reloaded", "next", "ready"}`. `next` is the log cursor from
+before the reload, so `logs?after=<next>` shows everything since. `ready` says
+whether the app logged React Native's `Running "…"` line within `wait` (default
+10 s, at most 30 s).
+
+Fast Refresh has no route and reports no success. Save the file, then read
+`logs?after=<next>&wait=20`. A failed build shows up as a `bundler` entry while
+a session on that port is open.
+
+### Claims, approval and release
+
+Reading logs, routes and `source` takes no claim. Opening a session does attach
+a debugger to the running app, so end it with `POST detach` when you're done.
+If you drive the device to reproduce a bug, claim it and release it as usual (see
+[Calling loupe](#calling-loupe)).
+
+`reload` and `attach?exclusive=1` can disrupt the person at the device, so the
+extension sends nothing to Metro until loupe allows the caller. It claims
+`target` with your `X-Loupe-Agent` and `X-Loupe-Session`, then asks
+[`POST /api/arbitrate`](agent-api.md#arbitration-for-extensions). Each call is approved on its own.
+
+- Pass a canonical target id, `sim:<udid>` or `avd:<name>`. An emulator serial
+  is refused.
+- A caller without an agent name gets 400 `agentRequired`. `ext call` and
+  `loupe mcp` send one.
+- `ext call` sends a session only with `-session` or `LOUPE_SESSION`. Use the
+  same identity you claimed with.
+- A refusal is loupe's own: 409 `handsOff`, `claimedBy`, `interrupted` or
+  `humanHeld`. Don't retry around it. For `humanHeld`, wait `retryAfterMs`.
+- **The claim stays yours, even after a refusal.** Release it with
+  `loupe release <target>` or the `release` tool.
+- A loupe without `/api/arbitrate` gets you 502 `arbitrationUnavailable`.
+
+A person can still touch the device between the approval and the reload.
+
+A page that takes only one debugger is never attached on its own, and `logs`
+answers 409 `exclusiveDebugger`. To take it, which disconnects React Native
+DevTools:
+
+```sh
+loupe ext call metro 'attach?exclusive=1&target=sim:UDID' -method POST
+```
+
+Once it's attached, `reload` works on that page too, and the extension reopens
+the session the reload closed for up to 30 s. If the socket drops for any other
+reason, the session becomes `lost` until you ask again.
+
+### What gets dropped or cut
+
+Entries live in memory, up to 2 MiB per page, and the oldest go first. A
+restart of the extension loses them all. `dropped` counts the entries that are
+gone from between your `after` and `next`. One answer holds at most 60,000
+bytes, so keep reading with `after=<next>`; `after=0` starts at the oldest
+entry. Without `after` you get the newest ones.
+
+An entry is at most 16 KiB: text is cut at 4 KiB and stacks at 8 frames, and
+`truncated: true` marks a shortened entry. `buffered: true` marks one replayed
+by Hermes from before the session opened. The replay is bounded, so it isn't
+the app's whole history.
+
+### Logs can hold secrets
+
+**Log text is not redacted.** A token or an email address your app prints is
+returned as is, to anyone with loupe's token, and lands in an agent's
+transcript. Share-scoped sessions get 403 on extension routes. The extension
+writes no entries to disk and returns no absolute source paths, but it can't
+clean the text of a message.
+
+### Compatibility
+
+Development builds on Hermes only: a release build has no inspector page. The
+app must allow more than one debugger, which React Native 0.85 and later can,
+or you take it with `attach?exclusive=1`.
+The behaviour was observed on React Native 0.88.1 with Expo 58.1, on an iOS
+simulator and an Android emulator. The default `expo start` allowed several
+debuggers there; starting with `EXPO_UNSTABLE_HEADLESS=1` did not.
+
+LogBox and red box state aren't reported, and entries hidden by
+`LogBox.ignoreLogs` still are. A native failure to load the bundle stays in
+loupe's device logs and crash reports.
+
+### Errors
+
+Errors are JSON with `error` and `message`, and `ambiguousPage` adds
+`candidates`. `ext call` exits 1 for a status of 400 or more.
+`call_extension` reports the status in its text instead of failing the tool.
+
+| Status and `error` | What to do |
+|---|---|
+| 400 `badRequest` | Fix the parameter the message names |
+| 400 `agentRequired` | Send `X-Loupe-Agent` |
+| 401 `unauthorized` | Call through loupe, or send loupe's token |
+| 404 `noComponent` | No component at that point; check the coordinates against `/api/ui` |
+| 404 `noRouter` | The project has no `expo-router` dependency or router directory, or the server names no project |
+| 409 `wrongProject` | Run from the app's directory, fix `project=`, or pick its `metro=` port |
+| 409 `ambiguousPage` | Pass `page=` from `candidates`; with no page listed, open the app |
+| 409 `exclusiveDebugger` | `attach?exclusive=1`, or use a build that allows more than one debugger. After `displaced`, `POST attach` |
+| 409 `handsOff`, `claimedBy`, `interrupted`, `humanHeld` | Loupe refused the reload or attach; see [Claims](#claims-approval-and-release) |
+| 502 `notMetro` | Another program holds the port; pass the right `metro=` |
+| 502 `reloadFailed` | The app refused the reload or its socket failed; check `status` |
+| 502 `arbitrationUnavailable` | Update loupe, or check that it answers |
+| 502 `uiUnavailable` | `source` couldn't read the screen size; check `target=` |
+| 503 `noMetro` | Start Metro, or pass its port |
+| 503 `notAttached` | No open socket to the app, so no reload was sent; try again |
+| 503 `pageUnavailable` | The app didn't answer `source`; try again once it's running |
+
+A session's `state` is `attached`, `reconnecting`, `displaced` (another
+debugger took the page; `POST attach` takes a session back where the app allows
+it) or `lost` (another project took the port).
+
+If loupe itself answers 404 for `metro`, it isn't registered. A 502 from the
+proxy means it isn't answering. Check `loupe ext list` and the log path it
+prints. The extension accepts only a loopback loupe URL, so it won't start
+under a loupe whose `-addr` names another host.
+
+### The probe is not the extension
+
+The extension's repository also has `probe/`, a development tool that bypasses
+loupe: no token, claim or project check. `probe record` forwards **any CDP
+request** you type on stdin, including `Runtime.evaluate`, which runs arbitrary
+code in the app, and prints every message raw. `probe list` prints absolute
+project paths. Don't expose it to an agent or a network, and treat its output
+as containing secrets.
 
 ## Building one
 
