@@ -99,6 +99,12 @@ func (s *Session) AgentFailed() {
 	s.control(func(a *Arbiter, now time.Time) []ControlChange { return a.AgentFailed(now) })
 }
 
+// AgentAllowed records that the named agent was told it may act, which ends
+// its "waiting" banner and no other's without showing it driving.
+func (s *Session) AgentAllowed(name string) {
+	s.control(func(a *Arbiter, now time.Time) []ControlChange { return a.AgentAllowed(name, now) })
+}
+
 // AgentGone ends the named agent's "driving" or "waiting" banner at once,
 // for an agent whose claim on the target ended.
 func (s *Session) AgentGone(name string) {

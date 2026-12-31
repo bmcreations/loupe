@@ -234,6 +234,16 @@ func (a *Arbiter) AgentFailed(now time.Time) []ControlChange {
 	return changes
 }
 
+// AgentAllowed records that the agent name was told it may act, by a caller
+// whose action does not reach the device through loupe. If it is the one shown
+// waiting it goes idle; one shown driving, or another agent, is left as it is.
+func (a *Arbiter) AgentAllowed(name string, now time.Time) []ControlChange {
+	if a.agent != AgentWaiting || a.agentName != name {
+		return a.Tick(now)
+	}
+	return a.AgentFailed(now)
+}
+
 func (a *Arbiter) agentIs(state, name string, now time.Time) []ControlChange {
 	var changes []ControlChange
 	if state != a.agent || name != a.agentName {

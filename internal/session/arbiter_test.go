@@ -213,6 +213,26 @@ func TestAnAllowedAgentWhoseActionFailsIsNoLongerWaiting(t *testing.T) {
 	}
 }
 
+// Being told it may act ends only the named agent's wait, and undoes no drive.
+func TestAgentAllowedEndsOnlyItsOwnWait(t *testing.T) {
+	a := NewArbiter(5 * time.Second)
+	a.Human(1, at(0))
+	a.Agent("bot", at(1000))
+	if c := a.AgentAllowed("other", at(6000)); len(c) != 1 || c[0].State != "free" {
+		t.Errorf("another agent allowed = %+v, want the hold's end alone", c)
+	}
+	if st := a.State(); st.Agent != AgentWaiting || st.AgentName != "bot" {
+		t.Errorf("State = %+v, want bot waiting", st)
+	}
+	if c := a.AgentAllowed("bot", at(6100)); len(c) != 1 || c[0].Agent != AgentIdle {
+		t.Errorf("AgentAllowed = %+v, want idle", c)
+	}
+	a.AgentActed("bot", at(6200))
+	if c := a.AgentAllowed("bot", at(6300)); len(c) != 0 {
+		t.Errorf("AgentAllowed while driving = %+v, want nothing", c)
+	}
+}
+
 // A failed action does not undo an agent shown driving: its last action that
 // landed did reach the device.
 func TestAFailedActionLeavesAnAgentDriving(t *testing.T) {

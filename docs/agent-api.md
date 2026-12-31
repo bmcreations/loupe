@@ -2876,7 +2876,8 @@ as `/api/input`. `GET /api/files` is refused on hands off and on another
 agent's claim, but not by the human hold. Other reads are never refused.
 
 When more than one applies, an agent is told hands off first, then another
-agent's claim, then the human hold. None of them refuses a person: a live
+agent's claim, then an [interrupt](flags.md#interrupts) it has not read, then
+the human hold. None of them refuses a person: a live
 `X-Loupe-Viewer` id for any session is the picker acting for them.
 
 ### Arbitration for extensions
@@ -2891,24 +2892,30 @@ would get at that moment, and does nothing to the device. The body is ignored.
 | 200 `{"target":"<id>","allowed":true}` | The agent may act now. |
 | 409 | It may not. `code` is `handsOff`, `claimedBy`, `claimLapsed`, `interrupted` or `humanHeld`, with the body and `Retry-After` an input refusal has. |
 | 400 | No `target`, neither `X-Loupe-Agent` nor `X-Loupe-Session`, or one of them over 64 characters or not printable ASCII. |
-| 404 | No such target, or a server from before this route, which answers plain text. |
+| 404 | No such target, or a server from before this route, which answers plain text. When that server is the target's owner, the 404 is JSON. |
 | 502 | The target is on another loupe server that is down or did not answer the question. |
 
-Only a 200 with `allowed: true` is leave to act. Treat every other answer, a
-timeout included, as a refusal.
+Only a 200 with `allowed: true` and the `target` you asked about is leave to
+act. Treat every other answer, a timeout included, as a refusal.
 
 - The caller is `X-Loupe-Agent` and `X-Loupe-Session`, as on input, so another
   session of the same agent is refused as `claimedBy`. `X-Loupe-Viewer` is not
   read: a live viewer id neither gets past a refusal nor starts a hold.
+- Ask by the target's `id` from `GET /api/targets`. A running emulator's serial
+  finds it too, but the answer names `avd:<name>`: ask about `emulator-5554` and
+  `target` is not the id you sent.
 - It takes no claim. An unclaimed target answers 200, as a tap on it would, so
-  an extension claims with `POST /api/claims` first. A 200 to the claim's
-  holder renews the lease, as input does.
+  an extension claims with `POST /api/claims` first, and asks only when that
+  answers 200. A 200 to the claim's holder renews the lease, as input does.
 - The answer reserves nothing. A person can touch the device right after it, so
   ask before each action, and act with no other call in between.
-- A refusal shows the agent as waiting in viewers, as a refused tap does. A 200
-  clears that and does not show it as driving.
-- On another loupe server's target, a person at this server's viewers refuses
-  it here, and the owner decides the rest.
+- A `humanHeld` refusal shows the agent as waiting, in viewers and the picker,
+  as a refused tap does. A 200 clears its own wait, not another agent's, and
+  does not show it as driving.
+- On another loupe server's target, this server refuses for an interrupt raised
+  here that the agent has not read, and for a person at its own viewers. The
+  owner decides the rest. The owner's error keeps its status and `Retry-After`,
+  and one that is not loupe's JSON is replaced by a JSON error.
 - A share's token gets 403.
 
 ### In the picker
@@ -2920,8 +2927,9 @@ of `claim.waiters` to the row: "Claimed by claude · 2 waiting".
 Two more fields come from refusals, also with or without an open session:
 
 - `waiting {agent, session, since}`: an agent a person's hold is refusing.
-  `since` is its first refusal in the run. It clears when the agent's next
-  action goes through, or 20 seconds after its last refusal.
+  `since` is its first refusal in the run. It clears when an agent's next
+  action goes through, when `POST /api/arbitrate` allows the same agent and
+  session, or 20 seconds after its last refusal.
 - `refused {agent, code, at}`: the last refusal on the target, any code, for
   a minute.
 

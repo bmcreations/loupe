@@ -41,12 +41,21 @@ that made it. An extension does not hold claims of its own. The claim
 rules are in [agent-api.md](agent-api.md).
 
 An action that reaches the app without going through loupe, such as a reload
-sent to Metro, skips those checks. Before each one, call
-`POST /api/claims?target=<id>` and then `POST /api/arbitrate?target=<id>`, both
-with the agent's two headers and without `X-Loupe-Viewer`. Act only when the
-second answers 200 with `"allowed": true`; pass a 409 back to the agent, and
-treat anything else, a timeout or a 404 from an older loupe included, as a
-refusal ([agent-api.md](agent-api.md#arbitration-for-extensions)).
+sent to Metro, skips those checks. Before each one, make two calls, both with
+the agent's two headers and without `X-Loupe-Viewer`:
+
+1. `POST /api/claims?target=<id>`. Go on only when it answers 200.
+2. `POST /api/arbitrate?target=<id>`. Act only when it answers 200 with
+   `"allowed": true` and a `"target"` equal to the id you sent.
+
+Pass a 409 from either back to the agent. Treat anything else, a timeout or a
+404 from an older loupe included, as a refusal
+([agent-api.md](agent-api.md#arbitration-for-extensions)).
+
+`<id>` is the target's `id` from `GET /api/targets`, such as `avd:<name>`,
+`sim:<udid>` or `mini/<id>`. Do not send a running emulator's serial: loupe
+finds the emulator by it but answers with the `avd:` id, so step 2 never
+matches, and step 1 has already claimed the emulator for the agent.
 
 To draw an agent the way the viewer does, ask `GET /api/agents?agent=<id>` for
 its display name and cursor colour rather than copying the palette

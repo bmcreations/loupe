@@ -49,12 +49,12 @@ func (s *Server) handleArbitrate(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	// For a peer target this covers only a person at this server's viewers.
+	// For a peer target this covers what this server holds: an interrupt
+	// raised here and not read yet, and a person at its own viewers.
 	if !s.arbitrate(w, r, t.ID(), extensionAction, c) {
 		return
 	}
-	// No action follows here, so a banner left waiting goes idle.
-	s.agentFailed(t.ID(), extensionAction, c)
+	s.agentAllowed(t.ID(), c)
 	if pt, ok := t.(*target.PeerTarget); ok {
 		s.arbitrateAtOwner(w, r, pt, c)
 		return
@@ -64,8 +64,10 @@ func (s *Server) handleArbitrate(w http.ResponseWriter, r *http.Request) {
 }
 
 // arbitrateAtOwner asks a peer target's owner, which holds its claims,
-// hands-off, interrupts and own viewers. Its refusal comes back unchanged,
-// and only its own allowed answer becomes a 200.
+// hands-off, own interrupts and own viewers. Only its own allowed answer
+// becomes a 200. A refusal keeps its status and Retry-After, and its body when
+// that is loupe's error JSON. Anything else, such as the plain text 404 of an
+// owner without the route, is replaced by an error that parses.
 func (s *Server) arbitrateAtOwner(w http.ResponseWriter, r *http.Request, pt *target.PeerTarget, c inputCaller) {
 	ctx, cancel := context.WithTimeout(r.Context(), agentTimeout)
 	defer cancel()
@@ -90,6 +92,15 @@ func (s *Server) arbitrateAtOwner(w http.ResponseWriter, r *http.Request, pt *ta
 	}
 	if retry != "" {
 		w.Header().Set("Retry-After", retry)
+	}
+	var e ErrorResponse
+	if json.Unmarshal(out, &e) != nil || e.Error == "" {
+		msg := fmt.Sprintf("%s's owner answered the arbitration with status %d", pt.ID(), status)
+		if status == http.StatusNotFound {
+			msg += "; its loupe may be older than POST /api/arbitrate"
+		}
+		writeJSON(w, status, ErrorResponse{Error: msg})
+		return
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)

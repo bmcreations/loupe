@@ -173,6 +173,66 @@ func TestArbitrateRefusesDuringAPersonsHold(t *testing.T) {
 	}
 }
 
+// The picker shows a refused agent waiting on the person. Its allowed retry
+// ends that, no one else's does, and it is not listed as driving.
+func TestArbitrateAllowedEndsOnlyTheCallersWait(t *testing.T) {
+	s, _, _ := arbServer(t)
+	sess, id := arbHeld(t, s)
+	row := func() TargetInfo {
+		t.Helper()
+		var rows []TargetInfo
+		_ = json.Unmarshal(serveOn(s, http.MethodGet, "/api/targets", "", nil).Body.Bytes(), &rows)
+		r := find(rows, "dev1")
+		if r == nil {
+			t.Fatal("dev1 not listed")
+		}
+		return *r
+	}
+	wantRefused(t, arbReq(s, arbS1), ErrCodeHumanHeld)
+	if w := row().Waiting; w == nil || w.Agent != "claude" || w.Session != "s1" {
+		t.Fatalf("refused: waiting = %+v, want claude s1", w)
+	}
+	sess.RemoveViewer(id)
+	for _, other := range []map[string]string{arbS2, {HeaderAgent: "codex", HeaderSession: "s1"}, {HeaderSession: "s1"}} {
+		wantAllowed(t, arbReq(s, other), "dev1")
+		if w := row().Waiting; w == nil || w.Session != "s1" {
+			t.Fatalf("%v allowed: waiting = %+v, want claude s1 still", other, w)
+		}
+	}
+	wantAllowed(t, arbReq(s, arbS1), "dev1")
+	if r := row(); r.Waiting != nil || r.DrivenBy != "" {
+		t.Errorf("allowed: waiting = %+v, drivenBy = %q, want neither", r.Waiting, r.DrivenBy)
+	}
+
+	// A caller with only a session is listed as "agent", and is matched so.
+	sess, _ = s.mgr.Session("dev1")
+	id, _ = sess.AddViewer()
+	sess.HumanInput(id)
+	noName := map[string]string{HeaderSession: "s3"}
+	wantRefused(t, arbReq(s, noName), ErrCodeHumanHeld)
+	sess.RemoveViewer(id)
+	wantAllowed(t, arbReq(s, noName), "dev1")
+	if w := row().Waiting; w != nil {
+		t.Errorf("no name allowed: waiting = %+v, want none", w)
+	}
+}
+
+// A running emulator's serial finds it, but the answer names its avd: id. A
+// caller that compares the two takes the serial's answer as a refusal.
+func TestArbitrateAnswersASerialUnderTheCanonicalID(t *testing.T) {
+	s, _, _ := arbServer(t)
+	adb, _ := pauseADB(t)
+	attachedEmulator(s.mgr, adb, "px", "emulator-5554")
+	for _, id := range []string{"emulator-5554", "avd:px"} {
+		wantAllowed(t, serveOn(s, http.MethodPost, "/api/arbitrate?target="+id, "", arbS1), "avd:px")
+	}
+	// Claiming by the serial claims the avd: id, so it is refused either way.
+	claimReq(s, http.MethodPost, "target=emulator-5554", "", arbS1)
+	for _, id := range []string{"emulator-5554", "avd:px"} {
+		wantRefused(t, serveOn(s, http.MethodPost, "/api/arbitrate?target="+id, "", arbS2), ErrCodeClaimed)
+	}
+}
+
 // A live viewer id lets a tap through. Here it changes nothing: it neither
 // passes a refusal, starts a hold, nor stands in for an agent's name.
 func TestArbitrateIgnoresAViewerID(t *testing.T) {
@@ -320,6 +380,121 @@ func TestPeerArbitrationIsTheOwners(t *testing.T) {
 	}
 }
 
+// peerWithViewer is a pair whose hub has a viewer on mini/rec and a hold short
+// enough to wait out. It returns the viewer's id and a call that waits until
+// nobody holds the target on the hub.
+func peerWithViewer(t *testing.T) (*pair, string, func()) {
+	t.Helper()
+	p := newPair(t, false)
+	p.h.flags = newFlagStore()
+	p.h.mgr.SetHumanHold(50 * time.Millisecond)
+	sess, err := p.h.mgr.Acquire(t.Context(), "mini/rec")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { p.h.mgr.Release("mini/rec") })
+	id, out := sess.AddViewer()
+	go func() {
+		for range out {
+		}
+	}()
+	return p, strconv.FormatUint(id, 10), func() {
+		t.Helper()
+		eventually(t, "the hub's hold ran out", func() bool { return !sess.ControlState().Held })
+	}
+}
+
+// endedInterrupt posts an interrupt on mini/rec at the hub as its viewer, ends
+// it, waits out the hold and returns the flag's id.
+func endedInterrupt(t *testing.T, p *pair, viewer, body string, free func()) string {
+	t.Helper()
+	w := p.hub(http.MethodPost, "/api/flags?target=mini/rec", body, HeaderViewer, viewer)
+	var f struct {
+		ID uint64 `json:"id"`
+	}
+	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &f) != nil || f.ID == 0 {
+		t.Fatalf("interrupt = %d %s", w.Code, w.Body)
+	}
+	id := strconv.FormatUint(f.ID, 10)
+	if w := p.hub(http.MethodPost, "/api/flags/end?id="+id, "", HeaderViewer, viewer); w.Code != http.StatusOK {
+		t.Fatalf("end = %d %s", w.Code, w.Body)
+	}
+	free()
+	return id
+}
+
+// The hub keeps the interrupts raised on it, and the owner never hears of
+// them. Once the person's hold ran out, nothing else stops the agent.
+func TestPeerActionsWaitForTheHubsInterruptToBeRead(t *testing.T) {
+	p, viewer, free := peerWithViewer(t)
+	me := []string{HeaderAgent, "claude", HeaderSession, "s1"}
+	tap := func(hdr ...string) *httptest.ResponseRecorder {
+		return p.hub(http.MethodPost, "/api/input?target=mini/rec", tapBody, hdr...)
+	}
+	ask := func() *httptest.ResponseRecorder {
+		return p.hub(http.MethodPost, "/api/arbitrate?target=mini/rec", "", me...)
+	}
+	id := endedInterrupt(t, p, viewer, `{"kind":"interrupt"}`, free)
+
+	stopped := func(when string) {
+		t.Helper()
+		for name, w := range map[string]*httptest.ResponseRecorder{"tap": tap(me...), "arbitrate": ask()} {
+			if e := errBody(t, w); w.Code != http.StatusConflict || e.Code != ErrCodeInterrupted || e.ID != id {
+				t.Errorf("%s: %s = %d %s, want 409 interrupted by %s", when, name, w.Code, w.Body, id)
+			}
+		}
+		if got := p.o.rec.taps(); len(got) != 0 {
+			t.Fatalf("%s: owner taps = %v, want none", when, got)
+		}
+	}
+	stopped("ended, unread")
+	// The person's own app reading it is not the agent reading it.
+	p.hub(http.MethodGet, "/api/flags?id="+id, "", HeaderViewer, viewer)
+	stopped("read by the person")
+
+	// Pointing moves nothing, and the person is not the one stopped.
+	if w := p.hub(http.MethodPost, "/api/input?target=mini/rec", `{"action":"move","x":1,"y":2}`, me...); errBody(t, w).Code == ErrCodeInterrupted {
+		t.Errorf("move = %d %s, want no interrupt", w.Code, w.Body)
+	}
+	if w := tap(HeaderViewer, viewer); w.Code != http.StatusOK {
+		t.Errorf("the person's tap = %d %s", w.Code, w.Body)
+	}
+	free()
+
+	if w := p.hub(http.MethodGet, "/api/flags?id="+id, "", me...); w.Code != http.StatusOK {
+		t.Fatalf("read = %d %s", w.Code, w.Body)
+	}
+	// The person's tap holds the owner too, through this hub's relay viewer.
+	osess, _ := p.o.mgr.Session("rec")
+	if _, err := osess.ReleaseHold(osess.ControlState().Holder); err != nil {
+		t.Fatal(err)
+	}
+	wantAllowed(t, ask(), "mini/rec")
+	if w := tap(me...); w.Code != http.StatusOK {
+		t.Errorf("tap after reading = %d %s", w.Code, w.Body)
+	}
+}
+
+// An interrupt sent to one session stops that one, on another server's target
+// as on this one's, and the owner's own refusals still come through.
+func TestPeerInterruptStopsTheSessionItNames(t *testing.T) {
+	p, viewer, free := peerWithViewer(t)
+	ask := func(session string) *httptest.ResponseRecorder {
+		return p.hub(http.MethodPost, "/api/arbitrate?target=mini/rec", "", HeaderAgent, "claude", HeaderSession, session)
+	}
+	id := endedInterrupt(t, p, viewer, `{"kind":"interrupt","to":{"agent":"claude","session":"s2"}}`, free)
+	if e := wantRefused(t, ask("s2"), ErrCodeInterrupted); e.ID != id {
+		t.Errorf("flag id = %q, want %s", e.ID, id)
+	}
+	wantAllowed(t, ask("s1"), "mini/rec")
+
+	p.owner(http.MethodPost, "/api/claims?target=rec", "", HeaderAgent, "claude", HeaderSession, "o1")
+	wantRefused(t, ask("s1"), ErrCodeClaimed)
+	p.owner(http.MethodDelete, "/api/claims?target=rec", "", HeaderAgent, "claude", HeaderSession, "o1")
+	p.owner(http.MethodPost, "/api/devices/handsoff?target=rec&on=1", "")
+	wantRefused(t, ask("s1"), ErrCodeHandsOff)
+}
+
 func TestPeerArbitrationWithTheOwnerDownIsNot200(t *testing.T) {
 	p := newPair(t, false)
 	p.o.ts.CloseClientConnections()
@@ -330,8 +505,9 @@ func TestPeerArbitrationWithTheOwnerDownIsNot200(t *testing.T) {
 	}
 }
 
-// Only the owner's own allowed answer is a 200. An owner without the route
-// says 404, and a success that is not this route's answer is a 502.
+// Only the owner's own allowed answer is a 200. A success that is not this
+// route's answer is a 502. A refusal keeps its status and Retry-After, and is
+// loupe's error JSON even when the owner's was not.
 func TestPeerArbitrationNeedsTheOwnersAnswer(t *testing.T) {
 	for _, tc := range []struct {
 		status int
@@ -344,8 +520,12 @@ func TestPeerArbitrationNeedsTheOwnersAnswer(t *testing.T) {
 		{http.StatusOK, `{"ok":true}`, http.StatusBadGateway},
 		{http.StatusOK, `<!doctype html>`, http.StatusBadGateway},
 		{http.StatusNoContent, ``, http.StatusBadGateway},
-		{http.StatusNotFound, `404 page not found`, http.StatusNotFound},
+		{http.StatusNotFound, "404 page not found\n", http.StatusNotFound},
 		{http.StatusServiceUnavailable, `{"error":"later"}`, http.StatusServiceUnavailable},
+		{http.StatusServiceUnavailable, `<h1>later</h1>`, http.StatusServiceUnavailable},
+		{http.StatusTooManyRequests, `{"ok":false}`, http.StatusTooManyRequests},
+		{http.StatusInternalServerError, `null`, http.StatusInternalServerError},
+		{http.StatusInternalServerError, ``, http.StatusInternalServerError},
 	} {
 		s, _, _ := arbServer(t)
 		var sent target.PeerRequest
@@ -353,7 +533,7 @@ func TestPeerArbitrationNeedsTheOwnersAnswer(t *testing.T) {
 			func(_ context.Context, _ string, req target.PeerRequest) (*target.PeerResponse, error) {
 				sent = req
 				if tc.status >= 300 {
-					return nil, &target.PeerError{Status: tc.status, Body: []byte(tc.body)}
+					return nil, &target.PeerError{Status: tc.status, Body: []byte(tc.body), ContentType: "text/plain", RetryAfter: "7"}
 				}
 				return &target.PeerResponse{Status: tc.status, Body: []byte(tc.body)}, nil
 			})
@@ -361,6 +541,18 @@ func TestPeerArbitrationNeedsTheOwnersAnswer(t *testing.T) {
 			map[string]string{HeaderAgent: "claude", HeaderSession: "s1", HeaderViewer: "7"})
 		if w.Code != tc.want {
 			t.Errorf("owner %d %s: arbitrate = %d %s, want %d", tc.status, tc.body, w.Code, w.Body, tc.want)
+		}
+		if w.Code >= 300 {
+			e := errBody(t, w)
+			if e.Error == "" || w.Header().Get("Content-Type") != "application/json" || strings.Contains(e.Error, "<h1>") {
+				t.Errorf("owner %d %s: refusal = %q %s, want loupe's error JSON", tc.status, tc.body, w.Header().Get("Content-Type"), w.Body)
+			}
+			if tc.body == `{"error":"later"}` && w.Body.String() != tc.body {
+				t.Errorf("owner's error = %s, want it unchanged", w.Body)
+			}
+			if tc.status >= 300 && w.Header().Get("Retry-After") != "7" {
+				t.Errorf("owner %d %s: Retry-After = %q, want 7", tc.status, tc.body, w.Header().Get("Retry-After"))
+			}
 		}
 		if sent.Header.Get(HeaderAgent) != "claude" || sent.Header.Get(HeaderSession) != "s1" || sent.Header.Get(HeaderViewer) != "" {
 			t.Errorf("forwarded headers = %v, want the agent and session alone", sent.Header)

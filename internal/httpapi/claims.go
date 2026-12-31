@@ -1457,6 +1457,23 @@ func (b *claimBook) acted(id, agent string) {
 	b.mu.Unlock()
 }
 
+// allowed ends the wait of the caller agent and session on id, for one told
+// it may act without an action reaching loupe. It is not shown driving, and
+// another caller's wait stays.
+func (b *claimBook) allowed(id, agent, session string) {
+	if b == nil {
+		return
+	}
+	if agent == "" {
+		agent = "agent"
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if w, ok := b.waiting[id]; ok && w.agent == agent && w.session == session {
+		delete(b.waiting, id)
+	}
+}
+
 // refusedAgent notes that agent was refused on id with code. A humanHeld
 // refusal also shows the agent waiting; one that was already waiting keeps
 // its first refusal's time.
