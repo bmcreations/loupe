@@ -602,14 +602,17 @@ leaves the install's 200, with `launch.ok` false and no `ready`.
 
 ##### What the answer tells you
 
-Three different things can be true of a launched app. `ready` reports each one
-apart:
+Use the signals in a successful `ready` response to check what Loupe observed.
 
 | Evidence | In the answer | What it says | What it does not say |
 |---|---|---|---|
 | Settled | `signals.settled` | The process was alive, its app was in front and one unchanging view tree was read for 250 ms. | What is on the screen. A splash screen that holds still settles. An animation that changes pixels and not the tree can settle too. |
 | Drawn (Android) | `signals.drawn` | A frame of the app's window completed after the launch was sent. | What the frame shows. It may be a blank window or a splash. |
 | Expected content | `signals.text` | Some node's text, description or value held your `expect`, matched case-sensitively as a substring. | That the node is visible: one that is covered or off screen counts. |
+
+On failure, `signals.settled` stays false. Read the error code to distinguish
+`expectMissing` (the tree held still but the text never appeared) from
+`unsettled` (the full condition did not hold long enough).
 
 Only `expect` tells one screen from another. Send it when you know a string
 the screen you want has and the splash does not. A tree that keeps changing,
