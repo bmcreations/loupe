@@ -106,8 +106,9 @@ components from your project count, not ones in `node_modules`. A node gets the
 row when its bounds match one component's, so let scrolling and animations
 finish, then refresh.
 
-While it is on, each refresh attaches a debugger to the app. That is why the
-button starts off every time, and turns off when you switch devices.
+Refreshing with **React sources** on can attach a debugger to the app.
+Closing **Inspect**, switching devices or losing the selected page turns
+the option off. Turn it on again to choose an app.
 
 ### Likely source
 

@@ -1006,7 +1006,11 @@ export function mount(layer, deps) {
     reactPages = pages;
     reactPagesError = error;
     if (!pages.length) reactFor = null;
-    else if (!pages.some((p) => p.id === mine.page)) mine.page = '';
+    else if (mine.page && !pages.some((p) => p.id === mine.page)) {
+      reactFor = null;
+      reactPages = [];
+      reactPagesError = 'The selected app disconnected. Turn React sources on again to choose an app.';
+    }
     renderReact();
     return !!reactFor;
   }
@@ -1174,8 +1178,11 @@ export function mount(layer, deps) {
       expanded = new Set();
       view = { ...DEFAULT_ORBIT };
       spacing = SPACING_DEFAULT;
+      reactFor = null;
+      reactPages = [];
       reactPagesError = '';
       if (ui) {
+        renderReact();
         ui.list.innerHTML = '';
         ui.world.innerHTML = '';
         ui.slider.value = String(spacing);

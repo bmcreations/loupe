@@ -857,6 +857,23 @@ test('any other device asks for nothing until its app is picked', async () => {
   assert.deepEqual(t.asked(), ['/api/ui?target=emulator-5554&react=1&page=p%261']);
 });
 
+test('closing Inspect forgets React consent even when the original target returns', async () => {
+  const t = reactSheet('sim:A');
+  t.m.run();
+  await tick(3);
+  t.btn.dispatch('click');
+  await tick(6);
+  t.m.off();
+  t.state.target = 'sim:B';
+  t.m.off();
+  t.state.target = 'sim:A';
+  t.m.run();
+  await tick(3);
+  assert.equal(t.asked().length, 1);
+  assert.equal(t.btn.getAttribute('aria-pressed'), 'false');
+  assert.equal(t.pick.hidden, true);
+});
+
 test('switching device turns React sources off', async () => {
   const t = reactSheet('sim:A');
   t.m.run();
@@ -915,10 +932,13 @@ test('a reactError shows, keeps the tree, and lists the apps again', async () =>
   t.pick.value = 'p-1';
   t.pick.dispatch('change');
   await tick(6);
-  assert.equal(t.note.textContent, 'metro: unknownPage: gone');
+  assert.match(t.note.textContent, /selected app disconnected/);
   assert.ok(t.sheet.querySelectorAll('.inspectRow').length > 0);
-  assert.deepEqual(t.pick.children.map((o) => o.value), ['', 'p-9']);
-  assert.equal(t.pick.value, '', 'the page that is gone is not kept');
+  assert.equal(t.pick.hidden, true);
+  assert.equal(t.btn.getAttribute('aria-pressed'), 'false');
+  t.sheet.querySelector('.inspectHeaderBtn').dispatch('click');
+  await tick(3);
+  assert.equal(t.urls.at(-1), '/api/ui?target=sim%3AA');
   assert.equal(t.asked().length, 2, 'listing the apps again does not read again');
 });
 
