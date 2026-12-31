@@ -783,8 +783,11 @@ Each entry in `nodes` has `component`, `source` and `bounds` (left, top,
 right, bottom). A mounted view can be off screen or behind a modal.
 Use HTTP at `/api/ext/metro/sources` for responses over 64 KiB, where CLI
 and MCP output gets cut off. A walk that exceeds the extension's limits
-returns `treeTooLarge`. Both source requests can cause React to invoke a
-component with hooks disabled to find its definition.
+returns `treeTooLarge`.
+
+Metrobridge uses Hermes debug locations when available. React's fallback
+can invoke a component with hooks disabled to find a frame. It may skip
+a component without hooks and report its parent instead.
 
 ### Expo Router files
 
@@ -926,14 +929,14 @@ Errors are JSON with `error` and `message`, and `ambiguousPage` adds
 | 409 `wrongProject` | Run from the app's directory, fix `project=`, or pick its `metro=` port |
 | 409 `ambiguousPage` | Pass `page=` from `candidates`; with no page listed, open the app |
 | 409 `pageChanged` | Choose the app again from `pages` and send its new `id` and `identity` |
-| 409 `exclusiveDebugger` | `attach?exclusive=1`, or use a build that allows more than one debugger. After `displaced`, `POST attach` |
+| 409 `exclusiveDebugger` | `attach?exclusive=1`, or use a build that allows more than one debugger. After `displaced`, repeat the exclusive attach only if you intend to disconnect DevTools |
 | 409 `handsOff`, `claimedBy`, `interrupted`, `humanHeld` | Loupe refused the reload or attach; see [Claims](#claims-approval-and-release) |
 | 502 `notMetro` | Another program holds the port; pass the right `metro=` |
 | 502 `reloadFailed` | The app refused the reload or its socket failed; check `status` |
 | 502 `arbitrationUnavailable` | Update loupe, or check that it answers |
 | 502 `uiUnavailable` | `source` couldn't read the screen size; check `target=` |
 | 503 `noMetro` | Start Metro, or pass its port |
-| 503 `notAttached` | No open socket to the app, so no reload was sent; try again |
+| 503 `notAttached` | No reload was sent. Wait for the debugger to attach before trying again |
 | 503 `pageUnavailable` | The app didn't answer `source`; try again once it's running |
 
 A session's `state` is `attached`, `reconnecting`, `displaced` (another
