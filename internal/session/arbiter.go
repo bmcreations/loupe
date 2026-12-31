@@ -93,7 +93,10 @@ type Arbiter struct {
 
 	agent     string
 	agentName string
-	lastAgent time.Time
+	// agentSession tells two sessions of one agent apart. It only decides
+	// whose wait AgentAllowed ends, and is never reported.
+	agentSession string
+	lastAgent    time.Time
 }
 
 // NewArbiter returns a free arbiter whose hold outlasts a viewer's last input
@@ -132,7 +135,7 @@ func (a *Arbiter) Human(viewer uint64, now time.Time) []ControlChange {
 func (a *Arbiter) TakeOver(viewer uint64, now time.Time) []ControlChange {
 	changes := a.Human(viewer, now)
 	if a.agent == AgentDriving {
-		changes = append(changes, a.agentIs(AgentWaiting, a.agentName, now)...)
+		changes = append(changes, a.agentIs(AgentWaiting, a.agentName, a.agentSession, now)...)
 	}
 	return changes
 }
@@ -193,19 +196,20 @@ func (a *Arbiter) take(viewer uint64, now time.Time) []ControlChange {
 // settles it. An agent shown waiting stays waiting until then, so a handover
 // is one change from waiting to driving; going idle in between made the
 // viewer's banner vanish for a moment before it said "driving". name is what
-// the agent calls itself, and may be empty.
-func (a *Arbiter) Agent(name string, now time.Time) (ok bool, retryAfter time.Duration, changes []ControlChange) {
+// the agent calls itself and session which of its sessions it is; either may be
+// empty.
+func (a *Arbiter) Agent(name, session string, now time.Time) (ok bool, retryAfter time.Duration, changes []ControlChange) {
 	changes = a.Tick(now)
 	if a.holder == 0 {
 		return true, 0, changes
 	}
-	return false, a.freeAt(now).Sub(now), append(changes, a.agentIs(AgentWaiting, name, now)...)
+	return false, a.freeAt(now).Sub(now), append(changes, a.agentIs(AgentWaiting, name, session, now)...)
 }
 
 // AgentActed records an agent's action that reached the device, and reports
 // the agent as driving.
-func (a *Arbiter) AgentActed(name string, now time.Time) []ControlChange {
-	return append(a.Tick(now), a.agentIs(AgentDriving, name, now)...)
+func (a *Arbiter) AgentActed(name, session string, now time.Time) []ControlChange {
+	return append(a.Tick(now), a.agentIs(AgentDriving, name, session, now)...)
 }
 
 // AgentGone reports the agent name as idle at once when it is the one shown
@@ -234,22 +238,23 @@ func (a *Arbiter) AgentFailed(now time.Time) []ControlChange {
 	return changes
 }
 
-// AgentAllowed records that the agent name was told it may act, by a caller
-// whose action does not reach the device through loupe. If it is the one shown
-// waiting it goes idle; one shown driving, or another agent, is left as it is.
-func (a *Arbiter) AgentAllowed(name string, now time.Time) []ControlChange {
-	if a.agent != AgentWaiting || a.agentName != name {
+// AgentAllowed records that session of the agent name was told it may act, by a
+// caller whose action does not reach the device through loupe. If it is the one
+// shown waiting it goes idle; one shown driving, another agent, or another
+// session of the same agent is left as it is.
+func (a *Arbiter) AgentAllowed(name, session string, now time.Time) []ControlChange {
+	if a.agent != AgentWaiting || a.agentName != name || a.agentSession != session {
 		return a.Tick(now)
 	}
 	return a.AgentFailed(now)
 }
 
-func (a *Arbiter) agentIs(state, name string, now time.Time) []ControlChange {
+func (a *Arbiter) agentIs(state, name, session string, now time.Time) []ControlChange {
 	var changes []ControlChange
 	if state != a.agent || name != a.agentName {
 		changes = []ControlChange{{Agent: state, AgentName: name}}
 	}
-	a.agent, a.agentName, a.lastAgent = state, name, now
+	a.agent, a.agentName, a.agentSession, a.lastAgent = state, name, session, now
 	return changes
 }
 

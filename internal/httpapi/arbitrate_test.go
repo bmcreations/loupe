@@ -103,7 +103,7 @@ func TestAViewersOwnInputPassesAndIsPublishedAsTheirs(t *testing.T) {
 	if len(ev) != 1 || ev[0].Source != "viewer" || ev[0].Viewer != id {
 		t.Fatalf("events = %+v; want one from viewer %d", ev, id)
 	}
-	if ok, _, _ := sess.AgentInput(""); ok {
+	if ok, _, _ := sess.AgentInput("", ""); ok {
 		t.Error("an agent was let through right after the viewer's input")
 	}
 }

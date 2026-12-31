@@ -210,7 +210,7 @@ func (s *Server) mayActWith(r *http.Request, targetID, action string, c inputCal
 	if !held(action) {
 		return nil
 	}
-	ok, retry, holder := sess.AgentInput(c.agent)
+	ok, retry, holder := sess.AgentInput(c.agent, c.session)
 	if ok {
 		return nil
 	}
@@ -252,7 +252,7 @@ func (s *Server) agentActed(targetID, action string, c inputCaller) {
 	}
 	s.claims.acted(targetID, c.agent)
 	if sess, ok := s.mgr.Session(targetID); ok {
-		sess.AgentActed(c.agent)
+		sess.AgentActed(c.agent, c.session)
 	}
 }
 
@@ -275,7 +275,7 @@ func (s *Server) agentFailed(targetID, action string, c inputCaller) {
 func (s *Server) agentAllowed(targetID string, c inputCaller) {
 	s.claims.allowed(targetID, c.agent, c.session)
 	if sess, ok := s.mgr.Session(targetID); ok {
-		sess.AgentAllowed(c.agent)
+		sess.AgentAllowed(c.agent, c.session)
 	}
 }
 

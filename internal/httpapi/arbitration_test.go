@@ -173,8 +173,9 @@ func TestArbitrateRefusesDuringAPersonsHold(t *testing.T) {
 	}
 }
 
-// The picker shows a refused agent waiting on the person. Its allowed retry
-// ends that, no one else's does, and it is not listed as driving.
+// The picker and the viewer's banner show a refused agent waiting on the
+// person. Its allowed retry ends that on both, no one else's does, and it is
+// not listed as driving.
 func TestArbitrateAllowedEndsOnlyTheCallersWait(t *testing.T) {
 	s, _, _ := arbServer(t)
 	sess, id := arbHeld(t, s)
@@ -198,8 +199,14 @@ func TestArbitrateAllowedEndsOnlyTheCallersWait(t *testing.T) {
 		if w := row().Waiting; w == nil || w.Session != "s1" {
 			t.Fatalf("%v allowed: waiting = %+v, want claude s1 still", other, w)
 		}
+		if st := sess.ControlState(); st.Agent != session.AgentWaiting || st.AgentName != "claude" {
+			t.Fatalf("%v allowed: control state = %+v, want claude waiting still", other, st)
+		}
 	}
 	wantAllowed(t, arbReq(s, arbS1), "dev1")
+	if st := sess.ControlState(); st.Agent != session.AgentIdle {
+		t.Errorf("allowed: control state = %+v, want idle", st)
+	}
 	if r := row(); r.Waiting != nil || r.DrivenBy != "" {
 		t.Errorf("allowed: waiting = %+v, drivenBy = %q, want neither", r.Waiting, r.DrivenBy)
 	}
@@ -495,6 +502,56 @@ func TestPeerInterruptStopsTheSessionItNames(t *testing.T) {
 	wantRefused(t, ask("s1"), ErrCodeHandsOff)
 }
 
+// A person at the hub makes the agent wait there. The hub's hold running out
+// does not end that wait while the owner still refuses the agent. Only the
+// owner's allowed answer does, in the hub's book and on its viewers' banner.
+func TestPeerWaitEndsOnlyOnTheOwnersAllowedAnswer(t *testing.T) {
+	p, viewer, free := peerWithViewer(t)
+	sess, ok := p.h.mgr.Session("mini/rec")
+	if !ok {
+		t.Fatal("no hub session")
+	}
+	ask := func() *httptest.ResponseRecorder {
+		return p.hub(http.MethodPost, "/api/arbitrate?target=mini/rec", "", HeaderAgent, "claude", HeaderSession, "s1")
+	}
+	// The hub's row for a peer target is the owner's, so the hub's own wait is
+	// read from its book.
+	wantWait := func(when string, want bool) {
+		t.Helper()
+		p.h.claims.mu.Lock()
+		w, booked := p.h.claims.waiting["mini/rec"]
+		p.h.claims.mu.Unlock()
+		if booked != want || (want && (w.agent != "claude" || w.session != "s1")) {
+			t.Errorf("%s: book waiting = %+v (%v), want claude s1 waiting %v", when, w, booked, want)
+		}
+		state := session.AgentIdle
+		if want {
+			state = session.AgentWaiting
+		}
+		if st := sess.ControlState(); st.Agent != state || (want && st.AgentName != "claude") {
+			t.Errorf("%s: control state = %+v, want %s", when, st, state)
+		}
+	}
+
+	id, err := strconv.ParseUint(viewer, 10, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess.HumanInput(id)
+	wantRefused(t, ask(), ErrCodeHumanHeld)
+	wantWait("held at the hub", true)
+	free()
+	wantWait("hold ran out", true)
+
+	p.owner(http.MethodPost, "/api/claims?target=rec", "", HeaderAgent, "claude", HeaderSession, "o1")
+	wantRefused(t, ask(), ErrCodeClaimed)
+	wantWait("claimed at the owner", true)
+	p.owner(http.MethodDelete, "/api/claims?target=rec", "", HeaderAgent, "claude", HeaderSession, "o1")
+
+	wantAllowed(t, ask(), "mini/rec")
+	wantWait("allowed by the owner", false)
+}
+
 func TestPeerArbitrationWithTheOwnerDownIsNot200(t *testing.T) {
 	p := newPair(t, false)
 	p.o.ts.CloseClientConnections()
@@ -507,7 +564,8 @@ func TestPeerArbitrationWithTheOwnerDownIsNot200(t *testing.T) {
 
 // Only the owner's own allowed answer is a 200. A success that is not this
 // route's answer is a 502. A refusal keeps its status and Retry-After, and is
-// loupe's error JSON even when the owner's was not.
+// loupe's error JSON even when the owner's was not. Only the 200 ends a wait
+// the caller has on the hub.
 func TestPeerArbitrationNeedsTheOwnersAnswer(t *testing.T) {
 	for _, tc := range []struct {
 		status int
@@ -537,10 +595,14 @@ func TestPeerArbitrationNeedsTheOwnersAnswer(t *testing.T) {
 				}
 				return &target.PeerResponse{Status: tc.status, Body: []byte(tc.body)}, nil
 			})
+		s.claims.refusedAgent("mini/rec", "claude", "s1", ErrCodeHumanHeld)
 		w := serveOn(s, http.MethodPost, "/api/arbitrate?target=mini/rec", "",
 			map[string]string{HeaderAgent: "claude", HeaderSession: "s1", HeaderViewer: "7"})
 		if w.Code != tc.want {
 			t.Errorf("owner %d %s: arbitrate = %d %s, want %d", tc.status, tc.body, w.Code, w.Body, tc.want)
+		}
+		if _, waits := s.claims.waiting["mini/rec"]; waits != (tc.want != http.StatusOK) {
+			t.Errorf("owner %d %s: still waiting = %v", tc.status, tc.body, waits)
 		}
 		if w.Code >= 300 {
 			e := errBody(t, w)

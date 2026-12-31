@@ -412,7 +412,7 @@ func TestRecordStartIsNotRefusedWhileAPersonHolds(t *testing.T) {
 	}
 	vid, _ := sess.AddViewer()
 	_ = sess.ViewerTouch(vid, session.TouchEvent{Action: 0, PointerID: 1})
-	if ok, _, _ := sess.AgentInput(""); ok {
+	if ok, _, _ := sess.AgentInput("", ""); ok {
 		t.Fatal("setup: the person does not hold the target")
 	}
 	w := doRecord(s, http.MethodPost, "/api/record?target=rec", map[string]string{HeaderAgent: "claude"})

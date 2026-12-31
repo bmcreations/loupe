@@ -54,18 +54,18 @@ func (s *Server) handleArbitrate(w http.ResponseWriter, r *http.Request) {
 	if !s.arbitrate(w, r, t.ID(), extensionAction, c) {
 		return
 	}
-	s.agentAllowed(t.ID(), c)
 	if pt, ok := t.(*target.PeerTarget); ok {
 		s.arbitrateAtOwner(w, r, pt, c)
 		return
 	}
+	s.agentAllowed(t.ID(), c)
 	s.traceInput(r, t.ID(), extensionAction, c, nil)
 	writeJSON(w, http.StatusOK, ArbitrationResponse{Target: t.ID(), Allowed: true})
 }
 
 // arbitrateAtOwner asks a peer target's owner, which holds its claims,
 // hands-off, own interrupts and own viewers. Only its own allowed answer
-// becomes a 200. A refusal keeps its status and Retry-After, and its body when
+// becomes a 200, and only that ends a wait the caller has here. A refusal keeps its status and Retry-After, and its body when
 // that is loupe's error JSON. Anything else, such as the plain text 404 of an
 // owner without the route, is replaced by an error that parses.
 func (s *Server) arbitrateAtOwner(w http.ResponseWriter, r *http.Request, pt *target.PeerTarget, c inputCaller) {
@@ -87,6 +87,7 @@ func (s *Server) arbitrateAtOwner(w http.ResponseWriter, r *http.Request, pt *ta
 			})
 			return
 		}
+		s.agentAllowed(pt.ID(), c)
 		writeJSON(w, http.StatusOK, ArbitrationResponse{Target: pt.ID(), Allowed: true})
 		return
 	}
