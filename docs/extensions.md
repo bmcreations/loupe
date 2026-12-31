@@ -579,8 +579,8 @@ your code.
 ### Install and read the first log
 
 It needs a Metro dev server on the same machine as loupe, and a development
-build on Hermes connected to it. The extension isn't in loupe's index, so add
-it by URL:
+build on Hermes connected to it. If your index lists Metro, run
+`loupe ext add metro`. Otherwise use the repository URL.
 
 ```sh
 loupe ext add metro -url https://github.com/bmcreations/loupe-metro
@@ -599,7 +599,8 @@ loupe ext call metro logs
 ```
 
 `status` should show `"reachable": true` and one or more `pages`. The first
-`logs` opens a debugger session in the app and returns what Hermes replays:
+`logs` opens a debugger session in the app. The CLI prints the HTTP status and
+content type before the JSON body. A replayed log can look like this.
 
 ```json
 {
@@ -676,7 +677,7 @@ also takes:
 
 ### Choose a page
 
-`logs`, `attach`, `detach` and `source` pick a page by `page=<id>`, then
+`logs`, ordinary `attach` and `detach` pick a page by `page=<id>`, then
 `target=`, and otherwise take the only page listed. `reload` and
 `attach?exclusive=1` are stricter: they always need `target=`, never fall back to
 the only page, and refuse a page known to belong to another target. On Android
@@ -722,7 +723,7 @@ loupe ext call metro routes
 ```
 
 The answer has `root`, `routes` (each with `file`, `href`, `dynamic` and
-`kind`) and `truncated`. The encoded answer stays under 60,000 bytes: the list
+`kind`) and an optional `truncated` flag. The encoded answer stays under 60,000 bytes: the list
 stops before the first route that would not fit, and `truncated: true` says so.
 It also sets it when the scan stops at 2,000 files or 2,000 directories. It
 reads file names, so it lists what is on disk, not what the app
@@ -748,8 +749,10 @@ whether the app logged React Native's `Running "…"` line within `wait` (defaul
 10 s, at most 30 s).
 
 Fast Refresh has no route and reports no success. Save the file, then read
-`logs?after=<next>&wait=20`. A failed build shows up as a `bundler` entry while
-a session on that port is open.
+`logs?after=<next>&wait=20`. A failed build can appear as a `bundler` entry if
+the dev server sends it on `/events` while a session is open. Expo CLI 58.1.22
+sent no event for a syntax error in the test app. Check the Metro terminal
+when the log is empty.
 
 ### Claims, approval and release
 
@@ -771,7 +774,7 @@ extension sends nothing to Metro until loupe allows the caller. It claims
   same identity you claimed with.
 - A refusal is loupe's own: 409 `handsOff`, `claimedBy`, `interrupted` or
   `humanHeld`. Don't retry around it. For `humanHeld`, wait `retryAfterMs`.
-- **The claim stays yours, even after a refusal.** Release it with
+- **If the claim succeeded, a later refusal leaves it yours.** Release it with
   `loupe release <target>` or the `release` tool.
 - A loupe without `/api/arbitrate` gets you 502 `arbitrationUnavailable`.
 
