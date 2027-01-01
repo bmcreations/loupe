@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"context"
+	"errors"
 	"net/http/httptest"
 	"path/filepath"
 	"slices"
@@ -62,11 +63,15 @@ func TestAppStateRefusals(t *testing.T) {
 
 type privacySim struct {
 	*scopedSim
-	state  map[string]string
-	writes []string
+	state   map[string]string
+	readErr map[string]error
+	writes  []string
 }
 
 func (d *privacySim) PrivacyState(_ context.Context, pkg, service string) (string, error) {
+	if err := d.readErr[service+"@"+pkg]; err != nil {
+		return "", err
+	}
 	if v := d.state[service+"@"+pkg]; v != "" {
 		return v, nil
 	}
@@ -90,15 +95,7 @@ func TestPrivacyLedger(t *testing.T) {
 	key := callerKey(holderA[HeaderAgent], holderA[HeaderSession])
 	since, _ := s.claims.heldSince("sim1", key)
 	change := func(pkg, service, action string) PrivacyResponse {
-		rows, err := s.restores.read()
-		if err != nil {
-			t.Fatal(err)
-		}
-		e := rows["sim1"]
-		if e.Rows == nil {
-			e = settingsEntry{Holder: key, Since: since, Rows: map[string]settingsRow{}}
-		}
-		res, err := s.changePrivacy(t.Context(), d, "sim1", e, PrivacyRequest{Package: pkg, Service: service, Action: action})
+		res, err := s.changePrivacy(t.Context(), d, "sim1", key, since, PrivacyRequest{Package: pkg, Service: service, Action: action})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -115,6 +112,49 @@ func TestPrivacyLedger(t *testing.T) {
 	mustRelease(t, s, holderA)
 	if d.state["photos@dev.one"] != "revoke" || d.state["photos@dev.two"] != "reset" || d.state["microphone@dev.two"] != "revoke" || !slices.Contains(d.writes, "reset location dev.two") {
 		t.Fatal(d.state, d.writes)
+	}
+	if rows, err := s.restores.read(); err != nil || len(rows) != 0 {
+		t.Fatal(rows, err)
+	}
+}
+
+func TestPrivacyAfterLaterLimitedChoice(t *testing.T) {
+	s, sim, _ := restoreServer(t)
+	d := &privacySim{scopedSim: sim, state: map[string]string{"photos@dev.one": "grant"}, readErr: map[string]error{}}
+	s.mgr = NewManager(target.Options{})
+	s.mgr.Register(d)
+	change := func(holder map[string]string, service, action string) error {
+		key := callerKey(holder[HeaderAgent], holder[HeaderSession])
+		since, _ := s.claims.heldSince("sim1", key)
+		_, err := s.changePrivacy(t.Context(), d, "sim1", key, since, PrivacyRequest{Package: "dev.one", Service: service, Action: action})
+		return err
+	}
+	mustClaim(t, s, holderA)
+	if err := change(holderA, "photos", "reset"); err != nil {
+		t.Fatal(err)
+	}
+	if err := change(holderA, "microphone", "grant"); err != nil {
+		t.Fatal(err)
+	}
+	d.state["photos@dev.one"] = "limited"
+	d.readErr["photos@dev.one"] = ios.ErrUnsupportedPrivacyDecision
+	d.readErr["microphone@dev.one"] = errors.New("TCC temporarily unavailable")
+	mustRelease(t, s, holderA)
+	rows, err := s.restores.read()
+	if err != nil || len(rows["sim1"].Rows) != 1 || rows["sim1"].Rows["privacy.microphone@dev.one"].Last != "grant" {
+		t.Fatal(rows, err)
+	}
+	mustClaim(t, s, holderB)
+	if err := change(holderB, "photos", "grant"); !errors.Is(err, ios.ErrUnsupportedPrivacyDecision) {
+		t.Fatal(err)
+	}
+	if err := change(holderB, "calendar", "grant"); err != nil {
+		t.Fatal(err)
+	}
+	delete(d.readErr, "microphone@dev.one")
+	mustRelease(t, s, holderB)
+	if len(d.writes) != 5 || d.state["photos@dev.one"] != "limited" || d.state["calendar@dev.one"] != "reset" || d.state["microphone@dev.one"] != "reset" {
+		t.Fatal(d.writes, d.state)
 	}
 	if rows, err := s.restores.read(); err != nil || len(rows) != 0 {
 		t.Fatal(rows, err)

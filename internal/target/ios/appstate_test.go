@@ -1,6 +1,7 @@
 package ios
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -72,5 +73,19 @@ func TestClearOnlyVerifiedContainer(t *testing.T) {
 	must(err)
 	if _, err = os.Stat(filepath.Join(dir, "marker")); !os.IsNotExist(err) {
 		t.Fatal(err)
+	}
+}
+
+func TestPrivacyDecision(t *testing.T) {
+	if _, err := privacyDecision("photos", "3"); !errors.Is(err, ErrUnsupportedPrivacyDecision) {
+		t.Fatal(err)
+	}
+	if v, err := privacyDecision("contacts", "3"); v != "limited" || err != nil {
+		t.Fatal(v, err)
+	}
+	for _, out := range []string{"2\n0", "garbled"} {
+		if _, err := privacyDecision("photos", out); err == nil || errors.Is(err, ErrUnsupportedPrivacyDecision) {
+			t.Fatal(out, err)
+		}
 	}
 }

@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -77,7 +78,15 @@ func (s *Simulator) PrivacyState(ctx context.Context, bundle, service string) (s
 	if err != nil {
 		return "", fmt.Errorf("read privacy decision for %s: %w", service, err)
 	}
-	switch strings.TrimSpace(string(out)) {
+	return privacyDecision(service, strings.TrimSpace(string(out)))
+}
+
+// ErrUnsupportedPrivacyDecision means TCC returned a decision simctl
+// cannot write. A failed lookup leaves the decision unknown instead.
+var ErrUnsupportedPrivacyDecision = errors.New("cannot reproduce privacy decision")
+
+func privacyDecision(service, value string) (string, error) {
+	switch value {
 	case "":
 		return "reset", nil
 	case "0":
@@ -85,11 +94,14 @@ func (s *Simulator) PrivacyState(ctx context.Context, bundle, service string) (s
 	case "2":
 		return "grant", nil
 	case "3":
-		if name == "AddressBook" {
+		if privacyServices[service] == "AddressBook" {
 			return "limited", nil
 		}
 	}
-	return "", fmt.Errorf("cannot restore %s privacy decision", service)
+	if _, err := strconv.Atoi(value); err != nil {
+		return "", fmt.Errorf("ambiguous privacy decision for %s", service)
+	}
+	return "", fmt.Errorf("%s: %w", service, ErrUnsupportedPrivacyDecision)
 }
 
 func (s *Simulator) SetPrivacy(ctx context.Context, bundle, service, action string) error {

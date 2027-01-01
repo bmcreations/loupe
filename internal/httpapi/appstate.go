@@ -153,16 +153,7 @@ func (s *Server) handlePrivacy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.appMutation(w, r, t.ID(), "privacy", func(ctx context.Context, key string, since time.Time) (any, error) {
-		e, err := s.settleSettingsLocked(t.ID(), false)
-		if err != nil {
-			return nil, err
-		}
-		e.Holder, e.Since, e.Updated = key, since, time.Now()
-		e.Rows = maps.Clone(e.Rows)
-		if e.Rows == nil {
-			e.Rows = map[string]settingsRow{}
-		}
-		return s.changePrivacy(ctx, sim, t.ID(), e, req)
+		return s.changePrivacy(ctx, sim, t.ID(), key, since, req)
 	})
 }
 
@@ -173,8 +164,18 @@ type privacyDevice interface {
 
 const privacyPrefix = "privacy."
 
-func (s *Server) changePrivacy(ctx context.Context, d privacyDevice, id string, e settingsEntry, req PrivacyRequest) (PrivacyResponse, error) {
+func (s *Server) changePrivacy(ctx context.Context, d privacyDevice, id, key string, since time.Time, req PrivacyRequest) (PrivacyResponse, error) {
 	res := PrivacyResponse{MayHaveTerminated: true, NotRestored: []string{}}
+	e, err := s.settleSettingsLocked(id, false)
+	var pending pendingSettings
+	if err != nil && !errors.As(err, &pending) {
+		return res, err
+	}
+	e.Holder, e.Since, e.Updated = key, since, time.Now()
+	e.Rows = maps.Clone(e.Rows)
+	if e.Rows == nil {
+		e.Rows = map[string]settingsRow{}
+	}
 	previous := maps.Clone(e.Rows)
 	services := ios.PrivacyKeys(req.Service)
 	for _, service := range services {
@@ -241,6 +242,10 @@ func restorePrivacy(ctx context.Context, d privacyDevice, row settingsRow) (bool
 		return false, target.ErrInvalidSetting
 	}
 	current, err := d.PrivacyState(ctx, row.Package, service)
+	if errors.Is(err, ios.ErrUnsupportedPrivacyDecision) {
+		// Loupe could not have written this decision. Keep the later edit.
+		return false, nil
+	}
 	if err != nil || current != row.Last {
 		return false, err
 	}
