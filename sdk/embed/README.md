@@ -1,9 +1,9 @@
 # Loupe embed host SDK
 
-Load `embed-host.js` as a classic browser script in the page that owns the Loupe
-iframe. The file lives inside the VS Code package so the extension can ship it
-unchanged. It has no editor or npm dependencies. In CommonJS, use
-`const loupeHostSDK = require('./embed-host.js')`.
+Load `sdk/embed/index.js` as a classic browser script in the page that owns
+the Loupe iframe. From the repository root, CommonJS callers can use
+`const loupeHostSDK = require('./sdk/embed')`. The SDK has no editor or npm
+dependencies. Run its tests with `node sdk/embed/index.test.mjs`.
 
 ```js
 const { createLoupeEmbed } = loupeHostSDK();
@@ -22,7 +22,7 @@ capture.onclick = () => viewer.action('capture');
 Set the iframe URL to a trusted Loupe page with `?embed=1`. The SDK checks
 `origin` against the iframe URL and accepts replies only from that window and
 origin. Pairing and the server's allowed frame ancestors are separate from
-the handshake. See [Embedded views](../../../docs/security.md#embedded-views).
+the handshake. See [Embedded views](../../docs/security.md#embedded-views).
 
 The host supplies the device picker after hello. Set `hostActions: true`
 when the host also draws Flag, Inspect and Capture. In this mode the SDK

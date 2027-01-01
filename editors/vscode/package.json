@@ -3,6 +3,9 @@
   "displayName": "Loupe Device View",
   "description": "Shows the Android or iOS device your agent is using, beside your code.",
   "version": "0.0.0",
+  "scripts": {
+    "vscode:prepublish": "node -e \"const fs = require('node:fs'); fs.mkdirSync('sdk', {recursive:true}); fs.copyFileSync('../../sdk/embed/index.js', 'sdk/index.js')\""
+  },
   "publisher": "bmcreations",
   "license": "Apache-2.0",
   "homepage": "https://github.com/bmcreations/loupe#readme",

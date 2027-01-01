@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import loupeHostSDK from '../sdk/embed-host.js';
+import loupeHostSDK from './index.js';
 
 const { createLoupeEmbed } = loupeHostSDK();
 const origin = 'https://loupe.example';

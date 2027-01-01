@@ -164,6 +164,7 @@ xcrunner:
 test:
 	go test ./...
 	node web/run-tests.mjs
+	node sdk/embed/index.test.mjs
 	node editors/vscode/test/run.mjs
 	./scripts/check-private-paths.sh
 

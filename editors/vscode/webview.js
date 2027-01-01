@@ -2,7 +2,7 @@
 
 const { randomBytes } = require('node:crypto');
 
-const loupeHostSDK = require('./sdk/embed-host');
+const loupeHostSDK = require('./sdk');
 const { parseViewMessage, acceptsViewEvent } = loupeHostSDK();
 
 function bridge({ createLoupeEmbed }, nonce, likelySource) {
