@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -17,6 +18,7 @@ import (
 	"time"
 
 	"github.com/bmcreations/loupe/internal/target"
+	"github.com/bmcreations/loupe/internal/target/android"
 )
 
 var scopedIDs = []string{"contentSize", "darkMode", "pinnedStatusBar"}
@@ -707,5 +709,177 @@ func TestSecondClaimDuringUnreadRestore(t *testing.T) {
 	mustRelease(t, s, holderB)
 	if d.get("darkMode") != false || d.get("contentSize") != "large" || len(pendingRows(t, s)) != 0 {
 		t.Fatal("originals lost on second release")
+	}
+}
+
+type conditionAVD struct {
+	*settingsAVD
+	order        []string
+	refuse       bool
+	failAirplane bool
+	suspended    bool
+}
+
+func (a *conditionAVD) ClaimScopedSettings() []string {
+	return new(android.Emulator).ClaimScopedSettings()
+}
+func (a *conditionAVD) Settings(context.Context) ([]target.Setting, error) {
+	var rows []target.Setting
+	for _, id := range []string{"wifi", "airplaneMode", "batteryLevel"} {
+		rows = append(rows, target.Setting{ID: id, Value: a.dev.get(id), Supported: true, WiFiDisabledByAirplaneMode: id == "wifi" && a.suspended})
+	}
+	return rows, nil
+}
+func (a *conditionAVD) ApplySettings(ctx context.Context, changes map[string]any) ([]string, []string, error) {
+	for id := range changes {
+		a.order = append(a.order, id)
+		if id == "batteryLevel" && a.refuse {
+			return []string{id}, nil, errors.New("KO: refused")
+		}
+		if id == "airplaneMode" {
+			if a.failAirplane {
+				return []string{id}, nil, errors.New("airplane restore failed")
+			}
+			if changes[id] == true && a.dev.get("wifi") == true {
+				a.suspended = true
+				a.dev.set("wifi", false)
+			} else if changes[id] == false && a.suspended {
+				a.dev.set("wifi", true)
+				a.suspended = false
+			}
+		}
+	}
+	// Android applies the explicit Wi-Fi choice after airplane mode.
+	if _, changed := changes["wifi"]; changed {
+		a.suspended = false
+	}
+	return a.dev.ApplySettings(ctx, changes)
+}
+
+func TestEmulatorConditionsBeforeSave(t *testing.T) {
+	for _, fail := range []bool{false, true} {
+		for _, suffix := range []string{"", "&save=1"} {
+			s, lt := newLifeServer(t, "avd:a", nil)
+			_, dev, _ := restoreServer(t)
+			a := &conditionAVD{settingsAVD: &settingsAVD{lifeTarget: lt, dev: dev}}
+			s.mgr.Register(a)
+			s.claims = newClaimBook(nil)
+			if w := claimReq(s, "POST", "target=avd:a", "", holderA); w.Code != 200 {
+				t.Fatal(w.Body.String())
+			}
+			dev.set("wifi", true)
+			dev.set("airplaneMode", false)
+			dev.set("batteryLevel", 100.0)
+			request := func(method, path, body string) *httptest.ResponseRecorder {
+				r := httptest.NewRequest(method, path, strings.NewReader(body))
+				for k, v := range holderA {
+					r.Header.Set(k, v)
+				}
+				w := httptest.NewRecorder()
+				if method == "PUT" {
+					s.handleSettings(w, r)
+				} else {
+					s.handleDeviceShutdown(w, r)
+				}
+				return w
+			}
+			if w := request("PUT", "/api/settings?target=avd:a", `{"changes":{"airplaneMode":true,"wifi":false,"batteryLevel":10}}`); w.Code != 200 {
+				t.Fatal(w.Body.String())
+			}
+			a.order = nil
+			a.refuse = fail
+			w := request("POST", "/api/devices/shutdown?target=avd:a"+suffix, "")
+			if len(a.order) != 3 || a.order[0] != "airplaneMode" || dev.get("wifi") != true || dev.get("airplaneMode") != false {
+				t.Fatalf("restore order %v, shutdown %s", a.order, w.Body.String())
+			}
+			if fail {
+				if a.darkAtSave != nil || !strings.Contains(w.Body.String(), "KO") || (suffix != "" && w.Code != 502) || (suffix == "" && !strings.Contains(w.Body.String(), "saveSkipped")) {
+					t.Fatalf("saved %v, response %d %s", a.darkAtSave, w.Code, w.Body.String())
+				}
+			} else if w.Code != 200 || a.darkAtSave == nil || dev.get("batteryLevel") != 100.0 {
+				t.Fatalf("saved %v, response %d %s", a.darkAtSave, w.Code, w.Body.String())
+			}
+		}
+	}
+}
+
+func TestEmulatorConditionsDistinguishSuspendedWiFiFromManualOff(t *testing.T) {
+	for _, suspended := range []bool{false, true} {
+		s, dev, _ := restoreServer(t)
+		dev.set("airplaneMode", true)
+		dev.set("wifi", false)
+		dev.set("batteryLevel", 52.0)
+		a := &conditionAVD{settingsAVD: &settingsAVD{dev: dev}, suspended: suspended}
+		e := settingsEntry{Rows: map[string]settingsRow{
+			"airplaneMode@": {ID: "airplaneMode", Before: false, Last: true},
+			"wifi@":         {ID: "wifi", Before: false, Last: true},
+			"batteryLevel@": {ID: "batteryLevel", Before: 100.0, Last: 19.0},
+		}}
+		if err := s.restoreSettings("avd:a", a, e); err != nil {
+			t.Fatal(err)
+		}
+		if dev.get("wifi") != false || dev.get("batteryLevel") != 52.0 || slices.Contains(a.order, "wifi") != suspended {
+			t.Fatalf("suspended %v: writes %v, wifi %v, level %v", suspended, a.order, dev.get("wifi"), dev.get("batteryLevel"))
+		}
+	}
+}
+
+func TestEmulatorConditionsSeparateRequests(t *testing.T) {
+	for _, initiallyOn := range []bool{true, false} {
+		s, lt := newLifeServer(t, "avd:a", nil)
+		_, dev, _ := restoreServer(t)
+		a := &conditionAVD{settingsAVD: &settingsAVD{lifeTarget: lt, dev: dev}}
+		s.mgr.Register(a)
+		s.claims = newClaimBook(nil)
+		s.claims.ended = s.settleSettingsLater
+		if w := claimReq(s, "POST", "target=avd:a", "", holderA); w.Code != 200 {
+			t.Fatal(w.Body.String())
+		}
+		dev.set("wifi", initiallyOn)
+		dev.set("airplaneMode", false)
+		put := func(body string) {
+			t.Helper()
+			r := httptest.NewRequest("PUT", "/api/settings?target=avd:a", strings.NewReader(body))
+			for k, v := range holderA {
+				r.Header.Set(k, v)
+			}
+			w := httptest.NewRecorder()
+			s.handleSettings(w, r)
+			if w.Code != 200 {
+				t.Fatal(w.Body.String())
+			}
+		}
+		if !initiallyOn {
+			put(`{"changes":{"wifi":true}}`)
+		}
+		put(`{"changes":{"airplaneMode":true}}`)
+		if !a.suspended {
+			t.Fatal("expected suspended Wi-Fi")
+		}
+		put(`{"changes":{"wifi":true}}`)
+		if w := claimReq(s, "DELETE", "target=avd:a", "", holderA); w.Code != 204 {
+			t.Fatal(w.Body.String())
+		}
+		if dev.get("wifi") != initiallyOn || dev.get("airplaneMode") != false {
+			t.Errorf("original Wi-Fi %v, restored %v, airplane %v", initiallyOn, dev.get("wifi"), dev.get("airplaneMode"))
+		}
+	}
+}
+
+func TestEmulatorConditionsAirplaneFailureKeepsSuspendedWiFi(t *testing.T) {
+	s, dev, _ := restoreServer(t)
+	dev.set("airplaneMode", true)
+	dev.set("wifi", false)
+	a := &conditionAVD{settingsAVD: &settingsAVD{dev: dev}, suspended: true, failAirplane: true}
+	e := settingsEntry{Rows: map[string]settingsRow{
+		"airplaneMode@": {ID: "airplaneMode", Before: false, Last: true},
+		"wifi@":         {ID: "wifi", Before: false, Last: true},
+	}}
+	if err := s.restoreSettings("avd:a", a, e); err == nil || len(e.Rows) != 2 || slices.Contains(a.order, "wifi") {
+		t.Fatalf("failed restore %v, pending %v writes %v", err, e.Rows, a.order)
+	}
+	a.failAirplane = false
+	if err := s.restoreSettings("avd:a", a, e); err != nil || len(e.Rows) != 0 || dev.get("wifi") != false || dev.get("airplaneMode") != false {
+		t.Fatalf("retry %v, pending %v, Wi-Fi %v, airplane %v", err, e.Rows, dev.get("wifi"), dev.get("airplaneMode"))
 	}
 }

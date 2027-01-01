@@ -215,11 +215,13 @@ type pendingSettings struct{ error }
 // Keep failed rows for a later attempt. A different value belongs to the
 // person who changed it, even when another row still needs restoring.
 func (s *Server) restoreSettings(id string, ds target.DeviceSettings, e settingsEntry) (err error) {
+	started := time.Now()
 	rec := map[string]any{"action": "settingsRestore", "target": id, "holder": e.Holder}
 	defer func() {
 		if err != nil {
 			rec["err"] = err.Error()
 		}
+		rec["tookMs"] = time.Since(started).Milliseconds()
 		s.trace.Record(rec)
 	}()
 	ctx, cancel := context.WithTimeout(target.WithSettingsRestore(context.Background()), settingsRestoreTimeout)
@@ -236,9 +238,16 @@ func (s *Server) restoreSettings(id string, ds target.DeviceSettings, e settings
 	if err != nil {
 		return err
 	}
-	var restored, changed, dropped []string
+	var restored, changed, dropped, unchanged []string
 	var errs []error
-	for key, r := range e.Rows {
+	// Restore airplane mode before Wi-Fi. Android may toggle Wi-Fi as a side effect.
+	for _, key := range slices.Sorted(maps.Keys(e.Rows)) {
+		r := e.Rows[key]
+		// An unsuccessful airplane restore can leave Wi-Fi suspended.
+		// Keep its original until we know which radio state to restore.
+		if _, pending := e.Rows[rowKey("airplaneMode", "")]; r.ID == "wifi" && pending {
+			continue
+		}
 		applied, writeErr := restoreSetting(ctx, ds, cur, r)
 		switch {
 		case errors.Is(writeErr, target.ErrInvalidSetting):
@@ -248,12 +257,21 @@ func (s *Server) restoreSettings(id string, ds target.DeviceSettings, e settings
 			continue
 		case applied:
 			restored = append(restored, r.ID)
+		case r.Package == "" && len(r.Raw) == 0 && slices.ContainsFunc(cur, func(row target.Setting) bool {
+			return row.ID == r.ID && reflect.DeepEqual(claimSettingValue(row), r.Before)
+		}):
+			// A failed write and rollback can both report failure even
+			// though the guest never left the original value.
+			unchanged = append(unchanged, r.ID)
 		default:
 			changed = append(changed, r.ID)
 		}
 		delete(e.Rows, key)
 	}
 	rec["restored"], rec["changedSince"], rec["dropped"] = restored, changed, dropped
+	if len(unchanged) > 0 {
+		rec["alreadyOriginal"] = unchanged
+	}
 	if err := s.restores.store(id, e); err != nil {
 		return err
 	}
@@ -261,6 +279,16 @@ func (s *Server) restoreSettings(id string, ds target.DeviceSettings, e settings
 		return pendingSettings{errors.Join(errs...)}
 	}
 	return nil
+}
+
+// Android's Wi-Fi state 3 reports an off radio, but the saved preference
+// is enabled. Use that preference for both the original and the comparison
+// with the last write. A manual off (state 0) still compares as false.
+func claimSettingValue(row target.Setting) any {
+	if row.WiFiDisabledByAirplaneMode {
+		return true
+	}
+	return row.Value
 }
 
 func restoreSetting(ctx context.Context, ds target.DeviceSettings, cur []target.Setting, r settingsRow) (bool, error) {
@@ -283,7 +311,7 @@ func restoreSetting(ctx context.Context, ds target.DeviceSettings, cur []target.
 		if !row.Supported {
 			return false, target.ErrInvalidSetting
 		}
-		if !reflect.DeepEqual(row.Value, r.Last) {
+		if !reflect.DeepEqual(claimSettingValue(row), r.Last) {
 			return false, nil
 		}
 		if raw, ok := ds.(target.RawSettingRestorer); ok && len(r.Raw) > 0 {
@@ -376,8 +404,9 @@ func (s *Server) claimSettings(ctx context.Context, r *http.Request, id string, 
 			continue
 		}
 		row, exists := e.Rows[k]
-		if !exists || !reflect.DeepEqual(row.Last, v.Value) {
-			row = settingsRow{ID: v.ID, Package: v.Package, Before: v.Value, Raw: v.RestoreRaw}
+		before := claimSettingValue(v)
+		if !exists || !reflect.DeepEqual(row.Last, before) {
+			row = settingsRow{ID: v.ID, Package: v.Package, Before: before, Raw: v.RestoreRaw}
 		}
 		row.Last = value
 		e.Rows[k] = row

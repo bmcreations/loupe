@@ -644,9 +644,8 @@ func TestSettingsReportsEveryField(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The five toggles, plus appLanguage (unsupported here: the fake
-	// answers no SDK level).
-	if len(settings) != 6 {
+	// Five display settings, appLanguage and five unsupported conditions.
+	if len(settings) != 11 {
 		t.Fatalf("got %d settings", len(settings))
 	}
 	byID := map[string]target.Setting{}

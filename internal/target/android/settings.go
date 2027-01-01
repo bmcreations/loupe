@@ -129,12 +129,13 @@ func validateRange(f settingField, v any) error {
 // separate from Device so it can be tested with a fake shellFunc instead
 // of a device.
 //
-// emu is set only on an emulator, and adds the posture and hingeAngle fields.
+// emu is set only on an emulator, and enables its additional settings.
 // foldable, when set, answers requireFold in place of a fresh print-states
 // read; Device sets it to its cached check.
 type androidSettings struct {
 	sh       shellFunc
 	emu      emuFunc
+	avd      bool // Only a named AVD can change radios. A forwarded phone may have an emulator-* serial.
 	foldable func(ctx context.Context) (bool, error)
 	// hinge orders posture and hingeAngle writes against the fast path's.
 	// Nil runs them at once.
@@ -195,12 +196,14 @@ func (t *Device) foldable(ctx context.Context) (bool, error) {
 	return ok, err
 }
 
-// fields is settingFields and appLanguage, plus posture, hingeAngle and
-// location on an emulator.
+// fields is settingFields and appLanguage, plus emulator controls when available.
 func (a *androidSettings) fields() []settingField {
 	out := append(append([]settingField(nil), settingFields...), appLanguageField)
 	if a.emu == nil {
 		return out
+	}
+	if a.avd {
+		out = append(out, conditionFields...)
 	}
 	return append(out, postureField(a.emu, a.hinge), hingeAngleField(a.emu, a.hinge), locationField(a.emu, a.lastFix()))
 }
@@ -288,6 +291,7 @@ func newAndroidSettings(t *Device) *androidSettings {
 		return t.adb.Shell(ctx, t.info.Serial, args...)
 	}, fix: &t.lastFix}
 	if strings.HasPrefix(t.info.Serial, "emulator-") {
+		a.avd = t.info.AVD != "" && t.info.Emulator
 		a.emu = func(ctx context.Context, args ...string) (string, error) {
 			return t.adb.Emu(ctx, t.info.Serial, args...)
 		}
@@ -395,9 +399,8 @@ func splitSections(out, nonce string, n int) (sections []string, complete bool) 
 // fails with a nonzero exit on a device without TalkBack installed, and that
 // must not be mistaken for the script itself dying early.
 //
-// withPosture appends the two device_state reads, on an emulator only, so a
-// device that cannot fold pays nothing for them.
-func settingsScript(nonce string, withPosture bool) string {
+// Only emulators need the fold and condition reads.
+func settingsScript(nonce string, emulator bool) string {
 	cmds := []string{
 		"cmd uimode night",
 		"settings get system font_scale",
@@ -408,8 +411,9 @@ func settingsScript(nonce string, withPosture bool) string {
 		"settings get secure enabled_accessibility_services",
 		"pm path " + talkBackPackage,
 	}
-	if withPosture {
+	if emulator {
 		cmds = append(cmds, "cmd device_state print-states", "cmd device_state print-state")
+		cmds = append(cmds, conditionCommands...)
 	}
 	var b strings.Builder
 	for i, c := range cmds[:8] {
@@ -435,12 +439,12 @@ func (a *androidSettings) Settings(ctx context.Context) ([]target.Setting, error
 	if err != nil {
 		return nil, fmt.Errorf("settings: %w", err)
 	}
-	withPosture := a.emu != nil
+	emulator := a.emu != nil
 	n := 11
-	if withPosture {
-		n = 13
+	if emulator {
+		n = 13 + len(conditionCommands)
 	}
-	out, shErr := a.sh(ctx, settingsScript(nonce, withPosture))
+	out, shErr := a.sh(ctx, settingsScript(nonce, emulator))
 	sec, complete := splitSections(out, nonce, n)
 	if !complete {
 		if shErr != nil {
@@ -499,7 +503,7 @@ func (a *androidSettings) Settings(ctx context.Context) ([]target.Setting, error
 	// Posture is listed only where it can change: a phone that does not
 	// fold has nothing to report, which is not the same as a TalkBack that
 	// is not installed.
-	if withPosture {
+	if emulator {
 		byID, options := parsePostureStates(sec[11])
 		if postureSupported(options) {
 			out2 = append(out2, target.Setting{
@@ -520,10 +524,14 @@ func (a *androidSettings) Settings(ctx context.Context) ([]target.Setting, error
 		lang.RestoreRaw = []string{raw[2]}
 	}
 	out2 = append(out2, lang)
-	if withPosture {
+	var conditions []string
+	if emulator {
 		out2 = append(out2, locationSetting(a.lastFix()))
+		if a.avd {
+			conditions = sec[13:]
+		}
 	}
-	return out2, nil
+	return append(out2, conditionRows(sec[8], conditions)...), nil
 }
 
 // appliedChange is the rollback record for one setting ApplySettings has
@@ -593,12 +601,6 @@ func (a *androidSettings) ApplySettings(ctx context.Context, changes map[string]
 	// back only what already changed. A combined script would need to
 	// either read every field up front -- losing that per-field
 	// interleaving -- or become as many round trips as this already is.
-	// A PUT changing every field is five reads and up to nine writes,
-	// against a read-only GET's one; not free, but bounded and rare enough
-	// (a settings PUT is a human action, not a per-frame one) that it has
-	// not been worth the loss of the interleaving invariant item 3 depends
-	// on.
-	//
 	// Table order, not map iteration order: this is what makes "the third of
 	// four changes fails" a reproducible test rather than one that depends on
 	// Go's randomised map order.
@@ -609,6 +611,9 @@ func (a *androidSettings) ApplySettings(ctx context.Context, changes map[string]
 		}
 	}
 
+	if err := a.prepareConditions(ctx, order); err != nil {
+		return nil, nil, err
+	}
 	var done []appliedChange
 	for _, f := range order {
 		restore, rerr := f.readRestore(ctx, a.sh)
