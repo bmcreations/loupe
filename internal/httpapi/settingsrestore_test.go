@@ -748,9 +748,10 @@ func (a *conditionAVD) ApplySettings(ctx context.Context, changes map[string]any
 				a.suspended = false
 			}
 		}
-		if id == "wifi" {
-			a.suspended = false
-		}
+	}
+	// Android applies the explicit Wi-Fi choice after airplane mode.
+	if _, changed := changes["wifi"]; changed {
+		a.suspended = false
 	}
 	return a.dev.ApplySettings(ctx, changes)
 }
