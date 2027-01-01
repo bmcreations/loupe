@@ -218,6 +218,8 @@ export function routeMissing(body) {
 //   takeOver() -- sends MsgTakeOver on the session; throws when it cannot.
 //   onHeldByOther(on) -- optional; called when whether another viewer holds
 //     the device changes (the Tools sheet's Control section follows it).
+//   onHeldBySelf(on) -- optional; called when whether this viewer holds the
+//     device changes (the embedded view's dock says so).
 //   onAgent(state, name) -- optional; called when the agent's state on the
 //     session ('driving', 'waiting' or 'idle') or its name changes. Synced
 //     input reads it to skip a sibling an agent is using.
@@ -277,6 +279,13 @@ export function mount(deps) {
     if (on === otherHolds) return;
     otherHolds = on;
     if (deps.onHeldByOther) deps.onHeldByOther(on);
+  }
+
+  let selfHolds = false;
+  function setSelf(on) {
+    if (on === selfHolds) return;
+    selfHolds = on;
+    if (deps.onHeldBySelf) deps.onHeldBySelf(on);
   }
 
   // The agent state last told to onAgent, so it fires on a change only.
@@ -587,6 +596,7 @@ export function mount(deps) {
   function show(st) {
     last = st;
     setOther(heldByOther(st, self));
+    setSelf(!!(st.held && self && st.holder === self));
     setAgent(st.agent || 'idle', st.agentName || '');
     refresh();
   }
@@ -708,6 +718,7 @@ export function mount(deps) {
       coalesceTimer = null;
       appliedAt = -Infinity;
       setOther(false);
+      setSelf(false);
       setAgent('idle', '');
       want = null;
       if (cur) {

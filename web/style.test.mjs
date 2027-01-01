@@ -54,6 +54,14 @@ test('the token blocks exist', () => {
   assert.ok(forcedDark, 'forced dark: :root[data-theme="dark"] { ... }');
 });
 
+test('the embedded stage clears the Inspect sheet', () => {
+  // Same specificity as html.inspecting #stage, and later: without its own
+  // rule the embedded padding puts the device under the sheet.
+  const plain = css.indexOf('html.embed #stage {');
+  const own = css.indexOf('html.embed.inspecting #stage { padding-bottom: calc(var(--inspect-h)');
+  assert.ok(plain >= 0 && own > plain);
+});
+
 test('both dark blocks are identical', () => {
   const sys = decls(systemDark.body);
   const forced = decls(forcedDark.body);

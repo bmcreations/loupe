@@ -51,6 +51,15 @@ test('the mirrored right-hand layout passes', () => {
   assert.deepEqual(check(s), []);
 });
 
+test('the embedded dock over the device fails, and under it passes', () => {
+  const s = base();
+  const { x, y, h } = s.rects.screen;
+  s.rects.embedDock = { x: x + 10, y: y + h - 20, w: 100, h: 42 };
+  only(check(s), /^embedDock: .* overlaps screen/);
+  s.rects.embedDock.y = y + h + 1;
+  assert.deepEqual(check(s), []);
+});
+
 // --- mask (trap 40) ------------------------------------------------------
 
 test('a skin mask stretched to the frame box fails', () => {

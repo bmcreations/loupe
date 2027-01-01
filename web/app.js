@@ -55,7 +55,10 @@ import { mount as mountStreamConfig } from './streamconfig.js';
 import { mount as mountControl, MSG_CONTROL, MSG_TAKE_OVER, pillTop, pillBelow } from './control.js';
 import { mount as mountPip } from './pip.js';
 import { mount as mountPeek } from './peek.js';
-import { mount as mountEmbed, isEmbed, parseFollowMode, createSwitcher, tooNarrow, viewState, START_HELP } from './embed.js';
+import { mount as mountEmbed, isEmbed, parseFollowMode } from './embed.js';
+import { mount as mountFollow, createSwitcher, tooNarrow, viewState, START_HELP } from './embed-follow.js';
+import { mount as mountEmbedDock } from './embed-dock.js';
+import { applyEmbedTheme } from './embed-theme.js';
 import { mount as mountZoom } from './zoom.js';
 import { collect as collectLayout, check as checkLayout } from './livecheck.js';
 import { connectionRows } from './connstats.js';
@@ -159,6 +162,11 @@ const peek = mountPeek(window, { targetId: () => focused().targetId, report });
 // out waiting for the server to pick its device.
 const embedded = isEmbed(location.search);
 let embed = null;
+// The embedded view's dock, mounted once what its buttons run exists, and
+// whether a host page has said hello (embed.js).
+let embedDock = null;
+let embedHosted = false;
+let embedHostActions = false; // the host draws Flag, Inspect and Capture itself
 const embedFollows = embedded && !guest
   && !!parseFollowMode(new URLSearchParams(location.search).get('follow'));
 
@@ -308,7 +316,9 @@ function createPaneFor(targetId, id) {
       }),
       eventlog: mountEventLog, record: mountRecord,
       flag: !embedded ? mountFlag : (layer, d) => mountFlag(layer, {
-        ...d, onFlagRaised: (flagId, target) => { if (embed) embed.flagRaised(flagId, target); },
+        ...d,
+        onFlagRaised: (flagId, target) => { if (embed) embed.flagRaised(flagId, target); },
+        onToggle: () => embedChanged(),
       }),
     },
     moduleDeps: {
@@ -335,10 +345,7 @@ function createPaneFor(targetId, id) {
       // The pill is the focused pane's, so only it paints the red dot.
       isFront: () => isFront(),
       postInput: (pp, body) => postViewerInput(body, pp),
-      takeOver: (pp) => {
-        if (!pp.open) throw new Error('not connected');
-        pp.send(new Uint8Array([MSG_TAKE_OVER]).buffer);
-      },
+      takeOver: sendTakeOver,
       // Another viewer started or stopped holding the pane's device: the
       // Tools sheet's Control section follows the focused pane.
       onHeldByOther: (pp, on) => {
@@ -346,10 +353,15 @@ function createPaneFor(targetId, id) {
         if (focused() === pp) refreshToolSections();
         paintPaneHeader(pp);
       },
+      onHeldBySelf: (pp, on) => {
+        pp.heldBySelf = on;
+        embedChanged();
+      },
       // An agent driving or waiting on the pane's device: sync skips it.
       onAgent: (pp, state, name) => {
         pp.agent = { state, name };
         paintPaneHeader(pp);
+        paintEmbedDock();
       },
       // html.inspecting is the page's, so only the focused pane's inspect
       // sets it; focusing another pane turns the old one's off first.
@@ -357,6 +369,7 @@ function createPaneFor(targetId, id) {
         if (!isFront()) return;
         document.documentElement.classList.toggle('inspecting', on);
         fitScreen();
+        embedChanged();
       },
       // sheetHandle is mounted further down; this runs only from a render.
       // The Log page shows the focused pane's list.
@@ -402,6 +415,7 @@ function createPaneFor(targetId, id) {
     onWheel: (pp, nx, ny, h, v) => { if (sync) sync.wheel(pp, nx, ny, h, v); },
     onStatus: (pp) => { if (isFront()) paintConnection(); paintPaneHeader(pp); },
     onStats: (pp) => { if (isFront()) refreshPill(); paintPaneHeader(pp); },
+    onPicture: (pp) => { if (isFront()) paintEmbedDock(); },
     onClosed: (pp) => { onPaneClosed(pp); switcher.settled(pp.targetId); },
     onConnectFailed: (pp, targetId) => { switcher.settled(targetId); return explainFailure(pp, targetId); },
     onControlMessage: (pp, type, body) => routeControl(pp, type, body),
@@ -475,6 +489,12 @@ const panes = createPanes({ create: createPaneFor, destroy: destroyPane, max: 4 
 // pane captured at mount: focus moves between panes.
 function focused() { return panes.focused(); }
 
+// sendTakeOver takes the pane's device from an agent or another viewer.
+function sendTakeOver(p) {
+  if (!p.open) throw new Error('not connected');
+  p.send(new Uint8Array([MSG_TAKE_OVER]).buffer);
+}
+
 // Embedded view. The pane sees a held view as it does a hidden page: no
 // transport is open and none is retried while the panel is too narrow, or
 // while following has no device that is ready to stream.
@@ -526,6 +546,8 @@ function embedResized() {
 
 // The embedded view's strip, in place of the top bar: the device's name, which
 // opens the picker, and "Following paused" with Resume after a person picked.
+// A host that said hello has the targets and the pause in loupe.state and draws
+// its own, so the strip goes and the device takes its height.
 const embedBar = embedded && !guest ? mountEmbedBar() : null;
 function mountEmbedBar() {
   const make = (tag, cls, text) => {
@@ -579,10 +601,11 @@ function paintEmbed() {
   const v = embed.view();
   const narrow = embedNarrow();
   if (embedBar) {
-    embedBar.root.hidden = narrow || v.view !== 'target' || !focused().targetId;
+    embedBar.root.hidden = embedHosted || narrow || v.view !== 'target' || !focused().targetId;
     nameEmbedBar(focused());
     embedBar.paused.hidden = !v.paused;
   }
+  paintEmbedDock();
   const waiting = v.view !== 'target';
   const showing = pageOverlay.state();
   if (!narrow && waiting && !embedAnswered) return;
@@ -599,6 +622,19 @@ function paintEmbed() {
   pageOverlay.show(s, handlers);
 }
 
+// embedChanged runs when something the dock shows and the host is told changes.
+function embedChanged() {
+  paintEmbedDock();
+  if (embed) embed.notify();
+}
+
+const targetOS = (id) => (lastTargets.find((t) => t.id === id) || {}).os || targetKind(id);
+
+function paintEmbedDock() {
+  if (!embedDock || !embed) return;
+  embedDock.paint({ visible: !embedNarrow() && embed.view().view === 'target', hostActions: embedHostActions });
+}
+
 // The focused pane's input, mirrored to the others while the overflow menu's
 // "Sync input" is on (sync.js). Each sibling is gated by its own pane and
 // /api/targets row: claims, hands off and an agent's state come from there.
@@ -609,7 +645,7 @@ sync = mountSync({
   treeIsStale,
   targetFor: (id) => {
     const t = lastTargets.find((x) => x.id === id);
-    return { ...(t || {}), os: (t && t.os) || targetKind(id) };
+    return { ...(t || {}), os: targetOS(id) };
   },
   report,
   now: () => performance.now(),
@@ -830,6 +866,7 @@ function applyTarget(p, t) {
   if (focused() === p) {
     drawer.setCurrent(p.targetId);
     corners.setOS(t ? t.os : undefined);
+    paintEmbedDock();
     showLogOf(p);
     refreshPill();
   }
@@ -1447,6 +1484,7 @@ function onPaneInit(p, info) {
   // than here. The keyboard button reads pane.hasControl() through
   // keyboard.offered() when setControl repaints; the pane has set it already.
   corners.setControl(info.control);
+  paintEmbedDock();
   // Each session asks again: the target may have changed, and a fold resizes
   // the stream, which arrives as a new init.
   fold.refresh();
@@ -1470,6 +1508,7 @@ function onPaneClosed(p) {
   // without this it keeps showing the buttons for a stream that no
   // longer exists (client Task 7 leftover).
   corners.setControl(false);
+  paintEmbedDock();
 }
 
 // fitScreen scales the device screen to fit entirely inside the stage.
@@ -2518,10 +2557,8 @@ takeOverBtn.type = 'button';
 takeOverBtn.className = 'sheetAction';
 takeOverBtn.textContent = 'Take Over';
 takeOverBtn.addEventListener('click', () => {
-  const p = focused();
   try {
-    if (!p.open) throw new Error('not connected');
-    p.send(new Uint8Array([MSG_TAKE_OVER]).buffer);
+    sendTakeOver(focused());
   } catch (err) {
     showToast(el.toast, (err && err.message) || String(err), 'more');
   }
@@ -2621,6 +2658,11 @@ async function deliver(file) {
       if (err && err.name === 'AbortError') return 'cancelled';
     }
   }
+  download(file);
+  return 'download';
+}
+
+function download(file) {
   const url = URL.createObjectURL(file);
   const a = document.createElement('a');
   a.href = url;
@@ -2629,7 +2671,6 @@ async function deliver(file) {
   a.click();
   a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 10000);
-  return 'download';
 }
 
 // takeScreenshot drives the whole capture-and-deliver flow. The overflow
@@ -3042,6 +3083,7 @@ function focusMoved() {
   el.cornerNav.setAttribute('aria-label', `${p.targetLabel || p.targetId || 'Device'} navigation`);
   refreshPill();
   paintConnection();
+  embedChanged();
   report({ event: 'pane-focus', pane: p.id, target: p.targetId });
 }
 
@@ -3209,17 +3251,26 @@ function sizeToScreen() {
 }
 sizeToScreen();
 window.addEventListener('resize', sizeToScreen);
-keyboard.onChange(() => { sizeToScreen(); fitScreen(); });
+keyboard.onChange(() => { sizeToScreen(); fitScreen(); paintEmbedDock(); });
 setTimeout(() => reportViewport('load'), 1000);
 window.addEventListener('orientationchange', () => setTimeout(() => reportViewport('turn'), 500));
 
 if (embedded && !lapsed && !unsure) {
+  embedDock = mountEmbedDock(document, {
+    guest, focused, targetOS, keyboard, report, download, shotFilename,
+    pressIOSButton, pressAndroidKey, rotateDevice, sendTakeOver,
+    action: (name) => embed.action(name),
+    hosted: () => embedHosted,
+    exitZoom: () => zoomMode.exit(),
+    toast: (message) => showToast(el.toast, message),
+  });
   const getJSON = async (path) => {
     const res = await fetch(path, { credentials: 'same-origin', cache: 'no-store' });
     if (!res.ok) throw Object.assign(new Error(`${path}: ${res.status}`), { status: res.status });
     return res.json();
   };
   embed = mountEmbed(window, {
+    mountFollow,
     getJSON,
     currentTarget: () => focused().targetId,
     switchTarget: (id) => switcher.to(id),
@@ -3240,6 +3291,20 @@ if (embedded && !lapsed && !unsure) {
       syncEmbed({ resume: false });
       paintEmbed();
     },
+    // Every accepted hello, so a host that reloads can change its answer.
+    onHosted: ({ hostActions } = {}) => {
+      embedHosted = true;
+      embedHostActions = hostActions === true;
+      document.documentElement.classList.add('embed-hosted');
+      paintEmbed();
+    },
+    onTheme: (theme) => applyEmbedTheme(document, theme, { applyAppearance, appearance }),
+    onAction: embedDock.run,
+    extraState: () => ({
+      humanHeld: !!focused().heldBySelf,
+      inspectActive: focused().mods.inspect.isOn(),
+      flagActive: focused().mods.flag.on(),
+    }),
   });
   syncEmbed();
   paintEmbed();

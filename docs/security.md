@@ -287,21 +287,63 @@ settings but lets only its own pages frame a view, unless the flag is given.
 An embedded view needs HTTPS or a localhost address. Over plain HTTP to a LAN
 address, browsers don't store a `Secure` cookie or send `Sec-Fetch-*`.
 
-The view and its host talk over `postMessage`. One message carries words from
-the device's screen. A host whose hello says `likelySource` gets a **Find
-likely source** button in the inspector, and pressing it sends the node's
-identifier, text, description and nearest ancestor's identifier to the host.
-Nothing is sent before the press. A node's value is never sent. A password node,
-a node that takes typing and every node inside either send no text or
-description, only identifiers. A node takes typing if it is an
-`EditText`, `AutoCompleteTextView`, `SearchAutoComplete`, `TextField`,
-`TextArea`, `SearchField` or `ComboBox`, and on iOS a `TextView`. Text is also
-left out of a node whose text is its value. An input that reports some other
-class, with no password flag or matching value, sends its text, and so can the
-nodes inside it. A field over 512 characters or holding a control character is
-dropped. A node with no identifier of its own, text or description left has no
-button. The VS Code extension gives
-the four to `loupe likely-source` on stdin and does not log them.
+The view and its host talk over `postMessage`. The host is the parent window
+that sends the first `loupe.hello`. The view pins that origin, posts only to
+it, and refuses an opaque origin. A later `loupe.hello` from the same window
+and origin replaces the nonce. Every command, `loupe.follow` included, must
+come from that window and origin with `v: 1` and the current nonce. The nonce
+ties a message to a hello. It doesn't authenticate the host: the parent
+chooses it.
+
+A host can drive parts of the view with no press inside it:
+
+- `loupe.action` runs one of `flag`, `inspect`, `capture`, `home`, `rotate`,
+  `keyboard` or `takeover`. `home` and `rotate` change the device, and
+  `takeover` takes the human hold, which pauses the agent.
+- `loupe.selectTarget` switches to a listed target and pauses following.
+  `null` resumes it. Picking a target that boots on open (`bootsOnOpen`) may
+  boot it.
+- `loupe.theme` sets six colors: `bg`, `surface`, `border`, `fg`, `muted` and
+  `accent`. Each must be a literal hex, `rgb`, `rgba`, `hsl`, `hsla` or `oklch`
+  value, so a theme can't pass `url()` or `var()` into the page's styles.
+
+A hello with `hostActions: true` hides Flag, Inspect and Capture in the
+view's dock, because the host provides those controls. It changes who shows
+the buttons, not what the host may do.
+
+It also receives data from the view:
+
+- **Screen pixels.** Every capture, from the view's own button or from the
+  host's `capture` action, sends `loupe.captured` with a PNG of the full device
+  canvas, its size and the target. Nothing is masked, so it can hold passwords
+  shown in clear, messages, notifications or anything else on screen. A host
+  can ask for one at any time.
+- **The target list.** `loupe.state` carries each target's ID and name, its
+  platform and state when known, and the name of an agent claiming it. It also
+  says whether a person holds the shown device and whether inspect or flag is
+  active.
+
+So treat every `embedAncestors` entry as trusted with the device screens. The
+default allows any `vscode-webview:` page, and webviews in one editor share the
+cookie's partition. Another webview there that knows loupe's address could
+frame the view while an embed session is live, send the first hello and ask for
+captures. If that is too wide for your editor, narrow `embedAncestors`.
+
+The view can also send words from the screen. A host whose hello says
+`likelySource` gets a **Find likely source** button in the inspector, and
+pressing it sends the node's identifier, text, description and nearest
+ancestor's identifier to the host. The search sends nothing before the press.
+A node's value is never sent. A password node, a node that takes typing and
+every node inside either send no text or description, only identifiers. A node
+takes typing if it is an `EditText`, `AutoCompleteTextView`,
+`SearchAutoComplete`, `TextField`, `TextArea`, `SearchField` or `ComboBox`,
+and on iOS a `TextView`. Text is also left out of a node whose text is its
+value. An input that reports some other class, with no password flag or
+matching value, sends its text, and so can the nodes inside it. A field over
+512 characters or holding a control character is dropped. A node with no
+identifier of its own, text or description left has no button. The VS Code
+extension gives the four to `loupe likely-source` on stdin and does not log
+them.
 
 Codes waiting to be redeemed are saved in `sessions.json` under `embedCodes`,
 apart from ordinary ones. An older loupe started on the same file doesn't see
@@ -309,7 +351,12 @@ them, so it can't redeem one as a full browser session.
 
 ### The VS Code extension
 
-The extension is the host of an embedded view. It reads the token from
+The extension is the host of an embedded view. It provides the device picker
+and passes the editor's theme colors to the view. A capture reaches the
+extension, which opens a save dialog and writes the PNG only to a local file
+you choose.
+
+It reads the token from
 `LOUPE_TOKEN` or the `loupe.tokenFile` setting and sends it as a Bearer token to
 one server: the one `loupe.url` names, or else the one that answers
 `/healthz` on port 18456 of this machine. It checks `/healthz` without the token,

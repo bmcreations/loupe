@@ -494,7 +494,7 @@
       "accept": false
     },
     {
-      "name": "follow from the host that said hello",
+      "name": "unversioned follow from the host that said hello",
       "established": "vscode-webview://1k3v0c7m9q2d5s8f4h6j",
       "source": "parent",
       "origin": "vscode-webview://1k3v0c7m9q2d5s8f4h6j",
@@ -502,7 +502,7 @@
         "type": "loupe.follow",
         "mode": "active"
       },
-      "accept": true
+      "accept": false
     },
     {
       "name": "follow from the parent at another origin",

@@ -260,6 +260,7 @@ export function mountOverlay(root, { report, now = () => performance.now() } = {
       b.type = 'button';
       b.className = a.primary ? 'ovButton ovButton--primary' : 'ovButton';
       b.textContent = a.label;
+      b.dataset.action = a.id; // style.css hides the pickers from a hosted view
       b.addEventListener('click', () => {
         if (report) report({ event: 'overlay-action', state: s.key, action: a.id });
         const fn = handlers[a.id];

@@ -5,8 +5,10 @@ import vm from 'node:vm';
 
 const {
   isEmbed, parseFollowMode, parseHostMessage, acceptsHostEvent, viewMessage, parseSource,
-  followStart, followStep, mount, viewState, tooNarrow, createSwitcher,
+  mount: mountBridge,
 } = await import('./embed.js');
+const { followStart, followStep, mount: mountFollow, viewState, tooNarrow, createSwitcher } = await import('./embed-follow.js');
+const mount = (win, deps) => mountBridge(win, { ...deps, mountFollow });
 const { createPane } = await import('./pane.js');
 const { createPanes } = await import('./panes.js');
 const { JitterBuffer, ArrivalJitter } = await import('./jitter.js');
@@ -215,7 +217,7 @@ function fakeWindow(search, { framed = true } = {}) {
 const settle = async () => { for (let i = 0; i < 12; i++) await tick(); };
 
 // A server whose long-polls the test answers by hand, and one transport slot.
-function harness(search, { rows = [], framed, hidden = false, slow = false, startTarget } = {}) {
+function harness(search, { rows = [], framed, hidden = false, slow = false, startTarget, deps } = {}) {
   const w = fakeWindow(search, { framed });
   const polls = [];
   const switches = [];
@@ -239,6 +241,7 @@ function harness(search, { rows = [], framed, hidden = false, slow = false, star
     now: () => w.win.clock,
     startTarget,
     onView: (v) => h.views.push(v),
+    ...deps,
   });
   return h;
 }
@@ -248,6 +251,7 @@ const claimed = (id, extra = {}) => row(id, {
   claim: { target: id, agent: 'claude', session: `s-${id}`, since: id === S ? '2026-12-29T10:06:30Z' : '2026-12-29T10:04:00Z', ...extra },
 });
 const hello = { type: 'loupe.hello', v: 1, nonce: 'n1' };
+const command = (type, fields) => ({ ...hello, type: 'loupe.' + type, ...fields });
 
 await test('outside an embedded view mount touches nothing but the query', () => {
   const win = new Proxy({ location: { search: '?peek=1' } }, {
@@ -255,7 +259,8 @@ await test('outside an embedded view mount touches nothing but the query', () =>
   });
   const e = mount(win, {});
   assert.equal(e.active, false);
-  e.picked('x'); e.resume(); e.flagRaised(1, 'x'); e.openSource({ source: 'a.kt:1' }); e.stop();
+  e.picked('x'); e.resume(); e.flagRaised(1, 'x'); e.openSource({ source: 'a.kt:1' });
+  e.action('capture'); e.notify(); e.stop();
 });
 
 await test('nothing is posted before a hello, then only to the origin that said it', async () => {
@@ -270,10 +275,15 @@ await test('nothing is posted before a hello, then only to the origin that said 
   assert.deepEqual(h.posted, []);
   h.say(hello);
   await settle();
-  assert.deepEqual(h.posted[0], { data: { type: 'loupe.ready', v: 1, nonce: 'n1', capabilities: ['embed', 'follow'] }, origin: HOST });
+  assert.deepEqual(h.posted[0], {
+    data: { type: 'loupe.ready', v: 1, nonce: 'n1', capabilities: ['embed', 'follow', 'theme', 'actions', 'targets'] },
+    origin: HOST,
+  });
   assert.deepEqual(h.states(), [{
     type: 'loupe.state', target: P, label: `Label ${P}`, follow: 'active', paused: false,
     claim: { agent: 'claude', session: `s-${P}` }, state: 'streaming',
+    targets: [{ id: P, name: `Label ${P}`, claim: null }],
+    humanHeld: false, inspectActive: false, flagActive: false,
   }]);
   h.embed.openSource({ source: 'MessageList.kt:661' });
   h.embed.openSource({ source: '/Users/dev/MessageList.kt:661' });
@@ -283,6 +293,221 @@ await test('nothing is posted before a hello, then only to the origin that said 
     { type: 'loupe.flagRaised', flagId: 4, target: P },
   ]);
   assert.ok(h.posted.every((p) => p.origin === HOST));
+  h.embed.stop();
+});
+
+await test('commands require the pinned parent and origin, version and current nonce', async () => {
+  const events = [];
+  const h = harness('?embed=1', { deps: {
+    onHosted: () => events.push('hosted'),
+    onAction: (name) => events.push(name),
+    onTheme: (theme) => events.push(theme),
+  } });
+  h.embed.noteRows([row(P)]);
+  const commands = [
+    command('action', { action: 'takeover' }),
+    command('theme', { theme: { bg: '#fff' } }),
+    command('selectTarget', { target: P }),
+    command('follow', { mode: 'active' }),
+  ];
+  for (const msg of commands) h.say(msg);
+  h.say(hello, { origin: 'null' });
+  h.say(hello, { source: {} });
+  assert.deepEqual(events, []);
+  h.say(hello);
+  await settle();
+  const next = { ...hello, nonce: 'other', hostActions: true };
+  h.say(next, { source: {} });
+  h.say(next, { origin: 'https://example.org' });
+  h.say(next, { origin: 'null' });
+  h.say({ ...next, v: 2 });
+  h.say({ ...next, nonce: '' });
+  for (const msg of commands) {
+    h.say(msg, { source: {} });
+    h.say(msg, { origin: 'https://example.org' });
+    for (const bad of [{ v: 2 }, { v: undefined }, { nonce: 'other' }, { nonce: undefined }]) h.say({ ...msg, ...bad });
+  }
+  h.say({ type: 'loupe.follow', mode: 'active' });
+  await settle();
+  assert.deepEqual(events, ['hosted']);
+  assert.deepEqual(h.switches, []);
+  assert.deepEqual(h.polls, []);
+  assert.equal(h.posted.length, 2);
+  h.say(next);
+  await settle();
+  assert.deepEqual(h.posted.map(p => p.data.nonce), ['n1', undefined, 'other', undefined]);
+  assert.ok(h.posted.every(p => p.origin === HOST));
+  for (const msg of commands) h.say(msg);
+  assert.deepEqual(events, ['hosted', 'hosted']);
+  assert.deepEqual(h.switches, []);
+  assert.deepEqual(h.polls, []);
+  for (const msg of commands) h.say({ ...msg, nonce: next.nonce });
+  assert.deepEqual(events, ['hosted', 'hosted', 'takeover', { bg: '#fff' }]);
+  assert.equal(h.shown, P);
+  assert.equal(h.polls.length, 1);
+  h.embed.stop();
+});
+
+await test('each hello tells the view whether the host supplies actions, only for literal true', async () => {
+  const hosted = [];
+  const h = harness('?embed=1', { deps: { onHosted: options => hosted.push(options) } });
+  const offered = { ...hello, hostActions: true };
+  assert.deepEqual(parseHostMessage(offered), offered);
+  for (const hostActions of [false, 1, 'true', null, {}]) {
+    assert.deepEqual(parseHostMessage({ ...hello, hostActions }), hello);
+  }
+  h.say(hello);
+  h.say(offered);
+  h.say({ ...hello, nonce: 'n2', hostActions: 'true' });
+  assert.deepEqual(hosted, [{ hostActions: false }, { hostActions: true }, { hostActions: false }]);
+  await settle();
+  h.embed.stop();
+});
+
+await test('themes accept only literal colors in the six palette slots', () => {
+  const theme = {
+    bg: '#123', surface: '#1234', border: '#aAbBcC', fg: '#abcdef80',
+    muted: 'rgba(10, 20, 30, .6)', accent: 'oklch(70% 0.15 240 / 90%)',
+  };
+  const msg = command('theme', { theme });
+  assert.deepEqual(parseHostMessage({ ...msg, token: 'private' }), msg);
+  for (const bg of ['rgb(1 2 3 / 50%)', 'hsl(120deg 50% 30%)', 'hsla(20, 80%, 50%, 1)', 'oklch(.5 .2 30)']) {
+    const data = command('theme', { theme: { bg } });
+    assert.deepEqual(parseHostMessage(data), data);
+  }
+  for (const bg of [null, 1, ['#fff'], 'red', '#12', '#12345', '#ffffff;', 'var(--bg)', 'url(x)',
+    'rgb(1 2)', 'rgb(3,4 5)', 'rgb(1 2 3 /)', 'rgba(calc(1) 2 3)', 'hsl(blue 0% 0%)',
+    'oklch(1 .2 3) url(x)', 'oklch(1 .2 3 / 1 / 1)', 'rgb(1 2 3); color: #fff']) {
+    assert.equal(parseHostMessage(command('theme', { theme: { ...theme, bg } })), null, String(bg));
+  }
+  for (const bad of [null, [], new Map(), 'dark', { backgroundImage: 'url(x)' }]) {
+    assert.equal(parseHostMessage(command('theme', { theme: bad })), null);
+  }
+});
+
+await test('dock and host use the same actions and only a hosted capture sends a PNG', async () => {
+  const actions = [];
+  const capture = { target: P, dataUrl: 'data:image/png;base64,iVBORw0KGgo=', width: 120, height: 240 };
+  const h = harness('?embed=1', { deps: {
+    onAction(name) { actions.push(name); return { ...capture, nonce: 'other', token: 'private' }; },
+  } });
+  h.embed.action('capture');
+  assert.deepEqual(actions, ['capture']);
+  assert.deepEqual(h.posted, []);
+  h.say(hello);
+  await settle();
+  const names = ['flag', 'inspect', 'capture', 'home', 'rotate', 'keyboard', 'takeover'];
+  for (const action of [...names, 'other', 'constructor', ['capture'], null]) h.say(command('action', { action }));
+  h.embed.action('capture');
+  h.embed.action('other');
+  h.embed.stop();
+  h.embed.action('home');
+  assert.deepEqual(actions, ['capture', ...names, 'capture']);
+  const sent = { origin: HOST, data: command('captured', capture) };
+  assert.deepEqual(h.posted.slice(2), [sent, sent]);
+  for (const bad of [{ dataUrl: 'data:image/jpeg;base64,AAAA' }, { dataUrl: 'data:image/png;base64,' },
+    { width: 0 }, { height: 1.5 }, { target: null }, { nonce: '' }]) {
+    assert.equal(viewMessage('loupe.captured', { ...sent.data, ...bad }), null);
+  }
+});
+
+await test('a capture after hello waits for ready and is dropped if the view stops', async () => {
+  for (const stop of [true, false]) {
+    let finish;
+    const h = harness('?embed=1', { deps: {
+      capabilities: () => new Promise((resolve) => { finish = resolve; }),
+      onAction: () => ({ target: P, dataUrl: 'data:image/png;base64,iVBORw0KGgo=', width: 120, height: 240 }),
+    } });
+    h.say(hello);
+    h.embed.action('capture');
+    assert.deepEqual(h.posted, []);
+    if (stop) h.embed.stop();
+    finish([]);
+    await settle();
+    assert.deepEqual(h.posted.map((p) => p.data.type), stop ? [] : ['loupe.ready', 'loupe.state', 'loupe.captured']);
+    h.embed.stop();
+  }
+});
+
+await test('a nonce change closes the old handshake even if its nonce is reused', async () => {
+  const finish = [];
+  const h = harness('?embed=1', { deps: {
+    capabilities: () => new Promise(resolve => finish.push(resolve)),
+    onAction: () => ({ target: h.shown, dataUrl: 'data:image/png;base64,AAAA', width: 1, height: 1 }),
+  } });
+  h.say({ ...hello, nonce: 'initial', likelySource: true });
+  finish[0]([]);
+  await settle();
+  assert.equal(h.embed.offersLikelySource(), true);
+  h.posted.length = 0;
+
+  for (const [nonce, target] of [['a', P], ['b', D], ['a', S]]) {
+    h.say({ ...hello, nonce, likelySource: true });
+    assert.equal(h.embed.offersLikelySource(), false);
+    h.shown = target;
+    h.embed.flagRaised(4, target);
+    h.say(command('action', { nonce, action: 'capture' }));
+    assert.deepEqual(h.posted, []);
+  }
+  finish[2](['stale']);
+  await settle();
+  assert.deepEqual(h.posted, []);
+  finish[3](['current']);
+  await settle();
+  assert.equal(h.embed.offersLikelySource(), true);
+  finish[1](['stale']);
+  await settle();
+  assert.deepEqual(h.posted.map(p => p.data.type), ['loupe.ready', 'loupe.state', 'loupe.captured']);
+  assert.equal(h.posted[0].data.nonce, 'a');
+  assert.ok(h.posted[0].data.capabilities.includes('current'));
+  assert.equal(h.posted[1].data.target, S);
+  assert.equal(h.posted[2].data.nonce, 'a');
+  assert.equal(h.posted[2].data.target, S);
+  h.embed.stop();
+});
+
+await test('host picks only listed targets and null resumes the paused follow', async () => {
+  const h = harness('?embed=1&follow=active', { rows: [row(P), row(D)] });
+  h.say(hello);
+  await h.answer(ans(P));
+  const select = (target) => h.say(command('selectTarget', { target }));
+  for (const bad of [undefined, '', 'missing', [D], 42]) select(bad);
+  assert.equal(h.embed.view().paused, false);
+  select(D);
+  await settle();
+  assert.equal(h.states().at(-1).paused, true);
+  select(null);
+  await settle();
+  assert.equal(h.states().at(-1).paused, false);
+  h.embed.noteRows([row(P)]);
+  select(D);
+  assert.deepEqual(h.switches.map((s) => s.id), [P, D, P]);
+  h.embed.stop();
+});
+
+await test('state changes track the public target list and local controls only', async () => {
+  const controls = { humanHeld: true, inspectActive: false, flagActive: true, token: 'private', target: 'other' };
+  const h = harness('?embed=1', { deps: { extraState: () => controls } });
+  const rows = [{ ...claimed(P), os: 'android', state: 'device', serial: 'private' }, { id: S }];
+  h.embed.noteRows(rows);
+  h.say(hello);
+  await settle();
+  assert.deepEqual(h.states()[0], {
+    type: 'loupe.state', target: null, label: '', follow: null, paused: false, state: 'waiting', claim: null,
+    targets: [{ id: P, name: `Label ${P}`, platform: 'android', state: 'device', claim: { agent: 'claude' } },
+      { id: S, name: S, claim: null }],
+    humanHeld: true, inspectActive: false, flagActive: true,
+  });
+  rows[0].claim.session = 'other';
+  h.embed.noteRows(rows);
+  h.embed.notify();
+  assert.equal(h.states().length, 1);
+  controls.inspectActive = true;
+  h.embed.notify();
+  assert.equal(h.states().at(-1).inspectActive, true);
+  h.embed.noteRows(rows.slice(1));
+  assert.equal(h.states().length, 3);
+  assert.deepEqual(h.states().at(-1).targets, [{ id: S, name: S, claim: null }]);
   h.embed.stop();
 });
 
@@ -431,7 +656,7 @@ await test('a failed list after a mode change does not lose the shown device', a
   h.say(hello);
   await settle();
   await h.answer(ans(P));
-  h.say({ type: 'loupe.follow', mode: 'session:abc' });
+  h.say(command('follow', { mode: 'session:abc' }));
   await settle();
   h.rows = null;
   await h.answer(ans(null, { rev: 2, mode: 'session:abc' }));
@@ -450,7 +675,7 @@ await test('the host asking for the mode already followed leaves a pause alone',
   h.say(hello);
   await settle();
   const polls = h.polls.length;
-  h.say({ type: 'loupe.follow', mode: 'active' });
+  h.say(command('follow', { mode: 'active' }));
   await settle();
   assert.equal(h.shown, D);
   assert.equal(h.views.at(-1).paused, true);
@@ -477,7 +702,7 @@ await test('the host turns following on with loupe.follow', async () => {
   const h = harness('?embed=1', { rows: [row(P)] });
   h.say(hello);
   await settle();
-  h.say({ type: 'loupe.follow', mode: 'session:abc' });
+  h.say(command('follow', { mode: 'session:abc' }));
   await settle();
   assert.match(h.polls[0].path, /mode=session%3Aabc/);
   assert.doesNotMatch(h.polls[0].path, /after=/);
@@ -489,7 +714,7 @@ await test('an answer for the mode just left is dropped', async () => {
   h.say(hello);
   await settle();
   const old = h.polls[0];
-  h.say({ type: 'loupe.follow', mode: 'session:abc' });
+  h.say(command('follow', { mode: 'session:abc' }));
   await settle();
   old.resolve(ans(P));
   await settle();

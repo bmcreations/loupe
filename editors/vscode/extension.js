@@ -2,6 +2,7 @@
 
 const { randomUUID } = require('node:crypto');
 const { realpath } = require('node:fs/promises');
+const { homedir } = require('node:os');
 const path = require('node:path');
 const { setTimeout: delay } = require('node:timers/promises');
 const client = require('./client');
@@ -105,6 +106,23 @@ function flagText(origin, { id, target, note, width, height, region, regionNodes
     lines.push(`Screenshot${start?.pending ? ' pending' : ''} (Loupe authentication required) ${shot}`);
   }
   return lines.join('\n');
+}
+
+async function saveCapture({ window, workspace, Uri }, { dataUrl, width, height }) {
+  const png = Buffer.from(dataUrl.slice('data:image/png;base64,'.length), 'base64');
+  // Check the PNG signature, IHDR dimensions and final IEND before prompting.
+  if (png.length < 57 || png.toString('hex', 0, 16) !== '89504e470d0a1a0a0000000d49484452' ||
+      png.readUInt32BE(16) !== width || png.readUInt32BE(20) !== height ||
+      png.toString('hex', png.length - 12) !== '0000000049454e44ae426082') return;
+  const uri = await window.showSaveDialog({
+    title: 'Save Loupe capture', defaultUri: Uri.file(path.join(homedir(), 'loupe.png')),
+    filters: { PNG: ['png'] },
+  });
+  if (!uri) return;
+  if (uri.scheme !== 'file' || uri.authority || path.extname(uri.fsPath).toLowerCase() !== '.png') {
+    return window.showInformationMessage('Choose a local PNG file for the capture.');
+  }
+  await workspace.fs.writeFile(uri, png);
 }
 
 class DeviceView {
@@ -237,10 +255,21 @@ class DeviceView {
     if (msg.type === 'loupe.ready') {
       if (msg.nonce !== this.nonce) return;
       this.signedIn = true;
+      this.canCapture = msg.capabilities.includes('actions');
       this.withdraw();
       return;
     }
     if (!this.signedIn) return;
+    if (msg.type === 'loupe.captured' && this.canCapture && msg.nonce === this.nonce && !this.saving) {
+      this.saving = true;
+      try {
+        await saveCapture(this.vscode, msg);
+      } catch {
+        this.vscode.window.showInformationMessage('Could not save the Loupe capture.');
+      } finally {
+        this.saving = false;
+      }
+    }
     if (msg.type === 'loupe.state') this.view.description = msg.state;
     if (msg.type === 'loupe.openSource') {
       await openSource(this.vscode, msg).catch(() => this.log.appendLine('Could not open the source file.'));
