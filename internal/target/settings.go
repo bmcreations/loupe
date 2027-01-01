@@ -14,6 +14,13 @@ import (
 // and nothing to roll back.
 var ErrInvalidSetting = errors.New("invalid setting")
 
+var ErrOfflineUnconfirmed = errors.New("the simulator app did not confirm offline mode")
+
+type OfflineSettings interface {
+	ApplyOfflineSettings(context.Context, map[string]any, string) (failed, notRestored []string, relaunched bool, err error)
+	RestoreOffline(context.Context, string, any, any) (bool, error)
+}
+
 // ErrDeviceUnreachable wraps an error ApplySettings' pre-flight talkBack
 // check hit trying to reach the device itself, as opposed to
 // ErrInvalidSetting's "the device answered and TalkBack is genuinely

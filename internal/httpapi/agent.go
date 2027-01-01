@@ -395,6 +395,7 @@ type InputRequest struct {
 	// Relaunch makes the launch action stop a running app first, so it
 	// starts a new process. Args or env imply it.
 	Relaunch bool `json:"relaunch,omitempty"`
+	Offline  bool `json:"offline,omitempty"`
 	// URL is the openURL action's link, handed to whatever the device has
 	// registered for it. Only its scheme and host are traced.
 	URL string `json:"url,omitempty"`
@@ -594,6 +595,13 @@ func (s *Server) handleInput(w http.ResponseWriter, r *http.Request) {
 	// a package, is answered before arbitration: under a hold it would
 	// otherwise be a 409 that no retry can turn into a launch. So are the
 	// extensions it names, for the same reason.
+	if req.Offline {
+		if _, ok := t.(*ios.Simulator); !ok || req.Action != "launch" {
+			writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: "offline requires a local simulator launch"})
+			return
+		}
+		req.Relaunch = true
+	}
 	var launchExts []*registeredExtension
 	if req.Action == "launch" {
 		if pt, isPeer := t.(*target.PeerTarget); isPeer {
@@ -1086,7 +1094,26 @@ func (s *Server) handleInput(w http.ResponseWriter, r *http.Request) {
 		}
 		// Another app in front of a prepared build makes it stale.
 		end := s.previews.outside(t.ID())
+		var change settingsChange
+		if req.Offline {
+			change, err = s.claimOfflineLaunch(base, r, t.(*ios.Simulator), req.Package)
+			if err != nil {
+				change.unlock()
+				end("launch", req.Package, false)
+				writeJSON(w, http.StatusBadGateway, ErrorResponse{Error: err.Error()})
+				return
+			}
+			base = ios.WithOfflineLaunch(base)
+		}
 		out, err = s.launchApp(base, t, req, launchExts, timeout, wait.beforeLaunch)
+		if req.Offline {
+			if err != nil && change.rollback != nil {
+				if e := change.rollback(nil); e != nil {
+					s.trace.Record(map[string]any{"action": "settingsRollbackFailed", "target": t.ID(), "err": e.Error()})
+				}
+			}
+			change.unlock()
+		}
 		launched = s.previews.clock()
 		end("launch", req.Package, err == nil)
 		if out.Result != nil {
@@ -3080,6 +3107,8 @@ func openURLTrace(u string, res *target.LaunchResult, began time.Time) map[strin
 // is the request naming the wrong thing, not the device failing.
 func launchErrCode(err error) (code string, status int, ok bool) {
 	switch {
+	case errors.Is(err, target.ErrOfflineUnconfirmed):
+		return ErrCodeOfflineUnconfirmed, http.StatusGatewayTimeout, true
 	case errors.Is(err, target.ErrAppNotInstalled):
 		return ErrCodeNotInstalled, http.StatusNotFound, true
 	case errors.Is(err, android.ErrNoLaunchActivity):

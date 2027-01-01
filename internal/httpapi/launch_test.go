@@ -109,6 +109,7 @@ func TestLaunchActionErrorCodes(t *testing.T) {
 		status int
 		code   string
 	}{
+		{target.ErrOfflineUnconfirmed, http.StatusGatewayTimeout, "offlineUnconfirmed"},
 		{target.ErrAppNotInstalled, http.StatusNotFound, ErrCodeNotInstalled},
 		{android.ErrNoLaunchActivity, http.StatusUnprocessableEntity, ErrCodeNoLaunchActivity},
 		{android.ErrNoSuchActivity, http.StatusNotFound, ErrCodeNoSuchActivity},
@@ -269,5 +270,13 @@ func TestInstallLaunchIsHeldWhileAPersonDrives(t *testing.T) {
 	}
 	if len(f.launched) != 0 {
 		t.Errorf("launched %v while held", f.launched)
+	}
+}
+
+func TestOfflineLaunchRefusedOutsideSimulator(t *testing.T) {
+	f := &launchTarget{androidTarget: androidTarget{id: "dev1"}}
+	w := serveOn(newLaunchServer(t, f), http.MethodPost, "/api/input?target=dev1", `{"action":"launch","package":"com.example.app","offline":true}`, nil)
+	if w.Code != 400 || len(f.launched) != 0 {
+		t.Fatalf("status=%d launches=%v", w.Code, f.launched)
 	}
 }

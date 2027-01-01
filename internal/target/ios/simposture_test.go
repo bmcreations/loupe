@@ -46,7 +46,7 @@ func TestDuoOffersThreePosturesAndFolds(t *testing.T) {
 	ctx := t.Context()
 
 	got, err := s.Settings(ctx)
-	if err != nil || len(got) != 2+len(simDisplayFields) || got[0].ID != "posture" || got[0].Value != "opened" ||
+	if err != nil || len(got) != 3+len(simDisplayFields) || got[0].ID != "posture" || got[0].Value != "opened" ||
 		!slices.Equal(got[0].Options, []string{"closed", "halfOpened", "opened"}) || !got[0].Supported {
 		t.Fatalf("Settings = %+v, %v", got, err)
 	}
@@ -159,7 +159,7 @@ func TestOnePanelSimulatorHasNoPosture(t *testing.T) {
 	s := NewSimulator(SimInfo{UDID: "u", Name: "loupe-probe", State: "Booted"}, fakeFoldingSimcap(t, "1"))
 	defer s.input().close()
 	got, err := s.Settings(t.Context())
-	if err != nil || len(got) != len(simDisplayFields) || got[0].ID == "posture" {
+	if err != nil || len(got) != 1+len(simDisplayFields) || got[0].ID == "posture" {
 		t.Fatalf("Settings = %+v, %v; want the display settings only", got, err)
 	}
 	if _, _, err := s.ApplySettings(t.Context(), map[string]any{"darkMode": true, "posture": "closed"}); !errors.Is(err, target.ErrInvalidSetting) {

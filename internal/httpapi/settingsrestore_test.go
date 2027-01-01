@@ -709,3 +709,45 @@ func TestSecondClaimDuringUnreadRestore(t *testing.T) {
 		t.Fatal("originals lost on second release")
 	}
 }
+
+type offlineSim struct {
+	*scopedSim
+	front string
+}
+
+func (s *offlineSim) ClaimScopedSettings() []string { return []string{"offline"} }
+func (s *offlineSim) Settings(context.Context) ([]target.Setting, error) {
+	return []target.Setting{{ID: "offline", Package: s.front, Value: s.get(s.front), Supported: true}}, nil
+}
+func (s *offlineSim) ApplyOfflineSettings(_ context.Context, changes map[string]any, pkg string) ([]string, []string, bool, error) {
+	if pkg != s.front {
+		return nil, nil, false, target.ErrInvalidSetting
+	}
+	s.set(pkg, changes["offline"])
+	return nil, nil, true, nil
+}
+func (s *offlineSim) RestoreOffline(_ context.Context, pkg string, before, last any) (bool, error) {
+	if s.get(pkg) != last {
+		return false, nil
+	}
+	s.set(pkg, before)
+	return true, nil
+}
+
+func TestOfflineRestoreFollowsThePackage(t *testing.T) {
+	s, base, _ := restoreServer(t)
+	app := &offlineSim{base, "test.one"}
+	s.mgr = NewManager(target.Options{})
+	s.mgr.Register(app)
+	app.set("test.one", false)
+	app.set("test.two", true)
+	mustClaim(t, s, holderA)
+	if code := putScoped(t, s, holderA, `{"offline":true}`); code != 200 || app.get("test.one") != true {
+		t.Fatalf("offline: %d", code)
+	}
+	app.front = "test.two"
+	mustRelease(t, s, holderA)
+	if app.get("test.one") != false || app.get("test.two") != true {
+		t.Fatal("restored wrong app")
+	}
+}

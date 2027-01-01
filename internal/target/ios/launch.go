@@ -128,14 +128,6 @@ func (s *Simulator) LaunchWithOptions(ctx context.Context, bundle, activity stri
 		res, err := s.Launch(ctx, bundle, activity)
 		return res, false, err
 	}
-	file := s.stagedCamera()
-	shim := ""
-	if file != "" {
-		var err error
-		if shim, err = loupecamDylib(ctx); err != nil {
-			return nil, false, err
-		}
-	}
 	// The request's env goes through simLaunchEnv as if it were an
 	// extension's, so DYLD_INSERT_LIBRARIES joins the shim's. Check
 	// refused LOUPE_CAMERA_FILE, the one key it could collide on.
@@ -143,26 +135,7 @@ func (s *Simulator) LaunchWithOptions(ctx context.Context, bundle, activity stri
 	if len(o.Env) > 0 {
 		exts = []target.LaunchExtension{{Name: "launch", Env: o.Env}}
 	}
-	env, err := simLaunchEnv(shim, file, exts)
-	if err != nil {
-		return nil, false, err
-	}
-	list, err := simAppList(ctx, s)
-	if err != nil {
-		return nil, false, err
-	}
-	running := pidForApp(list, bundle) > 0
-	args := append([]string{"launch", "--terminate-running-process", s.UDID(), bundle}, o.Args...)
-	began := time.Now()
-	out, err := simctlLaunchOn(ctx, s.UDID(), env, args...)
-	if err != nil {
-		return nil, false, s.launchFailed(ctx, bundle, out, err, began)
-	}
-	pid := simctlLaunchPid(string(out))
-	if file != "" {
-		s.noteShimmed(bundle, pid)
-	}
-	return &target.LaunchResult{PID: pid}, running, nil
+	return s.launchConfigured(ctx, bundle, o.Args, exts)
 }
 
 var _ target.OptionLauncher = (*Simulator)(nil)

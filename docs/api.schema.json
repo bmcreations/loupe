@@ -3181,6 +3181,9 @@
             "ms": {
               "type": "integer"
             },
+            "offline": {
+              "type": "boolean"
+            },
             "on": {
               "anyOf": [
                 {
@@ -3349,6 +3352,9 @@
             "ms": {
               "type": "integer"
             },
+            "offline": {
+              "type": "boolean"
+            },
             "on": {
               "anyOf": [
                 {
@@ -3515,6 +3521,9 @@
             },
             "ms": {
               "type": "integer"
+            },
+            "offline": {
+              "type": "boolean"
             },
             "on": {
               "anyOf": [
@@ -3686,6 +3695,9 @@
             "ms": {
               "type": "integer"
             },
+            "offline": {
+              "type": "boolean"
+            },
             "on": {
               "anyOf": [
                 {
@@ -3855,6 +3867,9 @@
             "ms": {
               "type": "integer"
             },
+            "offline": {
+              "type": "boolean"
+            },
             "on": {
               "anyOf": [
                 {
@@ -4023,6 +4038,9 @@
             "ms": {
               "type": "integer"
             },
+            "offline": {
+              "type": "boolean"
+            },
             "on": {
               "anyOf": [
                 {
@@ -4189,6 +4207,9 @@
             },
             "ms": {
               "type": "integer"
+            },
+            "offline": {
+              "type": "boolean"
             },
             "on": {
               "anyOf": [
@@ -4357,6 +4378,9 @@
             "ms": {
               "type": "integer"
             },
+            "offline": {
+              "type": "boolean"
+            },
             "on": {
               "anyOf": [
                 {
@@ -4523,6 +4547,9 @@
             },
             "ms": {
               "type": "integer"
+            },
+            "offline": {
+              "type": "boolean"
             },
             "on": {
               "anyOf": [
@@ -4691,6 +4718,9 @@
             "ms": {
               "type": "integer"
             },
+            "offline": {
+              "type": "boolean"
+            },
             "on": {
               "anyOf": [
                 {
@@ -4857,6 +4887,9 @@
             "ms": {
               "type": "integer"
             },
+            "offline": {
+              "type": "boolean"
+            },
             "on": {
               "anyOf": [
                 {
@@ -5022,6 +5055,9 @@
             },
             "ms": {
               "type": "integer"
+            },
+            "offline": {
+              "type": "boolean"
             },
             "on": {
               "anyOf": [
@@ -5190,6 +5226,9 @@
             "ms": {
               "type": "integer"
             },
+            "offline": {
+              "type": "boolean"
+            },
             "on": {
               "anyOf": [
                 {
@@ -5356,6 +5395,9 @@
             },
             "ms": {
               "type": "integer"
+            },
+            "offline": {
+              "type": "boolean"
             },
             "on": {
               "anyOf": [
@@ -5524,6 +5566,9 @@
             "ms": {
               "type": "integer"
             },
+            "offline": {
+              "type": "boolean"
+            },
             "on": {
               "anyOf": [
                 {
@@ -5690,6 +5735,9 @@
             },
             "ms": {
               "type": "integer"
+            },
+            "offline": {
+              "type": "boolean"
             },
             "on": {
               "anyOf": [
@@ -5859,6 +5907,9 @@
             "ms": {
               "type": "integer"
             },
+            "offline": {
+              "type": "boolean"
+            },
             "on": {
               "anyOf": [
                 {
@@ -6027,6 +6078,9 @@
             "ms": {
               "type": "integer"
             },
+            "offline": {
+              "type": "boolean"
+            },
             "on": {
               "anyOf": [
                 {
@@ -6194,6 +6248,9 @@
             "ms": {
               "type": "integer"
             },
+            "offline": {
+              "type": "boolean"
+            },
             "on": {
               "anyOf": [
                 {
@@ -6360,6 +6417,9 @@
             },
             "ms": {
               "type": "integer"
+            },
+            "offline": {
+              "type": "boolean"
             },
             "on": {
               "anyOf": [
@@ -7193,6 +7253,9 @@
     },
     "httpapi.PresetApplyResponse": {
       "properties": {
+        "relaunched": {
+          "type": "boolean"
+        },
         "settings": {
           "items": {
             "$ref": "#/$defs/target.Setting"
@@ -8803,6 +8866,9 @@
     },
     "httpapi.SettingsResponse": {
       "properties": {
+        "relaunched": {
+          "type": "boolean"
+        },
         "settings": {
           "items": {
             "$ref": "#/$defs/target.Setting"

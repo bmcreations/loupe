@@ -3,6 +3,7 @@ package ios
 import (
 	"context"
 	"fmt"
+	"os"
 	"slices"
 	"sort"
 	"strings"
@@ -36,32 +37,11 @@ func (s *Simulator) LaunchWith(ctx context.Context, bundle, activity string, ext
 			return nil, fmt.Errorf("extension %s: %w", e.Name, err)
 		}
 	}
-	file := s.stagedCamera()
-	shim := ""
-	if file != "" {
-		var err error
-		if shim, err = loupecamDylib(ctx); err != nil {
-			return nil, err
-		}
-	}
-	env, err := simLaunchEnv(shim, file, exts)
+	result, running, err := s.launchConfigured(ctx, bundle, nil, exts)
 	if err != nil {
 		return nil, err
 	}
-	list, err := simAppList(ctx, s)
-	if err != nil {
-		return nil, err
-	}
-	running := pidForApp(list, bundle) > 0
-	began := time.Now()
-	out, err := simctlLaunchOn(ctx, s.UDID(), env, "launch", "--terminate-running-process", s.UDID(), bundle)
-	if err != nil {
-		return nil, s.launchFailed(ctx, bundle, out, err, began)
-	}
-	pid := simctlLaunchPid(string(out))
-	if file != "" {
-		s.noteShimmed(bundle, pid)
-	}
+	pid := result.PID
 	res := &target.LaunchWithResult{LaunchResult: target.LaunchResult{PID: pid}, Relaunched: running}
 	for _, e := range exts {
 		res.With = append(res.With, target.LaunchedExtension{Name: e.Name, PID: pid})
@@ -71,12 +51,12 @@ func (s *Simulator) LaunchWith(ctx context.Context, bundle, activity string, ext
 
 // simLaunchEnv is the SIMCTL_CHILD_ environment for a launch with the camera
 // shim (when shim is set) and exts.
-func simLaunchEnv(shim, cameraFile string, exts []target.LaunchExtension) ([]string, error) {
+func simLaunchEnv(shim, cameraFile string, exts []target.LaunchExtension, extra ...string) ([]string, error) {
 	var shims []string
 	if shim != "" {
 		shims = []string{shim}
 	}
-	return launchEnv("SIMCTL_CHILD_", shims, cameraFile, exts)
+	return launchEnv("SIMCTL_CHILD_", append(shims, extra...), cameraFile, exts)
 }
 
 // launchEnv is the environment for a launch with the camera shims (when
@@ -131,3 +111,56 @@ func launchEnv(prefix string, shims []string, cameraFile string, exts []target.L
 }
 
 var _ target.LaunchInjector = (*Simulator)(nil)
+
+func (s *Simulator) launchConfigured(ctx context.Context, bundle string, arguments []string, exts []target.LaunchExtension) (*target.LaunchResult, bool, error) {
+	file := s.stagedCamera()
+	shim := ""
+	if file != "" {
+		var err error
+		if shim, err = loupecamDylib(ctx); err != nil {
+			return nil, false, err
+		}
+	}
+	var extra []string
+	var control string
+	if ctx.Value(offlineLaunchKey{}) == true {
+		lib, path, err := s.prepareOffline(ctx, bundle)
+		if err != nil {
+			return nil, false, err
+		}
+		control = path
+		defer os.Remove(path)
+		extra = append(extra, lib)
+		exts = append(slices.Clone(exts), target.LaunchExtension{Name: "loupe offline", Env: map[string]string{"LOUPE_OFFLINE_FILE": control}})
+	}
+	env, err := simLaunchEnv(shim, file, exts, extra...)
+	if err != nil {
+		return nil, false, err
+	}
+	list, err := simAppList(ctx, s)
+	if err != nil {
+		return nil, false, err
+	}
+	running := pidForApp(list, bundle) > 0
+	args := append([]string{"launch", "--terminate-running-process", s.UDID(), bundle}, arguments...)
+	began := time.Now()
+	out, err := simctlLaunchOn(ctx, s.UDID(), env, args...)
+	if err != nil {
+		return nil, false, s.launchFailed(ctx, bundle, out, err, began)
+	}
+	pid := simctlLaunchPid(string(out))
+	if file != "" {
+		s.noteShimmed(bundle, pid)
+	}
+	if control != "" {
+		if err := s.confirmOffline(ctx, bundle, control, pid); err != nil {
+			cmd := offlineCommand(false)
+			if f, e := os.OpenFile(control, os.O_WRONLY, 0); e == nil {
+				_, _ = f.WriteAt(cmd[:], 0)
+				f.Close()
+			}
+			return nil, false, err
+		}
+	}
+	return &target.LaunchResult{PID: pid}, running, nil
+}

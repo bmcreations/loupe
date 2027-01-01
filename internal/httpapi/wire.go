@@ -198,6 +198,9 @@ const ErrCodeNoSuchActivity = "noSuchActivity"
 // handles the URL, such as a custom scheme whose app is not installed.
 const ErrCodeNoURLHandler = "noHandler"
 
+// ErrCodeOfflineUnconfirmed means the launched app did not acknowledge the change.
+const ErrCodeOfflineUnconfirmed = "offlineUnconfirmed"
+
 // ErrCodeNoCameraShim is the launch action's 422 on a physical iPhone with a
 // camera image staged, when the app cannot be given the camera shim: it is
 // not development-signed, or no local identity shares its team.

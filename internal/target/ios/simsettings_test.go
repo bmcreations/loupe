@@ -107,7 +107,7 @@ func TestPhoneSimulatorReportsDisplaySettings(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ids := simDisplayIDs(simDisplayFields); len(got) != len(ids) {
+	if ids := simDisplayIDs(simDisplayFields); len(got) != len(ids)+1 || got[len(ids)].ID != "offline" {
 		t.Fatalf("Settings = %+v, want only %v", got, ids)
 	}
 	for id, want := range map[string]any{

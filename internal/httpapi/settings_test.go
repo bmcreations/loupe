@@ -850,3 +850,11 @@ func TestHandleSettingsPutReturns504ForAHingeStillSending(t *testing.T) {
 		t.Fatalf("status = %d; body: %s", w.Code, w.Body.String())
 	}
 }
+
+func TestOfflineUnconfirmed(t *testing.T) {
+	w := putHinge(t, &settingsTarget{applyErr: target.ErrOfflineUnconfirmed}, `{"changes":{"offline":true}}`, "")
+	var body ErrorResponse
+	if json.Unmarshal(w.Body.Bytes(), &body) != nil || w.Code != 504 || body.Code != "offlineUnconfirmed" {
+		t.Fatalf("%d %s", w.Code, w.Body)
+	}
+}

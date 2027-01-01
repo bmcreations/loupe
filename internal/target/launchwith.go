@@ -314,7 +314,7 @@ func checkLaunchEnv(env map[string]string, files []LaunchFile, phone bool) error
 		if !launchEnvKeyRE.MatchString(k) {
 			return fmt.Errorf("%w: env key %q must match %s", ErrBadLaunchSpec, k, launchEnvKeyRE)
 		}
-		if k == ReservedLaunchEnv {
+		if k == ReservedLaunchEnv || k == "LOUPE_OFFLINE_FILE" {
 			return fmt.Errorf("%w: env key %s is loupe's own", ErrBadLaunchSpec, k)
 		}
 		if len(v) > maxLaunchEnvValueLen {

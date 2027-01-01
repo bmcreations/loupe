@@ -33,6 +33,7 @@ var Capabilities = []string{
 	"managed-extensions",
 	"overlays",
 	"settings-restore",
+	"sim-offline",
 	"snapshots",
 }
 

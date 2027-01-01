@@ -453,6 +453,23 @@ live. An agent’s changes to all three revert when its claim ends, even
 across a server restart. Viewer changes stay in place. To keep an agent’s
 change, include its id in [`keep`](agent-api.md#settings-under-a-claim).
 
+### Test an app offline
+
+Use a local simulator and your own installed debug build with
+`get-task-allow`. Turn on `offline` in [device settings](agent-api.md#device-settings-and-presets)
+to restart the foreground app offline. After that first restart you can
+switch the same process online and offline without losing its screen.
+Quit the app and open it from its icon to start a fresh process online.
+
+Use `localhost` for Metro or a test server. The app can still reach
+`127.0.0.0/8`, `::1`, IPv4-mapped loopback addresses and Unix sockets.
+A LAN address for the same server fails. Existing connections to remote
+hosts close when you switch offline. The staged camera still works.
+
+**WKWebView and background URLSession transfers can still reach the
+network.** They run outside the app process. Use this to exercise offline
+UI in a test build. It cannot isolate an app from a real service.
+
 ### An iPhone Duo
 
 A Duo streams whichever panel is lit, so a folded Duo does not stream black.
