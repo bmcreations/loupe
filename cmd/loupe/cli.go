@@ -72,6 +72,8 @@ var cliCommands = []cliCommand{
 	{"preview", "preview", []string{"target", "paths..."}},
 	{"preview-status", "preview_status", []string{"target"}},
 	{"preset", "apply_preset", []string{"target", "name"}},
+	{"borrow", "borrow", []string{"target?"}},
+	{"return", "return", []string{"target?"}},
 	{"claim", "claim", []string{"target"}},
 	{"release", "release", []string{"target"}},
 	{"flags", "flags", nil},
@@ -129,7 +131,7 @@ func resolveCLICommand(args []string) (cliCommand, []string, bool) {
 // checks it.
 type cliGlobals struct {
 	server, token, agent, session, out string
-	help, open                         bool
+	help, open, jsonOutput             bool
 }
 
 func defaultCLIGlobals() cliGlobals {
@@ -182,6 +184,20 @@ func runWithStarters(cmd cliCommand, argv []string, starters []autostart.Starter
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "loupe %s: %v\n", cmd.name, err)
 		return 1
+	}
+	if cmd.tool == "borrow" && !res.IsError && !g.jsonOutput {
+		var result struct{ Target string }
+		if len(res.Content) > 0 {
+			if t, ok := res.Content[0].(*mcp.TextContent); ok {
+				_ = json.Unmarshal([]byte(t.Text), &result)
+			}
+		}
+		if result.Target == "" {
+			fmt.Fprintln(os.Stderr, "loupe borrow: missing target")
+			return 1
+		}
+		fmt.Println(result.Target)
+		return 0
 	}
 	if (cmd.tool == "targets" || cmd.tool == "view") && !res.IsError {
 		var result struct {
@@ -253,6 +269,9 @@ func extensionCallFailed(res *mcp.CallToolResult) bool {
 // list the tools whose schemas parse the rest.
 func cliSession(ctx context.Context, cmd cliCommand, g *cliGlobals, argv []string, starters []autostart.Starter) (*mcp.Tool, *mcp.ClientSession, func(), error) {
 	preparseGlobals(argv, g)
+	if !g.help && (cmd.tool == "borrow" || cmd.tool == "return") && g.session == "" {
+		return nil, nil, nil, fmt.Errorf("set LOUPE_SESSION or -session")
+	}
 	addr, tok := g.server, ""
 	if !g.help {
 		var err error
@@ -377,6 +396,10 @@ func parseCLIArgs(cmd cliCommand, tool *mcp.Tool, argv []string, g *cliGlobals) 
 			if !hasVal {
 				i++
 			}
+			continue
+		}
+		if cmd.tool == "borrow" && name == "json" {
+			g.jsonOutput = true
 			continue
 		}
 		if cmd.tool == "view" && name == "open" {
@@ -651,6 +674,9 @@ func printCommandHelp(w io.Writer, cmd cliCommand, tool *mcp.Tool) {
 			fmt.Fprintf(tw, "  -%s\t%s\t%s\n", n, schemaType(props[n]), desc)
 		}
 		tw.Flush()
+	}
+	if cmd.tool == "borrow" {
+		fmt.Fprintln(w, "  --json   print the full ready response")
 	}
 	if cmd.tool == "view" {
 		fmt.Fprintln(w, "  -open    open the link in your browser instead of printing it")

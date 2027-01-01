@@ -63,12 +63,14 @@ type savedStop struct {
 
 // savedClaim is a claim as the file holds it.
 type savedClaim struct {
-	Target  string    `json:"target"`
-	Agent   string    `json:"agent,omitempty"`
-	Session string    `json:"session,omitempty"`
-	Link    string    `json:"link,omitempty"`
-	Since   time.Time `json:"since"`
-	Seen    time.Time `json:"seen"`
+	Borrowed   bool      `json:"borrowed,omitempty"`
+	Disposable bool      `json:"disposable,omitempty"`
+	Target     string    `json:"target"`
+	Agent      string    `json:"agent,omitempty"`
+	Session    string    `json:"session,omitempty"`
+	Link       string    `json:"link,omitempty"`
+	Since      time.Time `json:"since"`
+	Seen       time.Time `json:"seen"`
 	// HoldUntil is set while a request of the holder's keeps the claim alive
 	// on the server running it, such as a boot waiting on ?wait=. It is that
 	// request's latest end, so a server that dies mid-boot holds the device

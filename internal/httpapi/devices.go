@@ -593,6 +593,12 @@ func (s *Server) handleCreateAPKSim(w http.ResponseWriter, req CreateDeviceReque
 // start claims the slot and creates in the background. The request was
 // validated against the options.
 func (c *DeviceCreator) start(req CreateDeviceRequest) (string, error) {
+	return c.startJob(req, nil, nil)
+}
+
+// A borrower needs the actual create result even when the next job has
+// already replaced this one in the slot. Persist it before discovery.
+func (c *DeviceCreator) startJob(req CreateDeviceRequest, created func(string) error, done chan<- string) (string, error) {
 	job := &createJob{platform: req.Platform, name: req.Name, label: req.Name, started: time.Now()}
 	if req.Platform == "ios" {
 		job.id = "sim-new:" + req.Name
@@ -610,11 +616,14 @@ func (c *DeviceCreator) start(req CreateDeviceRequest) (string, error) {
 		var createdID, failure string
 		extra := map[string]any{}
 		if req.Platform == "ios" {
-			createdID, failure = c.createSimulator(ctx, req)
+			createdID, failure = c.createSimulator(ctx, req, created)
 		} else {
-			createdID, failure = c.createAVD(ctx, req, extra)
+			createdID, failure = c.createAVD(ctx, req, extra, created)
 		}
 		c.slot.finish(job, failure, createdID)
+		if done != nil {
+			done <- failure
+		}
 		if w, ok := extra["patchError"].(string); ok && failure == "" {
 			c.slot.warn(job, "created, but its config.ini could not be updated: "+w)
 		}
@@ -683,7 +692,7 @@ func avdManagerSDK(avdmanager, fallback string) string {
 // createAVD runs avdmanager. Its exit status is the verdict (0, or 1 for any
 // error including a duplicate name), checked against the AVD's config.ini
 // appearing. It returns the new target's id, or why not.
-func (c *DeviceCreator) createAVD(ctx context.Context, req CreateDeviceRequest, extra map[string]any) (string, string) {
+func (c *DeviceCreator) createAVD(ctx context.Context, req CreateDeviceRequest, extra map[string]any, created func(string) error) (string, string) {
 	args := []string{"create", "avd", "-n", req.Name, "-k", req.OS, "-d", req.Device}
 	if android.SkinExists(avdManagerSDK(c.cfg.AVDManager, c.cfg.SDK), req.Device) {
 		args = append(args, "--skin", req.Device)
@@ -703,6 +712,11 @@ func (c *DeviceCreator) createAVD(ctx context.Context, req CreateDeviceRequest, 
 			msg = "avdmanager finished without creating " + req.Name
 		}
 		return "", msg
+	}
+	if created != nil {
+		if err := created("avd:" + req.Name); err != nil {
+			return "", err.Error()
+		}
 	}
 	// avdmanager's config.ini lacks what Android Studio writes.
 	set := [][2]string{{"hw.keyboard", "yes"}, {"hw.gpu.enabled", "yes"}, {"avd.ini.displayname", req.Name}}
@@ -728,7 +742,7 @@ func (c *DeviceCreator) createAVD(ctx context.Context, req CreateDeviceRequest, 
 // device type: ...", exit 147 for an incompatible pair) and the cause to
 // stderr, so both are kept. The simulator is then listed and handed to the
 // manager at once, since the 5s poll is not triggered from here.
-func (c *DeviceCreator) createSimulator(ctx context.Context, req CreateDeviceRequest) (string, string) {
+func (c *DeviceCreator) createSimulator(ctx context.Context, req CreateDeviceRequest, created func(string) error) (string, string) {
 	out, errOut, err := c.run(ctx, nil, "xcrun", "simctl", "create", req.Name, req.Device, req.OS)
 	udid := strings.TrimSpace(string(out))
 	if err != nil || udid == "" {
@@ -748,6 +762,11 @@ func (c *DeviceCreator) createSimulator(ctx context.Context, req CreateDeviceReq
 			msg = "simctl create printed no UDID"
 		}
 		return "", msg
+	}
+	if created != nil {
+		if err := created(ios.SimulatorID(udid)); err != nil {
+			return "", err.Error()
+		}
 	}
 	// Stamped before the listing starts, so a poll that began earlier cannot
 	// overwrite this with a listing from before the create returned.

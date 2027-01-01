@@ -256,10 +256,7 @@ func (s *Server) deviceLife(w http.ResponseWriter, r *http.Request, action strin
 		if d, ok := t.(target.Deleter); !ok {
 			err = fmt.Errorf("%s cannot be deleted", id)
 		} else if err = d.Delete(ctx); err == nil {
-			s.mgr.Unregister(id)
-			s.claims.drop(id, "deleted")
-			s.txns.drop(id)
-			s.desk.drop(id)
+			s.deviceDeleted(id)
 		}
 	} else if st, ok := t.(target.Stopper); !ok {
 		err = fmt.Errorf("%s cannot be shut down", id)
@@ -551,6 +548,10 @@ func (s *Server) handleDeviceBootStatus(w http.ResponseWriter, r *http.Request) 
 // An AVD booted this way has no session, so the idle pause and shutdown
 // count from the boot.
 func (s *Server) handleDeviceBoot(w http.ResponseWriter, r *http.Request) {
+	s.bootDevice(w, r, nil)
+}
+
+func (s *Server) bootDevice(w http.ResponseWriter, r *http.Request, before func(bool) error) {
 	if r.Method == http.MethodGet {
 		s.handleDeviceBootStatus(w, r)
 		return
@@ -629,6 +630,13 @@ func (s *Server) handleDeviceBoot(w http.ResponseWriter, r *http.Request) {
 		wasRunning = false
 	}
 	began := time.Now()
+	if before != nil {
+		if err := before(wasRunning); err != nil {
+			unhold()
+			writeJSON(w, 500, ErrorResponse{Error: err.Error()})
+			return
+		}
+	}
 	if wait == 0 && !wasRunning {
 		s.bootInBackground(w, r, id, platform, st, c, began, unhold)
 		return
@@ -1000,4 +1008,11 @@ func (s *Server) peerDeviceBoot(w http.ResponseWriter, r *http.Request, pt *targ
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(resp.StatusCode)
 	_, _ = w.Write(rewritePeerObjectID(pt, body))
+}
+
+func (s *Server) deviceDeleted(id string) {
+	s.mgr.Unregister(id)
+	s.claims.drop(id, "deleted")
+	s.txns.drop(id)
+	s.desk.drop(id)
 }

@@ -885,3 +885,41 @@ func TestEmulatorStopSharesOneGraceBetweenADBAndTheLifecycleLock(t *testing.T) {
 		t.Errorf("Stop took %v, under the %v grace it should have used on adb", took, stopADBDropGrace)
 	}
 }
+
+func TestBorrowAVDRequiresOriginalDirectoryNameAndMarker(t *testing.T) {
+	home := t.TempDir()
+	name := "loupe-borrow-1234abcd"
+	dir := filepath.Join(home, name+".avd")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	ini := filepath.Join(home, name+".ini")
+	config := filepath.Join(dir, "config.ini")
+	marker := filepath.Join(dir, "loupe-borrow.id")
+	write := func(path, value string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(value), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(want bool) {
+		t.Helper()
+		got, err := BorrowAVDMatches(home, name, dir, "bor_test")
+		if err != nil || got != want {
+			t.Fatal(got, err)
+		}
+	}
+	write(ini, "path="+dir)
+	write(config, "avd.ini.displayname="+name)
+	check(false)
+	write(marker, "bor_test")
+	check(true)
+	write(ini, "path="+filepath.Join(home, "personal.avd"))
+	check(false)
+	write(ini, "path="+dir)
+	write(config, "avd.ini.displayname=keep")
+	check(false)
+	write(config, "avd.ini.displayname="+name)
+	write(marker, "bor_other")
+	check(false)
+}

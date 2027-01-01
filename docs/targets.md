@@ -226,6 +226,14 @@ the picker asks first.
   state has been saved over `loupe-warm`, a cold boot reads the disk as the last
   session left it.
 
+### Disposable devices
+
+[Borrow and return](agent-api.md#borrow-and-return) can create a local
+AVD or simulator named `loupe-borrow-<8 hex digits>`. The claim pill
+warns that Loupe will delete it on return. Renaming it keeps it.
+A matching name alone never makes an existing device disposable.
+Borrowing respects `emulatorSlim` and `simulatorSlim` without changing them.
+
 ### New device
 
 New device in the picker creates an AVD or a simulator from what is already

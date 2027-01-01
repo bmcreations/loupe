@@ -83,6 +83,7 @@ Common refusals on routes that change a device:
 | `GET`, `POST`, `DELETE /api/overlays` | Images and boxes over the video |
 | `GET`, `POST /api/extensions` | Extension registry and proxy |
 | `POST`, `DELETE /api/extensions/managed` | Add or remove an extension loupe runs itself |
+| `GET`, `POST /api/borrow`, `POST /api/return` | [Borrow and return](#borrow-and-return) |
 | `GET`, `POST`, `DELETE /api/claims` | Claims |
 | `POST /api/arbitrate` | Whether the calling agent may act on a target now, for extensions ([arbitration](#arbitration-for-extensions)) |
 | `GET`, `POST`, `DELETE /api/transactions` | Say what an agent is in the middle of on a target, and wait for it to change ([transactions](#agent-transactions)) |
@@ -1685,6 +1686,56 @@ final class LoupeCameraFrames {
 ```
 
 This is a sketch and has not been exercised in an app.
+
+## Borrow and return
+
+Use a borrow to get a free local simulator or AVD, boot it and release it
+after a task. Send both `X-Loupe-Agent` and `X-Loupe-Session` on every call.
+The session owns the borrow. Each call renews its ready devices' 10-minute
+claim leases.
+
+```http
+POST /api/borrow?wait=10m
+
+{"match":{"platform":"ios","os":"27.1","device":"iPhone 17 Pro"}}
+```
+
+Choose one selector.
+
+- `target` names one local `sim:<udid>` or `avd:<name>`.
+- `match` requires `platform` (`ios` or `android`). Optionally give the iOS
+  version and model, or the Android API level and AVD device id. Running
+  devices come first. A claim, hands-off mark or human hold excludes a device.
+- `create` requires `platform`, `os` and `device`. Use a compatible pair of
+  ids from `GET /api/devices/options`. iOS also accepts the version and
+  model name. The device is disposable.
+
+An optional `link` is the claim's HTTPS link. **Only supply `snapshot` if
+you want to replace the current state.** Loupe loads it before handover
+and never takes a backup snapshot.
+
+The response is 202, for example
+`{"id":"bor_…","state":"queued","target":"","disposable":false,"position":1}`.
+The wait for an existing device defaults to zero and can be up to one
+hour. Four disposable devices can be in use on a Mac. The fifth queues.
+A job waiting for the create slot stays in `creating`. Boot can take up to
+15 minutes.
+
+Poll `GET /api/borrow?id=bor_…&wait=25s` for a change. Omit `id` for the
+session's list. Each poll waits at most 25 seconds. After `queued`, a job
+can pass through `creating`, `booting` and `restoring`. Wait for `ready`
+before using `target`. `slim` reports the server's boot setting.
+`failed` and `expired` include `code` and `error`.
+
+`POST /api/return` takes `{"id":"bor_…"}` or `{"target":"sim:…"}`.
+Loupe stops this session's recording and keeps the file, restores
+claim-scoped settings and releases the device. A device already running
+stays up. One the borrow booted shuts down. A disposable is deleted
+unless its identity or name changed. A successful return reports
+`state: "returned"`, `kept` and any settings `notRestored`. A 502
+`cleanupPending` leaves the job in `returning`. Loupe retries once a
+minute and reports a warning after ten failed attempts. A claim lapse
+also triggers cleanup.
 
 ## Device lifecycle
 

@@ -69,6 +69,8 @@ var toolRoutes = []toolRoute{
 	{"preview", http.MethodPost, "/api/preview"},
 	{"preview_status", http.MethodGet, "/api/preview"},
 	{"apply_preset", http.MethodPost, "/api/presets/apply"},
+	{"borrow", http.MethodPost, "/api/borrow"},
+	{"return", http.MethodPost, "/api/return"},
 	{"claim", http.MethodPost, "/api/claims"},
 	{"release", http.MethodDelete, "/api/claims"},
 	{"flags", http.MethodGet, "/api/flags"},
@@ -95,7 +97,7 @@ var toolRoutes = []toolRoute{
 
 // Targeted is the one field every device tool takes.
 type Targeted struct {
-	Target string `json:"target,omitempty" jsonschema:"id (omit for default/only running one)"`
+	Target string `json:"target,omitempty" jsonschema:"target id"`
 }
 
 type uiIn struct {
@@ -802,6 +804,7 @@ func addTools(s *mcp.Server, c *Client) {
 	addRecordTools(s, c)
 	addSnapshotTools(s, c)
 	addDeviceTools(s, c)
+	addBorrowTools(s, c)
 	addPreviewTools(s, c)
 	addPullTool(s, c)
 	addListFilesTool(s, c)

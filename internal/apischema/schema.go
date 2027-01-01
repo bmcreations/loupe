@@ -307,6 +307,12 @@ var endpoints = []endpoint{
 	// ?agent=<id> repeated: those names as loupe draws them; with none, the
 	// agents holding or waiting for a claim.
 	{"GET /api/agents", dirResponse, httpapi.AgentsResponse{}},
+	{"POST /api/borrow request", dirRequest, httpapi.BorrowRequest{}},
+	{"POST /api/borrow 202", dirResponse, httpapi.BorrowInfo{}},
+	{"GET /api/borrow by id", dirResponse, httpapi.BorrowInfo{}},
+	{"GET /api/borrow", dirResponse, []httpapi.BorrowInfo{}},
+	{"POST /api/return request", dirRequest, httpapi.ReturnRequest{}},
+	{"POST /api/return 200", dirResponse, httpapi.BorrowInfo{}},
 	{"GET /api/claims", dirResponse, []httpapi.ClaimInfo{}},
 	{"POST /api/claims request", dirRequest, httpapi.ClaimRequest{}},
 	{"POST /api/claims 200", dirResponse, httpapi.ClaimInfo{}},

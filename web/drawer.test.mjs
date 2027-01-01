@@ -416,6 +416,10 @@ test('addGroupHTML offers Add server alone, both rows, or nothing', () => {
   assert.match(addGroupHTML({ newDevice: true, server: true }), /data-action="new"[\s\S]*data-action="server"/);
 });
 
+test('disposable claim warns about deletion', () => {
+  assert.match(agentLine({ id: 'sim:a', claim: { agent: 'tests', disposable: true } }).agent, /borrowed, deleted on return/);
+});
+
 await Promise.all(pending);
 // A saved start state shows on the row, in the viewer's local date. Noon UTC
 // is Nov 4 in every zone from UTC-11 to UTC+11.

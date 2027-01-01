@@ -362,3 +362,65 @@ func DeleteAVD(home, name string) error {
 	}
 	return nil
 }
+
+// BorrowAVDMatches checks both the current launcher mapping and a marker
+// written at creation. A replacement at the same path has no such marker.
+func BorrowAVDMatches(home, name, dir, id string) (bool, error) {
+	if home == "" || !avdNamePattern.MatchString(name) || strings.Contains(name, "..") || dir != filepath.Join(home, name+".avd") {
+		return false, nil
+	}
+	ini, err := readINI(filepath.Join(home, name+".ini"))
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if filepath.Clean(ini["path"]) != dir {
+		return false, nil
+	}
+	fi, err := os.Lstat(dir)
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if !fi.IsDir() {
+		return false, nil
+	}
+	config, err := readINI(filepath.Join(dir, "config.ini"))
+	if err != nil {
+		return false, err
+	}
+	if config["avd.ini.displayname"] != name {
+		return false, nil
+	}
+	marker, err := os.ReadFile(filepath.Join(dir, "loupe-borrow.id"))
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	return string(marker) == id, err
+}
+
+// DeleteBorrowed removes only the pinned directory, never a destination
+// selected by a second read of an editable .ini after Stop.
+func (e *Emulator) DeleteBorrowed(ctx context.Context, dir, id string) error {
+	if e.cfg.Dir != dir {
+		return errors.New("AVD directory changed")
+	}
+	if err := e.Stop(ctx); err != nil {
+		return err
+	}
+	ok, err := BorrowAVDMatches(e.cfg.Home, e.cfg.AVD, dir, id)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return errors.New("AVD identity changed")
+	}
+	if err := os.RemoveAll(dir); err != nil {
+		return err
+	}
+	return os.Remove(filepath.Join(e.cfg.Home, e.cfg.AVD+".ini"))
+}
