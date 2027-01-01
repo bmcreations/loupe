@@ -2,78 +2,17 @@
 
 const { randomBytes } = require('node:crypto');
 
-// These two functions also run inside the webview. Keep them self-contained.
-function parseViewMessage(data) {
-  if (!data || typeof data !== 'object' || Array.isArray(data)) return null;
-  const { type, v, nonce, capabilities, target, label, follow, paused, claim, state, file, line, flagId } = data;
-  const text = s => typeof s === 'string';
-  const positive = n => Number.isSafeInteger(n) && n > 0;
-  switch (type) {
-    case 'loupe.ready':
-      if (v === 1 && text(nonce) && nonce && Array.isArray(capabilities) && capabilities.every(text)) {
-        return { type, v, nonce, capabilities };
-      }
-      break;
-    case 'loupe.state':
-      if ((target === null || text(target)) && text(label) && typeof paused === 'boolean' &&
-          text(follow) && /^(active|session:\S+)$/.test(follow) &&
-          ['waiting', 'booting', 'streaming', 'blocked'].includes(state) &&
-          (claim === null || (text(claim?.agent) && text(claim.session)))) {
-        return { type, target, label, follow, paused, state,
-          claim: claim && { agent: claim.agent, session: claim.session } };
-      }
-      break;
-    case 'loupe.captured': {
-      const { dataUrl, width, height } = data;
-      const prefix = 'data:image/png;base64,';
-      // Limit the encoded payload to 32 MiB before sending it to the extension.
-      if (v === 1 && text(nonce) && nonce && text(target) && target &&
-          positive(width) && positive(height) && width * height <= 32 * 1024 * 1024 &&
-          text(dataUrl) && dataUrl.startsWith(prefix) && dataUrl.length <= prefix.length + 32 * 1024 * 1024 &&
-          (dataUrl.length - prefix.length) % 4 === 0 && /^[a-zA-Z0-9+/]+={0,2}$/.test(dataUrl.slice(prefix.length))) {
-        return { type, v, nonce, target, dataUrl, width, height };
-      }
-      break;
-    }
-    case 'loupe.openSource':
-      // openSource escapes literal brackets in route names such as [id].tsx.
-      if (positive(line) && text(file) && !/[\\:\x00-\x1f*?{}]/.test(file) &&
-          file.split('/').every(part => part && part !== '.' && part !== '..')) {
-        return { type, file, line };
-      }
-      break;
-    case 'loupe.likelySource': {
-      const field = s => text(s) && s.length <= 512 && !/[\x00-\x1f]/.test(s) ? s : '';
-      const node = { id: field(data.id), text: field(data.text), desc: field(data.desc), parentId: field(data.parentId) };
-      if (node.id || node.text || node.desc) return { type, ...node };
-      break;
-    }
-    case 'loupe.flagRaised':
-      if (positive(flagId) && text(target) && target) return { type, flagId, target };
-      break;
-  }
-  return null;
-}
+const loupeHostSDK = require('./sdk/embed-host');
+const { parseViewMessage, acceptsViewEvent } = loupeHostSDK();
 
-function acceptsViewEvent(event, frameWindow, loupeOrigin) {
-  return !!frameWindow && event.source === frameWindow && event.origin === loupeOrigin;
-}
-
-function bridge(parse, accepts, nonce, likelySource) {
+function bridge({ createLoupeEmbed }, nonce, likelySource) {
   const host = acquireVsCodeApi();
   const frame = document.querySelector('iframe');
   const picker = document.querySelector('select');
-  const { origin, searchParams } = new URL(frame.src);
-  const mode = searchParams.get('follow');
-  let capabilities, observer;
-  function send(type, fields) {
-    frame.contentWindow.postMessage({ type, v: 1, nonce, ...fields }, origin);
-  }
-  function hello() {
-    send('loupe.hello', likelySource && { likelySource });
-  }
+  const viewer = createLoupeEmbed(frame, { nonce, likelySource });
+  let observer;
   function theme() {
-    if (!capabilities?.includes('theme')) return;
+    if (!viewer.supports('theme')) return;
     const style = getComputedStyle(document.body);
     const colors = {};
     for (const [key, name] of Object.entries({
@@ -83,7 +22,7 @@ function bridge(parse, accepts, nonce, likelySource) {
       const color = style.getPropertyValue('--vscode-' + name).trim();
       if (color) colors[key] = color;
     }
-    send('loupe.theme', { theme: colors });
+    viewer.setTheme(colors);
   }
   function updatePicker({ target, label, paused }, rows) {
     const names = new Map();
@@ -94,7 +33,7 @@ function bridge(parse, accepts, nonce, likelySource) {
         }
       }
     }
-    const follow = capabilities.includes('follow');
+    const follow = viewer.supports('follow');
     const current = names.get(target) || label || target;
     const options = [];
     if (follow) {
@@ -112,44 +51,29 @@ function bridge(parse, accepts, nonce, likelySource) {
     picker.hidden = !names.size && !(follow && paused);
   }
   picker.onchange = () => {
-    if (!picker.hidden && capabilities?.includes('targets') && (picker.value || capabilities.includes('follow'))) {
-      send('loupe.selectTarget', { target: picker.value || null });
-    }
+    if (!picker.hidden && (picker.value || viewer.supports('follow'))) viewer.selectTarget(picker.value || null);
   };
-  frame.addEventListener('load', () => {
-    capabilities = null;
+  viewer.on('load', () => {
     observer?.disconnect();
     picker.hidden = true;
-    hello();
   });
-  window.addEventListener('message', event => {
-    if (!accepts(event, frame.contentWindow, origin)) return;
-    if (event.data?.type === 'loupe.captured' &&
-        (!capabilities?.includes('actions') || event.data.nonce !== nonce)) return;
-    const msg = parse(event.data);
-    if (!msg) return;
-    if (msg.type === 'loupe.ready') {
-      if (capabilities || msg.nonce !== nonce) return;
-      capabilities = msg.capabilities;
-      if (capabilities.includes('follow')) send('loupe.follow', { mode });
-      if (capabilities.includes('theme')) {
-        theme();
-        observer = new MutationObserver(theme);
-        for (const node of [document.documentElement, document.body]) {
-          observer.observe(node, { attributes: true, attributeFilter: ['style', 'class', 'data-vscode-theme-id'] });
-        }
+  viewer.on('ready', msg => {
+    if (viewer.supports('theme')) {
+      theme();
+      observer = new MutationObserver(theme);
+      for (const node of [document.documentElement, document.body]) {
+        observer.observe(node, { attributes: true, attributeFilter: ['style', 'class', 'data-vscode-theme-id'] });
       }
     }
-    if (!capabilities) return;
-    if (msg.type === 'loupe.state' && capabilities.includes('targets')) updatePicker(msg, event.data.targets);
     host.postMessage(msg);
   });
-  // The pair page navigates and the viewer mounts asynchronously.
-  const timer = setInterval(() => { if (!capabilities) hello(); }, 500);
-  setTimeout(() => {
-    clearInterval(timer);
-    if (!capabilities) host.postMessage({ type: 'timeout', nonce });
-  }, 30000);
+  viewer.on('state', ({ targets, ...state }) => {
+    if (viewer.supports('targets')) updatePicker(state, targets);
+    host.postMessage(state);
+  });
+  for (const name of ['timeout', 'captured', 'flagRaised', 'openSource', 'likelySource']) {
+    viewer.on(name, msg => host.postMessage(msg));
+  }
 }
 
 const messages = {
@@ -174,7 +98,7 @@ function html(state, nonce, url, likelySource = false) {
        <iframe title="Loupe" src="${url.href.replaceAll('&', '&amp;')}" referrerpolicy="no-referrer"></iframe>`
     : `<main><p>${messages[state]}</p>${controls[state] || ''}</main>`;
   const script = url
-    ? `(${bridge})(${parseViewMessage}, ${acceptsViewEvent}, "${nonce}", ${likelySource});`
+    ? `(${bridge})((${loupeHostSDK})(), "${nonce}", ${likelySource});`
     : `const host = acquireVsCodeApi();
        for (const button of document.querySelectorAll('button')) {
          button.onclick = () => host.postMessage({ type: button.id, nonce: "${nonce}" });

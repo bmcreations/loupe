@@ -1,4 +1,5 @@
 // Tests for the editor extension. Run: node editors/vscode/test/run.mjs
+import './embed-host.mjs';
 import test from 'node:test';
 import vm from 'node:vm';
 import { setImmediate } from 'node:timers/promises';
@@ -309,7 +310,7 @@ function runWebview(html) {
       observe() { events.theme = this.fn; }
       disconnect() { delete events.theme; }
     },
-    URL, setInterval: noop, setTimeout: noop,
+    URL, setInterval: noop, setTimeout: noop, clearInterval: noop, clearTimeout: noop,
   });
   events.load();
   const receive = (data, overrides) => events.message({ origin: server, source: frame.contentWindow, data, ...overrides });
