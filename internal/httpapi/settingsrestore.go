@@ -14,6 +14,7 @@ import (
 
 	"github.com/bmcreations/loupe/internal/target"
 	"github.com/bmcreations/loupe/internal/target/android"
+	"github.com/bmcreations/loupe/internal/target/ios"
 )
 
 const settingsRestoreTimeout = 15 * time.Second
@@ -265,6 +266,9 @@ func (s *Server) restoreSettings(id string, ds target.DeviceSettings, e settings
 
 func restoreSetting(ctx context.Context, ds target.DeviceSettings, cur []target.Setting, r settingsRow) (bool, error) {
 	if r.Package != "" {
+		if app, ok := ds.(target.OfflineSettings); ok && r.ID == "offline" {
+			return app.RestoreOffline(ctx, r.Package, r.Before, r.Last)
+		}
 		if app, ok := ds.(target.AppLanguageRestorer); ok && r.ID == "appLanguage" {
 			return app.RestoreAppLanguage(ctx, r.Package, r.Raw, r.Last)
 		}
@@ -319,6 +323,16 @@ type settingsChange struct {
 // Stage originals before the first device write. On failure ApplySettings
 // rolls changes back, except for the ids it explicitly names in notRestored.
 func (s *Server) claimSettings(ctx context.Context, r *http.Request, id string, ds target.DeviceSettings, changes map[string]any, keep []string) (change settingsChange, err error) {
+	return s.stageSettings(ctx, r, id, ds, changes, keep, "")
+}
+
+// An offline launch always starts a fresh process. Its original state is
+// online, even if a different app is in front when the request arrives.
+func (s *Server) claimOfflineLaunch(ctx context.Context, r *http.Request, sim *ios.Simulator, pkg string) (settingsChange, error) {
+	return s.stageSettings(ctx, r, sim.ID(), sim, map[string]any{"offline": true}, nil, pkg)
+}
+
+func (s *Server) stageSettings(ctx context.Context, r *http.Request, id string, ds target.DeviceSettings, changes map[string]any, keep []string, launchPkg string) (change settingsChange, err error) {
 	scoped := scopedSettings(ds)
 	change.unlock = func() {}
 	if !slices.ContainsFunc(scoped, func(sid string) bool { _, ok := changes[sid]; return ok }) {
@@ -341,9 +355,14 @@ func (s *Server) claimSettings(ctx context.Context, r *http.Request, id string, 
 	if !agent && len(prev.Rows) == 0 {
 		return
 	}
-	cur, err := ds.Settings(ctx)
-	if err != nil {
-		return change, err
+	var cur []target.Setting
+	if launchPkg != "" {
+		cur = []target.Setting{{ID: "offline", Package: launchPkg, Value: false, Supported: true}}
+	} else {
+		cur, err = ds.Settings(ctx)
+		if err != nil {
+			return change, err
+		}
 	}
 	e := settingsEntry{Holder: prev.Holder, Since: prev.Since, Updated: time.Now(), Rows: maps.Clone(prev.Rows)}
 	if e.Rows == nil {
@@ -362,6 +381,9 @@ func (s *Server) claimSettings(ctx context.Context, r *http.Request, id string, 
 		}
 		if !v.Supported {
 			return change, fmt.Errorf("%w: %s: %s", target.ErrInvalidSetting, v.ID, v.Reason)
+		}
+		if v.ID == "offline" {
+			change.pkg = v.Package
 		}
 		if v.ID == "appLanguage" {
 			if v.Package == "" || len(v.RestoreRaw) != 1 {

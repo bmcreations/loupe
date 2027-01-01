@@ -41,7 +41,8 @@ var settingsRereadTimeout = 10 * time.Second
 // same null-array fix already made for handleUI's Nodes, PUT /api/config's
 // changed and SettingsConflictResponse.Failed.
 type SettingsResponse struct {
-	Settings []target.Setting `json:"settings"`
+	Relaunched bool             `json:"relaunched,omitempty"`
+	Settings   []target.Setting `json:"settings"`
 }
 
 // nonNilSettings normalizes a nil settings slice to an empty one, so
@@ -169,8 +170,8 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request, id string, 
 			return
 		}
 	}
-	s.applySettings(w, r, id, ds, req.Changes, req.Keep, map[string]any{"action": "settings-put"}, func(settings []target.Setting) any {
-		return SettingsResponse{Settings: nonNilSettings(settings)}
+	s.applySettings(w, r, id, ds, req.Changes, req.Keep, map[string]any{"action": "settings-put"}, func(settings []target.Setting, relaunched bool) any {
+		return SettingsResponse{Relaunched: relaunched, Settings: nonNilSettings(settings)}
 	})
 }
 
@@ -179,8 +180,17 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request, id string, 
 // did not answer, 409 with what was rolled back, or 200 with ok's body built
 // from a fresh read. rec carries the trace fields that name the caller's
 // route; the target, changes and outcome are added here.
-func (s *Server) applySettings(w http.ResponseWriter, r *http.Request, id string, ds target.DeviceSettings, changes map[string]any, keep []string, rec map[string]any, ok func([]target.Setting) any) {
-	ctx, cancel := context.WithTimeout(r.Context(), agentTimeout)
+func (s *Server) applySettings(w http.ResponseWriter, r *http.Request, id string, ds target.DeviceSettings, changes map[string]any, keep []string, rec map[string]any, ok func([]target.Setting, bool) any) {
+	budget := agentTimeout
+	_, offline := changes["offline"]
+	if scope := credOf(r).scope(); offline && scope != nil {
+		s.outsideScope(w, r, scope)
+		return
+	}
+	if offline {
+		budget = launchTimeout
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), budget)
 	defer cancel()
 	change, err := s.claimSettings(ctx, r, id, ds, changes, keep)
 	defer change.unlock()
@@ -198,7 +208,18 @@ func (s *Server) applySettings(w http.ResponseWriter, r *http.Request, id string
 		applyErr            error
 		minimal             *target.Setting
 	)
-	if hw, ok := ds.(target.HingeWriter); ok && hingeOnly(changes) && prefersMinimal(r) {
+	var relaunched bool
+	if app, ok := ds.(target.OfflineSettings); offline && ok {
+		failed, notRestored, relaunched, applyErr = app.ApplyOfflineSettings(ctx, changes, change.pkg, func(ctx context.Context, pkg string) error {
+			// The settings transaction already owns the restore row. Use the
+			// regular launch path without staging the same change a second time.
+			end := s.previews.outside(id)
+			req := InputRequest{Action: "launch", Package: pkg, Relaunch: true, Offline: true}
+			_, err := s.launchApp(ctx, app, req, nil, launchTimeout, nil)
+			end("launch", pkg, err == nil)
+			return err
+		})
+	} else if hw, ok := ds.(target.HingeWriter); ok && hingeOnly(changes) && prefersMinimal(r) {
 		sent, err := hw.WriteHingeAngle(ctx, changes[hingeAngleID])
 		if err != nil {
 			failed, applyErr = []string{hingeAngleID}, err
@@ -231,6 +252,10 @@ func (s *Server) applySettings(w http.ResponseWriter, r *http.Request, id string
 	s.trace.Record(rec)
 
 	if applyErr != nil {
+		if errors.Is(applyErr, target.ErrOfflineUnconfirmed) {
+			writeJSON(w, http.StatusGatewayTimeout, ErrorResponse{Code: ErrCodeOfflineUnconfirmed, Error: applyErr.Error()})
+			return
+		}
 		if errors.Is(applyErr, target.ErrInvalidSetting) {
 			writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: applyErr.Error()})
 			return
@@ -288,7 +313,7 @@ func (s *Server) applySettings(w http.ResponseWriter, r *http.Request, id string
 		return
 	}
 	markRestores(ds, settings)
-	writeJSON(w, http.StatusOK, ok(settings))
+	writeJSON(w, http.StatusOK, ok(settings, relaunched))
 }
 
 const hingeAngleID = "hingeAngle"

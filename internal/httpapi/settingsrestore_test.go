@@ -709,3 +709,69 @@ func TestSecondClaimDuringUnreadRestore(t *testing.T) {
 		t.Fatal("originals lost on second release")
 	}
 }
+
+type offlineSim struct {
+	*scopedSim
+	front    string
+	launched []target.LaunchExtension
+}
+
+func (s *offlineSim) CheckLaunch(string, string) error { return nil }
+func (s *offlineSim) Launch(context.Context, string, string) (*target.LaunchResult, error) {
+	return nil, errors.New("unexpected plain launch")
+}
+func (s *offlineSim) Kind() target.Kind { return target.KindSimulator }
+func (s *offlineSim) LaunchFacts(context.Context) (target.LaunchFacts, error) {
+	return target.LaunchFacts{Platform: target.LaunchIOSSimulator}, nil
+}
+func (s *offlineSim) LaunchWith(_ context.Context, pkg, activity string, exts []target.LaunchExtension) (*target.LaunchWithResult, error) {
+	s.launched = exts
+	return &target.LaunchWithResult{Relaunched: true}, nil
+}
+func (s *offlineSim) ClaimScopedSettings() []string { return []string{"offline"} }
+func (s *offlineSim) Settings(context.Context) ([]target.Setting, error) {
+	return []target.Setting{{ID: "offline", Package: s.front, Value: s.get(s.front), Supported: true}}, nil
+}
+func (s *offlineSim) ApplyOfflineSettings(ctx context.Context, changes map[string]any, pkg string, launch target.OfflineLaunch) ([]string, []string, bool, error) {
+	if pkg != s.front {
+		return nil, nil, false, target.ErrInvalidSetting
+	}
+	if err := launch(ctx, pkg); err != nil {
+		return []string{"offline"}, nil, false, err
+	}
+	s.set(pkg, changes["offline"])
+	return nil, nil, true, nil
+}
+func (s *offlineSim) RestoreOffline(_ context.Context, pkg string, before, last any) (bool, error) {
+	if s.get(pkg) != last {
+		return false, nil
+	}
+	s.set(pkg, before)
+	return true, nil
+}
+
+func TestOfflineRestoreFollowsThePackage(t *testing.T) {
+	s, base, _ := restoreServer(t)
+	app := &offlineSim{scopedSim: base, front: "test.one"}
+	s.mgr = NewManager(target.Options{})
+	s.mgr.Register(app)
+	ext := newStubExtension(t, http.StatusOK, `{"env":{"PROBE":"present"}}`)
+	s.exts = newExtensionRegistry()
+	if _, err := s.exts.register(ExtensionRequest{Name: "probe", URL: ext.srv.URL, Launch: true}); err != nil {
+		t.Fatal(err)
+	}
+	app.set("test.one", false)
+	app.set("test.two", true)
+	mustClaim(t, s, holderA)
+	if code := putScoped(t, s, holderA, `{"offline":true}`); code != 200 || app.get("test.one") != true {
+		t.Fatalf("offline: %d", code)
+	}
+	if len(app.launched) != 1 || app.launched[0].Env["PROBE"] != "present" {
+		t.Fatalf("settings relaunch lost default extension: %+v", app.launched)
+	}
+	app.front = "test.two"
+	mustRelease(t, s, holderA)
+	if app.get("test.one") != false || app.get("test.two") != true {
+		t.Fatal("restored wrong app")
+	}
+}

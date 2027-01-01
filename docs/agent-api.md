@@ -216,7 +216,7 @@ Body: `{"action": "...", ...}`. Field shapes are in `docs/api.schema.json`.
 | `key` | `keycode`, `modifiers?` | `modifiers` is a list of `shift`, `ctrl`, `alt`, `meta` (aliases `control`, `option`, `cmd`, `command`). See Keys with modifiers. |
 | `button` | `button` | `back`, `home`, `lock` or `recents`. |
 | `pinch`, `rotate`, `reclaim`, `hardwareKeyboard` | see schema | |
-| `launch` | `package`, `activity?`, `with?`, `relaunch?`, `args?`, `env?` | See Launch. |
+| `launch` | `package`, `activity?`, `with?`, `relaunch?`, `args?`, `env?`, `offline?` | See Launch. |
 | `terminate` | `package` | See Terminate. |
 | `openURL` | `url` | See Open a URL. |
 | `answer` | `prompt`, `choice` | See Permission prompts. |
@@ -533,6 +533,17 @@ loupe checks, is in Launch-time injection in [extensions.md](extensions.md).
 The other launch statuses above apply as well. The trace record adds `with`,
 the extensions carried, `skipped`, each skipped one's reason by name, and
 `relaunched` when it is true.
+
+To start your simulator debug app offline, check for `sim-offline` in
+`GET /api/version` first. Older servers ignore the field.
+
+```json
+{"action":"launch","package":"com.example.app","offline":true}
+```
+
+This starts a fresh process. A claim release puts it online again. See
+[simulator offline mode](ios.md#test-an-app-offline) for the limits on
+WKWebView and background URLSession.
 
 `relaunch`, `args` and `env` start a new process rather than bringing a
 running one to the front:
@@ -2408,6 +2419,15 @@ runs on and may still land, nothing is rolled back, and a `GET` says where the
 hinge ended. For a superseded `PUT` only the newer write sent in its place can
 land; its own value never goes to the device.
 
+- `offline` (bool) controls the foreground app named in `package`. It needs
+  a local iOS simulator and a user-installed debug app with `get-task-allow`.
+  Send `{"changes":{"offline":true}}` to relaunch the app offline. The
+  response includes `"relaunched":true` when Loupe restarted it. Further
+  changes apply live to that process. Both the setting and an offline launch
+  wait up to five seconds for the app to confirm. Without confirmation the
+  response is 504 `offlineUnconfirmed` and the setting reads false.
+  Loopback stays available. [WKWebView and background URLSession can still
+  connect](ios.md#test-an-app-offline).
 - `appLanguage` is the language of the app in front, named in `package`
   (Android 13 and later). `""` puts the app back on the system language. The
   system language itself can't be changed without a reboot, so it isn't
@@ -2427,7 +2447,7 @@ Each id in `keep` must also be in `changes`. Check for `settings-restore` in
 
 On Android this covers `darkMode`, `fontScale`, `reduceMotion`, `layoutBounds`,
 `talkBack` and `appLanguage` for each app changed. On a simulator it covers
-the three display settings below. Location, posture and hinge angle stay
+the three display settings below and `offline` for each app changed. Location, posture and hinge angle stay
 where you set them.
 
 Loupe saves the original before the first change. A restart keeps the
@@ -2444,7 +2464,7 @@ Changes made in a viewer or without a claim stay in place.
 
 #### Simulator text size, appearance and status bar
 
-A booted simulator has three rows. A shut-down one has no settings and is 501.
+A booted simulator has these display settings. A shut-down one has no settings and is 501.
 
 | `id` | Type | Values |
 |---|---|---|

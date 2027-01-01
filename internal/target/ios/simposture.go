@@ -212,7 +212,7 @@ func (s *Simulator) Settings(ctx context.Context) ([]target.Setting, error) {
 	if !s.HasSettings(ctx) {
 		return nil, nil
 	}
-	// Only display values are claim-scoped. Probing the panels through
+	// Offline restores use their saved package. Probing the panels through
 	// simInput would count an automatic retry as a person's activity.
 	if target.RestoringSettings(ctx) {
 		return s.displaySettings(ctx)
@@ -233,7 +233,7 @@ func (s *Simulator) Settings(ctx context.Context) ([]target.Setting, error) {
 	if err != nil {
 		return nil, err
 	}
-	return append(out, display...), nil
+	return append(append(out, display...), s.offlineSetting(ctx)), nil
 }
 
 // postureSettings reads posture and, when it is known, hingeAngle.
@@ -272,6 +272,21 @@ func (s *Simulator) postureSettings(ctx context.Context) ([]target.Setting, erro
 // straight after reads the new posture. A hingeAngle change returns once
 // simcap has sent it, without that wait, because a slider sends one per tick.
 func (s *Simulator) ApplySettings(ctx context.Context, changes map[string]any) (failed, notRestored []string, err error) {
+	failed, notRestored, _, err = s.ApplyOfflineSettings(ctx, changes, "", func(ctx context.Context, pkg string) error {
+		_, err := s.LaunchWith(ctx, pkg, "", nil)
+		return err
+	})
+	return
+}
+
+// ApplyOfflineSettings pins the app to the package read before the ledger
+// write. Report the relaunch to this request only.
+func (s *Simulator) ApplyOfflineSettings(ctx context.Context, changes map[string]any, pkg string, launch target.OfflineLaunch) (failed, notRestored []string, relaunched bool, err error) {
+	failed, notRestored, err = s.applySettings(ctx, changes, pkg, launch, &relaunched)
+	return
+}
+
+func (s *Simulator) applySettings(ctx context.Context, changes map[string]any, pkg string, launch target.OfflineLaunch, relaunched *bool) (failed, notRestored []string, err error) {
 	if len(changes) == 0 {
 		return nil, nil, fmt.Errorf("%w: no changes given", target.ErrInvalidSetting)
 	}
@@ -283,6 +298,10 @@ func (s *Simulator) ApplySettings(ctx context.Context, changes map[string]any) (
 	display := map[string]any{}
 	for id, v := range changes {
 		switch id {
+		case "offline":
+			if err := validateSimBool(v); err != nil {
+				return nil, nil, fmt.Errorf("%w: offline: %s", target.ErrInvalidSetting, err)
+			}
 		case "posture":
 			str, ok := v.(string)
 			if _, known := simHingeDegrees[str]; !ok || !known {
@@ -326,22 +345,54 @@ func (s *Simulator) ApplySettings(ctx context.Context, changes map[string]any) (
 	if want != "" {
 		hingeID = "posture"
 	}
+	on, offline := changes["offline"].(bool)
+	var app target.Setting
+	if offline {
+		app = s.offlineSetting(ctx)
+		if !app.Supported {
+			return nil, nil, fmt.Errorf("%w: offline: %s", target.ErrInvalidSetting, app.Reason)
+		}
+		if pkg != "" && app.Package != pkg {
+			return nil, nil, fmt.Errorf("%w: foreground app changed", target.ErrInvalidSetting)
+		}
+	}
 	var done []simDisplayChange
 	if len(display) > 0 {
 		var failed, notRestored []string
 		failed, notRestored, done, err = s.applyDisplaySettings(ctx, display)
 		if err != nil {
+			if offline {
+				failed = append(failed, "offline")
+			}
 			if moveHinge {
 				failed = append(failed, hingeID)
 			}
 			return failed, notRestored, err
 		}
 	}
+	if offline {
+		*relaunched, err = s.setOffline(ctx, app, on, launch)
+		if err != nil {
+			failed = []string{"offline"}
+			if moveHinge {
+				failed = append(failed, hingeID)
+			}
+			return failed, s.rollbackDisplay(ctx, done), err
+		}
+	}
 	if !moveHinge {
 		return nil, nil, nil
 	}
 	if err := s.applyHinge(ctx, want, hinge); err != nil {
-		return []string{hingeID}, s.rollbackDisplay(ctx, done), err
+		notRestored = s.rollbackDisplay(ctx, done)
+		if offline {
+			rollback, cancel := context.WithTimeout(context.WithoutCancel(ctx), simSettingsRollbackTimeout)
+			defer cancel()
+			if _, e := s.RestoreOffline(rollback, app.Package, app.Value, on); e != nil {
+				notRestored = append(notRestored, "offline")
+			}
+		}
+		return []string{hingeID}, notRestored, err
 	}
 	return nil, nil, nil
 }

@@ -116,6 +116,19 @@ func launchctlOn(ctx context.Context, udid string, args ...string) ([]byte, erro
 // running jobs from the host without spawning launchctl.
 func (s *Simulator) launchctlList(ctx context.Context) (string, error) {
 	udid := s.UDID()
+	if target.RestoringSettings(ctx) {
+		// A background restore must not reset the simulator's idle timer.
+		unlock, err := lockSim(ctx, udid)
+		if err != nil {
+			return "", err
+		}
+		defer unlock()
+		if Paused(udid) || stopping(udid) {
+			return "", ErrNotThawed
+		}
+		out, err := launchctlPassive(ctx, udid, "list")
+		return string(out), err
+	}
 	defer holdOn(udid)()
 	err := wake(ctx, udid)
 	if err == nil {

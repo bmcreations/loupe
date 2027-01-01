@@ -40,8 +40,9 @@ type PresetsResponse struct {
 // rather than failing the rest. A preset saved from a foldable emulator
 // carries posture; applied to a phone, that one is skipped.
 type PresetApplyResponse struct {
-	Settings []target.Setting `json:"settings"`
-	Skipped  []string         `json:"skipped"`
+	Relaunched bool             `json:"relaunched,omitempty"`
+	Settings   []target.Setting `json:"settings"`
+	Skipped    []string         `json:"skipped"`
 }
 
 // presetStore keeps presets in memory and, once a path is set, in
@@ -233,8 +234,8 @@ func (s *Server) handlePresetApply(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.applySettings(w, r, t.ID(), ds, changes, nil, map[string]any{"action": "preset-apply", "preset": name, "skipped": skipped},
-		func(settings []target.Setting) any {
-			return PresetApplyResponse{Settings: nonNilSettings(settings), Skipped: skipped}
+		func(settings []target.Setting, relaunched bool) any {
+			return PresetApplyResponse{Relaunched: relaunched, Settings: nonNilSettings(settings), Skipped: skipped}
 		})
 }
 

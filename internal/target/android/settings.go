@@ -213,7 +213,11 @@ func (t *Device) Settings(ctx context.Context) ([]target.Setting, error) {
 	if !t.info.Ready() {
 		return nil, fmt.Errorf("%w: device %s is in state %q", target.ErrDeviceUnreachable, t.info.Serial, t.info.State)
 	}
-	return newAndroidSettings(t).Settings(ctx)
+	rows, err := newAndroidSettings(t).Settings(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return append(rows, target.Setting{ID: "offline", Type: target.SettingBool, Value: false, Reason: "offline requires an iOS simulator"}), nil
 }
 
 // ApplySettings holds settingsMu for its entire run, including the talkBack
