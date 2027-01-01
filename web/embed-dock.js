@@ -66,7 +66,10 @@ export function mount(document, deps) {
   }
   root.append(take, driving, row);
   document.body.append(root);
-  return { paint, run: runEmbedAction };
+  return {
+    paint, run: runEmbedAction,
+    flagPicture: () => !guest && embedCan('capture') ? embedPicture(true) : null,
+  };
 
   // embedCan says whether an action has something to act on now. The buttons and
   // the host's loupe.action both go by it.
@@ -110,18 +113,20 @@ export function mount(document, deps) {
 
   // embedPicture is the canvas as the person sees it: a simulator in landscape
   // streams a portrait picture that only the page turns (see layoutScreen).
-  function embedPicture() {
+  function embedPicture(copy = false) {
     const p = focused();
     const src = p.els.canvas;
     const q = p.contentTurn || 0;
-    if (!q) return src;
+    if (!q && !copy) return src;
     const out = document.createElement('canvas');
     out.width = q % 2 ? src.height : src.width;
     out.height = q % 2 ? src.width : src.height;
     const ctx = out.getContext('2d');
+    ctx.save();
     ctx.translate(out.width / 2, out.height / 2);
     ctx.rotate(q * Math.PI / 2);
     ctx.drawImage(src, -src.width / 2, -src.height / 2);
+    ctx.restore();
     return out;
   }
 
@@ -144,7 +149,7 @@ export function mount(document, deps) {
   // runEmbedAction is a press in the dock or a loupe.action from the host. It
   // runs inside the click, which iOS needs before it raises a keyboard. Only a
   // hosted capture returns anything.
-  function runEmbedAction(name) {
+  function runEmbedAction(name, flagCapture) {
     const p = focused();
     const fail = (err) => {
       const message = (err && err.message) || String(err);
@@ -152,7 +157,7 @@ export function mount(document, deps) {
       report({ event: 'embed-action-error', action: name, err: message });
     };
     const run = {
-      flag: () => p.mods.flag.toggle(),
+      flag: () => p.mods.flag.toggle(flagCapture),
       // Inspect's boxes are drawn for the untransformed picture.
       inspect: () => { deps.exitZoom(); p.mods.inspect.run(); },
       capture: embedCapture,

@@ -50,6 +50,25 @@ export function regionOf(a, b) {
   return [left, top, right, bottom];
 }
 
+// Use the same picture fractions as the drag preview. The dock supplies a
+// private copy in display orientation, so the outline never marks the stream.
+export function annotateFlag(picture, region) {
+  if (!picture) return null;
+  const { width, height } = picture;
+  const [x, y, right, bottom] = region.map((v, i) => Math.floor(v * (i % 2 ? height : width)));
+  const w = right - x, h = bottom - y;
+  if (!(w > 0 && h > 0)) return null;
+  // Match outlineRegion in flags.go, keeping all four edges inside the PNG.
+  const ctx = picture.getContext('2d');
+  const stroke = Math.min(w, h, Math.max(3, Math.floor(width / 200)));
+  ctx.fillStyle = '#ff2d2d';
+  ctx.fillRect(x, y, w, stroke);
+  ctx.fillRect(x, bottom - stroke, w, stroke);
+  ctx.fillRect(x, y, stroke, h);
+  ctx.fillRect(right - stroke, y, stroke, h);
+  return { dataUrl: picture.toDataURL('image/png'), width, height, box: { x, y, w, h } };
+}
+
 // requestBody({note, region, watch, to}) -> the POST /api/flags body. The
 // note is trimmed and cut to the server's limit, and an empty note, no
 // region, no watch and no to are left out, as the server treats absent as
@@ -144,7 +163,7 @@ function errorOf(j, res) {
   return `${res.status || 'failed'}`;
 }
 
-// mount(layer, deps) -> { run(), toggle(), off(), on(), watching(), relayout(),
+// mount(layer, deps) -> { run(), toggle(capture?), off(), on(), watching(), relayout(),
 //   onTargetSwitch() }
 //
 // deps:
@@ -237,6 +256,7 @@ export function mount(layer, deps) {
   (deps.host || doc.body).append(panel, pill);
 
   let isOn = false;
+  let hostFlag = null;
   let region = null;      // [l, t, r, b] fractions, or null
   let preview = null;     // the box while a drag is in progress
   let drag = null;        // {id, x, y, start}
@@ -325,10 +345,14 @@ export function mount(layer, deps) {
     errLine.hidden = !text;
   }
 
-  function enter() {
+  // Only a host command supplies a callback in place of the panel.
+  function enter(capture) {
+    // A local command takes over even if the host already armed a drag.
+    if (hostFlag && !capture) exit();
     if (isOn || !deps.targetId()) return;
     if (deps.beforeEnter) deps.beforeEnter();
     isOn = true;
+    hostFlag = capture;
     region = null;
     preview = null;
     drag = null;
@@ -338,13 +362,15 @@ export function mount(layer, deps) {
     listeners = null;
     destinations = null;
     toKey = '';
-    fillMenu();
+    if (!hostFlag) fillMenu();
     setError('');
     layer.hidden = false;
-    panel.hidden = false;
+    panel.hidden = !!hostFlag;
     paint();
-    loadMenu();
-    if (!deps.focusNote || deps.focusNote()) note.focus();
+    if (!hostFlag) {
+      loadMenu();
+      if (!deps.focusNote || deps.focusNote()) note.focus();
+    }
     if (deps.onToggle) deps.onToggle(true);
     report({ event: 'flag-open' });
   }
@@ -352,6 +378,7 @@ export function mount(layer, deps) {
   function exit() {
     if (!isOn) return;
     isOn = false;
+    hostFlag = null;
     gen++;
     drag = null;
     preview = null;
@@ -363,7 +390,7 @@ export function mount(layer, deps) {
   }
 
   async function send() {
-    if (!isOn || sending) return;
+    if (!isOn || hostFlag || sending) return;
     const opt = options.find((o) => o.key === toKey) || null;
     if (listeners && !opt) {
       setError(options.length ? 'Pick who gets it.' : 'No agent is listening and no destination is set up, so nobody would get this flag.');
@@ -478,7 +505,14 @@ export function mount(layer, deps) {
     const d = drag;
     drag = null;
     preview = null;
-    region = d.moved ? regionOf(d.start, fractionAt(deps.pictureRect(), ev.clientX, ev.clientY)) : null;
+    const selection = d.moved ? regionOf(d.start, fractionAt(deps.pictureRect(), ev.clientX, ev.clientY)) : null;
+    if (hostFlag && selection) {
+      const capture = hostFlag;
+      exit();
+      capture(selection);
+      return;
+    }
+    region = selection;
     paint();
   });
   layer.addEventListener('pointercancel', (ev) => {
@@ -510,8 +544,11 @@ export function mount(layer, deps) {
   return {
     on: () => isOn,
     watching: () => watchId != null,
-    run: enter,
-    toggle: () => { if (isOn) exit(); else enter(); },
+    run: () => enter(),
+    toggle: (capture) => {
+      if (isOn && (!hostFlag || capture)) exit();
+      else enter(capture);
+    },
     off: exit,
     relayout: () => { if (isOn) paint(); },
     // A target switch ends the pane's flag mode and, best effort, its watch:

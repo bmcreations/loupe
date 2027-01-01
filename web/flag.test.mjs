@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { fractionAt, regionOf, requestBody, flagShortcut, mount, sendOptions, chooseKey, sessionLabel, MAX_NOTE, AUTO, TO_KEY } from './flag.js';
+import { fractionAt, regionOf, annotateFlag, requestBody, flagShortcut, mount, sendOptions, chooseKey, sessionLabel, MAX_NOTE, AUTO, TO_KEY } from './flag.js';
 import { fakeDocument, FakeElement, jsonResponse, tick } from './fakedom.js';
 
 test('fractionAt maps a point against the picture rect and holds it to the picture', () => {
@@ -135,6 +135,70 @@ function setup({
   const menu = () => q('.flagTo').children.map((o) => o.value);
   return { flag, layer, host, toast, calls, gets, states, q, press, drag, pick, menu, storage };
 }
+
+test('a host flag leaves the layer before capture and never opens the panel or contacts destinations', () => {
+  const captures = [];
+  const s = setup();
+  s.flag.toggle(region => captures.push({ region, on: s.flag.on(), hidden: s.layer.hidden }));
+  assert.equal(s.q('.flagPanel').hidden, true);
+  assert.notEqual(fakeDocument.activeElement, s.q('.flagNote'));
+  s.drag(90, 100, 91, 101);
+  s.drag(60, 100, 60, 300);
+  s.press('pointerdown', 90, 100);
+  s.press('pointercancel', 90, 100);
+  s.q('.flagSend').dispatch('click');
+  assert.deepEqual(captures, []);
+  assert.equal(s.flag.on(), true);
+  s.drag(260, 430, 100, 120);
+  assert.deepEqual(captures, [{ region: [0.25, 0.25, 1, 1], on: false, hidden: true }]);
+  assert.deepEqual(s.states, [true, false]);
+  assert.deepEqual(s.gets, []);
+  assert.deepEqual(s.calls, []);
+});
+
+test('a local command replaces an armed host drag with the ordinary panel', () => {
+  for (const command of ['run', 'toggle']) {
+    const s = setup();
+    s.flag.toggle(() => assert.fail('local drag reached the host'));
+    s.flag[command]();
+    s.drag(90, 100, 160, 300);
+    assert.equal(s.flag.on(), true);
+    assert.equal(s.q('.flagPanel').hidden, false);
+    s.flag.off();
+  }
+});
+
+test('a target switch discards a host drag and the next Flag can open the ordinary panel', () => {
+  const s = setup();
+  s.flag.toggle(() => assert.fail('stale flag'));
+  s.press('pointerdown', 90, 100);
+  s.press('pointermove', 160, 300);
+  s.flag.onTargetSwitch();
+  s.press('pointerup', 160, 300);
+  s.flag.run();
+  assert.equal(s.q('.flagPanel').hidden, false);
+  assert.equal(fakeDocument.activeElement, s.q('.flagNote'));
+  assert.equal(s.gets.length, 2);
+  s.flag.off();
+});
+
+test('the PNG encodes all four red edges inside the selected pixels', () => {
+  const edges = [];
+  const ctx = { fillRect(...args) { edges.push([this.fillStyle, ...args]); } };
+  const picture = {
+    width: 1000, height: 2000, getContext: () => ctx,
+    toDataURL(type) { assert.equal(type, 'image/png'); assert.equal(edges.length, 4); return 'png'; },
+  };
+  assert.deepEqual(annotateFlag(picture, [0.25, 0.5, 1, 1]), {
+    dataUrl: 'png', width: 1000, height: 2000, box: { x: 250, y: 1000, w: 750, h: 1000 },
+  });
+  assert.deepEqual(edges, [
+    ['#ff2d2d', 250, 1000, 750, 5], ['#ff2d2d', 250, 1995, 750, 5],
+    ['#ff2d2d', 250, 1000, 5, 1000], ['#ff2d2d', 995, 1000, 5, 1000],
+  ]);
+  assert.equal(annotateFlag(picture, [0, 0, 0.0001, 1]), null);
+  assert.equal(annotateFlag(null, [0, 0, 1, 1]), null);
+});
 
 test('a drag draws a box in picture fractions, through the letterboxing', () => {
   const s = setup();

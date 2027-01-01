@@ -141,6 +141,8 @@ export function createPane(deps) {
   let decoder = null;
   let info = null;
   let targetId = deps.targetId || null;
+  // A flag belongs to this visit to the target, across transport rotations.
+  let targetEpoch = {};
   // ?transport=ws forces the WebSocket path, for measuring the two against
   // each other on the same link.
   const preferWT = !!deps.preferWebTransport;
@@ -1250,6 +1252,7 @@ export function createPane(deps) {
     // Each per-pane module's handle: { touches, cursor, control, inspect, eventlog, record }.
     get mods() { return mods; },
     get targetId() { return targetId; },
+    get targetEpoch() { return targetEpoch; },
     get info() { return info; },
     get status() { return status; },
     get transportName() { return transportName; },
@@ -1290,6 +1293,7 @@ export function createPane(deps) {
       // Stops this page's own recording on the old target, never an agent's.
       mods.record.onTargetSwitch(next);
       mods.flag.onTargetSwitch();
+      if (next !== targetId) targetEpoch = {};
       targetId = next;
       setPicture(false);
       // The old target's turn says nothing about the new one; app.js asks
