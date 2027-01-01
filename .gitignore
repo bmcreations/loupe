@@ -37,3 +37,6 @@ loupe-run.log
 
 # Reflections log; it lives in loupe-private (.claude/reflections/).
 /.claude/reflections/
+
+# VS Code packaging copies the shared embed SDK here.
+/editors/vscode/sdk/index.js

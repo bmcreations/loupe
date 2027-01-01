@@ -86,8 +86,10 @@ jobs:
           VERSION=${TAG#v}
           VSIX="loupe-vscode-${VERSION}.vsix"
           npm pkg set --prefix editors/vscode version="$VERSION"
+          node sdk/embed/index.test.mjs
           node editors/vscode/test/run.mjs
           (cd editors/vscode && npx --yes @vscode/vsce@4.1.1 package --no-dependencies --out "../../$VSIX")
+          unzip -p "$VSIX" extension/sdk/index.js | cmp - sdk/embed/index.js
           shasum -a 256 "$VSIX" > "$VSIX.sha256"
           echo "VSIX=$VSIX" >> "$GITHUB_ENV"
           # Marketplace requires a numeric version. Keep suffixed tags on GitHub only.

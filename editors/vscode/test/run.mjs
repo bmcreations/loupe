@@ -1,5 +1,4 @@
 // Tests for the editor extension. Run: node editors/vscode/test/run.mjs
-import './embed-host.mjs';
 import test from 'node:test';
 import vm from 'node:vm';
 import { setImmediate } from 'node:timers/promises';
@@ -25,8 +24,11 @@ test('the manifest contributes exactly the views the code names', () => {
   assert.deepEqual(Object.keys(views).sort(), containers.sort());
 });
 
-test('there is nothing to install or build', () => {
-  for (const key of ['dependencies', 'devDependencies', 'scripts']) assert.equal(manifest[key], undefined, key);
+test('development loads the shared SDK directly without installing dependencies', () => {
+  const require = createRequire(import.meta.url);
+  assert.equal(require('../sdk'), require('../../../sdk/embed'));
+  for (const key of ['dependencies', 'devDependencies']) assert.equal(manifest[key], undefined, key);
+  assert.deepEqual(Object.keys(manifest.scripts), ['vscode:prepublish']);
   assert.equal(manifest.main, './extension.js');
 });
 
