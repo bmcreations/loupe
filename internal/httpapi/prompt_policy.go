@@ -49,11 +49,11 @@ type PromptPolicyUpdate struct {
 // policyReasonMax is the longest reason, in runes.
 const policyReasonMax = 200
 
-// Only the names mapped explicitly by the two detectors take rules.
+// Only the names mapped explicitly by the detectors take rules.
 // Other iOS services and unknown follow the mode.
 var promptPermissions = []string{
 	"bluetooth", "calendar", "callLog", "camera", "contacts", "criticalAlerts",
-	"faceID", "focusStatus", "home", "location", "mediaLibrary", "microphone",
+	"defaultApp", "faceID", "focusStatus", "home", "location", "mediaLibrary", "microphone",
 	"motion", "nearbyDevices", "nearbyInteraction", "notifications", "phone",
 	"photos", "photosAdd", "reminders", "sensors", "siri", "sms", "speechRecognition",
 	"storage", "tracking", target.PromptUnknown,

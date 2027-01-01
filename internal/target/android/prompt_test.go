@@ -59,6 +59,68 @@ func TestPromptInCapturedTrees(t *testing.T) {
 	}
 }
 
+func TestRolePromptInCapturedTrees(t *testing.T) {
+	for _, c := range []struct {
+		tree    string
+		choices []string
+	}{
+		// "Set as default" is off until another app is picked.
+		{"role", []string{"Firefox", "deny"}},
+		{"role-picked", []string{"Chrome", "deny", "allow"}},
+		// Android adds the box when an app it refused asks again.
+		{"role-again", []string{"Firefox", "Don’t ask again", "deny"}},
+		// With the box ticked, "Set as default" refuses for good.
+		{"role-dont-ask", []string{"deny", "denyAlways"}},
+	} {
+		var root target.Node
+		if err := json.Unmarshal(promptFile(t, c.tree+".json"), &root); err != nil {
+			t.Fatal(err)
+		}
+		p := rolePromptInTree(&root)
+		if p == nil {
+			t.Errorf("%s: no prompt found", c.tree)
+			continue
+		}
+		if p.Message != "Set Firefox as your default browser app?" || p.Permission != "defaultApp" || !reflect.DeepEqual(p.ChoiceNames(), c.choices) {
+			t.Errorf("%s: got %q %q %q", c.tree, p.Message, p.Permission, p.ChoiceNames())
+		}
+		if promptInTree(&root) != nil {
+			t.Errorf("%s: read as a runtime permission prompt", c.tree)
+		}
+		// A tap on the app's name lands on its row.
+		if c.tree == "role" {
+			if ch := p.ChoiceAt(323, 1405); ch == nil || ch.Name != "Firefox" {
+				t.Errorf("the point on Firefox's name is %+v", ch)
+			}
+		}
+	}
+}
+
+func TestAnAppCannotNameItselfAsAnAnswer(t *testing.T) {
+	raw := strings.ReplaceAll(string(promptFile(t, "role.json")), `"text": "Firefox"`, `"text": "deny"`)
+	var root target.Node
+	if err := json.Unmarshal([]byte(raw), &root); err != nil {
+		t.Fatal(err)
+	}
+	p := rolePromptInTree(&root)
+	if p == nil || len(p.Choices) != 1 || p.Choices[0].Label != "Cancel" {
+		t.Errorf("got %+v", p)
+	}
+}
+
+func TestRolePromptNeedsItsActivity(t *testing.T) {
+	dump := string(promptFile(t, "dumpsys-activities-role.txt"))
+	if app, up := promptCaller(dump, roleActivity); !up || app != "org.mozilla.firefox" {
+		t.Errorf("caller %q, up %v", app, up)
+	}
+	if _, up := promptCaller(dump, grantActivity); up {
+		t.Error("the role prompt read as a runtime permission prompt")
+	}
+	if !promptFocused("Display: mDisplayId=0\n  mCurrentFocus=Window{d5f46af u0 com.google.android.permissioncontroller/com.android.permissioncontroller.role.ui.RequestRoleActivity}\n") {
+		t.Error("the role prompt's window was not found")
+	}
+}
+
 func TestPromptInTreeIgnoresAnAppsOwnIDs(t *testing.T) {
 	root := &target.Node{Children: []*target.Node{
 		{ID: "com.example:id/permission_message", Text: "Allow this?"},
@@ -80,15 +142,15 @@ func TestPromptFocusAndCaller(t *testing.T) {
 	if other == window || promptFocused(other) {
 		t.Error("an app's window read as the prompt")
 	}
-	if got := promptCaller(string(promptFile(t, "dumpsys-activities.txt"))); got != "dev.bmcreations.promptdroid" {
-		t.Errorf("caller %q", got)
+	if got, up := promptCaller(string(promptFile(t, "dumpsys-activities.txt")), grantActivity); !up || got != "dev.bmcreations.promptdroid" {
+		t.Errorf("caller %q, up %v", got, up)
 	}
 	raw, err := os.ReadFile("testdata/dumpsys-activities.txt")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := promptCaller(string(raw)); got != "" {
-		t.Errorf("caller %q with no prompt up", got)
+	if got, up := promptCaller(string(raw), grantActivity); up || got != "" {
+		t.Errorf("caller %q, up %v with no prompt up", got, up)
 	}
 }
 

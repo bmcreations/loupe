@@ -1,0 +1,60 @@
+ACTIVITY MANAGER ACTIVITIES (dumpsys activity activities)
+Display #0 (activities from top to bottom):
+  * Task{9cb2c64 #8 type=standard A=10212:org.mozilla.firefox U=0 visible=true visibleRequested=true mode=fullscreen translucent=false sz=2}
+    mLastPausedActivity: ActivityRecord{138495487 u0 org.mozilla.firefox/.App t8}
+    mLastNonFullscreenBounds=Rect(278, 711 - 803, 1791)
+    isSleeping=false
+    topResumedActivity=ActivityRecord{49234194 u0 com.google.android.permissioncontroller/com.android.permissioncontroller.role.ui.RequestRoleActivity t8}
+    * Hist  #1: ActivityRecord{49234194 u0 com.google.android.permissioncontroller/com.android.permissioncontroller.role.ui.RequestRoleActivity t8}
+      packageName=com.google.android.permissioncontroller processName=com.google.android.permissioncontroller
+      launchedFromUid=10212 launchedFromPackage=org.mozilla.firefox launchedFromFeature=null userId=0
+      app=ProcessRecord{be05fd3 1115:com.google.android.permissioncontroller/u0a198}
+      Intent { act=android.app.role.action.REQUEST_ROLE flg=0x800000 xflg=0x4 pkg=com.google.android.permissioncontroller cmp=com.google.android.permissioncontroller/com.android.permissioncontroller.role.ui.RequestRoleActivity (has extras) }
+      rootOfTask=false task=Task{9cb2c64 #8 type=standard A=10212:org.mozilla.firefox}
+      taskAffinity=10198:com.google.android.permissioncontroller
+      mActivityComponent=com.google.android.permissioncontroller/com.android.permissioncontroller.role.ui.RequestRoleActivity
+      baseDir=/apex/com.android.permission/priv-app/GooglePermissionController@360526020/GooglePermissionController.apk
+      dataDir=/data/user_de/0/com.google.android.permissioncontroller
+      stateNotNeeded=false componentSpecified=false mActivityType=standard
+      compat={420dpi} theme=0x7f1402c0
+      mLastReportedConfigurations:
+        mGlobalConfig={1.0 310mcc260mnc [en_US] ldltr sw411dp w411dp h923dp 420dpi nrml long port finger qwerty/v/v -nav/h winConfig={ mBounds=Rect(0, 0 - 1080, 2424) mAppBounds=Rect(0, 0 - 1080, 2424) mMaxBounds=Rect(0, 0 - 1080, 2424) mDisplayRotation=ROTATION_0 mWindowingMode=fullscreen mActivityType=undefined mAlwaysOnTop=undefined mRotation=ROTATION_0} as.3 s.82 fontWeightAdjustment=0}
+        mOverrideConfig={1.0 310mcc260mnc [en_US] ldltr sw411dp w411dp h923dp 420dpi nrml long port finger qwerty/v/v -nav/h winConfig={ mBounds=Rect(0, 0 - 1080, 2424) mAppBounds=Rect(0, 0 - 1080, 2424) mMaxBounds=Rect(0, 0 - 1080, 2424) mDisplayRotation=ROTATION_0 mWindowingMode=fullscreen mActivityType=standard mAlwaysOnTop=undefined mRotation=ROTATION_0} as.3 s.1 fontWeightAdjustment=0}
+      mLastReportedActivityWindowInfo=ActivityWindowInfo{isEmbedded=false, taskBounds=Rect(0, 0 - 1080, 2424), taskFragmentBounds=Rect(0, 0 - 1080, 2424)}
+      CurrentConfiguration={1.0 310mcc260mnc [en_US] ldltr sw411dp w411dp h923dp 420dpi nrml long port finger qwerty/v/v -nav/h winConfig={ mBounds=Rect(0, 0 - 1080, 2424) mAppBounds=Rect(0, 0 - 1080, 2424) mMaxBounds=Rect(0, 0 - 1080, 2424) mDisplayRotation=ROTATION_0 mWindowingMode=fullscreen mActivityType=standard mAlwaysOnTop=undefined mRotation=ROTATION_0} as.3 s.1 fontWeightAdjustment=0}
+      resultTo=ActivityRecord{138495487 u0 org.mozilla.firefox/.App t8} resultWho=null resultCode=1
+      taskDescription: label="null" icon=null iconResource=/0 iconFilename=null primaryColor=fff1f0f7
+        backgroundColor=ffeeedf4 statusBarColor=0 navigationBarColor=0
+       backgroundColorFloating=fff1f0f7
+      launchFailed=false launchCount=1 lastLaunchTime=-4s788ms
+      mHaveState=false mIcicle=null
+      state=RESUMED delayedResume=false finishing=false
+      keysPaused=false inHistory=true idle=true
+      occludesParent=false mNoDisplay=false immersive=false launchMode=1
+      mActivityType=standard
+      windows=[Window{ef8cfd u0 com.google.android.permissioncontroller/com.android.permissioncontroller.role.ui.RequestRoleActivity}, Window{d5f46af u0 com.google.android.permissioncontroller/com.android.permissioncontroller.role.ui.RequestRoleActivity}]
+      windowType=2
+      mOccludesParent=false
+      overrideOrientation=SCREEN_ORIENTATION_UNSPECIFIED
+      requestedOrientation=SCREEN_ORIENTATION_UNSPECIFIED
+      mVisibleRequested=true mVisible=true mClientVisible=true reportedDrawn=true reportedVisible=true
+      mNumInterestingWindows=2 mNumDrawnWindows=2 allDrawn=true)
+      startingData=null firstWindowDrawn=true
+      nowVisible=true lastVisibleTime=-4s501ms
+      resizeMode=RESIZE_MODE_RESIZEABLE_VIA_SDK_VERSION
+      mLastReportedMultiWindowMode=false mLastReportedPictureInPictureMode=false
+      supportsSizeChanges=SIZE_CHANGES_UNSUPPORTED_METADATA
+      configChanges=0x3
+      neverSandboxDisplayApis=false
+      alwaysSandboxDisplayApis=false
+      isTransparentPolicyRunning=false
+      areBoundsLetterboxed=false
+      isLetterboxRunning=false
+    * Hist  #0: ActivityRecord{138495487 u0 org.mozilla.firefox/.App t8}
+      packageName=org.mozilla.firefox processName=org.mozilla.firefox
+      launchedFromUid=2000 launchedFromPackage=com.android.shell launchedFromFeature=null userId=0
+      app=ProcessRecord{bedca85 4177:org.mozilla.firefox/u0a212}
+      Intent { flg=0x10000000 xflg=0x5 cmp=org.mozilla.firefox/.App }
+      rootOfTask=true task=Task{9cb2c64 #8 type=standard A=10212:org.mozilla.firefox}
+      taskAffinity=10212:org.mozilla.firefox
+      mActivityComponent=org.mozilla.firefox/org.mozilla.fenix.HomeActivity
