@@ -151,6 +151,12 @@ const INPUT_CLASS = /(EditText|AutoCompleteTextView|SearchAutoComplete|TextField
 // they would pass gets no button.
 const likelyField = (v) => (typeof v === 'string' && v.length <= 512 && !/[\x00-\x1f]/.test(v) ? v : '');
 
+// An iOS tree's root is its Application, except a physical iPhone's, which
+// has no class: its target id says so, also behind a peer's "host/" prefix.
+export function iosTree(tree, target) {
+  return tree?.nodes?.[0]?.class === 'Application' || /(^|\/)ios:/.test(target || '');
+}
+
 // likelyQuery(node, parentId, ios, above) -> what a likely-source search is
 // given for a node, or null when it has nothing to search for. It never carries
 // a value. An input or a password node gives identifiers alone, and so does
@@ -797,20 +803,13 @@ export function mount(layer, deps) {
     card.appendChild(dl);
   }
 
-  // An iOS tree's root is its Application, except a physical iPhone's, which
-  // has no class: its target id says so, also behind a peer's "host/" prefix.
-  function iosTree() {
-    const root = tree && tree.nodes && tree.nodes[0];
-    return (!!root && root.class === 'Application') || /(^|\/)ios:/.test((deps.targetId && deps.targetId()) || '');
-  }
-
   // likelyQuery for a node of this tree. Its ancestors say whether it sits
   // inside an input, and the nearest one with an identifier orders several
   // likely sources.
   function likelyAt(node) {
     const above = pathTo(tree ? tree.nodes : null, node).slice(0, -1).map((e) => e.node);
     const parent = [...above].reverse().find((n) => n.id);
-    return likelyQuery(node, parent ? parent.id : '', iosTree(), above);
+    return likelyQuery(node, parent ? parent.id : '', iosTree(tree, deps.targetId?.()), above);
   }
 
   function renderTree() {

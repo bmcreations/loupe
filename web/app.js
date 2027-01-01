@@ -38,7 +38,7 @@ import { mount as mountFold } from './fold.js';
 import { mount as mountAppCard } from './appcard.js';
 import { mount as mountDeviceSettings } from './devicesettings.js';
 import { mount as mountCamera, offered as cameraOffered } from './camera.js';
-import { mount as mountInspect, pickTarget, treeIsStale } from './inspect.js';
+import { mount as mountInspect, pickTarget, treeIsStale, likelyQuery, iosTree } from './inspect.js';
 import { mount as mountEventLog, mountLogPage, decodeEvent } from './eventlog.js';
 import { mount as mountImmersive, centreFit } from './immersive.js';
 import { mount as mountDoubleTap } from './doubletap.js';
@@ -46,7 +46,7 @@ import { mount as mountKeyboard, chunkText, readStripPref, modBits } from './key
 import { mount as mountClipboard } from './clipboard.js';
 import { mount as mountDrop } from './drop.js';
 import { mount as mountRecord } from './record.js';
-import { mount as mountFlag, flagShortcut } from './flag.js';
+import { mount as mountFlag, flagShortcut, annotateFlag } from './flag.js';
 import { mount as mountTouches } from './touches.js';
 import { mount as mountSync } from './sync.js';
 import { mount as mountCursors } from './cursor.js';
@@ -3256,16 +3256,17 @@ setTimeout(() => reportViewport('load'), 1000);
 window.addEventListener('orientationchange', () => setTimeout(() => reportViewport('turn'), 500));
 
 if (embedded && !lapsed && !unsure) {
+  const toast = (message) => showToast(el.toast, message);
   embedDock = mountEmbedDock(document, {
     guest, focused, targetOS, keyboard, report, download, shotFilename,
     pressIOSButton, pressAndroidKey, rotateDevice, sendTakeOver,
     action: (name) => embed.action(name),
     hosted: () => embedHosted,
     exitZoom: () => zoomMode.exit(),
-    toast: (message) => showToast(el.toast, message),
+    toast,
   });
-  const getJSON = async (path) => {
-    const res = await fetch(path, { credentials: 'same-origin', cache: 'no-store' });
+  const getJSON = async (path, signal) => {
+    const res = await fetch(path, { credentials: 'same-origin', cache: 'no-store', signal });
     if (!res.ok) throw Object.assign(new Error(`${path}: ${res.status}`), { status: res.status });
     return res.json();
   };
@@ -3273,6 +3274,9 @@ if (embedded && !lapsed && !unsure) {
     mountFollow,
     getJSON,
     currentTarget: () => focused().targetId,
+    targetEpoch: () => focused().targetEpoch,
+    likelyQuery, iosTree, toast,
+    captureFlag: (region) => annotateFlag(embedDock.flagPicture(), region),
     switchTarget: (id) => switcher.to(id),
     capabilities: async () => (await getJSON('/api/version')).capabilities,
     targets: async () => {

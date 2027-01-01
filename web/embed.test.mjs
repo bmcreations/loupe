@@ -19,6 +19,7 @@ const { turnPoint, unturnPoint, unturnVector } = await import('./orientation.js'
 const { installFakeDom, fakeDocument, FakeElement, tick } = await import('./fakedom.js');
 
 installFakeDom();
+const { mount: mountInspect, likelyQuery, iosTree } = await import('./inspect.js');
 
 const vectors = (name) => JSON.parse(readFileSync(new URL(`../testdata/embed/${name}`, import.meta.url), 'utf8'));
 const messages = vectors('messages.json');
@@ -228,8 +229,10 @@ function harness(search, { rows = [], framed, hidden = false, slow = false, star
     states: () => w.posted.filter((p) => p.data.type === 'loupe.state').map((p) => p.data),
   };
   h.embed = mount(w.win, {
-    getJSON: (path) => new Promise((resolve, reject) => polls.push({ path, resolve, reject })),
+    getJSON: (path, signal) => new Promise((resolve, reject) => polls.push({ path, signal, resolve, reject })),
     currentTarget: () => h.shown,
+    targetEpoch: () => h.switches.length,
+    likelyQuery, iosTree,
     switchTarget: (id) => new Promise((resolve) => {
       h.shown = id;
       switches.push({ id, done: async () => { resolve(); await settle(); } });
@@ -276,7 +279,7 @@ await test('nothing is posted before a hello, then only to the origin that said 
   h.say(hello);
   await settle();
   assert.deepEqual(h.posted[0], {
-    data: { type: 'loupe.ready', v: 1, nonce: 'n1', capabilities: ['embed', 'follow', 'theme', 'actions', 'targets'] },
+    data: { type: 'loupe.ready', v: 1, nonce: 'n1', capabilities: ['embed', 'follow', 'theme', 'actions', 'targets', 'hostFlag'] },
     origin: HOST,
   });
   assert.deepEqual(h.states(), [{
@@ -871,7 +874,7 @@ function realPanes(hooks) {
         connectTransport: (opts) => new Promise((resolve, reject) => {
           const conn = { name: 'websocket', open: true, closed: false, send: noop, sendFrameAck: noop, close() { this.open = false; this.closed = true; } };
           conns.push({
-            target: opts.target, conn, opened: false,
+            target: opts.target, conn, opened: false, onControl: opts.onControl, onFrame: opts.onFrame,
             async open() { this.opened = true; resolve(conn); await settle(); },
             async refuse() { reject(new Error('refused')); await settle(); },
             async init() {
@@ -969,8 +972,8 @@ await test('a switch to where the view already is finishes at once', async () =>
 });
 
 // ---- What the page's own modules hand the bridge ----
-const { mount: mountInspect, likelyQuery } = await import('./inspect.js');
-const { mount: mountFlag } = await import('./flag.js');
+const { mount: mountDock } = await import('./embed-dock.js');
+const { mount: mountFlag, annotateFlag } = await import('./flag.js');
 const answered = (status, body) => ({ ok: status < 300, status, json: async () => body, text: async () => JSON.stringify(body), headers: { get: () => null } });
 
 async function tapSource(openSource) {
@@ -1121,6 +1124,291 @@ await test('a likely-source message reaches only a host that offered the search'
     assert.deepEqual(sent, offers ? [{ type: 'loupe.likelySource', id: '', text: 'Save', desc: '', parentId: '' }] : []);
     view.stop();
   }
+});
+
+const flagHello = { ...hello, hostFlag: true };
+const flagPNG = {
+  dataUrl: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAPAAAAB4AQAAAADkzUKKAAAAGklEQVR4nO3BMQEAAADCoPVPbQsvoAAAAOBnDogAARwZszIAAAAASUVORK5CYII=',
+  width: 240, height: 120,
+  box: { x: 60, y: 30, w: 120, h: 60 },
+};
+const flagged = h => h.posted.filter(p => p.data.type === 'loupe.flagCaptured');
+
+const flagAction = command('action', { action: 'flag' });
+
+function flagHarness(deps = {}) {
+  const h = harness('?embed=1', { deps: {
+    onAction(name, capture) { assert.equal(name, 'flag'); h.captures.push(capture); },
+    captureFlag: () => flagPNG,
+    toast: message => h.toasts.push(message),
+    ...deps,
+  } });
+  h.captures = [];
+  h.toasts = [];
+  h.shown = P;
+  h.begin = () => { h.say(flagAction); return h.captures.at(-1); };
+  return h;
+}
+
+await test('only a verified host flag command with a boolean opt-in gets a capture callback', async () => {
+  const h = flagHarness();
+  assert.deepEqual(parseHostMessage(flagHello), flagHello);
+  h.say(flagHello, { source: {} });
+  h.say(flagHello, { origin: 'null' });
+  h.say(flagAction);
+  assert.deepEqual(h.captures, []);
+  for (const hostFlag of [undefined, false, 'true', 1, {}, null]) {
+    assert.deepEqual(parseHostMessage({ ...hello, hostFlag }), hello);
+    h.say({ ...hello, hostActions: true, hostFlag });
+    h.say(flagHello, { origin: 'https://example.org' });
+    assert.equal(h.begin(), null);
+  }
+  h.say(flagHello);
+  const before = h.captures.length;
+  h.say(flagAction, { source: {} });
+  h.say(flagAction, { origin: 'https://example.org' });
+  h.say({ ...flagAction, nonce: 'wrong' });
+  h.say({ ...flagAction, v: 2 });
+  assert.equal(h.captures.length, before);
+  assert.equal(typeof h.begin(), 'function');
+  h.say(hello);
+  assert.equal(h.begin(), null);
+  await settle();
+  h.embed.stop();
+});
+
+await test('a host Flag drag captures the turned picture and only intersecting device nodes', async () => {
+  const layer = new FakeElement('div');
+  layer._rect = { left: 0, top: 0, width: 480, height: 240 };
+  const pane = {
+    info: {}, targetId: P, open: true, hasPicture: true, contentTurn: 1,
+    els: { canvas: { width: 120, height: 240 } }, mods: {},
+  };
+  const ops = [];
+  const ctx = {
+    save() {}, translate() {}, rotate(q) { ops.push(q); },
+    drawImage(src) { ops.push(src); }, restore() { ops.push('restore'); },
+    fillRect() { ops.push(this.fillStyle); },
+  };
+  const doc = {
+    ...fakeDocument, body: new FakeElement('body'),
+    createElement: tag => tag === 'canvas' ? {
+      getContext: () => ctx, toDataURL() { ops.push('encode'); return flagPNG.dataUrl; },
+    } : new FakeElement(tag),
+  };
+  const dock = mountDock(doc, { focused: () => pane, action: name => h.embed.action(name), report() {} });
+  const toasts = [];
+  const h = harness('?embed=1', { deps: {
+    toast: message => toasts.push(message), onAction: dock.run, extraState: () => ({ flagActive: pane.mods.flag.on() }),
+    captureFlag: region => annotateFlag(dock.flagPicture(), region),
+  } });
+  h.shown = P;
+  h.embed.noteRows([row(P)]);
+  pane.mods.flag = mountFlag(layer, {
+    doc, targetId: () => P, pictureRect: () => layer._rect,
+    fetch: async () => answered(200, {}), storage: null,
+    onToggle: () => h.embed.notify(),
+  });
+  const drag = () => {
+    layer.dispatch('pointerdown', { pointerId: 1, clientX: 120, clientY: 60 });
+    layer.dispatch('pointermove', { pointerId: 1, clientX: 360, clientY: 180 });
+    layer.dispatch('pointerup', { pointerId: 1, clientX: 360, clientY: 180 });
+  };
+  for (const hostFlag of [false, undefined]) {
+    h.say({ ...hello, hostFlag });
+    await settle();
+    h.say(command('action', { action: 'flag' }));
+    drag();
+    assert.equal(doc.body.querySelector('.flagPanel').hidden, false);
+    assert.equal(pane.mods.flag.on(), true);
+    assert.deepEqual(h.polls, []);
+    pane.mods.flag.off();
+  }
+  h.say(flagHello);
+  await settle();
+  for (const open of [
+    () => pane.mods.flag.toggle(), // keyboard shortcut
+    () => pane.mods.flag.run(), // More menu
+    () => doc.body.querySelector('[aria-label="Flag for an agent"]').dispatch('click'),
+  ]) {
+    open();
+    drag();
+    assert.equal(doc.body.querySelector('.flagPanel').hidden, false);
+    assert.equal(pane.mods.flag.on(), true);
+    assert.deepEqual(h.polls, []);
+    assert.deepEqual(ops, []);
+    pane.mods.flag.off();
+  }
+  h.say(flagAction);
+  assert.equal(h.states().at(-1).flagActive, true);
+  assert.equal(doc.body.querySelector('.flagPanel').hidden, true);
+  drag();
+  assert.equal(h.states().at(-1).flagActive, false);
+  assert.deepEqual(ops, [Math.PI / 2, pane.els.canvas, 'restore', ...Array(4).fill('#ff2d2d'), 'encode']);
+  assert.deepEqual(flagged(h), []);
+  assert.equal(h.polls[0].path, '/api/ui?target=avd%3APixel_10');
+  // At device scale the box runs from (300,150) to (900,450).
+  const label = { text: 'Save', id: 'save', desc: 'button', source: 'Save.kt:42' };
+  const extra = Array.from({ length: 14 }, (_, i) => ({ text: String(i) }));
+  await h.answer({ target: P, width: 1200, height: 600, nodes: [
+    { text: 'outside', bounds: [60, 30, 180, 90] },
+    { text: 'edge', bounds: [900, 150, 920, 450] },
+    { text: 'secret', password: true, bounds: [300, 200, 500, 400] },
+    { bounds: [0, 0, 1200, 600], children: [
+      { ...label, token: 'private', bounds: [290, 140, 301, 151] },
+      ...extra.map(node => ({ ...node, bounds: [400, 200, 450, 250] })),
+    ] },
+  ] });
+  assert.deepEqual(flagged(h), [{ origin: HOST, data: command('flagCaptured', {
+    ...flagPNG, target: P, targetName: row(P).label, nodes: [label, ...extra.slice(0, 11)],
+  }) }]);
+  assert.equal(h.timers.size, 0);
+  pane.hasPicture = false;
+  h.say(flagAction);
+  drag();
+  assert.match(toasts[0], /capture/i);
+  assert.equal(h.polls.length, 1, 'the previous target’s canvas cannot be captured');
+  assert.equal(flagged(h).length, 1);
+  h.embed.stop();
+});
+
+await test('flag nodes protect inputs and descendants and skip entire password subtrees', async () => {
+  const bounds = [80, 40, 120, 80];
+  const words = { bounds, text: 'typed', desc: 'private' };
+  for (const [target, root, ios] of [[P, 'View', false], [S, 'Application', true], ['peer/ios:phone', '', true]]) {
+    const h = flagHarness();
+    h.shown = target;
+    h.say(flagHello);
+    h.begin()();
+    await h.answer({ target, width: 240, height: 120, nodes: [{ class: root, children: [
+      { ...words, id: 'password', password: true, children: [{ ...words, id: 'secret' }] },
+      { ...words, id: 'input', class: 'EditText', children: [
+        { children: [{ ...words, id: 'child' }, words] },
+      ] },
+      { ...words, id: 'field', class: 'TextView', children: [{ ...words, source: 'Form.swift:2' }] },
+      { ...words, value: 'typed', desc: 'label' },
+    ] }] });
+    const labels = ios ? [] : [
+      { id: 'field', text: 'typed', desc: 'private' },
+      { source: 'Form.swift:2', text: 'typed', desc: 'private' },
+    ];
+    assert.deepEqual(flagged(h)[0].data.nodes, [
+      ...labels, { desc: 'label' }, { id: 'input' }, { id: 'child' },
+      ...(ios ? [{ id: 'field' }, { source: 'Form.swift:2' }] : []),
+    ], target);
+    h.embed.stop();
+  }
+});
+
+await test('a labelled control inside twelve id-only wrappers survives the flag node limit', async () => {
+  const h = flagHarness();
+  h.say(flagHello);
+  h.begin()();
+  const bounds = [80, 40, 120, 80];
+  let node = { bounds, desc: 'Save' };
+  for (let i = 0; i < 12; i++) node = { bounds, id: 'wrapper' + i, children: [node] };
+  await h.answer({ target: P, width: 240, height: 120, nodes: [node] });
+  const nodes = flagged(h)[0].data.nodes;
+  assert.equal(nodes.length, 12);
+  assert.deepEqual(nodes[0], { desc: 'Save' });
+  h.embed.stop();
+});
+
+await test('a pending flag survives a same-target transport change but not a round trip to another target', async () => {
+  const { panes, conns } = realPanes({});
+  panes.pick(P);
+  await settle();
+  const pane = panes.focused();
+  conns[0].conn.name = 'webtransport';
+  await conns[0].open();
+  await conns[0].init();
+  const h = flagHarness({ currentTarget: () => pane.targetId, targetEpoch: () => pane.targetEpoch });
+  h.say(flagHello);
+  h.begin()();
+  const generation = pane.generation;
+  conns[0].onControl(new Uint8Array([MSG_ROTATE]));
+  await conns[1].open();
+  await conns[1].init();
+  conns[1].onFrame({ key: true, ptsMicros: 5000, payload: new Uint8Array([0, 0, 0, 1, 0x65]) });
+  assert.notEqual(pane.generation, generation);
+  await h.answer(null);
+  assert.equal(flagged(h).length, 1);
+  h.begin()();
+  pane.switchTarget(S);
+  pane.switchTarget(P);
+  await h.answer(null);
+  assert.equal(flagged(h).length, 1);
+  h.embed.stop();
+});
+
+await test('a slow or failed UI read delivers the PNG once with no nodes', async () => {
+  const h = flagHarness();
+  h.say(flagHello);
+  h.begin()();
+  await h.advance(1499);
+  assert.deepEqual(flagged(h), []);
+  await h.advance(1);
+  assert.equal(h.polls[0].signal.aborted, true);
+  assert.deepEqual(flagged(h).map(p => p.data.nodes), [[]]);
+  await h.answer({ target: P, width: 240, height: 120, nodes: [{ text: 'late', bounds: [0, 0, 240, 120] }] });
+  h.begin()();
+  await h.fail(503);
+  h.begin()();
+  await h.answer({ target: S, width: 240, height: 120, nodes: [{ text: 'wrong', bounds: [0, 0, 240, 120] }] });
+  assert.deepEqual(flagged(h).map(p => p.data.nodes), [[], [], []]);
+  h.embed.stop();
+});
+
+await test('a flag cannot cross a handshake, opt-out, target switch or stop', async () => {
+  for (const change of [
+    h => { h.say({ ...flagHello, nonce: 'new' }); h.say(flagHello); },
+    h => { h.say(hello); h.say(flagHello); },
+    h => { h.shown = S; },
+    h => { h.embed.picked(S); h.embed.picked(P); },
+    h => h.embed.stop(),
+  ]) {
+    const h = flagHarness();
+    h.say(flagHello);
+    await settle();
+    const finish = h.begin();
+    finish();
+    change(h);
+    await h.answer(null);
+    await finish();
+    assert.equal(h.polls.length, 1);
+    assert.deepEqual(flagged(h), []);
+    h.embed.stop();
+  }
+});
+
+await test('flag captures wait for ready and reject missing pictures, malformed PNGs and out-of-bounds boxes', async () => {
+  let ready, picture = null;
+  const h = flagHarness({
+    captureFlag: () => { if (picture instanceof Error) throw picture; return picture; },
+    capabilities: () => new Promise(resolve => { ready = resolve; }),
+  });
+  h.say(flagHello);
+  for (picture of [null, new Error('canvas'), { ...flagPNG, dataUrl: 'data:,' },
+    { ...flagPNG, dataUrl: 'data:image/png;base64,AAAA' }, { ...flagPNG, dataUrl: 'data:image/png;base64,iVBORw0KGgo=' }]) {
+    await h.begin()();
+    assert.match(h.toasts.shift(), /capture/i);
+    assert.deepEqual(flagged(h), []);
+  }
+  assert.deepEqual(h.polls, []);
+  picture = flagPNG;
+  h.begin()();
+  await h.answer(null);
+  assert.deepEqual(h.posted, []);
+  ready([]);
+  await settle();
+  assert.deepEqual(h.posted.map(p => p.data.type), ['loupe.ready', 'loupe.state', 'loupe.flagCaptured']);
+  const data = flagged(h)[0].data;
+  for (const bad of [{ dataUrl: 'data:,' }, { width: 0 }, { box: null }, ...[
+    { x: -1 }, { y: 0.1 }, { w: 0 }, { h: 100 }, { x: 130 },
+  ].map(box => ({ box: { ...data.box, ...box } }))]) {
+    assert.equal(viewMessage(data.type, { ...data, ...bad }), null);
+  }
+  h.embed.stop();
 });
 
 await test('a filed flag is reported for the target it was filed on, even if the sheet closed first', async () => {

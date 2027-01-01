@@ -322,6 +322,21 @@ It also receives data from the view:
   platform and state when known, and the name of an agent claiming it. It also
   says whether a person holds the shown device and whether inspect or flag is
   active.
+- **Flags, if the host asks.** This adds to protocol `v: 1`, and `loupe.ready`
+  advertises `hostFlag`. Direct delivery needs a verified `loupe.hello` with
+  `hostFlag` set to the boolean `true`, followed by a verified `loupe.action`
+  with `action` set to `flag`. After that Flag drag, the view skips its sheet
+  and sends `loupe.flagCaptured` with `v`, `nonce`, `target`, `targetName`,
+  `dataUrl`, `width`, `height`, `box` and a `nodes` array. `dataUrl` is an
+  annotated PNG of the full screen, and `box` is `{x, y, w, h}` in pixels.
+  `nodes` holds up to 12 UI nodes that intersect the box, each with any of
+  `text`, `id`, `desc` and `source`. The view reads plain `/api/ui`, which
+  doesn't request the extra source lookup, so `source` can be absent. `nodes`
+  is empty if the UI tree isn't available within 1.5 seconds, or if the tree
+  and PNG orientations differ, such as a landscape simulator with a portrait
+  framebuffer. If the frame capture fails, the view shows an error. The PNG and
+  nodes can hold sensitive device data, including content outside the box. Flag
+  started from the view or its keyboard shortcut still opens the sheet.
 
 So treat every `embedAncestors` entry as trusted with the device screens. The
 default allows any `vscode-webview:` page, and webviews in one editor share the

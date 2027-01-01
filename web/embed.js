@@ -7,12 +7,15 @@
 // The helpers are pure; mount() owns the window. An embedded view never sizes
 // its window, never posts to an origin that has not said hello, and never puts
 // a token, code or cookie in a message. Screen content leaves the view on a
-// likely-source search or a capture requested from the dock or host.
+// likely-source search, a capture or a Flag drag started by an opted-in host.
 
 const PARAM = 'embed';
 const VERSION = 1;
 const ACTIONS = ['flag', 'inspect', 'capture', 'home', 'rotate', 'keyboard', 'takeover'];
 const THEME_KEYS = ['bg', 'surface', 'border', 'fg', 'muted', 'accent'];
+const FLAG_FIELDS = ['text', 'id', 'desc', 'source'];
+const FLAG_NODE_LIMIT = 12;
+const PNG_PREFIX = 'data:image/png;base64,';
 
 // The longest id, text or desc a loupe.likelySource carries.
 const LIKELY_MAX = 512;
@@ -82,6 +85,7 @@ export function parseHostMessage(data) {
     // A host that can search its project for a node says so.
     if (data.likelySource === true) msg.likelySource = true;
     if (data.hostActions === true) msg.hostActions = true;
+    if (data.hostFlag === true) msg.hostFlag = true;
     return msg;
   }
   if (data.type === 'loupe.follow') {
@@ -153,11 +157,28 @@ export function viewMessage(type, fields) {
       }
       return msg;
     }
-    case 'loupe.captured': {
+    case 'loupe.captured':
+    case 'loupe.flagCaptured': {
       const { nonce, target, dataUrl, width, height } = f;
       if (!isText(nonce) || !isText(target) || !positiveInteger(width) || !positiveInteger(height)
         || !isText(dataUrl) || !/^data:image\/png;base64,[a-zA-Z0-9+/]+={0,2}$/.test(dataUrl)) return null;
-      return { type, v: VERSION, nonce, target, dataUrl, width, height };
+      const msg = { type, v: VERSION, nonce, target, dataUrl, width, height };
+      if (type === 'loupe.captured') return msg;
+      // The PNG signature and IHDR must precede the canvas pixels.
+      if (!dataUrl.startsWith(PNG_PREFIX + 'iVBORw0KGgoAAAANSUhEUg') || (dataUrl.length - PNG_PREFIX.length) % 4
+        || !isText(f.targetName) || !isObject(f.box) || !Array.isArray(f.nodes)) return null;
+      const { x, y, w, h } = f.box;
+      if (!Number.isInteger(x) || !Number.isInteger(y) || x < 0 || y < 0
+        || !positiveInteger(w) || !positiveInteger(h) || x + w > width || y + h > height) return null;
+      const nodes = [];
+      for (const node of f.nodes) {
+        if (!isObject(node) || node.password) continue;
+        const item = {};
+        for (const key of FLAG_FIELDS) if (isText(node[key])) item[key] = node[key];
+        if (Object.keys(item).length) nodes.push(item);
+        if (nodes.length === FLAG_NODE_LIMIT) break;
+      }
+      return { ...msg, targetName: f.targetName, box: { x, y, w, h }, nodes };
     }
     case 'loupe.openSource':
       if (!isRelativeFile(f.file) || !positiveInteger(f.line)) return null;
@@ -171,6 +192,39 @@ export function viewMessage(type, fields) {
     default:
       return null;
   }
+}
+
+// The tree is in device pixels. The stream may have been scaled down, or
+// the device may have turned between the drag and the tree read.
+function intersectingNodes(tree, { width, height, box }, { likelyQuery, iosTree }) {
+  if (!positiveInteger(tree?.width) || !positiveInteger(tree.height)
+    || (tree.height >= tree.width) !== (height >= width)) return [];
+  const sx = tree.width / width, sy = tree.height / height;
+  const left = box.x * sx, top = box.y * sy;
+  const right = (box.x + box.w) * sx, bottom = (box.y + box.h) * sy;
+  const ios = iosTree(tree, tree.target);
+  const labelled = [], other = [], above = [];
+  function visit(nodes) {
+    if (!Array.isArray(nodes)) return;
+    for (const node of nodes) {
+      if (labelled.length === FLAG_NODE_LIMIT) return;
+      if (!isObject(node) || node.password) continue;
+      const b = node.bounds;
+      if (Array.isArray(b) && b.length === 4 && b.every(Number.isFinite)
+        && Math.max(b[0], left) < Math.min(b[2], right) && Math.max(b[1], top) < Math.min(b[3], bottom)) {
+        const query = likelyQuery(node, '', ios, above);
+        const item = { ...query, source: node.source };
+        // A stack of named containers must leave room for the control inside.
+        if (item.text || item.desc) labelled.push(item);
+        else if (other.length < FLAG_NODE_LIMIT && (item.id || isText(item.source))) other.push(item);
+      }
+      above.push(node);
+      visit(node.children);
+      above.pop();
+    }
+  }
+  visit(tree.nodes);
+  return labelled.concat(other).slice(0, FLAG_NODE_LIMIT);
 }
 
 // isRelativeFile is false for an absolute path, on any system, and for one
@@ -190,9 +244,13 @@ export function parseSource(source) {
 // mount runs the bridge and following for win's page. deps is what app.js
 // already has:
 //   mountFollow           embed-follow.js mount
-//   getJSON(path)         an authenticated GET; rejects with .status set when
+//   getJSON(path, signal) an authenticated GET; rejects with .status set when
 //                         the server answered with an error
 //   currentTarget()       the shown target's id, or null
+//   targetEpoch()         identity of this visit to the pane's target
+//   likelyQuery, iosTree  the inspector's rules for sharing node labels
+//   toast(message)        show a capture error
+//   captureFlag(region)   the displayed PNG with the box drawn on it, or null
 //   switchTarget(id)      resolves once the one transport is on the new target
 //   capabilities()        the server's list, for loupe.ready; may be a promise
 //   targets()             GET /api/targets' rows, or null when that failed
@@ -206,7 +264,8 @@ export function parseSource(source) {
 //   onHosted({hostActions}) whether the host provides Flag, Inspect and Capture,
 //                         on each valid hello (optional)
 //   onTheme(theme)        host palette (optional)
-//   onAction(name)        dock or host action, returns a PNG for capture (optional)
+//   onAction(name, flagCapture) returns a PNG for capture. Only a verified
+//                         host Flag action can supply a drag callback.
 //   extraState()          {humanHeld, inspectActive, flagActive} (optional)
 //   now()                 milliseconds (optional)
 // It returns {active, following(), view(), picked(id), resume(), wake(),
@@ -248,7 +307,7 @@ export function mount(win, deps) {
     try { capabilities = (await deps.capabilities()) || []; } catch (_) {}
     if (stopped || current !== handshake) return;
     current.ready = true;
-    post('loupe.ready', { nonce: current.nonce, capabilities: [...new Set([...capabilities, 'theme', 'actions', 'targets'])] });
+    post('loupe.ready', { nonce: current.nonce, capabilities: [...new Set([...capabilities, 'theme', 'actions', 'targets', 'hostFlag'])] });
     lastState = '';
     postState();
   }
@@ -263,6 +322,9 @@ export function mount(win, deps) {
         // even if the host later reuses the original nonce.
         if (msg.nonce !== handshake?.nonce) handshake = { nonce: msg.nonce, ready: false };
         handshake.finds = msg.likelySource === true;
+        // A retry keeps the grant. Withdrawing it invalidates even a drag
+        // still in progress, including if the same nonce opts in again.
+        handshake.flag = msg.hostFlag ? handshake.flag || {} : null;
         handshake.pending = sayReady(handshake);
         deps.onHosted?.({ hostActions: msg.hostActions === true });
         break;
@@ -273,7 +335,7 @@ export function mount(win, deps) {
         deps.onTheme?.(msg.theme);
         break;
       case 'loupe.action':
-        action(msg.action);
+        action(msg.action, msg.action === 'flag' ? beginFlag() : null);
         break;
       case 'loupe.selectTarget':
         follow.selectTarget(msg.target);
@@ -281,10 +343,10 @@ export function mount(win, deps) {
     }
   }
 
-  function action(name) {
+  function action(name, flagCapture = null) {
     if (stopped || !ACTIONS.includes(name)) return;
     const current = handshake;
-    const capture = deps.onAction?.(name);
+    const capture = deps.onAction?.(name, flagCapture);
     if (name === 'capture' && capture && current) {
       // A dock click can arrive while the server's capabilities are loading.
       const send = () => {
@@ -294,6 +356,58 @@ export function mount(win, deps) {
       else current.pending.then(send);
     }
     postState();
+  }
+
+  async function flagNodes(target, capture) {
+    const controller = new AbortController();
+    let timer;
+    try {
+      const timeout = new Promise(resolve => {
+        timer = win.setTimeout(() => { controller.abort(); resolve(null); }, 1500);
+      });
+      // Keep the plain tree read fast. Only enriched reads currently supply source.
+      const tree = await Promise.race([
+        deps.getJSON(`/api/ui?target=${encodeURIComponent(target)}`, controller.signal), timeout,
+      ]);
+      if (!tree || tree.target !== target) return [];
+      return intersectingNodes(tree, capture, deps);
+    } catch (_) {
+      return [];
+    } finally {
+      win.clearTimeout(timer);
+    }
+  }
+
+  // Bind the drag to the verified request. A new host or a later visit to
+  // the same target must not receive a previous selection.
+  function beginFlag() {
+    const current = handshake;
+    if (stopped || !current?.flag) return null;
+    const grant = current.flag;
+    const target = deps.currentTarget();
+    const epoch = deps.targetEpoch();
+    function valid() {
+      const view = follow.view();
+      return !stopped && handshake?.flag === grant && target && view.view === 'target'
+        && view.target === target && target === deps.currentTarget() && epoch === deps.targetEpoch();
+    }
+    return async (region) => {
+      if (!valid()) return;
+      const targetName = follow.snapshot().label;
+      let capture;
+      try {
+        capture = viewMessage('loupe.flagCaptured', {
+          ...deps.captureFlag(region), nonce: current.nonce, target, targetName, nodes: [],
+        });
+      } catch (_) {}
+      if (!capture) {
+        deps.toast('Could not capture the flag. Try again.');
+        return;
+      }
+      const nodes = await flagNodes(target, capture);
+      if (!current.ready) await current.pending;
+      if (valid()) post('loupe.flagCaptured', { ...capture, nodes });
+    };
   }
 
   function postState() {
@@ -313,7 +427,7 @@ export function mount(win, deps) {
     active: true,
     following: follow.following, view: follow.view,
     picked: follow.picked, resume: follow.resume, wake: follow.wake, noteRows: follow.noteRows,
-    action, notify: postState,
+    action: name => action(name), notify: postState,
     flagRaised(flagId, target) { post('loupe.flagRaised', { flagId, target }); },
     openSource(node) {
       const at = parseSource(node && node.source);
