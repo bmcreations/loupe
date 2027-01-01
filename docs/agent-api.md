@@ -2416,6 +2416,28 @@ land; its own value never goes to the device.
   sent as the emulator's GPS fix. Android can't read the fix back, so
   `value` is the last one loupe set, or `null` before the first.
 
+#### Android emulator radios and battery
+
+Check for `emulator-conditions` in `/api/version`, then check each row’s
+`supported` flag. Physical Android phones report all five as unsupported.
+A radio change could disconnect wireless adb.
+
+| `id` | Value |
+|---|---|
+| `airplaneMode` | Boolean, Android API 30 and later |
+| `wifi` | Boolean, Wi-Fi on or off |
+| `mobileData` | Boolean, mobile data enabled for the default data subscription |
+| `batteryLevel` | Whole percentage from 0 to 100, step 1 |
+| `batteryCharging` | Boolean, AC power connected or disconnected |
+
+To test an unplugged device at 15% with both radios off, send
+`{"changes":{"wifi":false,"mobileData":false,"batteryLevel":15,"batteryCharging":false}}`.
+The radio switches report settings. A device with mobile data enabled
+can still be offline in airplane mode. Wait for `mobileData.supported` before
+including it in a change. Android can finish booting before it has a default
+data subscription. Slim boots use `-no-sim`, so use a standard AVD boot to
+test mobile data.
+
 #### Settings under a claim
 
 If a row has `restores: true`, Loupe puts it back when the agent that changed
@@ -2426,7 +2448,8 @@ Each id in `keep` must also be in `changes`. Check for `settings-restore` in
 `/api/version` before relying on `keep`. Older servers ignore it.
 
 On Android this covers `darkMode`, `fontScale`, `reduceMotion`, `layoutBounds`,
-`talkBack` and `appLanguage` for each app changed. On a simulator it covers
+`talkBack` and `appLanguage` for each app changed. On an emulator it also
+covers the five radio and battery settings above. On an iOS simulator it covers
 the three display settings below. Location, posture and hinge angle stay
 where you set them.
 

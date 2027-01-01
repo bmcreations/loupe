@@ -26,6 +26,7 @@ var Capabilities = []string{
 	"apksim",
 	"camfeed",
 	"claims",
+	"emulator-conditions",
 	"ext-pages",
 	"extensions",
 	"launch-inject",

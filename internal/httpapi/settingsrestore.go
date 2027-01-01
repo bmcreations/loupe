@@ -215,11 +215,13 @@ type pendingSettings struct{ error }
 // Keep failed rows for a later attempt. A different value belongs to the
 // person who changed it, even when another row still needs restoring.
 func (s *Server) restoreSettings(id string, ds target.DeviceSettings, e settingsEntry) (err error) {
+	started := time.Now()
 	rec := map[string]any{"action": "settingsRestore", "target": id, "holder": e.Holder}
 	defer func() {
 		if err != nil {
 			rec["err"] = err.Error()
 		}
+		rec["tookMs"] = time.Since(started).Milliseconds()
 		s.trace.Record(rec)
 	}()
 	ctx, cancel := context.WithTimeout(target.WithSettingsRestore(context.Background()), settingsRestoreTimeout)
@@ -236,9 +238,17 @@ func (s *Server) restoreSettings(id string, ds target.DeviceSettings, e settings
 	if err != nil {
 		return err
 	}
-	var restored, changed, dropped []string
+	var restored, changed, dropped, unchanged []string
 	var errs []error
-	for key, r := range e.Rows {
+	// Restore airplane mode before Wi-Fi. Android may toggle Wi-Fi as a side effect.
+	for _, key := range slices.Sorted(maps.Keys(e.Rows)) {
+		r := e.Rows[key]
+		// Wi-Fi state 3 means Android suspended an enabled radio. It
+		// comes back when airplane mode ends. A manual off reads 0.
+		if r.ID == "wifi" && r.Last == true && slices.Contains(restored, "airplaneMode") &&
+			slices.ContainsFunc(cur, func(row target.Setting) bool { return row.ID == "wifi" && row.WiFiDisabledByAirplaneMode }) {
+			r.Last = false
+		}
 		applied, writeErr := restoreSetting(ctx, ds, cur, r)
 		switch {
 		case errors.Is(writeErr, target.ErrInvalidSetting):
@@ -248,12 +258,21 @@ func (s *Server) restoreSettings(id string, ds target.DeviceSettings, e settings
 			continue
 		case applied:
 			restored = append(restored, r.ID)
+		case r.Package == "" && len(r.Raw) == 0 && slices.ContainsFunc(cur, func(row target.Setting) bool {
+			return row.ID == r.ID && reflect.DeepEqual(row.Value, r.Before)
+		}):
+			// A failed write and rollback can both report failure even
+			// though the guest never left the original value.
+			unchanged = append(unchanged, r.ID)
 		default:
 			changed = append(changed, r.ID)
 		}
 		delete(e.Rows, key)
 	}
 	rec["restored"], rec["changedSince"], rec["dropped"] = restored, changed, dropped
+	if len(unchanged) > 0 {
+		rec["alreadyOriginal"] = unchanged
+	}
 	if err := s.restores.store(id, e); err != nil {
 		return err
 	}

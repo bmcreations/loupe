@@ -14,16 +14,23 @@ import (
 // The display and accessibility fields and the language of each app are
 // readable after a restart. Location has no read-back, and the two fold
 // controls share a single sensor.
-func claimScopedIDs() []string {
+func claimScopedIDs(emulator bool) []string {
 	ids := []string{"appLanguage"}
 	for _, f := range settingFields {
 		ids = append(ids, f.id)
 	}
+	if emulator {
+		for _, f := range conditionFields {
+			ids = append(ids, f.id)
+		}
+	}
 	return ids
 }
 
-func (*Emulator) ClaimScopedSettings() []string { return claimScopedIDs() }
-func (*Device) ClaimScopedSettings() []string   { return claimScopedIDs() }
+func (*Emulator) ClaimScopedSettings() []string { return claimScopedIDs(true) }
+func (t *Device) ClaimScopedSettings() []string {
+	return claimScopedIDs(t.info.AVD != "" && t.info.Emulator)
+}
 
 func (t *Device) RestoreRawSetting(ctx context.Context, row target.Setting, raw []string, last any) error {
 	t.settingsMu.Lock()

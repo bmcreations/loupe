@@ -12,9 +12,11 @@ not know (at most every 2 seconds), so an AVD made with `avdmanager` or Android
 Studio appears and boots without a restart. A removed AVD stays listed until
 a restart; delete through `DELETE /api/devices`.
 
-### Display settings under a claim
+### Display, radio and battery settings under a claim
 
-An agent’s Android display changes revert on release or lapse. For example,
+An agent’s Android display changes revert on release or lapse. On an AVD,
+the same applies to [airplane mode, Wi-Fi, mobile data, battery level and
+AC power](agent-api.md#android-emulator-radios-and-battery). For example,
 `{"changes":{"darkMode":true},"keep":["darkMode"]}` leaves dark mode on.
 See [Settings under a claim](agent-api.md#settings-under-a-claim) for the
 full list. Loupe restores these settings before saving `loupe-warm`, even
@@ -121,6 +123,9 @@ disabled), and non-essential background consumer apps disabled in the guest.
 Play Services (`gms`), Play Store (`vending`), WebView, Chrome, Dialer, Files,
 Launcher, Gboard, Settings, 4 CPU cores, `-gpu host`, and native display
 resolution stay untouched.
+
+Slim boots have no SIM. To change mobile data, turn off `emulatorSlim`,
+boot again and wait for the `mobileData` row to report `supported: true`.
 
 Packages loupe itself disables are recorded in `loupe-slim.txt` inside the AVD
 directory. Turning `emulatorSlim` off re-enables only those packages on the

@@ -58,9 +58,8 @@ type Setting struct {
 	Value any         `json:"value"`
 	// Min, Max and Step apply only to SettingRange, and are nil on any
 	// other type. They are pointers so a min of 0 (hingeAngle's) is still
-	// written. Step is the increment a slider should move in. Only
-	// hingeAngle refuses a write between steps; fontScale takes any value
-	// in range.
+	// written. Step is the increment a slider should move in. Both
+	// hingeAngle and batteryLevel require whole steps.
 	Min  *float64 `json:"min,omitempty"`
 	Max  *float64 `json:"max,omitempty"`
 	Step *float64 `json:"step,omitempty"`
@@ -70,13 +69,16 @@ type Setting struct {
 	// one in front when this was read.
 	Package string `json:"package,omitempty"`
 	// Supported is false when the setting cannot be changed on this device
-	// (TalkBack not installed, so far the only case), and Reason says why.
+	// and Reason says why.
 	Supported bool `json:"supported"`
 	// Unread is set on an unsupported row whose read failed, or answered
 	// that the value is unknown. It says nothing about whether the setting
 	// exists, so a restore keeps the saved original and tries again instead
 	// of dropping it as it does for a setting the device does not have.
 	Unread bool `json:"-"`
+	// WiFiDisabledByAirplaneMode distinguishes a suspended radio from a
+	// later choice to turn Wi-Fi off. Only Android reports this state.
+	WiFiDisabledByAirplaneMode bool `json:"-"`
 	// Restores reports the default for a claim holder. RestoreRaw keeps
 	// state a bool or a single language can't express off the wire.
 	Restores   bool     `json:"restores"`

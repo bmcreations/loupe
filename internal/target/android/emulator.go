@@ -489,6 +489,7 @@ func (e *Emulator) findRunning(ctx context.Context) (DeviceInfo, bool) {
 		// nameEmulator falls back to the console, which answers for an
 		// emulator a previous server process left paused.
 		if name, err := nameEmulator(ctx, e.adb, d.Serial); err == nil && name == e.cfg.AVD {
+			d.AVD = name
 			return d, true
 		}
 	}

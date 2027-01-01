@@ -447,7 +447,9 @@ Review the $24 order in Handset and use Face ID to approve it, or choose
 `/api/settings` on a booted simulator has `contentSize` (the twelve text
 sizes, AX1 to AX5 included), `darkMode`, and `pinnedStatusBar`, which pins
 the clock to 9:41 with full bars and battery for screenshots you will compare.
-The viewer's settings panel shows them, text size as a dropdown. They go
+Pinning the status bar only changes its appearance. The [radio and battery
+controls](agent-api.md#android-emulator-radios-and-battery) are for Android emulators.
+The viewer shows text size as a dropdown. The simulator settings go
 through `simctl ui` and `simctl status_bar`, so a running app sees each change
 live. An agent’s changes to all three revert when its claim ends, even
 across a server restart. Viewer changes stay in place. To keep an agent’s
