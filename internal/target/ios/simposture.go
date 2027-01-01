@@ -272,18 +272,21 @@ func (s *Simulator) postureSettings(ctx context.Context) ([]target.Setting, erro
 // straight after reads the new posture. A hingeAngle change returns once
 // simcap has sent it, without that wait, because a slider sends one per tick.
 func (s *Simulator) ApplySettings(ctx context.Context, changes map[string]any) (failed, notRestored []string, err error) {
-	failed, notRestored, _, err = s.ApplyOfflineSettings(ctx, changes, "")
+	failed, notRestored, _, err = s.ApplyOfflineSettings(ctx, changes, "", func(ctx context.Context, pkg string) error {
+		_, err := s.LaunchWith(ctx, pkg, "", nil)
+		return err
+	})
 	return
 }
 
 // ApplyOfflineSettings pins the app to the package read before the ledger
 // write. Report the relaunch to this request only.
-func (s *Simulator) ApplyOfflineSettings(ctx context.Context, changes map[string]any, pkg string) (failed, notRestored []string, relaunched bool, err error) {
-	failed, notRestored, err = s.applySettings(ctx, changes, pkg, &relaunched)
+func (s *Simulator) ApplyOfflineSettings(ctx context.Context, changes map[string]any, pkg string, launch target.OfflineLaunch) (failed, notRestored []string, relaunched bool, err error) {
+	failed, notRestored, err = s.applySettings(ctx, changes, pkg, launch, &relaunched)
 	return
 }
 
-func (s *Simulator) applySettings(ctx context.Context, changes map[string]any, pkg string, relaunched *bool) (failed, notRestored []string, err error) {
+func (s *Simulator) applySettings(ctx context.Context, changes map[string]any, pkg string, launch target.OfflineLaunch, relaunched *bool) (failed, notRestored []string, err error) {
 	if len(changes) == 0 {
 		return nil, nil, fmt.Errorf("%w: no changes given", target.ErrInvalidSetting)
 	}
@@ -368,7 +371,7 @@ func (s *Simulator) applySettings(ctx context.Context, changes map[string]any, p
 		}
 	}
 	if offline {
-		*relaunched, err = s.setOffline(ctx, app, on)
+		*relaunched, err = s.setOffline(ctx, app, on, launch)
 		if err != nil {
 			failed = []string{"offline"}
 			if moveHinge {

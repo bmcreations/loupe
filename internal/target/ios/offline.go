@@ -58,7 +58,7 @@ func loupenetDylib(ctx context.Context) (string, error) {
 		return "", err
 	}
 	tmp := filepath.Join(build, "loupenet.dylib")
-	cmd := exec.CommandContext(ctx, "xcrun", "--sdk", "iphonesimulator", "clang", "-dynamiclib", "-arch", "arm64", "-arch", "x86_64", "-mios-simulator-version-min=15.0", "-fobjc-arc", "-O2", "-framework", "Foundation", "-framework", "Network", "-framework", "SystemConfiguration", "-o", tmp, src)
+	cmd := exec.CommandContext(ctx, "xcrun", "--sdk", "iphonesimulator", "clang", "-dynamiclib", "-arch", "arm64", "-arch", "x86_64", "-mios-simulator-version-min=15.0", "-fobjc-arc", "-O2", "-framework", "Foundation", "-framework", "CFNetwork", "-framework", "Network", "-framework", "SystemConfiguration", "-o", tmp, src)
 	if b, err := cmd.CombinedOutput(); err != nil {
 		return "", fmt.Errorf("loupenet build: %w: %s", err, b)
 	}
@@ -286,7 +286,7 @@ func (s *Simulator) RestoreOffline(ctx context.Context, bundle string, before, l
 	return true, toggleOffline(ctx, file, pid, original)
 }
 
-func (s *Simulator) setOffline(ctx context.Context, v target.Setting, on bool) (bool, error) {
+func (s *Simulator) setOffline(ctx context.Context, v target.Setting, on bool, launch target.OfflineLaunch) (bool, error) {
 	if v.Applies == "immediately" {
 		pid, err := s.AppPID(ctx, v.Package)
 		if err != nil {
@@ -304,6 +304,6 @@ func (s *Simulator) setOffline(ctx context.Context, v target.Setting, on bool) (
 	if !on {
 		return false, nil
 	}
-	_, err := s.LaunchWith(WithOfflineLaunch(ctx), v.Package, "", nil)
+	err := launch(WithOfflineLaunch(ctx), v.Package)
 	return err == nil, err
 }

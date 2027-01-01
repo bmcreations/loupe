@@ -1,6 +1,8 @@
 // Only the selected simulator debug process loads this library. Traffic in
 // WebKit's networking process and the background transfer daemon is outside it.
 #import <Foundation/Foundation.h>
+#import <CFNetwork/CFNetwork.h>
+#include <dns_sd.h>
 #import <Network/Network.h>
 #import <SystemConfiguration/SystemConfiguration.h>
 #include <fcntl.h>
@@ -95,6 +97,34 @@ static struct hostent *ln_gethostbyname(const char *name) {
     return gethostbyname(name);
 }
 INTERPOSE(gethostbyname);
+
+static struct hostent *ln_gethostbyname2(const char *name, int family) {
+    if (offline && !localName(name)) { h_errno = HOST_NOT_FOUND; return NULL; }
+    return gethostbyname2(name, family);
+}
+INTERPOSE(gethostbyname2);
+
+static DNSServiceErrorType ln_DNSServiceGetAddrInfo(DNSServiceRef *ref, DNSServiceFlags flags,
+        uint32_t interface, DNSServiceProtocol protocol, const char *name,
+        DNSServiceGetAddrInfoReply callback, void *context) {
+    if (offline && !localName(name)) return kDNSServiceErr_NoSuchName;
+    return DNSServiceGetAddrInfo(ref, flags, interface, protocol, name, callback, context);
+}
+INTERPOSE(DNSServiceGetAddrInfo);
+
+// CFHost can start an asynchronous lookup without calling getaddrinfo.
+static Boolean ln_CFHostStartInfoResolution(CFHostRef host, CFHostInfoType info, CFStreamError *error) {
+    if (offline && info == kCFHostAddresses) {
+        NSArray *names = (__bridge NSArray *)CFHostGetNames(host, NULL);
+        for (NSString *name in names) {
+            if (localName(name.UTF8String)) continue;
+            if (error) *error = (CFStreamError){kCFStreamErrorDomainNetDB, EAI_NONAME};
+            return false;
+        }
+    }
+    return CFHostStartInfoResolution(host, info, error);
+}
+INTERPOSE(CFHostStartInfoResolution);
 
 // Keep each observer on its original queue. The framework retains its
 // callback, so the registry can hold weak references and skip cancelled work.

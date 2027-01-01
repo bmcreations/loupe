@@ -16,8 +16,12 @@ var ErrInvalidSetting = errors.New("invalid setting")
 
 var ErrOfflineUnconfirmed = errors.New("the simulator app did not confirm offline mode")
 
+// OfflineLaunch restarts the selected app with the server's default extensions.
+type OfflineLaunch func(ctx context.Context, pkg string) error
+
 type OfflineSettings interface {
-	ApplyOfflineSettings(context.Context, map[string]any, string) (failed, notRestored []string, relaunched bool, err error)
+	Target
+	ApplyOfflineSettings(context.Context, map[string]any, string, OfflineLaunch) (failed, notRestored []string, relaunched bool, err error)
 	RestoreOffline(context.Context, string, any, any) (bool, error)
 }
 

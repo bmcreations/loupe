@@ -210,7 +210,15 @@ func (s *Server) applySettings(w http.ResponseWriter, r *http.Request, id string
 	)
 	var relaunched bool
 	if app, ok := ds.(target.OfflineSettings); offline && ok {
-		failed, notRestored, relaunched, applyErr = app.ApplyOfflineSettings(ctx, changes, change.pkg)
+		failed, notRestored, relaunched, applyErr = app.ApplyOfflineSettings(ctx, changes, change.pkg, func(ctx context.Context, pkg string) error {
+			// The settings transaction already owns the restore row. Use the
+			// regular launch path without staging the same change a second time.
+			end := s.previews.outside(id)
+			req := InputRequest{Action: "launch", Package: pkg, Relaunch: true, Offline: true}
+			_, err := s.launchApp(ctx, app, req, nil, launchTimeout, nil)
+			end("launch", pkg, err == nil)
+			return err
+		})
 	} else if hw, ok := ds.(target.HingeWriter); ok && hingeOnly(changes) && prefersMinimal(r) {
 		sent, err := hw.WriteHingeAngle(ctx, changes[hingeAngleID])
 		if err != nil {
