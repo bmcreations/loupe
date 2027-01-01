@@ -31,7 +31,7 @@ type privacyIn struct {
 	httpapi.PrivacyRequest
 }
 type clearAppDataIn struct {
-	Targeted
+	Target  string `json:"target"`
 	Package string `json:"package"`
 	Yes     bool   `json:"yes" jsonschema:"must be true to permanently erase this app's data"`
 }
