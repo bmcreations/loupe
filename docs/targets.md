@@ -12,6 +12,13 @@ not know (at most every 2 seconds), so an AVD made with `avdmanager` or Android
 Studio appears and boots without a restart. A removed AVD stays listed until
 a restart; delete through `DELETE /api/devices`.
 
+### Clear one app on an AVD
+
+`loupe clear-data avd:Pixel dev.example.app --yes` runs `pm clear` for
+that package and leaves the APK installed. This is permanent. It requires
+a running AVD and refuses physical phones.
+See [App permissions and data](agent-api.md#app-permissions-and-data).
+
 ### Display settings under a claim
 
 An agent’s Android display changes revert on release or lapse. For example,

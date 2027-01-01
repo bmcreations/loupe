@@ -26,6 +26,16 @@ type clipboardIn struct {
 	Paste bool    `json:"paste,omitempty" jsonschema:"with text: also paste into focused field"`
 }
 
+type privacyIn struct {
+	Targeted
+	httpapi.PrivacyRequest
+}
+type clearAppDataIn struct {
+	Target  string `json:"target"`
+	Package string `json:"package"`
+	Yes     bool   `json:"yes" jsonschema:"must be true to permanently erase this app's data"`
+}
+
 type settingsIn struct {
 	Targeted
 	Changes map[string]any `json:"changes,omitempty" jsonschema:"setting id->value map (e.g. {\"darkMode\":true}); omit to read"`
@@ -51,6 +61,25 @@ type mediaIn struct {
 // lifecycle, clipboard, settings, presets, the photo library and an AVD's
 // host cameras.
 func addDeviceTools(s *mcp.Server, c *Client) {
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "privacy",
+		Description: "Grant, revoke or reset an iOS simulator app permission. May terminate the app. Claims target. On release, location resets to ask again.",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in privacyIn) (*mcp.CallToolResult, any, error) {
+		return jsonResult(c.drive(ctx, in.Target, func() (json.RawMessage, error) {
+			return c.postJSON(ctx, "/api/privacy", url.Values{"target": {in.Target}}, in.PrivacyRequest)
+		}))
+	})
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "clear_app_data",
+		Description: "Permanently clear one app's data on an AVD or iOS simulator. Requires yes. Claims target. Leaves iOS keychain and app groups intact.",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in clearAppDataIn) (*mcp.CallToolResult, any, error) {
+		if !in.Yes || in.Package == "" || in.Target == "" {
+			return errResult(fmt.Errorf("provide target and package and confirm with --yes (yes=true)")), nil, nil
+		}
+		return jsonResult(c.drive(ctx, in.Target, func() (json.RawMessage, error) {
+			return c.postJSON(ctx, "/api/app/clear", url.Values{"target": {in.Target}, "package": {in.Package}}, httpapi.AppClearRequest{Confirm: in.Package})
+		}))
+	})
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "shutdown",
 		Description: "Stop a running AVD or iOS simulator. save (AVD) saves loupe-warm for later boots. Refused (409 recording) while recording. Claims target.",

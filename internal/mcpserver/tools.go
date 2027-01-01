@@ -59,6 +59,8 @@ var toolRoutes = []toolRoute{
 	{"crashes", http.MethodGet, "/api/crashes"},
 	{"crash", http.MethodGet, "/api/crashes/"},
 	{"install", http.MethodPost, "/api/install"},
+	{"clear_app_data", http.MethodPost, "/api/app/clear"},
+	{"privacy", http.MethodPost, "/api/privacy"},
 	{"uninstall", http.MethodDelete, "/api/install"},
 	{"camera", http.MethodPost, "/api/camera"},
 	{"drop", http.MethodPost, "/api/drop"},
@@ -95,7 +97,7 @@ var toolRoutes = []toolRoute{
 
 // Targeted is the one field every device tool takes.
 type Targeted struct {
-	Target string `json:"target,omitempty" jsonschema:"id (omit for default/only running one)"`
+	Target string `json:"target,omitempty"`
 }
 
 type uiIn struct {
@@ -357,7 +359,7 @@ type pushIn struct {
 
 // addTools registers every tool in toolRoutes on s.
 func addTools(s *mcp.Server, c *Client) {
-	targetsDesc := "List Android/iOS devices and simulators with id, state, and claim status. Skip when only one device is running."
+	targetsDesc := "List Android/iOS devices and simulators with id, state, and claim status. Driving tools with optional target use the default or sole running device."
 	if c.defaultTarget != "" {
 		targetsDesc = "List devices with id, state, and claim status. Default target is " + c.defaultTarget + ", so skip unless switching devices."
 	}

@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"reflect"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -232,9 +233,15 @@ func (s *Server) restoreSettings(id string, ds target.DeviceSettings, e settings
 		defer done()
 		ds = device
 	}
-	cur, err := ds.Settings(ctx)
-	if err != nil {
-		return err
+	var cur []target.Setting
+	for _, row := range e.Rows {
+		if !strings.HasPrefix(row.ID, privacyPrefix) {
+			cur, err = ds.Settings(ctx)
+			if err != nil {
+				return err
+			}
+			break
+		}
 	}
 	var restored, changed, dropped []string
 	var errs []error
@@ -265,6 +272,9 @@ func (s *Server) restoreSettings(id string, ds target.DeviceSettings, e settings
 
 func restoreSetting(ctx context.Context, ds target.DeviceSettings, cur []target.Setting, r settingsRow) (bool, error) {
 	if r.Package != "" {
+		if d, ok := ds.(privacyDevice); ok && strings.HasPrefix(r.ID, privacyPrefix) {
+			return restorePrivacy(ctx, d, r)
+		}
 		if app, ok := ds.(target.AppLanguageRestorer); ok && r.ID == "appLanguage" {
 			return app.RestoreAppLanguage(ctx, r.Package, r.Raw, r.Last)
 		}

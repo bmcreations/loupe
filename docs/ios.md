@@ -315,6 +315,17 @@ client apply:
 - Each reclaim is traced as `kind:"agent"`, `action:"reclaimed"`, with
   `tookMs` and `reopened`.
 
+### Test app permissions and first launch
+
+`loupe privacy "$SIM" reset photos dev.example.app` lets the app ask for
+Photos access again. The simulator may terminate the app. Release restores
+the original decision where available. Location resets to ask again.
+
+`loupe clear-data "$SIM" dev.example.app --yes` stops the app and permanently
+clears its container. Keychain items and app groups survive, so an app
+that keeps credentials there can still start signed in. Both commands
+require a simulator. See [App permissions and data](agent-api.md#app-permissions-and-data).
+
 ### Universal links on a simulator
 
 `simctl openurl` hands every https URL to Safari. loupe works out which

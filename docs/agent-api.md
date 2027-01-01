@@ -68,6 +68,8 @@ Common refusals on routes that change a device:
 | `GET /api/cloud/providers`, `/api/cloud/{provider}/sessions`, `sessions/extend`, `catalog`, `account`, `cli`, `billing` | Unified routes for every cloud device provider registered on this server (see `GET /api/cloud/providers`) |
 | `GET /api/logcat` | Device log |
 | `GET /api/crashes` | Crash reports |
+| `POST /api/privacy` | Change an app permission for the current simulator claim |
+| `POST /api/app/clear` | Permanently clear one app's data on a simulator or AVD |
 | `GET`, `PUT /api/settings` | Device settings: dark mode, text size, reduce motion, posture, hinge angle, app language, location, a simulator's pinned status bar |
 | `GET`, `PUT`, `DELETE /api/presets`, `POST /api/presets/apply` | Named groups of device settings |
 | `GET`, `POST /api/clipboard` | Device clipboard |
@@ -1359,6 +1361,44 @@ curl --data-binary @Name.ipa "$URL/api/install?target=ios:$UDID&launch=1"
   a simulator install with "Failed to create app extension placeholder". If
   a refusal still names a `._` file, `reason` says so and gives the zip that
   leaves them out: `ditto -c -k --norsrc --noextattr --noqtn --keepParent`.
+
+### App permissions and data
+
+Both calls require a live claim on the named local target. Send the same
+agent and session headers you used to claim it. An unclaimed target returns
+409 `claimRequired`. Another holder, hands-off and the human hold also block
+both calls. Physical devices return 403 `physicalDevice`. Scoped tokens
+cannot use either route.
+
+**`POST /api/privacy?target=sim:<udid>`** changes one simulator app’s
+permission. Check for the `privacy` capability in `/api/version`.
+
+```json
+{"package":"dev.example.app","service":"photos","action":"grant"}
+```
+
+Use `grant` to allow, `revoke` to deny or `reset` to ask again. Services are
+`calendar`, `contacts-limited`, `contacts`, `location`, `location-always`,
+`photos-add`, `photos`, `media-library`, `microphone`, `motion`, `reminders`
+and `siri`. Only `reset` accepts `all`, which resets these permissions for
+the named app. An unknown service such as `camera` returns 400.
+
+The response includes `"mayHaveTerminated":true`. Relaunch the app before
+checking its status. When the claim ends Loupe puts back the previous
+decision if it still sees the agent’s last change. If it can’t read or
+reproduce the original, it refuses the change. For either location mode it
+can only reset to ask again, so the response lists `location` in
+`notRestored`. Granting access this way skips the app’s permission prompt.
+
+**`POST /api/app/clear?target=<id>&package=dev.example.app`** permanently
+erases one app’s data and leaves the app installed. Check for `app-clear`
+in `/api/version`. Send `{"confirm":"dev.example.app"}`. A missing or
+mismatched confirmation returns 400.
+
+A simulator stops the app and clears its data container. The response is
+`{"notCleared":["keychain","appGroups"]}`. An AVD runs `pm clear` and returns
+`{"notCleared":[]}` on success. Releasing the claim does not recover data.
+Neither call is a setting, preset or sequence action.
 
 ### `DELETE /api/install?target=<id>&package=<name>`
 

@@ -333,6 +333,12 @@
     "POST /api/android/cli/upgrade 409": {
       "$ref": "#/$defs/httpapi.ErrorResponse"
     },
+    "POST /api/app/clear": {
+      "$ref": "#/$defs/httpapi.AppClearResponse"
+    },
+    "POST /api/app/clear request": {
+      "$ref": "#/$defs/httpapi.AppClearRequest"
+    },
     "POST /api/arbitrate 200": {
       "$ref": "#/$defs/httpapi.ArbitrationResponse"
     },
@@ -584,6 +590,12 @@
     },
     "POST /api/preview/start 200": {
       "$ref": "#/$defs/httpapi.PreviewStartResponse"
+    },
+    "POST /api/privacy": {
+      "$ref": "#/$defs/httpapi.PrivacyResponse"
+    },
+    "POST /api/privacy request": {
+      "$ref": "#/$defs/httpapi.PrivacyRequest"
     },
     "POST /api/prompts/answer": {
       "$ref": "#/$defs/httpapi.PromptAnswerResponse"
@@ -1538,6 +1550,31 @@
         "adbInstalled",
         "apksimSupported",
         "apksimPackInstalled"
+      ],
+      "type": "object"
+    },
+    "httpapi.AppClearRequest": {
+      "properties": {
+        "confirm": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "confirm"
+      ],
+      "type": "object"
+    },
+    "httpapi.AppClearResponse": {
+      "properties": {
+        "notCleared": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "notCleared"
       ],
       "type": "object"
     },
@@ -7523,6 +7560,43 @@
         "launch",
         "ready",
         "total"
+      ],
+      "type": "object"
+    },
+    "httpapi.PrivacyRequest": {
+      "properties": {
+        "action": {
+          "type": "string"
+        },
+        "package": {
+          "type": "string"
+        },
+        "service": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "package",
+        "service",
+        "action"
+      ],
+      "type": "object"
+    },
+    "httpapi.PrivacyResponse": {
+      "properties": {
+        "mayHaveTerminated": {
+          "type": "boolean"
+        },
+        "notRestored": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "mayHaveTerminated",
+        "notRestored"
       ],
       "type": "object"
     },
