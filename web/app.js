@@ -55,11 +55,14 @@ import { mount as mountStreamConfig } from './streamconfig.js';
 import { mount as mountControl, MSG_CONTROL, MSG_TAKE_OVER, pillTop, pillBelow } from './control.js';
 import { mount as mountPip } from './pip.js';
 import { mount as mountPeek } from './peek.js';
-import { mount as mountEmbed, isEmbed, parseFollowMode, createSwitcher, tooNarrow, viewState, START_HELP } from './embed.js';
+import { mount as mountEmbed, isEmbed, parseFollowMode } from './embed.js';
+import { mount as mountFollow, createSwitcher, tooNarrow, viewState, START_HELP } from './embed-follow.js';
+import { mount as mountEmbedDock } from './embed-dock.js';
+import { applyEmbedTheme } from './embed-theme.js';
 import { mount as mountZoom } from './zoom.js';
 import { collect as collectLayout, check as checkLayout } from './livecheck.js';
 import { connectionRows } from './connstats.js';
-import { mountOverlay, ask, connectingState, reconnectingState, unreachableState, cantStreamState, noDevicesState, unsupportedState, shutDownState, previewFailedState, afterClose, afterResume, endedFromClose, shareFromAuth, shareAllows, shareBadge, shareBadgeShort, ownerShare, authRole, unsureState, shareDeadline, hostHasTool, dockFocus } from './states.js';
+import { mountOverlay, ask, connectingState, reconnectingState, unreachableState, cantStreamState, noDevicesState, unsupportedState, shutDownState, previewFailedState, afterClose, afterResume, endedFromClose, shareFromAuth, shareAllows, shareBadge, shareBadgeShort, ownerShare, authRole, unsureState, shareDeadline } from './states.js';
 
 const isMac = /Mac|iPhone|iPad/.test(navigator.platform || '');
 
@@ -625,213 +628,11 @@ function embedChanged() {
   if (embed) embed.notify();
 }
 
-// The dock: the embedded view's controls in one pill under the device, in place
-// of the corner clusters. An icon is the inside of a 24 by 24 stroked svg.
-const EMBED_TOOLS = [
-  ['flag', 'Flag for an agent', '<path d="M6 21V4"/><path d="M6 5h11l-2.5 4L17 13H6"/>'],
-  ['inspect', 'Inspect', '<circle cx="11" cy="11" r="6"/><path d="M20 20l-4.3-4.3"/>'],
-  ['capture', 'Capture', '<rect x="4" y="7" width="16" height="12" rx="2"/><circle cx="12" cy="13" r="3"/><path d="M9 7l1.2-2h3.6L15 7"/>'],
-  ['home', 'Home', '<path d="M4 11l8-6 8 6"/><path d="M6 10v9h12v-9"/>'],
-  ['rotate', 'Rotate', '<path d="M3 12a9 9 0 1 1 2.6 6.4"/><path d="M3 21v-6h6"/>'],
-  ['keyboard', 'Keyboard', '<rect x="3" y="6" width="18" height="12" rx="2"/><path d="M7 10h.01M11 10h.01M15 10h.01M7 14h10"/>'],
-];
-// What a guest is not offered; see ownerOnly.
-const EMBED_OWNER_TOOLS = ['flag', 'inspect', 'rotate'];
-
-function mountEmbedDock() {
-  const root = document.createElement('div');
-  root.id = 'embedDock';
-  root.className = 'embedDock';
-  root.setAttribute('role', 'toolbar');
-  root.setAttribute('aria-label', 'Device controls');
-  root.hidden = true;
-  const take = document.createElement('button');
-  take.type = 'button';
-  take.className = 'embedTake';
-  take.textContent = 'Take Over';
-  take.hidden = true;
-  take.addEventListener('click', () => embed.action('takeover'));
-  const driving = document.createElement('span');
-  driving.className = 'embedDriving';
-  driving.setAttribute('role', 'status');
-  const row = document.createElement('div');
-  row.className = 'embedTools';
-  const tools = {};
-  for (const [name, label, icon] of EMBED_TOOLS) {
-    if (guest && EMBED_OWNER_TOOLS.includes(name)) continue;
-    const b = document.createElement('button');
-    b.type = 'button';
-    b.className = 'embedTool';
-    b.title = label;
-    b.setAttribute('aria-label', label);
-    b.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true">${icon}</svg>`;
-    // The keyboard's field would lose focus to the press, as on #kbdBtn.
-    if (name === 'keyboard') b.addEventListener('pointerdown', (e) => e.preventDefault());
-    b.addEventListener('click', () => embed.action(name));
-    tools[name] = b;
-    row.append(b);
-  }
-  root.append(take, driving, row);
-  document.body.append(root);
-  return { root, take, driving, tools };
-}
-
-// Targets the server has no Rotator for: a physical iPhone, an apksim app, the
-// cloud devices and the synthetic one. Any other that cannot turn answers with
-// an error, which the page shows.
-const cannotRotate = (id) => /^(ios|apksim|revyl|argent|limrun):|^synthetic$/.test(String(id || ''));
-
 const targetOS = (id) => (lastTargets.find((t) => t.id === id) || {}).os || targetKind(id);
-
-// embedCan says whether an action has something to act on now. The buttons and
-// the host's loupe.action both go by it.
-function embedCan(name) {
-  const p = focused();
-  if (!p.info || (guest && EMBED_OWNER_TOOLS.includes(name))) return false;
-  switch (name) {
-    case 'home': return p.hasControl() && ['android', 'ios'].includes(targetOS(p.targetId));
-    case 'rotate': return p.hasControl() && !cannotRotate(p.targetId);
-    case 'keyboard': return keyboard.offered();
-    case 'takeover': return p.open && p.hasControl();
-    case 'capture': return p.open && p.hasPicture;
-    default: return true;
-  }
-}
 
 function paintEmbedDock() {
   if (!embedDock || !embed) return;
-  const p = focused();
-  embedDock.root.hidden = embedNarrow() || embed.view().view !== 'target' || !p.targetId;
-  const agent = (p.agent && p.agent.state) || 'idle';
-  const mine = !!p.heldBySelf && agent !== 'idle' && agent !== 'driving';
-  const focus = document.activeElement;
-  const offer = agent === 'driving' && embedCan('takeover');
-  embedDock.take.hidden = !offer;
-  const says = mine ? 'You\u2019re driving \u2014 agent paused' : '';
-  if (embedDock.driving.textContent !== says) embedDock.driving.textContent = says;
-  for (const [name, b] of Object.entries(embedDock.tools)) {
-    b.hidden = hostHasTool(name, embedHostActions);
-    b.disabled = !embedCan(name);
-  }
-  const pressed = { flag: p.mods.flag.on(), inspect: p.mods.inspect.isOn(), keyboard: keyboard.isOpen() };
-  for (const [name, on] of Object.entries(pressed)) {
-    if (embedDock.tools[name]) embedDock.tools[name].setAttribute('aria-pressed', String(on));
-  }
-  if (focus && focus.hidden && embedDock.root.contains(focus)) {
-    const next = dockFocus(embedDock.tools);
-    if (next) next.focus();
-  }
-  document.documentElement.classList.toggle('embed-held', mine);
-}
-
-// embedPicture is the canvas as the person sees it: a simulator in landscape
-// streams a portrait picture that only the page turns (see layoutScreen).
-function embedPicture() {
-  const p = focused();
-  const src = p.els.canvas;
-  const q = p.contentTurn || 0;
-  if (!q) return src;
-  const out = document.createElement('canvas');
-  out.width = q % 2 ? src.height : src.width;
-  out.height = q % 2 ? src.width : src.height;
-  const ctx = out.getContext('2d');
-  ctx.translate(out.width / 2, out.height / 2);
-  ctx.rotate(q * Math.PI / 2);
-  ctx.drawImage(src, -src.width / 2, -src.height / 2);
-  return out;
-}
-
-// embedCapture answers a host with the picture, in the same turn. With no host
-// to take it, the PNG is downloaded.
-function embedCapture() {
-  const target = focused().targetId;
-  const pic = embedPicture();
-  if (embedHosted) return { target, dataUrl: pic.toDataURL('image/png'), width: pic.width, height: pic.height };
-  const name = shotFilename(null, target, new Date());
-  return new Promise((resolve, reject) => {
-    pic.toBlob((blob) => {
-      if (!blob) { reject(new Error('canvas produced nothing')); return; }
-      download(new File([blob], name, { type: 'image/png' }));
-      resolve();
-    }, 'image/png');
-  });
-}
-
-// runEmbedAction is a press in the dock or a loupe.action from the host. It
-// runs inside the click, which iOS needs before it raises a keyboard. Only a
-// hosted capture returns anything.
-function runEmbedAction(name) {
-  const p = focused();
-  const fail = (err) => {
-    const message = (err && err.message) || String(err);
-    showToast(el.toast, message);
-    report({ event: 'embed-action-error', action: name, err: message });
-  };
-  const run = {
-    flag: () => p.mods.flag.toggle(),
-    // Inspect's boxes are drawn for the untransformed picture.
-    inspect: () => { zoomMode.exit(); p.mods.inspect.run(); },
-    capture: embedCapture,
-    home: () => (targetOS(p.targetId) === 'ios' ? pressIOSButton('home') : pressAndroidKey(3)), // KEYCODE_HOME
-    rotate: rotateDevice,
-    keyboard: () => { if (keyboard.isOpen()) keyboard.close(); else keyboard.open(); },
-    takeover: () => sendTakeOver(p),
-  }[name];
-  try {
-    if (!run || !embedCan(name)) throw new Error('Not available on this device right now');
-    report({ event: 'embed-action', action: name });
-    const result = run();
-    if (result && typeof result.then === 'function') { result.then(null, fail); return null; }
-    return name === 'capture' ? result : null;
-  } catch (err) {
-    fail(err);
-    return null;
-  }
-}
-
-// luminance reads any CSS colour's relative luminance off one drawn pixel.
-function luminance(color) {
-  const c = document.createElement('canvas');
-  c.width = c.height = 1;
-  const ctx = c.getContext('2d');
-  ctx.fillStyle = color;
-  ctx.fillRect(0, 0, 1, 1);
-  const [r, g, b] = [...ctx.getImageData(0, 0, 1, 1).data].map((v) => {
-    const s = v / 255;
-    return s <= 0.04045 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
-  });
-  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
-}
-// Where black and white text contrast equally with a background.
-const MID_LUMINANCE = 0.179;
-
-// applyEmbedTheme puts the host's palette over style.css's tokens. embed.js has
-// checked each colour is a literal one. A colour the host leaves out keeps
-// loupe's own, in the light or dark set that goes with the host's background.
-function applyEmbedTheme(theme) {
-  const root = document.documentElement;
-  const { bg, surface, border, fg, muted, accent } = theme || {};
-  const tokens = {
-    '--background-primary': bg,
-    '--material-chrome': (surface || bg) && `color-mix(in srgb, ${surface || bg} 80%, transparent)`,
-    '--background-secondary': surface,
-    '--background-tertiary': surface,
-    '--material-sheet': surface && `color-mix(in srgb, ${surface} 92%, transparent)`,
-    '--separator': border,
-    '--embed-edge': border,
-    '--label-primary': fg,
-    '--label-secondary': muted,
-    '--embed-tint': accent,
-    '--embed-on-tint': accent && (luminance(accent) > MID_LUMINANCE ? '#000' : '#fff'),
-    '--fill-selected': accent && `color-mix(in srgb, ${accent} 14%, transparent)`,
-  };
-  for (const [name, value] of Object.entries(tokens)) {
-    if (value) root.style.setProperty(name, value); else root.style.removeProperty(name);
-  }
-  // Not saved: the setting is the person's, for loupe's own pages.
-  if (bg) applyAppearance(root, luminance(bg) > MID_LUMINANCE ? 'light' : 'dark');
-  else if (fg) applyAppearance(root, luminance(fg) > MID_LUMINANCE ? 'dark' : 'light');
-  else applyAppearance(root, appearance);
+  embedDock.paint({ visible: !embedNarrow() && embed.view().view === 'target', hostActions: embedHostActions });
 }
 
 // The focused pane's input, mirrored to the others while the overflow menu's
@@ -3455,13 +3256,21 @@ setTimeout(() => reportViewport('load'), 1000);
 window.addEventListener('orientationchange', () => setTimeout(() => reportViewport('turn'), 500));
 
 if (embedded && !lapsed && !unsure) {
-  embedDock = mountEmbedDock();
+  embedDock = mountEmbedDock(document, {
+    guest, focused, targetOS, keyboard, report, download, shotFilename,
+    pressIOSButton, pressAndroidKey, rotateDevice, sendTakeOver,
+    action: (name) => embed.action(name),
+    hosted: () => embedHosted,
+    exitZoom: () => zoomMode.exit(),
+    toast: (message) => showToast(el.toast, message),
+  });
   const getJSON = async (path) => {
     const res = await fetch(path, { credentials: 'same-origin', cache: 'no-store' });
     if (!res.ok) throw Object.assign(new Error(`${path}: ${res.status}`), { status: res.status });
     return res.json();
   };
   embed = mountEmbed(window, {
+    mountFollow,
     getJSON,
     currentTarget: () => focused().targetId,
     switchTarget: (id) => switcher.to(id),
@@ -3489,8 +3298,8 @@ if (embedded && !lapsed && !unsure) {
       document.documentElement.classList.add('embed-hosted');
       paintEmbed();
     },
-    onTheme: applyEmbedTheme,
-    onAction: runEmbedAction,
+    onTheme: (theme) => applyEmbedTheme(document, theme, { applyAppearance, appearance }),
+    onAction: embedDock.run,
     extraState: () => ({
       humanHeld: !!focused().heldBySelf,
       inspectActive: focused().mods.inspect.isOn(),

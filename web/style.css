@@ -2950,7 +2950,7 @@ html.embed.inspecting #stage { padding-bottom: calc(var(--inspect-h) + 10px); }
   .embedPick { gap: 2px; }
   .embedPaused { gap: 4px; }
 }
-/* The dock (app.js's mountEmbedDock): the embedded view's controls in one pill
+/* The dock (embed-dock.js): the embedded view's controls in one pill
    under the device, in place of the corner clusters. */
 html.embed #cornerNav,
 html.embed #cornerMore { display: none; }

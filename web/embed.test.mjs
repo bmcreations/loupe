@@ -5,8 +5,10 @@ import vm from 'node:vm';
 
 const {
   isEmbed, parseFollowMode, parseHostMessage, acceptsHostEvent, viewMessage, parseSource,
-  followStart, followStep, mount, viewState, tooNarrow, createSwitcher,
+  mount: mountBridge,
 } = await import('./embed.js');
+const { followStart, followStep, mount: mountFollow, viewState, tooNarrow, createSwitcher } = await import('./embed-follow.js');
+const mount = (win, deps) => mountBridge(win, { ...deps, mountFollow });
 const { createPane } = await import('./pane.js');
 const { createPanes } = await import('./panes.js');
 const { JitterBuffer, ArrivalJitter } = await import('./jitter.js');

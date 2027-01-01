@@ -9,7 +9,6 @@ import {
   retryText, shortHost, connectingState, reconnectingState, unreachableState,
   cantStreamState, noDevicesState, unsupportedState,
   shutDownState, afterClose, afterResume, endedFromClose, previewFailedState,
-  hostHasTool, dockFocus,
 } from './states.js';
 
 let failures = 0;
@@ -142,22 +141,6 @@ test('endedFromClose reads only WebTransport code 3', () => {
   assert.equal(endedFromClose({ code: 1, reason: 'deleted' }), null);
   assert.equal(endedFromClose({}), null);
   assert.equal(endedFromClose(undefined), null);
-});
-
-test('the dock leaves Flag, Inspect and Capture to a host that said it has them', () => {
-  const all = ['flag', 'inspect', 'capture', 'home', 'rotate', 'keyboard', 'takeover'];
-  const left = (hostActions) => all.filter((name) => !hostHasTool(name, hostActions));
-  assert.deepEqual(left(true), ['home', 'rotate', 'keyboard', 'takeover']);
-  for (const no of [false, undefined, null, 1, 'true']) assert.deepEqual(left(no), all);
-});
-
-test('focus goes from a hidden dock button to Capture, or the first tool that can hold it', () => {
-  const tools = { flag: {}, capture: {}, home: { disabled: true }, rotate: {} };
-  assert.equal(dockFocus(tools), tools.capture);
-  tools.flag.hidden = tools.capture.hidden = true;
-  assert.equal(dockFocus(tools), tools.rotate);
-  tools.rotate.disabled = true;
-  assert.equal(dockFocus(tools), null);
 });
 
 console.log(failures ? `\n${failures} failing` : '\nall passing');
