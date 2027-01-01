@@ -156,6 +156,14 @@ func TestEmulatorConditionsSubscription(t *testing.T) {
 		if err == nil || len(f.calls) != 2 || !test.unread && !errors.Is(err, target.ErrInvalidSetting) {
 			t.Fatalf("%s: %v calls %v", test.state, err, f.calls)
 		}
+		_, _, err = a.ApplySettings(target.WithSettingsRestore(t.Context()), map[string]any{"mobileData": false})
+		want := target.ErrInvalidSetting
+		if test.unread {
+			want = target.ErrDeviceUnreachable
+		}
+		if !errors.Is(err, want) {
+			t.Fatalf("%s: restore error %v, unread=%v", test.state, err, test.unread)
+		}
 	}
 }
 
@@ -213,5 +221,31 @@ func TestEmulatorConditionsSuspendedWiFi(t *testing.T) {
 		if r := byID(rows)["wifi"]; err != nil || r.Value != false || r.WiFiDisabledByAirplaneMode != (raw == "3") {
 			t.Fatalf("wifi_on=%s: %+v, %v", raw, r, err)
 		}
+	}
+}
+
+func TestEmulatorConditionsRollbackKeepsSuspension(t *testing.T) {
+	f := conditionShell()
+	f.answers["cmd connectivity airplane-mode"] = "enabled"
+	f.answers["settings get global wifi_on"] = "3"
+	a := &androidSettings{avd: true, sh: func(ctx context.Context, args ...string) (string, error) {
+		switch joinArgs(args) {
+		case "svc wifi disable":
+			f.answers["settings get global wifi_on"] = "0"
+		case "svc wifi enable":
+			f.answers["settings get global wifi_on"] = "2"
+		default:
+			return f.run(ctx, args...)
+		}
+		return "", nil
+	}, emu: func(_ context.Context, args ...string) (string, error) {
+		if joinArgs(args) == "power capacity 19" {
+			return "KO: refused", nil
+		}
+		return "OK", nil
+	}}
+	_, nr, err := a.ApplySettings(t.Context(), map[string]any{"wifi": true, "batteryLevel": 19.0})
+	if err == nil || len(nr) > 0 || f.answers["settings get global wifi_on"] != "3" {
+		t.Fatalf("KO left Wi-Fi %s, not restored %v, err %v", f.answers["settings get global wifi_on"], nr, err)
 	}
 }

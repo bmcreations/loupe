@@ -134,6 +134,7 @@ func readConditions(ctx context.Context, sh shellFunc) (map[string]target.Settin
 // during restore must leave the row pending and prevent a warm save.
 func (a *androidSettings) prepareConditions(ctx context.Context, order []settingField) error {
 	var before map[string]target.Setting
+	suspendedWiFi := -1
 	for i, f := range order {
 		if !slices.ContainsFunc(conditionFields, func(c settingField) bool { return c.id == f.id }) {
 			continue
@@ -152,14 +153,34 @@ func (a *androidSettings) prepareConditions(ctx context.Context, order []setting
 		if !row.Supported {
 			return fmt.Errorf("%w: %s", target.ErrInvalidSetting, row.Reason)
 		}
+		if row.WiFiDisabledByAirplaneMode {
+			suspendedWiFi = i
+		}
 		order[i].write = func(ctx context.Context, sh shellFunc, v any) error {
 			return writeCondition(ctx, sh, a.emu, f.id, v)
 		}
 		order[i].readRestore = func(context.Context, shellFunc) (func(context.Context, shellFunc) error, error) {
 			return func(ctx context.Context, sh shellFunc) error {
+				if row.WiFiDisabledByAirplaneMode {
+					// A failed Wi-Fi write can leave the suspension intact.
+					// Never turn a suspended radio into a manual off.
+					cur, err := readConditions(ctx, sh)
+					if err != nil || cur["wifi"].WiFiDisabledByAirplaneMode {
+						return err
+					}
+					return writeCondition(ctx, sh, a.emu, "wifi", true)
+				}
 				return writeCondition(ctx, sh, a.emu, f.id, row.Value)
 			}, nil
 		}
+	}
+	// svc wifi cannot recreate Android's suspended state. Defer this
+	// write until all other fields have succeeded so a later failure
+	// cannot turn a suspended radio into an explicit on or off.
+	if suspendedWiFi >= 0 {
+		wifi := order[suspendedWiFi]
+		copy(order[suspendedWiFi:], order[suspendedWiFi+1:])
+		order[len(order)-1] = wifi
 	}
 	return nil
 }

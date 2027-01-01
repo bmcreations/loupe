@@ -243,11 +243,10 @@ func (s *Server) restoreSettings(id string, ds target.DeviceSettings, e settings
 	// Restore airplane mode before Wi-Fi. Android may toggle Wi-Fi as a side effect.
 	for _, key := range slices.Sorted(maps.Keys(e.Rows)) {
 		r := e.Rows[key]
-		// Wi-Fi state 3 means Android suspended an enabled radio. It
-		// comes back when airplane mode ends. A manual off reads 0.
-		if r.ID == "wifi" && r.Last == true && slices.Contains(restored, "airplaneMode") &&
-			slices.ContainsFunc(cur, func(row target.Setting) bool { return row.ID == "wifi" && row.WiFiDisabledByAirplaneMode }) {
-			r.Last = false
+		// An unsuccessful airplane restore can leave Wi-Fi suspended.
+		// Keep its original until we know which radio state to restore.
+		if _, pending := e.Rows[rowKey("airplaneMode", "")]; r.ID == "wifi" && pending {
+			continue
 		}
 		applied, writeErr := restoreSetting(ctx, ds, cur, r)
 		switch {
@@ -259,7 +258,7 @@ func (s *Server) restoreSettings(id string, ds target.DeviceSettings, e settings
 		case applied:
 			restored = append(restored, r.ID)
 		case r.Package == "" && len(r.Raw) == 0 && slices.ContainsFunc(cur, func(row target.Setting) bool {
-			return row.ID == r.ID && reflect.DeepEqual(row.Value, r.Before)
+			return row.ID == r.ID && reflect.DeepEqual(claimSettingValue(row), r.Before)
 		}):
 			// A failed write and rollback can both report failure even
 			// though the guest never left the original value.
@@ -282,6 +281,16 @@ func (s *Server) restoreSettings(id string, ds target.DeviceSettings, e settings
 	return nil
 }
 
+// Android's Wi-Fi state 3 reports an off radio, but the saved preference
+// is enabled. Use that preference for both the original and the comparison
+// with the last write. A manual off (state 0) still compares as false.
+func claimSettingValue(row target.Setting) any {
+	if row.WiFiDisabledByAirplaneMode {
+		return true
+	}
+	return row.Value
+}
+
 func restoreSetting(ctx context.Context, ds target.DeviceSettings, cur []target.Setting, r settingsRow) (bool, error) {
 	if r.Package != "" {
 		if app, ok := ds.(target.AppLanguageRestorer); ok && r.ID == "appLanguage" {
@@ -302,7 +311,7 @@ func restoreSetting(ctx context.Context, ds target.DeviceSettings, cur []target.
 		if !row.Supported {
 			return false, target.ErrInvalidSetting
 		}
-		if !reflect.DeepEqual(row.Value, r.Last) {
+		if !reflect.DeepEqual(claimSettingValue(row), r.Last) {
 			return false, nil
 		}
 		if raw, ok := ds.(target.RawSettingRestorer); ok && len(r.Raw) > 0 {
@@ -395,8 +404,9 @@ func (s *Server) claimSettings(ctx context.Context, r *http.Request, id string, 
 			continue
 		}
 		row, exists := e.Rows[k]
-		if !exists || !reflect.DeepEqual(row.Last, v.Value) {
-			row = settingsRow{ID: v.ID, Package: v.Package, Before: v.Value, Raw: v.RestoreRaw}
+		before := claimSettingValue(v)
+		if !exists || !reflect.DeepEqual(row.Last, before) {
+			row = settingsRow{ID: v.ID, Package: v.Package, Before: before, Raw: v.RestoreRaw}
 		}
 		row.Last = value
 		e.Rows[k] = row
