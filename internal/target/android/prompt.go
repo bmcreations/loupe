@@ -3,6 +3,7 @@ package android
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -15,8 +16,12 @@ var (
 	_ target.Prompter = (*Emulator)(nil)
 )
 
-// grantActivity is the system activity that asks for a runtime permission.
-const grantActivity = "GrantPermissionsActivity"
+const (
+	// grantActivity is the system activity that asks for a runtime permission.
+	grantActivity = "GrantPermissionsActivity"
+	// roleActivity asks to make an app the default browser, SMS app and so on.
+	roleActivity = "RequestRoleActivity"
+)
 
 // FindPrompt asks the running emulator behind this AVD.
 func (e *Emulator) FindPrompt(ctx context.Context) (*target.Prompt, error) {
@@ -36,7 +41,7 @@ func (e *Emulator) PromptIn(ctx context.Context, ui *target.UI) *target.Prompt {
 }
 
 // FindPrompt asks which window has focus, about 20ms, and reads the tree only
-// when it is the permission prompt's.
+// when it is a prompt's.
 func (t *Device) FindPrompt(ctx context.Context) (*target.Prompt, error) {
 	out, err := t.adb.Shell(ctx, t.info.Serial, "dumpsys", "window", "displays")
 	if err != nil {
@@ -56,8 +61,8 @@ func (t *Device) FindPrompt(ctx context.Context) (*target.Prompt, error) {
 	return nil, target.ErrScreenBetween
 }
 
-// promptFocused reports whether display 0's focused window is the permission
-// prompt, from a dumpsys window displays dump.
+// promptFocused reports whether display 0's focused window is a prompt, from a
+// dumpsys window displays dump.
 func promptFocused(dump string) bool {
 	rest, ok := afterDisplayZero(dump)
 	if !ok {
@@ -68,7 +73,7 @@ func promptFocused(dump string) bool {
 		return false
 	}
 	focus, _, _ = strings.Cut(focus, "\n")
-	return strings.Contains(focus, "."+grantActivity+"}")
+	return strings.Contains(focus, "."+grantActivity+"}") || strings.Contains(focus, "."+roleActivity+"}")
 }
 
 // PromptIn implements target.Prompter. The prompt is known by its message's
@@ -80,14 +85,32 @@ func (t *Device) PromptIn(ctx context.Context, ui *target.UI) *target.Prompt {
 	}
 	p := promptInTree(ui.Root)
 	if p == nil {
-		return nil
+		return t.rolePromptIn(ctx, ui)
 	}
 	if out, err := t.adb.Shell(ctx, t.info.Serial, "dumpsys", "activity", "activities"); err == nil {
-		p.App = promptCaller(out)
+		p.App, _ = promptCaller(out, grantActivity)
 	}
 	p.Permission = t.prompts.permission(p.Message, func() (string, error) {
 		return t.adb.Shell(ctx, t.info.Serial, promptStringsScript())
 	})
+	return p
+}
+
+// rolePromptIn is PromptIn for a request to become a default app. Its tree has
+// less of its own to go by than a permission's, so the activity has to be there
+// too. A failed look leaves the tree's word for it.
+func (t *Device) rolePromptIn(ctx context.Context, ui *target.UI) *target.Prompt {
+	p := rolePromptInTree(ui.Root)
+	if p == nil {
+		return nil
+	}
+	if out, err := t.adb.Shell(ctx, t.info.Serial, "dumpsys", "activity", "activities"); err == nil {
+		app, up := promptCaller(out, roleActivity)
+		if !up {
+			return nil
+		}
+		p.App = app
+	}
 	return p
 }
 
@@ -147,13 +170,94 @@ func promptInTree(root *target.Node) *target.Prompt {
 	return p
 }
 
-// promptCaller reads the package that started the prompt from dumpsys
-// activity activities: launchedFromPackage in the prompt's own Hist record.
-func promptCaller(dump string) string {
+// roleAnswers are the choices a role prompt's own buttons take. An app with one
+// of these for a name is left out, so that an answer never picks it instead.
+var roleAnswers = []string{"allow", "deny", "denyAlways"}
+
+// rolePromptInTree reads a request to become a default app: a list of the apps
+// that could be, a box that stops the app asking again, which Android adds from
+// the second request on, and two buttons. The positive one is off until an app
+// other than the current default is picked, so the apps are choices too, by
+// name. With the box ticked it refuses for good, whatever its label says.
+func rolePromptInTree(root *target.Node) *target.Prompt {
+	p := &target.Prompt{Permission: "defaultApp"}
+	never := false
+	var walk func(n *target.Node)
+	walk = func(n *target.Node) {
+		if n == nil {
+			return
+		}
+		switch n.ID {
+		case controllerIDs + "title":
+			if p.Message == "" {
+				p.Message = strings.TrimSpace(n.Text)
+			}
+		case controllerIDs + "list":
+			for _, row := range n.Children {
+				if name, ok := roleAppOffered(row); ok && !slices.Contains(roleAnswers, name) {
+					app := row.Leaf()
+					app.Text = name
+					p.AddChoice(name, app)
+				}
+			}
+			return
+		case controllerIDs + "dont_ask_again":
+			if never = n.Checked; !never {
+				p.AddChoice("", n)
+			}
+		case "android:id/button2":
+			p.AddChoice("deny", n)
+		case "android:id/button1":
+			switch {
+			case n.Disabled:
+			case never:
+				p.AddChoice("denyAlways", n)
+			default:
+				p.AddChoice("allow", n)
+			}
+		}
+		for _, c := range n.Children {
+			walk(c)
+		}
+	}
+	walk(root)
+	if p.Message == "" || p.Choice("deny") == nil {
+		return nil
+	}
+	return p
+}
+
+// roleAppOffered is the name on a role prompt's row, and whether picking it
+// would change anything: the row that is picked already would not.
+func roleAppOffered(row *target.Node) (name string, ok bool) {
+	var walk func(n *target.Node)
+	walk = func(n *target.Node) {
+		if n == nil {
+			return
+		}
+		if name == "" && n.ID == controllerIDs+"title" {
+			name = strings.TrimSpace(n.Text)
+		}
+		if n.Checkable {
+			ok = !n.Checked && !n.Disabled
+		}
+		for _, c := range n.Children {
+			walk(c)
+		}
+	}
+	walk(row)
+	return name, ok && name != ""
+}
+
+// promptCaller reads the package that started a prompt's activity from dumpsys
+// activity activities: launchedFromPackage in the activity's own Hist record.
+// up is whether it has one.
+func promptCaller(dump, activity string) (app string, up bool) {
 	in := false
 	for _, line := range strings.Split(dump, "\n") {
 		if strings.Contains(line, "* Hist ") {
-			in = strings.Contains(line, "."+grantActivity+" ")
+			in = strings.Contains(line, "."+activity+" ")
+			up = up || in
 			continue
 		}
 		if !in {
@@ -161,12 +265,12 @@ func promptCaller(dump string) string {
 		}
 		if _, v, ok := strings.Cut(line, "launchedFromPackage="); ok {
 			if f := strings.Fields(v); len(f) > 0 && f[0] != "null" {
-				return f[0]
+				return f[0], true
 			}
-			return ""
+			return "", true
 		}
 	}
-	return ""
+	return "", up
 }
 
 // promptGroups maps the permission controller's group names, as they end its

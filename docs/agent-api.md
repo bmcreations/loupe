@@ -187,9 +187,9 @@ whatever the parameters:
 |---|---|
 | `id` | Names this prompt for `answer`. The same prompt keeps its id from read to read, and the next prompt gets a new one. |
 | `app` | The package name on Android. On iOS, the app's name as the prompt shows it, because the prompt carries no bundle ID. Absent when it could not be read. |
-| `permission` | What is asked, by the same name on both platforms: `contacts`, `location`, `notifications`, `camera` and so on. `unknown` when loupe recognises the prompt but not the permission. |
+| `permission` | What is asked, by the same name on both platforms: `contacts`, `location`, `notifications`, `camera` and so on. `defaultApp` is Android's request to make an app the default browser, SMS app and so on. `unknown` when loupe recognises the prompt but not the permission. |
 | `message` | The title as shown, in the device's language. |
-| `choices` | The buttons, in the order drawn. Their names don't depend on the language: `allow`, `deny`, `allowOnce`, `allowWhileUsing`, `allowAlways`, `allowLimited`, `continue` and a few more. A button loupe has no name for goes by its label. On iOS, `continue` on a contacts prompt leads to a second one, with `allowLimited` and `allow` and no `deny`. Answering `continue` waits up to 3 s for it and returns it as the next `prompt`. |
+| `choices` | The buttons, in the order drawn. Their names don't depend on the language: `allow`, `deny`, `allowOnce`, `allowWhileUsing`, `allowAlways`, `allowLimited`, `continue` and a few more. A button loupe has no name for goes by its label. On iOS, `continue` on a contacts prompt leads to a second one, with `allowLimited` and `allow` and no `deny`. Answering `continue` waits up to 3 s for it and returns it as the next `prompt`. For `defaultApp`, see [Default app requests](#default-app-requests). |
 | `answeredBy` | `agent`, `person` or `rule`. [Permission prompts](#permission-prompts) describes what to do next. |
 
 Android phones, emulators and iOS simulators report `prompt`. Loupe doesn't
@@ -816,6 +816,21 @@ or emulator. A physical phone refuses it with 409 `promptBlocked` and no
 screen after `continue` on iOS contacts is missing from the accessibility
 tree. Loupe finds it with hit tests and guards it like any other prompt.
 
+#### Default app requests
+
+Android's "Set Firefox as your default browser app?" dialog has the permission
+`defaultApp`. `deny` is its Cancel button and closes it. Granting takes two
+answers, because Android keeps the other button off until an app is picked:
+
+1. Answer with an app's name from `choices`, such as `Firefox`. The next
+   `prompt` offers `allow`, and a new `id`.
+2. Answer that prompt with `allow`.
+
+`choices` leaves out the app that is picked already. From the second request
+on, Android adds a "Don't ask again" box, which goes by its label. Answering
+with it ticks the box, and the next prompt offers `denyAlways` in place of
+`allow`.
+
 #### Permission prompt policy
 
 `GET /api/prompts/policy` returns the defaults and target overrides on this
@@ -857,13 +872,14 @@ Rules are `ask`, `agent`, `deny` or `allow`. A deny rule needs a `deny` button.
 Allow tries `allowOnce`, then `allowWhileUsing`, then `allow`. It never picks
 `allowAlways` or `continue`. If none of those three grants is offered, the
 mode decides. On iOS, an `allow` rule for contacts therefore answers the
-second contacts prompt, with all contacts, but not the first.
+second contacts prompt, with all contacts, but not the first. For the same
+reason, an `allow` rule for `defaultApp` applies only once an app is picked.
 
 Rules accept `bluetooth`, `calendar`, `callLog`, `camera`, `contacts`,
-`criticalAlerts`, `faceID`, `focusStatus`, `home`, `location`, `mediaLibrary`,
-`microphone`, `motion`, `nearbyDevices`, `nearbyInteraction`, `notifications`,
-`phone`, `photos`, `photosAdd`, `reminders`, `sensors`, `siri`, `sms`,
-`speechRecognition`, `storage` and `tracking`. Other iOS service names
+`criticalAlerts`, `defaultApp`, `faceID`, `focusStatus`, `home`, `location`,
+`mediaLibrary`, `microphone`, `motion`, `nearbyDevices`, `nearbyInteraction`,
+`notifications`, `phone`, `photos`, `photosAdd`, `reminders`, `sensors`, `siri`,
+`sms`, `speechRecognition`, `storage` and `tracking`. Other iOS service names
 follow the mode.
 
 `PUT /api/prompts/policy` changes one default. Add `?target=<id>` to change
