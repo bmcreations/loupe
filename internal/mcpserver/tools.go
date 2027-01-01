@@ -59,6 +59,8 @@ var toolRoutes = []toolRoute{
 	{"crashes", http.MethodGet, "/api/crashes"},
 	{"crash", http.MethodGet, "/api/crashes/"},
 	{"install", http.MethodPost, "/api/install"},
+	{"clear_app_data", http.MethodPost, "/api/app/clear"},
+	{"privacy", http.MethodPost, "/api/privacy"},
 	{"uninstall", http.MethodDelete, "/api/install"},
 	{"camera", http.MethodPost, "/api/camera"},
 	{"drop", http.MethodPost, "/api/drop"},

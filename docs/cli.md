@@ -50,6 +50,8 @@ claim before input, and requests. Routes, parameters and errors are in
 | `logcat`, `crashes` | `logcat`, `crashes` | target |
 | `crash` | `crash` | target id |
 | `install` | `install` | target path... |
+| `privacy` | `privacy` | target action service package |
+| `clear-data` | `clear_app_data` | target package, requires `--yes` |
 | `uninstall` | `uninstall` | target package |
 | `camera` | `camera` | target path |
 | `pull` | `pull` | target path dest |
@@ -329,6 +331,16 @@ the token has to be the master token, sent from this Mac: loupe refuses a
 paired session's token, any other host, and every caller while it runs
 with `-no-auth`. Managed extensions in
 [extensions.md](extensions.md) has what loupe does with one.
+
+## Test a clean launch
+
+`loupe privacy "$SIM" grant photos dev.example.app` allows Photos access
+until the claim ends. Use `revoke` for denial or `reset` to test the prompt.
+The simulator may terminate the app.
+
+`loupe clear-data "$TARGET" dev.example.app --yes` permanently erases the
+app’s data on a simulator or AVD. Both commands claim the target.
+See [App permissions and data](agent-api.md#app-permissions-and-data).
 
 ## Check an install
 

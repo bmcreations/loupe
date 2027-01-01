@@ -418,6 +418,8 @@ var routes = []route{
 	{"/api/events", []string{http.MethodGet}, (*Server).handleEvents, "GET only"},
 	{"/api/app", []string{http.MethodGet}, (*Server).handleApp, ""},
 	{"/api/apps", []string{http.MethodGet}, (*Server).handleApps, ""},
+	{"/api/app/clear", []string{http.MethodPost}, (*Server).handleAppClear, ""},
+	{"/api/privacy", []string{http.MethodPost}, (*Server).handlePrivacy, ""},
 	{"/api/app-file", []string{http.MethodGet, http.MethodPut}, (*Server).handleAppFile, ""},
 	{"/api/files", []string{http.MethodGet}, (*Server).handleFiles, ""},
 	{"/api/settings", []string{http.MethodGet, http.MethodPut}, (*Server).handleSettings, ""},

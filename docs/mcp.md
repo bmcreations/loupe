@@ -68,7 +68,7 @@ the array `/api/targets` wrote, so an apksim row's `profile` and `limitations`
 come through, and so does a `glos:` row's `limitations`; see [agent-api.md](agent-api.md#glos-targets-aglose-apksim)), `ui`, `screenshot` (returns an image, not JSON), `point`, `tap`,
 `long_press`, `swipe`, `scroll`, `type_text`, `key`, `button`, `launch`, `terminate`,
 `app_pid`, `open_url`, `answer_prompt`, `prompt_policy`, `sequence`,
-`logcat`, `crashes`, `crash`, `install`, `uninstall`, `camera`, `pull`, `list_files`, `drop`, `push`, `boot`, `boot_status`,
+`privacy`, `clear_app_data`, `logcat`, `crashes`, `crash`, `install`, `uninstall`, `camera`, `pull`, `list_files`, `drop`, `push`, `boot`, `boot_status`,
 `preview_start`, `preview`, `preview_status`,
 `shutdown`, `clipboard`, `settings`, `presets`, `add_media`, `camera_sources`,
 `record_start`, `record_stop`, `record_save`, `recordings`, `record_frames`, `record_delete`,
@@ -88,6 +88,12 @@ or failed wait returns a tool error. Check stderr for client timings and
 any server timings available. The client measures `zip`,
 `claim`, `request` (from upload to the last response byte) and `total`
 in milliseconds.
+
+`privacy` takes `target`, `package`, `service` and `action` on an iOS simulator.
+`clear_app_data` requires an explicit simulator or AVD `target`, `package`
+and `yes: true`. Both claim the target. Permission changes last for the
+claim. Clearing data is permanent.
+See [App permissions and data](agent-api.md#app-permissions-and-data).
 
 Only Android supports `downgrade` and the `uninstall` tool, which takes
 `package`. `boot` takes `wait` as `/api/devices/boot` does

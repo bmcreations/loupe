@@ -15,6 +15,7 @@ import (
 // tools that take none, take one only as a filter, or name an AVD that is not
 // running yet, which no default could guess.
 var noDefaultTarget = map[string]bool{
+	"clear_app_data":  true, // never infer the target of a destructive clear
 	"targets":         true,
 	"view":            true, // follows a session even before a target boots
 	"flags":           true,

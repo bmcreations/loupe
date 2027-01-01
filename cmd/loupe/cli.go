@@ -60,6 +60,8 @@ var cliCommands = []cliCommand{
 	{"crashes", "crashes", []string{"target"}},
 	{"crash", "crash", []string{"target", "id"}},
 	{"install", "install", []string{"target", "paths..."}},
+	{"privacy", "privacy", []string{"target", "action", "service", "package"}},
+	{"clear-data", "clear_app_data", []string{"target", "package"}},
 	{"uninstall", "uninstall", []string{"target", "package"}},
 	{"camera", "camera", []string{"target", "path"}},
 	{"pull", "pull", []string{"target", "path", "dest"}},

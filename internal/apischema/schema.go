@@ -106,6 +106,10 @@ var endpoints = []endpoint{
 	// ?list=1 answers one level of an Android folder as JSON; without it the
 	// route streams bytes or a tar (see routeExemptions).
 	{"GET /api/files ?list=1", dirResponse, httpapi.FilesListResponse{}},
+	{"POST /api/app/clear request", dirRequest, httpapi.AppClearRequest{}},
+	{"POST /api/app/clear", dirResponse, httpapi.AppClearResponse{}},
+	{"POST /api/privacy request", dirRequest, httpapi.PrivacyRequest{}},
+	{"POST /api/privacy", dirResponse, httpapi.PrivacyResponse{}},
 	{"GET /api/settings", dirResponse, httpapi.SettingsResponse{}},
 	{"PUT /api/settings request", dirRequest, httpapi.SettingsPutRequest{}},
 	{"PUT /api/settings 200", dirResponse, httpapi.SettingsResponse{}},

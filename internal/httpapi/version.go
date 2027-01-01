@@ -24,6 +24,7 @@ const APIMinProtocol = 1
 // answer, not this list's.
 var Capabilities = []string{
 	"apksim",
+	"app-clear",
 	"camfeed",
 	"claims",
 	"ext-pages",
@@ -32,6 +33,7 @@ var Capabilities = []string{
 	"launch-ready",
 	"managed-extensions",
 	"overlays",
+	"privacy",
 	"settings-restore",
 	"snapshots",
 }
