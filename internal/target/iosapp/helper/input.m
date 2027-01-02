@@ -29,6 +29,24 @@ static BOOL skipped(id e) {
     return [e isKindOfClass:UIView.class] && (((UIView *)e).hidden || ((UIView *)e).alpha < 0.01);
 }
 
+// traits names what e is, the most telling first. Loupe maps the words to roles,
+// so those a phone's tree also has are spelled as there: see phoneAXRoles in
+// internal/target/ios. UIKit has no public trait for a field to type in.
+static NSArray<NSString *> *traits(id e) {
+    struct { UIAccessibilityTraits trait; NSString *name; } all[] = {
+        {UIAccessibilityTraitSearchField, @"Search Field"}, {UIAccessibilityTraitToggleButton, @"Toggle Button"}, {UIAccessibilityTraitLink, @"Link"},
+        {UIAccessibilityTraitButton, @"Button"}, {UIAccessibilityTraitAdjustable, @"Adjustable"}, {UIAccessibilityTraitHeader, @"Header"},
+        {UIAccessibilityTraitKeyboardKey, @"Keyboard Key"}, {UIAccessibilityTraitTabBar, @"Tab Bar"}, {UIAccessibilityTraitImage, @"Image"},
+        {UIAccessibilityTraitStaticText, @"Static Text"},
+    };
+    NSMutableArray *names = [NSMutableArray new];
+    UIAccessibilityTraits t = [e accessibilityTraits];
+    for (size_t i = 0; i < sizeof all / sizeof *all; i++) if (t & all[i].trait) [names addObject:all[i].name];
+    if ([e isKindOfClass:UITextField.class]) [names addObject:@"Text Field"];
+    if ([e isKindOfClass:UITextView.class] && ((UITextView *)e).editable) [names addObject:@"Text Area"];
+    return names;
+}
+
 static void walk(id e, int depth, NSMutableArray *out) {
     if (depth > 80 || skipped(e)) return;
     if ([e isAccessibilityElement]) {
@@ -39,11 +57,10 @@ static void walk(id e, int depth, NSMutableArray *out) {
         NSString *value = [e accessibilityValue];
         if (!value.length && [e isKindOfClass:UITextField.class]) value = ((UITextField *)e).placeholder;
         [out addObject:@{
-            @"role": NSStringFromClass([e class]), @"text": [e accessibilityLabel] ?: @"", @"value": value ?: @"", @"id": identifier ?: @"",
+            @"traits": traits(e), @"text": [e accessibilityLabel] ?: @"", @"value": value ?: @"", @"id": identifier ?: @"",
             @"bounds": @[@(lround(CGRectGetMinX(f))), @(lround(CGRectGetMinY(f))), @(lround(CGRectGetMaxX(f))), @(lround(CGRectGetMaxY(f)))],
             @"tap": @[@(lround(tap.origin.x)), @(lround(tap.origin.y))],
-            @"button": @((t & UIAccessibilityTraitButton) != 0), @"enabled": @((t & UIAccessibilityTraitNotEnabled) == 0),
-            @"selected": @((t & UIAccessibilityTraitSelected) != 0),
+            @"enabled": @((t & UIAccessibilityTraitNotEnabled) == 0), @"selected": @((t & UIAccessibilityTraitSelected) != 0),
         }];
     }
     for (id child in children(e)) walk(child, depth + 1, out);
@@ -163,18 +180,25 @@ NSString *enterText(NSString *text) {
 }
 
 // A key event needs a real system event under it: UIKit reads one, and an app
-// aborts without it.
+// aborts without it. The system marks that event with whatever modifiers the
+// Mac's user holds at the time, and Command-Left is not Left, so each key gets
+// only the flags it always carries: function and keypad for an arrow.
 NSString *pressKey(NSString *name) {
     NSNumber *code = @{@"enter": @36, @"tab": @48, @"space": @49, @"delete": @51, @"escape": @53, @"left": @123, @"right": @124, @"down": @125, @"up": @126}[name];
     if (!code) return [@"unknown key " stringByAppendingString:name];
     void *graphics = dlopen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics", RTLD_NOW);
     CFTypeRef (*make)(CFTypeRef, uint16_t, bool) = dlsym(graphics, "CGEventCreateKeyboardEvent");
+    void (*setFlags)(CFTypeRef, uint64_t) = dlsym(graphics, "CGEventSetFlags");
     id target = nil;
     id app = SEND(id)((id)objc_getClass("NSApplication"), sel_registerName("sharedApplication"));
     for (id w in [app valueForKey:@"windows"]) if ([NSStringFromClass([w class]) containsString:@"UINSWindow"]) target = w;
-    if (!make || !target) return @"keys are not available on this macOS";
+    if (!make || !setFlags || !target) return @"keys are not available on this macOS";
     for (int down = 1; down >= 0; down--) {
         CFTypeRef raw = make(NULL, code.unsignedShortValue, down);
+#ifdef LOUPE_TEST_COMMAND_HELD // set by the typing gate alone: as if the user held Command
+        if (raw) setFlags(raw, 0x100000);
+#endif
+        if (raw) setFlags(raw, code.intValue >= 123 ? 0x800000 | 0x200000 : 0);
         id event = raw ? SEND(id, CFTypeRef)((id)objc_getClass("NSEvent"), sel_registerName("eventWithCGEvent:"), raw) : nil;
         if (event) SEND(void, id)(target, sel_registerName("sendEvent:"), event);
         if (raw) CFRelease(raw);

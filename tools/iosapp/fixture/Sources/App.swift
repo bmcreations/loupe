@@ -28,6 +28,8 @@ struct Root: View {
         case "anim": AnimScreen()
         case "colors": ColorScreen()
         case "probes": ProbeScreen()
+        case "named-board": ClipboardScreen()
+        case "edit": EditScreen().ignoresSafeArea()
         case "url": URLScreen()
         default: Text("unknown screen \(screen)")
         }

@@ -20,10 +20,10 @@ static NSInteger number(UIMenuElement *e, NSString *key) {
     void (^_closed)(void);
 }
 
-- (instancetype)initIn:(UIWindow *)window sender:(UIView *)sender closed:(void (^)(void))closed {
+- (instancetype)initIn:(UIWindow *)window sender:(UIView *)sender anchor:(CGRect)anchor closed:(void (^)(void))closed {
     if (!(self = [super initWithFrame:window.bounds])) return nil;
     _sender = sender;
-    _anchor = [sender convertRect:sender.bounds toView:window];
+    _anchor = [sender convertRect:anchor toView:window];
     _closed = [closed copy];
     self.accessibilityViewIsModal = YES;
     [self addTarget:self action:@selector(close) forControlEvents:UIControlEventTouchUpInside];
@@ -97,5 +97,24 @@ static NSInteger number(UIMenuElement *e, NSString *key) {
 
 void showMenu(id self, SEL _cmd, UIMenu *menu, UIView *view, CGPoint at, id context, void (^closed)(void)) {
     UIWindow *window = view.window ?: mainWindow();
-    [[[LoupeMenu alloc] initIn:window sender:view closed:closed] show:menu];
+    [[[LoupeMenu alloc] initIn:window sender:view anchor:view.bounds closed:closed] show:menu];
+}
+
+// showEditMenu asks the app for its menu as UIKit would, and shows it at the
+// rectangle the app names. It suggests no actions: UIKit's are Copy, Cut and
+// Paste, and choosing which to offer means asking the clipboard.
+void showEditMenu(UIEditMenuInteraction *interaction, UIEditMenuConfiguration *c) {
+    static __weak LoupeMenu *shown;
+    UIView *view = interaction.view;
+    id<UIEditMenuInteractionDelegate> app = interaction.delegate;
+    if (!view.window || ![app respondsToSelector:@selector(editMenuInteraction:menuForConfiguration:suggestedActions:)]) return;
+    UIMenu *menu = [app editMenuInteraction:interaction menuForConfiguration:c suggestedActions:@[]];
+    if (!menu.children.count) return;
+    CGRect at = CGRectNull;
+    if ([app respondsToSelector:@selector(editMenuInteraction:targetRectForConfiguration:)]) at = [app editMenuInteraction:interaction targetRectForConfiguration:c];
+    if (CGRectIsNull(at)) at = (CGRect){c.sourcePoint, CGSizeZero};
+    [shown close]; // an app may present again on every step of one long press
+    LoupeMenu *next = [[LoupeMenu alloc] initIn:view.window sender:view anchor:at closed:nil];
+    [next show:menu];
+    shown = next;
 }

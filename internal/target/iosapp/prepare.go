@@ -20,9 +20,8 @@ import (
 var (
 	errSimulatorBuild = errors.New("This is a simulator build. Add the device build (Debug-iphoneos).")
 	errEncrypted      = errors.New("This build is encrypted, as App Store downloads are. Headless iOS runs only builds you made from source.")
-	// dyld ignores DYLD_INSERT_LIBRARIES for such an app, so it would run with no
-	// helper and no sandbox. A launcher of Loupe's own that applied the sandbox
-	// and then became the app would not depend on dyld for that.
+	// dyld ignores DYLD_INSERT_LIBRARIES for such an app, so it would run in the
+	// launcher's sandbox but with no helper to check that, hide it or drive it.
 	errRestricted = errors.New("This app has a __RESTRICT section, which keeps Loupe's helper out, so Headless iOS cannot isolate it. Use a simulator.")
 )
 
@@ -48,7 +47,8 @@ var droppedFolders = []string{"PlugIns", "Extensions", "Watch", "AppClips"}
 // copy that runs, and would pick one to open the app's links and documents.
 var droppedKeys = []string{"CFBundleURLTypes", "CFBundleDocumentTypes", "NSUserActivityTypes"}
 
-const lsregister = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+// A variable for the tests.
+var lsregister = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
 
 // Prepared is an app's copy, ready to launch.
 type Prepared struct {
@@ -59,10 +59,94 @@ type Prepared struct {
 	Extensions int // app extensions left out
 }
 
-// Remove deletes the copy and the Mac's record of it.
+// Remove deletes the copy and the Mac's record of it. It fails while an app runs
+// from the copy.
 func (p Prepared) Remove() error {
-	_ = exec.Command(lsregister, "-u", p.App).Run() // fails when it never ran
-	return os.RemoveAll(p.App)
+	ctx, cancel := context.WithTimeout(context.Background(), startLimit)
+	defer cancel()
+	return locked(ctx, func(s *store) error {
+		if err := s.checkUnused(p.App); err != nil {
+			return err
+		}
+		unregister(p.App)
+		return os.RemoveAll(p.App)
+	})
+}
+
+// unregister deletes the Mac's record of a copy.
+func unregister(app string) {
+	_ = exec.Command(lsregister, "-u", app).Run() // fails when it never ran
+}
+
+// replaceCopy puts the complete copy at stage in place of the one at final,
+// unless an app runs from that, or is about to.
+func (s *store) replaceCopy(stage, final string) error {
+	if err := s.checkUnused(final); err != nil {
+		return err
+	}
+	if err := os.RemoveAll(final); err != nil {
+		return err
+	}
+	return os.Rename(stage, final)
+}
+
+// resolve checks that p is as Prepare left it and can be launched, without
+// writing anything, and returns it with real paths: the sandbox matches those,
+// not links to them.
+func (p Prepared) resolve(ctx context.Context) (Prepared, error) {
+	for _, path := range []*string{&p.App, &p.Executable} {
+		if !filepath.IsAbs(*path) {
+			return p, fmt.Errorf("%q is not the full path of an app or its program.", *path)
+		}
+		real, err := filepath.EvalSymlinks(*path)
+		if err != nil {
+			return p, err
+		}
+		*path = real
+	}
+	// What Prepare asks of a build too.
+	plist := filepath.Join(p.App, "Info.plist")
+	if info, err := os.Lstat(plist); err != nil || !info.Mode().IsRegular() {
+		return p, fmt.Errorf("%s is not an app.", p.App)
+	}
+	if info, err := os.Lstat(p.Executable); err != nil || !info.Mode().IsRegular() || info.Mode()&0o111 == 0 {
+		return p, fmt.Errorf("%s is not a program.", p.Executable)
+	}
+	if !holds(p.App, p.Executable) {
+		return p, fmt.Errorf("The program %s is not in the app.", p.Executable)
+	}
+	info, _, err := inspect(p.Executable) // empty for a file that is not Mach-O
+	switch {
+	case err != nil:
+		return p, err
+	case info.kind != macho.TypeExec || info.cpu != macho.CpuArm64 || info.platform != platformCatalyst:
+		return p, fmt.Errorf("%s is not a program made for this Mac. Add the app again.", p.Executable)
+	case info.encrypted:
+		return p, errEncrypted
+	case info.restricted:
+		return p, errRestricted
+	}
+	for key, want := range map[string]string{"CFBundleExecutable": strings.TrimPrefix(p.Executable, p.App+"/"), "CFBundleIdentifier": p.BundleID} {
+		got, err := plistValue(ctx, plist, key)
+		if ctx.Err() != nil {
+			return p, ctx.Err()
+		}
+		if err != nil || got != want {
+			return p, fmt.Errorf("The app's Info.plist has %s %q, not %q. Add the app again.", key, got, want)
+		}
+	}
+	// Covers the program and the Info.plist. The other files can be large, and
+	// this runs at each launch.
+	if err := exec.CommandContext(ctx, "codesign", "--verify", "--ignore-resources", p.App).Run(); err != nil {
+		return p, cmp.Or(ctx.Err(), fmt.Errorf("%s is damaged. Add the app again.", p.App))
+	}
+	return p, nil
+}
+
+// plistValue reads a text from the top level of a plist.
+func plistValue(ctx context.Context, plist, key string) (string, error) {
+	b, err := exec.CommandContext(ctx, "plutil", "-extract", key, "raw", plist).Output()
+	return strings.TrimSpace(string(b)), err
 }
 
 // version is a Mach-O version: 16 bits, 8 bits, 8 bits.
@@ -85,6 +169,8 @@ func parseVersion(s string) version {
 }
 
 type binaryInfo struct {
+	kind       macho.Type
+	cpu        macho.Cpu
 	platform   uint32
 	min, sdk   version
 	encrypted  bool
@@ -125,6 +211,7 @@ func inspect(path string) (info binaryInfo, ok bool, err error) {
 }
 
 func inspectSlice(f *macho.File) (info binaryInfo) {
+	info.kind, info.cpu = f.Type, f.Cpu
 	for _, s := range f.Sections {
 		info.restricted = info.restricted || s.Seg == "__RESTRICT" && s.Name == "__restrict"
 	}
@@ -307,11 +394,9 @@ func Prepare(ctx context.Context, src, dir string) (Prepared, error) {
 
 	plist := filepath.Join(p.App, "Info.plist")
 	for key, to := range map[string]*string{"CFBundleExecutable": &p.Executable, "CFBundleIdentifier": &p.BundleID} {
-		b, err := exec.CommandContext(ctx, "plutil", "-extract", key, "raw", plist).Output()
-		if err != nil {
+		if *to, err = plistValue(ctx, plist, key); err != nil {
 			return p, fmt.Errorf("the app's Info.plist has no %s", key)
 		}
-		*to = strings.TrimSpace(string(b))
 	}
 	program := p.Executable
 	p.Executable = filepath.Join(p.App, program)
@@ -343,10 +428,8 @@ func Prepare(ctx context.Context, src, dir string) (Prepared, error) {
 			return p, err
 		}
 	}
-	if err := os.RemoveAll(final); err != nil {
-		return p, err
-	}
-	if err := os.Rename(p.App, final); err != nil {
+	err = locked(ctx, func(s *store) error { return s.replaceCopy(p.App, final) })
+	if err != nil {
 		return p, err
 	}
 	p.App, p.Executable = final, filepath.Join(final, program)

@@ -2,6 +2,9 @@
 // behaviour, so each checks that what it replaces exists and is skipped, by
 // name, when it does not: the app still runs, and info says what is missing.
 #import "iosapp.h"
+#import "isolate.h"
+#import <fcntl.h>
+#import <sys/stat.h>
 
 static NSMutableArray<NSString *> *skipped;
 static BOOL dark;
@@ -9,7 +12,9 @@ static BOOL dark;
 NSArray<NSString *> *skippedHooks(void) { return skipped; }
 
 // replace swaps a method of cls and returns the original, or NULL when the
-// hook is skipped. LOUPE_IOSAPP_SKIP names hooks to skip, for the tests.
+// hook is skipped. Both variables are for the tests. LOUPE_IOSAPP_SKIP names
+// hooks to skip. LOUPE_IOSAPP_STRICT ends the app, before it has a window, when a
+// hook that keeps it off the Mac's screen is missing.
 static IMP replace(NSString *name, const char *cls, const char *sel, const char *types, IMP imp) {
     static NSArray *off;
     off = off ?: [@(getenv("LOUPE_IOSAPP_SKIP") ?: "") componentsSeparatedByString:@","];
@@ -23,10 +28,13 @@ static IMP replace(NSString *name, const char *cls, const char *sel, const char 
         else method_getArgumentType(m, i - 1, type, sizeof type);
         if (i != 1 && i != 2) strlcat(actual, type, sizeof actual);
     }
-    if (!m || strcmp(actual, types) || [off containsObject:name]) {
-        [skipped addObject:name];
-        return NULL;
-    }
+    BOOL missing = !m || strcmp(actual, types), skip = [off containsObject:name];
+    BOOL hides = [@[@"windowAlpha", @"windowOrder", @"sheets", @"menus", @"editMenus"] containsObject:name];
+    if (missing && hides && getenv("LOUPE_IOSAPP_STRICT")) fail(name.UTF8String);
+    if (missing || skip) [skipped addObject:name];
+    // A test that skips one that hides the app gets the report alone, as its
+    // windows or menus would show on the Mac.
+    if (missing || (skip && !hides)) return NULL;
     return method_setImplementation(m, imp);
 }
 
@@ -127,6 +135,39 @@ static void phoneColors(void) {
     designColor = (void *)replace(@"swiftUIColors", "+CUIDesignLibrary", "colorWithTraits:error:", "@{CUIDesignColorTraits=qqqqqqq}^@", (IMP)phoneDesignColor);
 }
 
+static BOOL menusHooked;
+static void (*presentEditMenu)(id, SEL, UIEditMenuConfiguration *);
+static BOOL flag(id o, const char *name) { return [o respondsToSelector:sel_registerName(name)] && SEND(BOOL)(o, sel_registerName(name)); }
+// On the Mac, UIKit only logs when an app presents an edit menu of its own.
+// The menus of UIKit's own text views do go on, to the "menus" hook, and
+// without that hook they would become a Mac popup.
+static void editMenu(UIEditMenuInteraction *self, SEL _cmd, UIEditMenuConfiguration *c) {
+    if (!flag(self, "_isTextEditMenuInteraction") && !flag(self, "_includeMenuControllerItems")) showEditMenu(self, c);
+    else if (menusHooked) presentEditMenu(self, _cmd, c);
+}
+
+static const char *dataFolder;
+// An app group's folder, kept with the app's own data: the system names the one
+// in the user's home, which the sandbox closes. The app may pass any name, and
+// may have put a link anywhere on the way.
+static NSURL *groupFolder(id self, SEL _cmd, NSString *group) {
+    NSCharacterSet *others = [NSCharacterSet characterSetWithCharactersInString:@"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.-_"].invertedSet;
+    if (!dataFolder || ![group hasPrefix:@"group."] || group.length < 7 || group.length > NAME_MAX || [group rangeOfCharacterFromSet:others].location != NSNotFound) return nil;
+    NSArray<NSString *> *names = @[@"Library", @"Group Containers", group];
+    int dir = open(dataFolder, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    for (NSString *name in names) {
+        mkdirat(dir, name.UTF8String, 0700);
+        int next = openat(dir, name.UTF8String, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        close(dir);
+        if ((dir = next) < 0) return nil;
+    }
+    // iOS makes these two as well.
+    mkdirat(dir, "Library", 0700);
+    mkdirat(dir, "Library/Caches", 0700);
+    close(dir);
+    return [NSURL fileURLWithPath:[@(dataFolder) stringByAppendingPathComponent:[names componentsJoinedByString:@"/"]] isDirectory:YES];
+}
+
 static void hideApp(void) {
     id app = SEND(id)((id)objc_getClass("NSApplication"), sel_registerName("sharedApplication"));
     if ([app respondsToSelector:sel_registerName("setActivationPolicy:")]) SEND(BOOL, long)(app, sel_registerName("setActivationPolicy:"), 2);
@@ -140,7 +181,13 @@ void installHooks(void) {
     replace(@"sheets", "UIPresentationController", "_canPresentInSeparateScene", "B", (IMP)no);
     // An iPad app's window is drawn at 77 %, which rounds to a size of 403x875.
     replace(@"layoutScale", "+UINSSceneViewController", "defaultUIScaleFactorForIdiom", "d", (IMP)one);
-    replace(@"menus", "_UIMenuBarController", "buildAndShowContextMenu:inView:locationInOwningView:context:didCloseBlock:", "v@@{CGPoint=dd}@@?", (IMP)showMenu);
+    menusHooked = NULL != replace(@"menus", "_UIMenuBarController", "buildAndShowContextMenu:inView:locationInOwningView:context:didCloseBlock:", "v@@{CGPoint=dd}@@?", (IMP)showMenu);
+    presentEditMenu = (void *)replace(@"editMenus", "UIEditMenuInteraction", "presentEditMenuWithConfiguration:", "v@", (IMP)editMenu);
+    // Copied: the app may change its environment.
+    const char *data = getenv("LOUPE_IOSAPP_DATA");
+    dataFolder = data ? strdup(data) : NULL;
+    // Without it the app would be given the folder in the user's home.
+    if (!replace(@"appGroup", "NSFileManager", "containerURLForSecurityApplicationGroupIdentifier:", "@@", (IMP)groupFolder)) fail("app group");
     replace(@"safeArea", "UIWindowScene", "_safeAreaInsetsForInterfaceOrientation:statusBarHidden:statusBarAxis:", "{UIEdgeInsets=dddd}qBq", (IMP)phoneInsets);
     phoneColors();
     // Without these the app draws at the Mac display's scale.

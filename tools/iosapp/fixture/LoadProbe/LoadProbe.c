@@ -1,9 +1,10 @@
 #include "LoadProbe.h"
 #include <TargetConditionals.h>
 #include <arpa/inet.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <pwd.h>
+#include <mach/mach.h>
 #include <signal.h>
 #include <spawn.h>
 #include <stdio.h>
@@ -19,13 +20,11 @@ static char result[64] = "not run";
 
 const char *LoadProbeResult(void) { return result; }
 
-// Headless, the user record names the app's own folder, so the gates pass the
-// real one in.
+// The folder the gates pass in to stand for the user's home. Without one there is
+// nothing to probe: the fixture never looks for the real one.
 const char *ProbeRealHome(void) {
     const char *home = getenv("FIXTURE_REAL_HOME");
-    if (home) return home;
-    struct passwd *p = getpwuid(getuid());
-    return p ? p->pw_dir : "/nonexistent";
+    return home ? home : "/nonexistent";
 }
 
 int ProbeTCP(const char *ipv4, int port) {
@@ -58,6 +57,14 @@ int ProbeUnixSocket(const char *path) {
     return err;
 }
 
+// Foundation reports a refused folder as a missing one; the system does not.
+int ProbeList(const char *path) {
+    DIR *dir = opendir(path);
+    if (!dir) return errno;
+    closedir(dir);
+    return 0;
+}
+
 int ProbeWrite(const char *path) {
     int fd = open(path, O_CREAT | O_EXCL | O_WRONLY, 0600);
     if (fd < 0) return errno;
@@ -76,8 +83,18 @@ int ProbeExec(const char *path) {
 // Signal 0 only asks whether a signal would be allowed.
 int ProbeSignal(int pid) { return kill(pid, 0) ? errno : 0; }
 
-// A simulator app can reach the real home folder too, so the load-time probes
-// run only in a device build.
+// iOS has these, but no header for them.
+extern mach_port_t bootstrap_port;
+extern kern_return_t bootstrap_look_up(mach_port_t from, const char *name, mach_port_t *out);
+int ProbeService(const char *name) {
+    mach_port_t port = MACH_PORT_NULL;
+    kern_return_t err = bootstrap_look_up(bootstrap_port, name, &port);
+    if (!err) mach_port_deallocate(mach_task_self(), port);
+    return err;
+}
+
+// A simulator app can reach the network, so the load-time probes run only in a
+// device build.
 __attribute__((constructor)) static void probe(void) {
 #if !TARGET_OS_SIMULATOR
     char path[1024];

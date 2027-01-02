@@ -11,11 +11,11 @@ static const CGFloat kWidth = 402, kHeight = 874, kSafeTop = 62, kSafeBottom = 3
 // Device pixels per point: every coordinate in the API is in device pixels.
 static const CGFloat kScale = 3;
 
-// isolate.c. Ends the process if any rule does not hold.
+// isolate.c. Ends the process if the sandbox does not hold.
 #ifdef __cplusplus
 extern "C" {
 #endif
-void isolate(const char *app, const char *data, const char *sock);
+void isolate(void);
 #ifdef __cplusplus
 }
 #endif
@@ -29,6 +29,7 @@ NSArray<UIWindow *> *appWindows(void); // back to front
 
 // menu.m
 void showMenu(id self, SEL _cmd, UIMenu *menu, UIView *view, CGPoint at, id context, void (^closed)(void));
+void showEditMenu(UIEditMenuInteraction *interaction, UIEditMenuConfiguration *c);
 
 // input.m, all on the main thread. Points, not pixels.
 void tapAt(CGPoint p, void (^done)(void));

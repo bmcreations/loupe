@@ -34,7 +34,12 @@ struct URLScreen: View {
 
 enum Probes {
     static let service = "dev.bmcreations.loupe.headlessfixture.probe"
+    // The one keychain item a probe may name, the fixture's own. A query without
+    // both the service and the account could reach the user's items.
+    static let item: [CFString: Any] = [kSecClass: kSecClassGenericPassword, kSecAttrService: service, kSecAttrAccount: "probe"]
     static let home = String(cString: ProbeRealHome())
+    // A folder in the Mac's own /tmp, made by the gate.
+    static let tmp = ProcessInfo.processInfo.environment["FIXTURE_TMP"] ?? "/nonexistent"
 
     static let group = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: "group.dev.bmcreations.loupe.headlessfixture")
 
@@ -44,18 +49,19 @@ enum Probes {
         ("dns", dns),
         ("dnssocket", { errnoText(ProbeUnixSocket("/var/run/mDNSResponder")) }),
         ("background", background),
-        ("keychainAdd", { keychain(SecItemAdd([kSecClass: kSecClassGenericPassword, kSecAttrService: service, kSecAttrAccount: "probe",
-                                               kSecValueData: Data("x".utf8)] as CFDictionary, nil)) }),
-        ("keychainRead", { keychain(SecItemCopyMatching([kSecClass: kSecClassGenericPassword, kSecAttrService: service] as CFDictionary, nil)) }),
-        ("keychainAny", { keychain(SecItemCopyMatching([kSecClass: kSecClassGenericPassword, kSecReturnAttributes: true] as CFDictionary, nil)) }),
-        ("readHome", { attempt { try FileManager.default.contentsOfDirectory(atPath: home).count } }),
+        ("keychainAdd", { keychain(SecItemAdd(item.merging([kSecValueData: Data("x".utf8)]) { $1 } as CFDictionary, nil)) }),
+        ("keychainRead", { keychain(SecItemCopyMatching(item as CFDictionary, nil)) }),
+        ("keychainDelete", { keychain(SecItemDelete(item as CFDictionary)) }), // the item too, if it was ever made
+        ("readHome", { errnoText(ProbeList(home)) }),
         ("readFile", { attempt { try Data(contentsOf: URL(fileURLWithPath: home + "/.zshrc")).count } }),
-        ("readPreferences", { attempt { try FileManager.default.contentsOfDirectory(atPath: home + "/Library/Preferences").count } }),
+        ("readPreferences", { errnoText(ProbeList(home + "/Library/Preferences")) }),
         ("writeHome", { errnoText(ProbeWrite(home + "/.loupe-fixture-probe")) }),
-        ("writeTmp", { errnoText(ProbeWrite("/tmp/loupe-fixture-probe")) }),
+        ("writeTmp", { errnoText(ProbeWrite(tmp + "/.loupe-fixture-probe")) }),
         ("ownFiles", ownFiles),
         ("group", { group?.path ?? "nil" }),
-        ("writeGroup", { attempt { try FileManager.default.createDirectory(at: group!, withIntermediateDirectories: true); return 0 } }),
+        ("writeGroup", writeGroup),
+        ("badGroups", badGroups),
+        ("linkedGroup", { FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: "group.link")?.path ?? "nil" }),
         ("exec", { errnoText(ProbeExec("/usr/bin/true")) }),
         ("signal", { errnoText(ProbeSignal(getppid())) }),
         ("homeFolder", { NSHomeDirectory() }),
@@ -110,6 +116,23 @@ enum Probes {
             try Data("tmp".utf8).write(to: URL(fileURLWithPath: NSTemporaryDirectory() + "own.txt"))
             return try String(contentsOf: file) == "own" ? "ok" : "wrong content"
         } catch { return "failed \(error)" }
+    }
+
+    static func writeGroup() -> String {
+        guard let file = group?.appendingPathComponent("own.txt") else { return "no folder" }
+        let result = attempt {
+            try FileManager.default.createDirectory(at: group!, withIntermediateDirectories: true)
+            try Data("own".utf8).write(to: file, options: .atomic)
+            return try Data(contentsOf: file).count
+        }
+        return result == "OPEN 3" ? "ok" : result
+    }
+
+    // Names that are no group, or would lead out of the groups' folder.
+    static func badGroups() -> String {
+        let names = ["", ".", "..", "group.", "other.name", "/tmp", "../group.a", "group./../../../../a", "group.a/b", "group.a\0b", "group." + String(repeating: "a", count: 300)]
+        let taken = names.filter { FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: $0) != nil }
+        return taken.isEmpty ? "none" : "\(taken)"
     }
 
     static func attempt(_ body: () throws -> Int) -> String {

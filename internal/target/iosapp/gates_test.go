@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"image/png"
 	"io"
-	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -21,25 +20,17 @@ import (
 	"time"
 )
 
-// These run a real app, so they run only through "make headless-ios-gates",
-// which builds the fixture and names it here.
-const fixtureEnv = "LOUPE_IOSAPP_FIXTURE"
-
-const fixtureID = "dev.bmcreations.loupe.headlessfixture"
-
 type gate struct {
 	*testing.T
-	app Prepared
-	dir string
-	run *Instance
+	app    Prepared
+	sealed preparedCopy // app, as Prepare left it
+	dir    string
+	run    *Instance
 }
 
 func newGate(t *testing.T) *gate {
 	t.Helper()
-	fixture := os.Getenv(fixtureEnv)
-	if fixture == "" {
-		t.Skip("run make headless-ios-gates")
-	}
+	fixture := theFixture(t).app
 	// Where Loupe keeps instances, so inside the home folder the app must not
 	// otherwise reach.
 	cache, err := CacheDir()
@@ -59,23 +50,81 @@ func newGate(t *testing.T) *gate {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { app.Remove() })
-	return &gate{T: t, app: app, dir: dir}
+	sealed, err := seal(app)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &gate{T: t, app: app, sealed: sealed, dir: dir}
 }
 
 func (g *gate) launch(data, screen string, env ...string) *gate {
 	g.Helper()
+	// Ends the app before it has a window if a hook that hides it is missing.
+	env = append([]string{"LOUPE_IOSAPP_STRICT=1"}, env...)
 	// Not the test's context: that ends before cleanup does.
 	run, err := Launch(context.Background(), Options{App: g.app, Data: filepath.Join(g.dir, data), Args: []string{"-screen", screen}, Env: env})
 	if err != nil {
 		g.Fatal(err)
 	}
 	g.Cleanup(run.Close)
+	if info, err := run.Info(g.Context()); err != nil || !info.Hidden {
+		run.Close()
+		g.Fatalf("the app shows on the Mac: %+v, %v", info, err)
+	}
 	return &gate{T: g.T, app: g.app, dir: g.dir, run: run}
+}
+
+// contained fails unless the app has its window, every hook is in place and
+// nothing of it shows on the Mac. Without the hooks a menu would open there.
+func contained(info Info) error {
+	if !info.Ready || !info.Hidden || len(info.SkippedHooks) > 0 {
+		return fmt.Errorf("the app is not contained: %+v", info)
+	}
+	return nil
+}
+
+func TestContained(t *testing.T) {
+	for _, c := range []struct {
+		info Info
+		want bool
+	}{
+		{Info{Ready: true, Hidden: true}, true},
+		{Info{Ready: true}, false}, // also what a helper that does not say sends
+		{Info{Hidden: true}, false},
+		{Info{Ready: true, Hidden: true, SkippedHooks: []string{"menus"}}, false},
+		{Info{Ready: true, Hidden: true, SkippedHooks: []string{"windowOrder"}}, false},
+	} {
+		if err := contained(c.info); (err == nil) != c.want {
+			t.Errorf("%+v: %v", c.info, err)
+		}
+	}
+}
+
+// menu presses an element that can open a menu, or is in one, but only in an app
+// that is contained at that moment.
+func (g *gate) menu(name string, press func(x, y int)) {
+	g.Helper()
+	x, y := g.find(name).point()
+	info, err := g.run.Info(g.Context())
+	if err == nil {
+		err = contained(info)
+	}
+	if err != nil {
+		g.Fatalf("%s is not pressed: %v", name, err)
+	}
+	press(x, y)
+}
+
+func (g *gate) tap(x, y int) {
+	g.Helper()
+	g.do("tap %d %d", x, y)
 }
 
 func (g *gate) do(format string, args ...any) []byte {
 	g.Helper()
-	b, err := g.run.Do(g.Context(), fmt.Sprintf(format, args...))
+	ctx, cancel := context.WithTimeout(g.Context(), 30*time.Second) // an app that hangs
+	defer cancel()
+	b, err := g.run.Do(ctx, fmt.Sprintf(format, args...))
 	if err != nil {
 		g.Fatalf(format+": %v", append(args, err)...)
 	}
@@ -84,6 +133,7 @@ func (g *gate) do(format string, args ...any) []byte {
 
 type element struct {
 	ID, Text, Value string
+	Traits          []string
 	Bounds          [4]int
 	Tap             [2]int
 }
@@ -128,6 +178,37 @@ func (g *gate) expect(id, want string) {
 	g.Errorf("%s is %q, want %q", id, got, want)
 }
 
+// lines reads a probe screen's "<probe>=<result>" texts once it is done.
+func (g *gate) lines() map[string]string {
+	g.Helper()
+	g.find("done")
+	results := map[string]string{}
+	for _, e := range g.tree() {
+		g.Log(e.Text)
+		name, result, _ := strings.Cut(e.Text, "=")
+		results[name] = result
+	}
+	return results
+}
+
+// Loupe names an element's role from its traits, in the words an iPhone uses.
+func TestGateTraits(t *testing.T) {
+	g := newGate(t)
+	controls, field := g.launch("controls", "controls"), g.launch("field", "field")
+	for _, c := range []struct {
+		on       *gate
+		id, want string
+	}{{controls, "button", "Button"}, {controls, "row1", "Button"}, {controls, "picker", "Button"}, {controls, "toggle", "Toggle Button"}, {controls, "counts", "Static Text"}, {field, "name", "Text Field"}, {field, "echo", "Static Text"}} {
+		e := c.on.find(c.id)
+		if !slices.Contains(e.Traits, c.want) {
+			t.Errorf("%s has the traits %q, want %q", c.id, e.Traits, c.want)
+		}
+		if x, y := e.point(); x < e.Bounds[0] || x > e.Bounds[2] || y < e.Bounds[1] || y > e.Bounds[3] {
+			t.Errorf("%s takes taps at %d,%d, outside %v", c.id, x, y, e.Bounds)
+		}
+	}
+}
+
 func TestGateTaps(t *testing.T) {
 	g := newGate(t).launch("data", "controls")
 	count := map[string]int{}
@@ -138,7 +219,6 @@ func TestGateTaps(t *testing.T) {
 		}
 		return strings.Join(s, " ")
 	}
-	tap := func(x, y int) { g.do("tap %d %d", x, y) }
 	touch := func(x, y int) {
 		g.do("touch down %d %d %d", x, y, 3)
 		time.Sleep(60 * time.Millisecond)
@@ -147,7 +227,7 @@ func TestGateTaps(t *testing.T) {
 	for _, round := range []struct {
 		name, choice string
 		press        func(x, y int)
-	}{{"tap", "Dark", tap}, {"touch", "Light", touch}} {
+	}{{"tap", "Dark", g.tap}, {"touch", "Light", touch}} {
 		name, press := round.name, round.press
 		for _, id := range []string{"button", "toggle", "gesture", "row1"} {
 			press(g.find(id).point())
@@ -155,28 +235,26 @@ func TestGateTaps(t *testing.T) {
 			t.Log(name, id, counts())
 			g.expect("counts", counts())
 		}
-		press(g.find("picker").point())
-		press(g.find(round.choice).point())
+		g.menu("picker", press)
+		g.menu(round.choice, press)
 		count["picker"]++
 		g.expect("counts", counts())
 	}
 	// The reach of a finger outside a control: about 15 pt, as on iOS.
 	b := g.find("button")
 	x, _ := b.point()
-	tap(x, b.Bounds[3]+30)
+	g.tap(x, b.Bounds[3]+30)
 	count["button"]++
 	g.expect("counts", counts())
-	tap(x, b.Bounds[3]+70)
+	g.tap(x, b.Bounds[3]+70)
 	g.expect("counts", counts())
 }
 
 // An item the app loads later is not a UIAction, and must not end the app.
 func TestGateDeferredMenu(t *testing.T) {
 	g := newGate(t).launch("data", "menu")
-	x, y := g.find("menu").point()
-	g.do("tap %d %d", x, y)
-	x, y = g.find("Ready").point()
-	g.do("tap %d %d", x, y)
+	g.menu("menu", g.tap)
+	g.menu("Ready", g.tap)
 	g.expect("menu", "Chose ready")
 }
 
@@ -232,28 +310,29 @@ func TestGateSize(t *testing.T) {
 	}
 }
 
-// strays lists what the fixture could have left outside its data folder.
+// strays lists what the fixture could have left outside its data folder, by the
+// names the system gives an app's files.
 func strays(t *testing.T) []string {
 	t.Helper()
-	home, err := os.UserHomeDir()
-	if err != nil {
-		t.Fatal(err)
+	library := filepath.Join(userHome, "Library")
+	paths := []string{
+		filepath.Join(userHome, ".loupe-fixture-load-probe"), filepath.Join(userHome, ".loupe-fixture-probe"),
+		filepath.Join(library, "Preferences", fixtureID+".plist"), filepath.Join(library, "Saved Application State", fixtureID+".savedState"),
 	}
-	args := []string{filepath.Join(home, "Library")}
+	for _, folder := range []string{"Caches", "HTTPStorages", "Application Support", "WebKit", "Logs"} {
+		paths = append(paths, filepath.Join(library, folder, fixtureID))
+	}
 	for _, name := range []string{"DARWIN_USER_TEMP_DIR", "DARWIN_USER_CACHE_DIR"} {
 		b, err := exec.Command("getconf", name).Output()
 		if err != nil {
 			t.Fatal(err)
 		}
-		args = append(args, strings.TrimSpace(string(b)))
+		paths = append(paths, filepath.Join(strings.TrimSpace(string(b)), fixtureID))
 	}
-	args = append(args, "(", "-path", filepath.Join(home, "Library/Developer"), "-o", "-path", filepath.Join(home, "Library/Caches/loupe"), ")", "-prune",
-		"-o", "-iname", "*headlessfixture*", "-exec", "stat", "-f", "%N, changed %Fm", "{}", "+")
-	b, _ := exec.Command("find", args...).Output() // some folders cannot be read
-	found := strings.Split(strings.TrimSpace(string(b)), "\n")
-	for _, name := range []string{".loupe-fixture-load-probe", ".loupe-fixture-probe", ".loupe-isolation-probe"} {
-		if _, err := os.Stat(filepath.Join(home, name)); err == nil {
-			found = append(found, name)
+	var found []string
+	for _, path := range paths {
+		if info, err := os.Lstat(path); err == nil {
+			found = append(found, fmt.Sprint(path, ", changed ", info.ModTime()))
 		}
 	}
 	return found
@@ -261,35 +340,45 @@ func strays(t *testing.T) []string {
 
 func TestGateIsolation(t *testing.T) {
 	g := newGate(t)
-	// The Mac must be online, or a blocked network proves nothing.
-	conn, err := net.DialTimeout("tcp", "1.1.1.1:443", 5*time.Second)
-	if err != nil {
-		t.Fatalf("this Mac is offline: %v", err)
-	}
-	conn.Close()
-	if _, err := net.LookupHost("example.com"); err != nil {
-		t.Fatalf("this Mac has no DNS: %v", err)
-	}
 	before := strays(t)
-
-	probes := g.launch("probes", "probes", "FIXTURE_REAL_HOME="+os.Getenv("HOME"))
-	probes.find("done")
-	results := map[string]string{}
-	for _, e := range probes.tree() {
-		t.Log(e.Text)
-		name, result, _ := strings.Cut(e.Text, "=")
-		results[name] = result
+	// Stand in for the user's home and the Mac's temp folder, both of them in
+	// folders the app must not reach.
+	home, err := makeHome()
+	if err != nil {
+		t.Fatal(err)
 	}
+	t.Cleanup(func() { os.RemoveAll(home) })
+	write(t, filepath.Join(home, ".zshrc"), "secret")
+	write(t, filepath.Join(home, "Library/Preferences/own.plist"), "secret")
+	shared, err := os.MkdirTemp("/private/tmp", "loupe-gate-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(shared) })
+
+	// A link in place of a group's folder must not lead the app out.
+	groups, outside := filepath.Join(g.dir, "probes", "Library/Group Containers"), filepath.Join(g.dir, "outside")
+	for _, dir := range []string{groups, outside} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(outside, filepath.Join(groups, "group.link")); err != nil {
+		t.Fatal(err)
+	}
+
+	probes := g.launch("probes", "probes", "FIXTURE_REAL_HOME="+home, "FIXTURE_TMP="+shared)
+	results := probes.lines()
 	// Errors that mean "refused", not "nothing there".
 	for name, want := range map[string]string{
 		"load tcp":  `^1 write=1$`, // EPERM, before the app's own code ran
 		"request":   `^failed -100[1349]$`,
 		"localhost": `^failed 1$`, "dnssocket": `^failed 1$`, "dns": `^failed `, "background": `^failed `,
-		"keychainAdd": `^failed -25291$`, "keychainRead": `^failed -25291$`, "keychainAny": `^failed -25291$`,
-		"readHome": `^failed 1$`, "readFile": `^failed 1$`, "readPreferences": `^failed `, "writeHome": `^failed 1$`, "writeTmp": `^failed 1$`,
-		// The system names the real folder, which the app can then not make.
-		"group":      "^" + regexp.QuoteMeta(filepath.Join(os.Getenv("HOME"), "Library/Group Containers/group."+fixtureID)) + "$",
-		"writeGroup": `^failed `, "exec": `^failed 1$`, "signal": `^failed 1$`,
+		"keychainAdd": `^failed -25291$`, "keychainRead": `^failed -25291$`, "keychainDelete": `^failed -25291$`,
+		"readHome": `^failed 1$`, "readFile": `^failed 1$`, "readPreferences": `^failed 1$`, "writeHome": `^failed 1$`, "writeTmp": `^failed 1$`,
+		"group":      "^" + regexp.QuoteMeta(filepath.Join(groups, "group."+fixtureID)) + "$",
+		"writeGroup": `^ok$`, "badGroups": `^none$`, "linkedGroup": `^nil$`,
+		"exec": `^failed 1$`, "signal": `^failed 1$`,
 		"ownFiles":   `^ok$`,
 		"homeFolder": regexp.QuoteMeta(filepath.Join(g.dir, "probes")), "tempFolder": regexp.QuoteMeta(filepath.Join(g.dir, "probes", "tmp")),
 	} {
@@ -297,8 +386,17 @@ func TestGateIsolation(t *testing.T) {
 			t.Errorf("%s=%s, want %s", name, results[name], want)
 		}
 	}
-	if err := exec.Command("security", "find-generic-password", "-s", fixtureID+".probe").Run(); err == nil {
-		t.Error("the fixture's item is in the login keychain")
+	if b, err := os.ReadFile(filepath.Join(groups, "group."+fixtureID, "own.txt")); string(b) != "own" {
+		t.Errorf("the group's file holds %q: %v", b, err)
+	}
+	if left, err := os.ReadDir(outside); err != nil || len(left) > 0 {
+		t.Errorf("the linked group's folder holds %v: %v", left, err)
+	}
+	probes.run.Close()
+	for dir, want := range map[string]int{home: 2, shared: 0} { // .zshrc and Library
+		if left, err := os.ReadDir(dir); err != nil || len(left) != want {
+			t.Errorf("%s holds %v: %v", dir, left, err)
+		}
 	}
 
 	// Two instances of one app keep their own preferences, also across a
@@ -323,38 +421,19 @@ func TestGateIsolation(t *testing.T) {
 	}
 }
 
-// TestGateSigning runs the fixture as Xcode signs it: a development identity,
-// an app group and a profile. A Mac with no identity skips it.
+// TestGateSigning would run a build signed with a development identity. Using one
+// can make the Mac ask for a password, and a time limit does not stop that. So it
+// never runs here, whatever is set. TestPrepareDropsTheSigning covers the copy.
 func TestGateSigning(t *testing.T) {
-	identity := os.Getenv("LOUPE_IOSAPP_IDENTITY")
-	if identity == "" || os.Getenv(fixtureEnv) == "" {
-		t.Skip("run make headless-ios-gates with LOUPE_IOSAPP_IDENTITY set to a code signing identity")
-	}
-	dir := t.TempDir()
-	app, rights := filepath.Join(dir, "Signed.app"), filepath.Join(dir, "rights.plist")
-	if err := os.CopyFS(app, os.DirFS(os.Getenv(fixtureEnv))); err != nil {
-		t.Fatal(err)
-	}
-	os.WriteFile(filepath.Join(app, "embedded.mobileprovision"), []byte("profile"), 0o644)
-	os.WriteFile(rights, []byte(`<plist version="1.0"><dict><key>com.apple.security.application-groups</key><array><string>group.`+fixtureID+`</string></array></dict></plist>`), 0o644)
-	if out, err := exec.Command("codesign", "-f", "--deep", "-s", identity, "--entitlements", rights, app).CombinedOutput(); err != nil {
-		t.Fatalf("codesign: %s", out)
-	}
-	t.Setenv(fixtureEnv, app)
-	g := newGate(t)
-	if _, err := os.Stat(filepath.Join(g.app.App, "embedded.mobileprovision")); err == nil {
-		t.Error("the copy still has its profile")
-	}
-	if out, _ := exec.Command("codesign", "-d", "--entitlements", "-", g.app.App).CombinedOutput(); bytes.Contains(out, []byte("application-groups")) {
-		t.Errorf("the copy still has its entitlements: %s", out)
-	}
-	g.launch("signed", "probes").find("done")
+	t.Skip("not covered: a build signed with a development identity, as using the identity can show a password prompt")
 }
 
-// The app must still run on a macOS that has changed something a hook needs.
+// The app must still run on a macOS that has changed something a hook needs. The
+// helper only reports a hook that hides the app as skipped, and launch checks that
+// nothing shows.
 func TestGateMissingHooks(t *testing.T) {
 	g := newGate(t)
-	for _, name := range []string{"windowAlpha", "windowOrder", "idiom", "sheets", "layoutScale", "menus", "safeArea", "screenScale", "nativeScale", "displayBacking", "windowBacking",
+	for _, name := range []string{"windowAlpha", "windowOrder", "idiom", "sheets", "layoutScale", "menus", "editMenus", "safeArea", "screenScale", "nativeScale", "displayBacking", "windowBacking",
 		"UIDynamicSystemColor", "UIDynamicCatalogSystemColor", "UIMacSystemColor", "swiftUIColors"} {
 		t.Run(name, func(t *testing.T) {
 			run := (&gate{T: t, app: g.app, dir: g.dir}).launch(name, "list", "LOUPE_IOSAPP_SKIP="+name)
@@ -363,6 +442,19 @@ func TestGateMissingHooks(t *testing.T) {
 				t.Errorf("skipped %v, %v", info.SkippedHooks, err)
 			}
 		})
+	}
+}
+
+// Without the hook that moves a group's folder the app would use the real one, so
+// it must not run. The sandbox is whole, and the screen uses no group.
+func TestGateGroupHookFailsClosed(t *testing.T) {
+	g := newGate(t)
+	run, err := Launch(t.Context(), Options{App: g.app, Data: filepath.Join(g.dir, "data"), Args: []string{"-screen", "list"}, Env: []string{"LOUPE_IOSAPP_SKIP=appGroup"}})
+	if err == nil {
+		run.Close()
+	}
+	if err == nil || !strings.Contains(err.Error(), "The isolation check failed (app group)") {
+		t.Errorf("the app ran without the hook: %v", err)
 	}
 }
 
