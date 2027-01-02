@@ -55,7 +55,9 @@ enum Probes {
         ("writeTmp", { errnoText(ProbeWrite("/tmp/loupe-fixture-probe")) }),
         ("ownFiles", ownFiles),
         ("group", { group?.path ?? "nil" }),
-        ("writeGroup", { attempt { try FileManager.default.createDirectory(at: group!, withIntermediateDirectories: true); return 0 } }),
+        ("writeGroup", writeGroup),
+        ("badGroups", badGroups),
+        ("linkedGroup", { FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: "group.link")?.path ?? "nil" }),
         ("exec", { errnoText(ProbeExec("/usr/bin/true")) }),
         ("signal", { errnoText(ProbeSignal(getppid())) }),
         ("homeFolder", { NSHomeDirectory() }),
@@ -110,6 +112,23 @@ enum Probes {
             try Data("tmp".utf8).write(to: URL(fileURLWithPath: NSTemporaryDirectory() + "own.txt"))
             return try String(contentsOf: file) == "own" ? "ok" : "wrong content"
         } catch { return "failed \(error)" }
+    }
+
+    static func writeGroup() -> String {
+        guard let file = group?.appendingPathComponent("own.txt") else { return "no folder" }
+        let result = attempt {
+            try FileManager.default.createDirectory(at: group!, withIntermediateDirectories: true)
+            try Data("own".utf8).write(to: file, options: .atomic)
+            return try Data(contentsOf: file).count
+        }
+        return result == "OPEN 3" ? "ok" : result
+    }
+
+    // Names that are no group, or would lead out of the groups' folder.
+    static func badGroups() -> String {
+        let names = ["", ".", "..", "group.", "other.name", "/tmp", "../group.a", "group./../../../../a", "group.a/b", "group.a\0b", "group." + String(repeating: "a", count: 300)]
+        let taken = names.filter { FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: $0) != nil }
+        return taken.isEmpty ? "none" : "\(taken)"
     }
 
     static func attempt(_ body: () throws -> Int) -> String {

@@ -16,6 +16,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -31,9 +32,19 @@ var (
 
 var helperMu sync.Mutex
 
-// helperKept is how long a helper of another version stays after its last use:
+// helperFlags are for the clipboard gate alone, which must show that its probes
+// work on a helper without the rule they test.
+var helperFlags []string
+
+// unusedLimit is how long a helper or an app's copy stays after its last use:
 // another Loupe may be about to launch an app with it.
-const helperKept = 24 * time.Hour
+const unusedLimit = 24 * time.Hour
+
+// unused reports whether path, which each use touches, is past unusedLimit.
+func unused(path string) bool {
+	info, err := os.Lstat(path)
+	return err == nil && time.Since(info.ModTime()) > unusedLimit
+}
 
 // CacheDir holds the built helper and each app's prepared copy.
 func CacheDir() (string, error) {
@@ -52,8 +63,9 @@ func checkMac() error {
 }
 
 // Helper compiles loupe-iosapp.dylib once per source and SDK and returns its
-// path. Like the camera shim it is built on the user's Mac, so Loupe ships no
-// binary for it.
+// path. Its launcher, which starts an app in the sandbox, is built with it and
+// lies beside it. Like the camera shim they are built on the user's Mac, so
+// Loupe ships no binary for them.
 func Helper(ctx context.Context) (string, error) {
 	if err := checkMac(); err != nil {
 		return "", err
@@ -70,7 +82,7 @@ func Helper(ctx context.Context) (string, error) {
 		return "", err
 	}
 	sum := sha256.New()
-	fmt.Fprintln(sum, root)
+	fmt.Fprintln(sum, root, helperFlags)
 	source := map[string][]byte{}
 	for _, f := range files {
 		b, err := helperSource.ReadFile("helper/" + f.Name())
@@ -88,7 +100,7 @@ func Helper(ctx context.Context) (string, error) {
 	pruneHelpers(cache, dir)
 	out := filepath.Join(dir, "loupe-iosapp.dylib")
 	// Catches a damaged file. Anyone who can write here could also sign it.
-	if exec.CommandContext(ctx, "codesign", "--verify", out).Run() == nil {
+	if exec.CommandContext(ctx, "codesign", "--verify", out, launcherFor(out)).Run() == nil {
 		now := time.Now()
 		return out, os.Chtimes(dir, now, now)
 	}
@@ -102,32 +114,47 @@ func Helper(ctx context.Context) (string, error) {
 	}
 	defer os.RemoveAll(build)
 	tmp := filepath.Join(build, filepath.Base(out))
-	args := []string{"--sdk", "macosx", "clang", "-target", "arm64-apple-ios17.0-macabi", "-isysroot", root,
+	clang := []string{"--sdk", "macosx", "clang", "-isysroot", root, "-O2"}
+	clang = append(clang, helperFlags...)
+	launcher := append(slices.Clone(clang), "-target", "arm64-apple-macos14.0", "-o", launcherFor(tmp))
+	args := append(slices.Clone(clang), "-target", "arm64-apple-ios17.0-macabi", "-o", tmp,
 		"-iframework", filepath.Join(root, "System/iOSSupport/System/Library/Frameworks"),
-		"-dynamiclib", "-fobjc-arc", "-fvisibility=hidden", "-O2", "-install_name", "@rpath/loupe-iosapp.dylib"}
+		"-dynamiclib", "-fobjc-arc", "-fvisibility=hidden", "-install_name", "@rpath/loupe-iosapp.dylib")
 	for _, f := range []string{"UIKit", "Foundation", "QuartzCore", "CoreGraphics", "CoreMedia", "CoreVideo", "VideoToolbox"} {
 		args = append(args, "-framework", f)
 	}
-	args = append(args, "-o", tmp)
 	for name, b := range source {
 		path := filepath.Join(build, name)
 		if err := os.WriteFile(path, b, 0o644); err != nil {
 			return "", err
 		}
-		if filepath.Ext(name) != ".h" {
+		if name == "launch.c" || name == "selftest.c" {
+			launcher = append(launcher, path)
+		}
+		if name != "launch.c" && filepath.Ext(name) != ".h" {
 			args = append(args, path)
 		}
 	}
-	if b, err := exec.CommandContext(ctx, "xcrun", args...).CombinedOutput(); err != nil {
-		return "", fmt.Errorf("could not build the headless iOS helper: %v: %s", err, strings.TrimSpace(string(b)))
-	}
-	if err := sign(ctx, tmp); err != nil {
-		return "", err
+	for file, build := range map[string][]string{launcherFor(tmp): launcher, tmp: args} {
+		if b, err := exec.CommandContext(ctx, "xcrun", build...).CombinedOutput(); err != nil {
+			return "", fmt.Errorf("could not build the headless iOS helper: %v: %s", err, strings.TrimSpace(string(b)))
+		}
+		if err := sign(ctx, file); err != nil {
+			return "", err
+		}
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", err
 	}
+	if err := os.Rename(launcherFor(tmp), launcherFor(out)); err != nil {
+		return "", err
+	}
 	return out, os.Rename(tmp, out)
+}
+
+// launcherFor returns the launcher built with helper.
+func launcherFor(helper string) string {
+	return filepath.Join(filepath.Dir(helper), "loupe-iosapp-launch")
 }
 
 // pruneHelpers removes helpers no Loupe has used for a while, and builds that
@@ -136,7 +163,7 @@ func Helper(ctx context.Context) (string, error) {
 func pruneHelpers(cache, current string) {
 	all, _ := filepath.Glob(filepath.Join(cache, "helper-*"))
 	for _, dir := range all {
-		if info, err := os.Stat(dir); err == nil && dir != current && time.Since(info.ModTime()) > helperKept {
+		if dir != current && unused(dir) {
 			os.RemoveAll(dir)
 		}
 	}

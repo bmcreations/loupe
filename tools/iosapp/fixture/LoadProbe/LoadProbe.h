@@ -9,3 +9,6 @@ int ProbeUnixSocket(const char *path);
 int ProbeExec(const char *path);
 int ProbeSignal(int pid);
 const char *ProbeRealHome(void);
+// Looks a system service up, no more. 0 means it can be reached, 1100 that the
+// sandbox refused.
+int ProbeService(const char *name);

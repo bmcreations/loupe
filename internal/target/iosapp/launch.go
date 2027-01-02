@@ -26,7 +26,7 @@ const (
 	tailSize   = 64 << 10
 )
 
-// Exit codes of the helper; see helper/isolate.c.
+// Exit code of the launcher and the helper; see helper/selftest.c.
 const exitIsolation = 78
 
 // Options start one instance.
@@ -131,6 +131,12 @@ func Launch(ctx context.Context, o Options) (*Instance, error) {
 	if err != nil {
 		return nil, err
 	}
+	for _, v := range o.Env {
+		// The launcher would load them before the sandbox is up.
+		if strings.HasPrefix(v, "DYLD_") {
+			return nil, fmt.Errorf("An app's environment cannot set %s.", v)
+		}
+	}
 	cache, err := CacheDir()
 	if err != nil {
 		return nil, err
@@ -142,11 +148,16 @@ func Launch(ctx context.Context, o Options) (*Instance, error) {
 		}
 	}
 	// The sandbox matches real paths, not links to them.
-	paths := []*string{&o.App.App, &o.App.Executable, &o.Data, &socks}
+	paths := []*string{&o.App.App, &o.App.Executable, &o.Data, &socks, &helper}
 	for _, p := range paths {
 		if *p, err = filepath.EvalSymlinks(*p); err != nil {
 			return nil, err
 		}
+	}
+	// Keeps another Loupe from pruning the copy.
+	now := time.Now()
+	if err := os.Chtimes(o.App.App, now, now); err != nil {
+		return nil, err
 	}
 	// The app builds its accessibility tree only while an assistive app is on.
 	// This is the app's own copy of that setting; the Mac's is not touched.
@@ -165,7 +176,9 @@ func Launch(ctx context.Context, o Options) (*Instance, error) {
 	if i.sock, err = socketPath(socks, hex.EncodeToString(secret[:4])); err != nil {
 		return nil, err
 	}
-	i.cmd = exec.Command(o.App.Executable, o.Args...)
+	// The launcher applies the sandbox and then becomes the app. There is no
+	// other way in: the helper ends an app that starts outside the sandbox.
+	i.cmd = exec.Command(launcherFor(helper), append([]string{o.App.Executable}, o.Args...)...)
 	i.cmd.Dir = o.Data
 	// Not Loupe's own environment, which can hold the user's keys.
 	i.cmd.Env = append([]string{
@@ -175,7 +188,7 @@ func Launch(ctx context.Context, o Options) (*Instance, error) {
 		// service would keep them in the user's folder, shared by every instance.
 		"__CFPREFERENCES_AVOID_DAEMON=1",
 	}, append(o.Env,
-		"DYLD_INSERT_LIBRARIES="+helper,
+		"LOUPE_IOSAPP_HELPER="+helper,
 		"LOUPE_IOSAPP_SOCKET="+i.sock, "LOUPE_IOSAPP_TOKEN="+i.token,
 		"LOUPE_IOSAPP_APP="+o.App.App, "LOUPE_IOSAPP_DATA="+o.Data, "LOUPE_IOSAPP_NETWORK=blocked",
 	)...)

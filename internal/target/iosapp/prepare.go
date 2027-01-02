@@ -20,9 +20,8 @@ import (
 var (
 	errSimulatorBuild = errors.New("This is a simulator build. Add the device build (Debug-iphoneos).")
 	errEncrypted      = errors.New("This build is encrypted, as App Store downloads are. Headless iOS runs only builds you made from source.")
-	// dyld ignores DYLD_INSERT_LIBRARIES for such an app, so it would run with no
-	// helper and no sandbox. A launcher of Loupe's own that applied the sandbox
-	// and then became the app would not depend on dyld for that.
+	// dyld ignores DYLD_INSERT_LIBRARIES for such an app, so it would run in the
+	// launcher's sandbox but with no helper to check that, hide it or drive it.
 	errRestricted = errors.New("This app has a __RESTRICT section, which keeps Loupe's helper out, so Headless iOS cannot isolate it. Use a simulator.")
 )
 
@@ -48,7 +47,8 @@ var droppedFolders = []string{"PlugIns", "Extensions", "Watch", "AppClips"}
 // copy that runs, and would pick one to open the app's links and documents.
 var droppedKeys = []string{"CFBundleURLTypes", "CFBundleDocumentTypes", "NSUserActivityTypes"}
 
-const lsregister = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+// A variable for the tests.
+var lsregister = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
 
 // Prepared is an app's copy, ready to launch.
 type Prepared struct {

@@ -2,6 +2,8 @@
 // behaviour, so each checks that what it replaces exists and is skipped, by
 // name, when it does not: the app still runs, and info says what is missing.
 #import "iosapp.h"
+#import <fcntl.h>
+#import <sys/stat.h>
 
 static NSMutableArray<NSString *> *skipped;
 static BOOL dark;
@@ -127,6 +129,39 @@ static void phoneColors(void) {
     designColor = (void *)replace(@"swiftUIColors", "+CUIDesignLibrary", "colorWithTraits:error:", "@{CUIDesignColorTraits=qqqqqqq}^@", (IMP)phoneDesignColor);
 }
 
+static BOOL menusHooked;
+static void (*presentEditMenu)(id, SEL, UIEditMenuConfiguration *);
+static BOOL flag(id o, const char *name) { return [o respondsToSelector:sel_registerName(name)] && SEND(BOOL)(o, sel_registerName(name)); }
+// On the Mac, UIKit only logs when an app presents an edit menu of its own.
+// The menus of UIKit's own text views do go on, to the "menus" hook, and
+// without that hook they would become a Mac popup.
+static void editMenu(UIEditMenuInteraction *self, SEL _cmd, UIEditMenuConfiguration *c) {
+    if (!flag(self, "_isTextEditMenuInteraction") && !flag(self, "_includeMenuControllerItems")) showEditMenu(self, c);
+    else if (menusHooked) presentEditMenu(self, _cmd, c);
+}
+
+static const char *dataFolder;
+// An app group's folder, kept with the app's own data: the system names the one
+// in the user's home, which the sandbox closes. The app may pass any name, and
+// may have put a link anywhere on the way.
+static NSURL *groupFolder(id self, SEL _cmd, NSString *group) {
+    NSCharacterSet *others = [NSCharacterSet characterSetWithCharactersInString:@"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.-_"].invertedSet;
+    if (!dataFolder || ![group hasPrefix:@"group."] || group.length < 7 || group.length > NAME_MAX || [group rangeOfCharacterFromSet:others].location != NSNotFound) return nil;
+    NSArray<NSString *> *names = @[@"Library", @"Group Containers", group];
+    int dir = open(dataFolder, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    for (NSString *name in names) {
+        mkdirat(dir, name.UTF8String, 0700);
+        int next = openat(dir, name.UTF8String, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        close(dir);
+        if ((dir = next) < 0) return nil;
+    }
+    // iOS makes these two as well.
+    mkdirat(dir, "Library", 0700);
+    mkdirat(dir, "Library/Caches", 0700);
+    close(dir);
+    return [NSURL fileURLWithPath:[@(dataFolder) stringByAppendingPathComponent:[names componentsJoinedByString:@"/"]] isDirectory:YES];
+}
+
 static void hideApp(void) {
     id app = SEND(id)((id)objc_getClass("NSApplication"), sel_registerName("sharedApplication"));
     if ([app respondsToSelector:sel_registerName("setActivationPolicy:")]) SEND(BOOL, long)(app, sel_registerName("setActivationPolicy:"), 2);
@@ -140,7 +175,12 @@ void installHooks(void) {
     replace(@"sheets", "UIPresentationController", "_canPresentInSeparateScene", "B", (IMP)no);
     // An iPad app's window is drawn at 77 %, which rounds to a size of 403x875.
     replace(@"layoutScale", "+UINSSceneViewController", "defaultUIScaleFactorForIdiom", "d", (IMP)one);
-    replace(@"menus", "_UIMenuBarController", "buildAndShowContextMenu:inView:locationInOwningView:context:didCloseBlock:", "v@@{CGPoint=dd}@@?", (IMP)showMenu);
+    menusHooked = NULL != replace(@"menus", "_UIMenuBarController", "buildAndShowContextMenu:inView:locationInOwningView:context:didCloseBlock:", "v@@{CGPoint=dd}@@?", (IMP)showMenu);
+    presentEditMenu = (void *)replace(@"editMenus", "UIEditMenuInteraction", "presentEditMenuWithConfiguration:", "v@", (IMP)editMenu);
+    // Copied: the app may change its environment.
+    const char *data = getenv("LOUPE_IOSAPP_DATA");
+    dataFolder = data ? strdup(data) : NULL;
+    replace(@"appGroup", "NSFileManager", "containerURLForSecurityApplicationGroupIdentifier:", "@@", (IMP)groupFolder);
     replace(@"safeArea", "UIWindowScene", "_safeAreaInsetsForInterfaceOrientation:statusBarHidden:statusBarAxis:", "{UIEdgeInsets=dddd}qBq", (IMP)phoneInsets);
     phoneColors();
     // Without these the app draws at the Mac display's scale.

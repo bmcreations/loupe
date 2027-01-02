@@ -75,7 +75,9 @@ func (g *gate) launch(data, screen string, env ...string) *gate {
 
 func (g *gate) do(format string, args ...any) []byte {
 	g.Helper()
-	b, err := g.run.Do(g.Context(), fmt.Sprintf(format, args...))
+	ctx, cancel := context.WithTimeout(g.Context(), 30*time.Second) // an app that hangs
+	defer cancel()
+	b, err := g.run.Do(ctx, fmt.Sprintf(format, args...))
 	if err != nil {
 		g.Fatalf(format+": %v", append(args, err)...)
 	}
@@ -84,6 +86,7 @@ func (g *gate) do(format string, args ...any) []byte {
 
 type element struct {
 	ID, Text, Value string
+	Traits          []string
 	Bounds          [4]int
 	Tap             [2]int
 }
@@ -126,6 +129,37 @@ func (g *gate) expect(id, want string) {
 		}
 	}
 	g.Errorf("%s is %q, want %q", id, got, want)
+}
+
+// lines reads a probe screen's "<probe>=<result>" texts once it is done.
+func (g *gate) lines() map[string]string {
+	g.Helper()
+	g.find("done")
+	results := map[string]string{}
+	for _, e := range g.tree() {
+		g.Log(e.Text)
+		name, result, _ := strings.Cut(e.Text, "=")
+		results[name] = result
+	}
+	return results
+}
+
+// Loupe names an element's role from its traits, in the words an iPhone uses.
+func TestGateTraits(t *testing.T) {
+	g := newGate(t)
+	controls, field := g.launch("controls", "controls"), g.launch("field", "field")
+	for _, c := range []struct {
+		on       *gate
+		id, want string
+	}{{controls, "button", "Button"}, {controls, "row1", "Button"}, {controls, "picker", "Button"}, {controls, "toggle", "Toggle Button"}, {controls, "counts", "Static Text"}, {field, "name", "Text Field"}, {field, "echo", "Static Text"}} {
+		e := c.on.find(c.id)
+		if !slices.Contains(e.Traits, c.want) {
+			t.Errorf("%s has the traits %q, want %q", c.id, e.Traits, c.want)
+		}
+		if x, y := e.point(); x < e.Bounds[0] || x > e.Bounds[2] || y < e.Bounds[1] || y > e.Bounds[3] {
+			t.Errorf("%s takes taps at %d,%d, outside %v", c.id, x, y, e.Bounds)
+		}
+	}
 }
 
 func TestGateTaps(t *testing.T) {
@@ -271,15 +305,22 @@ func TestGateIsolation(t *testing.T) {
 		t.Fatalf("this Mac has no DNS: %v", err)
 	}
 	before := strays(t)
+	realGroup := filepath.Join(os.Getenv("HOME"), "Library/Group Containers/group."+fixtureID)
+	_, groupBefore := os.Lstat(realGroup)
+
+	// A link in place of a group's folder must not lead the app out.
+	groups, outside := filepath.Join(g.dir, "probes", "Library/Group Containers"), filepath.Join(g.dir, "outside")
+	for _, dir := range []string{groups, outside} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(outside, filepath.Join(groups, "group.link")); err != nil {
+		t.Fatal(err)
+	}
 
 	probes := g.launch("probes", "probes", "FIXTURE_REAL_HOME="+os.Getenv("HOME"))
-	probes.find("done")
-	results := map[string]string{}
-	for _, e := range probes.tree() {
-		t.Log(e.Text)
-		name, result, _ := strings.Cut(e.Text, "=")
-		results[name] = result
-	}
+	results := probes.lines()
 	// Errors that mean "refused", not "nothing there".
 	for name, want := range map[string]string{
 		"load tcp":  `^1 write=1$`, // EPERM, before the app's own code ran
@@ -287,9 +328,9 @@ func TestGateIsolation(t *testing.T) {
 		"localhost": `^failed 1$`, "dnssocket": `^failed 1$`, "dns": `^failed `, "background": `^failed `,
 		"keychainAdd": `^failed -25291$`, "keychainRead": `^failed -25291$`, "keychainAny": `^failed -25291$`,
 		"readHome": `^failed 1$`, "readFile": `^failed 1$`, "readPreferences": `^failed `, "writeHome": `^failed 1$`, "writeTmp": `^failed 1$`,
-		// The system names the real folder, which the app can then not make.
-		"group":      "^" + regexp.QuoteMeta(filepath.Join(os.Getenv("HOME"), "Library/Group Containers/group."+fixtureID)) + "$",
-		"writeGroup": `^failed `, "exec": `^failed 1$`, "signal": `^failed 1$`,
+		"group":      "^" + regexp.QuoteMeta(filepath.Join(groups, "group."+fixtureID)) + "$",
+		"writeGroup": `^ok$`, "badGroups": `^none$`, "linkedGroup": `^nil$`,
+		"exec": `^failed 1$`, "signal": `^failed 1$`,
 		"ownFiles":   `^ok$`,
 		"homeFolder": regexp.QuoteMeta(filepath.Join(g.dir, "probes")), "tempFolder": regexp.QuoteMeta(filepath.Join(g.dir, "probes", "tmp")),
 	} {
@@ -299,6 +340,23 @@ func TestGateIsolation(t *testing.T) {
 	}
 	if err := exec.Command("security", "find-generic-password", "-s", fixtureID+".probe").Run(); err == nil {
 		t.Error("the fixture's item is in the login keychain")
+	}
+	if b, err := os.ReadFile(filepath.Join(groups, "group."+fixtureID, "own.txt")); string(b) != "own" {
+		t.Errorf("the group's file holds %q: %v", b, err)
+	}
+	if left, err := os.ReadDir(outside); err != nil || len(left) > 0 {
+		t.Errorf("the linked group's folder holds %v: %v", left, err)
+	}
+	probes.run.Close()
+
+	// Without the redirect the system names the real folder, which the sandbox
+	// then keeps the app from making.
+	results = g.launch("system", "probes", "FIXTURE_REAL_HOME="+os.Getenv("HOME"), "LOUPE_IOSAPP_SKIP=appGroup").lines()
+	if results["group"] != realGroup || !strings.HasPrefix(results["writeGroup"], "failed ") {
+		t.Errorf("without the redirect: group=%s, writeGroup=%s", results["group"], results["writeGroup"])
+	}
+	if _, err := os.Lstat(realGroup); (err == nil) != (groupBefore == nil) {
+		t.Errorf("the real group folder changed: %v, then %v", groupBefore, err)
 	}
 
 	// Two instances of one app keep their own preferences, also across a
@@ -354,7 +412,7 @@ func TestGateSigning(t *testing.T) {
 // The app must still run on a macOS that has changed something a hook needs.
 func TestGateMissingHooks(t *testing.T) {
 	g := newGate(t)
-	for _, name := range []string{"windowAlpha", "windowOrder", "idiom", "sheets", "layoutScale", "menus", "safeArea", "screenScale", "nativeScale", "displayBacking", "windowBacking",
+	for _, name := range []string{"windowAlpha", "windowOrder", "idiom", "sheets", "layoutScale", "menus", "editMenus", "appGroup", "safeArea", "screenScale", "nativeScale", "displayBacking", "windowBacking",
 		"UIDynamicSystemColor", "UIDynamicCatalogSystemColor", "UIMacSystemColor", "swiftUIColors"} {
 		t.Run(name, func(t *testing.T) {
 			run := (&gate{T: t, app: g.app, dir: g.dir}).launch(name, "list", "LOUPE_IOSAPP_SKIP="+name)

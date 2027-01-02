@@ -168,7 +168,7 @@ __attribute__((constructor)) static void start(void) {
         fprintf(stderr, "loupe-iosapp: not launched by Loupe\n");
         _exit(77);
     }
-    isolate(app, data, sock);
+    isolate();
     // Neither is the app's business. Both go before any thread starts, as
     // another one could be reading the environment.
     token = strdup(token);

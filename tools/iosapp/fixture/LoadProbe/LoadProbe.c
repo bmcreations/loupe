@@ -3,6 +3,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <mach/mach.h>
 #include <pwd.h>
 #include <signal.h>
 #include <spawn.h>
@@ -75,6 +76,16 @@ int ProbeExec(const char *path) {
 
 // Signal 0 only asks whether a signal would be allowed.
 int ProbeSignal(int pid) { return kill(pid, 0) ? errno : 0; }
+
+// iOS has these, but no header for them.
+extern mach_port_t bootstrap_port;
+extern kern_return_t bootstrap_look_up(mach_port_t from, const char *name, mach_port_t *out);
+int ProbeService(const char *name) {
+    mach_port_t port = MACH_PORT_NULL;
+    kern_return_t err = bootstrap_look_up(bootstrap_port, name, &port);
+    if (!err) mach_port_deallocate(mach_task_self(), port);
+    return err;
+}
 
 // A simulator app can reach the real home folder too, so the load-time probes
 // run only in a device build.
