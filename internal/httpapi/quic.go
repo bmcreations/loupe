@@ -90,11 +90,13 @@ func (s *Server) ServeQUIC(qc *quic.Conn) {
 	// A share's token reaches its one target, and never lifts a shut-down
 	// target's guard: the checks serveScoped makes over HTTP.
 	if sc := cred.scope(); sc != nil {
-		if open.Target != sc.Target || !sc.Allows(pairing.PermView) {
+		id, allowed := s.scopedTarget(ctx, sc, open.Target)
+		if !allowed || !sc.Allows(pairing.PermView) {
 			s.trace.Record(map[string]any{"kind": "quic-error", "stage": "scope", "target": open.Target, "share": sc.Share})
 			_ = qc.CloseWithError(quic.ApplicationErrorCode(session.QUICCloseUnauthorized), errOutsideScope)
 			return
 		}
+		open.Target = id
 		open.Start = false
 	}
 	if _, err := session.NegotiateProtocol(open.Proto); err != nil {

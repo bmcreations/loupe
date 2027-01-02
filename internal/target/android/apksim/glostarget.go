@@ -176,6 +176,9 @@ func (g *GlosTarget) ctl(ctx context.Context) (*glosInstance, error) {
 	if i := g.instance(); i != nil {
 		return i, nil
 	}
+	if target.RunningOnly(ctx) {
+		return nil, target.ErrNotRunning
+	}
 	if err := g.Boot(ctx); err != nil {
 		return nil, err
 	}

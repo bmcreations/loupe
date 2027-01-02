@@ -1713,7 +1713,7 @@ func (s *Server) handleClaims(w http.ResponseWriter, r *http.Request) {
 		if sc := credOf(r).scope(); sc != nil {
 			kept := []ClaimInfo{}
 			for _, c := range list {
-				if c.Target == sc.Target {
+				if sc.Matches(c.Target) {
 					kept = append(kept, c)
 				}
 			}

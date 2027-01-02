@@ -74,7 +74,7 @@ func runMCP(args []string) int {
 	c.Log = logger
 	var share *mcpShare
 	if sc := c.Scope(); sc != nil {
-		if f.target != "" && f.target != sc.Target {
+		if sc.Target != "" && f.target != "" && f.target != sc.Target {
 			logger.Printf("this token is scoped to %s; -target %s is ignored", sc.Target, f.target)
 		}
 		if f.share {

@@ -269,7 +269,7 @@ func (s *Server) deviceLife(w http.ResponseWriter, r *http.Request, action strin
 		// shutdown, which is what was asked for.
 		// A boot that never came up has nothing worth resuming, and
 		// saving it would make the next quickboot resume a half-booted VM.
-		if ss, ok := t.(target.StateSaver); ok && !booting {
+		if ss, ok := t.(target.StateSaver); ok && !booting && credOf(r).scope() == nil {
 			saved, _ = ss.SaveState(ctx)
 		}
 		if err = st.Stop(ctx); err == nil {

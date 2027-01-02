@@ -570,6 +570,18 @@
     "POST /api/pairings/approval request": {
       "$ref": "#/$defs/httpapi.ApprovalRequest"
     },
+    "POST /api/pairings/scoped 201": {
+      "$ref": "#/$defs/httpapi.PairingResponse"
+    },
+    "POST /api/pairings/scoped 400": {
+      "$ref": "#/$defs/httpapi.ErrorResponse"
+    },
+    "POST /api/pairings/scoped 403": {
+      "$ref": "#/$defs/httpapi.ErrorResponse"
+    },
+    "POST /api/pairings/scoped request": {
+      "$ref": "#/$defs/httpapi.ScopedPairingRequest"
+    },
     "POST /api/presets/apply": {
       "$ref": "#/$defs/httpapi.PresetApplyResponse"
     },
@@ -7283,6 +7295,16 @@
         "parent": {
           "type": "string"
         },
+        "scope": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/httpapi.ScopeInfo"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "target": {
           "items": {
             "type": "string"
@@ -7343,6 +7365,19 @@
           "type": "string"
         },
         "id": {
+          "type": "string"
+        },
+        "scope": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/httpapi.ScopeInfo"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "warning": {
           "type": "string"
         }
       },
@@ -8738,6 +8773,9 @@
     },
     "httpapi.ScopeInfo": {
       "properties": {
+        "noInstall": {
+          "type": "boolean"
+        },
         "notAfter": {
           "format": "date-time",
           "type": "string"
@@ -8745,18 +8783,68 @@
         "perm": {
           "type": "string"
         },
+        "prefixes": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "share": {
           "type": "string"
         },
         "target": {
           "type": "string"
+        },
+        "targets": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         }
       },
       "required": [
-        "target",
         "perm",
         "notAfter",
         "share"
+      ],
+      "type": "object"
+    },
+    "httpapi.ScopedPairingRequest": {
+      "properties": {
+        "disposableOnly": {
+          "type": "boolean"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        },
+        "noInstall": {
+          "type": "boolean"
+        },
+        "perm": {
+          "type": "string"
+        },
+        "prefixes": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "targets": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "ttlSeconds": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "kind",
+        "perm"
       ],
       "type": "object"
     },

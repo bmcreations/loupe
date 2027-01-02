@@ -359,6 +359,10 @@ var endpoints = []endpoint{
 	// Open to callers with no credential, which get method "none".
 	{"GET /api/auth", dirResponse, httpapi.AuthResponse{}},
 	{"GET /api/version", dirResponse, httpapi.VersionResponse{}},
+	{"POST /api/pairings/scoped request", dirRequest, httpapi.ScopedPairingRequest{}},
+	{"POST /api/pairings/scoped 201", dirResponse, httpapi.PairingResponse{}},
+	{"POST /api/pairings/scoped 400", dirResponse, httpapi.ErrorResponse{}},
+	{"POST /api/pairings/scoped 403", dirResponse, httpapi.ErrorResponse{}},
 	{"POST /api/pairings request", dirRequest, httpapi.PairingRequest{}},
 	{"POST /api/pairings 201", dirResponse, httpapi.PairingResponse{}},
 	// 403: the caller is a session without canPair.

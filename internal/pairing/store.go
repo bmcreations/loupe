@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -82,7 +83,7 @@ const (
 	// ShareMaxTTL the longest one allowed.
 	ShareTTL    = time.Hour
 	ShareMaxTTL = 24 * time.Hour
-	// sharesFile sits next to sessions.json and holds every scoped row.
+	// sharesFile sits next to sessions.json and holds share rows.
 	// An older binary reads only sessions.json, so a downgrade drops scoped
 	// sessions instead of loading them without their scope.
 	sharesFile = "shares.json"
@@ -95,16 +96,19 @@ var ErrBadScope = errors.New("pairing: share scope is not valid")
 // ErrNoShare refuses a code mint for a share that is not live.
 var ErrNoShare = errors.New("pairing: no live share with that id")
 
-// Scope narrows a session to one target, one permission and a deadline.
+// Scope narrows a session to local targets, one permission and a deadline.
 // A nil Scope is an unscoped session, with the master token's authority.
 type Scope struct {
 	// Target is the one target id the session may reach.
-	Target string `json:"target"`
-	// Perm is PermView or PermControl.
+	Target    string   `json:"target,omitempty"`
+	Targets   []string `json:"targets,omitempty"`
+	Prefixes  []string `json:"prefixes,omitempty"`
+	NoInstall bool     `json:"noInstall,omitempty"`
+	// Perm is view, control or develop.
 	Perm string `json:"perm"`
 	// NotAfter is absolute. Authenticate never slides past it.
 	NotAfter time.Time `json:"notAfter"`
-	// Share is the shr_ id of the share the session belongs to.
+	// Share identifies the share or the individual paired token for claims and streams.
 	Share string `json:"share"`
 }
 
@@ -114,6 +118,8 @@ func permRank(p string) int {
 		return 1
 	case PermControl:
 		return 2
+	case PermDevelop:
+		return 3
 	}
 	return 0
 }
@@ -128,7 +134,7 @@ func (sc *Scope) Allows(perm string) bool {
 func (sc Scope) Within(parent Scope) bool {
 	return sc.Target != "" && sc.Target == parent.Target &&
 		sc.Share != "" && sc.Share == parent.Share &&
-		permRank(sc.Perm) > 0 && permRank(sc.Perm) <= permRank(parent.Perm) &&
+		sc.Perm != PermDevelop && permRank(sc.Perm) > 0 && permRank(sc.Perm) <= permRank(parent.Perm) &&
 		!sc.NotAfter.IsZero() && !sc.NotAfter.After(parent.NotAfter)
 }
 
@@ -137,6 +143,8 @@ func (sc *Scope) clone() *Scope {
 		return nil
 	}
 	c := *sc
+	c.Targets = slices.Clone(sc.Targets)
+	c.Prefixes = slices.Clone(sc.Prefixes)
 	return &c
 }
 
@@ -191,7 +199,7 @@ type Session struct {
 	// leave it empty.
 	CodeID string `json:"codeId,omitempty"`
 	// Scope narrows the session to one target until a deadline. Nil keeps
-	// the master token's authority. Rows with a scope live in shares.json.
+	// the master token's authority. Shares live in shares.json and scoped pairings in scopes.json.
 	Scope *Scope `json:"scope,omitempty"`
 	// Held marks a share root whose owner holds a connection open to this
 	// server for the share's life. It never outlives that connection, so
@@ -228,7 +236,7 @@ type Code struct {
 	// EmbedOnly holds the code to a KindEmbed session.
 	EmbedOnly bool `json:"embedOnly,omitempty"`
 	// Scope is set on a share's browser code and passed to the session it
-	// is redeemed for. Scoped codes live in shares.json.
+	// is redeemed for. Scoped pairing codes use scopes.json.
 	Scope *Scope `json:"scope,omitempty"`
 }
 
@@ -274,7 +282,9 @@ type Store struct {
 	mu   sync.Mutex
 	path string
 	// sharesPath is shares.json beside path; empty when path is.
-	sharesPath string
+	sharesPath   string
+	scopesPath   string
+	scopesOnDisk bool
 	// sharesOnDisk is whether shares.json exists or has been written, so
 	// a server that never shares never creates it.
 	sharesOnDisk bool
@@ -304,21 +314,36 @@ func Open(path string) (*Store, error) {
 		return s, nil
 	}
 	s.sharesPath = filepath.Join(filepath.Dir(path), sharesFile)
-	if err := s.load(path, false); err != nil {
+	s.scopesPath = filepath.Join(filepath.Dir(path), "scopes.json")
+	if err := s.load(path); err != nil {
 		return nil, err
 	}
 	// shares.json is read the same way: unreadable is an error, so a
 	// broken file never turns into an empty one on the next write.
-	if err := s.load(s.sharesPath, true); err != nil {
+	if err := s.load(s.sharesPath); err != nil {
+		return nil, err
+	}
+	if err := s.load(s.scopesPath); err != nil {
 		return nil, err
 	}
 	return s, nil
 }
 
+// fileForScope separates credentials by the oldest reader that can enforce them.
+func (s *Store) fileForScope(sc *Scope) string {
+	if sc == nil {
+		return s.path
+	}
+	if sc.Target != "" {
+		return s.sharesPath
+	}
+	return s.scopesPath
+}
+
 // load reads one file into the store. From shares.json only scoped rows are
 // taken: an unscoped row there would be a credential with the master
 // token's authority that sessions.json never listed.
-func (s *Store) load(path string, shares bool) error {
+func (s *Store) load(path string) error {
 	raw, err := os.ReadFile(path)
 	if os.IsNotExist(err) {
 		return nil
@@ -326,8 +351,11 @@ func (s *Store) load(path string, shares bool) error {
 	if err != nil {
 		return err
 	}
-	if shares {
+	if path == s.sharesPath {
 		s.sharesOnDisk = true
+	}
+	if path == s.scopesPath {
+		s.scopesOnDisk = true
 	}
 	var f file
 	if err := json.Unmarshal(raw, &f); err != nil {
@@ -337,7 +365,7 @@ func (s *Store) load(path string, shares bool) error {
 		if row == nil || row.ID == "" || row.Hash == "" {
 			continue
 		}
-		if shares != (row.Scope != nil) || (row.Kind == KindShare && row.Scope == nil) {
+		if path != s.fileForScope(row.Scope) || (row.Kind == KindShare && row.Scope == nil) {
 			continue
 		}
 		s.sessions[row.Hash] = row
@@ -345,12 +373,12 @@ func (s *Store) load(path string, shares bool) error {
 		s.flushed[row.ID] = row.LastUsedAt
 	}
 	for _, c := range f.Codes {
-		if c == nil || c.Hash == "" || shares != (c.Scope != nil) {
+		if c == nil || c.Hash == "" || path != s.fileForScope(c.Scope) {
 			continue
 		}
 		s.codes[c.Hash] = c
 	}
-	if shares {
+	if path != s.path {
 		return nil
 	}
 	for _, c := range f.EmbedCodes {
@@ -445,6 +473,11 @@ func (s *Store) Redeem(code string, req RedeemRequest) (Session, string, Code, e
 		return Session{}, "", Code{}, ErrBadCode
 	}
 	switch {
+	case c.Scope != nil && c.Scope.Target == "":
+		if req.Share != "" || c.Parent != ParentMaster || !c.Scope.ValidSelectors() || !strings.HasPrefix(c.Scope.Share, ScopedPrefix) ||
+			!now.Before(c.Scope.NotAfter) || (c.Agent && req.Kind != KindBearer) || (!c.Agent && req.Kind != KindPeer) {
+			return Session{}, "", Code{}, ErrBadCode
+		}
 	case c.Scope != nil:
 		// A share's code redeems only into a browser session, only while
 		// its share is live, and only for a scope inside the share's.
@@ -484,6 +517,10 @@ func (s *Store) Redeem(code string, req RedeemRequest) (Session, string, Code, e
 		row.Scope = c.Scope.clone()
 		row.CanPair, row.Agent = false, false
 		row.ExpiresAt = c.Scope.NotAfter
+		if c.Scope.Target == "" {
+			row.ID = c.Scope.Share
+			row.Agent = c.Agent
+		}
 	}
 	if row.Kind == KindEmbed {
 		row.CanPair, row.Agent = false, false
@@ -542,7 +579,7 @@ func (s *Store) CreateShare(req ShareRequest) (ShareGrant, error) {
 	if req.TTL == 0 {
 		req.TTL = ShareTTL
 	}
-	if !validTargetID(req.Target) || permRank(req.Perm) == 0 || req.TTL < 0 || req.TTL > ShareMaxTTL {
+	if !validTargetID(req.Target) || (req.Perm != PermView && req.Perm != PermControl) || req.TTL < 0 || req.TTL > ShareMaxTTL {
 		return ShareGrant{}, ErrBadScope
 	}
 	s.mu.Lock()
@@ -658,7 +695,7 @@ func (s *Store) ScopedLive(id string) bool {
 	row := s.byID[id]
 	now := s.now()
 	return row != nil && row.Kind != KindShare && row.Scope != nil && row.Live(now) &&
-		s.shareHoldsLocked(row.Scope.Share, *row.Scope, now)
+		s.scopeLiveLocked(row, now)
 }
 
 // Authenticate looks a session token up and, when it is live, slides its
@@ -678,7 +715,7 @@ func (s *Store) Authenticate(token string) (Session, bool) {
 	}
 	// A scoped session is good only while its share is, and only for a
 	// scope inside the share's.
-	if row.Scope != nil && !s.shareHoldsLocked(row.Scope.Share, *row.Scope, now) {
+	if row.Scope != nil && !s.scopeLiveLocked(row, now) {
 		return Session{}, false
 	}
 	row.LastUsedAt = now
@@ -970,32 +1007,31 @@ func (s *Store) pruneLocked(now time.Time) {
 // peer.Store does. Nothing in the file is a credential, so the mode is
 // defence in depth.
 //
-// Scoped rows go to shares.json and the rest to sessions.json, so an older
-// binary, which reads only sessions.json, never loads a scoped session as an
-// unscoped one.
+// Keep token sets out of both files read by pre-scoped-token binaries.
 func (s *Store) saveLocked() error {
 	s.pruneLocked(s.now())
 	if s.path == "" {
 		return nil
 	}
-	plain := file{Sessions: []*Session{}, Codes: []*Code{}}
-	scoped := file{Sessions: []*Session{}, Codes: []*Code{}}
+	plain, scoped, tokens := file{}, file{}, file{}
+	files := map[string]*file{s.path: &plain, s.sharesPath: &scoped, s.scopesPath: &tokens}
 	for _, row := range s.byID {
-		if row.Scope != nil {
-			scoped.Sessions = append(scoped.Sessions, row)
-		} else {
-			plain.Sessions = append(plain.Sessions, row)
-		}
+		f := files[s.fileForScope(row.Scope)]
+		f.Sessions = append(f.Sessions, row)
 	}
 	for _, c := range s.codes {
-		switch {
-		case c.Scope != nil:
-			scoped.Codes = append(scoped.Codes, c)
-		case c.EmbedOnly:
-			plain.EmbedCodes = append(plain.EmbedCodes, c)
-		default:
-			plain.Codes = append(plain.Codes, c)
+		f := files[s.fileForScope(c.Scope)]
+		if c.EmbedOnly {
+			f.EmbedCodes = append(f.EmbedCodes, c)
+		} else {
+			f.Codes = append(f.Codes, c)
 		}
+	}
+	if len(tokens.Sessions) > 0 || len(tokens.Codes) > 0 || s.scopesOnDisk {
+		if err := writeFile(s.scopesPath, tokens); err != nil {
+			return err
+		}
+		s.scopesOnDisk = true
 	}
 	if len(scoped.Sessions) > 0 || len(scoped.Codes) > 0 || s.sharesOnDisk {
 		if err := writeFile(s.sharesPath, scoped); err != nil {
@@ -1007,6 +1043,12 @@ func (s *Store) saveLocked() error {
 }
 
 func writeFile(path string, f file) error {
+	if f.Codes == nil {
+		f.Codes = []*Code{}
+	}
+	if f.Sessions == nil {
+		f.Sessions = []*Session{}
+	}
 	sort.Slice(f.Sessions, func(i, j int) bool { return f.Sessions[i].ID < f.Sessions[j].ID })
 	sort.Slice(f.Codes, func(i, j int) bool { return f.Codes[i].ID < f.Codes[j].ID })
 	sort.Slice(f.EmbedCodes, func(i, j int) bool { return f.EmbedCodes[i].ID < f.EmbedCodes[j].ID })
