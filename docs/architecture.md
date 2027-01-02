@@ -272,11 +272,11 @@ advertises `resize`, so Android and synthetic are unaffected.
 makes it the way to drive the controller without hardware:
 
 ```sh
-loupe -addr :18470 -synthetic -no-adb -no-simulators -no-ios-devices -no-auth \
+loupe -addr :18472 -synthetic -no-adb -no-simulators -no-ios-devices -no-auth \
     -bitrate 4000000 -trace trace.jsonl -tls-cert ... -tls-key ...
-go run ./cmd/linkshaper -listen 100.64.0.10:18471 -to 100.64.0.10:18470 \
+go run ./cmd/linkshaper -listen 100.64.0.10:18473 -to 100.64.0.10:18472 \
     -plan "0s rate=0; 10s rate=400k delay=60ms queue=300ms"
-go run ./cmd/wtprobe -for 75s "https://100.64.0.10:18471/wt?target=synthetic"
+go run ./cmd/wtprobe -for 75s "https://100.64.0.10:18473/wt?target=synthetic"
 ```
 
 The policy lives in `bitrate.go` and the mechanism in `relaunch.go`, apart so

@@ -162,4 +162,4 @@ go run ./cmd/simprobe -animate <udid>
 
 Test against a spare server on another port, not one a phone is using. A spare
 server is safe on a loopback address (`-addr 127.0.0.1:18472 ... -no-auth`) or
-with TLS (`-addr :18470 ... -tls-cert`).
+with TLS (`-addr :18472 ... -tls-cert`).
