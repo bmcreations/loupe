@@ -152,7 +152,8 @@ func TestPromptsFromCapturedTrees(t *testing.T) {
 	}
 }
 
-func TestFindPromptKeepsReadingThroughDismissal(t *testing.T) {
+func installPromptCatalogue(t *testing.T) {
+	t.Helper()
 	cat, err := loadPromptCatalogue(promptRoot(t))
 	if err != nil {
 		t.Fatal(err)
@@ -168,13 +169,18 @@ func TestFindPromptKeepsReadingThroughDismissal(t *testing.T) {
 		delete(promptCatalogues.byRuntime, t.Name())
 		promptCatalogues.Unlock()
 	})
+}
 
+const contactsAlert = `ok {"role":"AXApplication","label":" ","frame":[0,0,402,874],"children":[{"role":"AXStaticText","label":"Allow “Notes” to access your contacts?","frame":[0,100,300,30]},{"role":"AXButton","label":"Continue","frame":[0,150,300,30]}]}`
+
+func TestFindPromptKeepsReadingThroughDismissal(t *testing.T) {
+	installPromptCatalogue(t)
 	s, dir := frontSimulator(t, "frontapp", settingsFront)
 	if p := s.PromptIn(t.Context(), readPromptTree(t, "sim-de-contacts")); p == nil {
 		t.Fatal("inspection missed the prompt")
 	}
 	// AX already reports Settings, but a fresh tree still has the prompt.
-	frontReply(t, dir, "ui", `ok {"role":"AXApplication","label":" ","frame":[0,0,402,874],"children":[{"role":"AXStaticText","label":"Allow “Notes” to access your contacts?","frame":[0,100,300,30]},{"role":"AXButton","label":"Continue","frame":[0,150,300,30]}]}`)
+	frontReply(t, dir, "ui", contactsAlert)
 	if p, err := s.FindPrompt(t.Context()); err != nil || p == nil || p.Permission != "contacts" {
 		t.Fatalf("visible prompt = %v, %v", p, err)
 	}

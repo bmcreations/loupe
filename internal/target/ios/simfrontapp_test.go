@@ -54,18 +54,29 @@ func frontReply(t *testing.T, dir, name, reply string) {
 }
 
 func TestFindPromptChecksFrontAppOnEveryInput(t *testing.T) {
+	installPromptCatalogue(t)
 	s, dir := frontSimulator(t, "input\nfrontapp", settingsFront)
 	for _, reply := range []string{
 		settingsFront,
 		`ok {"pid":323,"name":"My App","ordinary":true}`,
-		`ok {"pid":123,"name":"SpringBoard","ordinary":false}`,
 	} {
 		frontReply(t, dir, "frontapp", reply)
 		if p, err := s.FindPrompt(t.Context()); p != nil || err != nil {
 			t.Fatalf("%q: %v, %v", reply, p, err)
 		}
 	}
-	want := []string{"caps", "frontapp", "frontapp", "frontapp", "size", "ui"}
+	// The prompt appears between inputs, with no intervening inspection.
+	frontReply(t, dir, "frontapp", `ok {"pid":123,"name":"SpringBoard","ordinary":false}`)
+	frontReply(t, dir, "ui", contactsAlert)
+	if p, err := s.FindPrompt(t.Context()); err != nil || p == nil || p.Permission != "contacts" {
+		t.Fatalf("new prompt = %v, %v", p, err)
+	}
+	// During dismissal AX can name the app before its tree has returned.
+	frontReply(t, dir, "frontapp", settingsFront)
+	if p, err := s.FindPrompt(t.Context()); err != nil || p == nil || p.Permission != "contacts" {
+		t.Fatalf("leaving prompt = %v, %v", p, err)
+	}
+	want := []string{"caps", "frontapp", "frontapp", "frontapp", "size", "ui", "size", "ui"}
 	if got := commands(t, filepath.Join(dir, "commands")); !slices.Equal(got, want) {
 		t.Fatalf("commands %v, want %v", got, want)
 	}
@@ -82,6 +93,9 @@ func TestFindPromptFallsBackToTree(t *testing.T) {
 		"unknown sheet":          `ok {"pid":23,"name":"NewAlert","ordinary":false}`,
 		"contacts":               `ok {"pid":23,"name":"LimitedAccessPromptView","ordinary":true}`,
 		"SpringBoard":            `ok {"pid":23,"name":"SpringBoard","ordinary":true}`,
+		"notifications":          `ok {"pid":23,"name":"UserNotificationCenter","ordinary":true}`,
+		"system alert":           `ok {"pid":23,"name":"CoreServicesUIAgent","ordinary":true}`,
+		"path as name":           `ok {"pid":23,"name":"/Applications/Preferences.app/Preferences","ordinary":true}`,
 		"malformed":              "ok 123",
 	} {
 		t.Run(name, func(t *testing.T) {
