@@ -798,6 +798,11 @@ func (s *Server) handleInput(w http.ResponseWriter, r *http.Request) {
 			s.agentFailed(t.ID(), req.Action, c)
 		}
 	}()
+	// The emulator can use the display geometry from this action's prompt
+	// check. Start after any match/expect waits, with a new slot per action.
+	if _, emulator := t.(*android.Emulator); emulator && (req.Action == "tap" || req.Action == "swipe" || req.Action == "longPress") {
+		r = r.WithContext(android.WithInputDisplay(r.Context()))
+	}
 	promptDone, ok := s.promptGate(w, r, t, req, c, matched, foundOn)
 	if !ok {
 		return
