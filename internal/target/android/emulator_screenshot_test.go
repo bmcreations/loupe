@@ -34,7 +34,7 @@ func encodeFakeImageReply(format, w, h uint32, pixels []byte) []byte {
 	return out
 }
 
-func startFakeEmuGRPC(t *testing.T, wantToken string, handler func(req []byte) ([]byte, error)) string {
+func startFakeEmuGRPC(t *testing.T, wantToken string, handler func(method string, req []byte) ([]byte, error)) string {
 	t.Helper()
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -51,7 +51,8 @@ func startFakeEmuGRPC(t *testing.T, wantToken string, handler func(req []byte) (
 			if err := stream.RecvMsg(&req); err != nil {
 				return err
 			}
-			resp, err := handler(req.data)
+			method, _ := grpc.MethodFromServerStream(stream)
+			resp, err := handler(method, req.data)
 			if err != nil {
 				return err
 			}
@@ -77,7 +78,10 @@ func TestEmulatorScreenshotUsesGRPCAndSkipsADB(t *testing.T) {
 			rgb[off+2] = byte((x*13 + y*2) & 0xff)
 		}
 	}
-	port := startFakeEmuGRPC(t, "secret-tok", func(req []byte) ([]byte, error) {
+	port := startFakeEmuGRPC(t, "secret-tok", func(method string, req []byte) ([]byte, error) {
+		if method != "/android.emulation.control.EmulatorController/getScreenshot" {
+			t.Errorf("method = %s", method)
+		}
 		return encodeFakeImageReply(emuImgRGB888, w, h, rgb), nil
 	})
 	origLookup := emuEndpointLookup

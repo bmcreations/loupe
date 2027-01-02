@@ -104,30 +104,21 @@ func (e *Emulator) Screenshot(ctx context.Context) ([]byte, error) {
 }
 
 func (e *Emulator) Tap(ctx context.Context, x, y int) error {
-	in, done, err := e.running()
-	if err != nil {
-		return err
-	}
-	defer done()
-	return in.Tap(ctx, x, y)
+	return e.touch(ctx, x, y, x, y, 0, func(in *Device) error {
+		return in.Tap(ctx, x, y)
+	})
 }
 
 func (e *Emulator) Swipe(ctx context.Context, x1, y1, x2, y2 int, ms int) error {
-	in, done, err := e.running()
-	if err != nil {
-		return err
-	}
-	defer done()
-	return in.Swipe(ctx, x1, y1, x2, y2, ms)
+	return e.touch(ctx, x1, y1, x2, y2, ms, func(in *Device) error {
+		return in.Swipe(ctx, x1, y1, x2, y2, ms)
+	})
 }
 
 func (e *Emulator) LongPress(ctx context.Context, x, y, ms int) error {
-	in, done, err := e.running()
-	if err != nil {
-		return err
-	}
-	defer done()
-	return in.LongPress(ctx, x, y, ms)
+	return e.touch(ctx, x, y, x, y, ms, func(in *Device) error {
+		return in.LongPress(ctx, x, y, ms)
+	})
 }
 
 func (e *Emulator) Terminate(ctx context.Context, pkg string) error {
@@ -149,11 +140,24 @@ func (e *Emulator) TypeText(ctx context.Context, s string) error {
 }
 
 func (e *Emulator) PressKey(ctx context.Context, keycode int) error {
-	in, done, err := e.running()
+	in, done, err := e.runningWithin(ctx)
 	if err != nil {
 		return err
 	}
 	defer done()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if key, ok := emulatorKeys[keycode]; ok && in.Info().Ready() {
+		if c, err := e.controller(in.Info().Serial); err == nil {
+			if err := c.sendInput(ctx, "sendKey", encodeKey(key)); err == nil {
+				return nil
+			}
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+		}
+	}
 	return in.PressKey(ctx, keycode)
 }
 

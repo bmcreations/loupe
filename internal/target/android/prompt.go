@@ -43,11 +43,20 @@ func (e *Emulator) PromptIn(ctx context.Context, ui *target.UI) *target.Prompt {
 // FindPrompt asks which window has focus, about 20ms, and reads the tree only
 // when it is a prompt's.
 func (t *Device) FindPrompt(ctx context.Context) (*target.Prompt, error) {
+	slot := inputDisplaySlot(ctx)
+	if slot != nil {
+		slot.Store(nil)
+	}
 	out, err := t.adb.Shell(ctx, t.info.Serial, "dumpsys", "window", "displays")
 	if err != nil {
 		return nil, fmt.Errorf("read focused window: %w", err)
 	}
 	if !promptFocused(out) {
+		if slot != nil {
+			if panel, ok := inputPanel(out); ok {
+				slot.Store(&inputDisplay{device: t, panel: panel, read: time.Now()})
+			}
+		}
 		return nil, nil
 	}
 	ui, err := t.Inspect(ctx)
