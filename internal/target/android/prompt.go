@@ -40,8 +40,8 @@ func (e *Emulator) PromptIn(ctx context.Context, ui *target.UI) *target.Prompt {
 	return nil
 }
 
-// FindPrompt asks which window has focus, about 20ms, and reads the tree only
-// when it is a prompt's.
+// FindPrompt checks the focused window on every call and reads the tree
+// only when a prompt has focus.
 func (t *Device) FindPrompt(ctx context.Context) (*target.Prompt, error) {
 	slot := inputDisplaySlot(ctx)
 	if slot != nil {
@@ -51,10 +51,13 @@ func (t *Device) FindPrompt(ctx context.Context) (*target.Prompt, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read focused window: %w", err)
 	}
+	// Age the geometry from receipt of the dump. The shell round trip can
+	// take longer than the one frame allowed for dispatch.
+	read := time.Now()
 	if !promptFocused(out) {
 		if slot != nil {
 			if panel, ok := inputPanel(out); ok {
-				slot.Store(&inputDisplay{device: t, panel: panel, read: time.Now()})
+				slot.Store(&inputDisplay{device: t, panel: panel, read: read})
 			}
 		}
 		return nil, nil

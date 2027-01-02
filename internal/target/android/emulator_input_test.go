@@ -73,7 +73,10 @@ func inputEmulator(t *testing.T, handler func(string, []byte) ([]byte, error)) (
 	t.Setenv("PANEL", fmt.Sprintf(panelDump, "2400x1080", 90))
 	adb, argv := fakeADB(t, `case "$*" in
  *"emu avd status"*) echo running ;;
- *"dumpsys window displays"*) [ "$FAIL_READ" != true ] || exit 1; printf '%s\n' "$PANEL" ;;
+ *"dumpsys window displays"*)
+   [ "$FAIL_READ" != true ] || exit 1
+   [ "$SLOW_DISPLAY_READ" != true ] || sleep 0.03
+   printf '%s\n' "$PANEL" ;;
  *"input "*) printf '%s\n' "$RESULT" ;;
  *) exit 1 ;;
  esac`)
@@ -264,6 +267,10 @@ func TestEmulatorPromptDisplayIsLocalToOneTouch(t *testing.T) {
 				return nil, nil
 			})
 			ctx := WithInputDisplay(t.Context())
+			if mode == "same action" {
+				// Even a dump that took more than a frame is fresh on return.
+				t.Setenv("SLOW_DISPLAY_READ", "true")
+			}
 			if p, err := e.FindPrompt(ctx); err != nil || p != nil {
 				t.Fatalf("FindPrompt = %v, %v", p, err)
 			}
