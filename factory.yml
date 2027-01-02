@@ -1,0 +1,170 @@
+# Factory definition for loupe (and its sibling simcap helper).
+# Validate with: factory validate factory.yml --strict
+version: 2
+project: loupe
+
+repos:
+  - id: loupe
+    path: .
+    base_branch: main
+    kind: app
+  - id: simcap
+    path: ../simcap
+    base_branch: main
+    kind: client
+
+facts:
+  behavior_change: The change alters what loupe or simcap does at runtime.
+  copy_flag_or_config_only: The whole diff is copy, docs, a flag flip, or config.
+  from_written_spec: The task started from a spec a person wrote.
+  ui_change:
+    description: The diff changes something a user sees in the browser viewer.
+    derive:
+      paths:
+        - "web/**"
+  perf_change: The change targets device, CLI, or agent hot-path latency and needs before/after benchmark evidence.
+  touches_simcap: The change updates bmcreations/simcap and bumps SIMCAP_REF_DEFAULT in Makefile.
+
+stages:
+  - id: start
+    does: Classify the ask and pick the first stage
+    owner: orchestrator
+    role: orchestrator
+    plan_task: false
+  - id: spec
+    does: One frozen spec (GOAL, DONE MEANS, NEVER, OWNER, file pointers, checks) that workers build from
+    owner: orchestrator
+    role: spec.writer
+    next: [implement]
+    plan_task: false
+    constraints: true
+    gates:
+      - id: spec-approval
+        at: after
+        text: the frozen spec is approved before implementation starts
+  - id: implement
+    does: The change, in a worktree of the repo that owns its paths
+    owner: worker
+    role: implementer.first
+    role_variants:
+      slice: from-slices
+    produces_diff: true
+    needs: [spec]
+    constraints: true
+  - id: verify
+    does: Acceptance checks and live device/benchmark verification, with observed results captured and test devices shut down and released
+    owner: implementing worker
+    role: {inherit: implement}
+    pre_pr: true
+    needs: [implement]
+    on_fail: implement
+  - id: review
+    does: Cross-lab review against the spec's GOAL, DONE MEANS, and NEVER lines
+    owner: reviewer worker
+    role: reviewer.routine
+    reviewer_lab: differs-from-builder
+    pre_pr: true
+    needs: [verify]
+    on_fail: implement
+  - id: open-pr
+    name: open PR
+    does: Push branch and open the PR (--assignee @me) once every triggered stage has passed
+    owner: implementing worker
+    role: {inherit: implement}
+    needs: [review]
+  - id: land
+    does: Drive CI and review comments to merge (and sync moved/renamed paths in loupe-private if needed)
+    owner: implementing worker
+    role: {inherit: implement}
+    needs: [open-pr]
+  - id: finalize-spec
+    name: finalize spec
+    does: Reconcile the source spec with what landed and link the evidence
+    owner: orchestrator
+    role: orchestrator
+    needs: [land]
+
+asks:
+  - id: plan-or-spec
+    text: A plan or spec
+    to: spec
+  - id: change
+    text: A bug, feature, perf optimization, or release
+    to: implement
+  - id: ambiguous
+    text: Ambiguous, or scope unknown
+    to: spec
+
+triggers:
+  - text: Any change to runtime behavior or performance
+    next_text: verify
+    when: {behavior_change: true}
+    then: [verify]
+  - text: Any latency or performance change
+    next_text: verify (with perf-bench)
+    when: {perf_change: true}
+    then: [verify]
+  - text: Any other diff
+    next_text: review, unless a skip rule applies
+    when: {}
+    then: [review]
+  - text: All triggered stages pass
+    next_text: open PR, then land
+    when: {}
+    then: [open-pr, land]
+  - text: The task started from a written spec
+    next_text: finalize spec, then close
+    when: {from_written_spec: true}
+    then: [finalize-spec]
+
+skip:
+  - stage: review
+    reason: copy, flag, or config only
+    text: |
+      may be skipped when the whole diff is copy, docs, a flag flip, or config.
+      Say in the report that it was skipped and why.
+    when: {copy_flag_or_config_only: true}
+
+checks:
+  - id: tests-pass
+    stage: review
+    text: "`make test` passes (Go tests, `node web/run-tests.mjs`, and `scripts/check-private-paths.sh`), with the last 20 lines pasted into the report."
+    params: {tail_lines: 20}
+    decided_by: evidence
+  - id: build-clean
+    stage: review
+    text: "`go vet ./...` and `make build` are clean (`make simcap` too when simcap changed)."
+    decided_by: evidence
+  - id: ui-exercised
+    stage: review
+    text: For browser viewer changes, the change was exercised against a running server and captured.
+    when: {ui_change: true}
+    decided_by: evidence
+  - id: perf-bench
+    stage: review
+    text: Before/after median and p95 latency on an unclaimed simulator/emulator booted through Loupe, naming device + UDID/serial and confirming shutdown and claim release.
+    when: {perf_change: true}
+    decided_by: evidence
+  - id: owned-paths
+    stage: review
+    text: The diff stays inside the slice's owned paths, or the task's paths when unsliced.
+    decided_by: diff
+  - id: never-and-done
+    stage: review
+    text: Nothing in the diff breaks the spec's NEVER line, and the result meets DONE MEANS.
+    decided_by: reviewer
+
+hotspots: []
+
+slices:
+  min_independent_pieces: 3
+  interfaces_slice: 0
+  kinds:
+    interfaces: slice.interfaces
+    services: slice.services
+    hotspot: slice.hotspot
+    config: slice.config
+
+limits:
+  two_strikes: {attempts: 2, rescopes: 1}
+  constraints: {per_brief: 10, max_age_days: 180}
