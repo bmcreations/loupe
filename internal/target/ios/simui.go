@@ -126,7 +126,16 @@ func (s *Simulator) dumpTree(ctx context.Context, w, h int) (*target.UI, error) 
 	if err != nil {
 		return nil, fmt.Errorf("accessibility dump: %w", err)
 	}
-	return parseAXTree([]byte(out), w, h)
+	ui, err := parseAXTree([]byte(out), w, h)
+	if err != nil {
+		return nil, err
+	}
+	if len(ui.Root.Children) != 0 && s.canHit(ctx) {
+		if to, err := s.Rotation(ctx); err == nil && (to == 1 || to == 3) {
+			s.alignLandscapeTree(ctx, ui, to)
+		}
+	}
+	return ui, nil
 }
 
 // fillBars fills in bars that list no children (simfill.go), or the whole
@@ -138,7 +147,7 @@ func (s *Simulator) fillBars(ctx context.Context, ui *target.UI) {
 		return
 	}
 	if s.canHit(ctx) {
-		_ = fillByHit(ui, func(x, y int) (*target.Node, error) { return s.hitAt(ctx, x, y, ui.Scale) })
+		_ = fillByHit(ui, func(x, y int) (*target.Node, error) { return s.hitAt(ctx, x, y, ui) })
 	}
 }
 

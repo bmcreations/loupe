@@ -3,6 +3,7 @@ package ios
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -535,5 +536,75 @@ func TestAXStartupNoRoot(t *testing.T) {
 	axStartupLimit = time.Millisecond
 	if _, err := s.Inspect(t.Context()); err != nil || uiRequests(t, log) != 1 {
 		t.Fatalf("past the limit: %v, commands %v", err, commands(t, log))
+	}
+}
+
+// simcap reports a portrait application frame even when the app's elements
+// are in landscape points. A hit takes a framebuffer point and returns the
+// element in the same coordinates as the dump.
+func TestInspectLandscapeTap(t *testing.T) {
+	for _, tc := range []struct {
+		name, orientation string
+		rotation          int
+		second            [2]int
+		bounds            [4]int
+		center            [2]int
+	}{
+		{"left", "landscapeLeft", 1, [2]int{645, 570}, [4]int{720, 60, 840, 1080}, [2]int{780, 570}},
+		{"right", "landscapeRight", 3, [2]int{525, 1962}, [4]int{330, 1452, 450, 2472}, [2]int{390, 1962}},
+		{"portraitOnly", "landscapeLeft", 0, [2]int{570, 525}, [4]int{60, 330, 1080, 450}, [2]int{570, 390}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, dir, logPath := inspectingSim(t)
+			yes := true
+			s.hitCap = &yes
+			// simcap receives points, not the pixels sent to Tap.
+			hit := func(center [2]int) string { return fmt.Sprintf("hit %d %d", center[0]/3, center[1]/3) }
+			occluded := fmt.Sprint(tc.rotation != 0)
+			about := `{"role":"AXButton","label":"About","frame":[20,110,340,40],"occluded":` + occluded + `}`
+			// In landscape left this centre still lies inside its old bounds.
+			second := `{"role":"AXButton","label":"Second","frame":[20,155,340,40],"occluded":` + occluded + `}`
+			script := `#!/bin/sh
+while read -r line; do
+  echo "$line" >> "` + logPath + `"
+  case "$line" in
+    route) echo "ok hub" ;;
+    size) echo "ok 1170 2532" ;;
+    "orient get") echo "ok ` + tc.orientation + ` unlocked" ;;
+    ui) echo 'ok {"role":"AXApplication","frame":[0,0,390,844],"children":[{"role":"AXGroup","children":[` + second + "," + about + `]}]}' ;;
+    "` + hit(tc.center) + `") echo 'ok ` + about + `' ;;
+    "` + hit(tc.second) + `") echo 'ok ` + second + `' ;;
+    hit*) echo 'ok {}' ;;
+    *) echo ok ;;
+  esac
+done
+`
+			if err := os.WriteFile(filepath.Join(dir, "simcap"), []byte(script), 0755); err != nil {
+				t.Fatal(err)
+			}
+			ctx := context.Background()
+			ui, err := s.Inspect(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if ui.Rotation != tc.rotation || ui.Width != 1170 || ui.Height != 2532 || ui.Root.Bounds != [4]int{0, 0, 1170, 2532} {
+				t.Errorf("unexpected rotation or framebuffer: %+v", ui)
+			}
+			buttons := ui.Root.Children[0].Children
+			if buttons[0].Center != tc.second || buttons[0].Occluded {
+				t.Errorf("Second = %+v, want visible at %v", buttons[0], tc.second)
+			}
+			n := buttons[1]
+			if n.Bounds != tc.bounds || n.Center != tc.center || n.Occluded {
+				t.Errorf("About = %+v, want visible %v at %v", n, tc.bounds, tc.center)
+			}
+			if err := s.Tap(ctx, n.Center[0], n.Center[1]); err != nil {
+				t.Fatal(err)
+			}
+			cmds := commands(t, logPath)
+			if got, want := cmds[len(cmds)-1], fmt.Sprintf("tap_%d_%d", tc.center[0], tc.center[1]); got != want {
+				t.Errorf("sent %s, want %s", got, want)
+			}
+		})
 	}
 }

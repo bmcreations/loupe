@@ -103,3 +103,75 @@ func (s *Simulator) contentRotation(ctx context.Context) int {
 	}
 	return simContentRotation(to)
 }
+
+// simcap gives the application the framebuffer's size, but its descendants
+// are in the app's coordinates. A left turn draws the app clockwise in the
+// framebuffer. Rotate both edges of each rectangle, then derive its centre.
+func turnAXFrame(n *target.Node, w, h, to int) {
+	b := n.Bounds
+	if b == [4]int{} {
+		return
+	}
+	switch to {
+	case 1:
+		b = [4]int{w - b[3], b[0], w - b[1], b[2]}
+	case 3:
+		b = [4]int{b[1], h - b[2], b[3], h - b[0]}
+	default:
+		return
+	}
+	n.Bounds = b
+	n.Center = [2]int{(b[0] + b[2]) / 2, (b[1] + b[3]) / 2}
+}
+
+// A turned device can still show a portrait-only app or the Home Screen.
+// Confirm the turn with a hit outside the element's original bounds before
+// applying it to the tree. simcap also tested occlusion at the unturned
+// centres, so restore elements that answer at their actual centres.
+func (s *Simulator) alignLandscapeTree(ctx context.Context, ui *target.UI, to int) {
+	// Work on the descendants only. The root already spans the framebuffer.
+	nodes := append([]*target.Node(nil), ui.Root.Children...)
+	for i := 0; i < len(nodes); i++ {
+		nodes = append(nodes, nodes[i].Children...)
+	}
+
+	confirmed := false
+	visible := make(map[*target.Node]bool)
+	budget := fillMaxProbes
+	for _, n := range nodes {
+		if confirmed && !n.Occluded {
+			continue
+		}
+		turned := *n
+		turnAXFrame(&turned, ui.Width, ui.Height, to)
+		if !onScreen(&turned, ui) {
+			continue
+		}
+		x, y := turned.Center[0], turned.Center[1]
+		hit, err := s.hitAt(ctx, x, y, ui)
+		if err != nil {
+			break
+		}
+		if hit != nil && keyOf(hit) == keyOf(n) {
+			visible[n] = true
+			// Where the two rectangles overlap, a hit proves visibility
+			// once we know the orientation, but cannot tell us the turn.
+			b := n.Bounds
+			if x < b[0] || x >= b[2] || y < b[1] || y >= b[3] {
+				confirmed = true
+			}
+		}
+		budget--
+		if budget == 0 {
+			break
+		}
+	}
+	if !confirmed {
+		return
+	}
+	ui.Rotation = to
+	for _, n := range nodes {
+		turnAXFrame(n, ui.Width, ui.Height, to)
+		n.Occluded = !onScreen(n, ui) || (n.Occluded && !visible[n])
+	}
+}
