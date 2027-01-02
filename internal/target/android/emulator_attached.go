@@ -148,13 +148,21 @@ func (e *Emulator) PressKey(ctx context.Context, keycode int) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	// Stay on the stream so the key waits for any preceding TypeText burst.
+	if in.liveStream() != nil {
+		return in.PressKey(ctx, keycode)
+	}
 	if key, ok := emulatorKeys[keycode]; ok && in.Info().Ready() {
 		if c, err := e.controller(in.Info().Serial); err == nil {
-			if err := c.sendInput(ctx, "sendKey", encodeKey(key)); err == nil {
+			err := c.sendInput(ctx, "sendKey", encodeKey(key))
+			if err == nil {
 				return nil
 			}
 			if ctx.Err() != nil {
 				return ctx.Err()
+			}
+			if !inputNotApplied(err) {
+				return err
 			}
 		}
 	}

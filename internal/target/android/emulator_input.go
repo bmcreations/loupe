@@ -48,6 +48,16 @@ func (c emulatorController) sendInput(ctx context.Context, method string, data [
 	return err
 }
 
+// Only these responses rule out delivery. A timeout or lost connection can
+// come after the emulator has already applied the input.
+func inputNotApplied(err error) bool {
+	switch status.Code(err) {
+	case codes.Unimplemented, codes.Unauthenticated, codes.PermissionDenied:
+		return true
+	}
+	return false
+}
+
 type touchPanel struct{ w, h, rotation int }
 
 type inputDisplayKey struct{}
@@ -141,9 +151,9 @@ func (e *Emulator) touch(ctx context.Context, x, y, x2, y2, ms int, fallback fun
 	}
 	if in := e.current(); in != nil && in.Info().Ready() && !e.Paused() && !e.pause.stopping.Load() {
 		release := e.hold()
-		sent, err := e.touchGRPC(ctx, in, x, y, x2, y2, ms)
+		handled, err := e.touchGRPC(ctx, in, x, y, x2, y2, ms)
 		release()
-		if sent {
+		if handled {
 			return err
 		}
 		if ctx.Err() != nil {
@@ -158,8 +168,7 @@ func (e *Emulator) touch(ctx context.Context, x, y, x2, y2, ms int, fallback fun
 	return fallback(in)
 }
 
-// Only fall back before a successful down. Replaying a partial gesture
-// could act on a different screen.
+// A false result means the down couldn't have landed and adb can take over.
 func (e *Emulator) touchGRPC(ctx context.Context, in *Device, x, y, x2, y2, ms int) (bool, error) {
 	serial := in.Info().Serial
 	c, err := e.controller(serial)
@@ -176,11 +185,14 @@ func (e *Emulator) touchGRPC(ctx context.Context, in *Device, x, y, x2, y2, ms i
 		return false, nil
 	}
 	if err := c.sendInput(ctx, "sendTouch", encodeTouch(x, y, 1)); err != nil {
-		// A deadline can race with the controller accepting the down.
-		if ctx.Err() != nil || status.Code(err) == codes.DeadlineExceeded {
-			_ = c.sendInput(context.WithoutCancel(ctx), "sendTouch", encodeTouch(x, y, 0))
+		if inputNotApplied(err) {
+			return false, err
 		}
-		return false, err
+		_ = c.releaseTouch(ctx, x, y)
+		if ctx.Err() != nil {
+			return true, ctx.Err()
+		}
+		return true, err
 	}
 	return true, c.finishTouch(ctx, x, y, x2, y2, time.Duration(ms)*time.Millisecond)
 }
@@ -211,11 +223,21 @@ func (c emulatorController) finishTouch(ctx context.Context, x, y, x2, y2 int, d
 			break
 		}
 	}
-	upErr := c.sendInput(context.WithoutCancel(ctx), "sendTouch", encodeTouch(px, py, 0))
+	upErr := c.releaseTouch(ctx, px, py)
 	if err != nil {
 		return err
 	}
 	return upErr
+}
+
+func (c emulatorController) releaseTouch(ctx context.Context, x, y int) error {
+	ctx = context.WithoutCancel(ctx)
+	up := encodeTouch(x, y, 0)
+	// The gesture still owns the contact, so a second up is safe.
+	if err := c.sendInput(ctx, "sendTouch", up); err != nil {
+		return c.sendInput(ctx, "sendTouch", up)
+	}
+	return nil
 }
 
 func swipePoint(x, y, x2, y2, i, steps int) (int, int) {

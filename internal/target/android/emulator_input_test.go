@@ -6,9 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/bmcreations/loupe/internal/scrcpy"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -139,13 +141,19 @@ func TestEmulatorInputGRPC(t *testing.T) {
 }
 
 func TestEmulatorInputFallback(t *testing.T) {
-	for _, mode := range []string{"missing", "unimplemented", "override"} {
+	for _, mode := range []string{"missing", "unimplemented", "unauthenticated", "permission denied", "override"} {
 		t.Run(mode, func(t *testing.T) {
 			var handler func(string, []byte) ([]byte, error)
 			if mode != "missing" {
 				handler = func(method string, _ []byte) ([]byte, error) {
 					if mode == "override" && strings.HasSuffix(method, "sendTouch") {
 						t.Errorf("touch sent for a scaled display")
+					}
+					switch mode {
+					case "unauthenticated":
+						return nil, status.Error(codes.Unauthenticated, "bad token")
+					case "permission denied":
+						return nil, status.Error(codes.PermissionDenied, "not allowed")
 					}
 					return nil, status.Error(codes.Unimplemented, "unsupported")
 				}
@@ -173,6 +181,89 @@ func TestEmulatorInputFallback(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestEmulatorAmbiguousInputDoesNotReplay(t *testing.T) {
+	for _, code := range []codes.Code{codes.DeadlineExceeded, codes.Unavailable} {
+		t.Run(code.String(), func(t *testing.T) {
+			down, up := encodeTouch(1000, 42, 1), encodeTouch(1000, 42, 0)
+			calls := make(chan []byte, 8)
+			e, argv := inputEmulator(t, func(_ string, data []byte) ([]byte, error) {
+				calls <- bytes.Clone(data)
+				if bytes.Equal(data, up) {
+					return nil, nil
+				}
+				if code == codes.DeadlineExceeded {
+					// The controller applied the input before the 500ms RPC deadline.
+					time.Sleep(600 * time.Millisecond)
+					return nil, nil
+				}
+				return nil, status.Error(code, "lost response")
+			})
+			if err := e.Tap(t.Context(), 42, 79); status.Code(err) != code {
+				t.Errorf("tap: got %v, want %v", err, code)
+			}
+			if err := e.PressKey(t.Context(), 4); status.Code(err) != code {
+				t.Errorf("key: got %v, want %v", err, code)
+			}
+			if log := strings.Join(readArgv(t, argv), "\n"); strings.Contains(log, "input ") {
+				t.Errorf("replayed via adb: %s", log)
+			}
+			if len(calls) != 3 || !bytes.Equal(<-calls, down) || !bytes.Equal(<-calls, up) || !bytes.Equal(<-calls, encodeKey("GoBack")) {
+				t.Error("want one down, one release and one key")
+			}
+		})
+	}
+}
+
+func TestEmulatorRetriesOnlyRelease(t *testing.T) {
+	for _, failTwice := range []bool{false, true} {
+		t.Run(fmt.Sprintf("failTwice=%v", failTwice), func(t *testing.T) {
+			var downs, ups atomic.Int32
+			e, argv := inputEmulator(t, func(_ string, data []byte) ([]byte, error) {
+				if bytes.Equal(data, encodeTouch(1000, 42, 1)) {
+					downs.Add(1)
+				} else if !bytes.Equal(data, encodeTouch(1000, 42, 0)) {
+					t.Errorf("unexpected input: %x", data)
+				} else if ups.Add(1) == 1 || failTwice {
+					return nil, status.Error(codes.Unavailable, "release failed")
+				}
+				return nil, nil
+			})
+			want := codes.OK
+			if failTwice {
+				want = codes.Unavailable
+			}
+			if err := e.Tap(t.Context(), 42, 79); status.Code(err) != want {
+				t.Errorf("tap: got %v, want %v", err, want)
+			}
+			if downs.Load() != 1 || ups.Load() != 2 || strings.Contains(strings.Join(readArgv(t, argv), " "), "input ") {
+				t.Errorf("want only one down and two releases, got %d downs and %d releases", downs.Load(), ups.Load())
+			}
+		})
+	}
+}
+
+func TestEmulatorKeyFollowsStreamText(t *testing.T) {
+	e, argv := inputEmulator(t, func(string, []byte) ([]byte, error) {
+		t.Error("key bypassed the live stream")
+		return nil, nil
+	})
+	// A closed control socket makes the stream route observable without a device.
+	st := &adbStream{sess: &scrcpy.Session{}}
+	if err := e.current().track(st); err != nil {
+		t.Fatal(err)
+	}
+	defer st.untrack()
+	if err := e.TypeText(t.Context(), "hi"); err == nil || !strings.Contains(err.Error(), "control socket") {
+		t.Fatalf("text: %v", err)
+	}
+	if err := e.PressKey(t.Context(), 66); err == nil || !strings.Contains(err.Error(), "control socket") {
+		t.Errorf("key: %v", err)
+	}
+	if time.Now().Before(st.settleUntil) || strings.Contains(strings.Join(readArgv(t, argv), " "), "input ") {
+		t.Error("key skipped the stream's text wait or fell back to adb")
 	}
 }
 
