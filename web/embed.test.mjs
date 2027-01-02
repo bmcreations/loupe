@@ -1443,4 +1443,78 @@ await test('app.js never sizes a window from an embedded view', () => {
   assert.match(calls[0], /if \(peek\.active && !embedded &&/);
 });
 
+await test('t3.device.* v1 handshake replies with strict v:1 + nonce on every message and maps openSource to openFile', async () => {
+  const posted = [];
+  let listener;
+  const parent = { postMessage(msg, origin) { posted.push({ msg, origin }); } };
+  const win = {
+    location: { search: '?embed=1&follow=active' },
+    parent,
+    addEventListener(type, fn) { if (type === 'message') listener = fn; },
+    removeEventListener() {},
+    setTimeout,
+    clearTimeout,
+  };
+  let themed = null;
+  let hosted = null;
+  let selected = null;
+  let followMode = 'active';
+  const bridge = mountBridge(win, {
+    mountFollow(_w, { notify }) {
+      return {
+        following: () => true,
+        view: () => ({ view: 'target', target: 'sim:1' }),
+        snapshot: () => ({ view: 'target', target: 'sim:1', label: 'iPhone 17', mode: followMode, paused: false, claim: null, targets: [{ id: 'sim:1', label: 'iPhone 17', os: 'ios', state: 'booted' }], booting: false }),
+        setMode(m) { followMode = m; notify(); },
+        selectTarget(id) { selected = id; },
+        picked() {}, resume() {}, wake() {}, noteRows() {}, stop() {},
+      };
+    },
+    capabilities: async () => ['follow'],
+    currentTarget: () => 'sim:1',
+    targetEpoch: () => 1,
+    onHosted(h) { hosted = h; },
+    onTheme(t) { themed = t; },
+    onAction(name) {
+      if (name === 'capture') return { target: 'sim:1', dataUrl: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB', width: 1, height: 1 };
+    },
+    extraState: () => ({ humanHeld: false, inspectActive: false, flagActive: false }),
+  });
+
+  listener({ source: parent, origin: 't3code://app', data: { type: 't3.device.hello', v: 1, nonce: 'n-t3', hostActions: true, hostFlag: true } });
+  await new Promise((r) => setTimeout(r, 10));
+
+  assert.deepEqual(hosted, { hostActions: true });
+  const ready = posted.find((p) => p.msg.type === 't3.device.ready');
+  assert.ok(ready, 'expected t3.device.ready');
+  assert.equal(ready.msg.v, 1);
+  assert.equal(ready.msg.nonce, 'n-t3');
+  assert.ok(ready.msg.capabilities.includes('hostFlag'));
+
+  const state = posted.find((p) => p.msg.type === 't3.device.state');
+  assert.ok(state, 'expected t3.device.state');
+  assert.equal(state.msg.v, 1);
+  assert.equal(state.msg.nonce, 'n-t3');
+
+  // Cross-prefix message must be ignored once t3.device.* is negotiated
+  listener({ source: parent, origin: 't3code://app', data: { type: 'loupe.selectTarget', v: 1, nonce: 'n-t3', target: 'sim:bad' } });
+  assert.equal(selected, null);
+
+  listener({ source: parent, origin: 't3code://app', data: { type: 't3.device.selectTarget', v: 1, nonce: 'n-t3', target: 'sim:1' } });
+  assert.equal(selected, 'sim:1');
+
+  listener({ source: parent, origin: 't3code://app', data: { type: 't3.device.theme', v: 1, nonce: 'n-t3', theme: { bg: '#09090b' } } });
+  assert.deepEqual(themed, { bg: '#09090b' });
+
+  bridge.openSource({ source: 'Sources/CheckoutView.swift:42' });
+  const openFile = posted.find((p) => p.msg.type === 't3.device.openFile');
+  assert.deepEqual(openFile?.msg, { type: 't3.device.openFile', v: 1, nonce: 'n-t3', file: 'Sources/CheckoutView.swift', line: 42 });
+
+  bridge.flagRaised(7, 'sim:1');
+  const flagRaised = posted.find((p) => p.msg.type === 't3.device.flagRaised');
+  assert.deepEqual(flagRaised?.msg, { type: 't3.device.flagRaised', v: 1, nonce: 'n-t3', flagId: 7, target: 'sim:1' });
+
+  bridge.stop();
+});
+
 if (failures) { console.log(`${failures} failed`); process.exit(1); }
