@@ -94,9 +94,9 @@ With a `page`, the entry also carries it as a path on loupe:
 
 ```
 POST /api/extensions
-{"name": "slipway", "url": "http://127.0.0.1:18500", "label": "Slipway", "page": "/"}
+{"name": "slipway", "url": "http://127.0.0.1:18470", "label": "Builds", "page": "/"}
 
-{"name": "slipway", "label": "Slipway", "path": "/api/ext/slipway/", "page": "/api/ext/slipway/"}
+{"name": "slipway", "label": "Builds", "path": "/api/ext/slipway/", "page": "/api/ext/slipway/"}
 ```
 
 A body that breaks a rule gets 400 with `{"error": "..."}`. Loupe keeps at
@@ -971,6 +971,12 @@ its child, so nothing else has to keep it running. `loupe ext remove <name>`
 stops it and deletes it. Both are in [cli.md](cli.md); the routes behind them
 are in [agent-api.md](agent-api.md).
 
+| Index name | Extension | Default API port |
+| --- | --- | --- |
+| `liveswap` | [liveswap](getting-started.md#6-add-liveswap) | 18492 |
+| `metro` | [Metrobridge](#metro-react-native-logs) | 18493 |
+| `slipway` | [Slipway](getting-started.md#7-add-slipway) | 18470 |
+
 ### The contract
 
 loupe has no per-extension build or run settings, so every managed
@@ -1044,7 +1050,8 @@ URL for an unofficial one, what it tracks and the commit that resolved to,
 its port, and the environment from `ext add`. The port is the index's when
 it is free at `ext add`, else any free one, and it is kept, so a restarted
 extension is where running apps expect it. `ext remove` deletes the name's
-whole directory, data included.
+whole directory, data included. Slipway keeps builds outside this
+directory, so removing it leaves them in place.
 
 ### Restart and stop
 

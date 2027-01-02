@@ -87,8 +87,8 @@ serve on it:
 ```sh
 tailscale cert my-mac.tailnet-0000.ts.net
 ./loupe -addr :18456 \
-  -tls-cert my-mac.tailnet-0000.ts.net.crt \
-  -tls-key my-mac.tailnet-0000.ts.net.key
+  -tls-cert "$PWD/my-mac.tailnet-0000.ts.net.crt" \
+  -tls-key "$PWD/my-mac.tailnet-0000.ts.net.key"
 ```
 
 Any certificate the phone trusts works the same way. loupe serves TLS
@@ -476,6 +476,52 @@ directory, so the path names the project:
 
 `loupe ext remove liveswap` stops it and deletes loupe's copy. liveswap's
 README covers which edits it can swap and what each answer means.
+
+## 7. Add Slipway
+
+[Slipway](https://github.com/bmcreations/slipway) stores iOS and Android
+builds on your Mac. For install links, put the Mac and phone on the same
+Tailscale network and start loupe with absolute paths to the certificate
+and key as in [step 3](#3-open-it-on-your-phone). Slipway uses that pair
+to serve links on the Mac's tailnet address on port 18471.
+
+If you already run `slipway serve`, follow the
+[migration steps](https://github.com/bmcreations/slipway/blob/main/docs/loupe.md#moving-from-standalone)
+first. Both copies use the same data directory.
+
+```sh
+loupe ext add slipway
+```
+
+Open **Builds** in loupe's drawer. If port 18470 is busy, loupe picks
+another API port and keeps it. In that case, export the `SLIPWAY_SERVER`
+value shown on **Builds** in your shell.
+
+The extension starts the server. For the shell commands, run
+`go install ./cmd/slipway` in a Slipway checkout and make sure `slipway`
+is on your `PATH`.
+
+### Your first build
+
+Add a [`.slipway.json` build recipe](https://github.com/bmcreations/slipway/blob/main/docs/config.md)
+to your app's repository. From the directory containing that file, allow
+Slipway to run jobs for the project and restart it to read the change.
+
+```sh
+slipway projects add .
+loupe ext add slipway
+```
+
+Slipway refuses jobs until you add a project. You can also build in your
+shell and upload the result with one command.
+
+```sh
+slipway build ios     # or slipway build android
+```
+
+Open the printed link on your phone. If install links are off, **Builds**
+shows why and still lists the upload. Removing the extension with
+`loupe ext remove slipway` leaves your builds in place.
 
 ## Next
 

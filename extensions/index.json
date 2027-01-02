@@ -1,4 +1,5 @@
 {
   "liveswap": {"url": "https://github.com/bmcreations/liveswap", "ref": "1831ae723989501e44251d3f2a231de62ae04108", "port": 18492},
-  "metro": {"url": "https://github.com/bmcreations/metrobridge", "ref": "e07a4ceae7149723cf14860d270f9bbe2d5098ad", "port": 18493}
+  "metro": {"url": "https://github.com/bmcreations/metrobridge", "ref": "e07a4ceae7149723cf14860d270f9bbe2d5098ad", "port": 18493},
+  "slipway": {"url": "https://github.com/bmcreations/slipway", "ref": "0aa21739c9c546596d5601a5cf48ba9aef7dccc3", "port": 18470}
 }

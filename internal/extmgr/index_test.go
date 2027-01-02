@@ -125,6 +125,23 @@ func TestResolveSourceOfficial(t *testing.T) {
 	}
 }
 
+func TestResolveSourceSlipway(t *testing.T) {
+	got, err := ResolveSource(EmbeddedIndex(), "slipway", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := Source{
+		Name:     "slipway",
+		URL:      "https://github.com/bmcreations/slipway",
+		Ref:      "0aa21739c9c546596d5601a5cf48ba9aef7dccc3",
+		Official: true,
+		Port:     18470,
+	}
+	if got != want {
+		t.Fatalf("ResolveSource(slipway) = %+v, want %+v", got, want)
+	}
+}
+
 func TestResolveSourceUnknown(t *testing.T) {
 	_, err := ResolveSource(EmbeddedIndex(), "nope", "", "")
 	var unknown *UnknownError

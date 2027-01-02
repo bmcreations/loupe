@@ -36,6 +36,7 @@ The top-level `README.md` says what loupe does. Start with
 | Doc | What's in it |
 | --- | --- |
 | [getting-started.md](getting-started.md#6-add-liveswap) | Adding liveswap with `loupe ext add`, launching an app with and without it, and calling `apply` after an edit |
+| [getting-started.md](getting-started.md#7-add-slipway) | Adding Slipway, enabling build jobs for a project and opening the first install link on your phone |
 | [extensions.md](extensions.md#managed-extensions) | What `ext add` does: the repo shape loupe builds, which commit it runs, where it keeps the copy, restarts, and who may add one |
 | [cli.md](cli.md#adding-an-extension) | `loupe ext add` and `ext remove`, what they print, and the master token they need |
 | [mcp.md](mcp.md#tools) | The `list_extensions` and `call_extension` tools, which the CLI runs as `ext list` and `ext call` |

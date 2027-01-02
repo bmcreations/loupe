@@ -127,7 +127,10 @@ can't do.
   swaps a code edit into a running debug app.
   [Metrobridge](docs/extensions.md#metro-react-native-logs) reads React Native
   logs and finds component definitions in Hermes development builds.
-  Install it with `loupe ext add metro`, or [write your own extension](docs/extensions.md).
+  Install it with `loupe ext add metro`.
+  [Slipway](docs/getting-started.md#7-add-slipway) keeps iOS and Android
+  builds on your Mac and gives you install links for your phone.
+  You can also [write your own extension](docs/extensions.md).
 
 ## Security
 
