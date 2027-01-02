@@ -2,6 +2,7 @@ package ios
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -148,6 +149,50 @@ func TestPromptsFromCapturedTrees(t *testing.T) {
 	}
 	if d := p.ChoiceAt(603, 1354); d != nil {
 		t.Errorf("the title finds %+v", d)
+	}
+}
+
+func TestFindPromptKeepsReadingThroughDismissal(t *testing.T) {
+	cat, err := loadPromptCatalogue(promptRoot(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	promptCatalogues.Lock()
+	if promptCatalogues.byRuntime == nil {
+		promptCatalogues.byRuntime = make(map[string]promptLoad)
+	}
+	promptCatalogues.byRuntime[t.Name()] = promptLoad{cat: cat}
+	promptCatalogues.Unlock()
+	t.Cleanup(func() {
+		promptCatalogues.Lock()
+		delete(promptCatalogues.byRuntime, t.Name())
+		promptCatalogues.Unlock()
+	})
+
+	s, dir := frontSimulator(t, "frontapp", settingsFront)
+	if p := s.PromptIn(t.Context(), readPromptTree(t, "sim-de-contacts")); p == nil {
+		t.Fatal("inspection missed the prompt")
+	}
+	// AX already reports Settings, but a fresh tree still has the prompt.
+	frontReply(t, dir, "ui", `ok {"role":"AXApplication","label":" ","frame":[0,0,402,874],"children":[{"role":"AXStaticText","label":"Allow “Notes” to access your contacts?","frame":[0,100,300,30]},{"role":"AXButton","label":"Continue","frame":[0,150,300,30]}]}`)
+	if p, err := s.FindPrompt(t.Context()); err != nil || p == nil || p.Permission != "contacts" {
+		t.Fatalf("visible prompt = %v, %v", p, err)
+	}
+	frontReply(t, dir, "ui", `ok {"role":"AXApplication","label":" ","frame":[0,0,402,874]}`)
+	for i := 0; i < 2; i++ {
+		if _, err := s.FindPrompt(t.Context()); !errors.Is(err, target.ErrScreenBetween) {
+			t.Fatalf("dismissing prompt = %v", err)
+		}
+	}
+	frontReply(t, dir, "ui", `ok {"role":"AXApplication","label":"Settings","frame":[0,0,402,874]}`)
+	for i := 0; i < 2; i++ {
+		if p, err := s.FindPrompt(t.Context()); p != nil || err != nil {
+			t.Fatalf("back in Settings = %v, %v", p, err)
+		}
+	}
+	want := []string{"size", "ui", "size", "ui", "size", "ui", "size", "ui", "caps", "frontapp"}
+	if got := commands(t, filepath.Join(dir, "commands")); !reflect.DeepEqual(got, want) {
+		t.Fatalf("commands %v, want %v", got, want)
 	}
 }
 
