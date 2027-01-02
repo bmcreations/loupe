@@ -1,0 +1,31 @@
+# The app the headless iOS gates run. Built unsigned for generic/platform=iOS,
+# the way a normal device build is made, then prepared by internal/target/iosapp.
+name: HeadlessFixture
+options:
+  bundleIdPrefix: dev.bmcreations.loupe
+  deploymentTarget: { iOS: "17.0" }
+settings:
+  SWIFT_VERSION: "5.0"
+  TARGETED_DEVICE_FAMILY: "1"
+targets:
+  HeadlessFixture:
+    type: application
+    platform: iOS
+    sources: [Sources]
+    dependencies: [{ target: LoadProbe }]
+    settings:
+      PRODUCT_BUNDLE_IDENTIFIER: dev.bmcreations.loupe.headlessfixture
+      SWIFT_OBJC_BRIDGING_HEADER: LoadProbe/LoadProbe.h
+      ASSETCATALOG_COMPILER_APPICON_NAME: ""
+      GENERATE_INFOPLIST_FILE: YES
+      MARKETING_VERSION: "1.2"
+      CURRENT_PROJECT_VERSION: "34"
+      INFOPLIST_KEY_UILaunchScreen_Generation: YES
+      INFOPLIST_KEY_UISupportedInterfaceOrientations: UIInterfaceOrientationPortrait
+  LoadProbe:
+    type: framework
+    platform: iOS
+    sources: [LoadProbe]
+    settings:
+      GENERATE_INFOPLIST_FILE: YES
+      PRODUCT_BUNDLE_IDENTIFIER: dev.bmcreations.loupe.headlessfixture.loadprobe
