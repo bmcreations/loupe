@@ -1,8 +1,10 @@
 package ios
 
 import (
+	"bytes"
 	"cmp"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -232,6 +234,8 @@ type Device struct {
 	phoneInput *bool
 	// phoneWifi is whether simcap has -phone-wifi, asked once per simcap.
 	phoneWifi *bool
+	// phoneShot is whether simcap has phoneshot, asked once per simcap.
+	phoneShot *bool
 
 	// xcrunner is the built XCUITest runner's products directory, or "";
 	// runner is its connection, made on the first touch below iOS 27.
@@ -303,6 +307,7 @@ func (d *Device) SetSimcap(bin string) {
 		d.dropInputLocked()
 		d.phoneInput = nil
 		d.phoneWifi = nil
+		d.phoneShot = nil
 	}
 	d.simcap = bin
 	d.mu.Unlock()
@@ -434,17 +439,59 @@ func (d *Device) CheckLaunch(bundle, activity string) error {
 	return nil
 }
 
-// Screenshot implements Screenshotter with `devicectl device capture
-// screenshot`, which Xcode 26.6 added for devices and simulators alike.
+func (d *Device) canPhoneShot(ctx context.Context) bool {
+	d.mu.Lock()
+	bin, id, known := d.simcap, d.info.Identifier, d.phoneShot
+	d.mu.Unlock()
+	if bin == "" || id == "" {
+		return false
+	}
+	if known == nil {
+		ok, err := simcapHas(ctx, bin, "phoneshot")
+		if err != nil {
+			return false
+		}
+		known = &ok
+		d.mu.Lock()
+		if d.simcap == bin {
+			d.phoneShot = known
+		}
+		d.mu.Unlock()
+	}
+	return *known
+}
+
+// devicectlScreenshot is a var so tests do not run devicectl.
+var devicectlScreenshot = func(ctx context.Context, device, path string) ([]byte, error) {
+	return exec.CommandContext(ctx, "xcrun", "devicectl", "device", "capture", "screenshot",
+		"--device", device, "--destination", path).CombinedOutput()
+}
+
+// Screenshot implements Screenshotter. When simcap supports `phoneshot`, it
+// captures directly over the open CoreDevice session in `simcap -phone-input`
+// (avoiding `xcrun devicectl` startup and device rediscovery), falling back to
+// `devicectl device capture screenshot` for older simcap builds or errors.
 func (d *Device) Screenshot(ctx context.Context) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	dir, err := os.MkdirTemp("", "loupe-iosshot")
 	if err != nil {
 		return nil, err
 	}
 	defer os.RemoveAll(dir)
 	path := filepath.Join(dir, "shot.png")
-	out, err := exec.CommandContext(ctx, "xcrun", "devicectl", "device", "capture", "screenshot",
-		"--device", d.device(), "--destination", path).CombinedOutput()
+	if d.canPhoneShot(ctx) {
+		if raw, err := d.screenshotLive(ctx, path); err == nil {
+			d.ClearAppFileFailures()
+			return raw, nil
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		_ = os.Remove(path)
+	}
+	out, err := devicectlScreenshot(ctx, d.device(), path)
 	if err != nil {
 		return nil, fmt.Errorf("devicectl screenshot: %v: %s", err, strings.TrimSpace(string(out)))
 	}
@@ -453,8 +500,23 @@ func (d *Device) Screenshot(ctx context.Context) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if len(raw) < len(target.PNGMagic) || string(raw[:len(target.PNGMagic)]) != string(target.PNGMagic) {
+	if !bytes.HasPrefix(raw, target.PNGMagic) {
 		return nil, fmt.Errorf("devicectl screenshot did not write a PNG (%d bytes)", len(raw))
+	}
+	return raw, nil
+}
+
+func (d *Device) screenshotLive(ctx context.Context, path string) ([]byte, error) {
+	b64 := base64.StdEncoding.EncodeToString([]byte(path))
+	if _, err := d.do(ctx, 0, "shot %s", b64); err != nil {
+		return nil, err
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	if !bytes.HasPrefix(raw, target.PNGMagic) {
+		return nil, fmt.Errorf("simcap phoneshot did not write a PNG (%d bytes)", len(raw))
 	}
 	return raw, nil
 }

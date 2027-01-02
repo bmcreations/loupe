@@ -2,8 +2,10 @@ package ios
 
 import (
 	"bufio"
+	"bytes"
 	"cmp"
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -1001,15 +1003,39 @@ func (s *Simulator) ScreenSize(ctx context.Context) (int, int, error) {
 	return w, h, nil
 }
 
-// Screenshot implements Screenshotter through simctl, which writes a file:
-// `-` as the path names a file called "-" rather than stdout. It took
-// 0.47-0.57s on an iPhone 17 simulator.
+// canShot is whether simcap's -caps lists screenshot. A -caps that gave no
+// answer is not cached, so a slow start is asked again on the next capture.
+func (s *Simulator) canShot(ctx context.Context) bool {
+	if s.simcap == "" {
+		return false
+	}
+	if lockContext(ctx, &s.pbImageMu) != nil {
+		return false
+	}
+	defer s.pbImageMu.Unlock()
+	if s.shotCap == nil {
+		has, err := simcapHas(ctx, s.simcap, "screenshot")
+		if err != nil {
+			return false
+		}
+		s.shotCap = &has
+	}
+	return *s.shotCap
+}
+
+// Screenshot implements Screenshotter. When simcap supports `screenshot`, it
+// captures the live IOSurface directly through the persistent input helper
+// (~10-20ms) and falls back to `simctl io screenshot` for older simcap builds
+// or unsupported surfaces (e.g. non-opaque alpha or unexpected pixel formats).
 //
-// On a simulator with two panels it names the lit one, as simcap reports it.
-// Left to choose, simctl took the iPhone Duo's outer panel while it was
-// unfolded and dark.
+// On a simulator with two panels, the simctl fallback names the lit panel as
+// simcap reports it: left to choose, simctl took the iPhone Duo's outer panel
+// while it was unfolded and dark.
 func (s *Simulator) Screenshot(ctx context.Context) ([]byte, error) {
 	if err := s.requireBooted(); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	dir, err := os.MkdirTemp("", "loupe-simshot")
@@ -1018,18 +1044,51 @@ func (s *Simulator) Screenshot(ctx context.Context) ([]byte, error) {
 	}
 	defer os.RemoveAll(dir)
 	path := filepath.Join(dir, "shot.png")
+	if s.canShot(ctx) {
+		if raw, err := s.screenshotLive(ctx, path); err == nil {
+			return raw, nil
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		_ = os.Remove(path)
+	}
+	return s.screenshotSimctl(ctx, path)
+}
+
+func (s *Simulator) screenshotLive(ctx context.Context, path string) ([]byte, error) {
+	b64 := base64.StdEncoding.EncodeToString([]byte(path))
+	if _, err := s.input().do(ctx, 0, "shot %s", b64); err != nil {
+		return nil, err
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	if !bytes.HasPrefix(raw, target.PNGMagic) {
+		return nil, fmt.Errorf("simcap shot did not write a PNG (%d bytes)", len(raw))
+	}
+	return raw, nil
+}
+
+// simctlScreenshot is a var so tests do not run simctl.
+var simctlScreenshot = func(ctx context.Context, udid string, args ...string) ([]byte, error) {
+	return simctlCmd(ctx, udid, args...).CombinedOutput()
+}
+
+func (s *Simulator) screenshotSimctl(ctx context.Context, path string) ([]byte, error) {
 	args := []string{"io", s.UDID(), "screenshot", "--type=png"}
 	if id := s.litDisplay(ctx); id > 0 {
 		args = append(args, fmt.Sprintf("--display=%d", id))
 	}
-	if out, err := simctlCmd(ctx, s.UDID(), append(args, path)...).CombinedOutput(); err != nil {
+	if out, err := simctlScreenshot(ctx, s.UDID(), append(args, path)...); err != nil {
 		return nil, fmt.Errorf("simctl screenshot: %v: %s", err, strings.TrimSpace(string(out)))
 	}
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
-	if len(raw) < len(target.PNGMagic) || string(raw[:len(target.PNGMagic)]) != string(target.PNGMagic) {
+	if !bytes.HasPrefix(raw, target.PNGMagic) {
 		return nil, fmt.Errorf("simctl screenshot did not write a PNG (%d bytes)", len(raw))
 	}
 	return raw, nil

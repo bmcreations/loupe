@@ -198,7 +198,12 @@ look for prompts on an iPhone or a cloud device.
 ### `GET /api/screenshot?target=<id>`
 
 Returns one PNG of the framebuffer at the device's own resolution. It needs no
-open session. A target with no screenshot support (synthetic) answers 501.
+open session. iOS simulators read the live `IOSurface` through `simcap`
+(falling back to `simctl`), Android emulators read the host framebuffer over
+the emulator's local gRPC controller (falling back to ADB), and ADB devices
+compress raw `screencap` with `gzip -1` and encode PNG on the host (falling
+back to `screencap -p`). A target with no screenshot support (synthetic)
+answers 501.
 
 ## Input
 
