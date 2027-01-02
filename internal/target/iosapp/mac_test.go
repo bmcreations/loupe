@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 )
@@ -129,11 +128,8 @@ func TestPrepareRefusesToOverwriteTheBuild(t *testing.T) {
 }
 
 func TestHelperCache(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
-	cache, err := CacheDir()
-	if err != nil {
-		t.Fatal(err)
-	}
+	_, own := pruneFolders(t)
+	helpers := filepath.Join(own, "helpers")
 	// A compiler that fails leaves nothing behind.
 	fake := t.TempDir()
 	if err := os.WriteFile(filepath.Join(fake, "xcrun"), []byte("#!/bin/sh\ncase \"$*\" in *clang*) exit 1;; esac\nexec /usr/bin/xcrun \"$@\"\n"), 0o755); err != nil {
@@ -144,12 +140,12 @@ func TestHelperCache(t *testing.T) {
 	if _, err := Helper(t.Context()); err == nil {
 		t.Fatal("built without a compiler")
 	}
-	if left, _ := filepath.Glob(filepath.Join(cache, "*")); len(left) > 0 {
+	if left, _ := filepath.Glob(filepath.Join(helpers, "*")); len(left) > 0 {
 		t.Errorf("a failed build left %v", left)
 	}
 	t.Setenv("PATH", path)
 
-	old, recent := filepath.Join(cache, "helper-old"), filepath.Join(cache, "helper-recent")
+	old, recent := filepath.Join(helpers, "0123456789ab"), filepath.Join(helpers, "bbbbbbbbbbbb")
 	for _, dir := range []string{old, recent} {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			t.Fatal(err)
@@ -197,27 +193,100 @@ func TestHelperCache(t *testing.T) {
 }
 
 func TestCloseStopsTheWholeGroup(t *testing.T) {
-	i := &Instance{Log: filepath.Join(t.TempDir(), "app.log"), sock: filepath.Join(t.TempDir(), "s"), done: make(chan struct{})}
-	i.cmd = exec.Command("/bin/sh", "-c", "sleep 60 & echo $!; wait")
-	if err := i.start(); err != nil {
+	_, own := pruneFolders(t)
+	data, dir, err := openData(realTemp(t))
+	if err != nil {
 		t.Fatal(err)
 	}
-	var child int
-	for deadline := time.Now().Add(5 * time.Second); child == 0 && time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+	defer data.Close()
+	i := &Instance{Log: filepath.Join(dir, logName), sock: filepath.Join(own, "sock", "0000aaaa"), done: make(chan struct{})}
+	i.cmd = exec.Command("/bin/sh", "-c", "sleep 60 & echo $!; wait")
+	// The system's sh starts another shell in its place, which is the app here.
+	if err := i.start(data, "/bin/bash"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(i.Close)
+	record := filepath.Join(own, "runs", "0000aaaa.json")
+	expectThere(t, true, record)
+	var child process
+	for deadline := time.Now().Add(5 * time.Second); child.pid == 0 && time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
 		if f, err := os.Open(i.Log); err == nil {
 			line, _ := bufio.NewReader(f).ReadString('\n')
-			child, _ = strconv.Atoi(strings.TrimSpace(line))
+			pid, _ := strconv.Atoi(strings.TrimSpace(line))
 			f.Close()
+			if p, ok := processByID(pid); ok && p.program == "/bin/sleep" {
+				child = p
+			}
 		}
 	}
-	if child == 0 {
+	if child.pid == 0 {
 		t.Fatal("no child")
 	}
-	defer syscall.Kill(child, syscall.SIGKILL)
+	defer end(child)
 	i.Close()
-	for deadline := time.Now().Add(2 * time.Second); syscall.Kill(child, 0) == nil; time.Sleep(10 * time.Millisecond) {
+	expectThere(t, false, record)
+	for deadline := time.Now().Add(2 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		if p, ok := processByID(child.pid); !ok || p.started != child.started {
+			return
+		}
 		if time.Now().After(deadline) {
 			t.Fatal("the app's child outlived it")
 		}
 	}
+}
+
+// The app can write in its data folder, and Loupe writes there before the next
+// launch, outside the sandbox.
+func TestDataFolderLinks(t *testing.T) {
+	for _, name := range []string{"", "tmp", "Library", "Library/Preferences"} {
+		dir, outside := realTemp(t), realTemp(t)
+		data := filepath.Join(dir, "data")
+		if err := os.MkdirAll(filepath.Dir(filepath.Join(data, name)), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outside, filepath.Join(data, name)); err != nil {
+			t.Fatal(err)
+		}
+		root, _, err := openData(data)
+		if err == nil {
+			root.Close()
+		}
+		if err == nil || !strings.Contains(err.Error(), "link") {
+			t.Errorf("a link in place of data/%s: %v", name, err)
+		}
+		if left, err := os.ReadDir(outside); err != nil || len(left) > 0 {
+			t.Errorf("a link in place of data/%s led to %v, %v", name, left, err)
+		}
+	}
+
+	data, outside := realTemp(t), realTemp(t)
+	preferences := filepath.Join(data, "Library/Preferences/com.apple.Accessibility.plist")
+	if err := os.MkdirAll(filepath.Dir(preferences), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// A link to a file, and a second name for one.
+	linked, twin := write(t, filepath.Join(outside, "linked"), "mine"), write(t, filepath.Join(outside, "twin"), "mine")
+	if err := os.Symlink(linked, preferences); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(twin, filepath.Join(data, logName)); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 { // the second time over Loupe's own files
+		root, _, err := openData(data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		log, err := createLog(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		log.Write([]byte("hello"))
+		log.Close()
+		root.Close()
+	}
+	expectFile(t, linked, "mine")
+	expectFile(t, twin, "mine")
+	expectFile(t, preferences, accessibilityOn)
+	expectFile(t, filepath.Join(data, logName), "hello")
 }

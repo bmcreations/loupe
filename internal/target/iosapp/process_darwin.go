@@ -31,7 +31,7 @@ func processByID(pid int) (process, bool) {
 }
 
 func describe(info *unix.KinfoProc) (process, bool) {
-	p := process{pid: int(info.Proc.P_pid), parent: int(info.Eproc.Ppid), group: int(info.Eproc.Pgid), started: info.Proc.P_starttime.Nano()}
+	p := process{pid: int(info.Proc.P_pid), parent: int(info.Eproc.Ppid), started: info.Proc.P_starttime.Nano()}
 	// The number of arguments, then the program's path.
 	args, err := unix.SysctlRaw("kern.procargs2", p.pid)
 	if err != nil || len(args) < 4 {

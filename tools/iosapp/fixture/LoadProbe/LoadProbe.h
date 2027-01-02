@@ -5,6 +5,8 @@ const char *LoadProbeResult(void);
 int ProbeTCP(const char *ipv4, int port);
 int ProbeWrite(const char *path);
 int ProbeUnixSocket(const char *path);
+// Lists a folder. 1 means the system refused.
+int ProbeList(const char *path);
 // A child process and a signal, neither of which the app may use.
 int ProbeExec(const char *path);
 int ProbeSignal(int pid);

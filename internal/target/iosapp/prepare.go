@@ -61,6 +61,13 @@ type Prepared struct {
 
 // Remove deletes the copy and the Mac's record of it.
 func (p Prepared) Remove() error {
+	ctx, cancel := context.WithTimeout(context.Background(), startLimit)
+	defer cancel()
+	return locked(ctx, func(*store) error { return p.remove() })
+}
+
+// remove is Remove for a caller that holds the store.
+func (p Prepared) remove() error {
 	_ = exec.Command(lsregister, "-u", p.App).Run() // fails when it never ran
 	return os.RemoveAll(p.App)
 }
@@ -343,10 +350,13 @@ func Prepare(ctx context.Context, src, dir string) (Prepared, error) {
 			return p, err
 		}
 	}
-	if err := os.RemoveAll(final); err != nil {
-		return p, err
-	}
-	if err := os.Rename(p.App, final); err != nil {
+	err = locked(ctx, func(*store) error {
+		if err := os.RemoveAll(final); err != nil {
+			return err
+		}
+		return os.Rename(p.App, final)
+	})
+	if err != nil {
 		return p, err
 	}
 	p.App, p.Executable = final, filepath.Join(final, program)

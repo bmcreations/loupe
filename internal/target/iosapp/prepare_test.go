@@ -145,8 +145,13 @@ func TestSocketPath(t *testing.T) {
 }
 
 func TestLogFileKeepsTheEnd(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "app.log")
-	log, err := createLog(path)
+	path := filepath.Join(t.TempDir(), logName)
+	data, err := os.OpenRoot(filepath.Dir(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer data.Close()
+	log, err := createLog(data)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -157,6 +162,7 @@ func TestLogFileKeepsTheEnd(t *testing.T) {
 		}
 	}
 	log.Write([]byte("last words\n"))
+	end := log.tail()
 	log.Close()
 	b, err := os.ReadFile(path)
 	if err != nil {
@@ -165,7 +171,7 @@ func TestLogFileKeepsTheEnd(t *testing.T) {
 	if len(b) > logLimit || len(b) < logLimit/4 || !strings.HasSuffix(string(b), "last words\n") {
 		t.Errorf("the log has %d bytes and ends in %q", len(b), b[max(0, len(b)-20):])
 	}
-	if end := logTail(path); len(end) > tailSize || !strings.HasSuffix(end, "last words\n") {
+	if len(end) > tailSize || !strings.HasSuffix(end, "last words\n") {
 		t.Errorf("the tail has %d bytes", len(end))
 	}
 }

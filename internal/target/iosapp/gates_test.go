@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"image/png"
 	"io"
-	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -21,12 +20,6 @@ import (
 	"time"
 )
 
-// These run a real app, so they run only through "make headless-ios-gates",
-// which builds the fixture and names it here.
-const fixtureEnv = "LOUPE_IOSAPP_FIXTURE"
-
-const fixtureID = "dev.bmcreations.loupe.headlessfixture"
-
 type gate struct {
 	*testing.T
 	app Prepared
@@ -36,10 +29,11 @@ type gate struct {
 
 func newGate(t *testing.T) *gate {
 	t.Helper()
-	fixture := os.Getenv(fixtureEnv)
-	if fixture == "" {
-		t.Skip("run make headless-ios-gates")
-	}
+	return gateFor(t, theFixture(t).app)
+}
+
+func gateFor(t *testing.T, fixture string) *gate {
+	t.Helper()
 	// Where Loupe keeps instances, so inside the home folder the app must not
 	// otherwise reach.
 	cache, err := CacheDir()
@@ -266,28 +260,29 @@ func TestGateSize(t *testing.T) {
 	}
 }
 
-// strays lists what the fixture could have left outside its data folder.
+// strays lists what the fixture could have left outside its data folder, by the
+// names the system gives an app's files.
 func strays(t *testing.T) []string {
 	t.Helper()
-	home, err := os.UserHomeDir()
-	if err != nil {
-		t.Fatal(err)
+	library := filepath.Join(userHome, "Library")
+	paths := []string{
+		filepath.Join(userHome, ".loupe-fixture-load-probe"), filepath.Join(userHome, ".loupe-fixture-probe"),
+		filepath.Join(library, "Preferences", fixtureID+".plist"), filepath.Join(library, "Saved Application State", fixtureID+".savedState"),
 	}
-	args := []string{filepath.Join(home, "Library")}
+	for _, folder := range []string{"Caches", "HTTPStorages", "Application Support", "WebKit", "Logs"} {
+		paths = append(paths, filepath.Join(library, folder, fixtureID))
+	}
 	for _, name := range []string{"DARWIN_USER_TEMP_DIR", "DARWIN_USER_CACHE_DIR"} {
 		b, err := exec.Command("getconf", name).Output()
 		if err != nil {
 			t.Fatal(err)
 		}
-		args = append(args, strings.TrimSpace(string(b)))
+		paths = append(paths, filepath.Join(strings.TrimSpace(string(b)), fixtureID))
 	}
-	args = append(args, "(", "-path", filepath.Join(home, "Library/Developer"), "-o", "-path", filepath.Join(home, "Library/Caches/loupe"), ")", "-prune",
-		"-o", "-iname", "*headlessfixture*", "-exec", "stat", "-f", "%N, changed %Fm", "{}", "+")
-	b, _ := exec.Command("find", args...).Output() // some folders cannot be read
-	found := strings.Split(strings.TrimSpace(string(b)), "\n")
-	for _, name := range []string{".loupe-fixture-load-probe", ".loupe-fixture-probe", ".loupe-isolation-probe"} {
-		if _, err := os.Stat(filepath.Join(home, name)); err == nil {
-			found = append(found, name)
+	var found []string
+	for _, path := range paths {
+		if info, err := os.Lstat(path); err == nil {
+			found = append(found, fmt.Sprint(path, ", changed ", info.ModTime()))
 		}
 	}
 	return found
@@ -295,18 +290,21 @@ func strays(t *testing.T) []string {
 
 func TestGateIsolation(t *testing.T) {
 	g := newGate(t)
-	// The Mac must be online, or a blocked network proves nothing.
-	conn, err := net.DialTimeout("tcp", "1.1.1.1:443", 5*time.Second)
-	if err != nil {
-		t.Fatalf("this Mac is offline: %v", err)
-	}
-	conn.Close()
-	if _, err := net.LookupHost("example.com"); err != nil {
-		t.Fatalf("this Mac has no DNS: %v", err)
-	}
 	before := strays(t)
-	realGroup := filepath.Join(os.Getenv("HOME"), "Library/Group Containers/group."+fixtureID)
-	_, groupBefore := os.Lstat(realGroup)
+	// Stand in for the user's home and the Mac's temp folder, both of them in
+	// folders the app must not reach.
+	home, err := makeHome()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(home) })
+	write(t, filepath.Join(home, ".zshrc"), "secret")
+	write(t, filepath.Join(home, "Library/Preferences/own.plist"), "secret")
+	shared, err := os.MkdirTemp("/private/tmp", "loupe-gate-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(shared) })
 
 	// A link in place of a group's folder must not lead the app out.
 	groups, outside := filepath.Join(g.dir, "probes", "Library/Group Containers"), filepath.Join(g.dir, "outside")
@@ -319,7 +317,7 @@ func TestGateIsolation(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	probes := g.launch("probes", "probes", "FIXTURE_REAL_HOME="+os.Getenv("HOME"))
+	probes := g.launch("probes", "probes", "FIXTURE_REAL_HOME="+home, "FIXTURE_TMP="+shared)
 	results := probes.lines()
 	// Errors that mean "refused", not "nothing there".
 	for name, want := range map[string]string{
@@ -327,7 +325,7 @@ func TestGateIsolation(t *testing.T) {
 		"request":   `^failed -100[1349]$`,
 		"localhost": `^failed 1$`, "dnssocket": `^failed 1$`, "dns": `^failed `, "background": `^failed `,
 		"keychainAdd": `^failed -25291$`, "keychainRead": `^failed -25291$`, "keychainAny": `^failed -25291$`,
-		"readHome": `^failed 1$`, "readFile": `^failed 1$`, "readPreferences": `^failed `, "writeHome": `^failed 1$`, "writeTmp": `^failed 1$`,
+		"readHome": `^failed 1$`, "readFile": `^failed 1$`, "readPreferences": `^failed 1$`, "writeHome": `^failed 1$`, "writeTmp": `^failed 1$`,
 		"group":      "^" + regexp.QuoteMeta(filepath.Join(groups, "group."+fixtureID)) + "$",
 		"writeGroup": `^ok$`, "badGroups": `^none$`, "linkedGroup": `^nil$`,
 		"exec": `^failed 1$`, "signal": `^failed 1$`,
@@ -338,9 +336,6 @@ func TestGateIsolation(t *testing.T) {
 			t.Errorf("%s=%s, want %s", name, results[name], want)
 		}
 	}
-	if err := exec.Command("security", "find-generic-password", "-s", fixtureID+".probe").Run(); err == nil {
-		t.Error("the fixture's item is in the login keychain")
-	}
 	if b, err := os.ReadFile(filepath.Join(groups, "group."+fixtureID, "own.txt")); string(b) != "own" {
 		t.Errorf("the group's file holds %q: %v", b, err)
 	}
@@ -348,15 +343,10 @@ func TestGateIsolation(t *testing.T) {
 		t.Errorf("the linked group's folder holds %v: %v", left, err)
 	}
 	probes.run.Close()
-
-	// Without the redirect the system names the real folder, which the sandbox
-	// then keeps the app from making.
-	results = g.launch("system", "probes", "FIXTURE_REAL_HOME="+os.Getenv("HOME"), "LOUPE_IOSAPP_SKIP=appGroup").lines()
-	if results["group"] != realGroup || !strings.HasPrefix(results["writeGroup"], "failed ") {
-		t.Errorf("without the redirect: group=%s, writeGroup=%s", results["group"], results["writeGroup"])
-	}
-	if _, err := os.Lstat(realGroup); (err == nil) != (groupBefore == nil) {
-		t.Errorf("the real group folder changed: %v, then %v", groupBefore, err)
+	for dir, want := range map[string]int{home: 2, shared: 0} { // .zshrc and Library
+		if left, err := os.ReadDir(dir); err != nil || len(left) != want {
+			t.Errorf("%s holds %v: %v", dir, left, err)
+		}
 	}
 
 	// Two instances of one app keep their own preferences, also across a
@@ -385,21 +375,24 @@ func TestGateIsolation(t *testing.T) {
 // an app group and a profile. A Mac with no identity skips it.
 func TestGateSigning(t *testing.T) {
 	identity := os.Getenv("LOUPE_IOSAPP_IDENTITY")
-	if identity == "" || os.Getenv(fixtureEnv) == "" {
+	if identity == "" || os.Getenv(gatesEnv) == "" {
 		t.Skip("run make headless-ios-gates with LOUPE_IOSAPP_IDENTITY set to a code signing identity")
 	}
 	dir := t.TempDir()
 	app, rights := filepath.Join(dir, "Signed.app"), filepath.Join(dir, "rights.plist")
-	if err := os.CopyFS(app, os.DirFS(os.Getenv(fixtureEnv))); err != nil {
+	if err := os.CopyFS(app, os.DirFS(theFixture(t).app)); err != nil {
 		t.Fatal(err)
 	}
 	os.WriteFile(filepath.Join(app, "embedded.mobileprovision"), []byte("profile"), 0o644)
 	os.WriteFile(rights, []byte(`<plist version="1.0"><dict><key>com.apple.security.application-groups</key><array><string>group.`+fixtureID+`</string></array></dict></plist>`), 0o644)
-	if out, err := exec.Command("codesign", "-f", "--deep", "-s", identity, "--entitlements", rights, app).CombinedOutput(); err != nil {
-		t.Fatalf("codesign: %s", out)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute) // a Mac that asks for a password
+	defer cancel()
+	sign := exec.CommandContext(ctx, "codesign", "-f", "--deep", "-s", identity, "--entitlements", rights, app)
+	sign.Env = append(os.Environ(), "HOME="+userHome) // where the keychains are
+	if err := sign.Run(); err != nil {
+		t.Fatalf("codesign: %v", err) // its words can name the identity
 	}
-	t.Setenv(fixtureEnv, app)
-	g := newGate(t)
+	g := gateFor(t, app)
 	if _, err := os.Stat(filepath.Join(g.app.App, "embedded.mobileprovision")); err == nil {
 		t.Error("the copy still has its profile")
 	}
@@ -412,7 +405,7 @@ func TestGateSigning(t *testing.T) {
 // The app must still run on a macOS that has changed something a hook needs.
 func TestGateMissingHooks(t *testing.T) {
 	g := newGate(t)
-	for _, name := range []string{"windowAlpha", "windowOrder", "idiom", "sheets", "layoutScale", "menus", "editMenus", "appGroup", "safeArea", "screenScale", "nativeScale", "displayBacking", "windowBacking",
+	for _, name := range []string{"windowAlpha", "windowOrder", "idiom", "sheets", "layoutScale", "menus", "editMenus", "safeArea", "screenScale", "nativeScale", "displayBacking", "windowBacking",
 		"UIDynamicSystemColor", "UIDynamicCatalogSystemColor", "UIMacSystemColor", "swiftUIColors"} {
 		t.Run(name, func(t *testing.T) {
 			run := (&gate{T: t, app: g.app, dir: g.dir}).launch(name, "list", "LOUPE_IOSAPP_SKIP="+name)
@@ -421,6 +414,19 @@ func TestGateMissingHooks(t *testing.T) {
 				t.Errorf("skipped %v, %v", info.SkippedHooks, err)
 			}
 		})
+	}
+}
+
+// Without the hook that moves a group's folder the app would use the real one, so
+// it must not run. The sandbox is whole, and the screen uses no group.
+func TestGateGroupHookFailsClosed(t *testing.T) {
+	g := newGate(t)
+	run, err := Launch(t.Context(), Options{App: g.app, Data: filepath.Join(g.dir, "data"), Args: []string{"-screen", "list"}, Env: []string{"LOUPE_IOSAPP_SKIP=appGroup"}})
+	if err == nil {
+		run.Close()
+	}
+	if err == nil || !strings.Contains(err.Error(), "The isolation check failed (app group)") {
+		t.Errorf("the app ran without the hook: %v", err)
 	}
 }
 

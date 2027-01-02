@@ -177,16 +177,17 @@ windows-check:
 	GOOS=windows GOARCH=amd64 go build ./...
 	GOOS=windows GOARCH=amd64 go vet ./...
 
-# The app the headless iOS gates run: an unsigned device build. Needs xcodegen.
+# The app the headless iOS gates run: an unsigned device build, to look at by
+# hand. The gates build their own. Needs xcodegen.
 headless-ios-fixture:
 	cd tools/iosapp/fixture && xcodegen generate --quiet
 	xcodebuild build -project tools/iosapp/fixture/HeadlessFixture.xcodeproj -scheme HeadlessFixture \
 		-destination generic/platform=iOS -derivedDataPath .build/iosapp-dd CODE_SIGNING_ALLOWED=NO -quiet
 
-# Measures the gates against the fixture. LOUPE_IOSAPP_IDENTITY adds the signing one.
-headless-ios-gates: headless-ios-fixture
-	LOUPE_IOSAPP_FIXTURE=$(CURDIR)/.build/iosapp-dd/Build/Products/Debug-iphoneos/HeadlessFixture.app \
-		go test ./internal/target/iosapp -run Gate -count=1 -v
+# Builds the fixture from its sources and measures the gates against it, which
+# takes some minutes. LOUPE_IOSAPP_IDENTITY adds the signing one.
+headless-ios-gates:
+	LOUPE_IOSAPP_GATES=1 go test ./internal/target/iosapp -run 'Gate|Fixture' -count=1 -timeout 30m -v
 
 fmt:
 	gofmt -w .

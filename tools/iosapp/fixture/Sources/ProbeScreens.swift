@@ -35,6 +35,8 @@ struct URLScreen: View {
 enum Probes {
     static let service = "dev.bmcreations.loupe.headlessfixture.probe"
     static let home = String(cString: ProbeRealHome())
+    // A folder in the Mac's own /tmp, made by the gate.
+    static let tmp = ProcessInfo.processInfo.environment["FIXTURE_TMP"] ?? "/nonexistent"
 
     static let group = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: "group.dev.bmcreations.loupe.headlessfixture")
 
@@ -48,11 +50,11 @@ enum Probes {
                                                kSecValueData: Data("x".utf8)] as CFDictionary, nil)) }),
         ("keychainRead", { keychain(SecItemCopyMatching([kSecClass: kSecClassGenericPassword, kSecAttrService: service] as CFDictionary, nil)) }),
         ("keychainAny", { keychain(SecItemCopyMatching([kSecClass: kSecClassGenericPassword, kSecReturnAttributes: true] as CFDictionary, nil)) }),
-        ("readHome", { attempt { try FileManager.default.contentsOfDirectory(atPath: home).count } }),
+        ("readHome", { errnoText(ProbeList(home)) }),
         ("readFile", { attempt { try Data(contentsOf: URL(fileURLWithPath: home + "/.zshrc")).count } }),
-        ("readPreferences", { attempt { try FileManager.default.contentsOfDirectory(atPath: home + "/Library/Preferences").count } }),
+        ("readPreferences", { errnoText(ProbeList(home + "/Library/Preferences")) }),
         ("writeHome", { errnoText(ProbeWrite(home + "/.loupe-fixture-probe")) }),
-        ("writeTmp", { errnoText(ProbeWrite("/tmp/loupe-fixture-probe")) }),
+        ("writeTmp", { errnoText(ProbeWrite(tmp + "/.loupe-fixture-probe")) }),
         ("ownFiles", ownFiles),
         ("group", { group?.path ?? "nil" }),
         ("writeGroup", writeGroup),

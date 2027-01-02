@@ -5,10 +5,10 @@
 //
 // The sandbox guards against accidents: an app reaching real services or the
 // user's files. It is not a boundary against hostile code, so it is only for
-// builds you made from source. Reads are denied in the home folder, not allowed one by one:
-// the app can still read /Volumes, the shared user folder, /private/tmp and the user's
-// system temp and cache folders. An app with a __RESTRICT section never loads
-// the library, which is why Prepare refuses it.
+// builds you made from source. Reads are denied where users, disks and programs
+// keep their data, not allowed one by one: the app can still read the system and
+// installed software. An app with a __RESTRICT section never loads the library,
+// which is why Prepare refuses it.
 //
 // usage: loupe-iosapp-launch <executable> [argument ...]
 #include "isolate.h"
@@ -21,6 +21,9 @@
 #include <string.h>
 #include <unistd.h>
 #pragma clang diagnostic ignored "-Wdeprecated-declarations" // sandbox_init
+
+// Asking whether a file is there is not part of file-read*.
+#define READ "file-read* file-test-existence"
 
 static char profile[32768];
 
@@ -47,16 +50,20 @@ static const char *quote(const char *path) {
     return out;
 }
 
-// allow adds a rule for path, and lets its parent folders be looked up, not
-// listed.
-static void allow(const char *what, const char *filter, const char *path) {
-    add("(allow %s (%s \"%s\"))", what, filter, quote(path));
+// lookUp lets path and its parent folders be looked up, not listed.
+static void lookUp(const char *path) {
+    add("(allow file-read-metadata file-test-existence (literal \"%s\"))", quote(path));
     char dir[PATH_MAX];
     if (strlcpy(dir, path, sizeof dir) >= sizeof dir) fail("path");
     for (char *slash; (slash = strrchr(dir, '/')) && slash != dir;) {
         *slash = 0;
-        add("(allow file-read-metadata (literal \"%s\"))", quote(dir));
+        add("(allow file-read-metadata file-test-existence (literal \"%s\"))", quote(dir));
     }
+}
+
+static void allow(const char *what, const char *filter, const char *path) {
+    lookUp(path);
+    add("(allow %s (%s \"%s\"))", what, filter, quote(path));
 }
 
 static const char *setting(const char *name) {
@@ -83,17 +90,31 @@ int main(int argc, char **argv) {
     add("(deny lsopen)"); // opening a link would start the user's browser
 
     // A child would run without the library, and iOS lets an app start none.
-    // The one program that may start is the app, in place of this one.
+    // The one program that may start is the app, in place of this one, and only
+    // with an extension this process is given below. The library gives it up,
+    // as an app that started itself again would do so without the library.
     add("(deny process-fork)(deny process-exec*)(deny signal)(allow signal (target self))");
-    add("(allow process-exec (literal \"%s\"))", quote(argv[1]));
+    add("(allow process-exec (require-all (literal \"%s\") (extension \"" HANDOFF_CLASS "\")))", quote(argv[1]));
+    add("(deny file-issue-extension (extension-class \"" HANDOFF_CLASS "\"))");
 
     add("(deny file-write*)(allow file-write* (literal \"/dev/null\") (literal \"/dev/dtracehelper\") (literal \"/dev/tty\"))");
-    add("(deny file-read* (subpath \"%s\"))", quote(home));
-    add("(allow file-read-metadata (literal \"%s\"))", quote(home)); // the library looks it up again
-    allow("file-read*", "subpath", app);
-    allow("file-read*", "literal", helper);
-    allow("file-read* file-write*", "subpath", data);
-    allow("file-read* file-write*", "literal", sock);
+    static const char *closed[] = {CLOSED_FOLDERS};
+    for (size_t i = 0; i <= sizeof closed / sizeof *closed; i++) {
+        const char *folder = i < sizeof closed / sizeof *closed ? closed[i] : home;
+        add("(deny " READ " (subpath \"%s\")", quote(folder));
+        add(" (subpath \"/System/Volumes/Data%s\"))", quote(folder)); // its other name
+    }
+    lookUp(home); // the library looks it up again
+    allow(READ, "subpath", app);
+    allow(READ, "literal", helper);
+    allow(READ " file-write*", "subpath", data);
+    // The folder itself stays: Loupe opens it by name for the next launch.
+    add("(deny file-write-unlink file-write-create (literal \"%s\"))", quote(data));
+    allow(READ " file-write*", "literal", sock);
+
+    // Before the sandbox, which allows nobody to issue one.
+    char *pass = sandbox_extension_issue_file(HANDOFF_CLASS, argv[1], 0);
+    if (!pass) fail("handoff");
 
     char *error = NULL;
     if (sandbox_init(profile, 0, &error)) {
@@ -102,6 +123,11 @@ int main(int argc, char **argv) {
     }
     selfTest(home);
 
+    char handoff[32];
+    int64_t handle = sandbox_extension_consume(pass);
+    if (handle < 0) fail("handoff");
+    snprintf(handoff, sizeof handoff, "%lld", (long long)handle);
+    if (setenv(HANDOFF, handoff, 1)) fail("handoff");
     if (setenv("DYLD_INSERT_LIBRARIES", helper, 1)) fail("helper");
     execv(argv[1], argv + 1);
     fprintf(stderr, "loupe-iosapp: %s: %s\n", argv[1], strerror(errno));

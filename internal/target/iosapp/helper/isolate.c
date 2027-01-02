@@ -3,7 +3,9 @@
 // app's own frameworks load any code.
 #include "isolate.h"
 #include <dlfcn.h>
+#include <errno.h>
 #include <limits.h>
+#include <mach-o/dyld.h>
 #include <pthread.h>
 #include <pwd.h>
 #include <stdio.h>
@@ -70,7 +72,32 @@ __attribute__((used, section("__DATA,__interpose"))) static const struct { const
     {userByID, getpwuid}, {userByName, getpwnam}, {userByIDInto, getpwuid_r}, {userByNameInto, getpwnam_r},
 };
 
+extern char ***_NSGetEnviron(void);
+
+// endHandoff gives up the launcher's permission to become the app, and proves
+// that this program can no longer start itself.
+static void endHandoff(void) {
+#ifdef LOUPE_TEST_NO_LAUNCHER // as if the app had started on its own
+    unsetenv(HANDOFF);
+#endif
+    const char *handoff = getenv(HANDOFF);
+    if (!handoff || !*handoff) fail("no launcher");
+    // Set here, so the program did start itself.
+    if (!strcmp(handoff, HANDOFF_OVER)) fail("handoff");
+    if (sandbox_check(getpid(), NULL, FILTER_NONE) != 1) fail("no sandbox");
+
+    char *end, program[PATH_MAX];
+    uint32_t size = sizeof program;
+    int64_t handle = strtoll(handoff, &end, 10);
+    if (*end || sandbox_extension_release(handle)) fail("handoff");
+    if (_NSGetExecutablePath(program, &size) || setenv(HANDOFF, HANDOFF_OVER, 1)) fail("handoff");
+    execve(program, (char *[]){program, NULL}, *_NSGetEnviron());
+    if (errno != EPERM) fail("handoff");
+    unsetenv(HANDOFF);
+}
+
 void isolate(void) {
+    endHandoff();
     if (!movedHome()) fail("data folder");
     // Without it the preferences service is already connected by now.
     if (!getenv("__CFPREFERENCES_AVOID_DAEMON")) fail("preferences");

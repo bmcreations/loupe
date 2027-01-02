@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"os"
 	"os/exec"
@@ -24,6 +25,7 @@ const (
 	startLimit = 60 * time.Second
 	logLimit   = 4 << 20
 	tailSize   = 64 << 10
+	logName    = "app.log"
 )
 
 // Exit code of the launcher and the helper; see helper/selftest.c.
@@ -43,6 +45,7 @@ type Instance struct {
 	cmd   *exec.Cmd
 	sock  string
 	token string
+	tail  string // the end of the log, once the app has exited
 	hold  net.Conn
 	done  chan struct{}
 }
@@ -78,9 +81,17 @@ type logFile struct {
 	size int
 }
 
-func createLog(path string) (*logFile, error) {
-	f, err := os.Create(path)
-	return &logFile{file: f}, err
+// createLog makes a new log in data. The last one may have been replaced by the
+// app, with a link to one of the user's files.
+func createLog(data *os.Root) (*logFile, error) {
+	if err := data.Remove(logName); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nil, err
+	}
+	f, err := data.OpenFile(logName, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	return &logFile{file: f}, nil
 }
 
 func (l *logFile) Write(b []byte) (int, error) {
@@ -102,17 +113,10 @@ func (l *logFile) Write(b []byte) (int, error) {
 
 func (l *logFile) Close() error { return l.file.Close() }
 
-func logTail(path string) string {
-	f, err := os.Open(path)
-	if err != nil {
-		return ""
-	}
-	defer f.Close()
-	if info, err := f.Stat(); err == nil && info.Size() > tailSize {
-		_, _ = f.Seek(-tailSize, io.SeekEnd)
-	}
-	b, _ := io.ReadAll(io.LimitReader(f, tailSize))
-	return string(b)
+func (l *logFile) tail() string {
+	b := make([]byte, min(l.size, tailSize))
+	n, _ := l.file.ReadAt(b, int64(l.size-len(b)))
+	return string(b[:n])
 }
 
 // socketPath fails when the path does not fit a socket address, whose 104 bytes
@@ -125,55 +129,107 @@ func socketPath(dir, name string) (string, error) {
 	return path, nil
 }
 
+// openData opens an app's data folder, which it makes when needed, and returns
+// its real path. The app could write there before, so a link in place of a
+// folder is refused, and no file is written through one.
+func openData(path string) (_ *os.Root, real string, err error) {
+	data, real, err := openFolder(path)
+	if err != nil {
+		return nil, "", err
+	}
+	defer func() {
+		if err != nil {
+			data.Close()
+		}
+	}()
+	tmp, err := subfolder(data, "tmp")
+	if err != nil {
+		return nil, "", err
+	}
+	tmp.Close()
+	library, err := subfolder(data, "Library")
+	if err != nil {
+		return nil, "", err
+	}
+	defer library.Close()
+	preferences, err := subfolder(library, "Preferences")
+	if err != nil {
+		return nil, "", err
+	}
+	defer preferences.Close()
+	// The app builds its accessibility tree only while an assistive app is on.
+	// This is the app's own copy of that setting; the Mac's is not touched.
+	err = replaceFile(preferences, "com.apple.Accessibility.plist", []byte(accessibilityOn))
+	return data, real, err
+}
+
 // Launch starts the app and waits for its first window.
 func Launch(ctx context.Context, o Options) (*Instance, error) {
-	helper, err := Helper(ctx)
-	if err != nil {
+	if err := checkMac(); err != nil {
 		return nil, err
 	}
 	for _, v := range o.Env {
 		// The launcher would load them before the sandbox is up.
-		if strings.HasPrefix(v, "DYLD_") {
-			return nil, fmt.Errorf("An app's environment cannot set %s.", v)
+		if name, _, _ := strings.Cut(v, "="); strings.HasPrefix(name, "DYLD_") {
+			return nil, fmt.Errorf("An app's environment cannot set %s.", name)
 		}
 	}
-	cache, err := CacheDir()
+	data, real, err := openData(o.Data)
 	if err != nil {
 		return nil, err
 	}
-	socks := filepath.Join(cache, "sock")
-	for _, dir := range []string{socks, filepath.Join(o.Data, "tmp"), filepath.Join(o.Data, "Library", "Preferences")} {
-		if err := os.MkdirAll(dir, 0o700); err != nil {
-			return nil, err
-		}
+	defer data.Close()
+	o.Data = real
+	var i *Instance
+	// Held until the process is on record, as Prune may run in another Loupe.
+	if err := locked(ctx, func(s *store) (err error) {
+		i, err = s.launch(ctx, o, data)
+		return err
+	}); err != nil {
+		return nil, err
+	}
+	if err := i.waitReady(ctx); err != nil {
+		i.Close()
+		return nil, err
+	}
+	return i, nil
+}
+
+// launch starts the app in o for a caller that holds the store. o.Data is the
+// real path of data.
+func (s *store) launch(ctx context.Context, o Options, data *os.Root) (*Instance, error) {
+	helper, err := s.helper(ctx)
+	if err != nil {
+		return nil, err
 	}
 	// The sandbox matches real paths, not links to them.
-	paths := []*string{&o.App.App, &o.App.Executable, &o.Data, &socks, &helper}
-	for _, p := range paths {
+	for _, p := range []*string{&o.App.App, &o.App.Executable} {
 		if *p, err = filepath.EvalSymlinks(*p); err != nil {
 			return nil, err
 		}
 	}
-	// Keeps another Loupe from pruning the copy.
+	if !holds(o.App.App, o.App.Executable) {
+		return nil, fmt.Errorf("The program %s is not in the app.", o.App.Executable)
+	}
+	// Keeps the copy from being pruned for unusedLimit.
 	now := time.Now()
 	if err := os.Chtimes(o.App.App, now, now); err != nil {
 		return nil, err
 	}
-	// The app builds its accessibility tree only while an assistive app is on.
-	// This is the app's own copy of that setting; the Mac's is not touched.
-	seed := filepath.Join(o.Data, "Library", "Preferences", "com.apple.Accessibility.plist")
-	if err := os.WriteFile(seed, []byte(accessibilityOn), 0o600); err != nil {
+	socks, err := subfolder(s.root, "sock")
+	if err != nil {
 		return nil, err
 	}
+	socks.Close()
 	secret := make([]byte, 24)
 	if _, err := rand.Read(secret); err != nil {
 		return nil, err
 	}
 	i := &Instance{
-		Log: filepath.Join(o.Data, "app.log"), done: make(chan struct{}),
+		Log: filepath.Join(o.Data, logName), done: make(chan struct{}),
 		token: hex.EncodeToString(secret[4:]),
 	}
-	if i.sock, err = socketPath(socks, hex.EncodeToString(secret[:4])); err != nil {
+	if i.sock, err = socketPath(filepath.Join(s.dir, "sock"), hex.EncodeToString(secret[:4])); err != nil {
 		return nil, err
 	}
 	// The launcher applies the sandbox and then becomes the app. There is no
@@ -192,35 +248,48 @@ func Launch(ctx context.Context, o Options) (*Instance, error) {
 		"LOUPE_IOSAPP_SOCKET="+i.sock, "LOUPE_IOSAPP_TOKEN="+i.token,
 		"LOUPE_IOSAPP_APP="+o.App.App, "LOUPE_IOSAPP_DATA="+o.Data, "LOUPE_IOSAPP_NETWORK=blocked",
 	)...)
-	if err := i.start(); err != nil {
-		return nil, err
-	}
-	if err := i.waitReady(ctx); err != nil {
-		i.Close()
-		return nil, err
-	}
-	return i, nil
+	return i, i.start(data, o.App.Executable)
 }
 
-// start runs i.cmd in a process group of its own, with its output in i.Log.
-func (i *Instance) start() error {
-	log, err := createLog(i.Log)
+// start runs i.cmd, which becomes app, in a process group of its own, with its
+// output in a new log in data, and puts it on record. When it fails nothing is
+// left running.
+func (i *Instance) start(data *os.Root, app string) error {
+	log, err := createLog(data)
 	if err != nil {
 		return err
 	}
 	i.cmd.Stdout, i.cmd.Stderr = log, log
 	i.cmd.SysProcAttr = target.ProcGroupAttr()
 	i.cmd.WaitDelay = time.Second // for a child that keeps the output open
-	if err := i.cmd.Start(); err != nil {
+	s, err := openStore()
+	if err != nil {
 		log.Close()
 		return err
 	}
+	if err := i.cmd.Start(); err != nil {
+		log.Close()
+		s.Close()
+		return err
+	}
+	name := filepath.Base(i.sock)
+	// Before Wait, so the process id cannot be another's yet.
+	recordErr := s.record(name, i.cmd.Process.Pid, i.cmd.Path, app)
 	go func() {
 		_ = i.cmd.Wait()
+		i.tail = log.tail()
 		log.Close()
-		os.Remove(i.sock)
+		s.forget(name)
+		s.Close()
 		close(i.done)
 	}()
+	if recordErr != nil {
+		i.Close()
+		// One that ended at once has an exit code to report.
+		if !errors.Is(recordErr, errNoProcess) {
+			return recordErr
+		}
+	}
 	return nil
 }
 
@@ -259,7 +328,7 @@ func (i *Instance) waitReady(ctx context.Context) error {
 // exitError says why an app that has exited did.
 func (i *Instance) exitError() error {
 	if i.cmd.ProcessState.ExitCode() == exitIsolation {
-		_, check, _ := strings.Cut(logTail(i.Log), "isolation check failed (")
+		_, check, _ := strings.Cut(i.tail, "isolation check failed (")
 		check, _, _ = strings.Cut(check, ")\n")
 		return fmt.Errorf("The isolation check failed (%s), so the app was stopped before it ran.", check)
 	}

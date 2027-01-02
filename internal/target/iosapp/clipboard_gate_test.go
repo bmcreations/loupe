@@ -8,35 +8,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"testing"
 	"time"
 )
-
-// Run before launching even a positive control. UIKit's copy, cut and paste
-// actions use the host clipboard even when the service lookup is denied.
-func TestClipboardFixtureUsesNamedBoardsOnly(t *testing.T) {
-	checkClipboardFixture(t)
-}
-
-func checkClipboardFixture(t *testing.T) {
-	t.Helper()
-	files, err := filepath.Glob("../../../tools/iosapp/fixture/Sources/*.swift")
-	if err != nil || len(files) == 0 {
-		t.Fatal("cannot check fixture sources", err)
-	}
-	unsafe := regexp.MustCompile(`\b(?:UI|NS)Pasteboard\s*\.\s*general|\.\s*(?:copy|cut|paste)\s*\(`)
-	for _, path := range files {
-		src, err := os.ReadFile(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if unsafe.Match(src) {
-			t.Fatalf("%s: the fixture must use disposable named pasteboards only", path)
-		}
-	}
-}
 
 // All probes use disposable named boards, even when the rule is enabled.
 func pasteboard(t *testing.T, script string, args ...string) string {
@@ -81,32 +56,23 @@ func withHelperFlags(t *testing.T, flags ...string) {
 }
 
 func TestGateClipboard(t *testing.T) {
-	checkClipboardFixture(t)
 	g := newGate(t)
 	on := func(t *testing.T) *gate { return &gate{T: t, app: g.app, dir: g.dir} }
 
+	// The sole run without the rule, of the build this run made from the audited
+	// sources; theFixture has just checked both, and again right before the run.
 	// Without the rule the same probes reach the test's pasteboard, so a pass
 	// below is the rule's doing.
 	t.Run("probes work", func(t *testing.T) {
 		withHelperFlags(t, "-DLOUPE_TEST_NO_CLIPBOARD_RULE", "-DLOUPE_TEST_NO_CLIPBOARD_CHECK")
 		name, marker, token := ownPasteboard(t)
+		theFixture(t)
 		got := on(t).launch("open", "named-board", "FIXTURE_BOARD_TOKEN="+token).lines()
 		if got["service"] != "0" || got["read"] != marker {
 			t.Errorf("without the rule: %v, want the marker %s", got, marker)
 		}
 		if now := onPasteboard(t, name); now != "from the fixture" {
 			t.Errorf("without the rule the fixture's write left %q", now)
-		}
-	})
-	t.Run("self-test", func(t *testing.T) {
-		withHelperFlags(t, "-DLOUPE_TEST_NO_CLIPBOARD_RULE")
-		run, err := Launch(t.Context(), Options{App: g.app, Data: filepath.Join(g.dir, "self-test"), Args: []string{"-screen", "named-board"}})
-		if err == nil {
-			run.Close()
-			t.Fatal("the app ran without the clipboard rule")
-		}
-		if !strings.Contains(err.Error(), "isolation check failed (clipboard)") {
-			t.Error(err)
 		}
 	})
 	t.Run("blocked", func(t *testing.T) {

@@ -2,6 +2,7 @@
 // behaviour, so each checks that what it replaces exists and is skipped, by
 // name, when it does not: the app still runs, and info says what is missing.
 #import "iosapp.h"
+#import "isolate.h"
 #import <fcntl.h>
 #import <sys/stat.h>
 
@@ -180,7 +181,8 @@ void installHooks(void) {
     // Copied: the app may change its environment.
     const char *data = getenv("LOUPE_IOSAPP_DATA");
     dataFolder = data ? strdup(data) : NULL;
-    replace(@"appGroup", "NSFileManager", "containerURLForSecurityApplicationGroupIdentifier:", "@@", (IMP)groupFolder);
+    // Without it the app would be given the folder in the user's home.
+    if (!replace(@"appGroup", "NSFileManager", "containerURLForSecurityApplicationGroupIdentifier:", "@@", (IMP)groupFolder)) fail("app group");
     replace(@"safeArea", "UIWindowScene", "_safeAreaInsetsForInterfaceOrientation:statusBarHidden:statusBarAxis:", "{UIEdgeInsets=dddd}qBq", (IMP)phoneInsets);
     phoneColors();
     // Without these the app draws at the Mac display's scale.

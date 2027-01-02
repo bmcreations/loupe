@@ -2,8 +2,9 @@ package iosapp
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
-	"fmt"
+	"io"
 	"io/fs"
 	"net"
 	"os"
@@ -13,22 +14,20 @@ import (
 	"strings"
 	"syscall"
 	"time"
-
-	"github.com/bmcreations/loupe/internal/target"
 )
 
 // process is one of this user's running programs.
 type process struct {
-	pid, parent, group int
-	started            int64
-	program            string // the path it was started from
+	pid, parent int
+	started     int64
+	program     string // the path it was started from
 }
 
-// Prune clears what earlier runs left in the cache folder: apps whose Loupe is
-// gone, control sockets no process holds, and copies and helpers unused for
-// unusedLimit. keep names the folders, one per app, whose copy stays however
-// old it is. Another Loupe may share the folder, so nothing in use is touched,
-// and an app's data never is.
+// Prune clears what earlier runs left: apps whose Loupe is gone, control sockets
+// no process holds, and copies and helpers unused for unusedLimit. keep names
+// the folders in CacheDir, one per app, whose copy stays however old it is.
+// Another Loupe may share the folders, so nothing in use is touched, and an
+// app's data never is.
 func Prune(ctx context.Context, keep []string) error {
 	if checkMac() != nil {
 		return nil
@@ -37,66 +36,54 @@ func Prune(ctx context.Context, keep []string) error {
 	if err != nil {
 		return err
 	}
-	return prune(ctx, cache, keep)
+	return locked(ctx, func(s *store) error {
+		// Processes first: they hold sockets and copies.
+		return errors.Join(stopLeftovers(ctx, s), pruneSockets(ctx, s), pruneCopies(cache, keep), pruneHelpers(s, ""))
+	})
 }
 
-func prune(ctx context.Context, cache string, keep []string) error {
-	cache, err := filepath.EvalSymlinks(cache)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil
-	} else if err != nil {
-		return err
-	}
-	// Processes first: they hold sockets and copies.
-	err = errors.Join(stopLeftovers(ctx, cache), pruneSockets(ctx, filepath.Join(cache, "sock")), pruneCopies(cache, keep))
-	helperMu.Lock()
-	defer helperMu.Unlock()
-	pruneHelpers(cache, "")
-	return err
-}
-
-// stopLeftovers ends the apps in cache whose Loupe is gone. A process whose
-// parent ends becomes launchd's, which is process 1.
-func stopLeftovers(ctx context.Context, cache string) error {
-	all, err := processes()
+// stopLeftovers ends the processes on record whose Loupe is gone, and drops the
+// records of those that have ended.
+func stopLeftovers(ctx context.Context, s *store) error {
+	runs, err := subfolder(s.root, "runs")
 	if err != nil {
 		return err
 	}
-	var failed error
-	for _, p := range all {
-		if p.parent != 1 || !holds(cache, p.program) {
+	defer runs.Close()
+	entries, err := fs.ReadDir(runs.FS(), ".")
+	for _, e := range entries {
+		name, found := strings.CutSuffix(e.Name(), ".json")
+		if !found || !runName().MatchString(name) || !e.Type().IsRegular() {
 			continue
 		}
-		// Its id may be another's by now.
-		if now, ok := processByID(p.pid); !ok || now != p {
+		var r run
+		if f, openErr := runs.Open(e.Name()); openErr != nil {
 			continue
-		}
-		signal := target.SignalPID
-		if p.group == p.pid {
-			signal = target.SignalGroup
-		}
-		if err := signal(p.pid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
-			failed = errors.Join(failed, fmt.Errorf("could not stop %s: %w", p.program, err))
-			continue
-		}
-		for deadline := time.Now().Add(2 * time.Second); ; time.Sleep(10 * time.Millisecond) {
-			if now, ok := processByID(p.pid); !ok || now.started != p.started {
-				break
+		} else {
+			decodeErr := json.NewDecoder(io.LimitReader(f, 64<<10)).Decode(&r)
+			f.Close()
+			if decodeErr != nil {
+				continue // not one of ours
 			}
-			if ctx.Err() != nil || time.Now().After(deadline) {
-				failed = errors.Join(failed, fmt.Errorf("%s is still running", p.program))
-				break
-			}
+		}
+		gone, stopErr := r.stop(ctx)
+		if err = errors.Join(err, stopErr); gone {
+			err = errors.Join(err, runs.Remove(e.Name()))
 		}
 	}
-	return failed
+	return err
 }
 
-func pruneSockets(ctx context.Context, dir string) error {
-	entries, err := readDir(dir)
+func pruneSockets(ctx context.Context, s *store) error {
+	socks, err := subfolder(s.root, "sock")
+	if err != nil {
+		return err
+	}
+	defer socks.Close()
+	entries, err := fs.ReadDir(socks.FS(), ".")
 	for _, e := range entries {
-		if path := filepath.Join(dir, e.Name()); e.Type() == fs.ModeSocket && abandoned(ctx, path) {
-			err = errors.Join(err, os.Remove(path))
+		if e.Type() == fs.ModeSocket && runName().MatchString(e.Name()) && abandoned(ctx, filepath.Join(s.dir, "sock", e.Name())) {
+			err = errors.Join(err, socks.Remove(e.Name()))
 		}
 	}
 	return err
@@ -122,16 +109,22 @@ func abandoned(ctx context.Context, path string) bool {
 // pruneCopies removes prepared copies, and what Prepare left when it was cut
 // short. They lie in a folder per app, with whatever else Loupe keeps there.
 func pruneCopies(cache string, keep []string) error {
+	cache, err := filepath.EvalSymlinks(cache)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return err
+	}
 	running, err := processes()
 	if err != nil {
 		return err
 	}
-	folders, err := readDir(cache)
+	folders, err := os.ReadDir(cache)
 	for _, folder := range folders {
-		if !folder.IsDir() || folder.Name() == "sock" || strings.HasPrefix(folder.Name(), "helper-") {
+		if !folder.IsDir() { // a link is not one
 			continue
 		}
-		entries, readErr := readDir(filepath.Join(cache, folder.Name()))
+		entries, readErr := os.ReadDir(filepath.Join(cache, folder.Name()))
 		err = errors.Join(err, readErr)
 		for _, e := range entries {
 			path, isCopy := filepath.Join(cache, folder.Name(), e.Name()), filepath.Ext(e.Name()) == ".app"
@@ -141,7 +134,7 @@ func pruneCopies(cache string, keep []string) error {
 				!unused(path),
 				slices.ContainsFunc(running, func(p process) bool { return holds(path, p.program) }):
 			case isCopy:
-				err = errors.Join(err, Prepared{App: path}.Remove())
+				err = errors.Join(err, Prepared{App: path}.remove())
 			default:
 				err = errors.Join(err, os.RemoveAll(path))
 			}
@@ -150,11 +143,35 @@ func pruneCopies(cache string, keep []string) error {
 	return err
 }
 
-// readDir is os.ReadDir, for a folder that may not be there.
-func readDir(dir string) ([]os.DirEntry, error) {
-	entries, err := os.ReadDir(dir)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil, nil
+// pruneHelpers removes helpers no Loupe has used for a while, and builds that
+// were cut short, but not current. A running app has its helper loaded and does
+// not need the file. A folder with anything but a helper in it is not one.
+func pruneHelpers(s *store, current string) error {
+	helpers, err := subfolder(s.root, "helpers")
+	if err != nil {
+		return err
 	}
-	return entries, err
+	defer helpers.Close()
+	entries, err := fs.ReadDir(helpers.FS(), ".")
+	for _, e := range entries {
+		name := e.Name()
+		if !e.IsDir() || name == current || !unused(filepath.Join(s.dir, "helpers", name)) {
+			continue
+		}
+		if buildName().MatchString(name) {
+			err = errors.Join(err, helpers.RemoveAll(name))
+			continue
+		}
+		files, readErr := fs.ReadDir(helpers.FS(), name)
+		if !helperName().MatchString(name) || readErr != nil || slices.ContainsFunc(files, func(f fs.DirEntry) bool {
+			return !f.Type().IsRegular() || f.Name() != helperFile && f.Name() != launcherFile
+		}) {
+			continue
+		}
+		for _, f := range files {
+			err = errors.Join(err, helpers.Remove(filepath.Join(name, f.Name())))
+		}
+		err = errors.Join(err, helpers.Remove(name))
+	}
+	return err
 }
