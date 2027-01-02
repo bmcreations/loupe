@@ -11,12 +11,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/bmcreations/loupe/internal/lazyregexp"
 	"github.com/bmcreations/loupe/internal/target/ios"
 
 	"github.com/bmcreations/loupe/internal/target/android"
@@ -38,8 +38,8 @@ const (
 )
 
 var (
-	androidNameRe = regexp.MustCompile(androidNameRule)
-	iosNameRe     = regexp.MustCompile(iosNameRule)
+	androidNameRe = lazyregexp.New(androidNameRule)
+	iosNameRe     = lazyregexp.New(iosNameRule)
 )
 
 // DeviceOS is one entry of a platform's os list: an installed system image or

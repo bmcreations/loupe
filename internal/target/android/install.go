@@ -5,9 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
-	"regexp"
 	"strings"
 
+	"github.com/bmcreations/loupe/internal/lazyregexp"
 	"github.com/bmcreations/loupe/internal/target"
 )
 
@@ -44,7 +44,7 @@ func (t *Device) Install(ctx context.Context, apks []string, opts target.Install
 // installFailureRE reads "Failure [CODE]" or "Failure [CODE: reason]". adb
 // prints it on its own line from older package managers, and after
 // "adb: failed to install <path>: " from newer ones.
-var installFailureRE = regexp.MustCompile(`Failure \[([A-Z0-9_]+)(?::\s*([^\]]*))?\]`)
+var installFailureRE = lazyregexp.New(`Failure \[([A-Z0-9_]+)(?::\s*([^\]]*))?\]`)
 
 // parseInstall decides what an install did from adb's output and exit status.
 //

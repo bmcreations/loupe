@@ -9,8 +9,9 @@ import (
 	"fmt"
 	"net"
 	"net/url"
-	"regexp"
 	"strings"
+
+	"github.com/bmcreations/loupe/internal/lazyregexp"
 )
 
 // Server is one peer: a loupe process this server was told to reach. Token is
@@ -39,7 +40,7 @@ type Server struct {
 
 // nameRE keeps a name short and safe to put in front of a target id and in a
 // query string: the first "/" in a hub id is what splits server from owner.
-var nameRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$`)
+var nameRE = lazyregexp.New(`^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$`)
 
 // ValidName reports whether name can prefix target ids.
 func ValidName(name string) error {

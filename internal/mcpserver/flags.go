@@ -355,7 +355,7 @@ type flagIn struct {
 }
 
 func addFlagTools(s *mcp.Server, c *Client) {
-	mcp.AddTool(s, &mcp.Tool{
+	addTool(s, c, &mcp.Tool{
 		Name:        "flags",
 		Description: "List user-raised flags (newest last). Pass wait_seconds to wait; call flag for full details.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in flagsIn) (*mcp.CallToolResult, any, error) {
@@ -372,7 +372,7 @@ func addFlagTools(s *mcp.Server, c *Client) {
 		return jsonResult(c.getJSON(ctx, "/api/flags", q))
 	})
 
-	mcp.AddTool(s, &mcp.Tool{
+	addTool(s, c, &mcp.Tool{
 		Name:        "flag",
 		Description: "Read one flag in full: note, boxed region, UI tree, screenshot(s), and any reproduced inputs. No claim.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in flagIn) (*mcp.CallToolResult, any, error) {

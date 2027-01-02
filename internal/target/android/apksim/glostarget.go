@@ -22,13 +22,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
 
+	"github.com/bmcreations/loupe/internal/lazyregexp"
 	"github.com/bmcreations/loupe/internal/target"
 )
 
@@ -38,7 +38,7 @@ const GlosPrefix = "glos:"
 // glosBootTimeout bounds the wait for the launcher to print its control port.
 const glosBootTimeout = 120 * time.Second
 
-var glosPortRe = regexp.MustCompile(`control port (\d+)`)
+var glosPortRe = lazyregexp.New(`control port (\d+)`)
 
 // glosLimitations are the codes every row carries. Each names something the
 // control port does not offer; the matrix is in docs/targets.md.
@@ -391,7 +391,7 @@ func (g *GlosTarget) ScreenSize(ctx context.Context) (int, int, error) {
 	return parseGlosSize(r)
 }
 
-var glosSizeRe = regexp.MustCompile(`\((\d+)x(\d+) px\)`)
+var glosSizeRe = lazyregexp.New(`\((\d+)x(\d+) px\)`)
 
 func parseGlosSize(reply string) (int, int, error) {
 	m := glosSizeRe.FindStringSubmatch(reply)

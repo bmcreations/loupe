@@ -7,13 +7,14 @@ import (
 	"fmt"
 	"io"
 	"os/exec"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/bmcreations/loupe/internal/lazyregexp"
 )
 
 // Tunnels runs `revyl device tunnel`, which makes localhost:PORT inside a
@@ -71,7 +72,7 @@ func NewTunnels(trace func(map[string]any)) *Tunnels {
 // check mark, which a terminal-less run may print differently.
 const tunnelActive = "Tunnel active"
 
-var ansiEscape = regexp.MustCompile(`\x1b\[[0-9;]*[A-Za-z]`)
+var ansiEscape = lazyregexp.New(`\x1b\[[0-9;]*[A-Za-z]`)
 
 var errTunnelsClosed = errors.New("revyl: loupe is shutting down")
 

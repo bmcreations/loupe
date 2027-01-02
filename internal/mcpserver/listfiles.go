@@ -23,7 +23,7 @@ type listFilesIn struct {
 }
 
 func addListFilesTool(s *mcp.Server, c *Client) {
-	mcp.AddTool(s, &mcp.Tool{
+	addTool(s, c, &mcp.Tool{
 		Name:        "list_files",
 		Description: "List one level of an Android folder: adb-readable paths, or a debuggable app's data with package (path relative to its data folder). Lines: d name/, f size modified name, l name (symlink), o name. Read-only. Claims target.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in listFilesIn) (*mcp.CallToolResult, any, error) {

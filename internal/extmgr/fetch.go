@@ -15,9 +15,10 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"time"
+
+	"github.com/bmcreations/loupe/internal/lazyregexp"
 )
 
 // RunFunc runs a command in dir with env and answers its combined output.
@@ -70,10 +71,10 @@ func (f *Fetcher) client() *http.Client {
 	return defaultHTTP
 }
 
-var shaPattern = regexp.MustCompile(`^[0-9a-f]{40}$`)
+var shaPattern = lazyregexp.New(`^[0-9a-f]{40}$`)
 
 // githubPart is what an owner or repo name may hold.
-var githubPart = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
+var githubPart = lazyregexp.New(`^[A-Za-z0-9._-]+$`)
 
 // errNeedAuth is GitHub refusing a request with and without gh's token, as
 // it does for a private repo; the caller falls back to git.

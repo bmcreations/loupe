@@ -40,7 +40,7 @@ type adminClient struct {
 }
 
 func newAdminClient(rawURL, tokenFlag string) (*adminClient, error) {
-	rawURL, tok, err := clientEndpoint(context.Background(), rawURL, tokenFlag, nil)
+	rawURL, tok, err := clientEndpoint(context.Background(), rawURL, tokenFlag, nil, nil)
 	if err != nil {
 		return nil, err
 	}

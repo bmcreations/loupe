@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -16,6 +15,7 @@ import (
 	"time"
 
 	"github.com/bmcreations/loupe/internal/extmgr"
+	"github.com/bmcreations/loupe/internal/lazyregexp"
 )
 
 // Extensions are separate programs that talk to loupe over HTTP. One that has
@@ -37,10 +37,10 @@ const (
 	maxExtensions = 32
 )
 
-var extensionNamePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,31}$`)
+var extensionNamePattern = lazyregexp.New(`^[a-z0-9][a-z0-9-]{0,31}$`)
 
 // proxySecretPattern is what an extension's proxySecret must match.
-var proxySecretPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{32,128}$`)
+var proxySecretPattern = lazyregexp.New(`^[A-Za-z0-9_-]{32,128}$`)
 
 // proxySecretHeader carries an extension's proxySecret on every request
 // loupe passes through to it, so the extension can tell those from anything

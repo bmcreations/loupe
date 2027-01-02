@@ -5,9 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
-	"regexp"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/bmcreations/loupe/internal/lazyregexp"
 )
 
 // URLOpener is implemented by targets that can hand a URL to whatever app
@@ -42,7 +43,7 @@ var (
 const MaxURLLen = 2048
 
 // urlSchemeRE is RFC 3986's scheme.
-var urlSchemeRE = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9+.-]*$`)
+var urlSchemeRE = lazyregexp.New(`^[A-Za-z][A-Za-z0-9+.-]*$`)
 
 // CheckURL requires a scheme and something after it, and refuses
 // whitespace, control characters and invalid UTF-8. It requires no host:

@@ -102,7 +102,7 @@ func runMCP(args []string) int {
 // Owners can list tools while the daemon is down, including on machines
 // without a starter. A session token still needs a verified scope at startup.
 func (f *mcpFlags) client(ctx context.Context, starters []autostart.Starter, logger *log.Logger) (*mcpserver.Client, error) {
-	addr, token, err := clientEndpoint(ctx, f.addr, f.token, starters)
+	addr, token, err := clientEndpoint(ctx, f.addr, f.token, starters, nil)
 	offline := errors.Is(err, autostart.ErrUnavailable)
 	if offline {
 		addr = f.addr

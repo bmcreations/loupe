@@ -6,10 +6,10 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"regexp"
 	"strconv"
 	"strings"
 
+	"github.com/bmcreations/loupe/internal/lazyregexp"
 	"github.com/bmcreations/loupe/internal/target"
 )
 
@@ -24,7 +24,7 @@ import (
 // devicePathPartRE is what each part of a pulled path may hold. Letters,
 // digits, spaces and a few separators; anything else (quotes, "$",
 // newlines) is refused before it nears the shell, on top of the quoting.
-var devicePathPartRE = regexp.MustCompile(`^[A-Za-z0-9_.,+=@-][A-Za-z0-9_.,+=@ -]*$`)
+var devicePathPartRE = lazyregexp.New(`^[A-Za-z0-9_.,+=@-][A-Za-z0-9_.,+=@ -]*$`)
 
 // devicePath checks p and returns the full path on the device, without a
 // trailing slash. With app empty p is absolute. With app set p is relative
@@ -82,7 +82,7 @@ func checkParts(rel, p string) error {
 
 // appDataRE matches a path in an app's private data and captures the user
 // (empty for /data/data) and the package.
-var appDataRE = regexp.MustCompile(`^/data/(?:data|user(?:_de)?/([0-9]{1,6}))/([^/]+)(?:/|$)`)
+var appDataRE = lazyregexp.New(`^/data/(?:data|user(?:_de)?/([0-9]{1,6}))/([^/]+)(?:/|$)`)
 
 // runAsFor is the package and user a pull of full runs as, and the app's
 // data folder full is under as requested, or "" for a path the shell user

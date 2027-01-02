@@ -12,11 +12,11 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"regexp"
 	"sort"
 	"strconv"
 	"sync"
 
+	"github.com/bmcreations/loupe/internal/lazyregexp"
 	"github.com/bmcreations/loupe/internal/session"
 )
 
@@ -42,7 +42,7 @@ const (
 	maxOverlayBoxes = 200
 )
 
-var overlayIDPattern = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
+var overlayIDPattern = lazyregexp.New(`^[A-Za-z0-9._-]{1,64}$`)
 
 // OverlayBoxRequest is one labelled rectangle, in the request's pixel space.
 type OverlayBoxRequest struct {

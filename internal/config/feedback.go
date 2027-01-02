@@ -2,8 +2,9 @@ package config
 
 import (
 	"fmt"
-	"regexp"
 	"strings"
+
+	"github.com/bmcreations/loupe/internal/lazyregexp"
 )
 
 // Whether an agent's feedback report goes to loupe's maintainer is decided,
@@ -57,7 +58,7 @@ type FeedbackRelayState struct {
 }
 
 // installSourceName bounds what a reason quotes from the environment.
-var installSourceName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
+var installSourceName = lazyregexp.New(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
 
 // ResolveFeedbackRelay applies the order above. setting is the
 // feedbackRelay in force: nil when the person never set it.

@@ -50,6 +50,16 @@ func NewServer(c *Client) *mcp.Server {
 	return s
 }
 
+// addTool registers t, unless c is limited to another tool (SetOnlyTool). Every
+// tool goes through it: deriving a tool's schemas from its Go types is most of
+// what NewServer costs.
+func addTool[In, Out any](s *mcp.Server, c *Client, t *mcp.Tool, h mcp.ToolHandlerFor[In, Out]) {
+	if c.onlyTool != "" && t.Name != c.onlyTool {
+		return
+	}
+	mcp.AddTool(s, t, h)
+}
+
 // instructions reach the model on connect. They explain the channel
 // messages pushFlags sends, which arrive as <channel source="loupe" ...> tags,
 // or source="plugin:loupe:loupe" when the server runs from the loupe plugin.

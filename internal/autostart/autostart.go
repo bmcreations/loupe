@@ -57,6 +57,10 @@ type Options struct {
 	ProbeOnly bool
 	// Starters replaces the platform starters when testing a client.
 	Starters []Starter
+	// Transport, when set, carries the probes and is left open, so the caller's
+	// first request can reuse their connection. Nil uses one that is closed
+	// before Ensure returns. It must come from NewTransport.
+	Transport *http.Transport
 	// Wait is how long a started server has to answer. Zero is DefaultWait.
 	Wait time.Duration
 }
@@ -83,6 +87,16 @@ type Starter interface {
 	Start(ctx context.Context, opts Options) error
 	// Log is the file its server logs to.
 	Log() string
+}
+
+// NewTransport returns a transport for a server on this machine. It does not
+// verify certificates, since the service's names its ts.net host and never
+// localhost, so nothing may use it for a host Loopback rejects.
+func NewTransport() *http.Transport {
+	return &http.Transport{
+		TLSClientConfig:     &tls.Config{InsecureSkipVerify: true},
+		TLSHandshakeTimeout: 10 * time.Second,
+	}
 }
 
 // Ensure returns the server at opts.URL, starting one first if nothing
@@ -125,8 +139,11 @@ func Ensure(ctx context.Context, opts Options) (Result, error) {
 
 func ensureLocal(ctx context.Context, u *url.URL, opts Options) (Result, error) {
 	// Never follow a health redirect or send a bearer token to a redirected version endpoint.
-	tr := &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}
-	defer tr.CloseIdleConnections()
+	tr := opts.Transport
+	if tr == nil {
+		tr = NewTransport()
+		defer tr.CloseIdleConnections()
+	}
 	// A single stalled connection must leave room for another attempt
 	// within the default readiness deadline.
 	client := &http.Client{Transport: tr, Timeout: 5 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}

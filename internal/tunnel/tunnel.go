@@ -24,13 +24,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
 
+	"github.com/bmcreations/loupe/internal/lazyregexp"
 	"github.com/bmcreations/loupe/internal/target"
 )
 
@@ -67,7 +67,7 @@ var (
 
 // urlRE is setup.sh's pattern. api.trycloudflare.com is cloudflared's own
 // endpoint and shows up in its error lines, so it is never taken as the URL.
-var urlRE = regexp.MustCompile(`https://[a-z0-9-]+\.trycloudflare\.com`)
+var urlRE = lazyregexp.New(`https://[a-z0-9-]+\.trycloudflare\.com`)
 
 const registeredLine = "Registered tunnel connection"
 

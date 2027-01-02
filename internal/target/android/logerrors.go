@@ -5,11 +5,11 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/bmcreations/loupe/internal/lazyregexp"
 	"github.com/bmcreations/loupe/internal/target"
 )
 
@@ -33,7 +33,7 @@ func logErrorArgs(since time.Time) []string {
 // pid, tid. A uid whose name is five letters or fewer, root or shell, comes
 // as its name. The tag is padded to eight, and an empty message line loses
 // the space after ':'.
-var logcatEpochRE = regexp.MustCompile(`^\s*(\d+)\.(\d{6})\s+(\w+)\s+(\d+)\s+(\d+)\s+([VDIWEFA])\s+(ReactNativeJS|flutter)\s*:(?: (.*))?$`)
+var logcatEpochRE = lazyregexp.New(`^\s*(\d+)\.(\d{6})\s+(\w+)\s+(\d+)\s+(\d+)\s+([VDIWEFA])\s+(ReactNativeJS|flutter)\s*:(?: (.*))?$`)
 
 // logcatEntry is a message of the dump and the uid logcat printed for it.
 type logcatEntry struct {

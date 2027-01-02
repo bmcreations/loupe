@@ -12,12 +12,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strings"
 	"unicode/utf8"
 
 	"github.com/bmcreations/loupe/internal/cloud"
+	"github.com/bmcreations/loupe/internal/lazyregexp"
 	"github.com/bmcreations/loupe/internal/target"
 )
 
@@ -143,14 +143,14 @@ func envCreds() cloud.Credentials {
 // Input validators. Every identifier or user-supplied parameter reaching the
 // argent CLI passes one of these checks first.
 var (
-	udidRE      = regexp.MustCompile(`^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$`)
-	leaseIDRE   = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`)
-	bundleIDRE  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9.-]{0,254}$`)
-	modelRE     = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9 ._()+/-]{0,127}$`)
-	osVersionRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._ -]{0,63}$`)
-	bearerRE    = regexp.MustCompile(`(?i)\bBearer\s+\S+`)
-	envKeyRE    = regexp.MustCompile(`(ARGENT_CLOUD_API_KEY|SIM_REMOTE_API_KEY|SIM_ROUTER_API_KEY|ARGENT_CLOUD_ID_TOKEN)=\S+`)
-	rawURLRE    = regexp.MustCompile(`(?i)\b[a-z][a-z0-9+.-]*://\S+`)
+	udidRE      = lazyregexp.New(`^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$`)
+	leaseIDRE   = lazyregexp.New(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`)
+	bundleIDRE  = lazyregexp.New(`^[A-Za-z0-9][A-Za-z0-9.-]{0,254}$`)
+	modelRE     = lazyregexp.New(`^[A-Za-z0-9][A-Za-z0-9 ._()+/-]{0,127}$`)
+	osVersionRE = lazyregexp.New(`^[A-Za-z0-9][A-Za-z0-9._ -]{0,63}$`)
+	bearerRE    = lazyregexp.New(`(?i)\bBearer\s+\S+`)
+	envKeyRE    = lazyregexp.New(`(ARGENT_CLOUD_API_KEY|SIM_REMOTE_API_KEY|SIM_ROUTER_API_KEY|ARGENT_CLOUD_ID_TOKEN)=\S+`)
+	rawURLRE    = lazyregexp.New(`(?i)\b[a-z][a-z0-9+.-]*://\S+`)
 )
 
 // ValidUDID reports whether s is a canonical CoreSimulator UUID.

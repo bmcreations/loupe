@@ -14,13 +14,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
 
+	"github.com/bmcreations/loupe/internal/lazyregexp"
 	"github.com/bmcreations/loupe/internal/target"
 )
 
@@ -263,7 +263,7 @@ func (d *Device) appTeam(ctx context.Context, bundle string) (string, error) {
 //
 // Anchored, so a line that only names a copy, such as dyld's refusal of
 // one, names no team.
-var loadedShimRE = regexp.MustCompile(`^dyld\[\d+\]: (?:<[0-9A-Fa-f-]+> )?/\S*/Library/loupecam-([A-Z0-9]+)\.dylib\s*$`)
+var loadedShimRE = lazyregexp.New(`^dyld\[\d+\]: (?:<[0-9A-Fa-f-]+> )?/\S*/Library/loupecam-([A-Z0-9]+)\.dylib\s*$`)
 
 // probeTeam launches bundle with every team's shim copy inserted and
 // DYLD_PRINT_LIBRARIES set, and reads the team off the copy dyld loaded.

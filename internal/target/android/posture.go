@@ -3,11 +3,11 @@ package android
 import (
 	"context"
 	"fmt"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/bmcreations/loupe/internal/lazyregexp"
 	"github.com/bmcreations/loupe/internal/target"
 )
 
@@ -40,7 +40,7 @@ var postureByStateName = map[string]string{"CLOSED": "closed", "HALF_OPENED": "h
 // postureStateRe reads one DeviceState line of print-states:
 //
 //	DeviceState{identifier=1, name='HALF_OPENED', app_accessible=true, ...}
-var postureStateRe = regexp.MustCompile(`identifier=(\d+), name='([A-Z_]+)'`)
+var postureStateRe = lazyregexp.New(`identifier=(\d+), name='([A-Z_]+)'`)
 
 // parsePostureStates returns the posture of each device state id, and the
 // postures on offer in postureOrder. A device that is not foldable lists one
@@ -190,7 +190,7 @@ const emuHingeSensor = "hinge-angle0"
 //	OK
 //
 // and a fraction (33.5) when one was set from elsewhere.
-var hingeSensorRe = regexp.MustCompile(`(?m)^` + emuHingeSensor + ` = (-?[0-9.]+)\s*$`)
+var hingeSensorRe = lazyregexp.New(`(?m)^` + emuHingeSensor + ` = (-?[0-9.]+)\s*$`)
 
 // parseHingeSensor reads the angle out of a `sensor get` reply. The console
 // does not clamp, so a value outside 0-180 set from elsewhere is passed

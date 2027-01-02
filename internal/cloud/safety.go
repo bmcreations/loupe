@@ -8,9 +8,10 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"regexp"
 	"strings"
 	"time"
+
+	"github.com/bmcreations/loupe/internal/lazyregexp"
 )
 
 // ---- Child process environment ----
@@ -143,8 +144,8 @@ func secureScheme(s string) bool { return s == "https" || s == "wss" }
 const maxDiagLen = 240
 
 var (
-	authHeaderRE = regexp.MustCompile(`(?i)(authorization|proxy-authorization|x-api-key|api[-_]?key|access[-_]?key|token|password|secret)(["']?\s*[:=]\s*["']?)(bearer\s+|basic\s+|token\s+|digest\s+)?[^\s"',;&]+`)
-	bearerRE     = regexp.MustCompile(`(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{6,}`)
+	authHeaderRE = lazyregexp.New(`(?i)(authorization|proxy-authorization|x-api-key|api[-_]?key|access[-_]?key|token|password|secret)(["']?\s*[:=]\s*["']?)(bearer\s+|basic\s+|token\s+|digest\s+)?[^\s"',;&]+`)
+	bearerRE     = lazyregexp.New(`(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{6,}`)
 )
 
 // Sanitize returns s clipped to a bounded length with control characters

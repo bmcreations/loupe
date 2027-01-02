@@ -9,7 +9,8 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"regexp"
+
+	"github.com/bmcreations/loupe/internal/lazyregexp"
 )
 
 // MavenBase is where ui-android AARs are published. Each carries the
@@ -18,7 +19,7 @@ const MavenBase = "https://dl.google.com/android/maven2/androidx/compose/ui/ui-a
 
 // versionRE is what an app's META-INF/androidx.compose.ui_ui.version may
 // say. The version goes into a URL and a cache path, so nothing else passes.
-var versionRE = regexp.MustCompile(`^\d+\.\d+\.\d+(-(alpha|beta|rc)\d+)?$`)
+var versionRE = lazyregexp.New(`^\d+\.\d+\.\d+(-(alpha|beta|rc)\d+)?$`)
 
 // InspectorJar returns the path of the inspector.jar for a Compose version,
 // downloading ui-android-<version>.aar from baseURL on first use and caching

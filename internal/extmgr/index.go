@@ -13,13 +13,13 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"regexp"
 	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/bmcreations/loupe/extensions"
+	"github.com/bmcreations/loupe/internal/lazyregexp"
 )
 
 // IndexEntry is one official extension: where its source lives, the ref
@@ -33,7 +33,7 @@ type IndexEntry struct {
 }
 
 // tagPattern is the tag form an index ref may take besides a commit SHA.
-var tagPattern = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$`)
+var tagPattern = lazyregexp.New(`^v[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$`)
 
 // ParseIndex reads an index.json and checks every entry: a valid name, an
 // https repo URL, a ref that is a full commit SHA or a vX.Y.Z tag, and a port
@@ -132,7 +132,7 @@ func (f *Fetcher) remoteIndex(ctx context.Context) (map[string]IndexEntry, error
 
 // namePattern is the registry's rule for an extension name
 // (internal/httpapi/extension.go).
-var namePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,31}$`)
+var namePattern = lazyregexp.New(`^[a-z0-9][a-z0-9-]{0,31}$`)
 
 // ValidName reports whether name can be a managed extension's name: the
 // registry's pattern, and not "none", which a launch's with list reserves.
@@ -140,10 +140,10 @@ func ValidName(name string) bool { return name != "none" && namePattern.MatchStr
 
 // refPattern bounds what --ref may be. It rules out a leading "-", which git
 // would read as an option, and anything with spaces or shell characters.
-var refPattern = regexp.MustCompile(`^[A-Za-z0-9_.][A-Za-z0-9_./-]{0,199}$`)
+var refPattern = lazyregexp.New(`^[A-Za-z0-9_.][A-Za-z0-9_./-]{0,199}$`)
 
 // scpPattern is git's scp-like syntax, user@host:path.
-var scpPattern = regexp.MustCompile(`^[A-Za-z0-9._-]+@[A-Za-z0-9.-]+:[A-Za-z0-9._~/][A-Za-z0-9._~/-]*$`)
+var scpPattern = lazyregexp.New(`^[A-Za-z0-9._-]+@[A-Za-z0-9.-]+:[A-Za-z0-9._~/][A-Za-z0-9._~/-]*$`)
 
 // NameFromURL answers a repo URL's last path element, with a trailing ".git"
 // cut and lowercased, or "" when it has none.

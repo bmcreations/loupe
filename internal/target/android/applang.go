@@ -3,11 +3,11 @@ package android
 import (
 	"context"
 	"fmt"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 
+	"github.com/bmcreations/loupe/internal/lazyregexp"
 	"github.com/bmcreations/loupe/internal/target"
 )
 
@@ -38,12 +38,12 @@ var appLanguageOptions = []string{
 
 // packageNameRe is what an Android package name can be. The package comes
 // from device output, so it is checked before it goes into a shell command.
-var packageNameRe = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$`)
+var packageNameRe = lazyregexp.New(`^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$`)
 
 // appLocalesRe reads `cmd locale get-app-locales`:
 //
 //	Locales for com.example for user 0 are [fr-FR,en-US]
-var appLocalesRe = regexp.MustCompile(`^Locales for (\S+) for user \d+ are \[([^\]]*)\]`)
+var appLocalesRe = lazyregexp.New(`^Locales for (\S+) for user \d+ are \[([^\]]*)\]`)
 
 // appLanguageCommands are the reads appLanguage needs: the SDK level, the
 // activities dump, and the front app's locales. settingsScript runs them as

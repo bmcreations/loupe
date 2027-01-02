@@ -8,15 +8,15 @@ import (
 	"fmt"
 	"net"
 	"os/exec"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/bmcreations/loupe/internal/cloud"
+	"github.com/bmcreations/loupe/internal/lazyregexp"
 )
 
-var presetID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$`)
+var presetID = lazyregexp.New(`^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$`)
 
 // Catalog IDs carry both selectors so a client can start a row by ID alone.
 func resolveAndroid(req *cloud.StartRequest) error {

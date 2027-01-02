@@ -19,7 +19,6 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
-	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -28,6 +27,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/bmcreations/loupe/internal/lazyregexp"
 	"github.com/bmcreations/loupe/internal/target/ios"
 
 	"github.com/bmcreations/loupe/internal/target/android"
@@ -1151,7 +1151,7 @@ func main() {
 	}
 }
 
-var versionRe = regexp.MustCompile(`(\d+\.\d+(?:\.\d+)?)`)
+var versionRe = lazyregexp.New(`(\d+\.\d+(?:\.\d+)?)`)
 
 // resolveScrcpy returns the server jar to push and the version string to launch
 // it with.

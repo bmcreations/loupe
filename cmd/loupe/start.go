@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
@@ -41,9 +42,11 @@ func runStart(args []string) int {
 }
 
 // Read the token after probing: on a fresh install the first server writes it.
-func clientEndpoint(ctx context.Context, addr, tokenFlag string, starters []autostart.Starter) (string, string, error) {
+// tr, when set, carries the probes and keeps their connection for the caller
+// (autostart.Options.Transport).
+func clientEndpoint(ctx context.Context, addr, tokenFlag string, starters []autostart.Starter, tr *http.Transport) (string, string, error) {
 	r, err := autostart.Ensure(ctx, autostart.Options{
-		URL: addr, Starters: starters, AllowProxy: true,
+		URL: addr, Starters: starters, AllowProxy: true, Transport: tr,
 		ReadToken: func() (string, error) { return mcpToken(tokenFlag) },
 	})
 	if err == nil {

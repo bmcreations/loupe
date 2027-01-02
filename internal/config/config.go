@@ -17,11 +17,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"sort"
 	"strings"
 
+	"github.com/bmcreations/loupe/internal/lazyregexp"
 	"github.com/bmcreations/loupe/internal/scrcpy"
 )
 
@@ -317,7 +317,7 @@ func (a Ancestors) Validate() error {
 // embedAncestor is a scheme on its own, or an origin. The list is written
 // into a Content-Security-Policy header, so nothing that could end a source
 // or a directive gets through.
-var embedAncestor = regexp.MustCompile(`^([a-z][a-z0-9+.-]*):(//[A-Za-z0-9.-]+(:[0-9]+)?)?$`)
+var embedAncestor = lazyregexp.New(`^([a-z][a-z0-9+.-]*):(//[A-Za-z0-9.-]+(:[0-9]+)?)?$`)
 
 func validEmbedAncestor(a string) error {
 	m := embedAncestor.FindStringSubmatch(a)

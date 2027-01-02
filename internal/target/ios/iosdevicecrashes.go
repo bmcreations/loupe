@@ -9,11 +9,11 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/bmcreations/loupe/internal/lazyregexp"
 	"github.com/bmcreations/loupe/internal/target"
 )
 
@@ -30,7 +30,7 @@ const phoneCrashCopies = 4
 
 // phoneReportNameRE is a report's file name, the process and the time it
 // was written: "LoupeRunner-Runner-2026-10-22-230313.ips".
-var phoneReportNameRE = regexp.MustCompile(`^(.+)-\d{4}-\d\d-\d\d-\d{6}(\.\d+)?\.ips$`)
+var phoneReportNameRE = lazyregexp.New(`^(.+)-\d{4}-\d\d-\d\d-\d{6}(\.\d+)?\.ips$`)
 
 // phoneNoiseRE matches the reports in the phone's crash directory that are
 // not crashes, by the process part of the name. On Brandon's iPhone on 22
@@ -39,7 +39,7 @@ var phoneReportNameRE = regexp.MustCompile(`^(.+)-\d{4}-\d\d-\d\d-\d{6}(\.\d+)?\
 // through costs one copy, which is cached, and parseIPS still drops it by
 // bug_type; a crash wrongly matched here would be lost, so the list holds
 // only names seen there.
-var phoneNoiseRE = regexp.MustCompile(`^(Analytics|SFA-|JetsamEvent$|SiriSearchFeedback$|WiFiLQMMetrics$|ecosystemanalyticsd$|proactive_event_tracker|xp_amp_)|_resource$|\.json$`)
+var phoneNoiseRE = lazyregexp.New(`^(Analytics|SFA-|JetsamEvent$|SiriSearchFeedback$|WiFiLQMMetrics$|ecosystemanalyticsd$|proactive_event_tracker|xp_amp_)|_resource$|\.json$`)
 
 // phoneFile is one entry of `devicectl device info files`.
 type phoneFile struct {

@@ -22,7 +22,7 @@ func snapshotPath(name, suffix string) string {
 }
 
 func addSnapshotTools(s *mcp.Server, c *Client) {
-	mcp.AddTool(s, &mcp.Tool{
+	addTool(s, c, &mcp.Tool{
 		Name:        "snapshot",
 		Description: "AVD RAM or iOS sim APFS state snapshots (list/save/load/delete).",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in snapshotIn) (*mcp.CallToolResult, any, error) {

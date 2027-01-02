@@ -8,9 +8,9 @@ import (
 	"log"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 
+	"github.com/bmcreations/loupe/internal/lazyregexp"
 	"github.com/bmcreations/loupe/internal/target/android"
 )
 
@@ -84,7 +84,7 @@ var (
 // starting with a letter or digit, at most MaxNameLen long.
 const NameRule = `^[A-Za-z0-9][A-Za-z0-9._-]{0,57}$`
 
-var apksimNameRE = regexp.MustCompile(NameRule)
+var apksimNameRE = lazyregexp.New(NameRule)
 
 // ValidName reports why name cannot name a simulator, or nil.
 func ValidName(name string) error {

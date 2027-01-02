@@ -4,13 +4,13 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/bmcreations/loupe/internal/lazyregexp"
 	"github.com/bmcreations/loupe/internal/target"
 )
 
@@ -32,11 +32,11 @@ const dropboxSeparator = "========================================"
 
 // dropboxPathRE is the line after an entry's header, naming its file:
 // /data/system/dropbox/system_app_anr@1792700263858.txt.gz.
-var dropboxPathRE = regexp.MustCompile(`^/data/system/dropbox/([a-z_]+)@(\d+)\.`)
+var dropboxPathRE = lazyregexp.New(`^/data/system/dropbox/([a-z_]+)@(\d+)\.`)
 
 // dropboxPackageRE is a Package line, "com.android.settings v29 (10)":
 // the package, the versionCode and the versionName.
-var dropboxPackageRE = regexp.MustCompile(`^(\S+) v(\d+) \((.*)\)$`)
+var dropboxPackageRE = lazyregexp.New(`^(\S+) v(\d+) \((.*)\)$`)
 
 // dropboxEntry is one entry of a tag's output, header line to the next
 // separator.

@@ -55,6 +55,12 @@ type Client struct {
 	// (AddServerTools).
 	extraTools []func(*mcp.Server)
 
+	// onlyTool, when set, is the one tool NewServer registers (SetOnlyTool).
+	onlyTool string
+	// imageSink, when set, takes an image's bytes instead of the tool result
+	// (SetImageSink).
+	imageSink func([]byte)
+
 	// shared is set by SetSharedSession: the session is the agent's own, so it
 	// may already hold a claim this process did not take.
 	shared bool
@@ -112,6 +118,34 @@ func NewClient(rawURL, token, agent string) (*Client, error) {
 // tool. A scoped token's server never gets them.
 func (c *Client) AddServerTools(add func(*mcp.Server)) {
 	c.extraTools = append(c.extraTools, add)
+}
+
+// SetOnlyTool has NewServer register the named tool and no other. The CLI sets
+// it, since it runs one tool and exits.
+func (c *Client) SetOnlyTool(name string) { c.onlyTool = name }
+
+// SetImageSink has a tool that answers with an image pass the bytes to sink,
+// in result order, and leave the result's ImageContent empty. The CLI sets it
+// so a screenshot is not base64-encoded into JSON and back inside one process.
+func (c *Client) SetImageSink(sink func([]byte)) { c.imageSink = sink }
+
+// image is a tool result's image, without its bytes when imageSink takes them.
+func (c *Client) image(b []byte, mimeType string) *mcp.ImageContent {
+	if c.imageSink != nil {
+		c.imageSink(b)
+		b = nil
+	}
+	return &mcp.ImageContent{Data: b, MIMEType: mimeType}
+}
+
+// UseLoopbackTransport sends requests over tr, the transport autostart.Ensure
+// probed the server with, so the first one reuses the probe's connection. tr
+// verifies no certificate, so a server that is not on loopback keeps the
+// transport NewClient gave it.
+func (c *Client) UseLoopbackTransport(tr *http.Transport) {
+	if autostart.Loopback(c.base.Hostname()) {
+		c.http.Transport, c.noFollow.Transport = tr, tr
+	}
 }
 
 // SetClaimWaitMax sets the longest the claim tool waits in line. It is a

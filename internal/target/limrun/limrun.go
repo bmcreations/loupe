@@ -22,13 +22,13 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
-	"regexp"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/bmcreations/loupe/internal/cloud"
+	"github.com/bmcreations/loupe/internal/lazyregexp"
 	"github.com/bmcreations/loupe/internal/target"
 )
 
@@ -1434,7 +1434,7 @@ func androidConnectArgs(instanceID string) []string {
 	return []string{"android", "connect", "--id", instanceID, "--no-detach"}
 }
 
-var adbSerialPattern = regexp.MustCompile(`\b(?:localhost|127\.0\.0\.1):(\d{2,5})\b`)
+var adbSerialPattern = lazyregexp.New(`\b(?:localhost|127\.0\.0\.1):(\d{2,5})\b`)
 
 // connectAndroid opens the ADB tunnel and refuses any serial that is not a
 // loopback ADB address, since loupe later registers and unregisters it.
@@ -2093,8 +2093,8 @@ func (p *Provider) removeLocked(key string) {
 }
 
 var (
-	instanceIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
-	loopbackADBSerial = regexp.MustCompile(`^(?:127\.0\.0\.1|localhost):([0-9]{1,5})$`)
+	instanceIDPattern = lazyregexp.New(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
+	loopbackADBSerial = lazyregexp.New(`^(?:127\.0\.0\.1|localhost):([0-9]{1,5})$`)
 )
 
 func validPlatform(p string) bool { return p == "android" || p == "ios" }
@@ -2128,9 +2128,9 @@ func newKey() string {
 }
 
 var (
-	urlPattern        = regexp.MustCompile(`(?i)\b(?:https?|wss?)://\S+`)
-	bearerPattern     = regexp.MustCompile(`(?i)\bBearer\s+\S+`)
-	apiKeyAssignRegex = regexp.MustCompile(`(?i)\bLIM(?:RUN)?_API_KEY=\S+`)
+	urlPattern        = lazyregexp.New(`(?i)\b(?:https?|wss?)://\S+`)
+	bearerPattern     = lazyregexp.New(`(?i)\bBearer\s+\S+`)
+	apiKeyAssignRegex = lazyregexp.New(`(?i)\bLIM(?:RUN)?_API_KEY=\S+`)
 )
 
 func redactSecrets(s string, secrets ...string) string {

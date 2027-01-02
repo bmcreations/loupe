@@ -7,11 +7,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/bmcreations/loupe/internal/lazyregexp"
 )
 
 // PrivateCLI is where earlier loupe builds downloaded a revyl CLI, next to
@@ -82,7 +83,7 @@ func (v Version) Less(w Version) bool {
 	return false
 }
 
-var versionRE = regexp.MustCompile(`v?(\d+)\.(\d+)\.(\d+)`)
+var versionRE = lazyregexp.New(`v?(\d+)\.(\d+)\.(\d+)`)
 
 // ParseVersion reads the first x.y.z in s, such as `revyl version`'s
 // "revyl version v0.2.116".

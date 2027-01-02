@@ -38,7 +38,7 @@ func TestEmulatorCameraArgsOnlyWithAStagedImage(t *testing.T) {
 func TestEmulatorCameraArgsDropsTheBlankLeftByAClear(t *testing.T) {
 	dir := withCameraDir(t)
 	path := filepath.Join(dir, "avd-Pixel_9.png")
-	if err := target.WriteCameraFile(path, cameraBlank); err != nil {
+	if err := target.WriteCameraFile(path, cameraBlank()); err != nil {
 		t.Fatal(err)
 	}
 	if got := emulatorCameraArgs("Pixel_9", "emulator"); got != nil {

@@ -10,13 +10,13 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/bmcreations/loupe/internal/lazyregexp"
 	"github.com/bmcreations/loupe/internal/target/android"
 
 	"github.com/pion/webrtc/v4"
@@ -113,7 +113,7 @@ func revylError(args []string, msg string, err error) error {
 	return fmt.Errorf("revyl %s: %s", revylVerb(args), clip(msg, 300))
 }
 
-var revylURL = regexp.MustCompile(`(?i)\b(?:https?|wss?)://\S+`)
+var revylURL = lazyregexp.New(`(?i)\b(?:https?|wss?)://\S+`)
 
 // revylVerb names a command by its subcommands, never its flag values,
 // which can hold a session ID.
@@ -368,8 +368,8 @@ var (
 	// (cmd/revyl/cancel.go:252): "Error: not authenticated".
 	ErrSignedOut = errors.New("revyl: not signed in")
 
-	revylUnknownCommand = regexp.MustCompile(`unknown command "`)
-	revylNoAuth         = regexp.MustCompile(`(?i)\bnot authenticated\b`)
+	revylUnknownCommand = lazyregexp.New(`unknown command "`)
+	revylNoAuth         = lazyregexp.New(`(?i)\bnot authenticated\b`)
 )
 
 // BillingStatus reads the plan, free minutes and rates, from `revyl

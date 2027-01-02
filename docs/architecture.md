@@ -50,6 +50,7 @@ connection.
 | `internal/clipshare/` | The shared clipboard |
 | `internal/peer/`, `internal/dest/`, `internal/t3/` | Other servers this one knows about, flag destinations, T3 Code's CLI |
 | `internal/mcpserver/` | MCP server on stdio over the Agent API |
+| `internal/lazyregexp/` | `regexp` compiled on first use, so a CLI command does not pay for the server's patterns. Package-level patterns go through it; its test fails on one that does not |
 | `internal/trace/`, `internal/tspath/` | NDJSON trace writer; how Tailscale carries a viewer (direct, peer relay, DERP) |
 | `internal/quicdial/` | The QUIC client dial every probe and the peer relay use: `quic.DialAddr` that tries every address of a host name, each from a socket of its own family |
 | `internal/awake/` | Holds off the Mac's idle sleep while a viewer or agent is active |

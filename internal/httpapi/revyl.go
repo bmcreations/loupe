@@ -10,12 +10,12 @@ import (
 	"fmt"
 	"net/http"
 	"os"
-	"regexp"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/bmcreations/loupe/internal/cloud"
+	"github.com/bmcreations/loupe/internal/lazyregexp"
 	"github.com/bmcreations/loupe/internal/target"
 	"github.com/bmcreations/loupe/internal/target/revyl"
 )
@@ -63,9 +63,9 @@ var (
 	// or digit keeps one from reading as a flag, and the rest keeps them
 	// to what the targets list prints ("Pixel 7", "iPhone 16 Pro",
 	// "Android 14", "iOS 18.5").
-	validRevylName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9 ._()+-]{0,63}$`)
-	revylLoginURL  = regexp.MustCompile(`https://\S+`)
-	revylLoginCode = regexp.MustCompile(`Code:\s*(\S+)`)
+	validRevylName = lazyregexp.New(`^[A-Za-z0-9][A-Za-z0-9 ._()+-]{0,63}$`)
+	revylLoginURL  = lazyregexp.New(`https://\S+`)
+	revylLoginCode = lazyregexp.New(`Code:\s*(\S+)`)
 
 	errRevylNoCLI    = errors.New("the revyl CLI is not installed")
 	errRevylBusy     = errors.New("another Revyl device is starting")

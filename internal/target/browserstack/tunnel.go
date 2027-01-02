@@ -12,7 +12,6 @@ import (
 	"io"
 	"net/http"
 	"os/exec"
-	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -20,6 +19,7 @@ import (
 	"time"
 
 	"github.com/bmcreations/loupe/internal/cloud"
+	"github.com/bmcreations/loupe/internal/lazyregexp"
 )
 
 // ErrPlanUnsupported is returned when the BrowserStack account plan lacks
@@ -156,12 +156,12 @@ type ParsedTunnel struct {
 }
 
 var (
-	reANSI          = regexp.MustCompile(`\x1b\[[0-9;]*[A-Za-z]`)
-	reLocalSerial   = regexp.MustCompile(`\b(?:localhost|127\.0\.0\.1):(\d{1,5})\b`)
-	rePortFallback  = regexp.MustCompile(`(?i)\b(?:adb\s+|local\s+)?port\s*(?:is|on|:|=)?\s*(\d{2,5})\b`)
-	reSessionID     = regexp.MustCompile(`(?i)\b(?:session|tunnel)[\s_-]*id\s*[:=]\s*["']?([A-Za-z0-9][A-Za-z0-9._:-]{1,127})["']?`)
-	reDeviceID      = regexp.MustCompile(`(?i)\bdevice[\s_-]*id\s*[:=]\s*["']?([A-Za-z0-9][A-Za-z0-9._:-]{1,127})["']?`)
-	reStartedTunnel = regexp.MustCompile(`(?i)\b(?:started|created)\s+(?:tunnel|session)\s+["']?([A-Za-z0-9][A-Za-z0-9._-]{2,127})["']?`)
+	reANSI          = lazyregexp.New(`\x1b\[[0-9;]*[A-Za-z]`)
+	reLocalSerial   = lazyregexp.New(`\b(?:localhost|127\.0\.0\.1):(\d{1,5})\b`)
+	rePortFallback  = lazyregexp.New(`(?i)\b(?:adb\s+|local\s+)?port\s*(?:is|on|:|=)?\s*(\d{2,5})\b`)
+	reSessionID     = lazyregexp.New(`(?i)\b(?:session|tunnel)[\s_-]*id\s*[:=]\s*["']?([A-Za-z0-9][A-Za-z0-9._:-]{1,127})["']?`)
+	reDeviceID      = lazyregexp.New(`(?i)\bdevice[\s_-]*id\s*[:=]\s*["']?([A-Za-z0-9][A-Za-z0-9._:-]{1,127})["']?`)
+	reStartedTunnel = lazyregexp.New(`(?i)\b(?:started|created)\s+(?:tunnel|session)\s+["']?([A-Za-z0-9][A-Za-z0-9._-]{2,127})["']?`)
 )
 
 // ParseTunnelLine extracts an ADB localhost:<port> serial, a session/tunnel ID
@@ -598,18 +598,18 @@ func isUsageErrorText(lower string) bool {
 // asked to stop is not there or is already over. Anything else, such as
 // "configuration file not found" or "device-tunnel: command not found", has
 // stopped nothing and must stay a retryable failure.
-var reAlreadyStopped = []*regexp.Regexp{
+var reAlreadyStopped = []*lazyregexp.Regexp{
 	// "session not found", "tunnel <id> not found", "session id <id> was not found".
 	// The only token allowed between the noun and "not found" is the ID being
 	// stopped (rewritten to idPlaceholder), so "session token not found" and
 	// "tunnel binary not found" do not match. The leading class keeps
 	// "device-tunnel not found" (a missing binary) out.
-	regexp.MustCompile(`(?:^|[^\w-])(?:session|tunnel)(?:\s+id)?(?:\s+["']?` + idPlaceholder + `["']?)?\s+(?:was\s+|is\s+)?not\s+found`),
-	regexp.MustCompile(`\bno\s+such\s+(?:session|tunnel)\b`),
-	regexp.MustCompile(`\bno\s+(?:active|running|open)\s+(?:session|tunnel)\b`),
-	regexp.MustCompile(`\bno\s+(?:session|tunnel)s?\s+found\b`),
+	lazyregexp.New(`(?:^|[^\w-])(?:session|tunnel)(?:\s+id)?(?:\s+["']?` + idPlaceholder + `["']?)?\s+(?:was\s+|is\s+)?not\s+found`),
+	lazyregexp.New(`\bno\s+such\s+(?:session|tunnel)\b`),
+	lazyregexp.New(`\bno\s+(?:active|running|open)\s+(?:session|tunnel)\b`),
+	lazyregexp.New(`\bno\s+(?:session|tunnel)s?\s+found\b`),
 	// "session has ended", "tunnel is already closed", "session already stopped".
-	regexp.MustCompile(`(?:^|[^\w-])(?:session|tunnel)(?:\s+id)?(?:\s+["']?` + idPlaceholder + `["']?)?\s+(?:(?:has|was|is)\s+(?:already\s+)?|already\s+)(?:ended|stopped|closed|terminated|expired)\b`),
+	lazyregexp.New(`(?:^|[^\w-])(?:session|tunnel)(?:\s+id)?(?:\s+["']?` + idPlaceholder + `["']?)?\s+(?:(?:has|was|is)\s+(?:already\s+)?|already\s+)(?:ended|stopped|closed|terminated|expired)\b`),
 }
 
 // idPlaceholder stands in for the session ID being stopped in output being

@@ -5,10 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
-	"regexp"
 	"strings"
 	"time"
 
+	"github.com/bmcreations/loupe/internal/lazyregexp"
 	"github.com/bmcreations/loupe/internal/target"
 )
 
@@ -24,7 +24,7 @@ func appContainerMissing(err error) bool {
 // bundleIDRE is the characters Apple allows in a bundle ID. simctl gets it
 // as its own exec argument with no shell between, so this is a sanity check
 // on the request rather than a quoting guard.
-var bundleIDRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9.-]*$`)
+var bundleIDRE = lazyregexp.New(`^[A-Za-z0-9][A-Za-z0-9.-]*$`)
 
 // Launch opens an installed app on the simulator by bundle ID, booting
 // nothing: a simulator that is not running fails in simctl. iOS has no

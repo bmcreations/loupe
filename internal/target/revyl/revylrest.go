@@ -14,11 +14,12 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/bmcreations/loupe/internal/lazyregexp"
 )
 
 // REST sends gestures to a Revyl session over the backend's
@@ -343,7 +344,7 @@ func revylTransportError(ctx context.Context, err error) string {
 
 // revylCode is the shape of a machine-readable error code, the only part
 // of a refusal's body that is repeated: the rest is free text.
-var revylCode = regexp.MustCompile(`^[a-z][a-z0-9_]{0,63}$`)
+var revylCode = lazyregexp.New(`^[a-z][a-z0-9_]{0,63}$`)
 
 // revylErrorCode finds an error code such as cli_upgrade_required in a
 // refusal: top-level code or error, or the same inside detail.
@@ -368,7 +369,7 @@ func revylErrorCode(body []byte) string {
 	return ""
 }
 
-var revylBearer = regexp.MustCompile(`(?i)bearer\s+\S+`)
+var revylBearer = lazyregexp.New(`(?i)bearer\s+\S+`)
 
 // revylRedact cuts URLs, bearer tokens and the key itself from a message
 // bound for an error or the trace.
