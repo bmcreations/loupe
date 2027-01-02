@@ -15,8 +15,8 @@ import (
 	"github.com/bmcreations/loupe/internal/target"
 )
 
-// ADB wraps the adb binary. It holds no state beyond the binary location, so
-// the zero value works whenever adb is on PATH.
+// ADB talks to the local adb server. The zero value uses adb on PATH for
+// server startup and commands that still need the CLI.
 type ADB struct {
 	// Path is the adb binary. Empty means "adb" on PATH.
 	Path string
@@ -91,7 +91,15 @@ func (d DeviceInfo) Label() string {
 // Callers decide whether to filter: an unauthorized device is worth showing in
 // the UI precisely so the user learns they need to accept the prompt.
 func (a ADB) Devices(ctx context.Context) ([]DeviceInfo, error) {
-	out, err := exec.CommandContext(ctx, a.bin(), "devices", "-l").Output()
+	var out []byte
+	err := a.adbService(ctx, "", "host:devices-l", func(c io.ReadWriter) error {
+		var err error
+		out, err = adbBlock(c)
+		return err
+	})
+	if err == errADBCLI {
+		out, err = exec.CommandContext(ctx, a.bin(), "devices", "-l").Output()
+	}
 	if err != nil {
 		return nil, fmt.Errorf("adb devices: %w", err)
 	}
@@ -106,6 +114,22 @@ func (a ADB) Devices(ctx context.Context) ([]DeviceInfo, error) {
 //
 // `track-devices -l` is missing from `adb help` and works on adb 35 regardless.
 func (a ADB) TrackDevices(ctx context.Context, fn func([]DeviceInfo)) error {
+	heard := false
+	err := a.adbService(ctx, "", "host:track-devices-l", func(c io.ReadWriter) error {
+		return readTrackBlocks(c, func(ds []DeviceInfo) {
+			heard = true
+			fn(ds)
+		})
+	})
+	// Before the first list, confirm a broken connection through the CLI.
+	// ADBHealth uses its ExitError to distinguish a wedged server from a
+	// missing client. Once subscribed, leave reconnection to watchDevices.
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if heard || (a.nativeADB() && ActiveExternalADBBridge() != "") {
+		return err
+	}
 	cmd := exec.CommandContext(ctx, a.bin(), "track-devices", "-l")
 	// adb says why on stderr -- "protocol fault (couldn't read status):
 	// Connection reset by peer" from a wedged server -- and exits 1, so
@@ -139,18 +163,10 @@ func (a ADB) TrackDevices(ctx context.Context, fn func([]DeviceInfo)) error {
 // is how the last device leaving is reported.
 func readTrackBlocks(r io.Reader, fn func([]DeviceInfo)) error {
 	br := bufio.NewReader(r)
-	var hdr [4]byte
 	for {
-		if _, err := io.ReadFull(br, hdr[:]); err != nil {
-			return err
-		}
-		n, err := strconv.ParseUint(string(hdr[:]), 16, 16)
+		body, err := adbBlock(br)
 		if err != nil {
-			return fmt.Errorf("adb track-devices: bad length %q", hdr[:])
-		}
-		body := make([]byte, n)
-		if _, err := io.ReadFull(br, body); err != nil {
-			return err
+			return fmt.Errorf("adb track-devices: %w", err)
 		}
 		devices, err := parseDevices(string(body))
 		if err != nil {
@@ -236,6 +252,12 @@ func (a ADB) waitForBoot(ctx context.Context, serial string, budget time.Duratio
 
 // Shell runs a command on the device and returns combined output.
 func (a ADB) Shell(ctx context.Context, serial string, args ...string) (string, error) {
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") && a.nativeADB() {
+		// Callers already quote shell arguments and may supply a pipeline.
+		if out, err := a.shell(ctx, serial, strings.Join(args, " ")); err != errADBCLI {
+			return out, err
+		}
+	}
 	full := []string{}
 	if serial != "" {
 		full = append(full, "-s", serial)
@@ -248,22 +270,33 @@ func (a ADB) Shell(ctx context.Context, serial string, args ...string) (string, 
 
 // Push copies a host file to the device.
 func (a ADB) Push(ctx context.Context, serial, local, remote string) error {
-	out, err := exec.CommandContext(ctx, a.bin(), "-s", serial, "push", local, remote).CombinedOutput()
+	err := a.pushFile(ctx, serial, local, remote)
+	if err == errADBCLI {
+		_, err = a.runCLI(ctx, serial, "push", local, remote)
+	}
 	if err != nil {
-		return fmt.Errorf("adb push %s: %w: %s", remote, err, strings.TrimSpace(string(out)))
+		return fmt.Errorf("adb push %s: %w", remote, err)
 	}
 	return nil
+}
+
+func (a ADB) runCLI(ctx context.Context, serial string, args ...string) ([]byte, error) {
+	out, err := exec.CommandContext(ctx, a.bin(), append([]string{"-s", serial}, args...)...).CombinedOutput()
+	if err != nil && len(out) > 0 {
+		err = fmt.Errorf("%w: %s", err, strings.TrimSpace(string(out)))
+	}
+	return out, err
 }
 
 // Forward forwards a free host port to remote on the device (an adb
 // forward spec such as "localabstract:name") and returns the port.
 func (a ADB) Forward(ctx context.Context, serial, remote string) (int, error) {
-	out, err := exec.CommandContext(ctx, a.bin(), "-s", serial, "forward", "tcp:0", remote).CombinedOutput()
+	out, err := a.mapping(ctx, serial, "forward", "tcp:0", remote)
 	if err != nil {
-		return 0, fmt.Errorf("adb forward %s: %w: %s", remote, err, strings.TrimSpace(string(out)))
+		return 0, fmt.Errorf("adb forward %s: %w", remote, err)
 	}
 	port, err := strconv.Atoi(strings.TrimSpace(string(out)))
-	if err != nil {
+	if err != nil || port < 1 || port > 65535 {
 		return 0, fmt.Errorf("adb forward %s: unexpected output %q", remote, out)
 	}
 	return port, nil
@@ -271,9 +304,9 @@ func (a ADB) Forward(ctx context.Context, serial, remote string) (int, error) {
 
 // RemoveForward removes a forward made by Forward.
 func (a ADB) RemoveForward(ctx context.Context, serial string, port int) error {
-	out, err := exec.CommandContext(ctx, a.bin(), "-s", serial, "forward", "--remove", "tcp:"+strconv.Itoa(port)).CombinedOutput()
+	_, err := a.mapping(ctx, serial, "forward", "--remove", "tcp:"+strconv.Itoa(port))
 	if err != nil {
-		return fmt.Errorf("adb forward --remove %d: %w: %s", port, err, strings.TrimSpace(string(out)))
+		return fmt.Errorf("adb forward --remove %d: %w", port, err)
 	}
 	return nil
 }
@@ -282,18 +315,18 @@ func (a ADB) RemoveForward(ctx context.Context, serial string, port int) error {
 // "localabstract:name") connect to port on this Mac's loopback, replacing a
 // reverse already there for remote.
 func (a ADB) Reverse(ctx context.Context, serial, remote string, port int) error {
-	out, err := exec.CommandContext(ctx, a.bin(), "-s", serial, "reverse", remote, "tcp:"+strconv.Itoa(port)).CombinedOutput()
+	_, err := a.mapping(ctx, serial, "reverse", remote, "tcp:"+strconv.Itoa(port))
 	if err != nil {
-		return fmt.Errorf("adb reverse %s: %w: %s", remote, err, strings.TrimSpace(string(out)))
+		return fmt.Errorf("adb reverse %s: %w", remote, err)
 	}
 	return nil
 }
 
 // RemoveReverse removes the reverse for remote, as Reverse names it.
 func (a ADB) RemoveReverse(ctx context.Context, serial, remote string) error {
-	out, err := exec.CommandContext(ctx, a.bin(), "-s", serial, "reverse", "--remove", remote).CombinedOutput()
+	_, err := a.mapping(ctx, serial, "reverse", "--remove", remote)
 	if err != nil {
-		return fmt.Errorf("adb reverse --remove %s: %w: %s", remote, err, strings.TrimSpace(string(out)))
+		return fmt.Errorf("adb reverse --remove %s: %w", remote, err)
 	}
 	return nil
 }
@@ -311,6 +344,29 @@ func (a ADB) ShellStream(serial, script string) *exec.Cmd {
 // single warning line from the device would be spliced into the middle of the
 // payload and the parse would fail somewhere unrelated to the cause.
 func (a ADB) ExecOut(ctx context.Context, serial string, args ...string) ([]byte, error) {
+	if len(args) > 0 && a.nativeADB() {
+		// Like adb exec-out, leave the initial script intact and quote each
+		// subsequent argument for the device shell.
+		var command strings.Builder
+		command.WriteString("exec:")
+		command.WriteString(args[0])
+		for _, arg := range args[1:] {
+			command.WriteByte(' ')
+			command.WriteString(ShellQuote(arg))
+		}
+		var out []byte
+		err := a.adbService(ctx, serial, command.String(), func(c io.ReadWriter) error {
+			var err error
+			out, err = io.ReadAll(c)
+			return err
+		})
+		if err == nil {
+			return out, nil
+		}
+		if err != errADBCLI {
+			return nil, fmt.Errorf("adb exec-out %s: %w", strings.Join(args, " "), err)
+		}
+	}
 	full := []string{}
 	if serial != "" {
 		full = append(full, "-s", serial)

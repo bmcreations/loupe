@@ -1,6 +1,9 @@
 package android
 
 import (
+	"errors"
+	"io"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -103,5 +106,52 @@ func TestNaturalSizeReportsNoDisplayZero(t *testing.T) {
 func TestNaturalSizeReportsNoInitField(t *testing.T) {
 	if _, _, ok := naturalSize("Display: mDisplayId=0\n    cur=1080x2424"); ok {
 		t.Error("naturalSize answered for a display 0 block with no init=")
+	}
+}
+
+// Even a custom path ending in "adb" may be a provider wrapper or a fake.
+// No call should reach the listening server while the wrapper is selected.
+func TestADBCustomPath(t *testing.T) {
+	ctx := fakeADBServer(t, []adbExchange{service("host:devices-l", "OKAY0000")})
+	dir := t.TempDir()
+	writeStub(t, dir, "adb", `case "$*" in
+		"devices -l") printf 'custom device\n' ;;
+		"track-devices -l") printf '0000' ;;
+		"-s s shell true") printf shell ;;
+		"-s s exec-out id") printf exec ;;
+		"-s s forward tcp:0 localabstract:x") printf 5000 ;;
+		"-s s forward --remove tcp:5000"|"-s s reverse localabstract:x tcp:5000"|"-s s reverse --remove localabstract:x"|"-s s push "*"/adb /x") exit 0 ;;
+		*) exit 1 ;;
+	esac`)
+	a := ADB{Path: filepath.Join(dir, "adb")}
+	if ds, err := a.Devices(ctx); err != nil || len(ds) != 1 || ds[0].Serial != "custom" {
+		t.Fatalf("Devices = %+v, %v", ds, err)
+	}
+	called := false
+	if err := a.TrackDevices(ctx, func([]DeviceInfo) { called = true }); !called || !errors.Is(err, io.EOF) {
+		t.Fatalf("TrackDevices called = %v, err = %v", called, err)
+	}
+	if out, err := a.Shell(ctx, "s", "true"); err != nil || out != "shell" {
+		t.Fatalf("Shell = %q, %v", out, err)
+	}
+	if out, err := a.ExecOut(ctx, "s", "id"); err != nil || string(out) != "exec" {
+		t.Fatalf("ExecOut = %q, %v", out, err)
+	}
+	port, err := a.Forward(ctx, "s", "localabstract:x")
+	if err != nil || port != 5000 {
+		t.Fatalf("Forward = %d, %v", port, err)
+	}
+	for _, err := range []error{
+		a.RemoveForward(ctx, "s", port),
+		a.Reverse(ctx, "s", "localabstract:x", port),
+		a.RemoveReverse(ctx, "s", "localabstract:x"),
+		a.Push(ctx, "s", a.Path, "/x"),
+	} {
+		if err != nil {
+			t.Error(err)
+		}
+	}
+	if ds, err := (ADB{}).Devices(ctx); err != nil || len(ds) != 0 {
+		t.Fatalf("server probe = %+v, %v", ds, err)
 	}
 }
