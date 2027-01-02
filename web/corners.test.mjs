@@ -163,7 +163,7 @@ function buildDom() {
   const nav = doc.createElement('nav');
   nav.setAttribute('id', 'cornerNav');
   nav.hidden = true;
-  for (const slot of ['upright', 'elbow', 'floor']) {
+  for (const slot of ['upright', 'elbow', 'floor', 'up', 'down', 'left', 'right', 'select']) {
     const btn = doc.createElement('button');
     btn.className = 'cornerBtn';
     btn.dataset.slot = slot;
@@ -324,6 +324,23 @@ test('activating a menu item closes the menu and returns focus to the toggle, no
   assert.equal(ran, true);
   assert.equal(moreMenu.hidden, true);
   assert.equal(document.activeElement, moreBtn, 'focus must not fall to body once the item is hidden');
+});
+
+test('switching from TV to Watch replaces the remote with Digital Crown controls', async () => {
+  const { nav, more } = buildDom();
+  const sent = [];
+  const api = mount(nav, more, { pressIOSButton: (name) => sent.push(name) });
+  api.setControl(true);
+  for (const [os, names] of [
+    ['tvos', ['up', 'left', 'select', 'right', 'down', 'menu', 'home', 'playPause']],
+    ['watchos', ['crownUp', 'crown', 'crownDown']],
+  ]) {
+    api.setOS(os);
+    assert.equal(nav.classList.contains('tvRemote'), os === 'tvos');
+    assert.equal(nav.children.filter(b => !b.hidden).length, names.length);
+    for (const key of navKeys(os)) await nav.children.find(b => b.dataset.slot === key.slot).onclick();
+    assert.deepEqual(sent.splice(0), names);
+  }
 });
 
 test('a failed nav-key press shows the server/thrown message via the shared toast, not raw JSON', async () => {

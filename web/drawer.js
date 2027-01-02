@@ -49,7 +49,7 @@ export function groupTargets(list, currentId, query, fps, openIds, server) {
     return hay.includes(q);
   };
 
-  const order = ['Running', 'Android', 'iOS', 'Other'];
+  const order = ['Running', 'Android', 'iOS', 'tvOS', 'watchOS', 'Other'];
   const byTitle = new Map(order.map((title) => [title, []]));
   for (const t of list || []) {
     if (!t || !matches(t) || !onServer(t, server)) continue;
@@ -131,6 +131,8 @@ export function isRunning(t) {
 }
 
 function platformOf(t) {
+  if (t.os === 'tvos') return 'tvOS';
+  if (t.os === 'watchos') return 'watchOS';
   // A simulator being created has no `sim:` id yet; its pending row is
   // `sim-new:<name>`, and reads as iOS whatever else it carries.
   if (typeof t.id === 'string' && (t.id.startsWith('sim-new:') || t.id.startsWith('sim:'))) return 'iOS';
@@ -158,7 +160,7 @@ const TRANSPORT_WORDS = {
   apksim: 'apksim',
 };
 
-const KNOWN_ICONS = new Set(['phone', 'foldable', 'tablet', 'pattern']);
+const KNOWN_ICONS = new Set(['phone', 'foldable', 'tablet', 'tv', 'wear', 'pattern']);
 
 // rowModel(t, currentId, fps) -> {id, label, icon, tile, detail, tone,
 // current, disabled}. tone is 'live' for the streaming row, 'warn' for one
@@ -169,7 +171,7 @@ export function rowModel(t, currentId, fps) {
   const current = t.id === currentId;
   const disabled = t.available === false;
   const platform = platformOf(t);
-  const tile = platform === 'Android' ? 'android' : platform === 'iOS' ? 'ios' : 'other';
+  const tile = platform === 'Android' ? 'android' : platform === 'Other' ? 'other' : 'ios';
 
   const parts = [];
   if (TRANSPORT_WORDS[t.transport]) parts.push(TRANSPORT_WORDS[t.transport]);
@@ -198,7 +200,7 @@ export function rowModel(t, currentId, fps) {
     parts.push('Shut down · boots when opened');
   } else {
     if (t.osVersion) {
-      const osName = t.os === 'ios' ? 'iOS' : t.os ? t.os.charAt(0).toUpperCase() + t.os.slice(1) : '';
+      const osName = ['ios', 'tvos', 'watchos'].includes(t.os) ? platform : t.os ? t.os.charAt(0).toUpperCase() + t.os.slice(1) : '';
       parts.push(osName ? `${osName} ${t.osVersion}` : String(t.osVersion));
       if (t.apiLevel) parts.push(`API ${t.apiLevel}`);
     } else if (t.kind === 'synthetic') {
@@ -352,6 +354,8 @@ export function actionRefusal(status, body) {
 const ICON_PATHS = {
   phone: '<rect x="7.5" y="3" width="9" height="18" rx="2"/>',
   foldable: '<rect x="4.5" y="4" width="7" height="16" rx="1.5"/><rect x="12.5" y="4" width="7" height="16" rx="1.5"/>',
+  tv: '<rect x="2" y="4" width="20" height="14" rx="2"/><path d="M8 21h8"/>',
+  wear: '<rect x="5" y="5" width="14" height="14" rx="4"/><path d="M8 5V2h8v3M8 19v3h8v-3m5-10v4"/>',
   tablet: '<rect x="4" y="4" width="16" height="16" rx="2"/>',
   pattern: '<path d="M5 12h14M12 5v14"/>',
 };

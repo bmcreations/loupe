@@ -81,3 +81,38 @@ func fillScreenByHit(ui *target.UI, hit func(x, y int) (*target.Node, error)) er
 	}
 	return nil
 }
+
+// tvOS and watchOS can name the app yet give no children, even for Settings.
+// Probe in screen fractions so 4K and 1080p use the same budget. Include the
+// top row (navigation) and both edges. Skip only known leaf interiors, since
+// an empty group may span the whole screen. A partial read stays marked Probed.
+func fillAppleGrid(ui *target.UI, form string, hit func(x, y int) (*target.Node, error)) error {
+	ui.Probed = true
+	cols, rows := 22, 20
+	if form == target.GroupWear {
+		cols, rows = 8, 13
+	}
+	seen := map[nodeKey]bool{keyOf(ui.Root): true}
+	for row := 0; row < rows; row++ {
+		y := (2*row + 1) * ui.Height / (2 * rows)
+	points:
+		for col := 0; col < cols; col++ {
+			x := (2*col + 1) * ui.Width / (2 * cols)
+			for _, n := range ui.Root.Children {
+				if b := n.Bounds; (n.Class == "Button" || n.Class == "StaticText") && x >= b[0] && x < b[2] && y >= b[1] && y < b[3] {
+					continue points
+				}
+			}
+			n, err := hit(x, y)
+			if err != nil {
+				return err
+			}
+			if n == nil || !onScreen(n, ui) || seen[keyOf(n)] {
+				continue
+			}
+			seen[keyOf(n)] = true
+			ui.Root.Children = append(ui.Root.Children, n)
+		}
+	}
+	return nil
+}

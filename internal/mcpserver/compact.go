@@ -103,6 +103,7 @@ func compactScreen(b []byte) string {
 		Height   int            `json:"height"`
 		Rotation int            `json:"rotation"`
 		Nodes    []*target.Node `json:"nodes"`
+		Probed   bool           `json:"probed"`
 		// ComposeError is why compose=1 named nothing.
 		ComposeError string              `json:"composeError"`
 		Prompt       *httpapi.PromptInfo `json:"prompt"`
@@ -114,6 +115,9 @@ func compactScreen(b []byte) string {
 	fmt.Fprintf(&w, "%dx%d", s.Width, s.Height)
 	if s.Rotation != 0 {
 		fmt.Fprintf(&w, " rot=%d", s.Rotation)
+	}
+	if s.Probed {
+		w.WriteString(" partial (hit tests)")
 	}
 	pkg := commonIDPrefix(s.Nodes)
 	if pkg != "" {

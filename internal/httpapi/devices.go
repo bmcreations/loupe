@@ -371,6 +371,9 @@ func (c *DeviceCreator) iosPlatform(ctx context.Context) DevicePlatform {
 		return groupOrder[infos[a.ID].Group] - groupOrder[infos[b.ID].Group]
 	})
 	for _, rt := range rts {
+		if family, _ := ios.RuntimePlatform(rt.ID); family == "tvOS" || family == "watchOS" {
+			p.Label = "Apple"
+		}
 		p.OS = append(p.OS, DeviceOS{ID: rt.ID, Label: rt.Name})
 		ids := []string{}
 		for _, t := range rt.Types {
@@ -595,6 +598,8 @@ func (s *Server) handleCreateAPKSim(w http.ResponseWriter, req CreateDeviceReque
 func (c *DeviceCreator) start(req CreateDeviceRequest) (string, error) {
 	job := &createJob{platform: req.Platform, name: req.Name, label: req.Name, started: time.Now()}
 	if req.Platform == "ios" {
+		family, _ := ios.RuntimePlatform(req.OS)
+		job.simOS = strings.ToLower(family)
 		job.id = "sim-new:" + req.Name
 		job.progress = func(e time.Duration) string { return "Creating the simulator" }
 	} else {

@@ -26,6 +26,14 @@ function test(name, fn) {
   catch (err) { failures++; console.log(`  FAIL ${name}\n        ${err.message}`); }
 }
 
+test('Apple simulator names include the selected runtime family', () => {
+  for (const name of ['tvOS', 'watchOS']) {
+    const id = 'com.apple.CoreSimulator.SimRuntime.' + name + '-27-3';
+    const opts = { platforms: [{ ...IOS(fx.two), os: [{ id }], devices: [{ id: 'a', label: 'Test' }] }] };
+    assert.equal(prefillName(opts, 'ios', id, 'a'), 'Test ' + name + ' 27.3');
+  }
+});
+
 test('a profile with no AVD yet is offered under its own name', () => {
   assert.deepEqual(profileRowModel({ name: 'medium_phone', label: 'Medium Phone', exists: false }),
     { name: 'medium_phone', label: 'Medium Phone', icon: 'phone', detail: 'medium_phone', disabled: false });

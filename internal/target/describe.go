@@ -14,8 +14,8 @@ type Describer interface {
 // an AVD that has not booted yet has none of them -- so a caller reports what
 // it has and omits the rest rather than guessing.
 type Description struct {
-	Form      string `json:"form,omitempty"` // phone, foldable, tablet, pattern
-	OS        string `json:"os,omitempty"`   // android, ios, synthetic
+	Form      string `json:"form,omitempty"` // phone, foldable, tablet, tv, wear, pattern
+	OS        string `json:"os,omitempty"`   // android, ios, tvos, watchos, synthetic
 	OSVersion string `json:"osVersion,omitempty"`
 	APILevel  int    `json:"apiLevel,omitempty"`
 	// Transport is how the device reaches this Mac: usb, wifi, emulator or

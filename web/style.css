@@ -1551,6 +1551,17 @@ html.hand-right #cornerMore {
   stroke-linejoin: round;
 }
 
+/* Mirror the position of the remote, never its directional keys. */
+html #cornerNav.tvRemote {
+  height: auto;
+  grid-template-rows: repeat(4, 46px);
+  grid-template-areas: ". up ." "left select right" ". down ." "upright elbow floor";
+}
+#cornerNav .cornerBtn[data-slot="up"] { grid-area: up; }
+#cornerNav .cornerBtn[data-slot="left"] { grid-area: left; }
+#cornerNav .cornerBtn[data-slot="select"] { grid-area: select; }
+#cornerNav .cornerBtn[data-slot="right"] { grid-area: right; }
+#cornerNav .cornerBtn[data-slot="down"] { grid-area: down; }
 #cornerNav .cornerBtn[data-slot="upright"] { grid-area: upright; }
 #cornerNav .cornerBtn[data-slot="elbow"] { grid-area: elbow; }
 #cornerNav .cornerBtn[data-slot="floor"] { grid-area: floor; }

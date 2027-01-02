@@ -312,7 +312,8 @@ func TestPromptCatalogueOfInstalledRuntimes(t *testing.T) {
 				t.Errorf("%s: %q lacks a button: limited %q, counted %+v", r.ID, pt.whole, limited, pt.counted)
 			}
 		}
-		if whole == 0 {
+		// The second contacts screen is an iOS feature.
+		if whole == 0 && strings.Contains(r.ID, ".iOS-") {
 			t.Errorf("%s: no second contacts screen", r.ID)
 		}
 		t.Logf("%s: %d titles, %d of them contacts' second screen", r.ID, len(cat.titles), whole)

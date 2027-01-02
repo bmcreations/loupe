@@ -199,7 +199,7 @@ export function osVersion(platformId, os) {
     const m = /android-([A-Za-z0-9][A-Za-z0-9.]*)/.exec(id);
     return m ? m[1] : '';
   } else {
-    const m = /iOS-(\d+(?:-\d+)*)/.exec(id);
+    const m = /(?:iOS|tvOS|watchOS)-(\d+(?:-\d+)*)/.exec(id);
     if (m) return m[1].replace(/-/g, '.');
   }
   const l = /(\d+(?:\.\d+)*)\s*$/.exec(String(os.label || ''));
@@ -221,7 +221,8 @@ export function prefillName(opts, platformId, osId, deviceId) {
   if (androidNamed(platformId)) {
     base = dev.label.trim().replace(/\s+/g, '_') + (ver ? `_API_${ver}` : '');
   } else {
-    base = ver ? `${dev.label} iOS ${ver}` : dev.label;
+    const family = /[.](tvOS|watchOS)-/.exec(osId);
+    base = ver ? `${dev.label} ${family ? family[1] : 'iOS'} ${ver}` : dev.label;
   }
   const clean = sanitizeName(base, platform.nameRule);
   return dedupeName(clean, existingFor(opts), platformId, platform.nameRule);

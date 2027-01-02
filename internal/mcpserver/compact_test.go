@@ -413,3 +413,9 @@ func TestCompactPromptPolicy(t *testing.T) {
 		}
 	}
 }
+
+func TestCompactProbedScreen(t *testing.T) {
+	if got := compactScreen([]byte(`{"width":1920,"height":1080,"nodes":[],"probed":true}`)); !strings.Contains(got, "partial (hit tests)") {
+		t.Fatal(got)
+	}
+}

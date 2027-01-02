@@ -586,3 +586,38 @@ func TestSimInputStaleRestartKeepsOtherErrors(t *testing.T) {
 		t.Fatalf("launches = %d, want 1: a non-stale err must not restart", n)
 	}
 }
+
+func TestRemoteAndCrownButtons(t *testing.T) {
+	for _, tc := range []struct {
+		form          string
+		buttons       []string
+		invalid, want string
+	}{
+		{target.GroupTV, tvButtons, "crown", "key_82 key_81 key_80 key_79 key_40 key_41 button_playPause button_home"},
+		{target.GroupWear, watchButtons, "menu", "button_home button_crownUp button_crownDown button_home button_lock button_appSwitcher"},
+		{target.GroupPhone, iosButtons, "playPause", "button_appSwitcher button_home button_lock"},
+	} {
+		t.Run(tc.form, func(t *testing.T) {
+			bin, log := fakeSimcapRoute(t, "hub")
+			s := NewSimulator(SimInfo{UDID: "test", State: "Booted", Form: tc.form}, bin)
+			defer s.input().close()
+			for _, name := range tc.buttons {
+				if err := s.PressButton(t.Context(), name); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := s.PressButton(t.Context(), tc.invalid); !errors.Is(err, target.ErrUnknownButton) {
+				t.Fatalf("invalid button: %v", err)
+			}
+			if got := strings.Join(commands(t, log), " "); got != tc.want {
+				t.Fatalf("got %q, want %q", got, tc.want)
+			}
+			for code, want := range map[int32]iosKey{4: {usage: 41}, 23: {usage: 40}, 85: {button: "playPause"}} {
+				key, ok := simulatorKey(s, code)
+				if ok != (tc.form == target.GroupTV) || ok && key != want {
+					t.Errorf("code %d: %v %v", code, key, ok)
+				}
+			}
+		})
+	}
+}

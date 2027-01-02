@@ -23,6 +23,15 @@ function test(name, fn) {
   } catch (err) { fail(err); }
 }
 
+test('Apple TV and Watch keep their own labels, groups and icons', () => {
+  for (const [os, form, title] of [['tvos', 'tv', 'tvOS'], ['watchos', 'wear', 'watchOS']]) {
+    const t = { id: 'sim:a', kind: 'simulator', os, form, osVersion: '27.3' };
+    assert.equal(rowModel(t).icon, form);
+    assert.ok(rowModel(t).detail.includes(title + ' 27.3'));
+    assert.equal(groupTargets([{ ...t, bootsOnOpen: true }])[0].title, title);
+  }
+});
+
 for (const c of fixtures.rowModel) {
   test(`rowModel: ${c.name}`, () => {
     const got = rowModel(...c.args);
@@ -136,7 +145,7 @@ test('an apksim row is Android, names its transport and offers delete while stop
   const t = { id: 'apksim:pixel', kind: 'apksim', label: 'pixel', os: 'android', osVersion: '17', form: 'wear', transport: 'apksim', bootsOnOpen: true, available: true };
   const m = rowModel(t, '', 0);
   assert.equal(m.tile, 'android');
-  assert.equal(m.icon, 'phone');
+  assert.equal(m.icon, 'wear');
   assert.ok(m.detail.startsWith('apksim'), m.detail);
   assert.ok(m.actions.includes('delete') && !m.actions.includes('reset'), m.actions.join(','));
 });

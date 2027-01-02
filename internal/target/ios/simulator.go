@@ -23,13 +23,13 @@ import (
 	"github.com/bmcreations/loupe/internal/scrcpy"
 )
 
-// SimInfo is one iOS simulator as `simctl list` reports it.
+// SimInfo is one Apple simulator as `simctl list` reports it.
 type SimInfo struct {
 	UDID      string
 	Name      string
 	State     string // simctl's word: Booted, Shutdown, Booting, ...
 	OSVersion string // "27.0"; the Duo runtime iOS-27-2-iPhone19-4 is "27.2"
-	Form      string // phone or tablet
+	Form      string // phone, tablet, tv or wear
 	// DeviceType is CoreSimulator's device type identifier, which is what
 	// leads to the bezel art (see simframe.go).
 	DeviceType string
@@ -40,9 +40,7 @@ type SimInfo struct {
 // Booted reports whether simctl says the simulator is running.
 func (s SimInfo) Booted() bool { return s.State == "Booted" }
 
-// ListSimulators returns every available iOS simulator. Only iOS: simcap has
-// been run against an iPhone and nothing else, and a watch or a TV has no
-// touch screen for the rest of the viewer to drive.
+// ListSimulators returns available iOS, tvOS and watchOS simulators.
 func ListSimulators(ctx context.Context) ([]SimInfo, error) {
 	out, err := simctlList(ctx, "-j", "devices", "available")
 	if err != nil {
@@ -84,20 +82,27 @@ func parseSimctlList(raw []byte) ([]SimInfo, error) {
 	}
 	var out []SimInfo
 	for runtime, devs := range doc.Devices {
-		// com.apple.CoreSimulator.SimRuntime.iOS-27-0, or for the Duo
-		// runtime com.apple.CoreSimulator.SimRuntime.iOS-27-2-iPhone19-4
-		const prefix = "com.apple.CoreSimulator.SimRuntime.iOS-"
-		if !strings.HasPrefix(runtime, prefix) {
+		family, version := RuntimePlatform(runtime)
+		if family == "" {
 			continue
 		}
-		version := runtimeVersion(strings.TrimPrefix(runtime, prefix))
 		for _, d := range devs {
 			if !d.IsAvailable {
 				continue
 			}
-			form := "phone"
-			if strings.Contains(d.DeviceType, ".iPad") {
-				form = "tablet"
+			var form string
+			switch family {
+			case "iOS":
+				form = target.GroupPhone
+				if strings.Contains(d.DeviceType, ".iPad") {
+					form = target.GroupTablet
+				}
+			case "tvOS":
+				form = target.GroupTV
+			case "watchOS":
+				form = target.GroupWear
+			default:
+				continue
 			}
 			out = append(out, SimInfo{UDID: d.UDID, Name: d.Name, State: d.State, OSVersion: version, Form: form, DeviceType: d.DeviceType, Runtime: runtime})
 		}
@@ -375,6 +380,14 @@ func (s *Simulator) BootsOnOpen() bool { return !s.booted.Load() }
 func (s *Simulator) Describe(context.Context) (target.Description, error) {
 	i := s.Info()
 	d := target.Description{OS: "ios", OSVersion: i.OSVersion, Form: i.Form, Transport: "simulator"}
+	switch i.Form {
+	case target.GroupTV:
+		d.OS = "tvos"
+		return d, nil
+	case target.GroupWear:
+		d.OS = "watchos"
+		return d, nil
+	}
 	s.frameMu.Lock()
 	panels := len(s.framePanels)
 	s.frameMu.Unlock()
@@ -550,6 +563,9 @@ func (s *Simulator) prepareSlim() ([]string, map[string]any) {
 		return nil, nil
 	}
 	info := s.Info()
+	if info.Form == target.GroupTV || info.Form == target.GroupWear {
+		return nil, nil
+	}
 	if info.State != "Shutdown" || !slimPersists(info.OSVersion) {
 		return nil, nil
 	}

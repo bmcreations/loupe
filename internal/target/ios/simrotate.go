@@ -65,6 +65,11 @@ func (s *Simulator) Rotation(ctx context.Context) (int, error) {
 	if err := s.requireBooted(); err != nil {
 		return 0, err
 	}
+	// TV and Watch surfaces are already upright. Only a phone or tablet
+	// needs its orientation mapped from CoreDevice.
+	if form := s.Info().Form; form == target.GroupTV || form == target.GroupWear {
+		return 0, nil
+	}
 	out, err := s.input().do(ctx, simOrientOpenBudget, "orient get")
 	if err != nil {
 		return 0, err

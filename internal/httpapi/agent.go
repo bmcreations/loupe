@@ -32,6 +32,13 @@ import (
 	"github.com/bmcreations/loupe/internal/target/revyl"
 )
 
+// InputButtonNames is the set of button names across targets.
+func InputButtonNames() []string {
+	names := slices.Concat(android.ButtonNames(), ios.ButtonNames())
+	slices.Sort(names)
+	return slices.Compact(names)
+}
+
 // InputActions lists every action handleInput's switch dispatches on, in the
 // order that switch checks them. It exists so nothing else has to copy the
 // list by hand: apischema builds POST /api/input's request schema directly
@@ -129,6 +136,7 @@ type UIResponse struct {
 	Height   int            `json:"height"`
 	Rotation int            `json:"rotation"`
 	Nodes    []*target.Node `json:"nodes"`
+	Probed   bool           `json:"probed,omitempty"` // hit tests supplied a partial tree
 	// Prompt is the system permission prompt covering the app, absent when
 	// none is up. Physical devices do not report one.
 	Prompt *PromptInfo `json:"prompt,omitempty"`
@@ -179,7 +187,7 @@ func (s *Server) handleUI(w http.ResponseWriter, r *http.Request) {
 	}
 
 	resp := UIResponse{
-		Target: t.ID(), Width: ui.Width, Height: ui.Height, Rotation: ui.Rotation,
+		Target: t.ID(), Width: ui.Width, Height: ui.Height, Rotation: ui.Rotation, Probed: ui.Probed,
 		Prompt: promptInfo(s.promptIn(ctx, t, ui)),
 	}
 	if r.URL.Query().Get("compose") == "1" {

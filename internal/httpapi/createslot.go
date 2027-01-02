@@ -15,6 +15,7 @@ type createJob struct {
 	id       string
 	label    string
 	platform string // android or ios
+	simOS    string // the selected simulator runtime, while the UDID is pending
 	name     string
 	started  time.Time
 	// progress words the row's reason while the job runs.
@@ -90,6 +91,9 @@ func (g *createSlot) row() (TargetInfo, bool) {
 	kind := target.KindEmulator
 	if job.platform == "ios" {
 		desc = target.Description{OS: "ios"}
+		if job.simOS != "" {
+			desc.OS = job.simOS
+		}
 		kind = target.KindSimulator
 	}
 	info := TargetInfo{ID: job.id, Kind: string(kind), Label: job.label, Description: desc}

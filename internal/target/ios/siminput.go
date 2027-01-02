@@ -902,6 +902,22 @@ func (s *Simulator) TypeText(ctx context.Context, text string) error {
 	return nil
 }
 
+// Keep TV remote aliases local to the Apple TV. Back has no iPhone equivalent.
+func simulatorKey(owner simcapInputOwner, code int32) (iosKey, bool) {
+	if sim, ok := owner.(*Simulator); ok && sim.Info().Form == target.GroupTV {
+		switch code {
+		case 4:
+			code = 111 // Back -> Escape
+		case 23:
+			code = 66 // D-pad centre -> Return
+		case 85:
+			return iosKey{button: "playPause"}, true
+		}
+	}
+	k, ok := androidToIOS[code]
+	return k, ok
+}
+
 // PressKey implements Actuator for the Android keycodes that have an iOS
 // meaning: home, power and app switch press buttons, and keyboard keys become
 // HID usages.
@@ -909,7 +925,7 @@ func (s *Simulator) PressKey(ctx context.Context, keycode int) error {
 	if err := s.requireBooted(); err != nil {
 		return err
 	}
-	k, ok := androidToIOS[int32(keycode)]
+	k, ok := simulatorKey(s, int32(keycode))
 	if !ok {
 		return fmt.Errorf("keycode %d has no iOS equivalent", keycode)
 	}
@@ -929,7 +945,7 @@ func (s *Simulator) PressKeyMods(ctx context.Context, keycode int, mods target.M
 	if err := s.requireBooted(); err != nil {
 		return err
 	}
-	k, ok := androidToIOS[int32(keycode)]
+	k, ok := simulatorKey(s, int32(keycode))
 	if !ok {
 		return fmt.Errorf("keycode %d has no iOS equivalent", keycode)
 	}
@@ -950,17 +966,32 @@ func (s *Simulator) PressKeyMods(ctx context.Context, keycode int, mods target.M
 // baguette reports it crashing backboardd on every path it tried.
 var iosButtons = []string{"appSwitcher", "home", "lock"}
 
+var tvButtons = []string{"up", "down", "left", "right", "select", "menu", "playPause", "home"}
+var watchButtons = []string{"crown", "crownUp", "crownDown", "home", "lock", "appSwitcher"}
+
+// ButtonNames returns the union for the API schema. Buttons reports the
+// subset a particular simulator accepts.
+func ButtonNames() []string {
+	return slices.Concat(iosButtons, tvButtons, watchButtons)
+}
+
+// Remote navigation uses the same HID keys as the viewer keyboard.
+var remoteKeys = map[string]int{"up": 19, "down": 20, "left": 21, "right": 22, "select": 66, "menu": 111}
+
 // PressButton implements ButtonPresser.
 func (s *Simulator) PressButton(ctx context.Context, name string) error {
 	if err := s.requireBooted(); err != nil {
 		return err
 	}
-	known := false
-	for _, b := range iosButtons {
-		known = known || b == name
+	buttons := s.Buttons()
+	if !slices.Contains(buttons, name) {
+		return fmt.Errorf("%w %q; want %s", target.ErrUnknownButton, name, strings.Join(buttons, ", "))
 	}
-	if !known {
-		return fmt.Errorf("%w %q; want %s", target.ErrUnknownButton, name, strings.Join(iosButtons, ", "))
+	if code, ok := remoteKeys[name]; ok {
+		return s.PressKey(ctx, code)
+	}
+	if name == "crown" {
+		name = "home"
 	}
 	ctx, err := s.checkHub(ctx)
 	if err != nil {
@@ -971,7 +1002,16 @@ func (s *Simulator) PressButton(ctx context.Context, name string) error {
 }
 
 // Buttons implements ButtonPresser.
-func (s *Simulator) Buttons() []string { return iosButtons }
+func (s *Simulator) Buttons() []string {
+	switch s.Info().Form {
+	case target.GroupTV:
+		return tvButtons
+	case target.GroupWear:
+		return watchButtons
+	default:
+		return iosButtons
+	}
+}
 
 // litDisplay is the screen ID of the panel simcap streams, or 0 when simcap
 // does not know or is too old to answer, which leaves the choice to simctl.
@@ -1449,7 +1489,7 @@ func (st *simStream) Key(k target.Key) error {
 	if st.sim == nil {
 		return target.ErrNoControl
 	}
-	ik, ok := androidToIOS[k.Keycode]
+	ik, ok := simulatorKey(st.sim, k.Keycode)
 	if !ok {
 		return fmt.Errorf("keycode %d has no iOS equivalent", k.Keycode)
 	}
