@@ -11,7 +11,16 @@
 
 const PARAM = 'embed';
 const VERSION = 1;
+const PREFIXES = ['loupe.', 't3.device.'];
 const ACTIONS = ['flag', 'inspect', 'capture', 'home', 'rotate', 'keyboard', 'takeover'];
+
+function splitType(type) {
+  if (typeof type !== 'string') return null;
+  for (const prefix of PREFIXES) {
+    if (type.startsWith(prefix)) return { prefix, kind: type.slice(prefix.length) };
+  }
+  return null;
+}
 const THEME_KEYS = ['bg', 'surface', 'border', 'fg', 'muted', 'accent'];
 const FLAG_FIELDS = ['text', 'id', 'desc', 'source'];
 const FLAG_NODE_LIMIT = 12;
@@ -79,20 +88,21 @@ export function parseHostMessage(data) {
     const mode = parseFollowMode(data.mode);
     return mode && { type: data.type, mode };
   }
-  if (data.v !== VERSION || !isText(data.nonce)) return null;
+  const parsed = splitType(data.type);
+  if (!parsed || data.v !== VERSION || !isText(data.nonce)) return null;
   const msg = { type: data.type, v: VERSION, nonce: data.nonce };
-  if (data.type === 'loupe.hello') {
+  if (parsed.kind === 'hello') {
     // A host that can search its project for a node says so.
     if (data.likelySource === true) msg.likelySource = true;
     if (data.hostActions === true) msg.hostActions = true;
     if (data.hostFlag === true) msg.hostFlag = true;
     return msg;
   }
-  if (data.type === 'loupe.follow') {
+  if (parsed.kind === 'follow') {
     const mode = parseFollowMode(data.mode);
     return mode && { ...msg, mode };
   }
-  if (data.type === 'loupe.theme' && isObject(data.theme) && Object.getPrototypeOf(data.theme) === Object.prototype) {
+  if (parsed.kind === 'theme' && isObject(data.theme) && Object.getPrototypeOf(data.theme) === Object.prototype) {
     const theme = {};
     for (const [key, value] of Object.entries(data.theme)) {
       if (!THEME_KEYS.includes(key) || !literalColor(value)) return null;
@@ -100,10 +110,10 @@ export function parseHostMessage(data) {
     }
     return { ...msg, theme };
   }
-  if (data.type === 'loupe.action' && ACTIONS.includes(data.action)) {
+  if (parsed.kind === 'action' && ACTIONS.includes(data.action)) {
     return { ...msg, action: data.action };
   }
-  if (data.type === 'loupe.selectTarget' && (data.target === null || isText(data.target))) {
+  if (parsed.kind === 'selectTarget' && (data.target === null || isText(data.target))) {
     return { ...msg, target: data.target };
   }
   return null;
@@ -116,12 +126,17 @@ export function acceptsHostEvent(event, ctx) {
   return hostMessage(event, ctx) !== null;
 }
 
-function hostMessage(event, { parent, self, hostOrigin, nonce }) {
+function hostMessage(event, { parent, self, hostOrigin, nonce, protocolPrefix }) {
   if (!parent || parent === self || event.source !== parent) return null;
   if (!event.origin || event.origin === 'null' || (hostOrigin && event.origin !== hostOrigin)) return null;
   const msg = parseHostMessage(event.data);
   if (!msg || msg.v !== VERSION) return null;
-  if (msg.type !== 'loupe.hello' && (!hostOrigin || msg.nonce !== nonce)) return null;
+  const parsed = splitType(msg.type);
+  if (!parsed) return null;
+  if (parsed.kind !== 'hello') {
+    if (!hostOrigin || msg.nonce !== nonce) return null;
+    if (protocolPrefix && parsed.prefix !== protocolPrefix) return null;
+  }
   return msg;
 }
 
@@ -138,12 +153,19 @@ function targetSummary(row) {
 // viewMessage drops any field the bridge does not define.
 export function viewMessage(type, fields) {
   const f = fields || {};
-  switch (type) {
-    case 'loupe.ready':
+  const parsed = splitType(type);
+  if (!parsed) return null;
+  const strictEnvelope = parsed.prefix === 't3.device.';
+  const envelope = strictEnvelope ? (isText(f.nonce) ? { v: VERSION, nonce: f.nonce } : null) : {};
+  if (!envelope) return null;
+  switch (parsed.kind) {
+    case 'ready':
+      if (!isText(f.nonce)) return null;
       return { type, v: VERSION, nonce: f.nonce, capabilities: (f.capabilities || []).filter(isText) };
-    case 'loupe.state': {
+    case 'state': {
       const msg = {
         type,
+        ...envelope,
         target: f.target || null,
         label: f.label || '',
         follow: f.follow || null,
@@ -157,13 +179,13 @@ export function viewMessage(type, fields) {
       }
       return msg;
     }
-    case 'loupe.captured':
-    case 'loupe.flagCaptured': {
+    case 'captured':
+    case 'flagCaptured': {
       const { nonce, target, dataUrl, width, height } = f;
       if (!isText(nonce) || !isText(target) || !positiveInteger(width) || !positiveInteger(height)
         || !isText(dataUrl) || !/^data:image\/png;base64,[a-zA-Z0-9+/]+={0,2}$/.test(dataUrl)) return null;
       const msg = { type, v: VERSION, nonce, target, dataUrl, width, height };
-      if (type === 'loupe.captured') return msg;
+      if (parsed.kind === 'captured') return msg;
       // The PNG signature and IHDR must precede the canvas pixels.
       if (!dataUrl.startsWith(PNG_PREFIX + 'iVBORw0KGgoAAAANSUhEUg') || (dataUrl.length - PNG_PREFIX.length) % 4
         || !isText(f.targetName) || !isObject(f.box) || !Array.isArray(f.nodes)) return null;
@@ -180,15 +202,16 @@ export function viewMessage(type, fields) {
       }
       return { ...msg, targetName: f.targetName, box: { x, y, w, h }, nodes };
     }
-    case 'loupe.openSource':
+    case 'openSource':
+    case 'openFile':
       if (!isRelativeFile(f.file) || !positiveInteger(f.line)) return null;
-      return { type, file: f.file, line: f.line };
-    case 'loupe.likelySource': {
-      const msg = { type, id: likelyField(f.id), text: likelyField(f.text), desc: likelyField(f.desc), parentId: likelyField(f.parentId) };
+      return { type, ...envelope, file: f.file, line: f.line };
+    case 'likelySource': {
+      const msg = { type, ...envelope, id: likelyField(f.id), text: likelyField(f.text), desc: likelyField(f.desc), parentId: likelyField(f.parentId) };
       return msg.id || msg.text || msg.desc ? msg : null;
     }
-    case 'loupe.flagRaised':
-      return { type, flagId: f.flagId, target: f.target };
+    case 'flagRaised':
+      return { type, ...envelope, flagId: f.flagId, target: f.target };
     default:
       return null;
   }
@@ -290,11 +313,15 @@ export function mount(win, deps) {
   let handshake = null;
   let lastState = '';
 
-  function post(type, fields) {
+  function post(kind, fields) {
     if (stopped || !handshake?.ready) return;
-    const msg = viewMessage(type, fields);
+    const prefix = handshake.prefix || 'loupe.';
+    const wireKind = prefix === 't3.device.' && kind === 'openSource' ? 'openFile' : kind;
+    const type = `${prefix}${wireKind}`;
+    const withNonce = prefix === 't3.device.' ? { nonce: handshake.nonce, ...fields } : fields;
+    const msg = viewMessage(type, withNonce);
     if (!msg) return;
-    if (type === 'loupe.state') {
+    if (wireKind === 'state') {
       const key = JSON.stringify(msg);
       if (key === lastState) return;
       lastState = key;
@@ -307,20 +334,24 @@ export function mount(win, deps) {
     try { capabilities = (await deps.capabilities()) || []; } catch (_) {}
     if (stopped || current !== handshake) return;
     current.ready = true;
-    post('loupe.ready', { nonce: current.nonce, capabilities: [...new Set([...capabilities, 'theme', 'actions', 'targets', 'hostFlag'])] });
+    post('ready', { nonce: current.nonce, capabilities: [...new Set([...capabilities, 'theme', 'actions', 'targets', 'hostFlag'])] });
     lastState = '';
     postState();
   }
 
   function onMessage(event) {
-    const msg = hostMessage(event, { parent, self: win, hostOrigin, nonce: handshake?.nonce });
+    const msg = hostMessage(event, { parent, self: win, hostOrigin, nonce: handshake?.nonce, protocolPrefix: handshake?.prefix });
     if (!msg) return;
-    switch (msg.type) {
-      case 'loupe.hello':
+    const parsed = splitType(msg.type);
+    if (!parsed) return;
+    switch (parsed.kind) {
+      case 'hello':
         if (!hostOrigin) hostOrigin = event.origin;
-        // A retry keeps its queued captures. A nonce change invalidates them
+        // A retry keeps its queued captures. A nonce or protocol change invalidates them
         // even if the host later reuses the original nonce.
-        if (msg.nonce !== handshake?.nonce) handshake = { nonce: msg.nonce, ready: false };
+        if (msg.nonce !== handshake?.nonce || parsed.prefix !== handshake?.prefix) {
+          handshake = { nonce: msg.nonce, prefix: parsed.prefix, ready: false };
+        }
         handshake.finds = msg.likelySource === true;
         // A retry keeps the grant. Withdrawing it invalidates even a drag
         // still in progress, including if the same nonce opts in again.
@@ -328,16 +359,16 @@ export function mount(win, deps) {
         handshake.pending = sayReady(handshake);
         deps.onHosted?.({ hostActions: msg.hostActions === true });
         break;
-      case 'loupe.follow':
+      case 'follow':
         follow.setMode(msg.mode);
         break;
-      case 'loupe.theme':
+      case 'theme':
         deps.onTheme?.(msg.theme);
         break;
-      case 'loupe.action':
+      case 'action':
         action(msg.action, msg.action === 'flag' ? beginFlag() : null);
         break;
-      case 'loupe.selectTarget':
+      case 'selectTarget':
         follow.selectTarget(msg.target);
         break;
     }
@@ -350,7 +381,7 @@ export function mount(win, deps) {
     if (name === 'capture' && capture && current) {
       // A dock click can arrive while the server's capabilities are loading.
       const send = () => {
-        if (current === handshake) post('loupe.captured', { ...capture, nonce: current.nonce });
+        if (current === handshake) post('captured', { ...capture, nonce: current.nonce });
       };
       if (current.ready) send();
       else current.pending.then(send);
@@ -396,7 +427,7 @@ export function mount(win, deps) {
       const targetName = follow.snapshot().label;
       let capture;
       try {
-        capture = viewMessage('loupe.flagCaptured', {
+        capture = viewMessage(`${current.prefix || 'loupe.'}flagCaptured`, {
           ...deps.captureFlag(region), nonce: current.nonce, target, targetName, nodes: [],
         });
       } catch (_) {}
@@ -406,7 +437,7 @@ export function mount(win, deps) {
       }
       const nodes = await flagNodes(target, capture);
       if (!current.ready) await current.pending;
-      if (valid()) post('loupe.flagCaptured', { ...capture, nodes });
+      if (valid()) post('flagCaptured', { ...capture, nodes });
     };
   }
 
@@ -414,7 +445,7 @@ export function mount(win, deps) {
     if (stopped || !handshake?.ready) return;
     const { view, target, label, mode, paused, claim, targets, booting } = follow.snapshot();
     const extra = deps.extraState?.() || {};
-    post('loupe.state', {
+    post('state', {
       target, label, follow: mode, paused, claim,
       state: booting ? 'booting' : view === 'target' && target ? 'streaming' : view === 'blocked' ? 'blocked' : 'waiting',
       targets, humanHeld: !!extra.humanHeld, inspectActive: !!extra.inspectActive, flagActive: !!extra.flagActive,
@@ -428,14 +459,14 @@ export function mount(win, deps) {
     following: follow.following, view: follow.view,
     picked: follow.picked, resume: follow.resume, wake: follow.wake, noteRows: follow.noteRows,
     action: name => action(name), notify: postState,
-    flagRaised(flagId, target) { post('loupe.flagRaised', { flagId, target }); },
+    flagRaised(flagId, target) { post('flagRaised', { flagId, target }); },
     openSource(node) {
       const at = parseSource(node && node.source);
-      if (at) post('loupe.openSource', at);
+      if (at) post('openSource', at);
     },
     // Whether the host's hello offered to search for a node's source.
     offersLikelySource: () => !!handshake?.ready && handshake.finds,
-    likelySource(query) { if (handshake?.finds) post('loupe.likelySource', query); },
+    likelySource(query) { if (handshake?.finds) post('likelySource', query); },
     stop() {
       stopped = true;
       follow.stop();
