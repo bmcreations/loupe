@@ -138,6 +138,13 @@ func adbBlock(r io.Reader) ([]byte, error) {
 
 func (a ADB) shell(ctx context.Context, serial, command string) (string, error) {
 	var out bytes.Buffer
+	err := a.shellTo(ctx, serial, command, &out)
+	return out.String(), err
+}
+
+// shellTo is shell with the output written to out as it arrives. ctx ending
+// closes the socket, and adbd hangs up the command when that happens.
+func (a ADB) shellTo(ctx context.Context, serial, command string, out io.Writer) error {
 	err := a.adbService(ctx, serial, "shell,v2:"+command, func(c io.ReadWriter) error {
 		// Like exec.Command with nil Stdin, send EOF even if the command
 		// never asks for input. Packet 4 closes only the child's stdin.
@@ -152,7 +159,7 @@ func (a ADB) shell(ctx context.Context, serial, command string) (string, error) 
 			n := binary.LittleEndian.Uint32(hdr[1:])
 			switch hdr[0] {
 			case 1, 2: // stdout and stderr, in arrival order
-				if _, err := io.CopyN(&out, c, int64(n)); err != nil {
+				if _, err := io.CopyN(out, c, int64(n)); err != nil {
 					return err
 				}
 			case 3:
@@ -175,11 +182,11 @@ func (a ADB) shell(ctx context.Context, serial, command string) (string, error) 
 	if err == errLegacyShell {
 		// Old adbd sends one stream without a remote exit status.
 		err = a.adbService(ctx, serial, "shell:"+command, func(c io.ReadWriter) error {
-			_, err := out.ReadFrom(c)
+			_, err := io.Copy(out, c)
 			return err
 		})
 	}
-	return out.String(), err
+	return err
 }
 
 // Both forward and reverse acknowledge the request twice. The first OKAY

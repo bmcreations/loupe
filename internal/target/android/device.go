@@ -65,6 +65,10 @@ type Device struct {
 
 	// prompts is the permission controller's questions. See prompt.go.
 	prompts promptStrings
+
+	// touches follows the input dispatcher's errors between taps. See
+	// touchlog.go.
+	touches touchLog
 }
 
 // NewDevice builds a target for an already-attached device. jar and version
