@@ -229,6 +229,9 @@ type Simulator struct {
 	// hitCap is whether simcap's -caps lists hit, nil until it has
 	// answered (simhit.go). Guarded by pbImageMu.
 	hitCap *bool
+	// shotCap is whether simcap's -caps lists screenshot, nil until it has
+	// answered (siminput.go). Guarded by pbImageMu.
+	shotCap *bool
 
 	// pbSet is the text a viewer last set on the pasteboard, so the watcher
 	// does not hand it straight back to them as a copy on the simulator.

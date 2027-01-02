@@ -86,6 +86,7 @@ func (c EmulatorConfig) withDefaults() EmulatorConfig {
 type Emulator struct {
 	checkout target.CheckoutSession
 	audio    emulatorAudio
+	shot     emulatorShot
 	adb      ADB
 	cfg      EmulatorConfig
 	jar      string
@@ -187,9 +188,10 @@ func (e *Emulator) Attach(d DeviceInfo) *Device {
 // it again.
 func (e *Emulator) Detach() {
 	e.attMu.Lock()
-	defer e.attMu.Unlock()
 	e.inner = nil
 	e.attached.Store(false)
+	e.attMu.Unlock()
+	e.shot.close()
 }
 
 func (e *Emulator) current() *Device {
@@ -310,6 +312,11 @@ func (e *Emulator) ensureBooted(ctx context.Context) (*Device, error) {
 	args := emulatorArgs(e.cfg.AVD, port, e.cfg.GPU, snapshot, window, slim)
 	if os.Getenv("LOUPE_EMULATOR_AUDIO") == "1" {
 		args = audioBootArgs(args, port)
+	} else {
+		// Bind the local SDK gRPC controller with a per-boot bearer token so
+		// screenshots read the host GPU framebuffer directly (~10ms vs ~300ms
+		// over adb screencap -p) while keeping -no-audio intact.
+		args = append(args, "-grpc", strconv.Itoa(port+3000), "-grpc-use-token")
 	}
 	if wipe {
 		args = append(args, "-wipe-data")
@@ -532,6 +539,7 @@ func (e *Emulator) Describe(ctx context.Context) (target.Description, error) {
 // someone else started it is left alone. Nothing calls this yet: an emulator
 // keeps running across server restarts until someone asks for it to stop.
 func (e *Emulator) Shutdown() {
+	e.shot.close()
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.proc != nil && e.proc.Process != nil {

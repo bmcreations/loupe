@@ -241,8 +241,8 @@ until the simulator shuts down. Once this server's helper has taken that
 route, the flag is not read, and Device Hub's process is what keeps such a
 simulator awake. After a server restart, a simulator with the flag up freezes
 only once that server has started its input helper for it. Any call through
-the helper does that: `/api/ui`, a tap, swipe, key, button, rotation or
-posture change, and the clipboard. A `launch`, `terminate` or screenshot runs
+the helper does that: `/api/ui`, `/api/screenshot`, a tap, swipe, key, button,
+rotation or posture change, and the clipboard. A `launch` or `terminate` runs
 through `simctl` and does not count. The idle check never starts the helper.
 
 A simulator counts as in use while it has a session (a viewer or a
@@ -510,8 +510,9 @@ with 9001, "Remote control requires iOS 27.0".
   starts gets the same answer (`/api/crashes`). `args`, `env` and
   `relaunch` restart a running app with devicectl's `--terminate-existing`,
   under the simulator's limits; `env` may not set `DYLD_INSERT_LIBRARIES`.
-- **Screenshot** is `/api/screenshot` through devicectl, about 0.5s over a
-  cable.
+- **Screenshot** is `/api/screenshot`, through `simcap -phone-input` over
+  CoreDevice's screenshot capability when `simcap` lists `phoneshot`, falling
+  back to `devicectl` (about 0.5s over a cable).
 - **Logs** come through `syslog_relay` (`GET /api/logcat` in
   `docs/agent-api.md`).
 - **Install** is `/api/install` with an `.ipa` or a zipped `.app`, through

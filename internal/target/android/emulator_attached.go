@@ -71,11 +71,35 @@ func (e *Emulator) Inspect(ctx context.Context) (*target.UI, error) {
 }
 
 func (e *Emulator) Screenshot(ctx context.Context) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	// Fast host-framebuffer gRPC path: skips adbd and the ~10ms `emu avd status`
+	// console round trip while the VM is running. If the emulator is paused,
+	// shutting down, or gRPC is unavailable, fall through to e.running().
+	if in := e.current(); in != nil && !e.Paused() && !e.pause.stopping.Load() {
+		release := e.hold()
+		e.MarkUsed()
+		png, err := e.screenshotGRPC(ctx, in.Info().Serial)
+		release()
+		if err == nil {
+			return png, nil
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+	}
 	in, done, err := e.running()
 	if err != nil {
 		return nil, err
 	}
 	defer done()
+	if png, err := e.screenshotGRPC(ctx, in.Info().Serial); err == nil {
+		return png, nil
+	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	return in.Screenshot(ctx)
 }
 
