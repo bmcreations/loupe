@@ -319,6 +319,15 @@ await test('ladder: refusals and unknown outcomes stop as failed', async () => {
   assert.equal((await ladder({ id: 'row', label: 'x' }, s.post)).via, 'failed');
 });
 
+await test('mapButton keeps remote and Digital Crown input on matching devices', () => {
+  assert.equal(mapButton('back', 'tvos'), 'menu');
+  assert.equal(mapButton('playPause', 'tvos'), 'playPause');
+  assert.equal(mapButton('recents', 'tvos'), '');
+  assert.equal(mapButton('crownDown', 'watchos'), 'crownDown');
+  assert.equal(mapButton('crownDown', 'ios'), '');
+  assert.equal(mapButton('menu', 'watchos'), '');
+});
+
 await test('mapButton maps both ways and leaves Back off iOS', () => {
   assert.equal(mapButton('home', 'ios'), 'home');
   assert.equal(mapButton('lock', 'ios'), 'lock');

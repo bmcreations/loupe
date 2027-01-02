@@ -242,7 +242,7 @@ installed. Nothing is downloaded.
 - Android is offered when `avdmanager` is found at startup
   (`-android-avdmanager`, then `cmdline-tools/*/bin` in the SDK) and runs.
   Startup runs `avdmanager list device -c` once to check, since avdmanager
-  is a script that starts Java. iOS is offered when `simctl` lists
+  is a script that starts Java. Apple simulators are offered when `simctl` lists
   simulators and simcap runs.
 - `/api/avds` and `/api/devices` share one slot. A create on either answers 409
   `creating` while the other runs, and 409 `avdExists` when a device of that
@@ -250,10 +250,12 @@ installed. Nothing is downloaded.
 - A failed create's row stays in `/api/targets` as `createFailed` until the
   next create on either route, or a restart: the slot is in memory only. No
   target is behind the row, so `DELETE /api/devices` answers 404 for it.
-- Only valid pairs are offered. TV, Wear, automotive and desktop devices are
+- Only valid pairs are offered. Android TV, Wear, automotive and desktop devices are
   never listed, a device is not offered on an image older than its API floor
   (`pixel_fold` needs 34, `pixel_9` 35), and a tablet image takes tablets only.
-  An iOS runtime offers only the device types it supports.
+  The `ios` creation platform covers iOS, tvOS and watchOS. Each runtime
+  offers only its supported device types. The created target’s `os` is
+  `ios`, `tvos` or `watchos`.
 - The SDK's avdmanager has no Pixel 10 definition, so New device cannot make
   one.
 - Android names match `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$` and collide without

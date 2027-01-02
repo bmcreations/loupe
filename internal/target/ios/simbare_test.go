@@ -88,3 +88,42 @@ func TestFillScreenByHit(t *testing.T) {
 		t.Error("a failed hit test was not reported")
 	}
 }
+
+func TestTVAndWatchGrid(t *testing.T) {
+	for _, tc := range []struct {
+		form     string
+		w, h     int
+		scale    float64
+		elements []*target.Node
+	}{
+		{target.GroupTV, 1920, 1080, 1, []*target.Node{
+			at("Button", "Search", 1730, 53, 1854, 116),
+			at("Button", "Red", 86, 275, 262, 345),
+			at("Button", "Silver", 1658, 275, 1834, 345),
+			at("Button", "Poster", 86, 590, 346, 980),
+		}},
+		{target.GroupWear, 416, 496, 2, []*target.Node{
+			at("Button", "Back", 20, 35, 110, 107),
+			at("StaticText", "Control Center", 4, 364, 412, 476),
+		}},
+	} {
+		t.Run(tc.form, func(t *testing.T) {
+			ui := &target.UI{Width: tc.w, Height: tc.h, Scale: tc.scale, Root: at("Application", "Settings", 0, 0, tc.w, tc.h)}
+			tc.elements[0].Focused = true
+			calls := 0
+			err := fillAppleGrid(ui, tc.form, func(x, y int) (*target.Node, error) {
+				calls++
+				for _, n := range tc.elements {
+					if b := n.Bounds; x >= b[0] && x < b[2] && y >= b[1] && y < b[3] {
+						copy := *n
+						return &copy, nil
+					}
+				}
+				return nil, nil
+			})
+			if err != nil || calls > 440 || !ui.Probed || len(ui.Root.Children) != len(tc.elements) || !ui.Root.Children[0].Focused {
+				t.Fatalf("grid: %v calls=%d children=%+v", err, calls, ui.Root.Children)
+			}
+		})
+	}
+}

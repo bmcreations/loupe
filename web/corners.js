@@ -30,12 +30,8 @@ import { showToast } from './toast.js';
 // also carries "lock"=26, which the Android *nav row* does not use; lock is
 // the iOS floor slot instead, per the table above).
 //
-// iOS keys carry no keycode: there is no MsgKey wire format for an OS scrcpy
-// never targets, so they go through POST /api/input {"action":"button"}
-// instead (design spec line 225), which the iOS target will implement. No
-// iOS target exists yet, so that branch is exercised by this module's unit
-// test only -- see the commit body, and do not add a dev switch to force it
-// live.
+// Apple devices take named buttons over POST /api/input. tvOS adds a
+// directional pad above the three buttons used by the other layouts.
 const ANDROID_KEYS = [
   { slot: 'upright', button: 'back', label: 'Back', keycode: 4 },
   { slot: 'elbow', button: 'home', label: 'Home', keycode: 3 },
@@ -48,7 +44,24 @@ const IOS_KEYS = [
   { slot: 'floor', button: 'lock', label: 'Lock' },
 ];
 
-// navKeys(os) -> the three-slot layout for that OS, or [] for synthetic, an
+const TV_KEYS = [
+  { slot: 'up', button: 'up', label: 'Up' },
+  { slot: 'left', button: 'left', label: 'Left' },
+  { slot: 'select', button: 'select', label: 'Select' },
+  { slot: 'right', button: 'right', label: 'Right' },
+  { slot: 'down', button: 'down', label: 'Down' },
+  { slot: 'upright', button: 'menu', label: 'Menu / Back' },
+  { slot: 'elbow', button: 'home', label: 'Home' },
+  { slot: 'floor', button: 'playPause', label: 'Play / Pause' },
+];
+
+const WATCH_KEYS = [
+  { slot: 'upright', button: 'crownUp', label: 'Scroll up with Digital Crown' },
+  { slot: 'elbow', button: 'crown', label: 'Press Digital Crown' },
+  { slot: 'floor', button: 'crownDown', label: 'Scroll down with Digital Crown' },
+];
+
+// navKeys(os) -> the layout for that OS, or [] for synthetic, an
 // unrecognised OS, or no OS at all (a target with no `os` field, or none
 // selected yet). An empty array is what tells the caller to hide the L
 // outright rather than show an empty grid.
@@ -56,6 +69,8 @@ export function navKeys(os) {
   switch (os) {
     case 'android': return ANDROID_KEYS;
     case 'ios': return IOS_KEYS;
+    case 'tvos': return TV_KEYS;
+    case 'watchos': return WATCH_KEYS;
     default: return [];
   }
 }
@@ -99,6 +114,16 @@ export function shouldDismissMenu({ open, menuEl, toggleEl, target }) {
 // recognisable rather than exact -- there is no icon set vendored here and
 // none of this is shipping design work.
 const ICONS = {
+  up: '<path d="m5 15 7-7 7 7"/>',
+  down: '<path d="m5 9 7 7 7-7"/>',
+  left: '<path d="m15 5-7 7 7 7"/>',
+  right: '<path d="m9 5 7 7-7 7"/>',
+  select: '<circle cx="12" cy="12" r="7" fill="currentColor"/>',
+  menu: '<path d="m14 5-7 7 7 7"/>',
+  playPause: '<path d="M4 5v14l9-7zM16 5v14M20 5v14"/>',
+  crownUp: '<path d="m6 11 6-6 6 6m-12 8 6-6 6 6"/>',
+  crownDown: '<path d="m6 5 6 6 6-6M6 13l6 6 6-6"/>',
+  crown: '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/>',
   back: '<path d="M14 6l-6 6 6 6"/>',
   home: '<path d="M4 11l8-6 8 6"/><path d="M6 10v9h12v-9"/>',
   recents: '<rect x="5" y="4" width="10" height="10" rx="2"/><rect x="9" y="10" width="10" height="10" rx="2"/>',
@@ -319,6 +344,7 @@ export function mount(nav, more, deps) {
   // rather than show three buttons that do nothing.
   function setOS(os) {
     clearNav();
+    nav.classList.toggle('tvRemote', os === 'tvos');
     currentKeys = navKeys(os);
     for (const key of currentKeys) {
       const btn = navButtons.find((b) => b.dataset.slot === key.slot);

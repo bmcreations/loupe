@@ -219,7 +219,7 @@ Body: `{"action": "...", ...}`. Field shapes are in `docs/api.schema.json`.
 | `scroll` | `direction`, `until?`, `find?`, `x?`, `y?`, `max?`, `ms?` | See Scroll. |
 | `text` | `text` | |
 | `key` | `keycode`, `modifiers?` | `modifiers` is a list of `shift`, `ctrl`, `alt`, `meta` (aliases `control`, `option`, `cmd`, `command`). See Keys with modifiers. |
-| `button` | `button` | `back`, `home`, `lock` or `recents`. |
+| `button` | `button` | Android takes `back`, `home`, `lock` and `recents`. iOS takes `home`, `lock` and `appSwitcher`. See [Apple TV and Apple Watch](ios.md#apple-tv-and-apple-watch) for remote and Crown controls. |
 | `pinch`, `rotate`, `reclaim`, `hardwareKeyboard` | see schema | |
 | `launch` | `package`, `activity?`, `with?`, `relaunch?`, `args?`, `env?` | See Launch. |
 | `terminate` | `package` | See Terminate. |
@@ -3326,7 +3326,7 @@ waiting when its request ends.
 `GET /api/targets` lists that simulator too: it waits up to 1s for simctl, at
 most every 2s, when one was created or deleted since the last listing. A boot,
 shutdown or rename outside loupe shows after the next
-[simulator refresh](ios.md#ios-simulator-targets).
+[simulator refresh](ios.md#apple-simulator-targets).
 
 ## Shares and scoped sessions
 

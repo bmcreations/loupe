@@ -21,8 +21,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/bmcreations/loupe/internal/target/android"
-
 	"github.com/bmcreations/loupe/internal/clipshare"
 	"github.com/bmcreations/loupe/internal/cloud"
 	"github.com/bmcreations/loupe/internal/config"
@@ -487,8 +485,7 @@ var marshalerSchemas = map[reflect.Type]map[string]any{
 // Every entry here is read off the handler that decodes the type, not
 // guessed independently of it, so it cannot drift into claiming a stricter
 // or looser contract than the server actually enforces:
-//   - "button" is target.ButtonNames(), the same table handleInput checks
-//     req.Button against before resolving it to a keycode.
+//   - "button" is the union of the button names the targets accept.
 //   - "to" is httpapi.InputToMin/InputToMax, the range handleInput itself
 //     rejects a rotate request for falling outside, before the Rotator is
 //     ever called.
@@ -509,7 +506,7 @@ var marshalerSchemas = map[reflect.Type]map[string]any{
 // fails generation rather than silently applying to nothing.
 var fieldOverrides = map[reflect.Type]map[string]map[string]any{
 	reflect.TypeOf(httpapi.InputRequest{}): {
-		"button": {"enum": stringsToAny(android.ButtonNames())},
+		"button": {"enum": stringsToAny(httpapi.InputButtonNames())},
 		"to":     {"minimum": httpapi.InputToMin, "maximum": httpapi.InputToMax},
 		"scale":  {"exclusiveMinimum": 0},
 	},

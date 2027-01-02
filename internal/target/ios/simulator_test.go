@@ -28,10 +28,12 @@ const simctlListing = `{"devices":{
     {"udid":"AAAAAAAA-0000-0000-0000-000000000004","name":"iPhone Duo","state":"Shutdown","isAvailable":true,
      "deviceTypeIdentifier":"com.apple.CoreSimulator.SimDeviceType.iPhone-Duo"}
   ],
+  "com.apple.CoreSimulator.SimRuntime.tvOS-27-3":[{"udid":"TV","name":"Apple TV","isAvailable":true,"state":"Booted"}],
+  "com.apple.CoreSimulator.SimRuntime.xrOS-27-3":[{"udid":"V","isAvailable":true}],
   "com.apple.CoreSimulator.SimRuntime.iOS-26-5":[]
 }}`
 
-func TestParseSimctlListKeepsAvailableIOSSimulatorsOnly(t *testing.T) {
+func TestParseSimctlListKeepsSupportedSimulators(t *testing.T) {
 	sims, err := parseSimctlList([]byte(simctlListing))
 	if err != nil {
 		t.Fatal(err)
@@ -40,8 +42,19 @@ func TestParseSimctlListKeepsAvailableIOSSimulatorsOnly(t *testing.T) {
 	for _, s := range sims {
 		byName[s.Name] = s
 	}
-	if len(sims) != 3 {
-		t.Fatalf("got %d simulators %v, want the iPhone, the iPad and the Duo", len(sims), sims)
+	if len(sims) != 5 {
+		t.Fatalf("got %d simulators %v, want the iPhone, iPad, Duo, Watch and TV", len(sims), sims)
+	}
+	for _, tc := range []struct{ name, form, os, version string }{
+		{"Apple TV", "tv", "tvos", "27.3"}, {"Apple Watch Ultra 3", "wear", "watchos", "27.0"},
+	} {
+		sim := NewSimulator(byName[tc.name], "")
+		desc, err := sim.Describe(t.Context())
+		if err != nil || desc.Form != tc.form || desc.OS != tc.os || desc.OSVersion != tc.version {
+			t.Errorf("%s: %+v, %v", tc.name, desc, err)
+		}
+		sim.SetBootHooks(func() bool { t.Fatal("unexpected iOS slim settings"); return true }, nil)
+		sim.prepareSlim()
 	}
 	phone := byName["iPhone 18 Pro"]
 	if phone.OSVersion != "27.0" || phone.Form != "phone" || phone.Booted() ||
@@ -120,5 +133,24 @@ func TestExitStderrKeepsTheFirstLineOfStderr(t *testing.T) {
 	}
 	if got := exitStderr(errors.New("not an exit")); got != "" {
 		t.Errorf("exitStderr of another error = %q, want empty", got)
+	}
+}
+
+func TestTVAndWatchCreation(t *testing.T) {
+	rts, err := ParseSimRuntimes([]byte(`{"runtimes":[
+ {"identifier":"com.apple.CoreSimulator.SimRuntime.tvOS-27-3","platform":"tvOS","isAvailable":true,
+ "supportedDeviceTypes":[{"identifier":"tv","productFamily":"Apple TV"},{"identifier":"watch","productFamily":"Apple Watch"}]},
+ {"identifier":"com.apple.CoreSimulator.SimRuntime.watchOS-27-3","platform":"watchOS","isAvailable":true,
+ "supportedDeviceTypes":[{"identifier":"watch","productFamily":"Apple Watch"},{"identifier":"phone","productFamily":"iPhone"}]},
+ {"identifier":"com.apple.CoreSimulator.SimRuntime.tvOS-27-3","platform":"watchOS","isAvailable":true,
+ "supportedDeviceTypes":[{"identifier":"watch","productFamily":"Apple Watch"}]}]}`))
+	if err != nil || len(rts) != 2 {
+		t.Fatalf("runtimes: %+v, %v", rts, err)
+	}
+	for i, tc := range []struct{ id, group string }{{"tv", target.GroupTV}, {"watch", target.GroupWear}} {
+		types := rts[i].Types
+		if len(types) != 1 || types[0].ID != tc.id || simGroup(types[0].Family) != tc.group {
+			t.Fatalf("types: %+v", types)
+		}
 	}
 }

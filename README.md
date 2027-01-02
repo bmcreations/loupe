@@ -40,7 +40,7 @@ browser, signed in.
 
 The browser lists the Android devices connected through adb and every emulator
 and simulator you have installed. Open one to stream it, and Loupe boots it if
-needed. iOS simulators need Xcode.
+needed. Apple simulators need Xcode and the runtime for each platform.
 
 For another agent, register `loupe mcp` as an MCP server.
 
@@ -110,7 +110,7 @@ can't do.
 ## What it does
 
 - **Streams devices to a browser:** Android phones, emulators and simulators,
-  [iOS simulators, iPhones and iPads](docs/ios.md), and devices on
+  [iOS, tvOS and watchOS simulators, iPhones and iPads](docs/ios.md), and devices on
   [your other machines](docs/remote-targets.md).
 - **Gives you full control:** multi-touch, hardware buttons, your phone's own
   keyboard and [the clipboard](docs/targets.md#shared-clipboard).

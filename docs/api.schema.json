@@ -3117,10 +3117,21 @@
             },
             "button": {
               "enum": [
+                "appSwitcher",
                 "back",
+                "crown",
+                "crownDown",
+                "crownUp",
+                "down",
                 "home",
+                "left",
                 "lock",
-                "recents"
+                "menu",
+                "playPause",
+                "recents",
+                "right",
+                "select",
+                "up"
               ],
               "type": "string"
             },
@@ -3285,10 +3296,21 @@
             },
             "button": {
               "enum": [
+                "appSwitcher",
                 "back",
+                "crown",
+                "crownDown",
+                "crownUp",
+                "down",
                 "home",
+                "left",
                 "lock",
-                "recents"
+                "menu",
+                "playPause",
+                "recents",
+                "right",
+                "select",
+                "up"
               ],
               "type": "string"
             },
@@ -3452,10 +3474,21 @@
             },
             "button": {
               "enum": [
+                "appSwitcher",
                 "back",
+                "crown",
+                "crownDown",
+                "crownUp",
+                "down",
                 "home",
+                "left",
                 "lock",
-                "recents"
+                "menu",
+                "playPause",
+                "recents",
+                "right",
+                "select",
+                "up"
               ],
               "type": "string"
             },
@@ -3622,10 +3655,21 @@
             },
             "button": {
               "enum": [
+                "appSwitcher",
                 "back",
+                "crown",
+                "crownDown",
+                "crownUp",
+                "down",
                 "home",
+                "left",
                 "lock",
-                "recents"
+                "menu",
+                "playPause",
+                "recents",
+                "right",
+                "select",
+                "up"
               ],
               "type": "string"
             },
@@ -3791,10 +3835,21 @@
             },
             "button": {
               "enum": [
+                "appSwitcher",
                 "back",
+                "crown",
+                "crownDown",
+                "crownUp",
+                "down",
                 "home",
+                "left",
                 "lock",
-                "recents"
+                "menu",
+                "playPause",
+                "recents",
+                "right",
+                "select",
+                "up"
               ],
               "type": "string"
             },
@@ -3959,10 +4014,21 @@
             },
             "button": {
               "enum": [
+                "appSwitcher",
                 "back",
+                "crown",
+                "crownDown",
+                "crownUp",
+                "down",
                 "home",
+                "left",
                 "lock",
-                "recents"
+                "menu",
+                "playPause",
+                "recents",
+                "right",
+                "select",
+                "up"
               ],
               "type": "string"
             },
@@ -4126,10 +4192,21 @@
             },
             "button": {
               "enum": [
+                "appSwitcher",
                 "back",
+                "crown",
+                "crownDown",
+                "crownUp",
+                "down",
                 "home",
+                "left",
                 "lock",
-                "recents"
+                "menu",
+                "playPause",
+                "recents",
+                "right",
+                "select",
+                "up"
               ],
               "type": "string"
             },
@@ -4293,10 +4370,21 @@
             },
             "button": {
               "enum": [
+                "appSwitcher",
                 "back",
+                "crown",
+                "crownDown",
+                "crownUp",
+                "down",
                 "home",
+                "left",
                 "lock",
-                "recents"
+                "menu",
+                "playPause",
+                "recents",
+                "right",
+                "select",
+                "up"
               ],
               "type": "string"
             },
@@ -4460,10 +4548,21 @@
             },
             "button": {
               "enum": [
+                "appSwitcher",
                 "back",
+                "crown",
+                "crownDown",
+                "crownUp",
+                "down",
                 "home",
+                "left",
                 "lock",
-                "recents"
+                "menu",
+                "playPause",
+                "recents",
+                "right",
+                "select",
+                "up"
               ],
               "type": "string"
             },
@@ -4627,10 +4726,21 @@
             },
             "button": {
               "enum": [
+                "appSwitcher",
                 "back",
+                "crown",
+                "crownDown",
+                "crownUp",
+                "down",
                 "home",
+                "left",
                 "lock",
-                "recents"
+                "menu",
+                "playPause",
+                "recents",
+                "right",
+                "select",
+                "up"
               ],
               "type": "string"
             },
@@ -4793,10 +4903,21 @@
             },
             "button": {
               "enum": [
+                "appSwitcher",
                 "back",
+                "crown",
+                "crownDown",
+                "crownUp",
+                "down",
                 "home",
+                "left",
                 "lock",
-                "recents"
+                "menu",
+                "playPause",
+                "recents",
+                "right",
+                "select",
+                "up"
               ],
               "type": "string"
             },
@@ -4959,10 +5080,21 @@
             },
             "button": {
               "enum": [
+                "appSwitcher",
                 "back",
+                "crown",
+                "crownDown",
+                "crownUp",
+                "down",
                 "home",
+                "left",
                 "lock",
-                "recents"
+                "menu",
+                "playPause",
+                "recents",
+                "right",
+                "select",
+                "up"
               ],
               "type": "string"
             },
@@ -5126,10 +5258,21 @@
             },
             "button": {
               "enum": [
+                "appSwitcher",
                 "back",
+                "crown",
+                "crownDown",
+                "crownUp",
+                "down",
                 "home",
+                "left",
                 "lock",
-                "recents"
+                "menu",
+                "playPause",
+                "recents",
+                "right",
+                "select",
+                "up"
               ],
               "type": "string"
             },
@@ -5293,10 +5436,21 @@
             },
             "button": {
               "enum": [
+                "appSwitcher",
                 "back",
+                "crown",
+                "crownDown",
+                "crownUp",
+                "down",
                 "home",
+                "left",
                 "lock",
-                "recents"
+                "menu",
+                "playPause",
+                "recents",
+                "right",
+                "select",
+                "up"
               ],
               "type": "string"
             },
@@ -5460,10 +5614,21 @@
             },
             "button": {
               "enum": [
+                "appSwitcher",
                 "back",
+                "crown",
+                "crownDown",
+                "crownUp",
+                "down",
                 "home",
+                "left",
                 "lock",
-                "recents"
+                "menu",
+                "playPause",
+                "recents",
+                "right",
+                "select",
+                "up"
               ],
               "type": "string"
             },
@@ -5627,10 +5792,21 @@
             },
             "button": {
               "enum": [
+                "appSwitcher",
                 "back",
+                "crown",
+                "crownDown",
+                "crownUp",
+                "down",
                 "home",
+                "left",
                 "lock",
-                "recents"
+                "menu",
+                "playPause",
+                "recents",
+                "right",
+                "select",
+                "up"
               ],
               "type": "string"
             },
@@ -5795,10 +5971,21 @@
             },
             "button": {
               "enum": [
+                "appSwitcher",
                 "back",
+                "crown",
+                "crownDown",
+                "crownUp",
+                "down",
                 "home",
+                "left",
                 "lock",
-                "recents"
+                "menu",
+                "playPause",
+                "recents",
+                "right",
+                "select",
+                "up"
               ],
               "type": "string"
             },
@@ -5963,10 +6150,21 @@
             },
             "button": {
               "enum": [
+                "appSwitcher",
                 "back",
+                "crown",
+                "crownDown",
+                "crownUp",
+                "down",
                 "home",
+                "left",
                 "lock",
-                "recents"
+                "menu",
+                "playPause",
+                "recents",
+                "right",
+                "select",
+                "up"
               ],
               "type": "string"
             },
@@ -6130,10 +6328,21 @@
             },
             "button": {
               "enum": [
+                "appSwitcher",
                 "back",
+                "crown",
+                "crownDown",
+                "crownUp",
+                "down",
                 "home",
+                "left",
                 "lock",
-                "recents"
+                "menu",
+                "playPause",
+                "recents",
+                "right",
+                "select",
+                "up"
               ],
               "type": "string"
             },
@@ -6297,10 +6506,21 @@
             },
             "button": {
               "enum": [
+                "appSwitcher",
                 "back",
+                "crown",
+                "crownDown",
+                "crownUp",
+                "down",
                 "home",
+                "left",
                 "lock",
-                "recents"
+                "menu",
+                "playPause",
+                "recents",
+                "right",
+                "select",
+                "up"
               ],
               "type": "string"
             },
@@ -9461,6 +9681,9 @@
             ]
           },
           "type": "array"
+        },
+        "probed": {
+          "type": "boolean"
         },
         "prompt": {
           "anyOf": [

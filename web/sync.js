@@ -205,9 +205,14 @@ const CANON = { home: 'home', back: 'back', recents: 'recents', appSwitcher: 're
 // when it has none (Back on iOS). Android answers 400 to appSwitcher; iOS
 // takes appSwitcher, home and lock (internal/target/ios/siminput.go).
 export function mapButton(name, os) {
+  if (os === 'tvos') {
+    if (name === 'back') return 'menu';
+    return ['up', 'down', 'left', 'right', 'select', 'menu', 'home', 'playPause'].includes(name) ? name : '';
+  }
+  if (os === 'watchos' && ['crown', 'crownUp', 'crownDown'].includes(name)) return name;
   const c = CANON[name];
   if (!c) return '';
-  if (os === 'ios') return c === 'recents' ? 'appSwitcher' : c === 'back' ? '' : c;
+  if (os === 'ios' || os === 'watchos') return c === 'recents' ? 'appSwitcher' : c === 'back' ? '' : c;
   return c;
 }
 

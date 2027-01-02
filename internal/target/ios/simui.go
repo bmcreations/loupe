@@ -142,6 +142,15 @@ func (s *Simulator) dumpTree(ctx context.Context, w, h int) (*target.UI, error) 
 // screen when it lists nothing (simbare.go). A failed hit test keeps the tree
 // as dumped, plus whatever was found before it.
 func (s *Simulator) fillBars(ctx context.Context, ui *target.UI) {
+	if ui != nil && ui.Root != nil && len(ui.Root.Children) == 0 && ui.Scale > 0 {
+		form := s.Info().Form
+		if form == target.GroupTV || form == target.GroupWear {
+			if s.canHit(ctx) {
+				_ = fillAppleGrid(ui, form, func(x, y int) (*target.Node, error) { return s.hitAt(ctx, x, y, ui) })
+			}
+			return
+		}
+	}
 	if bareScreen(ui) {
 		s.fillScreen(ctx, ui)
 		return

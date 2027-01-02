@@ -12,7 +12,7 @@ import (
 	"github.com/bmcreations/loupe/internal/target"
 )
 
-// SimRuntime is one installed iOS runtime and the device types it supports.
+// SimRuntime is one installed Apple runtime and the device types it supports.
 type SimRuntime struct {
 	ID      string // com.apple.CoreSimulator.SimRuntime.iOS-27-0
 	Name    string // iOS 27.0
@@ -26,12 +26,29 @@ type SimRuntime struct {
 type SimDeviceType struct {
 	ID     string
 	Name   string
-	Family string // iPhone or iPad
+	Family string // iPhone, iPad, Apple TV or Apple Watch
 	Bundle string
 }
 
-// ParseSimRuntimes reads `simctl list -j runtimes`. Only available iOS
-// runtimes are kept, and within them only iPhone and iPad types: a runtime's
+// RuntimePlatform splits CoreSimulator's qualified name. A Duo runtime
+// carries a hardware suffix after the version.
+func RuntimePlatform(id string) (platform, version string) {
+	name, valid := strings.CutPrefix(id, "com.apple.CoreSimulator.SimRuntime.")
+	family, suffix, ok := strings.Cut(name, "-")
+	if valid && ok && suffix != "" {
+		switch family {
+		case "iOS", "tvOS", "watchOS":
+			return family, runtimeVersion(suffix)
+		}
+	}
+	return "", ""
+}
+
+var familyPlatform = map[string]string{
+	"iPhone": "iOS", "iPad": "iOS", "Apple TV": "tvOS", "Apple Watch": "watchOS",
+}
+
+// ParseSimRuntimes reads `simctl list -j runtimes`. A runtime’s
 // pairs come from its own supportedDeviceTypes and nowhere else (iOS 27.1
 // supports exactly one, iPhone Duo).
 func ParseSimRuntimes(raw []byte) ([]SimRuntime, error) {
@@ -56,31 +73,46 @@ func ParseSimRuntimes(raw []byte) ([]SimRuntime, error) {
 	}
 	var out []SimRuntime
 	for _, r := range doc.Runtimes {
-		if !r.IsAvailable || r.Platform != "iOS" || !strings.HasPrefix(r.Identifier, "com.apple.CoreSimulator.SimRuntime.iOS-") {
+		if family, _ := RuntimePlatform(r.Identifier); !r.IsAvailable || family == "" || family != r.Platform {
 			continue
 		}
 		rt := SimRuntime{ID: r.Identifier, Name: r.Name, Version: r.Version, Root: r.RuntimeRoot}
 		for _, t := range r.Supported {
-			if t.ProductFamily != "iPhone" && t.ProductFamily != "iPad" {
+			if familyPlatform[t.ProductFamily] != r.Platform {
 				continue
 			}
 			rt.Types = append(rt.Types, SimDeviceType{ID: t.Identifier, Name: t.Name, Family: t.ProductFamily, Bundle: t.BundlePath})
 		}
-		out = append(out, rt)
+		if len(rt.Types) > 0 {
+			out = append(out, rt)
+		}
 	}
 	return out, nil
 }
 
 // SimTypeInfo is how the picker groups and sizes a device type.
 type SimTypeInfo struct {
-	Group string // phone, foldable or tablet
+	Group string // phone, foldable, tablet, tv or wear
 	Size  string // `6.3" · 1206×2622`, or "" when the bundle could not be read
+}
+
+func simGroup(family string) string {
+	switch family {
+	case "Apple TV":
+		return target.GroupTV
+	case "Apple Watch":
+		return target.GroupWear
+	case "iPad":
+		return target.GroupTablet
+	default:
+		return target.GroupPhone
+	}
 }
 
 // ParseSimTypeInfo reads a device type's capabilities.plist (as JSON).
 //
 // Group: foldable when two or more displays are integrated and have a
-// digitizer (the Duo), tablet for an iPad, else phone. Size: the diagonal is
+// digitizer (the Duo), otherwise the product family. Size: the diagonal is
 // sqrt(w²+h²) over the display's pitch (hdpi, else main-screen-pitch). A
 // device with several panels shows the largest, upright: the Duo's inner
 // panel is 2007x2853 in its framebuffer and nativeRotation 270, so it reads
@@ -117,7 +149,7 @@ func ParseSimTypeInfo(caps []byte, family string) (SimTypeInfo, error) {
 		if area := d.Width * d.Height; area > best {
 			best = area
 			w, h = d.Width, d.Height
-			if d.Rotation%180 != 0 {
+			if family != "Apple Watch" && d.Rotation%180 != 0 {
 				w, h = h, w
 			}
 			if d.HDPI > 0 {
@@ -125,12 +157,9 @@ func ParseSimTypeInfo(caps []byte, family string) (SimTypeInfo, error) {
 			}
 		}
 	}
-	info := SimTypeInfo{Group: target.GroupPhone}
-	switch {
-	case panels >= 2:
+	info := SimTypeInfo{Group: simGroup(family)}
+	if panels >= 2 && family == "iPhone" {
 		info.Group = target.GroupFoldable
-	case family == "iPad":
-		info.Group = target.GroupTablet
 	}
 	if w > 0 && h > 0 {
 		info.Size = fmt.Sprintf("%d×%d", w, h)
@@ -172,10 +201,7 @@ func ReadSimTypeInfos(ctx context.Context, types []SimDeviceType) map[string]Sim
 		go func() {
 			defer wg.Done()
 			defer func() { <-sem }()
-			info := SimTypeInfo{Group: target.GroupPhone}
-			if t.Family == "iPad" {
-				info.Group = target.GroupTablet
-			}
+			info := SimTypeInfo{Group: simGroup(t.Family)}
 			if raw, err := plistJSON(ctx, filepath.Join(t.Bundle, "Contents", "Resources", "capabilities.plist")); err == nil {
 				if v, err := ParseSimTypeInfo(raw, t.Family); err == nil {
 					info = v

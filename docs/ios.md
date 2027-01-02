@@ -1,6 +1,6 @@
-# iOS simulators and iPhones
+# Apple simulators and physical iOS devices
 
-iOS simulators and physical iPhones and iPads are supported. A paired phone
+Loupe supports iOS, tvOS and watchOS simulators and physical iPhones and iPads. A paired phone
 streams over USB, or over Wi-Fi from iOS 27; touch below iOS 27 needs an
 XCUITest runner. Android targets, the phone keyboard, the clipboard and device frames
 are in `docs/targets.md`.
@@ -25,11 +25,12 @@ install. Apple does not support them, and an Xcode update can break simcap
 until it is fixed. If simcap stops building or launching after an update,
 file an issue on its repo.
 
-## iOS simulator targets
+## Apple simulator targets
 
-Every available iOS simulator is a target, booted or not, with the id
-`sim:<udid>`. Opening one boots it if needed. Only iOS runtimes are listed,
-and simcap has only been run against iPhones.
+Every available iOS, tvOS or watchOS simulator has a `sim:<udid>` target.
+Opening it boots it if needed. Install the runtime in Xcode’s Components
+settings and rebuild simcap for Watch orientation, Crown turns and TV
+Play/Pause. Slim boot settings apply only to iOS.
 
 - **Simulators are listed only when simcap is built.** Without it they would
   be in the picker and fail every open with "simcap is not built".
@@ -80,7 +81,28 @@ and simcap has only been run against iPhones.
   goes once its device directory is gone and no `launchd_sim` runs for it, so
   a listing that misses a simulator for one refresh keeps its last use.
 
-### What works
+### Apple TV and Apple Watch
+
+Use **New device → Apple** and pick the runtime first. Apple TV and Watch
+have their own groups in the drawer. An Apple Watch can run on its own.
+Loupe does not set up a paired iPhone.
+
+| Simulator | Viewer | `button` names for the CLI, MCP and `POST /api/input` |
+| --- | --- | --- |
+| Apple TV | Use the directional pad or arrow keys. Return selects the focused item and Escape goes back. | `up`, `down`, `left`, `right`, `select`, `menu`, `playPause`, `home` |
+| Apple Watch | Tap or swipe on the screen. The three buttons turn the Digital Crown up, press it and turn it down. | `crownUp`, `crown`, `crownDown`, `home`, `lock`, `appSwitcher` |
+
+On Apple TV, move focus with the remote and check `focused` in `/api/ui`
+before sending `{"action":"button","button":"select"}`. A screen coordinate
+doesn’t select a TV item. On Watch, `crown` and `home` both press the Crown.
+
+When the system names the frontmost app but lists no children, Loupe samples
+the screen with accessibility hit tests. The response carries `probed: true`
+and MCP labels it partial. A small control can fall between samples, and a
+playing video may expose only its app. A missing node in that response
+doesn’t establish that a control is gone.
+
+### What works on iOS
 
 | Feature | Behavior |
 | --- | --- |

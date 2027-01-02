@@ -2616,3 +2616,14 @@ func TestInspectErrorStatus(t *testing.T) {
 		}
 	}
 }
+
+func TestUIReportsProbedTree(t *testing.T) {
+	m := NewManager(target.Options{})
+	m.Register(&fakeInspectorTarget{id: "sim:a", ui: &target.UI{Root: &target.Node{Class: "Application"}, Probed: true}})
+	s := &Server{mgr: m}
+	w := httptest.NewRecorder()
+	s.handleUI(w, httptest.NewRequest(http.MethodGet, "/api/ui?target=sim:a", nil))
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"probed":true`) {
+		t.Fatalf("response %d: %s", w.Code, w.Body.String())
+	}
+}
