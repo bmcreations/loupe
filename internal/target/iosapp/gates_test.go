@@ -22,9 +22,10 @@ import (
 
 type gate struct {
 	*testing.T
-	app Prepared
-	dir string
-	run *Instance
+	app    Prepared
+	sealed preparedCopy // app, as Prepare left it
+	dir    string
+	run    *Instance
 }
 
 func newGate(t *testing.T) *gate {
@@ -53,18 +54,74 @@ func gateFor(t *testing.T, fixture string) *gate {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { app.Remove() })
-	return &gate{T: t, app: app, dir: dir}
+	sealed, err := seal(app)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &gate{T: t, app: app, sealed: sealed, dir: dir}
 }
 
 func (g *gate) launch(data, screen string, env ...string) *gate {
 	g.Helper()
+	// Ends the app before it has a window if a hook that hides it is missing.
+	env = append([]string{"LOUPE_IOSAPP_STRICT=1"}, env...)
 	// Not the test's context: that ends before cleanup does.
 	run, err := Launch(context.Background(), Options{App: g.app, Data: filepath.Join(g.dir, data), Args: []string{"-screen", screen}, Env: env})
 	if err != nil {
 		g.Fatal(err)
 	}
 	g.Cleanup(run.Close)
+	if info, err := run.Info(g.Context()); err != nil || !info.Hidden {
+		run.Close()
+		g.Fatalf("the app shows on the Mac: %+v, %v", info, err)
+	}
 	return &gate{T: g.T, app: g.app, dir: g.dir, run: run}
+}
+
+// contained fails unless the app has its window, every hook is in place and
+// nothing of it shows on the Mac. Without the hooks a menu would open there.
+func contained(info Info) error {
+	if !info.Ready || !info.Hidden || len(info.SkippedHooks) > 0 {
+		return fmt.Errorf("the app is not contained: %+v", info)
+	}
+	return nil
+}
+
+func TestContained(t *testing.T) {
+	for _, c := range []struct {
+		info Info
+		want bool
+	}{
+		{Info{Ready: true, Hidden: true}, true},
+		{Info{Ready: true}, false}, // also what a helper that does not say sends
+		{Info{Hidden: true}, false},
+		{Info{Ready: true, Hidden: true, SkippedHooks: []string{"menus"}}, false},
+		{Info{Ready: true, Hidden: true, SkippedHooks: []string{"windowOrder"}}, false},
+	} {
+		if err := contained(c.info); (err == nil) != c.want {
+			t.Errorf("%+v: %v", c.info, err)
+		}
+	}
+}
+
+// menu presses an element that can open a menu, or is in one, but only in an app
+// that is contained at that moment.
+func (g *gate) menu(name string, press func(x, y int)) {
+	g.Helper()
+	x, y := g.find(name).point()
+	info, err := g.run.Info(g.Context())
+	if err == nil {
+		err = contained(info)
+	}
+	if err != nil {
+		g.Fatalf("%s is not pressed: %v", name, err)
+	}
+	press(x, y)
+}
+
+func (g *gate) tap(x, y int) {
+	g.Helper()
+	g.do("tap %d %d", x, y)
 }
 
 func (g *gate) do(format string, args ...any) []byte {
@@ -166,7 +223,6 @@ func TestGateTaps(t *testing.T) {
 		}
 		return strings.Join(s, " ")
 	}
-	tap := func(x, y int) { g.do("tap %d %d", x, y) }
 	touch := func(x, y int) {
 		g.do("touch down %d %d %d", x, y, 3)
 		time.Sleep(60 * time.Millisecond)
@@ -175,7 +231,7 @@ func TestGateTaps(t *testing.T) {
 	for _, round := range []struct {
 		name, choice string
 		press        func(x, y int)
-	}{{"tap", "Dark", tap}, {"touch", "Light", touch}} {
+	}{{"tap", "Dark", g.tap}, {"touch", "Light", touch}} {
 		name, press := round.name, round.press
 		for _, id := range []string{"button", "toggle", "gesture", "row1"} {
 			press(g.find(id).point())
@@ -183,28 +239,26 @@ func TestGateTaps(t *testing.T) {
 			t.Log(name, id, counts())
 			g.expect("counts", counts())
 		}
-		press(g.find("picker").point())
-		press(g.find(round.choice).point())
+		g.menu("picker", press)
+		g.menu(round.choice, press)
 		count["picker"]++
 		g.expect("counts", counts())
 	}
 	// The reach of a finger outside a control: about 15 pt, as on iOS.
 	b := g.find("button")
 	x, _ := b.point()
-	tap(x, b.Bounds[3]+30)
+	g.tap(x, b.Bounds[3]+30)
 	count["button"]++
 	g.expect("counts", counts())
-	tap(x, b.Bounds[3]+70)
+	g.tap(x, b.Bounds[3]+70)
 	g.expect("counts", counts())
 }
 
 // An item the app loads later is not a UIAction, and must not end the app.
 func TestGateDeferredMenu(t *testing.T) {
 	g := newGate(t).launch("data", "menu")
-	x, y := g.find("menu").point()
-	g.do("tap %d %d", x, y)
-	x, y = g.find("Ready").point()
-	g.do("tap %d %d", x, y)
+	g.menu("menu", g.tap)
+	g.menu("Ready", g.tap)
 	g.expect("menu", "Chose ready")
 }
 
@@ -402,7 +456,9 @@ func TestGateSigning(t *testing.T) {
 	g.launch("signed", "probes").find("done")
 }
 
-// The app must still run on a macOS that has changed something a hook needs.
+// The app must still run on a macOS that has changed something a hook needs. The
+// helper only reports a hook that hides the app as skipped, and launch checks that
+// nothing shows.
 func TestGateMissingHooks(t *testing.T) {
 	g := newGate(t)
 	for _, name := range []string{"windowAlpha", "windowOrder", "idiom", "sheets", "layoutScale", "menus", "editMenus", "safeArea", "screenScale", "nativeScale", "displayBacking", "windowBacking",

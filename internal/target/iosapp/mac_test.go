@@ -3,13 +3,15 @@
 package iosapp
 
 import (
-	"bufio"
+	"errors"
+	"io"
 	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -199,39 +201,175 @@ func TestCloseStopsTheWholeGroup(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer data.Close()
+	// The app's child alone keeps the other end open, so this one tells when it
+	// has ended.
+	alive, held, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer alive.Close()
+	defer held.Close()
 	i := &Instance{Log: filepath.Join(dir, logName), sock: filepath.Join(own, "sock", "0000aaaa"), done: make(chan struct{})}
-	i.cmd = exec.Command("/bin/sh", "-c", "sleep 60 & echo $!; wait")
+	i.cmd = exec.Command("/bin/sh", "-c", "sleep 60 & exec 3>&-; echo $!; wait")
+	i.cmd.ExtraFiles = []*os.File{held} // its descriptor 3
 	// The system's sh starts another shell in its place, which is the app here.
 	if err := i.start(data, "/bin/bash"); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(i.Close)
+	held.Close()
 	record := filepath.Join(own, "runs", "0000aaaa.json")
 	expectThere(t, true, record)
-	var child process
-	for deadline := time.Now().Add(5 * time.Second); child.pid == 0 && time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
-		if f, err := os.Open(i.Log); err == nil {
-			line, _ := bufio.NewReader(f).ReadString('\n')
-			pid, _ := strconv.Atoi(strings.TrimSpace(line))
-			f.Close()
-			if p, ok := processByID(pid); ok && p.program == "/bin/sleep" {
-				child = p
-			}
+	child := 0
+	for deadline := time.Now().Add(5 * time.Second); child == 0 && time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		b, _ := os.ReadFile(i.Log)
+		if line, _, ok := strings.Cut(string(b), "\n"); ok {
+			child, _ = strconv.Atoi(line)
 		}
 	}
-	if child.pid == 0 {
+	if child <= 1 {
 		t.Fatal("no child")
 	}
-	defer end(child)
+	ended := func(within time.Duration) error {
+		if err := alive.SetReadDeadline(time.Now().Add(within)); err != nil {
+			t.Fatal(err)
+		}
+		_, err := alive.Read(make([]byte, 1))
+		return err
+	}
+	if err := ended(50 * time.Millisecond); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("the child does not run: %v", err)
+	}
 	i.Close()
 	expectThere(t, false, record)
-	for deadline := time.Now().Add(2 * time.Second); ; time.Sleep(10 * time.Millisecond) {
-		if p, ok := processByID(child.pid); !ok || p.started != child.started {
-			return
+	if err := ended(2 * time.Second); err != io.EOF {
+		// It still holds the pipe, so the id is still its own.
+		if errors.Is(err, os.ErrDeadlineExceeded) {
+			syscall.Kill(child, syscall.SIGKILL)
 		}
-		if time.Now().After(deadline) {
-			t.Fatal("the app's child outlived it")
+		t.Fatalf("the app's child outlived it: %v", err)
+	}
+}
+
+// Loupe writes nothing, not even its own store, for an app that cannot start.
+func TestLaunchChecksBeforeItWrites(t *testing.T) {
+	home, cwd, dir := ownHome(t), realTemp(t), realTemp(t)
+	t.Chdir(cwd)
+	app := filepath.Join(dir, "apps", "Small.app")
+	write(t, filepath.Join(app, "Info.plist"), testPlist)
+	program := func(path string) string {
+		if err := os.Chmod(write(t, path, "a program"), 0o755); err != nil {
+			t.Fatal(err)
 		}
+		return path
+	}
+	good := Prepared{App: app, Executable: program(filepath.Join(app, "Small"))}
+	plain := write(t, filepath.Join(app, "plain"), "not a program")
+	outside := program(filepath.Join(dir, "apps", "outside"))
+	folder := filepath.Dir(program(filepath.Join(dir, "apps", "folder", "Small")))
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(filepath.Join(dir, "apps"), link); err != nil {
+		t.Fatal(err)
+	}
+	data := filepath.Join(dir, "data")
+	before := contents(t, dir)
+	unchanged := func(name string) {
+		t.Helper()
+		if contents(t, dir) != before || contents(t, home) != "\n" || contents(t, cwd) != "\n" {
+			t.Fatalf("%s: something was written", name)
+		}
+	}
+	for name, o := range map[string]Options{
+		"no data folder":              {App: good},
+		"relative data folder":        {App: good, Data: "data"},
+		"data folder here":            {App: good, Data: "."},
+		"data folder with a NUL":      {App: good, Data: data + "\x00"},
+		"data folder at the root":     {App: good, Data: "/"},
+		"data folder in the app":      {App: good, Data: filepath.Join(app, "data")},
+		"data folder around the app":  {App: good, Data: filepath.Join(dir, "apps")},
+		"the same, through a link":    {App: good, Data: link},
+		"no app":                      {Data: data},
+		"no program":                  {App: Prepared{App: app}, Data: data},
+		"relative app":                {App: Prepared{App: "Small.app", Executable: good.Executable}, Data: data},
+		"an app that is gone":         {App: Prepared{App: app + ".old", Executable: good.Executable}, Data: data},
+		"a folder that is not an app": {App: Prepared{App: folder, Executable: filepath.Join(folder, "Small")}, Data: data},
+		"a program that is gone":      {App: Prepared{App: app, Executable: filepath.Join(app, "gone")}, Data: data},
+		"a program not in the app":    {App: Prepared{App: app, Executable: outside}, Data: data},
+		"a folder for a program":      {App: Prepared{App: app, Executable: app}, Data: data},
+		"a file that is no program":   {App: Prepared{App: app, Executable: plain}, Data: data},
+	} {
+		if run, err := Launch(t.Context(), o); err == nil {
+			run.Close()
+			t.Errorf("%s: launched", name)
+		}
+		unchanged(name)
+	}
+
+	linked := Prepared{App: filepath.Join(link, "Small.app"), Executable: filepath.Join(link, "Small.app", "Small")}
+	if o, err := (Options{App: linked, Data: data}).check(); err != nil || o.App != good {
+		t.Errorf("got %+v, %v, want the real paths of %+v", o.App, err, good)
+	}
+	unchanged("a good one")
+}
+
+// The last log is there until a new one is, and goes only where a link is, not
+// where it leads.
+func TestLogReplacesTheLastOne(t *testing.T) {
+	for name, c := range map[string]struct {
+		before func(t *testing.T, dir, log string)
+		fails  bool
+	}{
+		"none": {func(*testing.T, string, string) {}, false},
+		"file": {func(t *testing.T, _, log string) { write(t, log, "old") }, false},
+		"link": {func(t *testing.T, _, log string) {
+			mine := write(t, filepath.Join(realTemp(t), "mine"), "mine")
+			if err := os.Symlink(mine, log); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { expectFile(t, mine, "mine") })
+		}, false},
+		"folder in its place": {func(t *testing.T, _, log string) { write(t, filepath.Join(log, "file"), "old") }, true},
+		"folder that cannot be written": {func(t *testing.T, dir, log string) {
+			write(t, log, "old")
+			if err := os.Chmod(dir, 0o500); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { os.Chmod(dir, 0o700) })
+		}, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := realTemp(t)
+			path := filepath.Join(dir, logName)
+			c.before(t, dir, path)
+			before := contents(t, dir)
+			data, err := os.OpenRoot(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer data.Close()
+			log, err := createLog(data)
+			if c.fails {
+				if err == nil {
+					log.Close()
+					t.Error("made a log")
+				}
+				if after := contents(t, dir); after != before {
+					t.Errorf("the folder holds %q, and held %q", after, before)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer log.Close()
+			if _, err := log.Write([]byte("new")); err != nil {
+				t.Fatal(err)
+			}
+			// The open file is the one with the name, and nothing else is left.
+			if got, want := contents(t, dir), "\n/"+logName+"\nnew"; got != want {
+				t.Errorf("the folder holds %q, want %q", got, want)
+			}
+		})
 	}
 }
 

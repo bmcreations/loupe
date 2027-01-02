@@ -12,7 +12,9 @@ static BOOL dark;
 NSArray<NSString *> *skippedHooks(void) { return skipped; }
 
 // replace swaps a method of cls and returns the original, or NULL when the
-// hook is skipped. LOUPE_IOSAPP_SKIP names hooks to skip, for the tests.
+// hook is skipped. Both variables are for the tests. LOUPE_IOSAPP_SKIP names
+// hooks to skip. LOUPE_IOSAPP_STRICT ends the app, before it has a window, when a
+// hook that keeps it off the Mac's screen is missing.
 static IMP replace(NSString *name, const char *cls, const char *sel, const char *types, IMP imp) {
     static NSArray *off;
     off = off ?: [@(getenv("LOUPE_IOSAPP_SKIP") ?: "") componentsSeparatedByString:@","];
@@ -26,10 +28,13 @@ static IMP replace(NSString *name, const char *cls, const char *sel, const char 
         else method_getArgumentType(m, i - 1, type, sizeof type);
         if (i != 1 && i != 2) strlcat(actual, type, sizeof actual);
     }
-    if (!m || strcmp(actual, types) || [off containsObject:name]) {
-        [skipped addObject:name];
-        return NULL;
-    }
+    BOOL missing = !m || strcmp(actual, types), skip = [off containsObject:name];
+    BOOL hides = [@[@"windowAlpha", @"windowOrder", @"sheets", @"menus", @"editMenus"] containsObject:name];
+    if (missing && hides && getenv("LOUPE_IOSAPP_STRICT")) fail(name.UTF8String);
+    if (missing || skip) [skipped addObject:name];
+    // A test that skips one that hides the app gets the report alone, as its
+    // windows or menus would show on the Mac.
+    if (missing || (skip && !hides)) return NULL;
     return method_setImplementation(m, imp);
 }
 

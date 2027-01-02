@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"net"
 	"os"
 	"os/exec"
@@ -64,6 +63,7 @@ type Info struct {
 	SafeBottom   float64  `json:"safeBottom"`
 	SkippedHooks []string `json:"skippedHooks"`
 	TestedOS     bool     `json:"testedOS"`
+	Hidden       bool     `json:"hidden"` // none of its windows shows on the Mac
 }
 
 const accessibilityOn = `<?xml version="1.0" encoding="UTF-8"?>
@@ -81,13 +81,10 @@ type logFile struct {
 	size int
 }
 
-// createLog makes a new log in data. The last one may have been replaced by the
-// app, with a link to one of the user's files.
+// createLog makes a new log in data. The last one stays when that fails. The app
+// may have replaced it with a link to one of the user's files.
 func createLog(data *os.Root) (*logFile, error) {
-	if err := data.Remove(logName); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return nil, err
-	}
-	f, err := data.OpenFile(logName, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+	f, err := newFile(data, logName, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -174,16 +171,14 @@ func Launch(ctx context.Context, o Options) (*Instance, error) {
 			return nil, fmt.Errorf("An app's environment cannot set %s.", name)
 		}
 	}
-	data, real, err := openData(o.Data)
-	if err != nil {
+	// Before openStore and openData, which write.
+	if _, err := o.check(); err != nil {
 		return nil, err
 	}
-	defer data.Close()
-	o.Data = real
 	var i *Instance
 	// Held until the process is on record, as Prune may run in another Loupe.
 	if err := locked(ctx, func(s *store) (err error) {
-		i, err = s.launch(ctx, o, data)
+		i, err = s.launch(ctx, o)
 		return err
 	}); err != nil {
 		return nil, err
@@ -195,21 +190,41 @@ func Launch(ctx context.Context, o Options) (*Instance, error) {
 	return i, nil
 }
 
-// launch starts the app in o for a caller that holds the store. o.Data is the
-// real path of data.
-func (s *store) launch(ctx context.Context, o Options, data *os.Root) (*Instance, error) {
-	helper, err := s.helper(ctx)
+// check returns o with the app's real paths. It writes nothing, and refuses what
+// the app cannot start from, or start in.
+func (o Options) check() (Options, error) {
+	data, err := folderPath(o.Data)
+	if err != nil {
+		return o, err
+	}
+	if o.App, err = o.App.resolve(); err != nil {
+		return o, err
+	}
+	if data, err = realPath(data); err != nil {
+		return o, err
+	}
+	if holds(o.App.App, data) || holds(data, o.App.App) {
+		return o, fmt.Errorf("The data folder %s would overlap the app at %s.", data, o.App.App)
+	}
+	return o, nil
+}
+
+// launch starts the app in o for a caller that holds the store.
+func (s *store) launch(ctx context.Context, o Options) (*Instance, error) {
+	// Again, as the copy can have changed until the store was held.
+	o, err := o.check()
 	if err != nil {
 		return nil, err
 	}
-	// The sandbox matches real paths, not links to them.
-	for _, p := range []*string{&o.App.App, &o.App.Executable} {
-		if *p, err = filepath.EvalSymlinks(*p); err != nil {
-			return nil, err
-		}
+	data, real, err := openData(o.Data)
+	if err != nil {
+		return nil, err
 	}
-	if !holds(o.App.App, o.App.Executable) {
-		return nil, fmt.Errorf("The program %s is not in the app.", o.App.Executable)
+	defer data.Close()
+	o.Data = real
+	helper, err := s.helper(ctx)
+	if err != nil {
+		return nil, err
 	}
 	// Keeps the copy from being pruned for unusedLimit.
 	now := time.Now()

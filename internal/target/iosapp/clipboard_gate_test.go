@@ -59,14 +59,17 @@ func TestGateClipboard(t *testing.T) {
 	g := newGate(t)
 	on := func(t *testing.T) *gate { return &gate{T: t, app: g.app, dir: g.dir} }
 
-	// The sole run without the rule, of the build this run made from the audited
-	// sources; theFixture has just checked both, and again right before the run.
+	// The sole run without the rule, of the copy this run prepared from its own
+	// build of the audited sources. All three are checked again right before it.
 	// Without the rule the same probes reach the test's pasteboard, so a pass
 	// below is the rule's doing.
 	t.Run("probes work", func(t *testing.T) {
 		withHelperFlags(t, "-DLOUPE_TEST_NO_CLIPBOARD_RULE", "-DLOUPE_TEST_NO_CLIPBOARD_CHECK")
 		name, marker, token := ownPasteboard(t)
 		theFixture(t)
+		if err := g.sealed.check(); err != nil {
+			t.Fatal(err)
+		}
 		got := on(t).launch("open", "named-board", "FIXTURE_BOARD_TOKEN="+token).lines()
 		if got["service"] != "0" || got["read"] != marker {
 			t.Errorf("without the rule: %v, want the marker %s", got, marker)
@@ -100,14 +103,9 @@ func TestGateClipboard(t *testing.T) {
 // more places than copy and paste.
 func typing(g *gate) {
 	e := g.launch("edit", "edit")
-	// With a menu hook missing, UIKit could show a Mac popup instead.
-	if info, err := e.run.Info(g.Context()); err != nil || len(info.SkippedHooks) > 0 {
-		g.Fatalf("no menu is opened with hooks skipped: %v, %v", info.SkippedHooks, err)
-	}
 	press := func(name string) {
 		g.Helper()
-		x, y := e.find(name).point()
-		e.do("tap %d %d", x, y)
+		e.menu(name, e.tap)
 		time.Sleep(300 * time.Millisecond)
 	}
 	e.expect("state", "text=alpha beta selected= focus=false")

@@ -107,11 +107,54 @@ func (f fixtureBuild) check() error {
 	if got, err := digest(f.app); err != nil || got != f.digest {
 		return fmt.Errorf("the fixture changed after it was built: %v", err)
 	}
-	id, err := exec.Command("/usr/libexec/PlistBuddy", "-c", "Print :CFBundleIdentifier", filepath.Join(f.app, "Info.plist")).Output()
+	return checkID(f.app)
+}
+
+func checkID(app string) error {
+	id, err := exec.Command("/usr/libexec/PlistBuddy", "-c", "Print :CFBundleIdentifier", filepath.Join(app, "Info.plist")).Output()
 	if err != nil || strings.TrimSpace(string(id)) != fixtureID {
 		return fmt.Errorf("the app is %q, not the fixture: %v", id, err)
 	}
 	return nil
+}
+
+// preparedCopy is what Prepare made of a build, and what a gate runs: its
+// folder, its program and the digest of all its files.
+type preparedCopy struct {
+	app             Prepared
+	folder, program os.FileInfo
+	digest          string
+}
+
+func seal(app Prepared) (c preparedCopy, err error) {
+	c.app = app
+	if c.folder, err = os.Lstat(app.App); err != nil {
+		return c, err
+	}
+	if c.program, err = os.Lstat(app.Executable); err != nil {
+		return c, err
+	}
+	if c.digest, err = digest(app.App); err != nil {
+		return c, err
+	}
+	return c, c.check()
+}
+
+// check fails when the copy is another, holds something else, or is not the
+// fixture's.
+func (c preparedCopy) check() error {
+	folder, err := os.Lstat(c.app.App)
+	if err != nil || !folder.IsDir() || !os.SameFile(folder, c.folder) {
+		return fmt.Errorf("%s is not the folder that was prepared: %v", c.app.App, err)
+	}
+	program, err := os.Lstat(c.app.Executable)
+	if err != nil || !program.Mode().IsRegular() || !os.SameFile(program, c.program) {
+		return fmt.Errorf("%s is not the program that was prepared: %v", c.app.Executable, err)
+	}
+	if got, err := digest(c.app.App); err != nil || got != c.digest {
+		return fmt.Errorf("the copy changed after it was prepared: %v", err)
+	}
+	return checkID(c.app.App)
 }
 
 // freshFixture builds the fixture once per run, in the run's own home folder.
@@ -214,5 +257,46 @@ func TestFixtureBuildIsBound(t *testing.T) {
 		if err := f.check(); (err == nil) != (name == "") {
 			t.Errorf("with %q: %v", name, err)
 		}
+	}
+}
+
+func TestPreparedCopyIsBound(t *testing.T) {
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	small := func(id string) Prepared {
+		app := filepath.Join(t.TempDir(), "Small.app")
+		write(t, filepath.Join(app, "Info.plist"), strings.Replace(testPlist, "dev.example.app", id, 1))
+		return Prepared{App: app, Executable: write(t, filepath.Join(app, "program"), "built")}
+	}
+	for name, change := range map[string]func(app Prepared){
+		"":                  func(Prepared) {},
+		"a changed program": func(app Prepared) { write(t, app.Executable, "other") },
+		"a file more":       func(app Prepared) { write(t, filepath.Join(app.App, "Frameworks/More.dylib"), "x") },
+		"another folder with the same files": func(app Prepared) {
+			check(os.Rename(app.App, app.App+".old"))
+			check(os.CopyFS(app.App, os.DirFS(app.App+".old")))
+		},
+		"another program with the same content": func(app Prepared) {
+			check(os.Rename(write(t, app.App+".new", "built"), app.Executable))
+		},
+		"a link to the folder": func(app Prepared) {
+			check(os.Rename(app.App, app.App+".old"))
+			check(os.Symlink(app.App+".old", app.App))
+		},
+	} {
+		app := small(fixtureID)
+		c, err := seal(app)
+		check(err)
+		change(app)
+		if err := c.check(); (err == nil) != (name == "") {
+			t.Errorf("with %q: %v", name, err)
+		}
+	}
+	if _, err := seal(small("dev.example.app")); err == nil {
+		t.Error("took another app for the fixture")
 	}
 }

@@ -3,11 +3,15 @@
 package iosapp
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"syscall"
 	"testing"
+
+	"golang.org/x/sys/unix"
 )
 
 // userHome is the home folder of whoever runs the tests. Only the tools that
@@ -31,8 +35,56 @@ func TestMain(m *testing.M) {
 		}
 		defer os.RemoveAll(home)
 		os.Setenv("HOME", home)
+		childrenOnly()
 		return m.Run()
 	}())
+}
+
+// childrenOnly keeps the tests from looking at, or stopping, a process they did
+// not start. Launch needs to find its own; the rest takes ownProcesses.
+func childrenOnly() {
+	errOthers := errors.New("a test brings its own processes")
+	system.byID = func(pid int) (process, bool) {
+		info, err := unix.SysctlKinfoProc("kern.proc.pid", pid)
+		if err != nil || int(info.Eproc.Ppid) != os.Getpid() {
+			return process{}, false
+		}
+		return describe(info)
+	}
+	system.all = func() ([]process, error) { return nil, errOthers }
+	system.held = func(context.Context, string) bool { return true }
+	system.kill = func(int, syscall.Signal) error { return errOthers }
+}
+
+// ownProcesses makes ps the only processes there are for one test, and returns
+// them by id. None is real. One without a program is one the system does not
+// describe, and no process holds a socket.
+func ownProcesses(t *testing.T, ps ...process) map[int]process {
+	t.Helper()
+	before := system
+	t.Cleanup(func() { system = before })
+	table := map[int]process{}
+	for _, p := range ps {
+		table[p.pid] = p
+	}
+	system.byID = func(pid int) (process, bool) { return table[pid], table[pid].program != "" }
+	system.all = func() (all []process, _ error) {
+		for _, p := range table {
+			if p.program != "" {
+				all = append(all, p)
+			}
+		}
+		return all, nil
+	}
+	system.held = func(context.Context, string) bool { return false }
+	system.kill = func(pid int, _ syscall.Signal) error {
+		if _, ok := table[pid]; !ok {
+			return syscall.ESRCH
+		}
+		delete(table, pid)
+		return nil
+	}
+	return table
 }
 
 func makeHome() (string, error) {
@@ -80,12 +132,5 @@ func expectFile(t *testing.T, path, want string) {
 	t.Helper()
 	if b, err := os.ReadFile(path); string(b) != want || err != nil {
 		t.Errorf("%s holds %q (%v), want %q", path, b, err, want)
-	}
-}
-
-// end stops a process a test started, unless its id is another's by now.
-func end(p process) {
-	if now, ok := processByID(p.pid); ok && now.started == p.started && now.program == p.program {
-		syscall.Kill(p.pid, syscall.SIGKILL)
 	}
 }

@@ -43,9 +43,10 @@ var helperFlags []string
 // another Loupe may be about to launch an app with it.
 const unusedLimit = 24 * time.Hour
 
-// unused reports whether path, which each use touches, is past unusedLimit.
-func unused(path string) bool {
-	info, err := os.Lstat(path)
+// unused reports whether name in folder, which each use touches, is past
+// unusedLimit.
+func unused(folder *os.Root, name string) bool {
+	info, err := folder.Lstat(name)
 	return err == nil && time.Since(info.ModTime()) > unusedLimit
 }
 

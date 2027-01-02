@@ -59,17 +59,61 @@ type Prepared struct {
 	Extensions int // app extensions left out
 }
 
-// Remove deletes the copy and the Mac's record of it.
+// Remove deletes the copy and the Mac's record of it. It fails while an app runs
+// from the copy.
 func (p Prepared) Remove() error {
 	ctx, cancel := context.WithTimeout(context.Background(), startLimit)
 	defer cancel()
-	return locked(ctx, func(*store) error { return p.remove() })
+	return locked(ctx, func(s *store) error {
+		if err := s.checkUnused(p.App); err != nil {
+			return err
+		}
+		unregister(p.App)
+		return os.RemoveAll(p.App)
+	})
 }
 
-// remove is Remove for a caller that holds the store.
-func (p Prepared) remove() error {
-	_ = exec.Command(lsregister, "-u", p.App).Run() // fails when it never ran
-	return os.RemoveAll(p.App)
+// unregister deletes the Mac's record of a copy.
+func unregister(app string) {
+	_ = exec.Command(lsregister, "-u", app).Run() // fails when it never ran
+}
+
+// replaceCopy puts the complete copy at stage in place of the one at final,
+// unless an app runs from that, or is about to.
+func (s *store) replaceCopy(stage, final string) error {
+	if err := s.checkUnused(final); err != nil {
+		return err
+	}
+	if err := os.RemoveAll(final); err != nil {
+		return err
+	}
+	return os.Rename(stage, final)
+}
+
+// resolve checks that p can be launched, without writing anything, and returns
+// it with real paths: the sandbox matches those, not links to them.
+func (p Prepared) resolve() (Prepared, error) {
+	for _, path := range []*string{&p.App, &p.Executable} {
+		if !filepath.IsAbs(*path) {
+			return p, fmt.Errorf("%q is not the full path of an app or its program.", *path)
+		}
+		real, err := filepath.EvalSymlinks(*path)
+		if err != nil {
+			return p, err
+		}
+		*path = real
+	}
+	// What Prepare asks of a build too.
+	if info, err := os.Lstat(filepath.Join(p.App, "Info.plist")); err != nil || !info.Mode().IsRegular() {
+		return p, fmt.Errorf("%s is not an app.", p.App)
+	}
+	if info, err := os.Lstat(p.Executable); err != nil || !info.Mode().IsRegular() || info.Mode()&0o111 == 0 {
+		return p, fmt.Errorf("%s is not a program.", p.Executable)
+	}
+	if !holds(p.App, p.Executable) {
+		return p, fmt.Errorf("The program %s is not in the app.", p.Executable)
+	}
+	return p, nil
 }
 
 // version is a Mach-O version: 16 bits, 8 bits, 8 bits.
@@ -350,12 +394,7 @@ func Prepare(ctx context.Context, src, dir string) (Prepared, error) {
 			return p, err
 		}
 	}
-	err = locked(ctx, func(*store) error {
-		if err := os.RemoveAll(final); err != nil {
-			return err
-		}
-		return os.Rename(p.App, final)
-	})
+	err = locked(ctx, func(s *store) error { return s.replaceCopy(p.App, final) })
 	if err != nil {
 		return p, err
 	}

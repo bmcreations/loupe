@@ -33,6 +33,15 @@ static void replyError(int fd, NSString *message) {
 
 static NSData *json(id value) { return [NSJSONSerialization dataWithJSONObject:value options:NSJSONWritingSortedKeys error:nil]; }
 
+// hidden reports whether the Mac shows none of the app's windows.
+static BOOL hidden(void) {
+    id app = SEND(id)((id)objc_getClass("NSApplication"), sel_registerName("sharedApplication"));
+    for (id w in SEND(NSArray *)(app, sel_registerName("windows"))) {
+        if (SEND(BOOL)(w, sel_registerName("isVisible")) && SEND(double)(w, sel_registerName("alphaValue")) > 0) return NO;
+    }
+    return app != nil;
+}
+
 static NSDictionary *info(void) {
     NSBundle *app = NSBundle.mainBundle;
     UIWindow *w = mainWindow();
@@ -50,6 +59,7 @@ static NSDictionary *info(void) {
         @"safeTop": @(w.rootViewController.view.safeAreaInsets.top ?: safe.top),
         @"safeBottom": @(w.rootViewController.view.safeAreaInsets.bottom ?: safe.bottom),
         @"skippedHooks": skippedHooks(), @"testedOS": tested ? @YES : @NO,
+        @"hidden": hidden() ? @YES : @NO,
     };
 }
 
