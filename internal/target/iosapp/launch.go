@@ -138,18 +138,27 @@ func checkData(path string) (string, error) {
 		return "", err
 	}
 	defer data.Close()
+	// The first missing folder is made here, or else the log.
+	if err := canAdd(data); err != nil {
+		return "", err
+	}
 	if len(missing) > 0 {
 		return filepath.Join(append([]string{real}, missing...)...), nil
 	}
+	last := data // on the way to Preferences, which a file is written in
 	for _, name := range dataFolders {
 		folder, err := existingFolder(data, name)
-		if err == nil {
-			folder.Close()
-		} else if !errors.Is(err, fs.ErrNotExist) {
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		} else if err != nil {
 			return "", err
 		}
+		defer folder.Close()
+		if name != "tmp" {
+			last = folder
+		}
 	}
-	return real, nil
+	return real, canAdd(last)
 }
 
 // openData opens an app's data folder, which it makes when needed, and returns
@@ -222,6 +231,14 @@ func (o Options) check(ctx context.Context) (Options, error) {
 	var err error
 	if o.Data, err = checkData(o.Data); err != nil {
 		return o, err
+	}
+	store, err := storePath()
+	if err != nil {
+		return o, err
+	}
+	// The store may not be there yet, and is made before the data folder.
+	if wouldHold(store, o.Data) || wouldHold(o.Data, store) {
+		return o, fmt.Errorf("The data folder %s would overlap Loupe's own folder at %s.", o.Data, store)
 	}
 	if o.App, err = o.App.resolve(ctx); err != nil {
 		return o, err

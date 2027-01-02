@@ -4,6 +4,7 @@ package iosapp
 
 import (
 	"bytes"
+	"crypto/rand"
 	"debug/macho"
 	"encoding/binary"
 	"errors"
@@ -361,14 +362,19 @@ func TestLaunchChecksBeforeItWrites(t *testing.T) {
 		noPath   = "is not the full path of a folder."
 		noFolder = "is not a folder, or is a link to one."
 		overlap  = "would overlap the app"
+		ours     = "would overlap Loupe's own folder"
+		closed   = "cannot be written"
 		noApp    = "is not the full path of an app or its program."
 		foreign  = "is not a program made for this Mac."
 		damaged  = "is damaged."
 	)
-	cases := map[string]struct {
+	type attempt struct {
 		app        Prepared
 		data, want string
-	}{
+	}
+	loupe := filepath.Join(home, "Library", "Caches", "loupe")
+	own := filepath.Join(loupe, "headless-ios-run")
+	cases := map[string]attempt{
 		"no data folder":                {good, "", noPath},
 		"relative data folder":          {good, "data", noPath},
 		"data folder here":              {good, ".", noPath},
@@ -388,6 +394,11 @@ func TestLaunchChecksBeforeItWrites(t *testing.T) {
 		"with a linked Library":         {good, filepath.Dir(link(outside, "data2/Library")), noFolder},
 		"with linked preferences":       {good, filepath.Dir(filepath.Dir(link(outside, "data3/Library/Preferences"))), noFolder},
 		"with a file for a Library":     {good, filepath.Dir(write(t, in("data4/Library"), "mine")), noFolder},
+		"the store":                     {good, own, ours},
+		"the store's lock":              {good, filepath.Join(own, "lock"), ours},
+		"data folder in the store":      {good, filepath.Join(own, "sock", "data"), ours},
+		"data folder around the store":  {good, loupe, ours},
+		"the home folder":               {good, home, ours},
 		"no app":                        {Prepared{}, data, noApp},
 		"no program":                    {Prepared{App: good.App, BundleID: good.BundleID}, data, noApp},
 		"relative app":                  {Prepared{App: "Small.app", Executable: good.Executable, BundleID: good.BundleID}, data, noApp},
@@ -415,6 +426,37 @@ func TestLaunchChecksBeforeItWrites(t *testing.T) {
 			edit("cp", filepath.Join(p.App, "Small"), p.Executable)
 		}), data, `CFBundleExecutable "Small", not "Other"`},
 		"another app's id": {changed("id", func(p *Prepared) { p.BundleID = "dev.example.other" }), data, `CFBundleIdentifier "dev.example.app", not "dev.example.other"`},
+	}
+
+	if os.Geteuid() != 0 { // who can write anywhere
+		makeClosed := func(path string) {
+			t.Helper()
+			if err := os.MkdirAll(path, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { os.Chmod(path, 0o700) })
+			if err := os.Chmod(path, 0o500); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for name, c := range map[string]struct{ closed, data string }{
+			"new data folder in a closed one":    {"closed1", "closed1/data"},
+			"new folders in a closed one":        {"closed2", "closed2/some/new/data"},
+			"closed data folder without folders": {"closed3", "closed3"},
+			"closed Library without preferences": {"closed4/Library", "closed4"},
+			"closed preferences":                 {"closed5/Library/Preferences", "closed5"},
+		} {
+			makeClosed(in(c.closed))
+			cases[name] = attempt{good, in(c.data), closed}
+		}
+		// Nothing has to be made in this Library.
+		if err := os.MkdirAll(in("open/Library/Preferences"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		makeClosed(in("open/Library"))
+		if got, err := checkData(in("open")); err != nil || got != in("open") {
+			t.Errorf("a closed Library with open preferences: got %q, %v", got, err)
+		}
 	}
 
 	before, homeBefore := contents(t, dir), "\n"
@@ -455,6 +497,7 @@ func TestLaunchChecksBeforeItWrites(t *testing.T) {
 		t.Fatal(err)
 	}
 	homeBefore = contents(t, home)
+	cases["the store's lock"] = attempt{good, filepath.Join(own, "lock"), noFolder} // a file by now
 	for name, c := range cases {
 		err := locked(t.Context(), func(s *store) error {
 			run, err := s.launch(t.Context(), Options{App: c.app, Data: c.data})
@@ -469,6 +512,51 @@ func TestLaunchChecksBeforeItWrites(t *testing.T) {
 		unchanged(name + ", with the store held")
 	}
 	checkGood()
+}
+
+// A data folder that would be in the store, or around it, is refused before the
+// store is there, and by any path that leads to it. This only checks, and so
+// writes nothing whatever the outcome.
+func TestDataFolderIsNotTheStore(t *testing.T) {
+	home := t.TempDir() // below /var, a link, unless TMPDIR says otherwise
+	real, err := filepath.EvalSymlinks(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const (
+		store = "Library/Caches/loupe/headless-ios-run"
+		ours  = "would overlap Loupe's own folder"
+		noApp = "is not the full path of an app or its program." // what is checked next
+	)
+	type attempt struct{ home, data, want string }
+	cases := []attempt{
+		{real, filepath.Join(real, store, "lock"), ours},
+		{real, filepath.Join(home, store, "lock"), ours},
+		{home, filepath.Join(real, store, "lock"), ours},
+		{home, filepath.Join(real, "Library"), ours},
+		{real, filepath.Join(real, strings.ToUpper(store), "lock"), ours},
+		{real, filepath.Join(real, store+"-2", "data"), noApp},
+		{real, filepath.Join(real, "Library/Caches/loupe/headless-ios/app/data"), noApp},
+	}
+	// The system's other path for the same folder, which is no link.
+	other := filepath.Join("/System/Volumes/Data", real)
+	if a, err := os.Stat(other); err == nil {
+		if b, err := os.Stat(real); err == nil && os.SameFile(a, b) {
+			cases = append(cases,
+				attempt{real, filepath.Join(other, store, "lock"), ours},
+				attempt{other, filepath.Join(real, store, "lock"), ours},
+				attempt{other, filepath.Join(real, "Library"), ours})
+		}
+	}
+	for _, c := range cases {
+		t.Setenv("HOME", c.home)
+		if _, err := (Options{Data: c.data}).check(t.Context()); err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s, with the home folder %s: got %v, want %q", c.data, c.home, err, c.want)
+		}
+		if contents(t, real) != "\n" {
+			t.Fatalf("%s: something was written", c.data)
+		}
+	}
 }
 
 // A folder is made where its path says, below the system's own links too, and
@@ -489,18 +577,26 @@ func TestOpenFolder(t *testing.T) {
 			t.Errorf("opened %s, want %s", got, want)
 		}
 	}
+	// The system's links are followed on the way to a folder, and are not one.
+	// Others use where they lead, so only what never writes may be called here.
 	for _, link := range []string{"/var", "/tmp"} {
 		to, err := filepath.EvalSymlinks(link)
 		if err != nil {
 			t.Fatal(err)
 		}
-		at, got, missing, err := walkFolder(link)
+		name := "loupe-test-" + rand.Text() // which is not there
+		at, got, missing, err := walkFolder(filepath.Join(link, name))
 		if err != nil {
 			t.Fatal(err)
 		}
 		at.Close()
-		if got != to || len(missing) > 0 {
-			t.Errorf("%s leads to %s, without %v, want %s", link, got, missing, to)
+		if got != to || len(missing) != 1 || missing[0] != name {
+			t.Errorf("%s leads to %s, without %v, want %s without %s", link, got, missing, to, name)
+		}
+		for _, path := range []string{link, link + "/"} {
+			if _, err := checkData(path); err == nil || !strings.Contains(err.Error(), "link to one") {
+				t.Errorf("%s as a data folder: %v", path, err)
+			}
 		}
 	}
 

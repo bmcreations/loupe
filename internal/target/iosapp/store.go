@@ -61,6 +61,21 @@ func openStore() (*store, error) {
 	return &store{dir: dir, root: root}, nil
 }
 
+// storePath returns the real path of the store, which may not be there yet. It
+// writes nothing.
+func storePath() (string, error) {
+	dir, err := storeDir()
+	if err != nil {
+		return "", err
+	}
+	at, real, missing, err := walkFolder(dir)
+	if err != nil {
+		return "", err
+	}
+	at.Close()
+	return filepath.Join(append([]string{real}, missing...)...), nil
+}
+
 func (s *store) Close() error { return s.root.Close() }
 
 // folderPath cleans the path of a folder Loupe may make. It refuses one that is
@@ -76,7 +91,8 @@ func folderPath(path string) (string, error) {
 // does not exist yet, and returns that one's real path and the names still to
 // make. It writes nothing. It goes part by part from the Mac's root, where no
 // part can lead elsewhere, and refuses a link or a file in place of a folder. It
-// follows only links of the system, such as /var and /tmp.
+// follows only links of the system, such as /var and /tmp, and those only on the
+// way: one that is itself the folder would share a system folder with others.
 func walkFolder(path string) (at *os.Root, real string, missing []string, err error) {
 	if path, err = folderPath(path); err != nil {
 		return nil, "", nil, err
@@ -92,7 +108,7 @@ func walkFolder(path string) (at *os.Root, real string, missing []string, err er
 			return at, real, rest, nil
 		}
 		real = filepath.Join(real, name)
-		if err == nil && info.Mode()&fs.ModeSymlink != 0 && systemLink(at, info) {
+		if len(rest) > 1 && err == nil && info.Mode()&fs.ModeSymlink != 0 && systemLink(at, info) {
 			at.Close()
 			to, err := filepath.EvalSymlinks(real)
 			if err != nil {
@@ -108,6 +124,29 @@ func walkFolder(path string) (at *os.Root, real string, missing []string, err er
 		at = next
 	}
 	return at, real, nil, nil
+}
+
+// wouldHold is holds for folders that may not exist yet.
+func wouldHold(folder, path string) bool {
+	for !samePlace(folder, path) {
+		if path == filepath.Dir(path) {
+			return false
+		}
+		path = filepath.Dir(path)
+	}
+	return true
+}
+
+// samePlace reports whether two real paths lead to one place. What exists is
+// compared by file, as the system has a second path for some folders, and the
+// rest by name. That ignores case, as most Macs do.
+func samePlace(a, b string) bool {
+	one, errA := os.Stat(a)
+	other, errB := os.Stat(b)
+	if errA == nil || errB == nil {
+		return errA == nil && errB == nil && os.SameFile(one, other)
+	}
+	return strings.EqualFold(filepath.Base(a), filepath.Base(b)) && samePlace(filepath.Dir(a), filepath.Dir(b))
 }
 
 // openFolder opens the folder at path, which it makes when needed, and returns

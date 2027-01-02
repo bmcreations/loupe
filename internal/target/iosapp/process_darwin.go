@@ -2,6 +2,7 @@ package iosapp
 
 import (
 	"bytes"
+	"fmt"
 	"io/fs"
 	"os"
 	"syscall"
@@ -42,6 +43,19 @@ func describe(info *unix.KinfoProc) (process, bool) {
 	program, _, _ := bytes.Cut(args[4:], []byte{0})
 	p.program = string(program)
 	return p, p.program != ""
+}
+
+// canAdd fails when this user cannot put anything in folder. It writes nothing.
+func canAdd(folder *os.Root) error {
+	f, err := folder.Open(".")
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if err := unix.Faccessat(int(f.Fd()), ".", unix.W_OK|unix.X_OK, unix.AT_EACCESS); err != nil {
+		return fmt.Errorf("%s cannot be written: %w", folder.Name(), err)
+	}
+	return nil
 }
 
 // systemLink reports whether only the system can have put link in folder, and
