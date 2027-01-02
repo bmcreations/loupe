@@ -41,7 +41,7 @@ type previewStatusIn struct {
 // preview claim the target as install with launch does; preview_status only
 // reads.
 func addPreviewTools(s *mcp.Server, c *Client) {
-	mcp.AddTool(s, &mcp.Tool{
+	addTool(s, c, &mcp.Tool{
 		Name:        "preview_start",
 		Description: "apksim: call BEFORE a build starts. Boots if down; returns the ticket for preview. Claims target.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in previewStartIn) (*mcp.CallToolResult, any, error) {
@@ -64,7 +64,7 @@ func addPreviewTools(s *mcp.Server, c *Client) {
 		return r, nil, nil
 	})
 
-	mcp.AddTool(s, &mcp.Tool{
+	addTool(s, c, &mcp.Tool{
 		Name:        "preview",
 		Description: "apksim: after the build succeeds, install on a fresh engine, launch, wait until drawn and responsive (pass expect for a given screen). Answers ready or failed with stage, code, signals. Claims target.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in previewIn) (*mcp.CallToolResult, any, error) {
@@ -102,7 +102,7 @@ func addPreviewTools(s *mcp.Server, c *Client) {
 		return previewResult(b, err)
 	})
 
-	mcp.AddTool(s, &mcp.Tool{
+	addTool(s, c, &mcp.Tool{
 		Name:        "preview_status",
 		Description: "apksim: preview state (none, preparing, ready, failed, stale, unconfirmed), ready rechecked live. No claim.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in previewStatusIn) (*mcp.CallToolResult, any, error) {

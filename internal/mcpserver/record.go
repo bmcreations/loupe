@@ -168,14 +168,14 @@ func (c *Client) recordStart(ctx context.Context, in recordStartIn) *mcp.CallToo
 // addRecordTools registers the /api/record tools. A recording is a read on
 // the server, not arbitrated, so none of them claims the target.
 func addRecordTools(s *mcp.Server, c *Client) {
-	mcp.AddTool(s, &mcp.Tool{
+	addTool(s, c, &mcp.Tool{
 		Name:        "record_start",
 		Description: "Start recording screen to MP4 (max 10m/1 GiB; one per target, 409 if active; ends on rotation). Returns {id}, or stops and returns metadata (and saves to path) when duration is set. No claim.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in recordStartIn) (*mcp.CallToolResult, any, error) {
 		return c.recordStart(ctx, in), nil, nil
 	})
 
-	mcp.AddTool(s, &mcp.Tool{
+	addTool(s, c, &mcp.Tool{
 		Name:        "record_stop",
 		Description: "Stop a recording and return its metadata (frames, bytes, durationMs, width, height, reason). With path, also saves MP4 locally (adds savedTo, savedBytes).",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in recordStopIn) (*mcp.CallToolResult, any, error) {
@@ -185,7 +185,7 @@ func addRecordTools(s *mcp.Server, c *Client) {
 		return c.stopRecording(ctx, in.ID, in.Path), nil, nil
 	})
 
-	mcp.AddTool(s, &mcp.Tool{
+	addTool(s, c, &mcp.Tool{
 		Name:        "record_save",
 		Description: "Download a finished recording's MP4 locally; returns {savedTo, savedBytes}.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in recordSaveIn) (*mcp.CallToolResult, any, error) {
@@ -199,7 +199,7 @@ func addRecordTools(s *mcp.Server, c *Client) {
 		return jsonResult(json.Marshal(map[string]any{"savedTo": dst, "savedBytes": n}))
 	})
 
-	mcp.AddTool(s, &mcp.Tool{
+	addTool(s, c, &mcp.Tool{
 		Name:        "recordings",
 		Description: "List recordings (newest first) or get one recording's metadata by id. Kept 7 days / 1 GiB.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in recordingsIn) (*mcp.CallToolResult, any, error) {
@@ -209,7 +209,7 @@ func addRecordTools(s *mcp.Server, c *Client) {
 		return jsonResult(c.getJSON(ctx, "/api/record", nil))
 	})
 
-	mcp.AddTool(s, &mcp.Tool{
+	addTool(s, c, &mcp.Tool{
 		Name:        "record_frames",
 		Description: "JPEG contact sheet (8 across, <=10s) of a recording with tile pts in ms. Needs ffmpeg (501 noFFmpeg).",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in recordFramesIn) (*mcp.CallToolResult, any, error) {
@@ -234,14 +234,14 @@ func addRecordTools(s *mcp.Server, c *Client) {
 		if !strings.HasPrefix(mime, "image/") {
 			mime = "image/jpeg"
 		}
-		res := &mcp.CallToolResult{Content: []mcp.Content{&mcp.ImageContent{Data: b, MIMEType: mime}}}
+		res := &mcp.CallToolResult{Content: []mcp.Content{c.image(b, mime)}}
 		if pts := h.Get("X-Loupe-Frames"); pts != "" {
 			res.Content = append(res.Content, &mcp.TextContent{Text: "tile pts ms: " + pts, Meta: mcp.Meta{MetaNote: true}})
 		}
 		return res, nil, nil
 	})
 
-	mcp.AddTool(s, &mcp.Tool{
+	addTool(s, c, &mcp.Tool{
 		Name:        "record_delete",
 		Description: "Delete a finished recording (409 if in progress).",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in recordIDIn) (*mcp.CallToolResult, any, error) {

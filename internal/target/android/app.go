@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/bmcreations/loupe/internal/lazyregexp"
 	"github.com/bmcreations/loupe/internal/target"
 )
 
@@ -132,12 +133,12 @@ func (a *androidApp) ForegroundApp(ctx context.Context) (*target.App, error) {
 // guaranteed (trap 39's shape: a decoy that can sort first), so a parser
 // matching the first bare ActivityRecord{...} would sometimes report a paused
 // app instead.
-var resumedActivityRE = regexp.MustCompile(`topResumedActivity=ActivityRecord\{\S+ u\d+ (\S+)/(\S+) t\d+\}`)
+var resumedActivityRE = lazyregexp.New(`topResumedActivity=ActivityRecord\{\S+ u\d+ (\S+)/(\S+) t\d+\}`)
 
 // displayHeaderRE finds each "Display #<n> (activities from top to
 // bottom):" section header, which is what scopes a topResumedActivity match
 // to the display it belongs to.
-var displayHeaderRE = regexp.MustCompile(`(?m)^Display #(\d+) `)
+var displayHeaderRE = lazyregexp.New(`(?m)^Display #(\d+) `)
 
 // resumedActivity reads the package and activity of the top resumed activity
 // out of `dumpsys activity activities`. A leading-dot activity (uiautomator's
@@ -194,9 +195,9 @@ func findResumedActivity(dump string) (pkg, activity string, ok bool) {
 }
 
 var (
-	packageBlockRE = regexp.MustCompile(`(?m)^\s*Package \[[^\]]*\]`)
-	versionCodeRE  = regexp.MustCompile(`versionCode=(\d+)`)
-	versionNameRE  = regexp.MustCompile(`versionName=(\S+)`)
+	packageBlockRE = lazyregexp.New(`(?m)^\s*Package \[[^\]]*\]`)
+	versionCodeRE  = lazyregexp.New(`versionCode=(\d+)`)
+	versionNameRE  = lazyregexp.New(`versionName=(\S+)`)
 )
 
 // packageVersion reads versionName and versionCode out of the "Package

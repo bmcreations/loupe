@@ -10,11 +10,11 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/bmcreations/loupe/internal/lazyregexp"
 	"github.com/bmcreations/loupe/internal/target"
 	"github.com/bmcreations/loupe/internal/target/android"
 )
@@ -212,7 +212,7 @@ var errGlosGone = errors.New("apksim: the process has exited")
 
 // glosStatsPID is the process id in apksim's `stats` reply. The reply holds a
 // path with spaces after it, so only the one token is read.
-var glosStatsPID = regexp.MustCompile(`(?:^|\s)pid=(\d+)(?:\s|$)`)
+var glosStatsPID = lazyregexp.New(`(?:^|\s)pid=(\d+)(?:\s|$)`)
 
 // pid is the process running the app, which `stats` on the control connection
 // names: with a warm standby it is not the launcher Loupe started. It is asked

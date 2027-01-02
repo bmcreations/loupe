@@ -9,12 +9,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/bmcreations/loupe/internal/lazyregexp"
 	"github.com/bmcreations/loupe/internal/target/android"
 )
 
@@ -95,15 +95,15 @@ const (
 // tolerant of prefixes and case.
 var (
 	// "access-api-connect: listening on 127.0.0.1:7001"
-	reListening = regexp.MustCompile(`(?i)\blistening on\s+(?:localhost|127\.0\.0\.1):(\d{1,5})\b`)
+	reListening = lazyregexp.New(`(?i)\blistening on\s+(?:localhost|127\.0\.0\.1):(\d{1,5})\b`)
 	// "Ready. ... Run adb connect localhost:7001": the word at the start of the
 	// line or after the "access-api-connect:" prefix.
-	reReady = regexp.MustCompile(`(?i)(?:^|[:\]]\s*)ready\b`)
+	reReady = lazyregexp.New(`(?i)(?:^|[:\]]\s*)ready\b`)
 	// The adb connect hint, which may carry the port.
-	reConnectHint = regexp.MustCompile(`(?i)\badb connect\s+(?:localhost|127\.0\.0\.1):(\d{1,5})\b`)
+	reConnectHint = lazyregexp.New(`(?i)\badb connect\s+(?:localhost|127\.0\.0\.1):(\d{1,5})\b`)
 	// adb prints "connected to host:port" or "already connected to host:port"
 	// and exits 0 even when it failed ("failed to connect to ...").
-	reADBConnected = regexp.MustCompile(`(?i)\b(?:already )?connected to\b`)
+	reADBConnected = lazyregexp.New(`(?i)\b(?:already )?connected to\b`)
 )
 
 // tunnelEvent is one thing the CLI said that matters to Connect.

@@ -10,11 +10,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
 	"sync"
 
+	"github.com/bmcreations/loupe/internal/lazyregexp"
 	"github.com/bmcreations/loupe/internal/target"
 )
 
@@ -187,7 +187,7 @@ func alive(pid int) bool {
 }
 
 // simctlLaunchPid reads the pid out of `simctl launch`'s "bundle: pid".
-var simctlLaunchPidRE = regexp.MustCompile(`:\s*(\d+)\s*$`)
+var simctlLaunchPidRE = lazyregexp.New(`:\s*(\d+)\s*$`)
 
 func simctlLaunchPid(out string) int {
 	m := simctlLaunchPidRE.FindStringSubmatch(strings.TrimSpace(out))

@@ -7,17 +7,18 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"regexp"
 	"strconv"
 	"strings"
 	"unicode/utf8"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/bmcreations/loupe/internal/lazyregexp"
 )
 
 // extensionNamePattern is httpapi's extensionNamePattern, checked here so a
 // bad name is refused before a request.
-var extensionNamePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,31}$`)
+var extensionNamePattern = lazyregexp.New(`^[a-z0-9][a-z0-9-]{0,31}$`)
 
 // extensionMethods are the methods /api/ext/ routes (httpapi.Routes). PATCH
 // would reach the mux and come back 405, so it is refused here instead.
@@ -71,14 +72,14 @@ func extensionPath(p string) (string, url.Values, error) {
 }
 
 func addExtensionTools(s *mcp.Server, c *Client) {
-	mcp.AddTool(s, &mcp.Tool{
+	addTool(s, c, &mcp.Tool{
 		Name:        "list_extensions",
 		Description: "List registered loupe extensions (name, label, path, page) for call_extension. No claim.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, any, error) {
 		return jsonResult(c.getJSON(ctx, "/api/extensions", nil))
 	})
 
-	mcp.AddTool(s, &mcp.Tool{
+	addTool(s, c, &mcp.Tool{
 		Name:        "call_extension",
 		Description: "Call /api/ext/{name}/{path} through loupe. Returns status, content-type, and body (up to 64 KiB; redirects not followed; 4xx/5xx are not tool errors). No claim.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in callExtensionIn) (*mcp.CallToolResult, any, error) {

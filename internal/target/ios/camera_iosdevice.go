@@ -10,13 +10,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/bmcreations/loupe/internal/lazyregexp"
 	"github.com/bmcreations/loupe/internal/target"
 )
 
@@ -86,7 +86,7 @@ type phoneShims struct {
 var phoneShimsFor = loupecamPhoneShims
 
 // identityRE matches a line of `security find-identity -v -p codesigning`.
-var identityRE = regexp.MustCompile(`^\s*\d+\)\s+([0-9A-F]{40})\s+"Apple Development: `)
+var identityRE = lazyregexp.New(`^\s*\d+\)\s+([0-9A-F]{40})\s+"Apple Development: `)
 
 // parseIdentities returns the Apple Development identities' hashes, each
 // once. security lists an identity once per keychain that holds it, and a
@@ -103,7 +103,7 @@ func parseIdentities(out string) []string {
 }
 
 // teamRE is codesign -dv's TeamIdentifier line.
-var teamRE = regexp.MustCompile(`(?m)^TeamIdentifier=(\w+)$`)
+var teamRE = lazyregexp.New(`(?m)^TeamIdentifier=(\w+)$`)
 
 var (
 	phoneShimMu sync.Mutex
@@ -279,7 +279,7 @@ func (p phoneShims) sortedTeams() []string {
 }
 
 // homeRE is dyld's DYLD_PRINT_ENV line for HOME.
-var homeRE = regexp.MustCompile(`dyld\[\d+\]: HOME=(/\S+)`)
+var homeRE = lazyregexp.New(`dyld\[\d+\]: HOME=(/\S+)`)
 
 // phoneHome finds bundle's data container by launching it once with
 // DYLD_PRINT_ENV and reading HOME off the console. Stopping devicectl ends

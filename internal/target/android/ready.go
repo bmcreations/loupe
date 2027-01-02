@@ -5,11 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 
+	"github.com/bmcreations/loupe/internal/lazyregexp"
 	"github.com/bmcreations/loupe/internal/target"
 )
 
@@ -47,8 +47,8 @@ const (
 )
 
 var (
-	gfxUptimeRE  = regexp.MustCompile(`(?m)^Uptime: (\d+) Realtime: \d+`)
-	gfxProcessRE = regexp.MustCompile(`^\*\* Graphics info for pid (\d+) \[(.*)\] \*\*$`)
+	gfxUptimeRE  = lazyregexp.New(`(?m)^Uptime: (\d+) Realtime: \d+`)
+	gfxProcessRE = lazyregexp.New(`^\*\* Graphics info for pid (\d+) \[(.*)\] \*\*$`)
 )
 
 // CheckReady is nil: a device adb reaches can always be waited on.
@@ -105,7 +105,7 @@ func (t *Device) WatchDraw(ctx context.Context, pkg string) (target.DrawWatch, e
 // if the device slept in between. This can discard a very early fresh frame.
 const readBootTime = `read -r boot idle < /proc/uptime && echo "loupe-boot:$boot"`
 
-var bootTimeRE = regexp.MustCompile(`^loupe-boot:([0-9]+)\.([0-9]{2})$`)
+var bootTimeRE = lazyregexp.New(`^loupe-boot:([0-9]+)\.([0-9]{2})$`)
 
 // bootMillis reads the centiseconds printed by /proc/uptime without
 // rounding them through floating point.

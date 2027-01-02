@@ -8,16 +8,17 @@
 package firebase
 
 import (
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/bmcreations/loupe/internal/lazyregexp"
 )
 
 var (
-	validProject  = regexp.MustCompile(`^[a-z][a-z0-9-]{4,29}$`)
-	validCodename = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.+-]{0,63}$`)
+	validProject  = lazyregexp.New(`^[a-z][a-z0-9-]{4,29}$`)
+	validCodename = lazyregexp.New(`^[A-Za-z0-9][A-Za-z0-9_.+-]{0,63}$`)
 )
 
 // ValidProject reports whether s is a Google Cloud project id.
@@ -51,17 +52,17 @@ type ListRow struct {
 }
 
 var (
-	reCreatedID = regexp.MustCompile(`New reservation created with id (\S+?)\.`)
-	reEndsAt    = regexp.MustCompile(`Reservation ends at (\d{1,2}:\d{2}[\s\x{a0}\x{202f}]*[AP]M)`)
-	rePort      = regexp.MustCompile(`Device connected on port (\d+)`)
-	reClock     = regexp.MustCompile(`^(\d{1,2}):(\d{2})[\s\x{a0}\x{202f}]*([AP]M)$`)
+	reCreatedID = lazyregexp.New(`New reservation created with id (\S+?)\.`)
+	reEndsAt    = lazyregexp.New(`Reservation ends at (\d{1,2}:\d{2}[\s\x{a0}\x{202f}]*[AP]M)`)
+	rePort      = lazyregexp.New(`Device connected on port (\d+)`)
+	reClock     = lazyregexp.New(`^(\d{1,2}):(\d{2})[\s\x{a0}\x{202f}]*([AP]M)$`)
 	// Two or more plain spaces: the CLI writes "10:56 AM" with a narrow
 	// no-break space, which must stay inside its column.
-	reColumns = regexp.MustCompile(` {2,}`)
+	reColumns = lazyregexp.New(` {2,}`)
 	// reListHeader is the first line of `device remote list` when the
 	// project holds anything.
-	reListHeader = regexp.MustCompile(`(?m)^\s*Reservation {2,}State {2,}`)
-	reAccount    = regexp.MustCompile(`(?m)^Logged in as (.+)$`)
+	reListHeader = lazyregexp.New(`(?m)^\s*Reservation {2,}State {2,}`)
+	reAccount    = lazyregexp.New(`(?m)^Logged in as (.+)$`)
 )
 
 // ParseCreate reads the output of `device remote create --connect`.

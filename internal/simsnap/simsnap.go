@@ -12,11 +12,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/bmcreations/loupe/internal/lazyregexp"
 )
 
 // DefaultMaxSnapshots is the per-simulator snapshot cap. APFS CoW clones share
@@ -29,7 +30,7 @@ var ErrNotFound = errors.New("snapshot not found")
 // ErrUnsupported is returned on non-macOS platforms where APFS clonefile is unavailable.
 var ErrUnsupported = errors.New("simsnap requires macOS APFS")
 
-var namePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
+var namePattern = lazyregexp.New(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
 
 // Global bounded background reaper for displaced APFS directory trees.
 // Moving a directory to a hidden trash path takes ~1 ms, while os.RemoveAll on

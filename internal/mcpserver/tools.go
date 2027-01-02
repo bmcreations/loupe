@@ -359,7 +359,7 @@ func addTools(s *mcp.Server, c *Client) {
 	if c.defaultTarget != "" {
 		targetsDesc = "List devices with id, state, and claim status. Default target is " + c.defaultTarget + ", so skip unless switching devices."
 	}
-	mcp.AddTool(s, &mcp.Tool{
+	addTool(s, c, &mcp.Tool{
 		Name:        "targets",
 		Description: targetsDesc,
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, any, error) {
@@ -367,14 +367,14 @@ func addTools(s *mcp.Server, c *Client) {
 		return c.withViewURL("", body, err)
 	})
 
-	mcp.AddTool(s, &mcp.Tool{
+	addTool(s, c, &mcp.Tool{
 		Name:        "view",
 		Description: "Get a one-use sign-in link valid for two minutes. Open viewUrl in the host browser panel (T3: preview_open). Do not share it. No claim.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in viewIn) (*mcp.CallToolResult, any, error) {
 		return jsonResult(c.view(ctx, in))
 	})
 
-	mcp.AddTool(s, &mcp.Tool{
+	addTool(s, c, &mcp.Tool{
 		Name:        "ui",
 		Description: "Read view hierarchy. Header: WxH [rot=N] [pkg=P]. Lines: Role \"text\" d=\"desc\" =\"value\" #id @x,y flags (@x,y on interactive nodes; #id omits pkg:id/). Pass interactive: true. Prefer over screenshot; sequence/scroll already return this.",
 		Meta:        checkMeta(c),
@@ -393,7 +393,7 @@ func addTools(s *mcp.Server, c *Client) {
 		return textResult(compactScreen(b)), nil, nil
 	})
 
-	mcp.AddTool(s, &mcp.Tool{
+	addTool(s, c, &mcp.Tool{
 		Name:        "screenshot",
 		Description: "PNG screenshot at device resolution. Use only for visual checks, not to find or read text (use ui).",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in Targeted) (*mcp.CallToolResult, any, error) {
@@ -401,7 +401,7 @@ func addTools(s *mcp.Server, c *Client) {
 		if err != nil {
 			return errResult(err), nil, nil
 		}
-		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.ImageContent{Data: b, MIMEType: "image/png"}}}, nil, nil
+		return &mcp.CallToolResult{Content: []mcp.Content{c.image(b, "image/png")}}, nil, nil
 	})
 
 	const driving = " Claims target."
@@ -452,7 +452,7 @@ func addTools(s *mcp.Server, c *Client) {
 			return in.Target, httpapi.InputRequest{Action: "terminate", Package: in.Package}
 		})
 
-	mcp.AddTool(s, &mcp.Tool{
+	addTool(s, c, &mcp.Tool{
 		Name:        "app_pid",
 		Description: "Get a running app's PID on this target (or appNotRunning). No claim.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in appPIDIn) (*mcp.CallToolResult, any, error) {
@@ -467,7 +467,7 @@ func addTools(s *mcp.Server, c *Client) {
 			return in.Target, httpapi.InputRequest{Action: "answer", Prompt: in.Prompt, Choice: in.Choice}
 		})
 
-	mcp.AddTool(s, &mcp.Tool{
+	addTool(s, c, &mcp.Tool{
 		Name:        "logcat",
 		Description: "Recent device logs (Android logcat / iOS unified log), filterable by package or foreground (not both), tag, and text (15s read cap).",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in logcatIn) (*mcp.CallToolResult, any, error) {
@@ -506,7 +506,7 @@ func addTools(s *mcp.Server, c *Client) {
 		return res, nil, nil
 	})
 
-	mcp.AddTool(s, &mcp.Tool{
+	addTool(s, c, &mcp.Tool{
 		Name:        "crashes",
 		Description: "List crash reports (.ips on iOS, dropbox/ANR on Android) plus jsError/dartError log rows, newest first. Simulator .ips reports can take up to 40s.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in crashesIn) (*mcp.CallToolResult, any, error) {
@@ -520,7 +520,7 @@ func addTools(s *mcp.Server, c *Client) {
 		return jsonResult(c.getJSON(ctx, "/api/crashes", q))
 	})
 
-	mcp.AddTool(s, &mcp.Tool{
+	addTool(s, c, &mcp.Tool{
 		Name:        "crash",
 		Description: "Read one crash report (.ips, Android dropbox, or jsError/dartError) by id from crashes.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in crashIn) (*mcp.CallToolResult, any, error) {
@@ -531,7 +531,7 @@ func addTools(s *mcp.Server, c *Client) {
 		return textResult(string(b)), nil, nil
 	})
 
-	mcp.AddTool(s, &mcp.Tool{
+	addTool(s, c, &mcp.Tool{
 		Name:        "install",
 		Description: "Install a local build. Returns package (iOS bundle ID). Android downgrade requires a debuggable build or uninstall first. Launch claims the target. Use ready to wait and expect for known text.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in installIn) (*mcp.CallToolResult, any, error) {
@@ -608,7 +608,7 @@ func addTools(s *mcp.Server, c *Client) {
 		return textResult(string(b)), nil, nil
 	})
 
-	mcp.AddTool(s, &mcp.Tool{
+	addTool(s, c, &mcp.Tool{
 		Name:        "uninstall",
 		Description: "Android only: uninstall an app and its data (404 notInstalled). Claims target.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in uninstallIn) (*mcp.CallToolResult, any, error) {
@@ -619,7 +619,7 @@ func addTools(s *mcp.Server, c *Client) {
 		}))
 	})
 
-	mcp.AddTool(s, &mcp.Tool{
+	addTool(s, c, &mcp.Tool{
 		Name:        "camera",
 		Description: "Set back camera to a local image, a Mac camera (AVD hostCamera), or clear to restore. Answer's applies says when it takes effect (cameraOpen, boot, live, launch).",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in cameraIn) (*mcp.CallToolResult, any, error) {
@@ -644,7 +644,7 @@ func addTools(s *mcp.Server, c *Client) {
 		return jsonResult(b, err)
 	})
 
-	mcp.AddTool(s, &mcp.Tool{
+	addTool(s, c, &mcp.Tool{
 		Name:        "drop",
 		Description: "iOS simulator: paste a local image into the text field at x,y (errors: noPaste, pasteFailed, simcapOutdated)." + driving,
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in dropIn) (*mcp.CallToolResult, any, error) {
@@ -662,7 +662,7 @@ func addTools(s *mcp.Server, c *Client) {
 		}))
 	})
 
-	mcp.AddTool(s, &mcp.Tool{
+	addTool(s, c, &mcp.Tool{
 		Name:        "push",
 		Description: "iOS simulator: send an APNs payload to an app as a push; max 4096 bytes (error: notInstalled)." + driving,
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in pushIn) (*mcp.CallToolResult, any, error) {
@@ -688,7 +688,7 @@ func addTools(s *mcp.Server, c *Client) {
 		}))
 	})
 
-	mcp.AddTool(s, &mcp.Tool{
+	addTool(s, c, &mcp.Tool{
 		Name:        "sequence",
 		Description: "Run input steps in one call; an error reports the failing step. Returns the ending compact screen (ok with noScreen). Batch predictable flows and end with wait/scroll find." + driving,
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in sequenceIn) (*mcp.CallToolResult, any, error) {
@@ -730,7 +730,7 @@ func addTools(s *mcp.Server, c *Client) {
 		return textResult("ok"), nil, nil
 	})
 
-	mcp.AddTool(s, &mcp.Tool{
+	addTool(s, c, &mcp.Tool{
 		Name:        "boot",
 		Description: "Boot an AVD or iOS simulator (immediate if up or wait=0; poll boot_status on timeout, then boot again before driving). Honors emulatorSlim/simulatorSlim. Holds claim while booting.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in bootIn) (*mcp.CallToolResult, any, error) {
@@ -744,14 +744,14 @@ func addTools(s *mcp.Server, c *Client) {
 		return c.withViewURL(in.Target, body, err)
 	})
 
-	mcp.AddTool(s, &mcp.Tool{
+	addTool(s, c, &mcp.Tool{
 		Name:        "boot_status",
 		Description: "Check boot progress of an AVD (state, processAlive, adb, boot_completed, log path) or iOS simulator (state, simState). No claim.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in Targeted) (*mcp.CallToolResult, any, error) {
 		return jsonResult(c.getJSON(ctx, "/api/devices/boot", url.Values{"target": {in.Target}}))
 	})
 
-	mcp.AddTool(s, &mcp.Tool{
+	addTool(s, c, &mcp.Tool{
 		Name:        "apply_preset",
 		Description: "Apply a saved device settings preset (unsupported settings skipped; reverts on failure). Claims target.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in applyPresetIn) (*mcp.CallToolResult, any, error) {
@@ -761,7 +761,7 @@ func addTools(s *mcp.Server, c *Client) {
 		}))
 	})
 
-	mcp.AddTool(s, &mcp.Tool{
+	addTool(s, c, &mcp.Tool{
 		Name:        "claim",
 		Description: "Claim or renew a target (driving tools auto-claim). Pass wait to queue behind another agent.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in claimIn) (*mcp.CallToolResult, any, error) {
@@ -777,7 +777,7 @@ func addTools(s *mcp.Server, c *Client) {
 		return c.withViewURL(in.Target, body, err)
 	})
 
-	mcp.AddTool(s, &mcp.Tool{
+	addTool(s, c, &mcp.Tool{
 		Name:        "release",
 		Description: "Release this session's claim on a target (also released on exit or after 10m idle).",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in Targeted) (*mcp.CallToolResult, any, error) {
@@ -787,7 +787,7 @@ func addTools(s *mcp.Server, c *Client) {
 		return textResult("released " + in.Target), nil, nil
 	})
 
-	mcp.AddTool(s, &mcp.Tool{
+	addTool(s, c, &mcp.Tool{
 		Name:        "submit_feedback",
 		Description: "Report a bug in loupe itself (not the app under test), once per problem after working around or giving up. Omit tokens, passwords, personal data, and screen contents (may become a public GitHub issue). If answer has notSent, tell the user it stayed local. No claim.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in feedbackIn) (*mcp.CallToolResult, any, error) {
@@ -816,7 +816,7 @@ type feedbackIn struct {
 
 // addInput registers one POST /api/input tool, its action fixed by build.
 func addInput[In any](s *mcp.Server, c *Client, name, desc string, build func(In) (string, httpapi.InputRequest)) {
-	mcp.AddTool(s, &mcp.Tool{Name: name, Description: desc},
+	addTool(s, c, &mcp.Tool{Name: name, Description: desc},
 		func(ctx context.Context, _ *mcp.CallToolRequest, in In) (*mcp.CallToolResult, any, error) {
 			t, req := build(in)
 			q := url.Values{"target": {t}}

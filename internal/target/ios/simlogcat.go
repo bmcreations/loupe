@@ -10,13 +10,13 @@ import (
 	"io"
 	"os/exec"
 	"path"
-	"regexp"
 	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
 
+	"github.com/bmcreations/loupe/internal/lazyregexp"
 	"github.com/bmcreations/loupe/internal/target"
 )
 
@@ -29,7 +29,7 @@ var ErrLogQueryUnsupported = errors.New("not supported on this target")
 // own fields, where the target has them.
 const LogFormatNDJSON = "ndjson"
 
-var bundleIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9.-]{0,254}$`)
+var bundleIDPattern = lazyregexp.New(`^[A-Za-z0-9][A-Za-z0-9.-]{0,254}$`)
 
 // ValidBundleID reports whether id can be an Apple bundle ID. Unlike an
 // Android package it may hold a hyphen. It never reaches a shell: a

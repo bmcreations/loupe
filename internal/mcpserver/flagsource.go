@@ -6,12 +6,12 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/bmcreations/loupe/internal/httpapi"
+	"github.com/bmcreations/loupe/internal/lazyregexp"
 )
 
 // The flag's channel message names the source lines a boxed node most likely
@@ -59,8 +59,8 @@ type sourceHit struct {
 }
 
 var (
-	androidString = regexp.MustCompile(`<string\s+name="([A-Za-z0-9_.]+)"`)
-	appleStrings  = regexp.MustCompile(`^\s*"((?:[^"\\]|\\.)+)"\s*=\s*"`)
+	androidString = lazyregexp.New(`<string\s+name="([A-Za-z0-9_.]+)"`)
+	appleStrings  = lazyregexp.New(`^\s*"((?:[^"\\]|\\.)+)"\s*=\s*"`)
 )
 
 // xmlText undoes the escapes Android resource text uses, so Can\'t in

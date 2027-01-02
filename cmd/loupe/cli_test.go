@@ -361,12 +361,15 @@ func captureStdout(t *testing.T, f func() int) (int, string) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Drained while f runs: an image is larger than a pipe holds.
+	read := make(chan []byte)
+	go func() { b, _ := io.ReadAll(r); read <- b }()
 	old := os.Stdout
 	os.Stdout = w
 	code := f()
 	os.Stdout = old
 	w.Close()
-	b, _ := io.ReadAll(r)
+	b := <-read
 	r.Close()
 	return code, string(b)
 }

@@ -6,9 +6,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"time"
+
+	"github.com/bmcreations/loupe/internal/lazyregexp"
 )
 
 // LaunchInjector is a Launcher that can start an app with what extensions
@@ -161,11 +162,11 @@ const AttachedAlready = "already"
 var ErrBadLaunchSpec = errors.New("bad launch spec")
 
 var (
-	launchEnvKeyRE    = regexp.MustCompile(`^[A-Z][A-Z0-9_]{0,63}$`)
-	launchOptKeyRE    = regexp.MustCompile(`^[a-z][a-z0-9_]{0,31}$`)
-	launchOptValueRE  = regexp.MustCompile(`^[A-Za-z0-9._:/@-]{1,200}$`)
-	launchReverseRE   = regexp.MustCompile(`^[a-z][a-z0-9-]{0,31}$`)
-	launchExtensionRE = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,31}$`)
+	launchEnvKeyRE    = lazyregexp.New(`^[A-Z][A-Z0-9_]{0,63}$`)
+	launchOptKeyRE    = lazyregexp.New(`^[a-z][a-z0-9_]{0,31}$`)
+	launchOptValueRE  = lazyregexp.New(`^[A-Za-z0-9._:/@-]{1,200}$`)
+	launchReverseRE   = lazyregexp.New(`^[a-z][a-z0-9-]{0,31}$`)
+	launchExtensionRE = lazyregexp.New(`^[a-z0-9][a-z0-9-]{0,31}$`)
 )
 
 const (
@@ -268,7 +269,7 @@ const (
 	maxLaunchArgValueLen = 1024
 )
 
-var launchArgKeyRE = regexp.MustCompile(`^-[A-Za-z][A-Za-z0-9]*$`)
+var launchArgKeyRE = lazyregexp.New(`^-[A-Za-z][A-Za-z0-9]*$`)
 
 // CheckLaunchArgPairs checks launch arguments as "-Key value" pairs: an even
 // count, at most MaxLaunchArgPairs pairs and MaxLaunchArgBytes in all, each
@@ -441,7 +442,7 @@ func CheckPhoneLaunch(exts []LaunchExtension) error {
 // CheckAppPath.
 var ErrBadAppPath = errors.New("bad app path")
 
-var appPathSegmentRE = regexp.MustCompile(`^[A-Za-z0-9._][A-Za-z0-9._-]*$`)
+var appPathSegmentRE = lazyregexp.New(`^[A-Za-z0-9._][A-Za-z0-9._-]*$`)
 
 // maxAppPathLen bounds a path in an app's data container.
 const maxAppPathLen = 255

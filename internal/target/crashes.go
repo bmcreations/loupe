@@ -3,8 +3,9 @@ package target
 import (
 	"context"
 	"errors"
-	"regexp"
 	"time"
+
+	"github.com/bmcreations/loupe/internal/lazyregexp"
 )
 
 // Crasher is implemented by targets whose crash reports can be read. It is
@@ -63,7 +64,7 @@ type LogSkippedError struct{ Err error }
 func (e *LogSkippedError) Error() string { return "JS and Dart errors not listed: " + e.Err.Error() }
 func (e *LogSkippedError) Unwrap() error { return e.Err }
 
-var crashIDRE = regexp.MustCompile(`^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$`)
+var crashIDRE = lazyregexp.New(`^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$`)
 
 // ValidCrashID reports whether s is shaped like a crash id: a simulator's
 // incident id, an Android dropbox entry's tag and millis, or a log error's

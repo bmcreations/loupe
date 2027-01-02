@@ -7,12 +7,12 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
 
+	"github.com/bmcreations/loupe/internal/lazyregexp"
 	"github.com/bmcreations/loupe/internal/target"
 )
 
@@ -53,7 +53,7 @@ func (d AVDDevice) Size() string {
 // validDeviceID drops the legacy ids ("7.6in Foldable", "Nexus7", "2.7in
 // QVGA"): they are not shell-safe, and avdmanager's own names for them are
 // not what its skins directory uses.
-var validDeviceID = regexp.MustCompile(`^[a-z0-9_]+$`)
+var validDeviceID = lazyregexp.New(`^[a-z0-9_]+$`)
 
 // deviceXML is the d: namespace's shape, read by local name.
 type deviceXML struct {

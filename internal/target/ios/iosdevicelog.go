@@ -8,10 +8,10 @@ import (
 	"io"
 	"net"
 	"os"
-	"regexp"
 	"strconv"
 	"time"
 
+	"github.com/bmcreations/loupe/internal/lazyregexp"
 	"github.com/bmcreations/loupe/internal/target"
 
 	"github.com/bmcreations/loupe/internal/usbmux"
@@ -155,7 +155,7 @@ func (r *syslogReader) Close() error {
 
 // syslogHeader finds the pid in a syslog_relay line, which reads
 // "Oct 22 20:20:38 bmc-iphone wifid(WiFiPolicy)[56] <Notice>: msg".
-var syslogHeader = regexp.MustCompile(`\[(\d+)\] <[A-Za-z]+>:`)
+var syslogHeader = lazyregexp.New(`\[(\d+)\] <[A-Za-z]+>:`)
 
 // syslogFilter turns one raw line into the lines to serve now, none when
 // it is dropped or held. A line with no header continues the message above
@@ -236,7 +236,7 @@ func isOctal(c byte) bool { return c >= '0' && c <= '7' }
 
 // syslogLine reads the header of a syslog_relay line: the process, with
 // its sender in parentheses when the line names one, then the message.
-var syslogLine = regexp.MustCompile(`^[A-Z][a-z]{2} [ \d]\d \d\d:\d\d:\d\d \S+ (.+?)\[\d+\] <[A-Za-z]+>: ?`)
+var syslogLine = lazyregexp.New(`^[A-Z][a-z]{2} [ \d]\d \d\d:\d\d:\d\d \S+ (.+?)\[\d+\] <[A-Za-z]+>: ?`)
 
 // parseSyslog reads a decoded syslog_relay line for LogFilter. Its tag is
 // the sender when the line names one, "wifid(WiFiPolicy)" is WiFiPolicy,

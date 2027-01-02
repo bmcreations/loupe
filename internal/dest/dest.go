@@ -19,10 +19,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/bmcreations/loupe/internal/lazyregexp"
 )
 
 // File is destinations.json.
@@ -94,15 +95,15 @@ const WebhookTimeout = 30 * time.Second
 // to show why it failed.
 const tailBytes = 2048
 
-var name = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,39}$`)
+var name = lazyregexp.New(`^[a-z0-9][a-z0-9-]{0,39}$`)
 
 // opener is what opens a terminal run; tests point it at a fake.
 var opener = "/usr/bin/open"
 
-var appName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9 .-]{0,39}$`)
+var appName = lazyregexp.New(`^[A-Za-z0-9][A-Za-z0-9 .-]{0,39}$`)
 
 // placeholder matches {word} in an argument.
-var placeholder = regexp.MustCompile(`\{([a-z]+)\}`)
+var placeholder = lazyregexp.New(`\{([a-z]+)\}`)
 
 // Vars are what an argument's placeholders become. The note is never one on
 // its own: an argument made from it could start with a dash and pass for an
@@ -243,7 +244,7 @@ func (f File) validateFeedback() error {
 
 // branchName bounds a feedback worktree base, which reaches t3 as an
 // argument: it must not pass for an option.
-var branchName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$`)
+var branchName = lazyregexp.New(`^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$`)
 
 func known(v string) bool {
 	for _, k := range Vars {

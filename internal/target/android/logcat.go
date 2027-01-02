@@ -7,11 +7,11 @@ import (
 	"fmt"
 	"io"
 	"math"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/bmcreations/loupe/internal/lazyregexp"
 	"github.com/bmcreations/loupe/internal/target/ios"
 
 	"github.com/bmcreations/loupe/internal/target"
@@ -21,7 +21,7 @@ import (
 // dot-separated segments, each starting with a letter. It is checked before
 // the name reaches pidof so a request cannot carry anything else to the
 // device's shell, on top of the quoting.
-var packageNameRE = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$`)
+var packageNameRE = lazyregexp.New(`^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$`)
 
 // ValidPackageName reports whether s is shaped like an Android package name.
 func ValidPackageName(s string) bool { return packageNameRE.MatchString(s) }

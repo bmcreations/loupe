@@ -12,11 +12,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/bmcreations/loupe/internal/lazyregexp"
 	"github.com/bmcreations/loupe/internal/target/android"
 )
 
@@ -73,7 +73,7 @@ type CreateAVDResponse struct {
 
 // validProfile is the CLI's own naming: the six profiles it lists are lower
 // case with underscores. Anything else never reaches exec.
-var validProfile = regexp.MustCompile(`^[a-z][a-z0-9_]{0,63}$`)
+var validProfile = lazyregexp.New(`^[a-z][a-z0-9_]{0,63}$`)
 
 // AVDCreatorConfig says where an AVDCreator finds the CLI and its AVDs.
 // FindCLI, SDK and CLIAVDHome run on every request, so a CLI or SDK installed

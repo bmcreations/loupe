@@ -37,7 +37,6 @@ import (
 	"fmt"
 	"net/http"
 	"os"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -46,6 +45,7 @@ import (
 	"time"
 
 	"github.com/bmcreations/loupe/internal/cloud"
+	"github.com/bmcreations/loupe/internal/lazyregexp"
 	"github.com/bmcreations/loupe/internal/target/android"
 )
 
@@ -67,27 +67,27 @@ const (
 )
 
 var (
-	validRegionRE = regexp.MustCompile(`^[a-z]{2}(?:-[a-z0-9]+)+-[0-9]+$`)
+	validRegionRE = lazyregexp.New(`^[a-z]{2}(?:-[a-z0-9]+)+-[0-9]+$`)
 	// AWS CLI profile names: forbid leading '-' to prevent flag injection and
 	// forbid whitespace or shell metacharacters.
-	validProfileRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.@:-]{0,63}$`)
+	validProfileRE = lazyregexp.New(`^[A-Za-z0-9][A-Za-z0-9_.@:-]{0,63}$`)
 	// AWS Device Farm project ARN (AWS also returns its internal service name
 	// "aatp" on some Device Farm responses):
 	// arn:aws:devicefarm:us-west-2:123456789012:project:<id>
-	validProjectARNRE = regexp.MustCompile(`^arn:aws(?:-[a-z0-9-]+)?:(?:devicefarm|aatp):[a-z]{2}(?:-[a-z0-9]+)+-[0-9]+:[0-9]{12}:project:[A-Za-z0-9_-]{1,128}$`)
+	validProjectARNRE = lazyregexp.New(`^arn:aws(?:-[a-z0-9-]+)?:(?:devicefarm|aatp):[a-z]{2}(?:-[a-z0-9]+)+-[0-9]+:[0-9]{12}:project:[A-Za-z0-9_-]{1,128}$`)
 	// AWS Device Farm device ARN (public devices have an empty account field "::"):
 	// arn:aws:devicefarm:us-west-2::device:<id> or ...:<12-digit-account>:device:<id>
-	validDeviceARNRE = regexp.MustCompile(`^arn:aws(?:-[a-z0-9-]+)?:(?:devicefarm|aatp):[a-z]{2}(?:-[a-z0-9]+)+-[0-9]+:(?:[0-9]{12})?:device:[A-Za-z0-9_-]{1,128}$`)
+	validDeviceARNRE = lazyregexp.New(`^arn:aws(?:-[a-z0-9-]+)?:(?:devicefarm|aatp):[a-z]{2}(?:-[a-z0-9]+)+-[0-9]+:(?:[0-9]{12})?:device:[A-Za-z0-9_-]{1,128}$`)
 	// AWS Device Farm remote access session ARN:
 	// arn:aws:devicefarm:us-west-2:123456789012:session:<project-id>/<session-id>/<index>
-	validSessionARNRE = regexp.MustCompile(`^arn:aws(?:-[a-z0-9-]+)?:(?:devicefarm|aatp):[a-z]{2}(?:-[a-z0-9]+)+-[0-9]+:[0-9]{12}:(?:session|remote-access-session):[A-Za-z0-9_-]{1,128}(?:/[A-Za-z0-9_-]{1,128}){0,2}$`)
+	validSessionARNRE = lazyregexp.New(`^arn:aws(?:-[a-z0-9-]+)?:(?:devicefarm|aatp):[a-z]{2}(?:-[a-z0-9]+)+-[0-9]+:[0-9]{12}:(?:session|remote-access-session):[A-Za-z0-9_-]{1,128}(?:/[A-Za-z0-9_-]{1,128}){0,2}$`)
 
 	// An adb serial reaches `adb -s`, so it starts alphanumeric. Device Farm
 	// serials look like 12345DFDEVICE, never host:port (the bridge is not a
 	// TCP-connected device), so ':' is not accepted.
-	validADBSerialRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
+	validADBSerialRE = lazyregexp.New(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
 	// `devicefarm-connect listening on port 5037 with connected device: <name>`
-	reListeningPort = regexp.MustCompile(`listening on port ([0-9]{1,5})\b`)
+	reListeningPort = lazyregexp.New(`listening on port ([0-9]{1,5})\b`)
 )
 
 // ValidRegion reports whether s is a valid AWS region name (e.g. "us-west-2").

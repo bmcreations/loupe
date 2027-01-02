@@ -7,10 +7,10 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
-	"regexp"
 	"strings"
 
 	"github.com/bmcreations/loupe/internal/fastpng"
+	"github.com/bmcreations/loupe/internal/lazyregexp"
 	"github.com/bmcreations/loupe/internal/target"
 )
 
@@ -168,7 +168,7 @@ func (t *Device) litDisplayID(ctx context.Context) (string, error) {
 // displayDeviceRe reads one physical panel from `dumpsys display`: its
 // uniqueId carries the SurfaceFlinger id screencap's -d takes, and its
 // state says whether it is the one lit.
-var displayDeviceRe = regexp.MustCompile(`DisplayDeviceInfo\{[^\n]*?uniqueId="local:(\d+)"[^\n]*?, state (\w+),`)
+var displayDeviceRe = lazyregexp.New(`DisplayDeviceInfo\{[^\n]*?uniqueId="local:(\d+)"[^\n]*?, state (\w+),`)
 
 // litPhysicalDisplay names the one internal panel that is on. Folded, the
 // Pixel Fold's outer panel reads ON and the inner OFF, and unfolded the

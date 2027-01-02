@@ -12,13 +12,13 @@ import (
 	"maps"
 	"net/http"
 	"net/url"
-	"regexp"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/bmcreations/loupe/internal/cloud"
 	"github.com/bmcreations/loupe/internal/httpapi"
+	"github.com/bmcreations/loupe/internal/lazyregexp"
 	"github.com/bmcreations/loupe/internal/target"
 )
 
@@ -30,7 +30,7 @@ incur charges. It checks the target, screenshot, UI and Home, then releases it.
 The default timeout is 5m. Cleanup can take up to 6m more, even after Ctrl-C.
 `
 
-var cloudProviderID = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`)
+var cloudProviderID = lazyregexp.New(`^[a-z0-9][a-z0-9_-]*$`)
 
 type cloudProbe struct {
 	client                            *adminClient
@@ -105,7 +105,7 @@ func (p *cloudProbe) addScopes(scopes ...string) {
 	}
 }
 
-var probePrivate = regexp.MustCompile(`(?i)(?:[a-z]+://|arn:|\?)\S+|\S+@\S+|[0-9]{12,}|\b\d{4}-\d{4}-\d{4}\b|` +
+var probePrivate = lazyregexp.New(`(?i)(?:[a-z]+://|arn:|\?)\S+|\S+@\S+|[0-9]{12,}|\b\d{4}-\d{4}-\d{4}\b|` +
 	`(?:AKIA|ASIA)[0-9A-Z]{16}|sk_[A-Za-z0-9_]+|[[:alnum:]_-]{32,}|/(?:Users|home)/[^/\s]+|C:\\Users\\[^\\\s]+|` +
 	`\x60+|\b(?:account[-_ ]?id|signature|key|sig|credential|session[-_]?id)\s*[:=]\s*\S+`)
 

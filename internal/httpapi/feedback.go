@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -18,6 +17,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/bmcreations/loupe/internal/config"
+	"github.com/bmcreations/loupe/internal/lazyregexp"
 )
 
 // Feedback is an agent telling whoever runs loupe that loupe itself got in
@@ -145,7 +145,7 @@ type feedbackStore struct {
 
 // feedbackTarget bounds Target, which a command may take as {target}: it
 // must not pass for an option.
-var feedbackTarget = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$`)
+var feedbackTarget = lazyregexp.New(`^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$`)
 
 func (s *Server) feedbackRoot() (string, error) {
 	if s.feedback.dir != "" {

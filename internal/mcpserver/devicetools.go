@@ -51,7 +51,7 @@ type mediaIn struct {
 // lifecycle, clipboard, settings, presets, the photo library and an AVD's
 // host cameras.
 func addDeviceTools(s *mcp.Server, c *Client) {
-	mcp.AddTool(s, &mcp.Tool{
+	addTool(s, c, &mcp.Tool{
 		Name:        "shutdown",
 		Description: "Stop a running AVD or iOS simulator. save (AVD) saves loupe-warm for later boots. Refused (409 recording) while recording. Claims target.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in shutdownIn) (*mcp.CallToolResult, any, error) {
@@ -64,7 +64,7 @@ func addDeviceTools(s *mcp.Server, c *Client) {
 		}))
 	})
 
-	mcp.AddTool(s, &mcp.Tool{
+	addTool(s, c, &mcp.Tool{
 		Name:        "clipboard",
 		Description: "Read or set device clipboard (and optionally paste). Android needs an open session (409 otherwise); iPhone is 501. No claim.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in clipboardIn) (*mcp.CallToolResult, any, error) {
@@ -78,7 +78,7 @@ func addDeviceTools(s *mcp.Server, c *Client) {
 		return jsonResult(c.postJSON(ctx, "/api/clipboard", q, httpapi.ClipboardRequest{Text: *in.Text, Paste: in.Paste}))
 	})
 
-	mcp.AddTool(s, &mcp.Tool{
+	addTool(s, c, &mcp.Tool{
 		Name:        "settings",
 		Description: "Read device settings (darkMode, fontScale, reduceMotion, posture, language, location, status bar) or write changes (reverts on 409). Writing claims target; reading does not.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in settingsIn) (*mcp.CallToolResult, any, error) {
@@ -96,7 +96,7 @@ func addDeviceTools(s *mcp.Server, c *Client) {
 		}))
 	})
 
-	mcp.AddTool(s, &mcp.Tool{
+	addTool(s, c, &mcp.Tool{
 		Name:        "prompt_policy",
 		Description: "Read who answers permission prompts or make one change. Loosening needs target+reason: claims, asks a person; reread for answer.",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in promptPolicyIn) (*mcp.CallToolResult, any, error) {
@@ -140,14 +140,14 @@ func addDeviceTools(s *mcp.Server, c *Client) {
 		return jsonResult(put())
 	})
 
-	mcp.AddTool(s, &mcp.Tool{
+	addTool(s, c, &mcp.Tool{
 		Name:        "presets",
 		Description: "List saved device setting presets for apply_preset. No claim.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, any, error) {
 		return jsonResult(c.getJSON(ctx, "/api/presets", nil))
 	})
 
-	mcp.AddTool(s, &mcp.Tool{
+	addTool(s, c, &mcp.Tool{
 		Name:        "add_media",
 		Description: "Add a local photo or video (max 1 GiB) to the device library (Android/simulator; iPhone 501). No claim. Use drop to paste into a simulator field.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in mediaIn) (*mcp.CallToolResult, any, error) {
@@ -171,7 +171,7 @@ func addDeviceTools(s *mcp.Server, c *Client) {
 		return jsonResult(b, err)
 	})
 
-	mcp.AddTool(s, &mcp.Tool{
+	addTool(s, c, &mcp.Tool{
 		Name:        "camera_sources",
 		Description: "AVD only: list Mac cameras usable as camera.hostCamera (501 elsewhere). No claim.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in Targeted) (*mcp.CallToolResult, any, error) {

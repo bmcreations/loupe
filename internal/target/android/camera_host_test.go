@@ -199,7 +199,7 @@ func TestSetHostCameraBlanksARunningImage(t *testing.T) {
 	if applies, err := newTestEmulator().SetHostCamera(context.Background(), "FaceTime HD Camera"); err != nil || applies != target.CameraOnBoot {
 		t.Fatalf("%v, %v; want boot", applies, err)
 	}
-	if b, _ := os.ReadFile(img); string(b) != string(cameraBlank) {
+	if b, _ := os.ReadFile(img); string(b) != string(cameraBlank()) {
 		t.Errorf("image is %d bytes; want the blank", len(b))
 	}
 	if got := emulatorCameraArgs("Pixel_9", "emulator"); !reflect.DeepEqual(got, []string{"-camera-back", "webcam1"}) {

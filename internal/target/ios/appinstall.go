@@ -13,10 +13,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"syscall"
 
+	"github.com/bmcreations/loupe/internal/lazyregexp"
 	"github.com/bmcreations/loupe/internal/target"
 )
 
@@ -574,7 +574,7 @@ func parseDevicectlInstall(b []byte) (*target.InstallError, bool) {
 
 // appleDoubleRe finds a ._ or __MACOSX path component in a device's
 // answer.
-var appleDoubleRe = regexp.MustCompile(`(^|[/\s"'])(\._[^/\s"']+|__MACOSX)([/\s"']|$)`)
+var appleDoubleRe = lazyregexp.New(`(^|[/\s"'])(\._[^/\s"']+|__MACOSX)([/\s"']|$)`)
 
 // appleDoubleHint adds the cause to a refusal that names one of macOS's ._
 // files. UnpackApp skips them, so this is for one that gets past it: the

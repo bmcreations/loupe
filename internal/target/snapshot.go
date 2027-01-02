@@ -4,9 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"regexp"
 	"strings"
 	"time"
+
+	"github.com/bmcreations/loupe/internal/lazyregexp"
 )
 
 // StateSaver saves a running virtual device's state so its next boot resumes
@@ -72,7 +73,7 @@ type Snapshotter interface {
 	NeedsStreamReset(ctx context.Context, name string) bool
 }
 
-var snapshotNamePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
+var snapshotNamePattern = lazyregexp.New(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
 
 // reservedSnapshots are internal emulator snapshot names that user snapshot
 // operations never list, overwrite, load or delete.

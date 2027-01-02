@@ -7,11 +7,12 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/bmcreations/loupe/internal/lazyregexp"
 )
 
 var (
@@ -21,7 +22,7 @@ var (
 	ErrClosed     = errors.New("record: store is shutting down")
 )
 
-var idPattern = regexp.MustCompile(`^[0-9a-f]{12}$`)
+var idPattern = lazyregexp.New(`^[0-9a-f]{12}$`)
 
 // Store keeps recordings in one directory: <id>.mp4 beside <id>.json, the
 // json written only once the file is closed. Finished recordings are read

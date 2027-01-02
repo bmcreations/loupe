@@ -58,7 +58,7 @@ func addEditTool(s *mcp.Server, c *Client) {
 	if c.editRoot == "" {
 		return
 	}
-	mcp.AddTool(s, &mcp.Tool{
+	addTool(s, c, &mcp.Tool{
 		Name:        "edit_source",
 		Description: "Edit project source files in one all-or-none call without reading first. Replaces exact old with new (use line or all if old repeats). Returns edited regions with line numbers, or actual lines on a miss.",
 		// Keep it out of Claude Code's tool search: a search first is the

@@ -24,7 +24,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -33,6 +32,7 @@ import (
 	"unicode"
 
 	"github.com/bmcreations/loupe/internal/cloud"
+	"github.com/bmcreations/loupe/internal/lazyregexp"
 )
 
 const (
@@ -659,7 +659,7 @@ func validateStart(req cloud.StartRequest) (startSpec, error) {
 	return startSpec{sel: sel, scope: strings.TrimSpace(req.Scope)}, nil
 }
 
-var reVersion = regexp.MustCompile(`\b(\d+)\.(\d+)\.(\d+)\b`)
+var reVersion = lazyregexp.New(`\b(\d+)\.(\d+)\.(\d+)\b`)
 
 // versionAtLeast reports whether v ("1.29.0", possibly with surrounding text)
 // is at least min.

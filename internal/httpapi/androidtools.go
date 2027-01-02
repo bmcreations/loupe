@@ -9,12 +9,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/bmcreations/loupe/internal/lazyregexp"
 	"github.com/bmcreations/loupe/internal/target/android/apksim"
 )
 
@@ -410,7 +410,7 @@ func (t *AndroidTools) APKSimPackDir() string {
 	return apksim.PackDir(t.packsDir(), t.probeVersion(cli, parseCLIVersion, "--version"))
 }
 
-var apksimCommandRE = regexp.MustCompile(`^ {1,4}apksim(\s|$)`)
+var apksimCommandRE = lazyregexp.New(`^ {1,4}apksim(\s|$)`)
 
 // parseAPKSimHelp reads `android --help`. answered is true when the output is
 // a help listing, which has a "Commands:" heading, so a timeout, a crash or a
@@ -440,8 +440,8 @@ func runCLIEnv(ctx context.Context, cli string, env []string, args ...string) ([
 }
 
 var (
-	cliVersionRE = regexp.MustCompile(`^[0-9]+(\.[0-9]+)+\S*$`)
-	adbBuildRE   = regexp.MustCompile(`^Version ([0-9]+(?:\.[0-9]+)+)(?:-\S+)?$`)
+	cliVersionRE = lazyregexp.New(`^[0-9]+(\.[0-9]+)+\S*$`)
+	adbBuildRE   = lazyregexp.New(`^Version ([0-9]+(?:\.[0-9]+)+)(?:-\S+)?$`)
 )
 
 // parseCLIVersion reads `android --version`, which prints the version alone

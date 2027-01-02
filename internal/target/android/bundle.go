@@ -9,10 +9,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strings"
 
+	"github.com/bmcreations/loupe/internal/lazyregexp"
 	"github.com/bmcreations/loupe/internal/target"
 )
 
@@ -47,15 +47,15 @@ const BundletoolCode = "BUNDLETOOL_FAILED"
 // its own or the JDK's, such as "[BT:1.17.2] Error: The archive doesn't seem
 // to be an App Bundle". The stack trace follows it, and JVM warnings come
 // before it.
-var btErrorRE = regexp.MustCompile(`(?m)^\[BT:[^\]]*\] Error: (.+)$`)
+var btErrorRE = lazyregexp.New(`(?m)^\[BT:[^\]]*\] Error: (.+)$`)
 
 // btExceptionRE is a stack trace line naming an exception: the trace's first
 // line and each "Caused by:". Frames start with a tab and never match.
-var btExceptionRE = regexp.MustCompile(`(?m)^(?:Caused by: )?((?:[A-Za-z_$][\w$]*\.)+[A-Za-z_$][\w$]*)(?::|$)`)
+var btExceptionRE = lazyregexp.New(`(?m)^(?:Caused by: )?((?:[A-Za-z_$][\w$]*\.)+[A-Za-z_$][\w$]*)(?::|$)`)
 
 // btUnsignedRE is the warning build-apks prints, before it exits 0, when it
 // found no keystore to sign the APKs with.
-var btUnsignedRE = regexp.MustCompile(`(?m)^WARNING: The APKs won't be signed`)
+var btUnsignedRE = lazyregexp.New(`(?m)^WARNING: The APKs won't be signed`)
 
 // BundleAPKs turns the App Bundle at aab into the APKs this device takes,
 // the way Play would: bundletool reads the device's ABIs, density, locales

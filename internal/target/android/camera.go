@@ -11,10 +11,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/bmcreations/loupe/internal/lazyregexp"
 	"github.com/bmcreations/loupe/internal/target"
 
 	"github.com/bmcreations/loupe/internal/camfeed"
@@ -22,13 +23,14 @@ import (
 
 // cameraBlank is what an emulator booted with the flag sees once its image
 // is cleared: a missing file is the emulator's magenta error frame, so the
-// flag's file has to stay until the next boot drops the flag.
-var cameraBlank = func() []byte {
+// flag's file has to stay until the next boot drops the flag. Encoded on first
+// use, so a CLI command that links this package does not pay for it.
+var cameraBlank = sync.OnceValue(func() []byte {
 	img := image.NewGray(image.Rect(0, 0, 640, 480)) // zero is black
 	var b bytes.Buffer
 	_ = png.Encode(&b, img)
 	return b.Bytes()
-}()
+})
 
 // hostCameraFile is the staged Mac camera's path for an AVD: a file holding
 // the camera's name. Only one of it and the staged image exists.
@@ -70,7 +72,7 @@ var hostCameraLister = func(ctx context.Context, emulatorPath string) ([]target.
 //	Camera 'Insta360 Link 2' can be specified by label as 'webcam0' or by id as '0x1000...' and will use pixel format 'NV12'
 //
 // The name is greedy, so a name with a quote in it still ends at the label.
-var webcamLine = regexp.MustCompile(`^\s*Camera '(.+)' can be specified by label as '([^']+)'`)
+var webcamLine = lazyregexp.New(`^\s*Camera '(.+)' can be specified by label as '([^']+)'`)
 
 // parseWebcamList reads the cameras out of -webcam-list's output. Lines of
 // any other shape, the header included, are skipped.
@@ -127,7 +129,7 @@ func emulatorCameraArgs(avd, emulatorPath string) []string {
 	if err != nil {
 		return nil
 	}
-	if bytes.Equal(b, cameraBlank) {
+	if bytes.Equal(b, cameraBlank()) {
 		os.Remove(path)
 		return nil
 	}
@@ -204,7 +206,7 @@ func (e *Emulator) ClearCamera(ctx context.Context) (target.CameraApplies, error
 		return "", err
 	}
 	if args := runningAVDArgs(ctx, e.cfg.AVD); args != nil && bootedWithCamera(args, path) {
-		if err := target.WriteCameraFile(path, cameraBlank); err != nil {
+		if err := target.WriteCameraFile(path, cameraBlank()); err != nil {
 			return "", err
 		}
 		return target.CameraOnOpen, nil
@@ -262,7 +264,7 @@ func (e *Emulator) SetHostCamera(ctx context.Context, name string) (target.Camer
 	// An image the running emulator reads stays, blanked, so it does not
 	// turn magenta; emulatorCameraArgs drops it at the next boot.
 	if args != nil && bootedWithCamera(args, img) {
-		if err := target.WriteCameraFile(img, cameraBlank); err != nil {
+		if err := target.WriteCameraFile(img, cameraBlank()); err != nil {
 			return "", err
 		}
 	} else if err := os.Remove(img); err != nil && !errors.Is(err, os.ErrNotExist) {

@@ -11,7 +11,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -20,6 +19,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/bmcreations/loupe/internal/lazyregexp"
 	"github.com/bmcreations/loupe/internal/target"
 	"github.com/bmcreations/loupe/internal/target/android"
 )
@@ -99,7 +99,7 @@ func apksimAdbdAnswers(port int) bool {
 // CLI's pack download.
 const StageDownloadingPack = "downloadingPack"
 
-var apksimListeningRE = regexp.MustCompile(`DROIDSIM-ADBD listening port=(\d+) serial=(\S+)`)
+var apksimListeningRE = lazyregexp.New(`DROIDSIM-ADBD listening port=(\d+) serial=(\S+)`)
 
 // RuntimeConfig is what the runtime needs from the rest of loupe.
 type RuntimeConfig struct {

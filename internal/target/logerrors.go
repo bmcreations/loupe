@@ -1,12 +1,13 @@
 package target
 
 import (
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/bmcreations/loupe/internal/lazyregexp"
 )
 
 // A JavaScript error in a React Native dev build and an uncaught Dart error
@@ -28,7 +29,7 @@ const (
 
 // LogErrorIDRE is a log error's id: its kind and the unix microseconds of
 // its first line, "jsError-1795524584382140".
-var LogErrorIDRE = regexp.MustCompile(`^(jsError|dartError)-\d{13,17}$`)
+var LogErrorIDRE = lazyregexp.New(`^(jsError|dartError)-\d{13,17}$`)
 
 // LogErrorTime is the time a log error's id names.
 func LogErrorTime(id string) (time.Time, bool) {
@@ -92,7 +93,7 @@ func (e LogError) Report() CrashReport {
 // prints it: "[" Error.prototype.toString "]". The name must be an error's,
 // ending in Error or Exception, or invariant's "Invariant Violation", so an
 // app's own bracketed text and an array or object dump do not match.
-var jsErrorRE = regexp.MustCompile(`(?s)^\[((?:[A-Za-z_$][\w$]*)?(?:Error|Exception)|Invariant Violation)(?:: (.*))?\]$`)
+var jsErrorRE = lazyregexp.New(`(?s)^\[((?:[A-Za-z_$][\w$]*)?(?:Error|Exception)|Invariant Violation)(?:: (.*))?\]$`)
 
 // jsErrorPropsRE is an Error with properties of its own, which the console
 // prints in braces after it: "{ [Error: message] code: 'E_X' }", or with each
@@ -102,17 +103,17 @@ var jsErrorRE = regexp.MustCompile(`(?s)^\[((?:[A-Za-z_$][\w$]*)?(?:Error|Except
 // an app's own error names need no Error suffix here. The match stops at the
 // first property's key, since the log can cut a long message off before the
 // closing brace. A key is an identifier or a quoted string.
-var jsErrorPropsRE = regexp.MustCompile(`(?s)^\{ \[([^\]\n:]+?)(?:: (.*?))?\](?: |\n  )(?:[A-Za-z_]\w*|'(?:[^'\\\n]|\\.)*'): `)
+var jsErrorPropsRE = lazyregexp.New(`(?s)^\{ \[([^\]\n:]+?)(?:: (.*?))?\](?: |\n  )(?:[A-Za-z_]\w*|'(?:[^'\\\n]|\\.)*'): `)
 
 // dartUnhandledRE is the engine's line for an exception nothing caught,
 // "[ERROR:flutter/runtime/dart_vm_initializer.cc(40)] Unhandled Exception:
 // Bad state: ...". The file is left open: older engines logged it from
 // lib/ui/ui_dart_state.cc.
-var dartUnhandledRE = regexp.MustCompile(`^\[ERROR:flutter/[^\]]+\] (Unhandled Exception: .*)$`)
+var dartUnhandledRE = lazyregexp.New(`^\[ERROR:flutter/[^\]]+\] (Unhandled Exception: .*)$`)
 
 // dartCaughtRE is the header of an error the framework caught, "══╡
 // EXCEPTION CAUGHT BY WIDGETS LIBRARY ╞═══".
-var dartCaughtRE = regexp.MustCompile(`^══╡ (EXCEPTION CAUGHT BY .+?) ╞═`)
+var dartCaughtRE = lazyregexp.New(`^══╡ (EXCEPTION CAUGHT BY .+?) ╞═`)
 
 const dartAnotherPrefix = "Another exception was thrown: "
 

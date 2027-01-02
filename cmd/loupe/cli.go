@@ -157,7 +157,8 @@ func runWithStarters(cmd cliCommand, argv []string, starters []autostart.Starter
 	defer stop()
 
 	g := defaultCLIGlobals()
-	tool, cs, closeFn, err := cliSession(ctx, cmd, &g, argv, starters)
+	var images [][]byte
+	tool, cs, closeFn, err := cliSession(ctx, cmd, &g, argv, starters, func(b []byte) { images = append(images, b) })
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "loupe %s: %v\n", cmd.name, err)
 		return 2
@@ -183,6 +184,7 @@ func runWithStarters(cmd cliCommand, argv []string, starters []autostart.Starter
 		fmt.Fprintf(os.Stderr, "loupe %s: %v\n", cmd.name, err)
 		return 1
 	}
+	restoreImages(res, images)
 	if (cmd.tool == "targets" || cmd.tool == "view") && !res.IsError {
 		var result struct {
 			Targets json.RawMessage `json:"targets"`
@@ -231,6 +233,15 @@ func runWithStarters(cmd cliCommand, argv []string, starters []autostart.Starter
 	return code
 }
 
+// restoreImages puts the bytes the image sink took back into res, in order.
+func restoreImages(res *mcp.CallToolResult, images [][]byte) {
+	for _, c := range res.Content {
+		if img, ok := c.(*mcp.ImageContent); ok && len(images) > 0 {
+			img.Data, images = images[0], images[1:]
+		}
+	}
+}
+
 // extensionCallFailed reports whether call_extension's answer has a status
 // of 400 or more: the extension's own error, or loupe's 401 for a bad token,
 // 404 for a name not registered or 502 for an extension not answering. The
@@ -250,13 +261,16 @@ func extensionCallFailed(res *mcp.CallToolResult) bool {
 
 // cliSession connects an in-process MCP client to the tools. The globals
 // are read first, since the client needs -server and -token before it can
-// list the tools whose schemas parse the rest.
-func cliSession(ctx context.Context, cmd cliCommand, g *cliGlobals, argv []string, starters []autostart.Starter) (*mcp.Tool, *mcp.ClientSession, func(), error) {
+// list the tool whose schema parses the rest. Only cmd's tool is registered.
+// Its images go to sink, and its requests reuse the connection that checked
+// the server: both keep a command close to the cost of its HTTP request.
+func cliSession(ctx context.Context, cmd cliCommand, g *cliGlobals, argv []string, starters []autostart.Starter, sink func([]byte)) (*mcp.Tool, *mcp.ClientSession, func(), error) {
 	preparseGlobals(argv, g)
 	addr, tok := g.server, ""
+	tr := autostart.NewTransport()
 	if !g.help {
 		var err error
-		addr, tok, err = clientEndpoint(ctx, addr, g.token, starters)
+		addr, tok, err = clientEndpoint(ctx, addr, g.token, starters, tr)
 		if err != nil {
 			return nil, nil, nil, err
 		}
@@ -265,6 +279,9 @@ func cliSession(ctx context.Context, cmd cliCommand, g *cliGlobals, argv []strin
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	c.UseLoopbackTransport(tr)
+	c.SetOnlyTool(cmd.tool)
+	c.SetImageSink(sink)
 	c.SetSession(g.session)
 	// A shell command can wait as long as the server lets it.
 	c.SetClaimWaitMax(time.Hour)

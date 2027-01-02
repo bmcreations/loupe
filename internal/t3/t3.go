@@ -16,9 +16,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"time"
+
+	"github.com/bmcreations/loupe/internal/lazyregexp"
 )
 
 // Thread is one T3 thread as `t3 thread list --json` reports it.
@@ -35,7 +36,7 @@ type Thread struct {
 // threadID is the shape of the ids T3 hands out: a UUID, bare or under
 // up to two word prefixes, as in mcp:<uuid> for a thread an MCP tool made
 // and import:claudeAgent:<uuid> for an imported session.
-var threadID = regexp.MustCompile(`^([A-Za-z][A-Za-z0-9]*:){0,2}[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+var threadID = lazyregexp.New(`^([A-Za-z][A-Za-z0-9]*:){0,2}[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 
 // ValidThread reports whether id looks like a T3 thread id.
 func ValidThread(id string) bool { return threadID.MatchString(id) }

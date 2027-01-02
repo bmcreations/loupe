@@ -8,10 +8,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
 
+	"github.com/bmcreations/loupe/internal/lazyregexp"
 	"github.com/bmcreations/loupe/internal/target"
 )
 
@@ -26,7 +26,7 @@ var (
 
 // activityNameRE is a Java class name, qualified or relative to the
 // package with a leading dot. $ is allowed for a nested class.
-var activityNameRE = regexp.MustCompile(`^\.?[A-Za-z_][A-Za-z0-9_$]*(\.[A-Za-z_][A-Za-z0-9_$]*)*$`)
+var activityNameRE = lazyregexp.New(`^\.?[A-Za-z_][A-Za-z0-9_$]*(\.[A-Za-z_][A-Za-z0-9_$]*)*$`)
 
 // ValidActivityName reports whether s is shaped like an activity class name.
 func ValidActivityName(s string) bool { return activityNameRE.MatchString(s) }
@@ -367,7 +367,7 @@ func APKPackage(ctx context.Context, aapt2, apk string) (string, error) {
 }
 
 // badgingRE reads the first line of `aapt2 dump badging`.
-var badgingRE = regexp.MustCompile(`(?m)^package: name='([^']*)' versionCode='(\d*)' versionName='([^']*)'`)
+var badgingRE = lazyregexp.New(`(?m)^package: name='([^']*)' versionCode='(\d*)' versionName='([^']*)'`)
 
 // APKVersion reads the package name and versions an APK declares, with `aapt2
 // dump badging`. aapt2 can exit non-zero after printing the package line, so
