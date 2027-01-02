@@ -41,7 +41,7 @@ func bareScreen(ui *target.UI) bool {
 
 func (s *Simulator) fillScreen(ctx context.Context, ui *target.UI) {
 	if s.canHit(ctx) {
-		_ = fillScreenByHit(ui, func(x, y int) (*target.Node, error) { return s.hitAt(ctx, x, y, ui.Scale) })
+		_ = fillScreenByHit(ui, func(x, y int) (*target.Node, error) { return s.hitAt(ctx, x, y, ui) })
 	}
 }
 

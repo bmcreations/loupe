@@ -47,9 +47,9 @@ func (s *Simulator) canHit(ctx context.Context) bool {
 }
 
 // hitAt is the element at x, y in device pixels, or nil when the point hits
-// nothing. scale is pixels per point, from the tree the point came from.
-func (s *Simulator) hitAt(ctx context.Context, x, y int, scale float64) (*target.Node, error) {
-	out, err := s.input().do(ctx, 0, "hit %g %g", float64(x)/scale, float64(y)/scale)
+// nothing. A hit takes framebuffer coordinates but returns an app frame.
+func (s *Simulator) hitAt(ctx context.Context, x, y int, ui *target.UI) (*target.Node, error) {
+	out, err := s.input().do(ctx, 0, "hit %g %g", float64(x)/ui.Scale, float64(y)/ui.Scale)
 	if err != nil {
 		return nil, fmt.Errorf("hit test: %w", err)
 	}
@@ -60,7 +60,9 @@ func (s *Simulator) hitAt(ctx context.Context, x, y int, scale float64) (*target
 	if a.Role == "" {
 		return nil, nil
 	}
-	return axToNode(&a, scale), nil
+	n := axToNode(&a, ui.Scale)
+	turnAXFrame(n, ui.Width, ui.Height, ui.Rotation)
+	return n, nil
 }
 
 // findPasteByHit hit-tests pasteProbes for the edit menu's Paste. It is nil
@@ -70,7 +72,7 @@ func (s *Simulator) findPasteByHit(ctx context.Context, ui *target.UI, x, y int)
 		return nil
 	}
 	for _, p := range pasteProbes(ui, x, y) {
-		n, err := s.hitAt(ctx, p[0], p[1], ui.Scale)
+		n, err := s.hitAt(ctx, p[0], p[1], ui)
 		if err != nil {
 			return nil
 		}
