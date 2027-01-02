@@ -14,9 +14,17 @@ import (
 // fakeGlosControl answers each line with the reply for its first word and
 // records every line it saw.
 type fakeGlosControl struct {
-	ln    net.Listener
-	mu    sync.Mutex
-	lines []string
+	ln      net.Listener
+	mu      sync.Mutex
+	lines   []string
+	replies map[string]string
+}
+
+// set changes the reply for a command word while the server runs.
+func (f *fakeGlosControl) set(word, reply string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.replies[word] = reply
 }
 
 func newFakeGlosControl(t *testing.T, replies map[string]string) *fakeGlosControl {
@@ -25,7 +33,7 @@ func newFakeGlosControl(t *testing.T, replies map[string]string) *fakeGlosContro
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := &fakeGlosControl{ln: ln}
+	f := &fakeGlosControl{ln: ln, replies: replies}
 	t.Cleanup(func() { ln.Close() })
 	go func() {
 		for {
@@ -44,8 +52,8 @@ func newFakeGlosControl(t *testing.T, replies map[string]string) *fakeGlosContro
 					l = strings.TrimSpace(l)
 					f.mu.Lock()
 					f.lines = append(f.lines, l)
+					r, ok := f.replies[strings.Fields(l)[0]]
 					f.mu.Unlock()
-					r, ok := replies[strings.Fields(l)[0]]
 					if !ok {
 						r = "ok"
 					}
@@ -107,6 +115,9 @@ var (
 	_ target.Booter        = (*GlosTarget)(nil)
 	_ target.BootReporter  = (*GlosTarget)(nil)
 	_ target.Describer     = (*GlosTarget)(nil)
+	_ target.AppInfo       = (*GlosTarget)(nil)
+	_ target.AppLister     = (*GlosTarget)(nil)
+	_ target.AppPIDFinder  = (*GlosTarget)(nil)
 	_ target.Stream        = (*glosStream)(nil)
 	_ target.TextTyper     = (*glosStream)(nil)
 )

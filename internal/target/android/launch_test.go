@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -217,6 +218,72 @@ func TestAAPT2BinaryPicksTheNewestBuildTools(t *testing.T) {
 func TestAPKPackageWithoutAAPT2(t *testing.T) {
 	if _, err := APKPackage(context.Background(), "", "x.apk"); err == nil {
 		t.Error("no aapt2 read a package")
+	}
+}
+
+// fakeAAPT2 is an aapt2 that prints out on stdout and errOut on stderr, then
+// exits with code.
+func fakeAAPT2(t *testing.T, out, errOut string, code int) string {
+	t.Helper()
+	dir := t.TempDir()
+	write := func(name, body string) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	o, e := write("out", out), write("err", errOut)
+	script := "#!/bin/sh\ncat " + o + "\ncat " + e + " >&2\nexit " + strconv.Itoa(code) + "\n"
+	p := write("aapt2", script)
+	if err := os.Chmod(p, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func TestAPKVersion(t *testing.T) {
+	const line = "package: name='com.example.app' versionCode='7' versionName='1.2'"
+	for _, tc := range []struct {
+		name, out, errOut string
+		code              int
+		want              target.InstalledApp
+	}{
+		{"plain", line + "\nsdkVersion:'24'\n", "", 0, target.InstalledApp{Package: "com.example.app", VersionCode: 7, VersionName: "1.2"}},
+		// aapt2 can print the package line and then fail on a later one.
+		{"non-zero exit after the line", line + "\n", "warning: bad resource\n", 1, target.InstalledApp{Package: "com.example.app", VersionCode: 7, VersionName: "1.2"}},
+		{"empty versionCode", "package: name='com.example.app' versionCode='' versionName='1.2'\n", "", 0, target.InstalledApp{Package: "com.example.app", VersionName: "1.2"}},
+		{"trailing attributes", "package: name='com.example.app' versionCode='7' versionName='1.2' platformBuildVersionName='14' platformBuildVersionCode='34' compileSdkVersion='34' compileSdkVersionCodename='14'\nsdkVersion:'24'\n", "", 0, target.InstalledApp{Package: "com.example.app", VersionCode: 7, VersionName: "1.2"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := APKVersion(context.Background(), fakeAAPT2(t, tc.out, tc.errOut, tc.code), "x.apk")
+			if err != nil || got != tc.want {
+				t.Fatalf("APKVersion = %+v, %v; want %+v", got, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestAPKVersionWithoutAAPT2(t *testing.T) {
+	if _, err := APKVersion(context.Background(), "", "x.apk"); err == nil {
+		t.Error("no aapt2 read a version")
+	}
+}
+
+// What aapt2 says on stderr is in the error, and is never taken for output: a
+// package line there is not the APK's.
+func TestAPKVersionErrorCarriesStderr(t *testing.T) {
+	const line = "package: name='com.example.app' versionCode='7' versionName='1.2'"
+	_, err := APKVersion(context.Background(), fakeAAPT2(t, "", "ERROR: x.apk: failed opening zip\n"+line+"\n", 1), "x.apk")
+	if err == nil {
+		t.Fatal("a package line on stderr was read as output")
+	}
+	if !strings.Contains(err.Error(), "package: name=") {
+		t.Fatalf("err = %v, want aapt2's stderr in it", err)
+	}
+	_, err = APKVersion(context.Background(), fakeAAPT2(t, "", "ERROR: x.apk: failed opening zip\n", 1), "x.apk")
+	if err == nil || !strings.Contains(err.Error(), "failed opening zip") {
+		t.Fatalf("err = %v, want aapt2's stderr in it", err)
 	}
 }
 

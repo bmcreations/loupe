@@ -136,7 +136,7 @@ func (s *Server) syncGlos() bool {
 		if _, have := h.targets[id]; have {
 			continue
 		}
-		t := apksim.NewGlosTarget(name, filepath.Join(h.Dir, e.Name()), bin)
+		t := apksim.NewGlosTarget(name, filepath.Join(h.Dir, e.Name()), bin, s.aapt2)
 		h.targets[id] = t
 		if s.mgr.RegisterScanned(t, now) {
 			added = true
