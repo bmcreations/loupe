@@ -34,6 +34,9 @@ struct URLScreen: View {
 
 enum Probes {
     static let service = "dev.bmcreations.loupe.headlessfixture.probe"
+    // The one keychain item a probe may name, the fixture's own. A query without
+    // both the service and the account could reach the user's items.
+    static let item: [CFString: Any] = [kSecClass: kSecClassGenericPassword, kSecAttrService: service, kSecAttrAccount: "probe"]
     static let home = String(cString: ProbeRealHome())
     // A folder in the Mac's own /tmp, made by the gate.
     static let tmp = ProcessInfo.processInfo.environment["FIXTURE_TMP"] ?? "/nonexistent"
@@ -46,10 +49,9 @@ enum Probes {
         ("dns", dns),
         ("dnssocket", { errnoText(ProbeUnixSocket("/var/run/mDNSResponder")) }),
         ("background", background),
-        ("keychainAdd", { keychain(SecItemAdd([kSecClass: kSecClassGenericPassword, kSecAttrService: service, kSecAttrAccount: "probe",
-                                               kSecValueData: Data("x".utf8)] as CFDictionary, nil)) }),
-        ("keychainRead", { keychain(SecItemCopyMatching([kSecClass: kSecClassGenericPassword, kSecAttrService: service] as CFDictionary, nil)) }),
-        ("keychainAny", { keychain(SecItemCopyMatching([kSecClass: kSecClassGenericPassword, kSecReturnAttributes: true] as CFDictionary, nil)) }),
+        ("keychainAdd", { keychain(SecItemAdd(item.merging([kSecValueData: Data("x".utf8)]) { $1 } as CFDictionary, nil)) }),
+        ("keychainRead", { keychain(SecItemCopyMatching(item as CFDictionary, nil)) }),
+        ("keychainDelete", { keychain(SecItemDelete(item as CFDictionary)) }), // the item too, if it was ever made
         ("readHome", { errnoText(ProbeList(home)) }),
         ("readFile", { attempt { try Data(contentsOf: URL(fileURLWithPath: home + "/.zshrc")).count } }),
         ("readPreferences", { errnoText(ProbeList(home + "/Library/Preferences")) }),

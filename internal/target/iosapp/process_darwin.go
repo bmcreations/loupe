@@ -2,7 +2,9 @@ package iosapp
 
 import (
 	"bytes"
+	"io/fs"
 	"os"
+	"syscall"
 
 	"golang.org/x/sys/unix"
 )
@@ -40,4 +42,19 @@ func describe(info *unix.KinfoProc) (process, bool) {
 	program, _, _ := bytes.Cut(args[4:], []byte{0})
 	p.program = string(program)
 	return p, p.program != ""
+}
+
+// systemLink reports whether only the system can have put link in folder, and
+// only it can replace it.
+func systemLink(folder *os.Root, link fs.FileInfo) bool {
+	in, err := folder.Stat(".")
+	if err != nil || in.Mode()&0o022 != 0 {
+		return false
+	}
+	for _, info := range []fs.FileInfo{in, link} {
+		if owner, ok := info.Sys().(*syscall.Stat_t); !ok || owner.Uid != 0 {
+			return false
+		}
+	}
+	return true
 }

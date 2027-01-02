@@ -72,38 +72,67 @@ func folderPath(path string) (string, error) {
 	return "", fmt.Errorf("%q is not the full path of a folder.", path)
 }
 
+// walkFolder opens the folder at path, or the last one on the way there when it
+// does not exist yet, and returns that one's real path and the names still to
+// make. It writes nothing. It goes part by part from the Mac's root, where no
+// part can lead elsewhere, and refuses a link or a file in place of a folder. It
+// follows only links of the system, such as /var and /tmp.
+func walkFolder(path string) (at *os.Root, real string, missing []string, err error) {
+	if path, err = folderPath(path); err != nil {
+		return nil, "", nil, err
+	}
+	real = "/"
+	if at, err = os.OpenRoot(real); err != nil {
+		return nil, "", nil, err
+	}
+	for rest := strings.Split(path[1:], "/"); len(rest) > 0; rest = rest[1:] {
+		name := rest[0]
+		info, err := at.Lstat(name)
+		if errors.Is(err, fs.ErrNotExist) {
+			return at, real, rest, nil
+		}
+		real = filepath.Join(real, name)
+		if err == nil && info.Mode()&fs.ModeSymlink != 0 && systemLink(at, info) {
+			at.Close()
+			to, err := filepath.EvalSymlinks(real)
+			if err != nil {
+				return nil, "", nil, err
+			}
+			return walkFolder(filepath.Join(append([]string{to}, rest[1:]...)...))
+		}
+		next, err := existingFolder(at, name)
+		at.Close()
+		if err != nil {
+			return nil, "", nil, err
+		}
+		at = next
+	}
+	return at, real, nil, nil
+}
+
 // openFolder opens the folder at path, which it makes when needed, and returns
-// its real path too.
+// its real path too. Each part is made in the open folder above it.
 func openFolder(path string) (*os.Root, string, error) {
-	path, err := folderPath(path)
+	root, real, missing, err := walkFolder(path)
 	if err != nil {
 		return nil, "", err
 	}
-	parent, name := filepath.Split(path)
-	if err := os.MkdirAll(parent, 0o700); err != nil {
-		return nil, "", err
-	}
-	if parent, err = filepath.EvalSymlinks(parent); err != nil {
-		return nil, "", err
-	}
-	above, err := os.OpenRoot(parent)
-	if err != nil {
-		return nil, "", err
-	}
-	defer above.Close()
-	root, err := subfolder(above, name)
-	if err != nil {
-		return nil, "", err
+	for _, name := range missing {
+		next, err := subfolder(root, name)
+		root.Close()
+		if err != nil {
+			return nil, "", err
+		}
+		root, real = next, filepath.Join(real, name)
 	}
 	// Others use the path, so it must still lead to the folder that is open.
-	path = filepath.Join(parent, name)
-	there, err := os.Lstat(path)
+	there, err := os.Lstat(real)
 	opened, openErr := root.Stat(".")
 	if err != nil || openErr != nil || !os.SameFile(there, opened) {
 		root.Close()
-		return nil, "", fmt.Errorf("%s was replaced while Loupe opened it.", path)
+		return nil, "", fmt.Errorf("%s was replaced while Loupe opened it.", real)
 	}
-	return root, path, nil
+	return root, real, nil
 }
 
 // subfolder opens the folder called name in root, and makes it when needed. It

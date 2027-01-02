@@ -90,9 +90,10 @@ func (s *store) replaceCopy(stage, final string) error {
 	return os.Rename(stage, final)
 }
 
-// resolve checks that p can be launched, without writing anything, and returns
-// it with real paths: the sandbox matches those, not links to them.
-func (p Prepared) resolve() (Prepared, error) {
+// resolve checks that p is as Prepare left it and can be launched, without
+// writing anything, and returns it with real paths: the sandbox matches those,
+// not links to them.
+func (p Prepared) resolve(ctx context.Context) (Prepared, error) {
 	for _, path := range []*string{&p.App, &p.Executable} {
 		if !filepath.IsAbs(*path) {
 			return p, fmt.Errorf("%q is not the full path of an app or its program.", *path)
@@ -104,7 +105,8 @@ func (p Prepared) resolve() (Prepared, error) {
 		*path = real
 	}
 	// What Prepare asks of a build too.
-	if info, err := os.Lstat(filepath.Join(p.App, "Info.plist")); err != nil || !info.Mode().IsRegular() {
+	plist := filepath.Join(p.App, "Info.plist")
+	if info, err := os.Lstat(plist); err != nil || !info.Mode().IsRegular() {
 		return p, fmt.Errorf("%s is not an app.", p.App)
 	}
 	if info, err := os.Lstat(p.Executable); err != nil || !info.Mode().IsRegular() || info.Mode()&0o111 == 0 {
@@ -113,7 +115,38 @@ func (p Prepared) resolve() (Prepared, error) {
 	if !holds(p.App, p.Executable) {
 		return p, fmt.Errorf("The program %s is not in the app.", p.Executable)
 	}
+	info, _, err := inspect(p.Executable) // empty for a file that is not Mach-O
+	switch {
+	case err != nil:
+		return p, err
+	case info.kind != macho.TypeExec || info.cpu != macho.CpuArm64 || info.platform != platformCatalyst:
+		return p, fmt.Errorf("%s is not a program made for this Mac. Add the app again.", p.Executable)
+	case info.encrypted:
+		return p, errEncrypted
+	case info.restricted:
+		return p, errRestricted
+	}
+	for key, want := range map[string]string{"CFBundleExecutable": strings.TrimPrefix(p.Executable, p.App+"/"), "CFBundleIdentifier": p.BundleID} {
+		got, err := plistValue(ctx, plist, key)
+		if ctx.Err() != nil {
+			return p, ctx.Err()
+		}
+		if err != nil || got != want {
+			return p, fmt.Errorf("The app's Info.plist has %s %q, not %q. Add the app again.", key, got, want)
+		}
+	}
+	// Covers the program and the Info.plist. The other files can be large, and
+	// this runs at each launch.
+	if err := exec.CommandContext(ctx, "codesign", "--verify", "--ignore-resources", p.App).Run(); err != nil {
+		return p, cmp.Or(ctx.Err(), fmt.Errorf("%s is damaged. Add the app again.", p.App))
+	}
 	return p, nil
+}
+
+// plistValue reads a text from the top level of a plist.
+func plistValue(ctx context.Context, plist, key string) (string, error) {
+	b, err := exec.CommandContext(ctx, "plutil", "-extract", key, "raw", plist).Output()
+	return strings.TrimSpace(string(b)), err
 }
 
 // version is a Mach-O version: 16 bits, 8 bits, 8 bits.
@@ -136,6 +169,8 @@ func parseVersion(s string) version {
 }
 
 type binaryInfo struct {
+	kind       macho.Type
+	cpu        macho.Cpu
 	platform   uint32
 	min, sdk   version
 	encrypted  bool
@@ -176,6 +211,7 @@ func inspect(path string) (info binaryInfo, ok bool, err error) {
 }
 
 func inspectSlice(f *macho.File) (info binaryInfo) {
+	info.kind, info.cpu = f.Type, f.Cpu
 	for _, s := range f.Sections {
 		info.restricted = info.restricted || s.Seg == "__RESTRICT" && s.Name == "__restrict"
 	}
@@ -358,11 +394,9 @@ func Prepare(ctx context.Context, src, dir string) (Prepared, error) {
 
 	plist := filepath.Join(p.App, "Info.plist")
 	for key, to := range map[string]*string{"CFBundleExecutable": &p.Executable, "CFBundleIdentifier": &p.BundleID} {
-		b, err := exec.CommandContext(ctx, "plutil", "-extract", key, "raw", plist).Output()
-		if err != nil {
+		if *to, err = plistValue(ctx, plist, key); err != nil {
 			return p, fmt.Errorf("the app's Info.plist has no %s", key)
 		}
-		*to = strings.TrimSpace(string(b))
 	}
 	program := p.Executable
 	p.Executable = filepath.Join(p.App, program)

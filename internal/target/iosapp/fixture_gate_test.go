@@ -29,7 +29,7 @@ const (
 // auditedSources is the digest of the fixture's sources. Read them again before
 // you change it: with the clipboard rule off, nothing but their own care keeps
 // them from the user's clipboard.
-const auditedSources = "cd0f0ff225f6e50cd535dad9c49adbe25b27ca55fbd5aec1e890323ceb6eba8b"
+const auditedSources = "9b5839b2d51dc3500da31ecf7d374ad03277cb7bd8b86af639f5d6a9339e401a"
 
 // What a source must not have: the general pasteboard, UIKit's copy, cut and
 // paste, which use the host's clipboard even when its service is denied, and

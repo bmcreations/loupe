@@ -3,6 +3,9 @@
 package iosapp
 
 import (
+	"bytes"
+	"debug/macho"
+	"encoding/binary"
 	"errors"
 	"io"
 	"io/fs"
@@ -81,6 +84,38 @@ func TestPrepareLeavesALinkedBuildAlone(t *testing.T) {
 		if exec.Command("plutil", "-extract", key, "xml1", "-o", "/dev/null", filepath.Join(app.App, "Info.plist")).Run() == nil {
 			t.Errorf("the copy still has %s", key)
 		}
+	}
+}
+
+// A device build has a profile and entitlements, which a copy for the Mac must
+// not keep. This one is signed ad hoc, so without an identity or a keychain.
+func TestPrepareDropsTheSigning(t *testing.T) {
+	const group = "group.dev.example.app"
+	build := smallApp(t, t.TempDir(), "Small")
+	write(t, filepath.Join(build, "embedded.mobileprovision"), "profile")
+	rights := write(t, filepath.Join(t.TempDir(), "rights.plist"),
+		`<plist version="1.0"><dict><key>com.apple.security.application-groups</key><array><string>`+group+`</string></array></dict></plist>`)
+	if out, err := exec.Command("codesign", "--force", "--sign", "-", "--timestamp=none", "--entitlements", rights, build).CombinedOutput(); err != nil {
+		t.Fatalf("codesign: %s", out)
+	}
+	entitled := func(app string) bool {
+		t.Helper()
+		out, err := exec.Command("codesign", "--display", "--entitlements", "-", app).CombinedOutput()
+		if err != nil {
+			t.Fatalf("codesign: %s", out)
+		}
+		return bytes.Contains(out, []byte(group))
+	}
+	if !entitled(build) {
+		t.Fatal("the build has no entitlements to drop")
+	}
+	app, err := Prepare(t.Context(), build, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	expectThere(t, false, filepath.Join(app.App, "embedded.mobileprovision"))
+	if entitled(app.App) {
+		t.Error("the copy still has the entitlements")
 	}
 }
 
@@ -252,64 +287,239 @@ func TestCloseStopsTheWholeGroup(t *testing.T) {
 }
 
 // Loupe writes nothing, not even its own store, for an app that cannot start.
+// Each case is one change to a launch that is good.
 func TestLaunchChecksBeforeItWrites(t *testing.T) {
-	home, cwd, dir := ownHome(t), realTemp(t), realTemp(t)
-	t.Chdir(cwd)
-	app := filepath.Join(dir, "apps", "Small.app")
-	write(t, filepath.Join(app, "Info.plist"), testPlist)
-	program := func(path string) string {
-		if err := os.Chmod(write(t, path, "a program"), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		return path
-	}
-	good := Prepared{App: app, Executable: program(filepath.Join(app, "Small"))}
-	plain := write(t, filepath.Join(app, "plain"), "not a program")
-	outside := program(filepath.Join(dir, "apps", "outside"))
-	folder := filepath.Dir(program(filepath.Join(dir, "apps", "folder", "Small")))
-	link := filepath.Join(dir, "link")
-	if err := os.Symlink(filepath.Join(dir, "apps"), link); err != nil {
+	dir := realTemp(t)
+	good, err := Prepare(t.Context(), smallApp(t, realTemp(t), "Small"), filepath.Join(dir, "apps"))
+	if err != nil {
 		t.Fatal(err)
 	}
-	data := filepath.Join(dir, "data")
-	before := contents(t, dir)
+	// From here on with a home folder that Loupe has not used.
+	home, cwd := ownHome(t), realTemp(t)
+	t.Chdir(cwd)
+	in := func(name string) string { return filepath.Join(dir, name) }
+	link := func(to, name string) string {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(in(name)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(to, in(name)); err != nil {
+			t.Fatal(err)
+		}
+		return in(name)
+	}
+	edit := func(name string, args ...string) {
+		t.Helper()
+		if out, err := exec.Command(name, args...).CombinedOutput(); err != nil {
+			t.Fatalf("%s: %s", name, out)
+		}
+	}
+	read := func(path string) string {
+		t.Helper()
+		b, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	// changed is a copy of the good app after change.
+	changed := func(name string, change func(p *Prepared)) Prepared {
+		t.Helper()
+		p, app := good, in(filepath.Join("changed", name, "Small.app"))
+		if err := os.MkdirAll(filepath.Dir(app), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		edit("cp", "-Rc", good.App, app)
+		p.App, p.Executable = app, filepath.Join(app, "Small")
+		change(&p)
+		return p
+	}
+	// with puts other contents in the program, which stays executable.
+	with := func(name, contents string) Prepared {
+		t.Helper()
+		return changed(name, func(p *Prepared) { write(t, p.Executable, contents) })
+	}
+	code, err := macho.Open(good.Executable)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer code.Close()
+	program := []byte(read(good.Executable))
+	flipped := bytes.Clone(program)
+	flipped[code.Section("__text").Offset] ^= 1
+	catalyst := []uint32{loadBuildVersion, platformCatalyst, 14 << 16, 27 << 16, 0}
+	intel := []byte(read(machO(t, catalyst)))
+	binary.LittleEndian.PutUint32(intel[4:], uint32(macho.CpuAmd64))
+
+	data, apps, outside := in("data"), in("apps"), in("outside")
+	file := write(t, filepath.Join(outside, "file"), "mine")
+	if err := os.Chmod(file, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	linked := link(outside, "linked")
+	const (
+		noPath   = "is not the full path of a folder."
+		noFolder = "is not a folder, or is a link to one."
+		overlap  = "would overlap the app"
+		noApp    = "is not the full path of an app or its program."
+		foreign  = "is not a program made for this Mac."
+		damaged  = "is damaged."
+	)
+	cases := map[string]struct {
+		app        Prepared
+		data, want string
+	}{
+		"no data folder":                {good, "", noPath},
+		"relative data folder":          {good, "data", noPath},
+		"data folder here":              {good, ".", noPath},
+		"data folder with a NUL":        {good, data + "\x00", noPath},
+		"data folder at the root":       {good, "/", noPath},
+		"data folder in the app":        {good, filepath.Join(good.App, "data"), overlap},
+		"data folder around the app":    {good, apps, overlap},
+		"a link to a folder around it":  {good, link(apps, "around"), noFolder},
+		"a file for a data folder":      {good, file, noFolder},
+		"a link to another folder":      {good, linked, noFolder},
+		"a link to a file":              {good, link(file, "to file"), noFolder},
+		"a link to nothing":             {good, link(in("nothing"), "to nothing"), noFolder},
+		"data folder below a link":      {good, filepath.Join(linked, "data"), noFolder},
+		"new folders below a link":      {good, filepath.Join(linked, "some", "new", "data"), noFolder},
+		"data folder below a file":      {good, filepath.Join(file, "data"), noFolder},
+		"data folder with a linked tmp": {good, filepath.Dir(link(outside, "data1/tmp")), noFolder},
+		"with a linked Library":         {good, filepath.Dir(link(outside, "data2/Library")), noFolder},
+		"with linked preferences":       {good, filepath.Dir(filepath.Dir(link(outside, "data3/Library/Preferences"))), noFolder},
+		"with a file for a Library":     {good, filepath.Dir(write(t, in("data4/Library"), "mine")), noFolder},
+		"no app":                        {Prepared{}, data, noApp},
+		"no program":                    {Prepared{App: good.App, BundleID: good.BundleID}, data, noApp},
+		"relative app":                  {Prepared{App: "Small.app", Executable: good.Executable, BundleID: good.BundleID}, data, noApp},
+		"an app that is gone":           {Prepared{App: good.App + ".old", Executable: good.Executable, BundleID: good.BundleID}, data, "no such file"},
+		"a folder that is not an app":   {Prepared{App: outside, Executable: file, BundleID: good.BundleID}, data, "is not an app."},
+		"a program that is gone":        {Prepared{App: good.App, Executable: filepath.Join(good.App, "gone"), BundleID: good.BundleID}, data, "no such file"},
+		"a program not in the app":      {Prepared{App: good.App, Executable: file, BundleID: good.BundleID}, data, "is not in the app."},
+		"a folder for a program":        {Prepared{App: good.App, Executable: good.App, BundleID: good.BundleID}, data, "is not a program."},
+		"a file that cannot be run":     {Prepared{App: good.App, Executable: filepath.Join(good.App, "Info.plist"), BundleID: good.BundleID}, data, "is not a program."},
+		"text for a program":            {with("text", "a program"), data, foreign},
+		"a program cut short":           {with("cut", string(program[:16])), data, foreign},
+		"a program for iOS":             {with("iOS", read(machO(t, []uint32{loadBuildVersion, platformIOS, 17 << 16, 27 << 16, 0}))), data, foreign},
+		"a program for Intel":           {with("Intel", string(intel)), data, foreign},
+		"a library for a program":       {with("library", read(filepath.Join(smallApp(t, realTemp(t), "Small", "-dynamiclib"), "Small"))), data, foreign},
+		"an encrypted program":          {with("encrypted", read(machO(t, catalyst, []uint32{loadEncryption64, 0x4000, 0x4000, 1, 0}))), data, errEncrypted.Error()},
+		"a program changed once signed": {with("flipped", string(flipped)), data, damaged},
+		"an Info.plist changed since then": {changed("plist", func(p *Prepared) {
+			edit("plutil", "-replace", "LSUIElement", "-bool", "NO", filepath.Join(p.App, "Info.plist"))
+		}), data, damaged},
+		"an Info.plist for another program": {changed("name", func(p *Prepared) {
+			edit("plutil", "-replace", "CFBundleExecutable", "-string", "Other", filepath.Join(p.App, "Info.plist"))
+		}), data, `CFBundleExecutable "Other", not "Small"`},
+		"another program in the app": {changed("other", func(p *Prepared) {
+			p.Executable = filepath.Join(p.App, "Other")
+			edit("cp", filepath.Join(p.App, "Small"), p.Executable)
+		}), data, `CFBundleExecutable "Small", not "Other"`},
+		"another app's id": {changed("id", func(p *Prepared) { p.BundleID = "dev.example.other" }), data, `CFBundleIdentifier "dev.example.app", not "dev.example.other"`},
+	}
+
+	before, homeBefore := contents(t, dir), "\n"
 	unchanged := func(name string) {
 		t.Helper()
-		if contents(t, dir) != before || contents(t, home) != "\n" || contents(t, cwd) != "\n" {
+		if contents(t, dir) != before || contents(t, home) != homeBefore || contents(t, cwd) != "\n" {
 			t.Fatalf("%s: something was written", name)
 		}
 	}
-	for name, o := range map[string]Options{
-		"no data folder":              {App: good},
-		"relative data folder":        {App: good, Data: "data"},
-		"data folder here":            {App: good, Data: "."},
-		"data folder with a NUL":      {App: good, Data: data + "\x00"},
-		"data folder at the root":     {App: good, Data: "/"},
-		"data folder in the app":      {App: good, Data: filepath.Join(app, "data")},
-		"data folder around the app":  {App: good, Data: filepath.Join(dir, "apps")},
-		"the same, through a link":    {App: good, Data: link},
-		"no app":                      {Data: data},
-		"no program":                  {App: Prepared{App: app}, Data: data},
-		"relative app":                {App: Prepared{App: "Small.app", Executable: good.Executable}, Data: data},
-		"an app that is gone":         {App: Prepared{App: app + ".old", Executable: good.Executable}, Data: data},
-		"a folder that is not an app": {App: Prepared{App: folder, Executable: filepath.Join(folder, "Small")}, Data: data},
-		"a program that is gone":      {App: Prepared{App: app, Executable: filepath.Join(app, "gone")}, Data: data},
-		"a program not in the app":    {App: Prepared{App: app, Executable: outside}, Data: data},
-		"a folder for a program":      {App: Prepared{App: app, Executable: app}, Data: data},
-		"a file that is no program":   {App: Prepared{App: app, Executable: plain}, Data: data},
-	} {
-		if run, err := Launch(t.Context(), o); err == nil {
+	checkGood := func() {
+		t.Helper()
+		through := good
+		through.App = filepath.Join(link(apps, "apps link"), "Small.app")
+		through.Executable = filepath.Join(through.App, "Small")
+		defer os.Remove(in("apps link"))
+		for _, app := range []Prepared{good, through} {
+			if o, err := (Options{App: app, Data: data}).check(t.Context()); err != nil || o.App != good || o.Data != data {
+				t.Fatalf("got %+v, %v, want the real paths of %+v", o, err, good)
+			}
+		}
+	}
+	// Without this, a case could fail for another reason than its own.
+	checkGood()
+	unchanged("a good one")
+	for name, c := range cases {
+		run, err := Launch(t.Context(), Options{App: c.app, Data: c.data})
+		if err == nil {
 			run.Close()
-			t.Errorf("%s: launched", name)
+		}
+		if err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: got %v, want %q", name, err, c.want)
 		}
 		unchanged(name)
 	}
 
-	linked := Prepared{App: filepath.Join(link, "Small.app"), Executable: filepath.Join(link, "Small.app", "Small")}
-	if o, err := (Options{App: linked, Data: data}).check(); err != nil || o.App != good {
-		t.Errorf("got %+v, %v, want the real paths of %+v", o.App, err, good)
+	// The same for what was good before the store was held, and is not any more.
+	if err := locked(t.Context(), func(*store) error { return nil }); err != nil {
+		t.Fatal(err)
 	}
-	unchanged("a good one")
+	homeBefore = contents(t, home)
+	for name, c := range cases {
+		err := locked(t.Context(), func(s *store) error {
+			run, err := s.launch(t.Context(), Options{App: c.app, Data: c.data})
+			if err == nil {
+				run.Close()
+			}
+			return err
+		})
+		if err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s, with the store held: got %v, want %q", name, err, c.want)
+		}
+		unchanged(name + ", with the store held")
+	}
+	checkGood()
+}
+
+// A folder is made where its path says, below the system's own links too, and
+// not where another link leads.
+func TestOpenFolder(t *testing.T) {
+	dir := t.TempDir() // below /var, a link, unless TMPDIR says otherwise
+	real, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 2 { // made, and then found
+		root, got, err := openFolder(filepath.Join(dir, "some", "new", "folder"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		root.Close()
+		if want := filepath.Join(real, "some", "new", "folder"); got != want {
+			t.Errorf("opened %s, want %s", got, want)
+		}
+	}
+	for _, link := range []string{"/var", "/tmp"} {
+		to, err := filepath.EvalSymlinks(link)
+		if err != nil {
+			t.Fatal(err)
+		}
+		at, got, missing, err := walkFolder(link)
+		if err != nil {
+			t.Fatal(err)
+		}
+		at.Close()
+		if got != to || len(missing) > 0 {
+			t.Errorf("%s leads to %s, without %v, want %s", link, got, missing, to)
+		}
+	}
+
+	outside := realTemp(t)
+	if err := os.Symlink(outside, filepath.Join(real, "link")); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"link", "link/new", "link/some/new"} {
+		root, _, err := openFolder(filepath.Join(real, path))
+		if err == nil {
+			root.Close()
+		}
+		if err == nil || !strings.Contains(err.Error(), "link to one") {
+			t.Errorf("%s: %v", path, err)
+		}
+	}
+	if left, err := os.ReadDir(outside); err != nil || len(left) > 0 {
+		t.Errorf("a link led to %v, %v", left, err)
+	}
 }
 
 // The last log is there until a new one is, and goes only where a link is, not

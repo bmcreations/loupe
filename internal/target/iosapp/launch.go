@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"os"
 	"os/exec"
@@ -126,6 +127,31 @@ func socketPath(dir, name string) (string, error) {
 	return path, nil
 }
 
+// dataFolders are what openData makes in an app's data folder.
+var dataFolders = []string{"tmp", "Library", "Library/Preferences"}
+
+// checkData returns the real path of the data folder at path. It writes nothing,
+// and refuses what openData would.
+func checkData(path string) (string, error) {
+	data, real, missing, err := walkFolder(path)
+	if err != nil {
+		return "", err
+	}
+	defer data.Close()
+	if len(missing) > 0 {
+		return filepath.Join(append([]string{real}, missing...)...), nil
+	}
+	for _, name := range dataFolders {
+		folder, err := existingFolder(data, name)
+		if err == nil {
+			folder.Close()
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return "", err
+		}
+	}
+	return real, nil
+}
+
 // openData opens an app's data folder, which it makes when needed, and returns
 // its real path. The app could write there before, so a link in place of a
 // folder is refused, and no file is written through one.
@@ -172,7 +198,7 @@ func Launch(ctx context.Context, o Options) (*Instance, error) {
 		}
 	}
 	// Before openStore and openData, which write.
-	if _, err := o.check(); err != nil {
+	if _, err := o.check(ctx); err != nil {
 		return nil, err
 	}
 	var i *Instance
@@ -190,29 +216,26 @@ func Launch(ctx context.Context, o Options) (*Instance, error) {
 	return i, nil
 }
 
-// check returns o with the app's real paths. It writes nothing, and refuses what
-// the app cannot start from, or start in.
-func (o Options) check() (Options, error) {
-	data, err := folderPath(o.Data)
-	if err != nil {
+// check returns o with real paths. It writes nothing, and refuses what the app
+// cannot start from, or start in.
+func (o Options) check(ctx context.Context) (Options, error) {
+	var err error
+	if o.Data, err = checkData(o.Data); err != nil {
 		return o, err
 	}
-	if o.App, err = o.App.resolve(); err != nil {
+	if o.App, err = o.App.resolve(ctx); err != nil {
 		return o, err
 	}
-	if data, err = realPath(data); err != nil {
-		return o, err
-	}
-	if holds(o.App.App, data) || holds(data, o.App.App) {
-		return o, fmt.Errorf("The data folder %s would overlap the app at %s.", data, o.App.App)
+	if holds(o.App.App, o.Data) || holds(o.Data, o.App.App) {
+		return o, fmt.Errorf("The data folder %s would overlap the app at %s.", o.Data, o.App.App)
 	}
 	return o, nil
 }
 
 // launch starts the app in o for a caller that holds the store.
 func (s *store) launch(ctx context.Context, o Options) (*Instance, error) {
-	// Again, as the copy can have changed until the store was held.
-	o, err := o.check()
+	// Again, as either can have changed until the store was held.
+	o, err := o.check(ctx)
 	if err != nil {
 		return nil, err
 	}
