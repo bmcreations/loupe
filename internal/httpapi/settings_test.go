@@ -783,7 +783,7 @@ func TestHandleSettingsPutHingeMinimal(t *testing.T) {
 	if got := w.Header().Get("Preference-Applied"); got != "return=minimal" {
 		t.Errorf("Preference-Applied = %q", got)
 	}
-	want := `{"settings":[{"id":"hingeAngle","type":"range","value":60,"min":0,"max":180,"step":1,"supported":true,"applies":"immediately"}]}`
+	want := `{"settings":[{"id":"hingeAngle","type":"range","value":60,"min":0,"max":180,"step":1,"supported":true,"restores":false,"applies":"immediately"}]}`
 	if got := strings.TrimSpace(w.Body.String()); got != want {
 		t.Errorf("body\n got %s\nwant %s", got, want)
 	}

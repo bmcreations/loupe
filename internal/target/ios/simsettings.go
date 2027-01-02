@@ -182,8 +182,12 @@ func simStatusBarWrite(ctx context.Context, udid string, pinned bool) error {
 
 // displaySettings reads each display setting. A read simctl refuses, or a
 // value it reports as unknown or unsupported, gives that row supported false
-// and the reason, so the other rows and posture still answer. A simulator
-// that would not thaw answers no row, so that error is returned instead.
+// and the reason, so the other rows and posture still answer. Only a literal
+// "unsupported" says the runtime has no such setting: a refused read, and
+// "unknown", which simctl prints when it could not detect the value, are
+// marked unread so a restore keeps the row's original for another pass. A
+// simulator that would not thaw answers no row, so that error is returned
+// instead.
 func (s *Simulator) displaySettings(ctx context.Context) ([]target.Setting, error) {
 	udid := s.UDID()
 	out := make([]target.Setting, 0, len(simDisplayFields))
@@ -194,12 +198,13 @@ func (s *Simulator) displaySettings(ctx context.Context) ([]target.Setting, erro
 		case errors.Is(err, ErrNotThawed):
 			return nil, err
 		case err != nil:
-			row.Reason = err.Error()
+			row.Reason, row.Unread = err.Error(), true
 		default:
 			if v, ok := f.parse(raw); ok {
 				row.Value, row.Supported = v, true
 			} else {
 				row.Reason = fmt.Sprintf("simctl reports %q", raw)
+				row.Unread = raw != "unsupported"
 			}
 		}
 		out = append(out, row)

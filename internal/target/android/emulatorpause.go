@@ -116,6 +116,33 @@ func (e *Emulator) pausedNow(ctx context.Context, serial string) bool {
 // one console round trip, about 10ms.
 func (e *Emulator) wake(ctx context.Context, serial string) error {
 	e.MarkUsed()
+	return e.resumeGuest(ctx, serial, true)
+}
+
+// SettingsForRestore holds the guest awake, resuming it if it is paused,
+// without making maintenance count as use: the idle clock stays where the
+// last real call left it. A restore that restarted it kept the idle shutdown
+// that ran the restore from ever stopping the emulator, and each failed
+// retry postponed the stop again.
+func (e *Emulator) SettingsForRestore(ctx context.Context) (*Device, func(), error) {
+	in := e.current()
+	if in == nil {
+		return nil, nil, fmt.Errorf("%s is not running", e.ID())
+	}
+	e.pause.inUse.Add(1)
+	done := func() { e.pause.inUse.Add(-1) }
+	if err := e.resumeGuest(ctx, in.Info().Serial, false); err != nil {
+		done()
+		return nil, nil, err
+	}
+	return in, done, nil
+}
+
+// resumeGuest resumes the VM if it is stopped. used says a call is about to
+// reach the device, so a resume restarts the idle clock before wakeMu is
+// released and the idle pass cannot pause it straight after. A restore
+// passes false.
+func (e *Emulator) resumeGuest(ctx context.Context, serial string, used bool) error {
 	e.pause.wakeMu.Lock()
 	defer e.pause.wakeMu.Unlock()
 	if e.pause.stopping.Load() {
@@ -137,7 +164,9 @@ func (e *Emulator) wake(ctx context.Context, serial string) error {
 		e.traceWith("resume", serial, started, nil, map[string]any{"already": true})
 		e.pause.paused.Store(false)
 		e.pause.known.Store(true)
-		e.MarkUsed()
+		if used {
+			e.MarkUsed()
+		}
 		return nil
 	}
 	if err == nil && !strings.Contains(out, "OK") {
@@ -154,7 +183,9 @@ func (e *Emulator) wake(ctx context.Context, serial string) error {
 		return fmt.Errorf("resume %s: %w", e.cfg.AVD, err)
 	}
 	e.pause.paused.Store(false)
-	e.MarkUsed()
+	if used {
+		e.MarkUsed()
+	}
 	return nil
 }
 
@@ -222,6 +253,15 @@ func (e *Emulator) PauseIfIdle(ctx context.Context, idle time.Duration) (bool, e
 // decides that the emulator is one to stop at all, as for PauseIfIdle, and
 // holds the reopen guard so no open boots it during the kill.
 func (e *Emulator) StopIfIdle(ctx context.Context, idle time.Duration) (bool, error) {
+	return e.stopIfIdle(ctx, idle, true)
+}
+
+// StopIfIdleWithoutSave leaves loupe-warm untouched after a restore failure.
+func (e *Emulator) StopIfIdleWithoutSave(ctx context.Context, idle time.Duration) (bool, error) {
+	return e.stopIfIdle(ctx, idle, false)
+}
+
+func (e *Emulator) stopIfIdle(ctx context.Context, idle time.Duration, save bool) (bool, error) {
 	in := e.current()
 	if in == nil {
 		return false, nil
@@ -239,7 +279,10 @@ func (e *Emulator) StopIfIdle(ctx context.Context, idle time.Duration) (bool, er
 	defer e.pause.stopping.Store(false)
 
 	started := time.Now()
-	saved, _ := e.SaveState(ctx)
+	saved := false
+	if save {
+		saved, _ = e.SaveState(ctx)
+	}
 	err := e.Stop(ctx)
 	e.traceWith("shutdown", serial, started, err, map[string]any{
 		"idleMs": idleFor.Milliseconds(),

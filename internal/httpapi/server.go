@@ -235,6 +235,9 @@ func NewServer(mgr *Manager, web fs.FS, tracer *trace.Writer) *Server {
 	s.flags = newFlagStore()
 	mgr.SetTrace(tracer)
 	mgr.useClaims(s.claims)
+	mgr.mu.Lock()
+	mgr.beforeIdleStop = func(id string) (func(), error) { return s.settleSettingsFor(id, true) }
+	mgr.mu.Unlock()
 	mgr.SetHandsOff(s.claims.isHandsOff)
 	mgr.SetOnUnregister(s.previews.drop)
 	build, page, files := stampIndex(web)

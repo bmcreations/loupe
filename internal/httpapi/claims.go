@@ -2000,7 +2000,17 @@ func (s *Server) SetHandsOffPath(path string) error { return s.claims.load(path)
 // was taken through, and only that one names the holder on a flag.
 func (s *Server) SetClaimsPaths(local, shared, self string) error {
 	s.claims.self = self
-	return s.claims.loadClaims(local, shared)
+	if shared != "" {
+		s.restores.path = filepath.Join(filepath.Dir(shared), "settings-restore.json")
+	}
+	if err := s.claims.loadClaims(local, shared); err != nil {
+		return err
+	}
+	s.mgr.mu.Lock()
+	s.mgr.settingsReady = s.settingsReady
+	s.mgr.retrySettings = s.startSettingsRestore
+	s.mgr.mu.Unlock()
+	return s.startSettingsRestore()
 }
 
 func cmpOr(v, fallback string) string {

@@ -2443,7 +2443,7 @@ from `since`. A read that takes over 10 s lists the crash reports with a
 ### `GET /api/settings?target=<id>`, `PUT /api/settings?target=<id>`
 
 `GET` answers `{"settings": [...]}`, one row per setting: `id`, `type`
-(`bool`, `range`, `enum` or `point`), `value`, `supported`, `applies`, and `min`, `max`
+(`bool`, `range`, `enum` or `point`), `value`, `supported`, `restores`, `applies`, and `min`, `max`
 and `step` on a `range` or `options` on an `enum`. A client should draw only
 the rows it is given. `PUT {"changes": {"<id>": <value>, ...}}` applies them and
 answers the same shape as `GET`, read again after the write. A bad value is
@@ -2465,6 +2465,32 @@ land; its own value never goes to the device.
   sent as the emulator's GPS fix. Android can't read the fix back, so
   `value` is the last one loupe set, or `null` before the first.
 
+#### Settings under a claim
+
+If a row has `restores: true`, Loupe puts it back when the agent that changed
+it releases the claim or lets it lapse. A preset follows the same rule.
+For example, to keep dark mode but put the font scale back on release, send
+`{"changes":{"darkMode":true,"fontScale":1.3},"keep":["darkMode"]}`.
+Each id in `keep` must also be in `changes`. Check for `settings-restore` in
+`/api/version` before relying on `keep`. Older servers ignore it.
+
+On Android this covers `darkMode`, `fontScale`, `reduceMotion`, `layoutBounds`,
+`talkBack` and `appLanguage` for each app changed. On a simulator it covers
+the three display settings below. Location, posture and hinge angle stay
+where you set them.
+
+Loupe saves the original before the first change. A restart keeps the
+record for a live claim and retries a restore for a claim that ended while
+the server was down. A release and the next claim wait for the restore
+attempt. Loupe notices a lapse on the next call that names the target or
+lists claims. If the device is unreachable, Loupe retries on boot, when a
+viewer opens it, or when the server detects it running again. A failed
+restore skips the warm snapshot. Plain shutdown still stops the device
+and returns the reason in `saveSkipped`. With `save=1`, the request fails
+with 502 and the emulator stays up.
+Loupe leaves a setting alone if it no longer matches the agent's last write.
+Changes made in a viewer or without a claim stay in place.
+
 #### Simulator text size, appearance and status bar
 
 A booted simulator has three rows. A shut-down one has no settings and is 501.
@@ -2482,17 +2508,6 @@ A booted simulator has three rows. A shut-down one has no settings and is 501.
   reads `true` while any override is set, including one made outside loupe.
   Pin it before screenshots you mean to compare, so the clock and battery
   don't differ between them.
-- All three last only as long as the claim of the agent that set them. When
-  the claim ends (a release, a lapse, or another agent claiming after one),
-  each row the agent changed goes back to what it was before its first
-  change. A release and a new claim answer only once that's done, so the
-  next holder never starts at the last one's AX5. loupe notices a lapse on
-  the next call that names a target or lists claims, and the rows go back
-  then. A row someone has changed
-  since the agent last set it, in the viewer or the Simulator's own
-  Settings, is left as it is, and so is a change made without the claim.
-  The record is held in memory: a server restart while the claim is held
-  forgets it, and the rows stay as they are.
 
 #### Posture and hinge angle
 

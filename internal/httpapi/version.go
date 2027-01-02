@@ -32,6 +32,7 @@ var Capabilities = []string{
 	"launch-ready",
 	"managed-extensions",
 	"overlays",
+	"settings-restore",
 	"snapshots",
 }
 

@@ -8,14 +8,17 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+
+	"github.com/bmcreations/loupe/internal/target"
 )
 
 // Every simctl command that reaches inside an existing simulator goes
 // through this file. The guarded doors (simctlCmd, simctlOn, launchctlOn,
-// launchctlList, simctlLaunchOn, simctlArgv) call wake first and return
-// its error like a command error. The simctl list doors never wake, so
-// listing simulators or reading their state cannot start one. simctl_door_test.go
-// fails the build on a simctl command assembled anywhere else.
+// launchctlList, simctlLaunchOn, simctlArgv) normally call wake first.
+// Settings restores hold the freeze lock instead, without stamping a use.
+// The simctl list doors never wake, so listing simulators or reading their
+// state cannot start one. simctl_door_test.go fails the build on a simctl
+// command assembled anywhere else.
 
 // The seams below run simctl without waking. Tests replace them; production
 // code reaches them only through the doors.
@@ -79,6 +82,20 @@ func simctlArgv(ctx context.Context, udid string, args ...string) ([]string, err
 
 // simctlOn runs simctl through the simctl seam, stdout and stderr combined.
 func simctlOn(ctx context.Context, udid string, args ...string) ([]byte, error) {
+	if target.RestoringSettings(ctx) {
+		// The freeze lock excludes both a freeze and a new idle shutdown
+		// across servers. Neither wake nor releasing a normal hold is safe
+		// here: both stamp .used, so recurring retries defeat both timers.
+		unlock, err := lockSim(ctx, udid)
+		if err != nil {
+			return nil, err
+		}
+		defer unlock()
+		if Paused(udid) || stopping(udid) {
+			return nil, fmt.Errorf("%w: %s is paused or stopping", ErrNotThawed, udid)
+		}
+		return simctl(ctx, args...)
+	}
 	defer holdOn(udid)()
 	if err := wake(ctx, udid); err != nil {
 		return nil, err

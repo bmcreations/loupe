@@ -3,8 +3,13 @@ package httpapi
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -20,10 +25,11 @@ var scopedIDs = []string{"contentSize", "darkMode", "pinnedStatusBar"}
 // whose values change when ApplySettings succeeds.
 type scopedSim struct {
 	stubTarget
-	mu       sync.Mutex
-	values   map[string]any
-	applies  int
-	applyErr error
+	mu          sync.Mutex
+	values      map[string]any
+	applies     int
+	applyErr    error
+	beforeApply func()
 }
 
 func (d *scopedSim) ID() string                    { return "sim1" }
@@ -43,6 +49,9 @@ func (d *scopedSim) Settings(context.Context) ([]target.Setting, error) {
 func (d *scopedSim) ApplySettings(_ context.Context, changes map[string]any) ([]string, []string, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.beforeApply != nil {
+		d.beforeApply()
+	}
 	d.applies++
 	if d.applyErr != nil {
 		return []string{"contentSize"}, nil, d.applyErr
@@ -190,7 +199,7 @@ func TestALapsedClaimsSettingsComeBackOnTheirOwn(t *testing.T) {
 	waitUntil(t, "darkMode to come back", func() bool { return dev.get("darkMode") == false })
 }
 
-func TestADroppedTargetsSettingsAreForgotten(t *testing.T) {
+func TestADroppedTargetsSettingsExpireAfterSevenDays(t *testing.T) {
 	s, dev, _ := restoreServer(t)
 	mustClaim(t, s, holderA)
 	putScoped(t, s, holderA, `{"darkMode":true}`)
@@ -198,7 +207,20 @@ func TestADroppedTargetsSettingsAreForgotten(t *testing.T) {
 	s.mgr.Unregister("sim1")
 	s.claims.drop("sim1", "deleted")
 
-	waitUntil(t, "the record to go", func() bool { return s.restores.entry("sim1") == nil })
+	s.settleSettings("sim1")
+	all, _ := s.restores.read()
+	e, ok := all["sim1"]
+	if !ok {
+		t.Fatal("dropped a recent original")
+	}
+	e.Updated = time.Now().Add(-7 * 24 * time.Hour)
+	if err := s.restores.store("sim1", e); err != nil {
+		t.Fatal(err)
+	}
+	s.settleSettings("sim1")
+	if all, _ := s.restores.read(); len(all) != 0 {
+		t.Fatal("kept an expired record")
+	}
 	if n := dev.applyCount(); n != 1 {
 		t.Errorf("ApplySettings ran %d times, want only the claim's own change", n)
 	}
@@ -269,14 +291,421 @@ func TestRestoringAGoneSimulatorsSettingsDoesNotListSimctl(t *testing.T) {
 	var scans atomic.Int32
 	m.SetSimulatorRescan(func() { scans.Add(1) })
 	s := &Server{mgr: m, claims: newClaimBook(nil)}
-	s.restores.setEntry("sim:GONE", &settingsEntry{holder: "claude/sess_a", rows: map[string]*settingsRow{}})
+	s.restores.store("sim:GONE", settingsEntry{Rows: map[string]settingsRow{"darkMode@": {ID: "darkMode"}}})
 
 	s.settleSettings("sim:GONE")
 
 	if n := scans.Load(); n != 0 {
 		t.Errorf("simctl listed %d times while the ledger lock was held, want 0", n)
 	}
-	if s.restores.entry("sim:GONE") != nil {
+	if all, _ := s.restores.read(); len(all) != 0 {
 		t.Error("the gone simulator's record is still kept")
+	}
+}
+
+func TestSettingsRestoreAcrossRestart(t *testing.T) {
+	for _, live := range []bool{false, true} {
+		t.Run(fmt.Sprintf("live=%v", live), func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "claims.json")
+			s, dev, _ := restoreServer(t)
+			if err := s.SetClaimsPaths("", path, "one"); err != nil {
+				t.Fatal(err)
+			}
+			mustClaim(t, s, holderA)
+			dev.beforeApply = func() {
+				all, err := s.restores.read()
+				row := all["sim1"].Rows[rowKey("darkMode", "")]
+				if err != nil || row.Before != false || row.Last != true {
+					t.Fatalf("ledger before ApplySettings: %+v, %v", row, err)
+				}
+			}
+			if code := putScoped(t, s, holderA, `{"darkMode":true,"contentSize":"medium"}`); code != 200 {
+				t.Fatal(code)
+			}
+			dev.beforeApply = nil
+			dev.set("contentSize", "small")
+			next, _, advance := restoreServer(t)
+			next.mgr = s.mgr
+			if !live {
+				advance(claimLease + time.Second)
+			}
+			if err := next.SetClaimsPaths("", path, "two"); err != nil {
+				t.Fatal(err)
+			}
+			if live {
+				if dev.get("darkMode") != true {
+					t.Fatal("restart restored a live claim")
+				}
+				mustRelease(t, next, holderA)
+			} else {
+				waitUntil(t, "startup restore", func() bool { all, _ := next.restores.read(); return len(all) == 0 && dev.get("darkMode") == false })
+			}
+			if dev.get("darkMode") != false || dev.get("contentSize") != "small" {
+				t.Fatal("restart lost the original or overwrote a later edit")
+			}
+			info, err := os.Stat(filepath.Join(dir, "settings-restore.json"))
+			if err != nil || info.Mode().Perm() != 0600 {
+				t.Fatalf("ledger = %v, %v", info, err)
+			}
+		})
+	}
+}
+
+func TestKeepAndViewerSupersedeEarlierClaimChange(t *testing.T) {
+	for _, viewer := range []bool{false, true} {
+		t.Run(fmt.Sprintf("viewer=%v", viewer), func(t *testing.T) {
+			s, dev, _ := restoreServer(t)
+			mustClaim(t, s, holderA)
+			putScoped(t, s, holderA, `{"darkMode":true,"contentSize":"medium"}`)
+			if viewer {
+				_, sess, id := heldSession(t)
+				s.mgr.sessions["sim1"] = sess
+				headers := map[string]string{HeaderViewer: strconv.FormatUint(id, 10), HeaderAgent: "claude", HeaderSession: "sess_a"}
+				if code := putScoped(t, s, headers, `{"darkMode":true,"pinnedStatusBar":true}`); code != 200 {
+					t.Fatal(code)
+				}
+			} else {
+				r := httptest.NewRequest("PUT", "/api/settings?target=sim1", strings.NewReader(`{"changes":{"darkMode":true,"pinnedStatusBar":true},"keep":["darkMode","pinnedStatusBar"]}`))
+				for k, v := range holderA {
+					r.Header.Set(k, v)
+				}
+				w := httptest.NewRecorder()
+				s.handleSettings(w, r)
+				if w.Code != 200 {
+					t.Fatal(w.Body.String())
+				}
+			}
+			mustRelease(t, s, holderA)
+			if dev.get("darkMode") != true || dev.get("pinnedStatusBar") != true || dev.get("contentSize") != "large" {
+				t.Error("keep or viewer change was undone, or unrelated row was kept")
+			}
+		})
+	}
+}
+
+func TestLedgerMustBeDurableBeforeChangingDevice(t *testing.T) {
+	s, dev, _ := restoreServer(t)
+	dir := t.TempDir()
+	if err := s.SetClaimsPaths("", filepath.Join(dir, "claims.json"), "one"); err != nil {
+		t.Fatal(err)
+	}
+	mustClaim(t, s, holderA)
+	if err := os.Mkdir(filepath.Join(dir, "settings-restore.json"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if code := putScoped(t, s, holderA, `{"darkMode":true}`); code < 500 || dev.applyCount() != 0 {
+		t.Fatalf("PUT = %d, writes = %d", code, dev.applyCount())
+	}
+}
+
+type settingsAVD struct {
+	*lifeTarget
+	dev        *scopedSim
+	darkAtSave any
+}
+
+func (a *settingsAVD) Settings(ctx context.Context) ([]target.Setting, error) {
+	return a.dev.Settings(ctx)
+}
+func (a *settingsAVD) ApplySettings(ctx context.Context, changes map[string]any) ([]string, []string, error) {
+	return a.dev.ApplySettings(ctx, changes)
+}
+func (a *settingsAVD) ClaimScopedSettings() []string { return scopedIDs }
+func (a *settingsAVD) SaveWarm(ctx context.Context) error {
+	a.darkAtSave = a.dev.get("darkMode")
+	return a.lifeTarget.SaveWarm(ctx)
+}
+func (a *settingsAVD) SaveState(ctx context.Context) (bool, error) {
+	a.darkAtSave = a.dev.get("darkMode")
+	return a.lifeTarget.SaveState(ctx)
+}
+
+func TestRestoreBeforeShutdownSave(t *testing.T) {
+	for _, suffix := range []string{"", "&save=1"} {
+		for _, fail := range []bool{true, false} {
+			t.Run(fmt.Sprintf("keepState%v/fail%v", suffix, fail), func(t *testing.T) {
+				s, lt := newLifeServer(t, "avd:a", nil)
+				_, dev, _ := restoreServer(t)
+				dev.set("darkMode", true)
+				a := &settingsAVD{lifeTarget: lt, dev: dev}
+				s.mgr.Register(a)
+				s.claims = newClaimBook(nil)
+				if w := claimReq(s, "POST", "target=avd:a", "", holderA); w.Code != 200 {
+					t.Fatal(w.Body.String())
+				}
+				since, _ := s.claims.heldSince("avd:a", "s:sess_a")
+				if err := s.restores.store("avd:a", settingsEntry{Holder: "s:sess_a", Since: since, Rows: map[string]settingsRow{"darkMode@": {ID: "darkMode", Before: false, Last: true}}}); err != nil {
+					t.Fatal(err)
+				}
+				if fail {
+					dev.applyErr = errors.New("device refused")
+				}
+				r := httptest.NewRequest("POST", "/api/devices/shutdown?target=avd:a"+suffix, nil)
+				for k, v := range holderA {
+					r.Header.Set(k, v)
+				}
+				w := httptest.NewRecorder()
+				s.handleDeviceShutdown(w, r)
+				all, _ := s.restores.read()
+				if fail {
+					wantCode, wantStops := 502, int32(0)
+					if suffix == "" {
+						wantCode, wantStops = 200, 1
+						if !strings.Contains(w.Body.String(), "saveSkipped") {
+							t.Errorf("missing save warning: %s", w.Body.String())
+						}
+					}
+					if w.Code != wantCode || a.darkAtSave != nil || len(all) != 1 || lt.stops.Load() != wantStops {
+						t.Fatalf("failed restore: %d, saved=%v, ledger=%v", w.Code, a.darkAtSave, all)
+					}
+				} else if w.Code != 200 || a.darkAtSave != false || len(all) != 0 {
+					t.Fatalf("shutdown: %s, saved=%v, ledger=%v", w.Body.String(), a.darkAtSave, all)
+				}
+			})
+		}
+	}
+}
+
+// retrySim's darkMode can read unsupported or refuse a write. While unread is
+// set, the read of unreadID fails the way a simulator's does when simctl
+// errors: no value, unsupported, marked unread.
+type retrySim struct {
+	*scopedSim
+	unsupported bool
+	refused     bool
+	unreadID    string
+	unread      atomic.Bool
+}
+
+func (d *retrySim) Settings(ctx context.Context) ([]target.Setting, error) {
+	rows, err := d.scopedSim.Settings(ctx)
+	for i := range rows {
+		if rows[i].ID == "darkMode" {
+			rows[i].Supported = !d.unsupported
+		}
+		if rows[i].ID == d.unreadID && d.unread.Load() {
+			rows[i] = target.Setting{ID: rows[i].ID, Unread: true, Reason: "simctl ui: exit status 1"}
+		}
+	}
+	return rows, err
+}
+
+func (d *retrySim) ApplySettings(ctx context.Context, changes map[string]any) ([]string, []string, error) {
+	if _, ok := changes["darkMode"]; ok && d.refused {
+		return nil, nil, errors.New("try again")
+	}
+	return d.scopedSim.ApplySettings(ctx, changes)
+}
+
+func TestRestoreFailureIsLocalToTheRow(t *testing.T) {
+	for _, unsupported := range []bool{true, false} {
+		t.Run(fmt.Sprintf("unsupported=%v", unsupported), func(t *testing.T) {
+			s, dev, _ := restoreServer(t)
+			d := &retrySim{scopedSim: dev, unsupported: unsupported, refused: true}
+			s.mgr.Register(d)
+			dev.set("darkMode", true)
+			s.restores.store("sim1", orphanEntry())
+			mustClaim(t, s, holderB)
+			if code := putScoped(t, s, holderB, `{"contentSize":"medium"}`); code != 200 {
+				t.Fatalf("unrelated PUT: %d", code)
+			}
+			all, _ := s.restores.read()
+			_, pending := all["sim1"].Rows["darkMode@"]
+			if pending == unsupported {
+				t.Fatalf("pending=%v, unsupported=%v", pending, unsupported)
+			}
+			d.refused = false
+			mustRelease(t, s, holderB)
+			if dev.get("contentSize") != "large" || dev.get("darkMode") != unsupported {
+				t.Fatal("lost the retry or the new claim's original")
+			}
+		})
+	}
+}
+
+// unreadServer is restoreServer with holder A's claim having set contentSize
+// to medium and darkMode to true, and the read of id failing since.
+func unreadServer(t *testing.T, id string) (*Server, *retrySim) {
+	t.Helper()
+	s, dev, _ := restoreServer(t)
+	d := &retrySim{scopedSim: dev, unreadID: id}
+	s.mgr.Register(d)
+	mustClaim(t, s, holderA)
+	if code := putScoped(t, s, holderA, `{"contentSize":"medium","darkMode":true}`); code != http.StatusOK {
+		t.Fatalf("put = %d", code)
+	}
+	d.unread.Store(true)
+	return s, d
+}
+
+func pendingRows(t *testing.T, s *Server) map[string]settingsRow {
+	t.Helper()
+	all, err := s.restores.read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return all["sim1"].Rows
+}
+
+// A read that fails says nothing about the setting. Its original stays in
+// the ledger for the next pass, and the rows that did read go back now.
+func TestAFailedReadKeepsTheOriginalForRetry(t *testing.T) {
+	s, d := unreadServer(t, "darkMode")
+
+	mustRelease(t, s, holderA)
+
+	if got := d.get("contentSize"); got != "large" {
+		t.Errorf("contentSize = %v, want large: the unread row held back one that read fine", got)
+	}
+	want := settingsRow{ID: "darkMode", Before: false, Last: true}
+	rows := pendingRows(t, s)
+	if got, ok := rows["darkMode@"]; !ok || !reflect.DeepEqual(got, want) || len(rows) != 1 {
+		t.Fatalf("ledger after the failed read = %+v, want only darkMode's original %+v", rows, want)
+	}
+
+	// Still unreadable: an absent value is not a person's change.
+	s.settleSettings("sim1")
+	if got, ok := pendingRows(t, s)["darkMode@"]; !ok || !reflect.DeepEqual(got, want) {
+		t.Fatalf("a second failed read cleared the original: %+v", pendingRows(t, s))
+	}
+	if got := d.get("darkMode"); got != true {
+		t.Fatalf("darkMode = %v before it could be read", got)
+	}
+
+	d.unread.Store(false)
+	s.settleSettings("sim1")
+	if got := d.get("darkMode"); got != false {
+		t.Errorf("darkMode = %v after the read came back, want false, its value before the claim", got)
+	}
+	if rows := pendingRows(t, s); len(rows) != 0 {
+		t.Errorf("ledger after the retry = %+v, want empty", rows)
+	}
+}
+
+// The original a failed read left waiting is put back only if the device
+// still shows what the claim set. A person who changed it meanwhile, on the
+// device or in a viewer, keeps their value.
+func TestAPersonsChangeWhileARestoreWaitsOnAReadIsKept(t *testing.T) {
+	edits := map[string]func(*testing.T, *Server, *retrySim){
+		"on the device": func(_ *testing.T, _ *Server, d *retrySim) {
+			d.set("contentSize", "small")
+		},
+		"in a viewer": func(t *testing.T, s *Server, _ *retrySim) {
+			_, sess, id := heldSession(t)
+			s.mgr.sessions["sim1"] = sess
+			viewer := map[string]string{HeaderViewer: strconv.FormatUint(id, 10)}
+			if code := putScoped(t, s, viewer, `{"contentSize":"small"}`); code != http.StatusOK {
+				t.Fatalf("viewer put = %d", code)
+			}
+		},
+	}
+	for name, edit := range edits {
+		t.Run(name, func(t *testing.T) {
+			s, d := unreadServer(t, "contentSize")
+			mustRelease(t, s, holderA)
+			if _, ok := pendingRows(t, s)["contentSize@"]; !ok || d.get("contentSize") != "medium" {
+				t.Fatalf("contentSize's original is not waiting: %+v, device %v", pendingRows(t, s), d.get("contentSize"))
+			}
+			if got := d.get("darkMode"); got != false {
+				t.Fatalf("darkMode = %v, want false, put back at the release", got)
+			}
+
+			d.unread.Store(false)
+			edit(t, s, d)
+			s.settleSettings("sim1")
+
+			if got := d.get("contentSize"); got != "small" {
+				t.Errorf("contentSize = %v, want small, the person's change", got)
+			}
+			if rows := pendingRows(t, s); len(rows) != 0 {
+				t.Errorf("ledger = %+v, want empty", rows)
+			}
+		})
+	}
+}
+
+func orphanEntry() settingsEntry {
+	return settingsEntry{Holder: "old", Updated: time.Now(), Rows: map[string]settingsRow{"darkMode@": {ID: "darkMode", Before: false, Last: true}}}
+}
+
+func TestRestoreAfterOfflineRestart(t *testing.T) {
+	for _, action := range []string{"boot", "delete"} {
+		t.Run(action, func(t *testing.T) {
+			s, lt := newLifeServer(t, "avd:a", nil)
+			_, dev, _ := restoreServer(t)
+			dev.set("darkMode", true)
+			lt.boots, lt.bootUp = true, true
+			s.claims = newClaimBook(nil)
+			s.mgr.Register(&settingsAVD{lifeTarget: lt, dev: dev})
+			s.restores.store("avd:a", orphanEntry())
+			if err := s.startSettingsRestore(); err != nil {
+				t.Fatal(err)
+			}
+			if dev.get("darkMode") != true {
+				t.Fatal("read stopped target")
+			}
+			var w *httptest.ResponseRecorder
+			if action == "boot" {
+				w = doRecord(s, http.MethodPost, "/api/devices/boot?target=avd:a", nil)
+				if dev.get("darkMode") != false {
+					t.Errorf("boot did not retry: %s", w.Body.String())
+				}
+			} else {
+				w = doRecord(s, http.MethodDelete, "/api/devices?target=avd:a", nil)
+			}
+			if all, _ := s.restores.read(); len(all) != 0 || w.Code >= 300 {
+				t.Fatalf("%d %s: ledger %v", w.Code, w.Body.String(), all)
+			}
+		})
+	}
+}
+
+type sleepingTarget struct {
+	*scopedSim
+	paused  atomic.Bool
+	checked atomic.Bool
+}
+
+func (d *sleepingTarget) Paused() bool { d.checked.Store(true); return d.paused.Load() }
+
+func TestSettingsRetryDoesNotWakeAnIdleGuest(t *testing.T) {
+	s, dev, _ := restoreServer(t)
+	d := &sleepingTarget{scopedSim: dev}
+	s.mgr.Register(d)
+	d.paused.Store(true)
+	dev.set("darkMode", true)
+	if err := s.restores.store("sim1", orphanEntry()); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.startSettingsRestore(); err != nil {
+		t.Fatal(err)
+	}
+	// The retry must leave paused guests alone until the next real wake.
+	if !d.checked.Load() || dev.get("darkMode") != true || len(pendingRows(t, s)) != 1 {
+		t.Fatal("paused guest was touched")
+	}
+	d.paused.Store(false)
+	s.settingsReady("sim1")
+	if dev.get("darkMode") != false || len(pendingRows(t, s)) != 0 {
+		t.Fatal("no retry on wake")
+	}
+}
+
+func TestSecondClaimDuringUnreadRestore(t *testing.T) {
+	s, d := unreadServer(t, "darkMode")
+	mustRelease(t, s, holderA)
+	mustClaim(t, s, holderB)
+	if code := putScoped(t, s, holderB, `{"contentSize":"small"}`); code != 200 {
+		t.Fatal(code)
+	}
+	d.unread.Store(false)
+	s.settleSettings("sim1")
+	if d.get("contentSize") != "small" || len(pendingRows(t, s)) != 2 {
+		t.Fatal("retry disturbed second claim")
+	}
+	mustRelease(t, s, holderB)
+	if d.get("darkMode") != false || d.get("contentSize") != "large" || len(pendingRows(t, s)) != 0 {
+		t.Fatal("originals lost on second release")
 	}
 }

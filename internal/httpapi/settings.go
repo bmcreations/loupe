@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/bmcreations/loupe/internal/target"
+	"github.com/bmcreations/loupe/internal/target/android"
 )
 
 // maxSettingsBody bounds a PUT's body. The largest legitimate payload is five
@@ -129,6 +130,7 @@ func (s *Server) getSettings(w http.ResponseWriter, r *http.Request, id string, 
 		writeJSON(w, http.StatusBadGateway, ErrorResponse{Error: err.Error()})
 		return
 	}
+	markRestores(ds, settings)
 	s.traceAgent(r, id, "settings", nil)
 	writeJSON(w, http.StatusOK, SettingsResponse{Settings: nonNilSettings(settings)})
 }
@@ -138,6 +140,7 @@ func (s *Server) getSettings(w http.ResponseWriter, r *http.Request, id string, 
 // every field to change one of them.
 type SettingsPutRequest struct {
 	Changes map[string]any `json:"changes"`
+	Keep    []string       `json:"keep,omitempty"`
 }
 
 // putSettings applies changes and reports what took effect. A request
@@ -160,7 +163,13 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request, id string, 
 		return
 	}
 
-	s.applySettings(w, r, id, ds, req.Changes, map[string]any{"action": "settings-put"}, func(settings []target.Setting) any {
+	for _, sid := range req.Keep {
+		if _, ok := req.Changes[sid]; !ok {
+			writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: "keep must name a setting in changes"})
+			return
+		}
+	}
+	s.applySettings(w, r, id, ds, req.Changes, req.Keep, map[string]any{"action": "settings-put"}, func(settings []target.Setting) any {
 		return SettingsResponse{Settings: nonNilSettings(settings)}
 	})
 }
@@ -170,11 +179,19 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request, id string, 
 // did not answer, 409 with what was rolled back, or 200 with ok's body built
 // from a fresh read. rec carries the trace fields that name the caller's
 // route; the target, changes and outcome are added here.
-func (s *Server) applySettings(w http.ResponseWriter, r *http.Request, id string, ds target.DeviceSettings, changes map[string]any, rec map[string]any, ok func([]target.Setting) any) {
+func (s *Server) applySettings(w http.ResponseWriter, r *http.Request, id string, ds target.DeviceSettings, changes map[string]any, keep []string, rec map[string]any, ok func([]target.Setting) any) {
 	ctx, cancel := context.WithTimeout(r.Context(), agentTimeout)
 	defer cancel()
-	note, done := s.claimSettings(ctx, r, id, ds, changes)
-	defer done()
+	change, err := s.claimSettings(ctx, r, id, ds, changes, keep)
+	defer change.unlock()
+	if errors.Is(err, target.ErrInvalidSetting) {
+		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: err.Error()})
+		return
+	}
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, ErrorResponse{Error: "cannot save original settings: " + err.Error()})
+		return
+	}
 
 	var (
 		failed, notRestored []string
@@ -190,10 +207,15 @@ func (s *Server) applySettings(w http.ResponseWriter, r *http.Request, id string
 			minimal = &row
 		}
 	} else {
+		if change.pkg != "" {
+			ctx = android.WithSettingsPackage(ctx, change.pkg)
+		}
 		failed, notRestored, applyErr = ds.ApplySettings(ctx, changes)
 	}
-	if applyErr == nil {
-		note()
+	if applyErr != nil && change.rollback != nil {
+		if err := change.rollback(notRestored); err != nil {
+			s.trace.Record(map[string]any{"action": "settingsRollbackFailed", "target": id, "err": err.Error()})
+		}
 	}
 
 	rec["kind"], rec["target"], rec["ua"], rec["changes"] = "agent", id, r.UserAgent(), changes
@@ -248,6 +270,7 @@ func (s *Server) applySettings(w http.ResponseWriter, r *http.Request, id string
 		rctx, rcancel := context.WithTimeout(context.WithoutCancel(r.Context()), settingsRereadTimeout)
 		defer rcancel()
 		if settings, err := ds.Settings(rctx); err == nil {
+			markRestores(ds, settings)
 			resp.Settings = &settings
 		}
 		writeJSON(w, http.StatusConflict, resp)
@@ -264,6 +287,7 @@ func (s *Server) applySettings(w http.ResponseWriter, r *http.Request, id string
 		writeJSON(w, http.StatusBadGateway, ErrorResponse{Error: err.Error()})
 		return
 	}
+	markRestores(ds, settings)
 	writeJSON(w, http.StatusOK, ok(settings))
 }
 

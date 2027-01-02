@@ -471,7 +471,9 @@ sizes, AX1 to AX5 included), `darkMode`, and `pinnedStatusBar`, which pins
 the clock to 9:41 with full bars and battery for screenshots you will compare.
 The viewer's settings panel shows them, text size as a dropdown. They go
 through `simctl ui` and `simctl status_bar`, so a running app sees each change
-live (`docs/agent-api.md`, Device settings).
+live. An agent’s changes to all three revert when its claim ends, even
+across a server restart. Viewer changes stay in place. To keep an agent’s
+change, include its id in [`keep`](agent-api.md#settings-under-a-claim).
 
 ### An iPhone Duo
 

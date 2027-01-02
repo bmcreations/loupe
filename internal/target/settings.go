@@ -71,8 +71,17 @@ type Setting struct {
 	Package string `json:"package,omitempty"`
 	// Supported is false when the setting cannot be changed on this device
 	// (TalkBack not installed, so far the only case), and Reason says why.
-	Supported bool   `json:"supported"`
-	Reason    string `json:"reason,omitempty"`
+	Supported bool `json:"supported"`
+	// Unread is set on an unsupported row whose read failed, or answered
+	// that the value is unknown. It says nothing about whether the setting
+	// exists, so a restore keeps the saved original and tries again instead
+	// of dropping it as it does for a setting the device does not have.
+	Unread bool `json:"-"`
+	// Restores reports the default for a claim holder. RestoreRaw keeps
+	// state a bool or a single language can't express off the wire.
+	Restores   bool     `json:"restores"`
+	RestoreRaw []string `json:"-"`
+	Reason     string   `json:"reason,omitempty"`
 	// Applies is always "immediately": every setting here is a live device
 	// toggle, not a stream parameter queued for the next session the way
 	// config.go's maxFps and bitRate are.
@@ -103,6 +112,17 @@ type ClaimScopedSettings interface {
 	ClaimScopedSettings() []string
 }
 
+// RawSettingRestorer restores display values the wire type rounds away.
+type RawSettingRestorer interface {
+	RestoreRawSetting(context.Context, Setting, []string, any) error
+}
+
+// AppLanguageRestorer checks and restores the original app even after
+// another one has come to the front.
+type AppLanguageRestorer interface {
+	RestoreAppLanguage(context.Context, string, []string, any) (bool, error)
+}
+
 func ptr(f float64) *float64 { return &f }
 
 // RejectPostureWithHinge refuses a PUT that sets posture and hingeAngle at
@@ -115,4 +135,17 @@ func RejectPostureWithHinge(changes map[string]any) error {
 		return fmt.Errorf("%w: posture and %s both move the hinge; send one", ErrInvalidSetting, HingeAngleID)
 	}
 	return nil
+}
+
+type settingsRestoreKey struct{}
+
+// WithSettingsRestore marks maintenance calls made by the restore ledger.
+// A viewer's concurrent request keeps its own context and activity clock.
+func WithSettingsRestore(ctx context.Context) context.Context {
+	return context.WithValue(ctx, settingsRestoreKey{}, true)
+}
+
+// RestoringSettings reports whether this call is retrying a saved original.
+func RestoringSettings(ctx context.Context) bool {
+	return ctx.Value(settingsRestoreKey{}) == true
 }

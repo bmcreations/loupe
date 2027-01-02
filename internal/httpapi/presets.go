@@ -232,7 +232,7 @@ func (s *Server) handlePresetApply(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	s.applySettings(w, r, t.ID(), ds, changes, map[string]any{"action": "preset-apply", "preset": name, "skipped": skipped},
+	s.applySettings(w, r, t.ID(), ds, changes, nil, map[string]any{"action": "preset-apply", "preset": name, "skipped": skipped},
 		func(settings []target.Setting) any {
 			return PresetApplyResponse{Settings: nonNilSettings(settings), Skipped: skipped}
 		})

@@ -154,6 +154,14 @@ func setAppLanguage(ctx context.Context, sh shellFunc, pkg, lang string) error {
 	return nil
 }
 
+type settingsPackageKey struct{}
+
+// WithSettingsPackage pins an appLanguage write to the package whose
+// original locales are already on disk. Focus can change during the PUT.
+func WithSettingsPackage(ctx context.Context, pkg string) context.Context {
+	return context.WithValue(ctx, settingsPackageKey{}, pkg)
+}
+
 // usableAppLanguage reads the front app and errors when the setting can't be
 // written right now.
 func usableAppLanguage(ctx context.Context, sh shellFunc) (appLanguageState, error) {
@@ -166,6 +174,9 @@ func usableAppLanguage(ctx context.Context, sh shellFunc) (appLanguageState, err
 	}
 	if st.pkg == "" {
 		return st, fmt.Errorf("no app in front")
+	}
+	if pkg, ok := ctx.Value(settingsPackageKey{}).(string); ok && st.pkg != pkg {
+		return st, fmt.Errorf("the foreground app changed before the language write")
 	}
 	return st, nil
 }
