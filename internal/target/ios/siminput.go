@@ -6,6 +6,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -63,6 +64,10 @@ type simInput struct {
 	axEpoch uint64
 	axReady bool
 	axSince time.Time
+
+	frontCapMu    sync.Mutex
+	frontCap      *bool       // nil until -caps answers
+	promptPending atomic.Bool // last tree had a prompt or was between screens
 
 	// viaHub is set once simcap has opened CoreDevice's HID capabilities,
 	// the path Device Hub itself uses. Input sent that way reaches the
@@ -359,7 +364,7 @@ func (in *simInput) do(ctx context.Context, budget time.Duration, format string,
 		if err := wake(ctx, in.udid); err != nil {
 			return "", err
 		}
-		if line == "ui" || line == "front" || strings.HasPrefix(line, "hit ") {
+		if isAXRead(line) {
 			if err := in.waitForAX(ctx); err != nil {
 				return "", err
 			}
@@ -403,13 +408,59 @@ func (in *simInput) do(ctx context.Context, budget time.Duration, format string,
 	return reply, err
 }
 
+func isAXRead(line string) bool {
+	return line == "ui" || line == "front" || line == "frontapp" || strings.HasPrefix(line, "hit ")
+}
+
+// canFrontApp caches a definite answer, including an older build. Leave time
+// for the usual tree read if the capability probe stalls.
+func (in *simInput) canFrontApp(ctx context.Context) bool {
+	if in.bin == "" || lockContext(ctx, &in.frontCapMu) != nil {
+		return false
+	}
+	defer in.frontCapMu.Unlock()
+	if in.frontCap == nil {
+		ctx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+		defer cancel()
+		has, err := simcapHas(ctx, in.bin, "frontapp")
+		if err != nil {
+			return false
+		}
+		in.frontCap = &has
+	}
+	return *in.frontCap
+}
+
+// ordinaryApp asks on every input. Only simcap can confirm the executable
+// belongs to an app container. A basename alone cannot rule out a system sheet.
+func (in *simInput) ordinaryApp(ctx context.Context) bool {
+	if in.promptPending.Load() || !in.canFrontApp(ctx) {
+		return false
+	}
+	out, err := in.do(ctx, 0, "frontapp")
+	var app struct {
+		PID      int32
+		Name     string
+		Ordinary bool
+	}
+	if err != nil || json.Unmarshal([]byte(out), &app) != nil || !app.Ordinary || app.PID <= 0 ||
+		strings.TrimSpace(app.Name) == "" || strings.ContainsAny(app.Name, "/\x00\r\n") {
+		return false
+	}
+	switch app.Name {
+	case "SpringBoard", "LimitedAccessPromptView", "UserNotificationCenter", "CoreServicesUIAgent":
+		return false
+	}
+	return !in.promptPending.Load()
+}
+
 // isRead reports whether dropping a command loses no input. Both phone
 // and simulator helpers answer size, including during a ready wait.
 func (in *simInput) isRead(line string) bool {
 	if in.mode == "-phone-input" {
 		return line == "size"
 	}
-	return line == "ui" || line == "front" || line == "size" || strings.HasPrefix(line, "hit ")
+	return line == "size" || isAXRead(line)
 }
 
 // lockContext locks mu, or returns ctx's error if it ends first. A waiter

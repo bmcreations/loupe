@@ -19,12 +19,14 @@ import (
 
 var _ target.Prompter = (*Simulator)(nil)
 
-// FindPrompt reads the tree once, without Inspect's wait for an app to come to
-// the front and without filling in bars: neither matters to a prompt. A system
-// screen that only answers hit tests is filled in, since it can be one.
+// FindPrompt skips the tree only when AX confirms an ordinary app in front.
+// System screens can be prompts even when they only answer hit tests.
 func (s *Simulator) FindPrompt(ctx context.Context) (*target.Prompt, error) {
 	if err := s.requireBooted(); err != nil {
 		return nil, err
+	}
+	if s.input().ordinaryApp(ctx) {
+		return nil, nil
 	}
 	w, h, err := s.ScreenSize(ctx)
 	if err != nil {
@@ -49,7 +51,14 @@ func (s *Simulator) FindPrompt(ctx context.Context) (*target.Prompt, error) {
 
 // PromptIn implements target.Prompter. The strings are read only for a screen
 // that has a prompt's shape, so an ordinary tree read costs nothing here.
-func (s *Simulator) PromptIn(ctx context.Context, ui *target.UI) *target.Prompt {
+func (s *Simulator) PromptIn(ctx context.Context, ui *target.UI) (p *target.Prompt) {
+	// Inspect can find a prompt before any input does. Keep checking the tree
+	// through dismissal, when AX can already name the app underneath.
+	if ui != nil && ui.Root != nil {
+		defer func() {
+			s.input().promptPending.Store(p != nil || ui.Probed || bareScreen(ui))
+		}()
+	}
 	if !promptShaped(ui) {
 		return nil
 	}
