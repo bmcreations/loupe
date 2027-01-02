@@ -21,9 +21,16 @@ exit status 1; bad arguments exit 2. A note about the answer, such as
 `logcat` saying it cut a dump, also goes to stderr, so piped output holds
 only the answer.
 
+## Check a flow locally
+
+`loupe flow check signin.yaml checkout.yaml` checks each file without
+starting or contacting a server. It prints each passing file on stdout and
+line diagnostics on stderr. Bad files or arguments exit 2. See
+[Flows](flows.md) for the YAML format and a sign-in example.
+
 ## Commands are the MCP tools
 
-Each command runs a tool from `loupe mcp`, so the two share schemas, the
+Each command in this table runs a tool from `loupe mcp`, so the two share schemas, the
 claim before input, and requests. Routes, parameters and errors are in
 [agent-api.md](agent-api.md); the tools are in [mcp.md](mcp.md).
 

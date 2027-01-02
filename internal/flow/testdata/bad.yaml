@@ -1,0 +1,9 @@
+version: 1
+steps:
+  - tap: {id: search}
+  - retry:
+      times: 2
+      steps:
+        - expect:
+            text: Found
+            typo: true

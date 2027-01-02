@@ -1,0 +1,88 @@
+# Check a flow
+
+Run `loupe flow check` before you have a server or device. It checks each
+YAML file locally and prints the file name and `ok` for each one that passes.
+Warnings and errors go to stderr. A warning leaves the exit status at 0.
+A bad argument, unreadable file or invalid flow sets it to 2.
+
+```sh
+loupe flow check signin.yaml checkout.yaml
+```
+
+Save this example as `signin.yaml` and set `FLOW_PASSWORD` in the environment.
+The check reads the value but does not launch the app or type anything.
+
+```yaml
+version: 1
+name: sign in
+app: dev.example.app
+vars: {email: a@b.co}
+secrets: [FLOW_PASSWORD]
+steps:
+  - launch: {expect: "Sign in"}
+  - tap: {id: email}
+  - text: ${email}
+  - tap: {id: password}
+  - text: ${FLOW_PASSWORD}
+  - retry:
+      times: 2
+      steps:
+        - tap: {text: Sign in}
+        - expect: {id: inbox}
+```
+
+## File format
+
+Use one YAML document with `version: 1` and a nonempty `steps` list. The
+other top-level fields are optional. `name` labels the flow and `app` supplies
+the default package or bundle ID for `launch` and `terminate`.
+
+`vars` maps names to nonempty scalar values. Write `${email}` in a value to
+insert a variable. Variables can refer to each other. Names start with a letter
+or underscore and contain ASCII letters, digits and underscores. Undefined
+names, cycles, duplicate keys, unknown fields, explicit YAML tags and aliases
+are errors. Quote substitutions in inline YAML mappings, as in
+`{text: "${email}"}`.
+
+`secrets` lists environment variables. Each must be set and nonempty, and
+its name must be distinct from the other secrets and variables. Loupe inserts
+the value literally, even if it contains YAML or another `${name}`. The
+checker prints no step values and marks secrets with `•••`. It warns because
+text entered on a device can show up in a failure video. Keep secrets out of
+file names.
+
+A file can contain up to 256 KiB. Substitutions can insert a further 256 KiB
+in total, including substitutions inside other variables. A flow can have
+up to 500 steps counting every attempt in each retry block.
+
+## Steps
+
+Each list item names one action. Coordinates are device pixels and times are
+in milliseconds. These examples use the same [input fields](agent-api.md#input)
+as a sequence where the actions overlap.
+
+| Step | Fields |
+|---|---|
+| `launch: {expect: Sign in}` | Optional `package`, `expect` (up to 256 bytes) and `waitMs`. Use `{}` to launch the default app. |
+| `terminate: {}` | Optional `package`. Both app actions also take the package name directly. |
+| `openURL: example://inbox` | A URL with a scheme. |
+| `tap: {id: email}` | A selector or both `x` and `y`. |
+| `longPress: {text: Copy, ms: 800}` | Same as tap, with optional `ms` from 1 to 10000. |
+| `swipe: {x: 0, y: 500, x2: 0, y2: 100}` | All four coordinates, optional `ms`. |
+| `scroll: {direction: down, find: {id: inbox}}` | `up`, `down`, `left` or `right`. Optional `until: edge`, `find` (a selector without `waitMs`), point `x` and `y`, `max` (1–30) and `ms`. |
+| `text: hello` | Nonempty text. |
+| `key: 66` | Nonnegative keycode. |
+| `button: home` | `back`, `home`, `lock`, `recents` or `appSwitcher`. Device support varies. |
+| `rotate: 0` | Quarter turns from 0 to 3, or `{}` for the next orientation. |
+| `expect: {id: inbox}` | Wait for a selector. A string is shorthand for `text`. |
+| `sleep: 500` | Pause for 1 to 20000 ms. Swipe and scroll durations use the same range. |
+| `retry` | Give `times` (1–5 total attempts) and a nonempty `steps` list. Retry blocks cannot nest. |
+
+A selector needs at least one of `id`, `text` and `desc`. Optional fields
+are `contains`, `textOnly`, zero-based `index` and `waitMs`. A tap or long
+press accepts up to 20000 ms. An `expect` or launch readiness check defaults
+to 10000 ms and accepts 1 to 120000 ms.
+
+After a tap, the old screen can still show the text you just tapped. The
+checker warns about an `expect` that relies on that screen's text alone.
+Use an `id` unique to the destination.
